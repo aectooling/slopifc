@@ -394,10 +394,12 @@ fn writeProfilePos2D(file: *const IfcFile, prof: EntityInstance, w: *KeyWriter) 
             if (list.len != 2) return error.Invalid;
             const dx = list[0].value.asReal() orelse return error.Invalid;
             const dy = list[1].value.asReal() orelse return error.Invalid;
-            const norm = @sqrt(dx * dx + dy * dy);
-            if (!std.math.isFinite(norm) or norm <= 1e-12) return error.Invalid;
-            rx = dx / norm;
-            ry = dy / norm;
+            // Match mapping.zig::placement2Basis + vec.normalize2 exactly:
+            // reject magnitudes <= vec.normalization_tolerance (1e-10) so
+            // fallback-to-default-basis profiles never alias rotated ones.
+            const unit = vec.normalize2(.{ dx, dy }) orelse return error.Invalid;
+            rx = unit[0];
+            ry = unit[1];
         }
     }
     try w.putF64(loc.c[0]);
@@ -865,4 +867,82 @@ test "structural instancing: exact key equality resists hash collisions and hand
         try std.testing.expectEqual(r0, r1);
         try std.testing.expect(s.geometry_representation_item_ids[g0] != s.geometry_representation_item_ids[g1]);
     }
+}
+
+test "structural instancing: near-zero 2D RefDirection (0, 1e-11) does not alias (0, 1)" {
+    const a = std.testing.allocator;
+    const native = @import("../native_geometry.zig");
+    const prepared = @import("prepared_geometry.zig");
+    const flags = prepared.prepare_flag_scope_building |
+        prepared.prepare_flag_coordinate_to_origin |
+        prepared.prepare_flag_include_bounds |
+        prepared.prepare_flag_include_normals;
+
+    const src =
+        \\ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+        \\#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+        \\#2=IFCUNITASSIGNMENT((#1));
+        \\#3=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#4=IFCDIRECTION((0.,0.,1.));
+        \\#5=IFCDIRECTION((1.,0.,0.));
+        \\#6=IFCAXIS2PLACEMENT3D(#3,#4,#5);
+        \\#7=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#6,$);
+        \\#8=IFCPROJECT('0000000000000000000001',$,'Test',$,$,$,$,(#7),#2);
+        \\#10=IFCCARTESIANPOINT((10.,20.));
+        \\#11=IFCDIRECTION((0.,1.E-11));
+        \\#12=IFCAXIS2PLACEMENT2D(#10,#11);
+        \\#13=IFCRECTANGLEPROFILEDEF(.AREA.,$,#12,4.,2.);
+        \\#14=IFCEXTRUDEDAREASOLID(#13,#6,#4,3.);
+        \\#15=IFCSHAPEREPRESENTATION(#7,'Body','SweptSolid',(#14));
+        \\#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#15));
+        \\#17=IFCLOCALPLACEMENT($,#6);
+        \\#18=IFCCOLUMN('col-deg',$,'Deg',$,$,#17,#16,$,$);
+        \\#21=IFCDIRECTION((0.,1.));
+        \\#22=IFCAXIS2PLACEMENT2D(#10,#21);
+        \\#23=IFCRECTANGLEPROFILEDEF(.AREA.,$,#22,4.,2.);
+        \\#24=IFCEXTRUDEDAREASOLID(#23,#6,#4,3.);
+        \\#25=IFCSHAPEREPRESENTATION(#7,'Body','SweptSolid',(#24));
+        \\#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25));
+        \\#28=IFCCOLUMN('col-rot',$,'Rot',$,$,#17,#26,$,$);
+        \\ENDSEC;END-ISO-10303-21;
+    ;
+    var file = IfcFile.init(a, "refdir2d.ifc");
+    defer file.deinit();
+    try file.loadFromBytes(src);
+
+    // Degenerate 2D RefDirection (0, 1e-11) MUST NOT extract a structural cache key,
+    // while valid (0, 1) DOES extract one.
+    var kbuf1: [256]u8 = undefined;
+    var kbuf2: [256]u8 = undefined;
+    try std.testing.expect(tryExtractExtruded(&file, file.byId(14).?, &kbuf1) == null);
+    try std.testing.expect(tryExtractExtruded(&file, file.byId(24).?, &kbuf2) != null);
+
+    // Prepare with instancing off vs on: bounds and vertices MUST match identically.
+    var rep_off: diagnostics.Report = .{ .mode = .best_effort };
+    var off = try native.prepare(a, &file, flags, .{
+        .report = &rep_off,
+        .execution = .{ .workers = 1, .instancing = false },
+    });
+    defer off.render_storage.deinit(a);
+
+    var rep_on: diagnostics.Report = .{ .mode = .best_effort };
+    var on = try native.prepare(a, &file, flags, .{
+        .report = &rep_on,
+        .execution = .{ .workers = 2, .instancing = true },
+    });
+    defer on.render_storage.deinit(a);
+
+    try std.testing.expectEqual(off.products.emitted, on.products.emitted);
+    try std.testing.expectEqual(@as(u32, 2), on.render.instance_count);
+    // The two columns must NOT share a vertex range, and their geometry bounds
+    // must match the non-instanced build identically.
+    const s_on = &on.render_storage;
+    const s_off = &off.render_storage;
+    const g0 = s_on.instance_geometry_indices[0];
+    const g1 = s_on.instance_geometry_indices[1];
+    const r0 = (@as(u64, s_on.geometry_vertex_chunk_indices[g0]) << 32) | s_on.geometry_vertex_offsets[g0];
+    const r1 = (@as(u64, s_on.geometry_vertex_chunk_indices[g1]) << 32) | s_on.geometry_vertex_offsets[g1];
+    try std.testing.expect(r0 != r1);
+    try std.testing.expectEqualSlices(f32, s_off.geometry_bounds, s_on.geometry_bounds);
+    try std.testing.expectEqualSlices(f32, s_off.instance_matrices, s_on.instance_matrices);
 }

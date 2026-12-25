@@ -911,18 +911,20 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             defer scratch.reset();
             var masters: std.AutoHashMapUnmanaged([2]u32, usize) = .empty;
             defer masters.deinit(allocator);
-            // Process one source chunk at a time so even when a dropped master
-            // causes a later alias to own an earlier chunk's range, each source
-            // chunk is staged once and freed before moving to the next.
+            // Snapshot immutable source chunk indices before mutating output
+            // columns so geometries spilling into a later output chunk are
+            // never revisited when processing subsequent source chunks.
+            const src_chunks = try allocator.dupe(u32, columns.vertex_chunk_indices.items);
+            defer allocator.free(src_chunks);
             for (0..vertices.chunks.items.len) |target_chunk| {
                 const original = vertices.chunks.items[target_chunk];
                 if (original.len == 0) continue;
                 var staged = false;
                 var source: []const f32 = &.{};
-                for (columns.vertex_offsets.items, 0..) |base, g| {
+                for (src_chunks, 0..) |chunk, g| {
                     if (cancellation) |token| if (token.load(.monotonic) != 0) return error.Cancelled;
-                    const chunk = columns.vertex_chunk_indices.items[g];
                     if (chunk != target_chunk) continue;
+                    const base = columns.vertex_offsets.items[g];
                     if (instancing) {
                         const entry = try masters.getOrPut(allocator, .{ chunk, base });
                         if (entry.found_existing) {
@@ -1218,11 +1220,13 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     const index_count = columns.index_counts.items[g];
                     // Only alias fully validated uploads. Keep each source item
                     // row so per-instance provenance survives compaction.
+                    const hash: u64 = if (instancing)
+                        std.hash.Wyhash.hash(index_count, std.mem.sliceAsBytes(vertex_chunk[@as(usize, old_vertex) * vertex_stride ..][0..value_count]))
+                    else
+                        0;
                     if (instancing) {
                         const bytes = std.mem.sliceAsBytes(vertex_chunk[@as(usize, old_vertex) * vertex_stride ..][0..value_count]);
-                        const entry = try masters.getOrPut(allocator, std.hash.Wyhash.hash(index_count, bytes));
-                        if (entry.found_existing) exact: {
-                            const master = entry.value_ptr.*;
+                        if (masters.get(hash)) |master| exact: {
                             if (master.v_count != v_count or master.i_count != index_count) break :exact;
                             const base = master.v_offset;
                             const data = vertex_data.chunks.items[master.v_chunk][@as(usize, base) * vertex_stride ..][0..value_count];
@@ -1254,9 +1258,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         .i_count = index_count,
                     };
                     if (instancing) {
-                        const bytes = std.mem.sliceAsBytes(vertex_chunk[vertex_start..][0..value_count]);
-                        const h = std.hash.Wyhash.hash(index_count, bytes);
-                        if (!masters.contains(h)) try masters.put(allocator, h, created);
+                        const gop = try masters.getOrPut(allocator, hash);
+                        if (!gop.found_existing) gop.value_ptr.* = created;
                     }
                     try compacted_ranges.put(allocator, range_key, created);
                     break :resolve created;
@@ -3501,6 +3504,165 @@ test "rebased precision accepts accurately transformed sliver triangles" {
     try render.checkRebasedInstance(std.testing.allocator, &with_normals, &indices, 6, 7, 6, precision, mapping.Mat4.identity(), 1, .{ 0, 0, 0 }, .{ 2.5, 0, 1.25 });
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, render.checkRebasedInstance(failing.allocator(), &vertices, &indices, 3, 7, 6, precision, mapping.Mat4.identity(), 1, .{ 0, 0, 0 }, .{ 2.5, 0, 1.25 }));
+}
+
+test "shadeCreases does not revisit geometries spilled into later output chunks" {
+    const a = std.testing.allocator;
+    const render = Implementation(struct {}, struct {});
+    var budget: render.RenderByteBudget = .{ .limit_bytes = 64 * 1024 };
+    var vertices = render.ChunkedRenderList(f32).init(a, &budget);
+    defer vertices.deinit();
+    vertices.chunk_bytes = 192; // Fits 8 vertices (48 f32) per chunk.
+    var indices = render.ChunkedRenderList(u32).init(a, &budget);
+    defer indices.deinit();
+    indices.chunk_bytes = 192;
+
+    var v_chunks: std.ArrayListUnmanaged(u32) = .empty;
+    defer v_chunks.deinit(a);
+    var i_chunks: std.ArrayListUnmanaged(u32) = .empty;
+    defer i_chunks.deinit(a);
+    var v_offsets: std.ArrayListUnmanaged(u32) = .empty;
+    defer v_offsets.deinit(a);
+    var v_counts: std.ArrayListUnmanaged(u32) = .empty;
+    defer v_counts.deinit(a);
+    var i_offsets: std.ArrayListUnmanaged(u32) = .empty;
+    defer i_offsets.deinit(a);
+    var i_counts: std.ArrayListUnmanaged(u32) = .empty;
+    defer i_counts.deinit(a);
+    var bounds: std.ArrayListUnmanaged(f32) = .empty;
+    defer bounds.deinit(a);
+    var item_ids: std.ArrayListUnmanaged(u64) = .empty;
+    defer item_ids.deinit(a);
+
+    // 3 independent 4-vertex meshes with two perpendicular triangles (forces crease
+    // splitting from 4 -> 6 vertices, spilling mesh 1 from chunk 0 into output chunk 1
+    // while source mesh 2 already lives in source chunk 1).
+    const mesh_verts = [_]f32{
+        0, 0, 0, 0, 0, 1,
+        1, 0, 0, 0, 0, 1,
+        0, 1, 0, 0, 0, 1,
+        0, 0, 1, 0, 1, 0,
+    };
+    const mesh_tris = [_]u32{ 0, 1, 2, 1, 0, 3 };
+    for (0..3) |g| {
+        const vslot = try vertices.reserve(mesh_verts.len);
+        @memcpy(vslot.items, &mesh_verts);
+        const voff: u32 = @intCast(vslot.offset / 6);
+        const islot = try indices.reserve(mesh_tris.len);
+        for (mesh_tris, 0..) |idx, k| islot.items[k] = idx + voff;
+        try v_chunks.append(a, vslot.chunk_index);
+        try i_chunks.append(a, islot.chunk_index);
+        try v_offsets.append(a, voff);
+        try v_counts.append(a, 4);
+        try i_offsets.append(a, islot.offset);
+        try i_counts.append(a, 6);
+        try bounds.appendSlice(a, &.{ 0, 0, 0, 1, 1, 1 });
+        try item_ids.append(a, 100 + g);
+    }
+    try std.testing.expectEqual(@as(usize, 2), vertices.chunks.items.len);
+
+    var scratch = ReusableScratchAllocator.init(a, 1024 * 1024, 64 * 1024);
+    defer scratch.deinit();
+    const cols: render.GeometryColumns = .{
+        .vertex_chunk_indices = &v_chunks,
+        .index_chunk_indices = &i_chunks,
+        .vertex_offsets = &v_offsets,
+        .vertex_counts = &v_counts,
+        .index_offsets = &i_offsets,
+        .index_counts = &i_counts,
+        .bounds = &bounds,
+        .item_ids = &item_ids,
+    };
+    try render.shadeCreases(a, &scratch, &vertices, &indices, cols, false, null);
+    for (v_counts.items, 0..) |vc, g| {
+        try std.testing.expectEqual(@as(u32, 6), vc);
+        const chunk = vertices.chunks.items[v_chunks.items[g]];
+        try std.testing.expect(@as(usize, v_offsets.items[g] + vc) * 6 <= chunk.len);
+    }
+}
+
+test "compactGeometry deduplicates three separately uploaded identical meshes when instancing" {
+    const a = std.testing.allocator;
+    const render = Implementation(struct {}, struct {});
+    var budget: render.RenderByteBudget = .{ .limit_bytes = 64 * 1024 };
+    var vertices = render.ChunkedRenderList(f32).init(a, &budget);
+    defer vertices.deinit();
+    vertices.chunk_bytes = 192;
+    var indices = render.ChunkedRenderList(u32).init(a, &budget);
+    defer indices.deinit();
+    indices.chunk_bytes = 192;
+
+    var v_chunks: std.ArrayListUnmanaged(u32) = .empty;
+    defer v_chunks.deinit(a);
+    var i_chunks: std.ArrayListUnmanaged(u32) = .empty;
+    defer i_chunks.deinit(a);
+    var v_offsets: std.ArrayListUnmanaged(u32) = .empty;
+    defer v_offsets.deinit(a);
+    var v_counts: std.ArrayListUnmanaged(u32) = .empty;
+    defer v_counts.deinit(a);
+    var i_offsets: std.ArrayListUnmanaged(u32) = .empty;
+    defer i_offsets.deinit(a);
+    var i_counts: std.ArrayListUnmanaged(u32) = .empty;
+    defer i_counts.deinit(a);
+    var bounds: std.ArrayListUnmanaged(f32) = .empty;
+    defer bounds.deinit(a);
+    var item_ids: std.ArrayListUnmanaged(u64) = .empty;
+    defer item_ids.deinit(a);
+
+    const mesh_verts = [_]f32{
+        0, 0, 0, 0, 0, 1,
+        1, 0, 0, 0, 0, 1,
+        1, 1, 0, 0, 0, 1,
+        0, 1, 0, 0, 0, 1,
+    };
+    const mesh_tris = [_]u32{ 0, 1, 2, 0, 2, 3 };
+    var instances: [3]render.TempInstance = undefined;
+    for (0..3) |g| {
+        const vslot = try vertices.reserve(mesh_verts.len);
+        @memcpy(vslot.items, &mesh_verts);
+        const voff: u32 = @intCast(vslot.offset / 6);
+        const islot = try indices.reserve(mesh_tris.len);
+        for (mesh_tris, 0..) |idx, k| islot.items[k] = idx + voff;
+        try v_chunks.append(a, vslot.chunk_index);
+        try i_chunks.append(a, islot.chunk_index);
+        try v_offsets.append(a, voff);
+        try v_counts.append(a, 4);
+        try i_offsets.append(a, islot.offset);
+        try i_counts.append(a, 6);
+        try bounds.appendSlice(a, &.{ 0, 0, 0, 1, 1, 0 });
+        try item_ids.append(a, 200 + g);
+        instances[g] = .{
+            .geometry_index = @intCast(g),
+            .material_index = 0,
+            .entity_index = @intCast(g),
+            .matrix = mapping.Mat4.identity(),
+            .flags = 0,
+            .walked = .{ .outcome = .complete, .exported = true, .summary = .{} },
+            .location = .{ .item_id = 200 + g, .source_id = 200 + g },
+        };
+    }
+
+    const cols: render.GeometryColumns = .{
+        .vertex_chunk_indices = &v_chunks,
+        .index_chunk_indices = &i_chunks,
+        .vertex_offsets = &v_offsets,
+        .vertex_counts = &v_counts,
+        .index_offsets = &i_offsets,
+        .index_counts = &i_counts,
+        .bounds = &bounds,
+        .item_ids = &item_ids,
+    };
+    try render.compactGeometry(a, &instances, 6, &vertices, &indices, cols, true);
+    // All 3 rows must alias the single compacted master at chunk 0, offset 0,
+    // while retaining their distinct source item IDs.
+    try std.testing.expectEqual(@as(usize, 1), vertices.chunks.items.len);
+    for (0..3) |g| {
+        try std.testing.expectEqual(@as(u32, 0), v_chunks.items[g]);
+        try std.testing.expectEqual(@as(u32, 0), v_offsets.items[g]);
+        try std.testing.expectEqual(@as(u32, 0), i_chunks.items[g]);
+        try std.testing.expectEqual(@as(u32, 0), i_offsets.items[g]);
+        try std.testing.expectEqual(@as(u64, 200 + g), item_ids.items[g]);
+    }
 }
 
 test "rebased precision rejects separate vertices that round together" {

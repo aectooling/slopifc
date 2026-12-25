@@ -152,31 +152,39 @@ fn positionBvh(point: V3, ring: []const V3, plane: Plane, tolerance: f64, ring_b
         ring: []const V3,
         plane: Plane,
         p: V2,
+        ray_box: spatial.Bounds,
+        tol: f64,
         tol2: f64,
         budget: *Budget,
         inside: bool = false,
         on_boundary: bool = false,
         limited: bool = false,
     };
-    var ctx: Ctx = .{
-        .ring = ring,
-        .plane = plane,
-        .p = p,
-        .tol2 = tolerance * tolerance,
-        .budget = budget,
-    };
     const ray_box: spatial.Bounds = .{
         .lo = .{ p[0] - tolerance, p[1] - tolerance },
         .hi = .{ @max(p[0], ring_bounds.hi[0]) + tolerance, p[1] + tolerance },
     };
+    var ctx: Ctx = .{
+        .ring = ring,
+        .plane = plane,
+        .p = p,
+        .ray_box = ray_box,
+        .tol = tolerance,
+        .tol2 = tolerance * tolerance,
+        .budget = budget,
+    };
     ring_bvh.queryBounds(ray_box, tolerance, &ctx, struct {
         fn visit(c: *Ctx, idx: u32) bool {
+            const a = project(c.ring[idx], c.plane);
+            const b = project(c.ring[(idx + 1) % c.ring.len], c.plane);
+            var ebox: spatial.Bounds = .{};
+            ebox.include(a);
+            ebox.include(b);
+            if (!ebox.overlaps(c.ray_box, c.tol)) return true;
             if (!c.budget.take(1)) {
                 c.limited = true;
                 return false;
             }
-            const a = project(c.ring[idx], c.plane);
-            const b = project(c.ring[(idx + 1) % c.ring.len], c.plane);
             const dx = b[0] - a[0];
             const dy = b[1] - a[1];
             const length2 = dx * dx + dy * dy;
@@ -383,6 +391,8 @@ pub fn configuration(outer: []const V3, holes: []const []const V3, tolerance: To
             if (!budget.take(1)) return .{ .detail = .classification_limit, .ring = h + 1 };
             const OverlapCtx = struct {
                 holes: []const []const V3,
+                hole_bounds: []const spatial.Bounds,
+                hbox: spatial.Bounds,
                 current: usize,
                 plane: Plane,
                 tol: f64,
@@ -391,6 +401,8 @@ pub fn configuration(outer: []const V3, holes: []const []const V3, tolerance: To
             };
             var octx: OverlapCtx = .{
                 .holes = holes,
+                .hole_bounds = hole_bounds,
+                .hbox = hbox,
                 .current = h,
                 .plane = plane,
                 .tol = tol,
@@ -400,6 +412,9 @@ pub fn configuration(outer: []const V3, holes: []const []const V3, tolerance: To
                 fn visit(c: *OverlapCtx, other_u32: u32) bool {
                     const other: usize = other_u32;
                     if (other >= c.current) return true;
+                    // Reject non-overlapping sibling holes within the same BVH leaf
+                    // before spending intersection budget in holeOverlap.
+                    if (!c.hbox.overlaps(c.hole_bounds[other], c.tol)) return true;
                     const res = holeOverlap(c.holes[other], c.holes[c.current], c.plane, c.tol, c.budget);
                     if (res != .triangulation_failed) {
                         c.detail = res;
@@ -422,6 +437,7 @@ fn intersectBvh(outer: []const V3, hole: []const V3, plane: Plane, tolerance: f6
         budget: *Budget,
         qa: V2,
         qb: V2,
+        qbox: spatial.Bounds,
         result: Intersection = .none,
         limited: bool = false,
     };
@@ -432,15 +448,19 @@ fn intersectBvh(outer: []const V3, hole: []const V3, plane: Plane, tolerance: f6
         var qbox: spatial.Bounds = .{};
         qbox.include(qa);
         qbox.include(qb);
-        var ctx: Ctx = .{ .outer = outer, .plane = plane, .tol = tolerance, .budget = budget, .qa = qa, .qb = qb };
+        var ctx: Ctx = .{ .outer = outer, .plane = plane, .tol = tolerance, .budget = budget, .qa = qa, .qb = qb, .qbox = qbox };
         outer_bvh.queryBounds(qbox, tolerance, &ctx, struct {
             fn visit(c: *Ctx, idx: u32) bool {
+                const a = project(c.outer[idx], c.plane);
+                const b = project(c.outer[(idx + 1) % c.outer.len], c.plane);
+                var ebox: spatial.Bounds = .{};
+                ebox.include(a);
+                ebox.include(b);
+                if (!ebox.overlaps(c.qbox, c.tol)) return true;
                 if (!c.budget.take(1)) {
                     c.limited = true;
                     return false;
                 }
-                const a = project(c.outer[idx], c.plane);
-                const b = project(c.outer[(idx + 1) % c.outer.len], c.plane);
                 switch (crosses(a, b, c.qa, c.qb, c.tol)) {
                     .crossing => {
                         c.result = .crossing;
@@ -475,6 +495,38 @@ test "issue #123: nested hole inside another hole is classified as overlapping_h
         }
         // Nested hole strictly inside hole #0 [0.5, 1.5] x [0.5, 1.5].
         rings[count] = .{ .{ 0.75, 0.75, 0 }, .{ 1.25, 0.75, 0 }, .{ 1.25, 1.25, 0 }, .{ 0.75, 1.25, 0 } };
+        holes[count] = &rings[count];
+
+        var budget: Budget = .{};
+        const res = configuration(&outer, holes, .{}, &budget);
+        try std.testing.expectEqual(diagnostics.Detail.overlapping_holes, res.detail);
+        try std.testing.expectEqual(count + 1, res.ring);
+        try std.testing.expectEqual(diagnostics.Origin.model, diagnostics.origin(.profile_void_fallback, res.detail));
+    }
+}
+
+test "issue #123: nested 32-vertex round hole among 90 and 200 disjoint round holes classifies as overlapping_holes" {
+    const a = std.testing.allocator;
+    const outer = [_]V3{ .{ -2, -2, 0 }, .{ 60, -2, 0 }, .{ 60, 60, 0 }, .{ -2, 60, 0 } };
+    for ([_]usize{ 90, 200 }) |count| {
+        const rings = try a.alloc([32]V3, count + 1);
+        defer a.free(rings);
+        const holes = try a.alloc([]const V3, count + 1);
+        defer a.free(holes);
+        for (0..count) |i| {
+            const cx = 2.0 * @as(f64, @floatFromInt(i % 25)) + 1.0;
+            const cy = 2.0 * @as(f64, @floatFromInt(i / 25)) + 1.0;
+            for (0..32) |k| {
+                const theta = 2.0 * std.math.pi * @as(f64, @floatFromInt(k)) / 32.0;
+                rings[i][k] = .{ cx + 0.5 * @cos(theta), cy + 0.5 * @sin(theta), 0 };
+            }
+            holes[i] = &rings[i];
+        }
+        // Concentric r=0.25 circle inside hole #0 at (1, 1).
+        for (0..32) |k| {
+            const theta = 2.0 * std.math.pi * @as(f64, @floatFromInt(k)) / 32.0;
+            rings[count][k] = .{ 1.0 + 0.25 * @cos(theta), 1.0 + 0.25 * @sin(theta), 0 };
+        }
         holes[count] = &rings[count];
 
         var budget: Budget = .{};

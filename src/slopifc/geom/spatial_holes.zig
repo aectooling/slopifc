@@ -16,6 +16,34 @@ const none = std.math.maxInt(u32);
 
 pub const Error = error{ OutOfMemory, InvalidPolygon, MeshTooLarge };
 
+/// Generous work ceiling for O((N + H) log N) spatial bridging + ear clipping
+/// so valid 2,000+ round-hole slabs succeed while pathological inputs remain
+/// strictly bounded and responsive to cooperative cancellation.
+const max_spatial_work: usize = 32_000_000;
+
+const WorkBudget = struct {
+    left: usize = max_spatial_work,
+    since_cancel_check: usize = 0,
+
+    inline fn spend(self: *WorkBudget, amount: usize) Error!void {
+        if (amount > self.left) return error.MeshTooLarge;
+        self.left -= amount;
+        self.since_cancel_check += amount;
+        if (self.since_cancel_check >= 4096) {
+            self.since_cancel_check = 0;
+            if (@import("planar_boolean.zig").cancellation) |token| {
+                if (token.load(.monotonic) != 0) return error.OutOfMemory;
+            }
+        }
+    }
+
+    inline fn checkCancelled() Error!void {
+        if (@import("planar_boolean.zig").cancellation) |token| {
+            if (token.load(.monotonic) != 0) return error.OutOfMemory;
+        }
+    }
+};
+
 pub const DefectKind = enum {
     valid,
     degenerate_ring,
@@ -154,6 +182,7 @@ pub const Bvh2D = struct {
         }
 
         const ids = try alloc.alloc(u32, items.len);
+        errdefer alloc.free(ids);
         for (items, ids) |it, *dst| dst.* = it.id;
         return .{
             .nodes = try nodes.toOwnedSlice(alloc),
@@ -607,6 +636,7 @@ fn buildAndValidateLoops(
                 fn visit(c: *PairCtx, other_u32: u32) bool {
                     const oi: usize = other_u32;
                     if (oi <= c.current) return true;
+                    if (!c.loops[c.current].bounds.overlaps(c.loops[oi].bounds, c.tol)) return true;
                     const a = c.loops[c.current].slice(c.points);
                     const b = c.loops[oi].slice(c.points);
                     const touch = loopsEdgesTouch(c.alloc, c.tol, a, b) catch {
@@ -620,10 +650,7 @@ fn buildAndValidateLoops(
                     return true;
                 }
             }.visit);
-            if (pctx.oom) {
-                alloc.free(loops);
-                return error.OutOfMemory;
-            }
+            if (pctx.oom) return error.OutOfMemory;
             if (pctx.overlap_ring != 0) {
                 alloc.free(loops);
                 return .{ .check = .{ .kind = .overlapping_holes, .ring = pctx.overlap_ring } };
@@ -738,6 +765,8 @@ pub fn triangulateSpatial(
     outer_len: usize,
     hole_lens: []const usize,
 ) Error![][3]u32 {
+    try WorkBudget.checkCancelled();
+    var work: WorkBudget = .{};
     const total_points = points.len;
     const cap = std.math.add(usize, total_points, std.math.mul(usize, hole_lens.len, 2) catch return error.MeshTooLarge) catch return error.MeshTooLarge;
     if (cap > std.math.maxInt(u32)) return error.MeshTooLarge;
@@ -746,6 +775,7 @@ pub fn triangulateSpatial(
     if (validated.check.kind != .valid) return error.InvalidPolygon;
     const loops = validated.loops.?;
     defer alloc.free(loops);
+    try WorkBudget.checkCancelled();
 
     // 1. Sort holes by decreasing rightmost X (Eberly's theorem).
     const hole_order = try alloc.alloc(u32, hole_lens.len);
@@ -832,32 +862,20 @@ pub fn triangulateSpatial(
     var vert_bvh = try Bvh2D.build(alloc, vert_items);
     defer vert_bvh.deinit(alloc);
 
-    // 5. Y-bucketed index for dynamic bridge segments (O(1) average ray query).
-    const num_buckets: usize = 256;
-    const outer_y_lo = loops[0].bounds.lo[1];
-    const outer_y_hi = loops[0].bounds.hi[1];
-    const outer_y_span = maxF64(outer_y_hi - outer_y_lo, 1e-12);
-    const inv_y_span = @as(f64, @floatFromInt(num_buckets)) / outer_y_span;
-
-    const Bridge = struct { a: u32, b: u32 };
+    // 5. Bentley-Saxe logarithmic BVH tiers for dynamic bridge segments.
+    // Provides O(log^2 H) worst-case +X ray queries even when all holes lie
+    // along a single horizontal row (where a 1D Y-bucket degrades to O(H^2)).
+    const tail_size: usize = 16;
+    const Bridge = struct { a: u32, b: u32, bounds: Bounds };
     var bridges: std.ArrayListUnmanaged(Bridge) = try .initCapacity(alloc, hole_lens.len);
     defer bridges.deinit(alloc);
-    var bucket_heads: [num_buckets]u32 = @splat(none);
-    const BucketNode = struct { bridge_idx: u32, next: u32 };
-    var bucket_nodes: std.ArrayListUnmanaged(BucketNode) = try .initCapacity(alloc, hole_lens.len * 4);
-    defer bucket_nodes.deinit(alloc);
+    var tier_bvhs: [18]Bvh2D = @splat(.{});
+    defer for (&tier_bvhs) |*tier| tier.deinit(alloc);
+    var indexed_bridges: usize = 0;
 
-    const yBucket = struct {
-        inline fn of(y: f64, lo: f64, inv: f64) usize {
-            const raw = (y - lo) * inv;
-            if (raw <= 0) return 0;
-            if (raw >= @as(f64, @floatFromInt(num_buckets - 1))) return num_buckets - 1;
-            return @intFromFloat(raw);
-        }
-    }.of;
-
-    // 6. Bridge each hole from right to left in O(log N) per hole.
+    // 6. Bridge each hole from right to left in O(log^2 H + log N) per hole.
     for (hole_order) |loop_idx| {
+        try work.spend(1);
         const hole = loops[loop_idx];
         const m_vid = hole.vid(hole.rightmost_local);
         const m = points[m_vid];
@@ -943,6 +961,7 @@ pub fn triangulateSpatial(
             var sp: usize = 1;
             stack[0] = 0;
             while (sp > 0) {
+                try work.spend(1);
                 sp -= 1;
                 const node = edge_bvh.nodes[stack[sp]];
                 if (m[1] < node.bounds.lo[1] - tol or m[1] > node.bounds.hi[1] + tol or
@@ -972,15 +991,45 @@ pub fn triangulateSpatial(
             }
         }
 
-        // Query dynamic bridges in M.y's Y-bucket.
-        {
-            const b_lo = yBucket(m[1] - tol, outer_y_lo, inv_y_span);
-            const b_hi = yBucket(m[1] + tol, outer_y_lo, inv_y_span);
-            for (b_lo..b_hi + 1) |bi| {
-                var cur = bucket_heads[bi];
-                while (cur != none) : (cur = bucket_nodes.items[cur].next) {
-                    const br = bridges.items[bucket_nodes.items[cur].bridge_idx];
-                    ray.testSegment(points, br.a, br.b, m, tol);
+        // Query unindexed recent bridge tail (<= 15 segments) first to tighten best_x.
+        for (bridges.items[indexed_bridges..]) |br| {
+            try work.spend(1);
+            if (m[1] < br.bounds.lo[1] - tol or m[1] > br.bounds.hi[1] + tol or
+                br.bounds.hi[0] < m[0] - tol or br.bounds.lo[0] > ray.best_x + tol) continue;
+            ray.testSegment(points, br.a, br.b, m, tol);
+        }
+
+        // Query each populated dynamic bridge BVH tier with dynamic best_x pruning.
+        for (&tier_bvhs) |*tbvh| {
+            if (tbvh.nodes.len == 0) continue;
+            var stack: [128]u32 = undefined;
+            var sp: usize = 1;
+            stack[0] = 0;
+            while (sp > 0) {
+                try work.spend(1);
+                sp -= 1;
+                const node = tbvh.nodes[stack[sp]];
+                if (m[1] < node.bounds.lo[1] - tol or m[1] > node.bounds.hi[1] + tol or
+                    node.bounds.hi[0] < m[0] - tol or node.bounds.lo[0] > ray.best_x + tol) continue;
+                if (node.count != 0) {
+                    for (tbvh.ids[node.first..][0..node.count]) |bid| {
+                        const br = bridges.items[bid];
+                        ray.testSegment(points, br.a, br.b, m, tol);
+                    }
+                } else {
+                    const left = node.first;
+                    const right = node.first + 1;
+                    if (tbvh.nodes[left].bounds.lo[0] <= tbvh.nodes[right].bounds.lo[0]) {
+                        stack[sp] = right;
+                        sp += 1;
+                        stack[sp] = left;
+                        sp += 1;
+                    } else {
+                        stack[sp] = left;
+                        sp += 1;
+                        stack[sp] = right;
+                        sp += 1;
+                    }
                 }
             }
         }
@@ -1145,20 +1194,37 @@ pub fn triangulateSpatial(
         node_count += hole_n + 2;
         loop_active[loop_idx] = true;
 
-        // Register bridge segment in Y-buckets.
-        const bridge_idx: u32 = @intCast(bridges.items.len);
-        bridges.appendAssumeCapacity(.{ .a = chosen_vid, .b = m_vid });
-        const by_lo = yBucket(minF64(points[chosen_vid][1], m[1]) - tol, outer_y_lo, inv_y_span);
-        const by_hi = yBucket(maxF64(points[chosen_vid][1], m[1]) + tol, outer_y_lo, inv_y_span);
-        for (by_lo..by_hi + 1) |bi| {
-            const bnode_idx: u32 = @intCast(bucket_nodes.items.len);
-            try bucket_nodes.append(alloc, .{ .bridge_idx = bridge_idx, .next = bucket_heads[bi] });
-            bucket_heads[bi] = bnode_idx;
+        // Register bridge segment into Bentley-Saxe BVH tiers.
+        var b_box: Bounds = .{};
+        b_box.include(points[chosen_vid]);
+        b_box.include(m);
+        bridges.appendAssumeCapacity(.{ .a = chosen_vid, .b = m_vid, .bounds = b_box });
+        if (bridges.items.len - indexed_bridges == tail_size) {
+            const blocks = bridges.items.len / tail_size;
+            const target_tier: usize = @min(@as(usize, @ctz(blocks)), tier_bvhs.len - 1);
+            const merge_count: usize = if (target_tier < tier_bvhs.len - 1)
+                tail_size << @intCast(target_tier)
+            else
+                bridges.items.len;
+            const start_idx = bridges.items.len - merge_count;
+            const bitems = try alloc.alloc(Bvh2D.Item, merge_count);
+            defer alloc.free(bitems);
+            for (bridges.items[start_idx..], 0..) |br, bi| {
+                bitems[bi] = .{
+                    .bounds = br.bounds,
+                    .id = @intCast(start_idx + bi),
+                    .centroid = .{ (br.bounds.lo[0] + br.bounds.hi[0]) * 0.5, (br.bounds.lo[1] + br.bounds.hi[1]) * 0.5 },
+                };
+            }
+            const built_tier = try Bvh2D.build(alloc, bitems);
+            for (0..target_tier + 1) |ti| tier_bvhs[ti].deinit(alloc);
+            tier_bvhs[target_tier] = built_tier;
+            indexed_bridges = bridges.items.len;
         }
     }
 
     // 7. O(N log N) Reflex-BVH Ear Clipping on the linked ring.
-    return earClipLinked(tol, alloc, points, vid[0..node_count], prev[0..node_count], next[0..node_count]);
+    return earClipLinked(tol, alloc, points, vid[0..node_count], prev[0..node_count], next[0..node_count], &work);
 }
 
 /// O(N log N) ear clipping using a static 2D BVH over initial reflex vertices.
@@ -1171,6 +1237,7 @@ fn earClipLinked(
     vid: []const u32,
     prev: []u32,
     next: []u32,
+    work: *WorkBudget,
 ) Error![][3]u32 {
     const n = vid.len;
     if (n < 3) return error.InvalidPolygon;
@@ -1226,10 +1293,13 @@ fn earClipLinked(
         a: Point,
         b: Point,
         c: Point,
+        work: *WorkBudget,
         blocked: bool = false,
+        err: ?Error = null,
     };
 
     while (left > 3) {
+        try work.spend(1);
         if (misses >= left) return error.InvalidPolygon;
         const p = prev[i];
         const q = next[i];
@@ -1271,15 +1341,24 @@ fn earClipLinked(
             .a = a,
             .b = b,
             .c = c,
+            .work = work,
         };
 
         reflex_bvh.queryBounds(ear_box, tol, &ectx, struct {
             fn visit(ctx: *EarCtx, node_idx: u32) bool {
+                ctx.work.spend(1) catch |err| {
+                    ctx.err = err;
+                    return false;
+                };
                 if (ctx.removed[node_idx] or ctx.convex[node_idx]) return true;
                 const v = ctx.vid[node_idx];
                 if (v == ctx.va or v == ctx.vb or v == ctx.vc) return true;
                 const w = ctx.points[v];
-                if (distanceSquared(w, ctx.a) <= tol or distanceSquared(w, ctx.b) <= tol or distanceSquared(w, ctx.c) <= tol) return true;
+                // Duplicated bridge endpoints already share `vid` above; only
+                // skip distinct vertices that coincide to linear tolerance `tol`
+                // (squared tolerance `tol * tol`), never nearby distinct blockers.
+                const eps2 = tol * tol;
+                if (distanceSquared(w, ctx.a) <= eps2 or distanceSquared(w, ctx.b) <= eps2 or distanceSquared(w, ctx.c) <= eps2) return true;
                 if (orient(ctx.a, ctx.b, w) >= -tol and orient(ctx.b, ctx.c, w) >= -tol and orient(ctx.c, ctx.a, w) >= -tol) {
                     ctx.blocked = true;
                     return false;
@@ -1287,6 +1366,7 @@ fn earClipLinked(
                 return true;
             }
         }.visit);
+        if (ectx.err) |err| return err;
 
         if (ectx.blocked) {
             i = q;
@@ -1542,4 +1622,139 @@ test "issue #123 & #90 end-to-end IFC: nested hole at 90/200 holes and valid 500
         try std.testing.expectEqual(@as(u64, 0), res.products.left_out);
         try std.testing.expectEqual(@as(u32, 1), res.render.instance_count);
     }
+}
+
+test "spatial holes: allocation-failure safety for Bvh2D.build and validateDomainSpatial" {
+    const a = std.testing.allocator;
+
+    // 1. Bvh2D.build must not leak `ids` when `nodes.toOwnedSlice()` fails.
+    const buildBvh = struct {
+        fn run(alloc: std.mem.Allocator) error{OutOfMemory}!void {
+            var items = [_]Bvh2D.Item{
+                .{ .bounds = .{ .lo = .{ 0, 0 }, .hi = .{ 1, 1 } }, .id = 0, .centroid = .{ 0.5, 0.5 } },
+                .{ .bounds = .{ .lo = .{ 2, 0 }, .hi = .{ 3, 1 } }, .id = 1, .centroid = .{ 2.5, 0.5 } },
+                .{ .bounds = .{ .lo = .{ 4, 0 }, .hi = .{ 5, 1 } }, .id = 2, .centroid = .{ 4.5, 0.5 } },
+                .{ .bounds = .{ .lo = .{ 6, 0 }, .hi = .{ 7, 1 } }, .id = 3, .centroid = .{ 6.5, 0.5 } },
+            };
+            var bvh = try Bvh2D.build(alloc, &items);
+            bvh.deinit(alloc);
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(a, buildBvh, .{});
+    {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 2, .resize_fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, buildBvh(failing.allocator()));
+    }
+
+    // 2. validateDomainSpatial must not double-free `loops` on OOM inside loopsEdgesTouch.
+    var pts: [4 + 33 * 2]Point = undefined;
+    pts[0] = .{ -10, -10 };
+    pts[1] = .{ 10, -10 };
+    pts[2] = .{ 10, 10 };
+    pts[3] = .{ -10, 10 };
+    for (0..33) |k| {
+        const t = 2.0 * std.math.pi * @as(f64, @floatFromInt(k)) / 33.0;
+        pts[4 + k] = .{ @cos(t), @sin(t) };
+        pts[4 + 33 + k] = .{ 3.0 + @cos(t), @sin(t) };
+    }
+    const hole_lens = [_]usize{ 33, 33 };
+    const runValidate = struct {
+        fn run(alloc: std.mem.Allocator, p: []const Point, hl: []const usize) anyerror!void {
+            const check = try validateDomainSpatial(alloc, 1e-10, p, 4, hl);
+            try std.testing.expectEqual(DefectKind.valid, check.kind);
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(a, runValidate, .{ &pts, &hole_lens });
+    // Also exercise overlapping AABBs of two 33-vertex circles so loopsEdgesTouch BVH allocates.
+    for (0..33) |k| {
+        const t = 2.0 * std.math.pi * @as(f64, @floatFromInt(k)) / 33.0;
+        pts[4 + 33 + k] = .{ 1.5 + @cos(t), 1.5 + @sin(t) };
+    }
+    const runValidateOverlap = struct {
+        fn run(alloc: std.mem.Allocator, p: []const Point, hl: []const usize) error{OutOfMemory}!void {
+            _ = try validateDomainSpatial(alloc, 1e-10, p, 4, hl);
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(a, runValidateOverlap, .{ &pts, &hole_lens });
+    {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 5, .resize_fail_index = 0 });
+        _ = runValidateOverlap(failing.allocator(), &pts, &hole_lens) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        };
+    }
+}
+
+test "spatial holes: 16-hole grid with vertex 6e-6 from neighbour corner produces 98 valid triangles" {
+    const a = std.testing.allocator;
+    const pure_mesh = @import("pure_mesh.zig");
+    const outer = [_][3]f64{
+        .{ 0, 0, 0 },
+        .{ 0, -40, 0 },
+        .{ 40, -40, 0 },
+        .{ 40, 0, 0 },
+    };
+    var hole_storage: [16][4][3]f64 = undefined;
+    var holes: [16][][3]f64 = undefined;
+    var idx: usize = 0;
+    for (0..4) |j| {
+        for (0..4) |i| {
+            const x0 = @as(f64, @floatFromInt(i)) * 10.0 + 1.0;
+            const y0 = @as(f64, @floatFromInt(j)) * 10.0 + 1.0;
+            const x1 = x0 + 8.0;
+            const y1 = y0 + 8.0;
+            const ll_x = if (i == 1 and j == 1) 9.000006 else x0;
+            const ll_y = if (i == 1 and j == 1) 9.000006 else y0;
+            // Transform (x, y) -> (y, -x, 0) as in the regression reproducer.
+            hole_storage[idx] = .{
+                .{ ll_y, -ll_x, 0 },
+                .{ y0, -x1, 0 },
+                .{ y1, -x1, 0 },
+                .{ y1, -x0, 0 },
+            };
+            holes[idx] = &hole_storage[idx];
+            idx += 1;
+        }
+    }
+    const tris = try pure_mesh.triangulateWithHoles(a, &outer, &holes, .{ 0, 0, 1 }, null);
+    defer a.free(tris);
+    try std.testing.expectEqual(@as(usize, 98), tris.len);
+}
+
+test "spatial holes: 500 aligned holes in a single horizontal row stay O(H log H) and respect cancellation" {
+    const a = std.testing.allocator;
+    const planar = @import("planar_boolean.zig");
+    const hole_count: usize = 500;
+    const width: f64 = @as(f64, @floatFromInt(hole_count)) * 2.0 + 4.0;
+    var pts: std.ArrayListUnmanaged(Point) = .empty;
+    defer pts.deinit(a);
+    try pts.appendSlice(a, &.{ .{ 0, 0 }, .{ width, 0 }, .{ width, 4.0 }, .{ 0, 4.0 } });
+    var hole_lens: [hole_count]usize = undefined;
+    for (0..hole_count) |h| {
+        const cx = 2.0 + (@as(f64, @floatFromInt(h)) + 0.5) * 2.0;
+        const cy: f64 = 2.0;
+        try pts.appendSlice(a, &.{
+            .{ cx - 0.3, cy - 0.3 },
+            .{ cx + 0.3, cy - 0.3 },
+            .{ cx + 0.3, cy + 0.3 },
+            .{ cx - 0.3, cy + 0.3 },
+        });
+        hole_lens[h] = 4;
+    }
+    const tris = try triangulateSpatial(1e-10, a, pts.items, 4, &hole_lens);
+    defer a.free(tris);
+    try std.testing.expectEqual(@as(usize, 4 + hole_count * 4 + 2 * hole_count - 2), tris.len);
+    var total_area: f64 = 0;
+    for (tris) |t| {
+        const area2 = orient(pts.items[t[0]], pts.items[t[1]], pts.items[t[2]]);
+        try std.testing.expect(area2 > 0);
+        total_area += area2 * 0.5;
+    }
+    const expected_area = width * 4.0 - @as(f64, @floatFromInt(hole_count)) * 0.36;
+    try std.testing.expectApproxEqAbs(expected_area, total_area, 1e-5);
+
+    // Cooperative cancellation must terminate triangulateSpatial with OutOfMemory.
+    var token: std.atomic.Value(u32) = .init(1);
+    planar.cancellation = &token;
+    defer planar.cancellation = null;
+    try std.testing.expectError(error.OutOfMemory, triangulateSpatial(1e-10, a, pts.items, 4, &hole_lens));
 }

@@ -672,6 +672,7 @@ pub fn checkExtrudeHoleSeparation(alloc: std.mem.Allocator, outer: []const taxon
         const HoleCtx = struct {
             alloc: std.mem.Allocator,
             holes: []const []const taxonomy_mod.Point3,
+            hole_boxes: []const spatial_holes_mod.Bounds,
             current: usize,
             orig: taxonomy_mod.Point3,
             bu: taxonomy_mod.Vec3,
@@ -688,6 +689,7 @@ pub fn checkExtrudeHoleSeparation(alloc: std.mem.Allocator, outer: []const taxon
             var hctx: HoleCtx = .{
                 .alloc = alloc,
                 .holes = holes,
+                .hole_boxes = hole_boxes,
                 .current = h,
                 .orig = origin,
                 .bu = u,
@@ -702,6 +704,7 @@ pub fn checkExtrudeHoleSeparation(alloc: std.mem.Allocator, outer: []const taxon
                 fn visit(c: *HoleCtx, other_u32: u32) bool {
                     const other: usize = other_u32;
                     if (other <= c.current) return true;
+                    if (!c.hole_boxes[c.current].overlaps(c.hole_boxes[other], c.ptol)) return true;
                     checkRings(c.alloc, c.holes[c.current], c.holes[other], c.orig, c.bu, c.bv, c.ptol, c.tol, c.sw, c.n, c.cmp) catch |err| {
                         c.err = err;
                         return false;
