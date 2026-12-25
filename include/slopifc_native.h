@@ -339,6 +339,8 @@ void slopifc_native_edit_release(SlopIfcEditModel *);
 uint32_t slopifc_native_edit_is_closed(const SlopIfcEditModel *);
 SlopIfcEditStatus slopifc_native_edit_get_revision(SlopIfcEditModel *, uint64_t *, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_get_state(SlopIfcEditModel *, SlopIfcEditResult **, SlopIfcEditError **);
+/* O(1) state counters without computing history_bytes or allocating a result. */
+SlopIfcEditStatus slopifc_native_edit_read_state(SlopIfcEditModel *, SlopIfcEditState *, uint32_t capacity, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_get_change_summary(SlopIfcEditModel *, SlopIfcEditResult **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_commit(SlopIfcEditModel *, const SlopIfcAttributeEdit *, uint64_t, const SlopIfcEditOptions *, SlopIfcEditResult **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_undo(SlopIfcEditModel *, const SlopIfcEditOptions *, SlopIfcEditResult **, SlopIfcEditError **);

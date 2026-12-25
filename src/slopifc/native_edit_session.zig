@@ -6,6 +6,8 @@ const edit = @import("edit/overlay.zig");
 const writer = @import("edit/writer.zig");
 const read = @import("edit/reader.zig");
 const semantic = @import("semantic/queries.zig");
+const property_table = @import("semantic/property_table.zig");
+const table_values = @import("semantic/table_values.zig");
 const Schema = @import("schema/metadata.zig").Schema;
 pub const pins = @import("edit/pin.zig");
 const compare = @import("native_edit_compare.zig");
@@ -360,9 +362,12 @@ pub const Owner = struct {
     last_change: ?*Result = null,
     /// The row `dirty` last found changed; only a place to look first.
     changed_row: ?u32 = null,
+    /// Cached result of `dirty()` for the current revision and save baseline.
+    dirty_cache: ?DirtyCache = null,
     reader: read.Reader = undefined,
     overlay_source: @import("semantic/reader.zig").OverlaySource = undefined,
     prepared_semantics: ?semantic.Context = null,
+    property_index: ?property_table.Index = null,
     source_digest: ?[32]u8 = null,
     digest_mutex: std.Io.Mutex = .init,
     /// The opened store's immutable table, shared by its revision views and
@@ -600,6 +605,7 @@ pub const Owner = struct {
         point.states.deinit(self.budget.allocator());
     }
     pub fn commitSavePoint(self: *Owner, point: SavePoint) void {
+        self.dirty_cache = null;
         self.overlay.commitSavePoint(point.states);
         if (self.points.startAcknowledgement(self.stampLocked(), point.generation)) self.points.captureSaved(self.pinHost());
     }
@@ -633,9 +639,21 @@ pub const Owner = struct {
         return &self.prepared_semantics.?;
     }
 
+    /// Reusable product -> property-set assignment index for the committed
+    /// revision, invalidated on any revision or storage change. Hold lock.
+    pub fn propertyIndex(self: *Owner, source: @import("semantic/reader.zig").Source, poll: table_values.Poll) property_table.Error!*const property_table.Index {
+        if (self.property_index == null) {
+            self.property_index = try property_table.Index.build(a, self.schema, source, .{}, poll);
+        }
+        return &self.property_index.?;
+    }
+
     fn invalidateReads(self: *Owner) void {
+        self.dirty_cache = null;
         if (self.prepared_semantics) |*prepared| prepared.deinit();
         self.prepared_semantics = null;
+        if (self.property_index) |*idx| idx.deinit();
+        self.property_index = null;
     }
 
     /// The current stamp, read under the owner lock so it never pairs a
@@ -759,6 +777,16 @@ pub const Owner = struct {
             .owner_generation = self.generation,
         };
     }
+    const DirtyCache = struct {
+        revision: u64,
+        storage_generation: u64,
+        saved_revision: u64,
+        head: ?usize,
+        save_head: ?usize,
+        unsaved_baseline: bool,
+        value: bool,
+    };
+
     /// Content dirtiness against the acknowledged baseline: the header,
     /// touched base rows, ordinary appends (whose slots follow any bulk
     /// batches), constructed batches whose liveness differs from the saved
@@ -766,6 +794,29 @@ pub const Owner = struct {
     pub fn dirty(self: *Owner) bool {
         const o = &self.overlay;
         if (!o.dirty()) return false;
+        const head = o.head();
+        if (self.dirty_cache) |cached| {
+            if (cached.revision == o.revision and cached.storage_generation == o.storage_generation and
+                cached.saved_revision == o.saved_revision and cached.head == head and
+                cached.save_head == o.save_head and cached.unsaved_baseline == o.unsaved_baseline)
+            {
+                return cached.value;
+            }
+        }
+        const value = self.computeDirty();
+        self.dirty_cache = .{
+            .revision = o.revision,
+            .storage_generation = o.storage_generation,
+            .saved_revision = o.saved_revision,
+            .head = head,
+            .save_head = o.save_head,
+            .unsaved_baseline = o.unsaved_baseline,
+            .value = value,
+        };
+        return value;
+    }
+    fn computeDirty(self: *Owner) bool {
+        const o = &self.overlay;
         const base_model = self.base();
         if (o.headerChanged(base_model, o.saved_header)) return true;
         // After a save most touched rows match it, so try the row that last

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Core performance: add runtime x86_64 CPUID SHA-NI dispatch in baseline libraries, batch `removeProducts` member-list rewrites once per relationship, make `.NET` `EntityAt`/`Count` and Python `len(model)` O(1) via `slopifc_native_edit_read_state`, index `ReplaceProductGeometry` holder lookups across base and bulk rows, cache product property-set assignment indexes for `psets([id])`, and keep `addPropertySet`/`addQuantitySet` GUID and occurrence-name checks O(1) (#268, #271, #254, #237, #137, #129).
+
 - Alignment sweeps preserve sharp bends near the start at map coordinates, accept 6-decimal cant lift/direction tolerances, interpolate roll and lift linearly across continuous `IfcLine` cant transitions, and accept nonzero constant terms in `IfcPolynomialCurve` vertical grades (#114, #115, #153, #264).
 - Tapered extrusions evaluate exact `f64` operands in CSG Booleans at any product offset and compact short stored sides within declared context precision; thin circular hollow profiles match inner/outer chord counts at coarse curve quality (#113, #117, #147).
 - Slanted extrusions with near-collinear corners and wavy profiles above 256 points (up to 4096 vertices with stack-256 fast paths) render cleanly, off-origin mapped parts retain shared instancing via localized masters, and distant faceted-brep/surface-model openings are culled before allocation without tripping per-product resource limits (#116, #205, #240, #258).

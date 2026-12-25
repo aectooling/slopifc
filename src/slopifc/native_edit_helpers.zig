@@ -755,13 +755,13 @@ fn addSet(model: *Owner, request: AddPropertySet, props: []const properties.Prop
     }
     const pool = try Pool.init(32, if (request.flags & flag_random_bytes != 0) try request.random_bytes.slice() else null, true);
     defer pool.deinit();
+    try prepareIndex(model, settings.cancellation);
     const old = model.cursor();
     const result = try mutationResult(0);
     errdefer result.release();
     const extra = try attachExtra(result);
     try beginOverlay(model);
     errdefer model.overlay.abort();
-    // Adding a set needs no reference index: its checks scan the relationships.
     var batch = try properties.Batch.initWithoutPreparingIndex(&model.overlay, model.base(), pool.bytes);
     defer batch.deinit();
     var failure: requests.Failure = .{};

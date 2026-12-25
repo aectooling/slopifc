@@ -845,6 +845,20 @@ fn inspectAbi(owner: ?*Owner, query: Query, out: ?*?*Result, err_out: ?*?*Error)
 pub export fn slopifc_native_edit_get_state(owner: ?*Owner, out: ?*?*Result, err_out: ?*?*Error) Status {
     return inspectAbi(owner, .state, out, err_out);
 }
+/// O(1) counter read without allocating a result or walking live entries for
+/// `history_bytes`. Safe on open, frozen, and closed models.
+pub export fn slopifc_native_edit_read_state(owner: ?*Owner, out: ?*session.State, capacity: u32, err_out: ?*?*Error) Status {
+    reset(err_out);
+    const target = out orelse return fail(err_out, error.InvalidArgument, .{});
+    if (capacity < @sizeOf(session.State)) return fail(err_out, error.InvalidArgument, .{});
+    const model = owner orelse return fail(err_out, error.InvalidArgument, .{});
+    model.retain();
+    defer model.release();
+    model.lock();
+    defer model.unlock();
+    target.* = model.state();
+    return .ok;
+}
 pub export fn slopifc_native_edit_get_change_summary(owner: ?*Owner, out: ?*?*Result, err_out: ?*?*Error) Status {
     return inspectAbi(owner, .summary, out, err_out);
 }

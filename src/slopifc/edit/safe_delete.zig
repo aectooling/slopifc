@@ -148,7 +148,7 @@ pub fn removeProducts(o: *edit.EditOverlay, base: edit.Base, ids: []const u64, o
         slot.value_ptr.* = .empty;
     }
     if (options.relationships) try work.gatherRelationshipHolders(&holders);
-    for (ids) |id| try work.removeEntity(id, options, &owned, holders.get(id).?.items);
+    try work.removeEntities(ids, options, &owned, &holders);
     try work.resolveDependents(options, &owned);
     try work.cascade(&owned);
     if (options.report_retained) for (owned.candidates.items) |row| {
@@ -664,28 +664,58 @@ const Work = struct {
         while (lists.next()) |rows| wasm_sort.sortUnstable(u64, rows.items, {}, std.sort.asc(u64));
     }
 
-    fn removeEntity(self: *Work, id: u64, options: ProductOptions, owned: *Owned, holders: []const u64) !void {
-        const row = try props.rowFor(self.o, self.base, id);
-        const entry = self.o.stagedState(self.base, row).record;
-        if (options.placement) try self.addAttribute(owned, entry, "ObjectPlacement", .placement);
-        if (options.representation) try self.addAttribute(owned, entry, "Representation", .representation);
-        if (self.isA(entry.type_id, "IFCPRODUCT")) {
-            try self.requireProductOwner(owned, entry, id, "Representation", "IFCPRODUCTDEFINITIONSHAPE", "ShapeOfProduct");
-            if (self.base.schema == .ifc2x3)
-                try self.requireProductOwner(owned, entry, id, "ObjectPlacement", "IFCOBJECTPLACEMENT", "PlacesObject");
+    const RemovedMember = struct { id: u64, type_id: u16 };
+    const RelationshipBatch = struct {
+        row: u32,
+        members: std.ArrayList(RemovedMember) = .empty,
+    };
+
+    fn removeEntities(self: *Work, ids: []const u64, options: ProductOptions, owned: *Owned, holders: *const RelationshipHolders) !void {
+        if (ids.len == 0) return;
+        var rel_batches: Map(u32, usize) = .empty;
+        var rel_list: std.ArrayList(RelationshipBatch) = .empty;
+        var rows_to_delete: std.ArrayList(u32) = .empty;
+        try rows_to_delete.ensureTotalCapacity(self.a(), ids.len);
+        for (ids) |id| {
+            const row = try props.rowFor(self.o, self.base, id);
+            const entry = self.o.stagedState(self.base, row).record;
+            if (options.placement) try self.addAttribute(owned, entry, "ObjectPlacement", .placement);
+            if (options.representation) try self.addAttribute(owned, entry, "Representation", .representation);
+            if (self.isA(entry.type_id, "IFCPRODUCT")) {
+                try self.requireProductOwner(owned, entry, id, "Representation", "IFCPRODUCTDEFINITIONSHAPE", "ShapeOfProduct");
+                if (self.base.schema == .ifc2x3)
+                    try self.requireProductOwner(owned, entry, id, "ObjectPlacement", "IFCOBJECTPLACEMENT", "PlacesObject");
+            }
+            if (options.relationships) for (holders.get(id).?.items) |holder| {
+                if (holder == id) continue;
+                const rel = (try checks.rowForId(self.o, self.base, holder)) orelse continue;
+                const record = self.o.stagedState(self.base, rel).record;
+                if (!self.isA(record.type_id, "IFCRELATIONSHIP")) continue;
+                const slot = try rel_batches.getOrPut(self.a(), rel);
+                if (!slot.found_existing) {
+                    slot.value_ptr.* = rel_list.items.len;
+                    try rel_list.append(self.a(), .{ .row = rel });
+                }
+                try rel_list.items[slot.value_ptr.*].members.append(self.a(), .{ .id = id, .type_id = entry.type_id });
+            };
+            rows_to_delete.appendAssumeCapacity(row);
         }
-        if (options.relationships) for (holders) |holder| {
-            if (holder == id) continue;
-            const rel = (try checks.rowForId(self.o, self.base, holder)) orelse continue;
-            const record = self.o.stagedState(self.base, rel).record;
-            if (!self.isA(record.type_id, "IFCRELATIONSHIP")) continue;
-            const change = try self.detach(rel, id, entry.type_id);
-            if (change == .removed and self.isA(record.type_id, "IFCRELFILLSELEMENT") and
-                self.referencesAttribute(record, "RelatingOpeningElement", id))
-            {
-                if (self.attributeRef(record, "RelatedBuildingElement")) |filling| {
-                    if (!(try self.seen_fillings.getOrPut(self.a(), filling)).found_existing)
-                        try self.fillings.append(self.a(), filling);
+        // Rewrite each affected relationship at most once for the whole batch.
+        for (rel_list.items) |*batch| {
+            const rel = batch.row;
+            const state = self.o.stagedState(self.base, rel);
+            if (state != .record) continue;
+            const record = state.record;
+            const change = try self.detachMany(rel, batch.members.items);
+            if (change == .removed and self.isA(record.type_id, "IFCRELFILLSELEMENT")) {
+                if (self.attributeRef(record, "RelatingOpeningElement")) |opening| {
+                    const matched = for (batch.members.items) |member| {
+                        if (member.id == opening) break true;
+                    } else false;
+                    if (matched) if (self.attributeRef(record, "RelatedBuildingElement")) |filling| {
+                        if (!(try self.seen_fillings.getOrPut(self.a(), filling)).found_existing)
+                            try self.fillings.append(self.a(), filling);
+                    };
                 }
             }
             if (change == .removed and options.property_sets and self.isA(record.type_id, "IFCRELDEFINESBYPROPERTIES"))
@@ -704,8 +734,8 @@ const Work = struct {
                     }
                 }
             }
-        };
-        try self.delete(row);
+        }
+        for (rows_to_delete.items) |row| try self.delete(row);
     }
 
     fn requireProductOwner(self: *Work, owned: *Owned, entry: edit.Entry, product: u64, attribute_name: []const u8, target: []const u8, inverse: []const u8) !void {
@@ -730,6 +760,20 @@ const Work = struct {
         }
     }
 
+    fn noteDependentsSet(self: *Work, row: u32, entry: edit.Entry, only: *const IdSet) !void {
+        if (only.count() == 0) return;
+        for (&required_relations) |*rule| {
+            if ((rule.ifc2x3_only and self.base.schema != .ifc2x3) or !self.isA(entry.type_id, rule.name)) continue;
+            const col = self.base.schema.attrIndex(entry.type_id, rule.attribute) orelse continue;
+            const raw = edit.EditOverlay.attr(self.o.bytes(self.base, entry), col) orelse continue;
+            var refs = Scanner.initFragment(raw);
+            while (refs.next()) |id| {
+                if (only.contains(id))
+                    try self.dependents.append(self.a(), .{ .id = id, .relationship = self.o.idAt(self.base, row), .rule = rule });
+            }
+        }
+    }
+
     fn resolveDependents(self: *Work, options: ProductOptions, owned: *Owned) !void {
         var missing: std.ArrayList(checks.RequiredInverse) = .empty;
         var dependent_cursor: usize = 0;
@@ -743,12 +787,18 @@ const Work = struct {
             for (self.fillings.items[filling_cursor..filling_end]) |filling|
                 try holders.put(self.a(), filling, .empty);
             try self.gatherRelationshipHolders(&holders);
+            var batch_fillings: Ids = .empty;
+            var seen_batch: IdSet = .empty;
             while (filling_cursor < filling_end) : (filling_cursor += 1) {
                 const id = self.fillings.items[filling_cursor];
                 const row = (try checks.rowForId(self.o, self.base, id)) orelse continue;
-                if (self.isA(self.o.stagedState(self.base, row).record.type_id, "IFCELEMENT"))
-                    try self.removeEntity(id, options, owned, holders.get(id).?.items);
+                if (self.isA(self.o.stagedState(self.base, row).record.type_id, "IFCELEMENT") and !(try seen_batch.getOrPut(self.a(), id)).found_existing)
+                    try batch_fillings.append(self.a(), id);
             }
+            if (batch_fillings.items.len != 0)
+                try self.removeEntities(batch_fillings.items, options, owned, &holders);
+            var batch_dependents: Ids = .empty;
+            seen_batch.clearRetainingCapacity();
             while (dependent_cursor < dependent_end) : (dependent_cursor += 1) {
                 const item = self.dependents.items[dependent_cursor];
                 const row = (try checks.rowForId(self.o, self.base, item.id)) orelse continue;
@@ -760,12 +810,15 @@ const Work = struct {
                     if (self.isA(rel.type_id, item.rule.name) and self.referencesAttribute(rel, item.rule.attribute, item.id)) break;
                 } else {
                     if (options.cascade_dependents) {
-                        try self.removeEntity(item.id, options, owned, relations);
+                        if (!(try seen_batch.getOrPut(self.a(), item.id)).found_existing)
+                            try batch_dependents.append(self.a(), item.id);
                     } else {
                         try missing.append(self.a(), .{ .entity = item.id, .former_holder = item.relationship, .attribute_name = item.rule.inverse });
                     }
                 }
             }
+            if (batch_dependents.items.len != 0)
+                try self.removeEntities(batch_dependents.items, options, owned, &holders);
         }
         try self.checkMissingInverses(missing.items);
     }
@@ -884,13 +937,38 @@ const Work = struct {
         }
     }
 
+    const DetachResult = enum { none, updated, removed };
+
     /// A required scalar endpoint makes the relation indivisible. A list can
     /// survive only if the remaining count satisfies the EXPRESS lower bound.
-    fn detach(self: *Work, row: u32, id: u64, member_type: u16) !enum { none, updated, removed } {
+    fn detach(self: *Work, row: u32, id: u64, member_type: u16) !DetachResult {
+        return self.detachMany(row, &.{.{ .id = id, .type_id = member_type }});
+    }
+
+    /// Batched version of `detach`: removes all `members` from relationship
+    /// `row` in a single pass so each member list is parsed and rewritten once.
+    fn detachMany(self: *Work, row: u32, members: []const RemovedMember) !DetachResult {
+        if (members.len == 0) return .none;
         const entry = self.o.stagedState(self.base, row).record;
         const schema = self.base.schema;
         const table = schema.validationTable();
+        const Lookup = struct {
+            single: ?RemovedMember = null,
+            map: Map(u64, u16) = .empty,
+            fn get(lookup: *const @This(), target: u64) ?u16 {
+                if (lookup.single) |one| return if (one.id == target) one.type_id else null;
+                return lookup.map.get(target);
+            }
+        };
+        var lookup: Lookup = .{};
+        if (members.len == 1) {
+            lookup.single = members[0];
+        } else {
+            try lookup.map.ensureTotalCapacity(self.a(), @intCast(members.len));
+            for (members) |member| lookup.map.putAssumeCapacity(member.id, member.type_id);
+        }
         var edits: std.ArrayList(struct { col: u16, value: Value }) = .empty;
+        var detached_ids: IdSet = .empty;
         var attrs = AttrIterator.init(self.o.bytes(self.base, entry));
         var col: u16 = 0;
         while (attrs.next()) |raw| : (col += 1) {
@@ -898,7 +976,9 @@ const Work = struct {
             if (col < 4) continue;
             const value = lazy.scan(raw) orelse continue;
             const desc = table.node(schema.validationTypeAt(entry.type_id, col));
-            if (value.kind == .ref and value.ref == id and admits(schema, desc, member_type)) {
+            if (value.kind == .ref) {
+                const member_type = lookup.get(value.ref) orelse continue;
+                if (!admits(schema, desc, member_type)) continue;
                 const name = schema.attributeNameAt(entry.type_id, col) orelse continue;
                 const endpoint = std.ascii.startsWithIgnoreCase(name, "Related") or std.ascii.startsWithIgnoreCase(name, "Relating");
                 if (endpoint or !schema.attributeOptionalAt(entry.type_id, col)) {
@@ -907,22 +987,69 @@ const Work = struct {
                     return .removed;
                 }
                 try edits.append(self.a(), .{ .col = col, .value = .omitted });
+                try detached_ids.put(self.a(), value.ref, {});
             } else if (value.kind == .typed and std.ascii.eqlIgnoreCase(value.payload, "IFCPROPERTYSETDEFINITIONSET") and
-                self.isA(entry.type_id, "IFCRELDEFINESBYPROPERTIES") and col == 5 and self.isA(member_type, "IFCPROPERTYSETDEFINITION") and hasReference(value, id))
+                self.isA(entry.type_id, "IFCRELDEFINESBYPROPERTIES") and col == 5)
             {
-                const kept = try self.otherDefinitions(value, id);
+                const any_def = for (members) |member| {
+                    if (self.isA(member.type_id, "IFCPROPERTYSETDEFINITION")) break true;
+                } else false;
+                if (!any_def) continue;
+                const child = value.child(0) orelse return error.InvalidPropertyGraph;
+                const ids = try self.refList(child);
+                var len: usize = 0;
+                var removed_any = false;
+                for (ids) |id| {
+                    if (lookup.get(id)) |member_type| {
+                        if (self.isA(member_type, "IFCPROPERTYSETDEFINITION")) {
+                            removed_any = true;
+                            try detached_ids.put(self.a(), id, {});
+                            continue;
+                        }
+                    }
+                    ids[len] = id;
+                    len += 1;
+                }
+                if (!removed_any) continue;
+                const kept = ids[0..len];
                 if (kept.len == 0) {
                     try self.delete(row);
                     return .removed;
                 }
                 try edits.append(self.a(), .{ .col = col, .value = try self.definitionValue(kept) });
-            } else if (value.kind == .list and (desc.kind == .list or desc.kind == .set or desc.kind == .bag) and
-                admits(schema, table.node(desc.target), member_type) and hasReference(value, id))
-            {
-                const kept = self.without(value, id) catch |err| switch (err) {
+            } else if (value.kind == .list and (desc.kind == .list or desc.kind == .set or desc.kind == .bag)) {
+                const elem_desc = table.node(desc.target);
+                var any_admitted = false;
+                var last_type: ?u16 = null;
+                for (members) |member| {
+                    if (last_type == member.type_id) continue;
+                    last_type = member.type_id;
+                    if (admits(schema, elem_desc, member.type_id)) {
+                        any_admitted = true;
+                        break;
+                    }
+                }
+                if (!any_admitted) continue;
+                if (members.len == 1 and !hasReference(value, members[0].id)) continue;
+                const ids = self.refList(value) catch |err| switch (err) {
                     error.MalformedToken => continue, // Raw delete will diagnose this holder if it survives.
                     else => return err,
                 };
+                var len: usize = 0;
+                var removed_any = false;
+                for (ids) |id| {
+                    if (lookup.get(id)) |member_type| {
+                        if (admits(schema, elem_desc, member_type)) {
+                            removed_any = true;
+                            try detached_ids.put(self.a(), id, {});
+                            continue;
+                        }
+                    }
+                    ids[len] = id;
+                    len += 1;
+                }
+                if (!removed_any) continue;
+                const kept = ids[0..len];
                 if (kept.len == 0 or !meetsAggregateMinimum(desc, kept.len)) {
                     try self.noteDependents(row, entry, null);
                     try self.delete(row);
@@ -931,7 +1058,7 @@ const Work = struct {
                 try edits.append(self.a(), .{ .col = col, .value = try self.refValue(kept) });
             }
         }
-        if (edits.items.len != 0) try self.noteDependents(row, entry, id);
+        if (edits.items.len != 0) try self.noteDependentsSet(row, entry, &detached_ids);
         for (edits.items) |change| try self.set(row, change.col, change.value);
         return if (edits.items.len == 0) .none else .updated;
     }

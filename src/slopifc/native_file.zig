@@ -22,6 +22,8 @@ const IfcFile = @import("parser/ifc_file.zig").IfcFile;
 const Schema = @import("schema/metadata.zig").Schema;
 const relations = @import("semantic/relation_index.zig");
 const semantic = @import("semantic/reader.zig");
+const property_table = @import("semantic/property_table.zig");
+const table_values = @import("semantic/table_values.zig");
 const RecordStore = record_store.RecordStore;
 const Tokenizer = step_tokenizer.Tokenizer;
 
@@ -69,6 +71,7 @@ pub const NativeFile = struct {
     mutex: std.Io.Mutex = .init,
     guids: std.atomic.Value(?*Guids) = .init(null),
     projection: std.atomic.Value(?*IfcFile) = .init(null),
+    property_index: std.atomic.Value(?*property_table.Index) = .init(null),
     text: DecodedText,
     /// Chains of `Marks`, by the source page a list starts on.
     long_lists: []std.atomic.Value(?*Marks),
@@ -159,6 +162,10 @@ pub const NativeFile = struct {
             allocator.destroy(file);
         }
         if (self.guids.load(.acquire)) |guids| guids.destroy(allocator);
+        if (self.property_index.load(.acquire)) |idx| {
+            idx.deinit();
+            allocator.destroy(idx);
+        }
         self.text.deinit(allocator);
         for (self.long_lists) |*chain| {
             var next = chain.load(.acquire);
@@ -396,6 +403,19 @@ pub const NativeFile = struct {
     /// has been checked: `damage` lists the records that cannot be read.
     pub fn geometry(self: *NativeFile) Error!*IfcFile {
         return self.once(IfcFile, &self.projection, buildProjection);
+    }
+
+    /// Reusable product -> property-set assignment index, built lazily once.
+    pub fn propertyIndex(self: *NativeFile, poll: table_values.Poll) property_table.Error!*const property_table.Index {
+        if (self.property_index.load(.acquire)) |ready| return ready;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.property_index.load(.monotonic)) |ready| return ready;
+        const built = try self.allocator.create(property_table.Index);
+        errdefer self.allocator.destroy(built);
+        built.* = try property_table.Index.build(self.allocator, self.schema.?, self.records(), .{}, poll);
+        self.property_index.store(built, .release);
+        return built;
     }
 
     fn once(self: *NativeFile, comptime T: type, slot: *std.atomic.Value(?*T), comptime build: fn (*NativeFile) Error!*T) Error!*T {

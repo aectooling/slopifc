@@ -16,6 +16,7 @@ pub const semantic = root.semantic;
 pub const serializers = root.serializers;
 pub const validator = root.validator;
 pub const version = root.version;
+pub const sha256 = @import("sha256.zig");
 
 pub const native_edit = struct {
     pub const abi = @import("native_edit_abi.zig");

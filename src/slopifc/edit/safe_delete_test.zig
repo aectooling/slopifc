@@ -176,3 +176,72 @@ test "safe purge reaches a fixed point, keeps semantic roots and honors type fil
     try t.expectEqual(actual.revision, fixed.revision);
     try validateSave(base, &o, graph);
 }
+
+test "removeProducts batches relationship list rewrites once per relationship (#271)" {
+    // 1,000 plates in one IfcRelAssignsToGroup; remove 250 in one call.
+    // The group relationship must be rewritten once, not 250 times.
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(a);
+    try doc.appendSlice(a,
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');
+        \\FILE_NAME('batch.ifc','2026-01-01T00:00:00',(''),(''),'','','');
+        \\FILE_SCHEMA(('IFC4'));
+        \\ENDSEC;
+        \\DATA;
+        \\#1=IFCGROUP('0000000000000000000001',$,'Skin',$,$);
+        \\
+    );
+    const total: usize = 1000;
+    const removed_count: usize = 250;
+    var buf: [128]u8 = undefined;
+    for (0..total) |i| {
+        const id = 10 + i;
+        const line = try std.fmt.bufPrint(&buf, "#{d}=IFCPLATE('{d:0>22}',$,'Pane {d}',$,$,$,$,$,$);\n", .{ id, id, i });
+        try doc.appendSlice(a, line);
+    }
+    try doc.appendSlice(a, "#2=IFCRELASSIGNSTOGROUP('0000000000000000000002',$,$,$,(");
+    for (0..total) |i| {
+        if (i != 0) try doc.append(a, ',');
+        const piece = try std.fmt.bufPrint(&buf, "#{d}", .{10 + i});
+        try doc.appendSlice(a, piece);
+    }
+    try doc.appendSlice(a, "),$,#1);\nENDSEC;\nEND-ISO-10303-21;\n");
+
+    var store = try fixtureStore(doc.items);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = schema };
+    var o = edit.EditOverlay.init(a, @intCast(store.count()));
+    defer o.deinit();
+    try o.prepareReferenceIndex(base, std.math.maxInt(u64));
+
+    var to_remove: [removed_count]u64 = undefined;
+    for (&to_remove, 0..) |*id, i| id.* = 10 + i;
+
+    const used_before = o.arena.usedBytes();
+    const res = try safe.removeProducts(&o, base, &to_remove, .{}, a);
+    defer res.deinit(a);
+    const used_after = o.arena.usedBytes();
+
+    try t.expectEqual(removed_count, res.removed_ids.len);
+    try t.expectEqualSlices(u64, &.{2}, res.updated_ids);
+    // The group relationship (#2) must appear only once in the committed transaction log,
+    // and arena growth must reflect ~1 rewritten list (~5 KB), not 250 copies (~1.2 MB).
+    const txn = o.history.items[o.history.items.len - 1];
+    var rel_changes: usize = 0;
+    for (txn.changes.items) |change| {
+        if (change.entity == 2) rel_changes += 1;
+    }
+    try t.expectEqual(@as(usize, 1), rel_changes);
+    try t.expect(used_after - used_before < 32 * 1024);
+
+    // Remaining list has exactly the 750 kept plates in original order.
+    const rel_body = try props.record(&o, base, 2);
+    const members_raw = edit.EditOverlay.attr(rel_body, 4).?;
+    const kept = try props.references(a, members_raw);
+    defer a.free(kept);
+    try t.expectEqual(total - removed_count, kept.len);
+    for (kept, 0..) |id, i| try t.expectEqual(@as(u64, 10 + removed_count + i), id);
+    try validateSave(base, &o, doc.items);
+}

@@ -938,11 +938,7 @@ fn helperRequest(model: *Model, operation: u32, decoded: values.Value, entropy_r
     var scratch: std.heap.ArenaAllocator = .init(mem.abi_allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
-    // Adding a set needs no reference index: its checks scan the relationships.
-    var batch = if (operation == 0 or operation == 4)
-        try properties.Batch.initWithoutPreparingIndex(model.overlay.?, model.editBase(), input[0].binary.data)
-    else
-        try properties.Batch.init(model.overlay.?, model.editBase(), input[0].binary.data);
+    var batch = try properties.Batch.init(model.overlay.?, model.editBase(), input[0].binary.data);
     defer batch.deinit();
     batch.collect_results = output != null;
     var routes: ?requests.Routes = if (output) |rows| .{ .rows = rows } else null;

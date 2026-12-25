@@ -154,7 +154,14 @@ internal static unsafe class EditReads
         EditNative.Check(status, error);
         return Encoding.UTF8.GetString(owned.Bytes());
     }
-    internal static EditState NativeState(EditModelHandle handle) => StateView(handle).State;
+    internal static unsafe EditState NativeState(EditModelHandle handle)
+    {
+        using var lease = handle.Lease();
+        EditState state;
+        var status = EditNative.ReadState(handle, &state, (uint)sizeof(EditState), out var error);
+        EditNative.Check(status, error);
+        return state;
+    }
     private static EditResultView StateView(EditModelHandle handle)
     {
         using var lease = handle.Lease();

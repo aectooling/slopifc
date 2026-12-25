@@ -586,6 +586,7 @@ SIGNATURES = (
     ("slopifc_native_edit_is_closed", _u32, [_ptr]),
     ("slopifc_native_edit_get_revision", _S, [_ptr, P(_u64), PP]),
     ("slopifc_native_edit_get_state", _S, [_ptr, PP, PP]),
+    ("slopifc_native_edit_read_state", _S, [_ptr, P(State), _u32, PP]),
     ("slopifc_native_edit_get_change_summary", _S, [_ptr, PP, PP]),
     ("slopifc_native_edit_commit", _S, [_ptr, P(AttributeEdit), _u64, P(Options), PP, PP]),
     ("slopifc_native_edit_undo", _S, [_ptr, P(Options), PP, PP]),

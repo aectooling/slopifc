@@ -57,9 +57,11 @@ const BulkIndex = struct {
 
 const BulkDelta = struct {
     edges: ?[]BulkEdge = null,
+    intra_edges: ?[]BulkEdge = null,
 
     fn deinit(self: *BulkDelta, a: std.mem.Allocator) void {
         if (self.edges) |edges| a.free(edges);
+        if (self.intra_edges) |edges| a.free(edges);
         self.* = .{};
     }
 };
@@ -241,6 +243,9 @@ pub const Index = struct {
         const prop_abs_tid = base.schema.entityIndex("IFCPROPERTYABSTRACTION");
         const prop_tid = base.schema.entityIndex("IFCPROPERTY");
         const qty_tid = base.schema.entityIndex("IFCPHYSICALQUANTITY");
+        const prod_rep_tid = base.schema.entityIndex("IFCPRODUCTREPRESENTATION");
+        const rep_tid = base.schema.entityIndex("IFCREPRESENTATION");
+        const rep_ctx_tid = base.schema.entityIndex("IFCREPRESENTATIONCONTEXT");
         const owner_tid = base.schema.entityIndex("IFCOWNERHISTORY");
         for (kinds, 0..) |*kind, t| {
             const id: u16 = @intCast(t);
@@ -248,7 +253,10 @@ pub const Index = struct {
             const covered_t = root or
                 (if (prop_abs_tid) |r| base.schema.isA(id, r) else false) or
                 (if (prop_tid) |r| base.schema.isA(id, r) else false) or
-                (if (qty_tid) |r| base.schema.isA(id, r) else false);
+                (if (qty_tid) |r| base.schema.isA(id, r) else false) or
+                (if (prod_rep_tid) |r| base.schema.isA(id, r) else false) or
+                (if (rep_tid) |r| base.schema.isA(id, r) else false) or
+                (if (rep_ctx_tid) |r| base.schema.isA(id, r) else false);
             const owner_t = if (owner_tid) |r| base.schema.isA(id, r) else false;
             kind.* = @as(u8, @intFromBool(covered_t)) | (@as(u8, @intFromBool(root)) << 1) | (@as(u8, @intFromBool(owner_t)) << 2);
         }
@@ -478,6 +486,12 @@ pub const Index = struct {
         return delta.edges.?;
     }
 
+    pub fn bulkIntraEdges(self: *Index, o: *edit.EditOverlay, batch: edit.bulk.Batch, i: usize) ![]const BulkEdge {
+        const delta = try self.bulkDelta(i);
+        if (delta.intra_edges == null) delta.intra_edges = try scanBulkIntraEdges(self.allocator, o, batch, &self.info.scanned_bodies);
+        return delta.intra_edges.?;
+    }
+
     fn syncBulk(self: *Index, o: *edit.EditOverlay, base: edit.Base) !void {
         const index = &self.bulk_index;
         if (index.next == o.bulk_batches.items.len) return;
@@ -530,13 +544,18 @@ pub const Index = struct {
             self.filter[bit / 32] |= @as(u32, 1) << @intCast(bit % 32);
         }
     }
-    pub fn mayHaveGuid(self: *const Index, id: [22]u8) bool {
+    /// Probes only the immutable base GUID filter (never polluted by delta/staged rows).
+    pub fn mayHaveBaseGuid(self: *const Index, id: [22]u8) bool {
         const hash = guidHash(id);
         for ([_]u64{ hash, std.math.rotl(u64, hash, 21), std.math.rotl(u64, hash, 42) }) |h| {
             const bit: usize = @intCast(h & (@as(u64, self.filter.len) * 32 - 1));
             if (self.filter[bit / 32] & (@as(u32, 1) << @intCast(bit % 32)) == 0) return false;
         }
         return true;
+    }
+    /// True if `id` may exist in the base store or currently exists in staged/overlay rows.
+    pub fn mayHaveGuid(self: *const Index, id: [22]u8) bool {
+        return self.mayHaveBaseGuid(id) or self.stagedGuidCount(id) != 0;
     }
     fn unlink(self: *Index, row: u32) void {
         var cursor = self.rows.get(row) orelse return;
@@ -588,7 +607,6 @@ pub const Index = struct {
             if (!indexed) continue;
             self.info.scanned_bodies += 1;
             if (globalId(base, state.record, o.bytes(base, state.record))) |id| {
-                self.addGuid(id);
                 self.guid_rows.putAssumeCapacity(row, id);
                 const held = self.guid_counts.getOrPutAssumeCapacity(id);
                 held.value_ptr.* = if (held.found_existing) held.value_ptr.* + 1 else 1;
@@ -628,6 +646,7 @@ pub const Index = struct {
         result.delta_bytes += self.bulk_index.bytes() + self.bulk_deltas.capacity * @sizeOf(BulkDelta);
         for (self.bulk_deltas.items) |delta| {
             if (delta.edges) |edges| result.delta_bytes += edges.len * @sizeOf(BulkEdge);
+            if (delta.intra_edges) |edges| result.delta_bytes += edges.len * @sizeOf(BulkEdge);
         }
         return result;
     }
@@ -720,17 +739,17 @@ pub const Index = struct {
         defer rows.deinit(a);
         try self.appendIndexedRows(o, base, target, a, &rows);
         if (include_bulk) {
-            // Cross-range edges omit local topology. Only the target's own
-            // batch can contain an unindexed original reference. Overrides
-            // and staged changes already came from appendIndexedRows.
-            for (o.bulk_batches.items) |batch| {
+            // Cross-range edges omit local topology. Index the target's own
+            // batch lazily once so repeated queries (e.g. ReplaceProductGeometry)
+            // answer in O(log batch_size) instead of scanning the batch each time.
+            for (o.bulk_batches.items, 0..) |batch, i| {
                 if (!batch.live or target < batch.ids.first or target - batch.ids.first >= batch.ids.count) continue;
-                for (0..batch.ids.count) |offset| {
-                    const row = batch.first_row + @as(u32, @intCast(offset));
-                    const state = o.stagedState(base, row);
-                    if (!allows(permitted, state) or !o.isBulkOriginal(row, state)) continue;
-                    self.info.scanned_bodies += 1;
-                    if (scan.contains(o.bytes(base, state.record), target)) try rows.append(a, row);
+                const intra = try self.bulkIntraEdges(o, batch, i);
+                const start = std.sort.lowerBound(BulkEdge, intra, target, BulkEdge.order);
+                for (intra[start..]) |edge| {
+                    if (edge.target != target) break;
+                    const state = o.stagedState(base, edge.row);
+                    if (allows(permitted, state) and o.isBulkOriginal(edge.row, state)) try rows.append(a, edge.row);
                 }
                 break;
             }
@@ -771,6 +790,25 @@ pub fn scanBulkEdges(a: std.mem.Allocator, o: *edit.EditOverlay, batch: edit.bul
         var refs = scan.Scanner.init(o.arena.body(record.handle, record.len));
         while (refs.next()) |target| {
             if (target < batch.ids.first or target - batch.ids.first >= batch.ids.count)
+                try edges.append(a, .{ .target = target, .row = row });
+        }
+    }
+    wasm_sort.sortUnstable(BulkEdge, edges.items, {}, BulkEdge.lessThan);
+    return edges.toOwnedSlice(a);
+}
+
+/// Intra-batch edges of one constructed batch, sorted by target. Built lazily
+/// on first intra-batch holder query so repeated lookups avoid scanning the batch.
+pub fn scanBulkIntraEdges(a: std.mem.Allocator, o: *edit.EditOverlay, batch: edit.bulk.Batch, scanned: *u64) ![]BulkEdge {
+    var edges: std.ArrayList(BulkEdge) = .empty;
+    errdefer edges.deinit(a);
+    for (0..batch.ids.count) |offset| {
+        const row = batch.first_row + @as(u32, @intCast(offset));
+        const record = batch.record(@intCast(offset));
+        scanned.* += 1;
+        var refs = scan.Scanner.init(o.arena.body(record.handle, record.len));
+        while (refs.next()) |target| {
+            if (target >= batch.ids.first and target - batch.ids.first < batch.ids.count)
                 try edges.append(a, .{ .target = target, .row = row });
         }
     }

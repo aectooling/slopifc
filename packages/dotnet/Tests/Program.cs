@@ -864,5 +864,91 @@ foreach (var specialName in new[] { "Ladder", "Ship's ladder", "'Ain Ghazal", @"
     Check(IfcClashDetector.Detect(m, options: new() { IgnoreNonPhysical = false }).Clashes.Count == 3, "PROVISIONFORVOID included when IgnoreNonPhysical=false");
 }
 
+// #254: EntityAt and Count read O(1) counters without walking live entries for HistoryBytes,
+// matching GetState() before and after Save and scaling independently of entity count.
+{
+    var tempPath = Path.Combine(Path.GetTempPath(), $"slopifc-254-{Guid.NewGuid():N}.ifc");
+    try
+    {
+        using var m = IfcEditModel.Create(IfcEditSchema.Ifc4, new IfcBootstrapOptions("P"), out _, "2026-01-01T00:00:00Z");
+        using (var tx = m.BeginTransaction())
+        {
+            for (var i = 0; i < 4000; i++) tx.CreateTyped("IfcCartesianPoint", new double[] { i, 0, 0 });
+            tx.Publish();
+        }
+        var stateBefore = m.GetState();
+        Check(m.Count == stateBefore.EntityCount && m.Count > 4000, $"Count matches GetState before Save ({m.Count})");
+        Check(m.EntityAt(0).ExpressId != 0 && m.EntityAt(m.Count - 1).ExpressId != 0, "EntityAt reads first and last before Save");
+        m.Save(tempPath);
+        var stateAfter = m.GetState();
+        Check(!stateAfter.Dirty && m.Count == stateAfter.EntityCount, "Count matches GetState after Save");
+        // Verify 2000 Count + EntityAt calls stay fast (would take >150ms+ if O(N) walking 4000 live/saved entries).
+        _ = m.EntityAt(0);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        ulong sum = 0;
+        for (var i = 0; i < 2000; i++)
+        {
+            sum += m.Count;
+            sum += m.EntityAt((ulong)(i % (int)m.Count)).ExpressId;
+        }
+        sw.Stop();
+        Check(sum > 0 && sw.ElapsedMilliseconds < 500, $"O(1) Count/EntityAt after Save took {sw.ElapsedMilliseconds} ms");
+    }
+    finally
+    {
+        if (File.Exists(tempPath)) File.Delete(tempPath);
+    }
+}
+
+// #237: ReplaceProductGeometry uses indexed holder lookup on both written (bulk) and opened models.
+{
+    static IfcGeometryAsset Tetra(double h) => new([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, h], [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]);
+    foreach (var reopenedMode in new[] { false, true })
+    {
+        var count = 200;
+        var model = IfcEditModel.Create(IfcEditSchema.Ifc4, new IfcBootstrapOptions("P") { Spatial = new("S", "B", "G") }, out var ids);
+        ulong[] things;
+        using (var tx = model.BeginTransaction())
+        {
+            var offsets = Enumerable.Range(0, count + 1).Select(i => (ulong)i).ToArray();
+            var meshes = tx.AddTriangleMeshes(
+                Enumerable.Range(0, count).SelectMany(_ => Tetra(1).Positions).ToArray(),
+                Enumerable.Range(0, count).SelectMany(_ => Tetra(1).Triangles).ToArray(),
+                [.. offsets.Select(i => 4 * i)], [.. offsets.Select(i => 4 * i)],
+                Enumerable.Repeat((byte)1, count).ToArray()).RowIds;
+            things = [.. tx.AddProducts(new()
+            {
+                Kinds = Enumerable.Repeat((byte)IfcProductKind.Column, count).ToArray(),
+                Placements = new(new double[3 * count]),
+                Containers = Enumerable.Repeat(ids.Storey, count).ToArray(),
+                BodyContext = ids.BodyContext,
+                Items = [.. meshes],
+                ItemOffsets = offsets,
+            }).RowIds];
+            tx.Publish();
+        }
+        if (reopenedMode)
+        {
+            using var saved = model.SaveBuffered();
+            model.Dispose();
+            model = IfcEditModel.Open(saved.Bytes);
+        }
+        try
+        {
+            model.ReplaceProductGeometry(things[0], Tetra(2));
+            var infoBefore = model.GetReferenceIndexInfo();
+            Check(infoBefore.Present, $"ReplaceProductGeometry prepares reference index (reopened={reopenedMode})");
+            for (var i = 1; i <= 15; i++) model.ReplaceProductGeometry(things[i], Tetra(2 + i * 0.1));
+            var infoAfter = model.GetReferenceIndexInfo();
+            Check(infoAfter.FallbackScans == infoBefore.FallbackScans,
+                $"ReplaceProductGeometry uses zero fallback scans (reopened={reopenedMode}, before={infoBefore.FallbackScans}, after={infoAfter.FallbackScans})");
+        }
+        finally
+        {
+            model.Dispose();
+        }
+    }
+}
+
 Throws<IfcException>(() => IfcModel.Open(Encoding.UTF8.GetBytes("not IFC")).Dispose());
 Console.WriteLine($"SlopIfc managed smoke tests passed: {checks} checks.");

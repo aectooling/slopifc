@@ -1308,7 +1308,7 @@ pub const EditOverlay = struct {
         self.revision = revision;
         return self.summary(index);
     }
-    fn head(self: *const EditOverlay) ?usize {
+    pub fn head(self: *const EditOverlay) ?usize {
         return if (self.cursor == 0) null else self.timeline.items[self.cursor - 1];
     }
     pub fn savePoint(self: *EditOverlay) !void {

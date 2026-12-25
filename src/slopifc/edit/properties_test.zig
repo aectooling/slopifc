@@ -431,3 +431,57 @@ test "add set checks occurrence names on products with more than 16 sets" {
         }
     }
 }
+
+test "addSet keeps base GUID filter unsaturated and O(1) after many created roots (#129)" {
+    const empty_doc = fixture.document("IFC4", &.{});
+    var s = try open(&schemas[1], empty_doc);
+    defer s.deinit();
+    const base: edit.Base = .{ .store = &s, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(a, @intCast(s.count()));
+    defer o.deinit();
+    try o.prepareReferenceIndex(base, std.math.maxInt(u64));
+
+    // Create 600 IfcWall roots one by one (enough to saturate a 1024-bit filter if delta
+    // GUIDs were inserted into the base Bloom filter).
+    var walls: [600]u64 = undefined;
+    var guid_buf: [22]u8 = undefined;
+    for (&walls, 0..) |*wall_id, i| {
+        try o.begin();
+        _ = try std.fmt.bufPrint(&guid_buf, "{d:0>22}", .{1000 + i});
+        wall_id.* = try o.createTyped(base, "IFCWALL", &.{ .{ .string = &guid_buf }, .omitted, .{ .string = "W" }, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted });
+        _ = try o.commit(base);
+    }
+
+    // Add 30 property sets with unique GUIDs: base filter stays clean, so verifyMinted
+    // never falls back to scanning all 600+ roots.
+    try o.reference_index.?.sync(&o, base);
+    const scanned_before = o.reference_index.?.info.scanned_bodies;
+    for (0..30) |i| {
+        var bits: [32]u8 = @splat(0);
+        std.mem.writeInt(u64, bits[8..16], 900_000 + i * 2, .big);
+        std.mem.writeInt(u64, bits[24..32], 900_000 + i * 2 + 1, .big);
+        try o.begin();
+        var batch = try p.Batch.init(&o, base, &bits);
+        defer batch.deinit();
+        _ = try batch.addSet(&.{walls[i]}, "Pset_Wall", &.{.{ .name = "P", .value = changed }}, .omitted);
+        try batch.flush();
+        _ = try o.commit(base);
+    }
+    const scanned_after = o.reference_index.?.info.scanned_bodies;
+    // Each addSet creates 3 records (property + pset + rel) synced incrementally -> ~90 bodies, not 30 * 600.
+    try t.expect(scanned_after - scanned_before < 200);
+    // Base filter must still reject fresh GUIDs because base has zero roots.
+    try t.expect(!o.reference_index.?.mayHaveBaseGuid("0000000000000000001000".*));
+    try t.expect(o.reference_index.?.mayHaveGuid("0000000000000000001000".*));
+
+    // Colliding with an existing created root's GlobalId must still be rejected.
+    var dup_bits: [32]u8 = @splat(0);
+    std.mem.writeInt(u64, dup_bits[8..16], 900_000, .big); // Matches first minted pset GUID
+    std.mem.writeInt(u64, dup_bits[24..32], 999_999, .big);
+    try o.begin();
+    var dup_batch = try p.Batch.init(&o, base, &dup_bits);
+    defer dup_batch.deinit();
+    _ = try dup_batch.addSet(&.{walls[100]}, "Pset_Dup", &.{.{ .name = "P", .value = changed }}, .omitted);
+    try t.expectError(error.DuplicateGlobalId, dup_batch.flush());
+    o.abort();
+}

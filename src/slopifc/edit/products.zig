@@ -137,7 +137,7 @@ pub fn checkGuids(o: *edit.EditOverlay, base: edit.Base, random_bytes: []const u
         var keys = seen.keyIterator();
         while (keys.next()) |id| {
             if (check_bulk and try index.hasBulkGuid(o, base, id.*)) return duplicate(o, random_bytes, rows, id.*);
-            if (check_base and !base_candidate) base_candidate = index.mayHaveGuid(id.*);
+            if (check_base and !base_candidate) base_candidate = index.mayHaveBaseGuid(id.*);
         }
         if (!base_candidate) return;
         end = o.base_rows;

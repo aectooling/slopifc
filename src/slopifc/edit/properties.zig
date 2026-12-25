@@ -775,7 +775,7 @@ pub const Batch = struct {
         const entry = try self.minted.getOrPut(self.a(), id);
         if (entry.found_existing) return error.DuplicateGlobalId;
         entry.value_ptr.* = if (self.o.reference_index) |*index|
-            if (index.mayHaveGuid(id) or try index.hasBulkGuid(self.o, self.base, id)) 0 else std.math.maxInt(u32)
+            if (index.mayHaveBaseGuid(id) or index.stagedGuidCount(id) != 0 or try index.hasBulkGuid(self.o, self.base, id)) 0 else std.math.maxInt(u32)
         else
             0;
         return id;
@@ -1712,7 +1712,40 @@ pub const Batch = struct {
             var rows = latest.?.keyIterator();
             while (rows.next()) |row| if (row.* < o.base_rows) try self.visitStaged(row.*, wanted, visitor);
         }
-        for (o.base_rows..stagedBound(o)) |row| try self.visitStaged(@intCast(row), wanted, visitor);
+        // Visit appended rows by type so non-matching types (e.g. hundreds of
+        // thousands of IfcCartesianPoint rows) are skipped in O(1).
+        var lists = o.per_type_appended.iterator();
+        while (lists.next()) |item| {
+            const type_id = item.key_ptr.*;
+            if (type_id >= wanted.len or !wanted[type_id]) continue;
+            for (item.value_ptr.items) |row| {
+                if (latest != null and latest.?.contains(row)) continue;
+                const state = o.state(self.base, row);
+                if (state == .record and state.record.type_id == type_id) try visitor.visit(row, state.record);
+            }
+        }
+        for (o.bulk_batches.items) |batch| {
+            if (!batch.live) continue;
+            const runs = batch.types.items;
+            for (runs, 0..) |run, i| {
+                if (run.type_id >= wanted.len or !wanted[run.type_id]) continue;
+                const end = if (i + 1 < runs.len) runs[i + 1].first else batch.ids.count;
+                for (run.first..end) |offset| {
+                    const row = batch.first_row + @as(u32, @intCast(offset));
+                    if (o.bulk_overrides.contains(row) or (latest != null and latest.?.contains(row))) continue;
+                    try self.visitStaged(row, wanted, visitor);
+                }
+            }
+        }
+        var overrides = o.bulk_overrides.keyIterator();
+        while (overrides.next()) |row| {
+            if (latest != null and latest.?.contains(row.*)) continue;
+            try self.visitStaged(row.*, wanted, visitor);
+        }
+        if (latest) |staged| {
+            var rows = staged.keyIterator();
+            while (rows.next()) |row| if (row.* >= o.base_rows) try self.visitStaged(row.*, wanted, visitor);
+        }
     }
     fn visitRelationship(self: *Batch, visited: *std.AutoHashMapUnmanaged(u64, void), id: u64, wanted: []const bool, visitor: anytype) !void {
         if ((try visited.getOrPut(self.a(), id)).found_existing) return;

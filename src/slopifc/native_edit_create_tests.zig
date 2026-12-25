@@ -311,3 +311,36 @@ test "BYOG rejects invalid columns without publishing or leaking a pending trans
     try expect(model.overlay.pending == null);
     try expect(native.slopifc_native_edit_features() & native.feature_byog != 0);
 }
+
+test "read_state matches get_state across edits, saves and close without walking history_bytes (#254)" {
+    const model = try newModel(0);
+    var closed = false;
+    defer if (!closed) close(model);
+    _ = try bootstrap(model, &bootstrapRequest(&fixedEntropy(112, 11), false, true));
+
+    var bad: session.State = undefined;
+    try eq(Status.invalid_argument, native.slopifc_native_edit_read_state(null, &bad, @sizeOf(session.State), null));
+    try eq(Status.invalid_argument, native.slopifc_native_edit_read_state(model, null, @sizeOf(session.State), null));
+    try eq(Status.invalid_argument, native.slopifc_native_edit_read_state(model, &bad, @sizeOf(session.State) - 1, null));
+
+    const checkMatch = struct {
+        fn run(owner: *Owner) !void {
+            const full = try state(owner);
+            var fast: session.State = undefined;
+            try eq(Status.ok, native.slopifc_native_edit_read_state(owner, &fast, @sizeOf(session.State), null));
+            try eq(full, fast);
+        }
+    }.run;
+
+    try checkMatch(model);
+    const saved = try save(model, true);
+    defer t.allocator.free(saved);
+    try checkMatch(model);
+    try expect((try state(model)).dirty == 0);
+
+    native.slopifc_native_edit_close(model);
+    try checkMatch(model);
+    try eq(@as(u32, 2), (try state(model)).lifecycle);
+    native.slopifc_native_edit_release(model);
+    closed = true;
+}

@@ -267,8 +267,8 @@ fn spatialContainer(g: *const Graph, id: u64) !u64 {
     return child;
 }
 
-// Mark foreign holders before staging geometry. Read the compact type column
-// once, regardless of the number of Axis, Box or other non-Body siblings.
+// Mark foreign holders before staging geometry. Use indexed holder lookups when
+// available; fall back to a single compact-type-column scan in scan mode.
 const HolderMap = std.AutoHashMapUnmanaged(u64, u64);
 fn foreignHolders(g: *const Graph, product: u64, pds: u64, reps: []const u64) !HolderMap {
     var foreign: HolderMap = .empty;
@@ -278,6 +278,29 @@ fn foreignHolders(g: *const Graph, product: u64, pds: u64, reps: []const u64) !H
     for (reps) |rep| {
         try foreign.put(g.a, rep, 0);
         lowest = @min(lowest, rep);
+    }
+    const indexed = if (g.o) |o| blk: {
+        if (!o.hasIndexedReferenceHolders(g.base, pds)) break :blk false;
+        for (reps) |rep| if (rep != pds and !o.hasIndexedReferenceHolders(g.base, rep)) break :blk false;
+        break :blk true;
+    } else false;
+    if (indexed) {
+        for (try g.holders(pds, &.{"IFCPRODUCT"})) |holder| {
+            if (holder == product or holder == pds) continue;
+            if (try g.link(holder, 6) == pds) {
+                foreign.getPtr(pds).?.* = holder;
+                break;
+            }
+        }
+        for (reps) |rep| {
+            if (rep == pds) continue;
+            for (try g.holders(rep, &.{ "IFCPRODUCTREPRESENTATION", "IFCSHAPEASPECT", "IFCREPRESENTATIONMAP" })) |holder| {
+                if (holder == product or holder == pds) continue;
+                foreign.getPtr(rep).?.* = holder;
+                break;
+            }
+        }
+        return foreign;
     }
     for (try g.scanRows(0, lowest, &.{ "IFCPRODUCT", "IFCPRODUCTREPRESENTATION", "IFCSHAPEASPECT", "IFCREPRESENTATIONMAP" })) |holder| {
         if (holder == product or holder == pds) continue;
@@ -299,6 +322,7 @@ pub fn replaceProductGeometry(g: *const Graph, a: Asset, payload: V, flags: u32,
     if (ids.len != 1 or r[0] != .ref) return error.InvalidColumns;
     const id = r[0].ref;
     if (!g.isA(id, "IFCELEMENT") or g.isA(id, "IFCFEATUREELEMENTSUBTRACTION")) return error.UnsupportedByogClass;
+    if (g.o) |o| try o.ensureReferenceIndexForHelper(g.base);
     if (flags & 16 == 0) for (try g.related(id, "IFCRELVOIDSELEMENT")) |rel| {
         if (try g.link(rel, 4) == id) return error.ProductHasOpenings;
     };

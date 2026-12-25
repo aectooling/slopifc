@@ -5,7 +5,7 @@ const session = @import("native_edit_session.zig");
 const fs = @import("native_edit_fs.zig");
 const a = session.a;
 const io = session.io;
-const Sha256 = std.crypto.hash.sha2.Sha256;
+const Sha256 = @import("sha256.zig").Sha256;
 
 /// Held from the destination check until the swap is done. Otherwise two saves
 /// in this process could both pass the check, and the second would replace a
