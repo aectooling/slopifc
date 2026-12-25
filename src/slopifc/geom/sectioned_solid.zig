@@ -584,8 +584,15 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
             loft.vertices.appendAssumeCapacity(vec.scale(vec.add(d1, d2), 0.25));
             triangles.appendSliceAssumeCapacity(&.{ .{ j, k, center }, .{ k, k + width, center }, .{ k + width, j + width, center }, .{ j + width, j, center } });
         } else {
-            triangles.appendAssumeCapacity(.{ j, k, k + width });
-            triangles.appendAssumeCapacity(.{ j, k + width, j + width });
+            // Alternate the quad diagonal on every second ring so the fold
+            // bias along a twisting alignment cancels without extra triangles.
+            if (((i / n) & 1) == 0) {
+                triangles.appendAssumeCapacity(.{ j, k, k + width });
+                triangles.appendAssumeCapacity(.{ j, k + width, j + width });
+            } else {
+                triangles.appendAssumeCapacity(.{ j, k, j + width });
+                triangles.appendAssumeCapacity(.{ k, k + width, j + width });
+            }
         }
         if (i % n != n - 1) continue;
         // `collides` settles flat walls. Triangles stand off twisted ones, and
@@ -1240,4 +1247,52 @@ test "map-coordinate alignment bend, 6-decimal cant lift, IfcLine cant interpola
     defer file153.deinit();
     const crest153 = axis.curveFrame(&file153, file153.byId(12).?, 25).?;
     try std.testing.expectApproxEqAbs(@as(f64, 0.25), crest153.m[11], 1e-10);
+}
+
+test "cant-rolling sectioned solid alternates quad diagonals for accurate volume (#280)" {
+    const fixture = @import("../testing/step_fixture.zig");
+    const closed_mesh = @import("../testing/closed_mesh.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { []const u8, []const u8, []const u8 };
+    // Roll linearly from 0 to +20 deg and -20 deg over 5 m along a straight alignment.
+    inline for ([_]Case{
+        .{ "0.03420201433256687", "0.17101007166283435", "0.3420201433256687" },
+        .{ "-0.03420201433256687", "-0.17101007166283435", "-0.3420201433256687" },
+    }) |case| {
+        const text = comptime fixture.document("IFC4X3_ADD2", &.{
+            "#1=IFCCARTESIANPOINT((0.,0.));",
+            "#2=IFCAXIS2PLACEMENT2D(#1,$);",
+            "#3=IFCDIRECTION((1.,0.));",
+            "#4=IFCVECTOR(#3,1.);",
+            "#5=IFCLINE(#1,#4);",
+            "#6=IFCCURVESEGMENT(.CONTINUOUS.,#2,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#5);",
+            "#7=IFCCOMPOSITECURVE((#6),.F.);",
+            "#8=IFCGRADIENTCURVE((#6),.F.,#7,$);",
+            "#10=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#11=IFCDIRECTION((1.," ++ case[0] ++ ",0.));",
+            "#12=IFCDIRECTION((0.,0.,1.));",
+            "#13=IFCAXIS2PLACEMENT3D(#10,#12,#11);",
+            "#14=IFCCURVESEGMENT(.CONTINUOUS.,#13,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(5.),#5);",
+            "#15=IFCCARTESIANPOINT((5.," ++ case[1] ++ ",0.));",
+            "#16=IFCDIRECTION((0.," ++ case[2] ++ ",0.9396926207859084));",
+            "#17=IFCDIRECTION((1.,0.,0.));",
+            "#18=IFCAXIS2PLACEMENT3D(#15,#16,#17);",
+            "#19=IFCCURVESEGMENT(.DISCONTINUOUS.,#18,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(5.),#5);",
+            "#20=IFCSEGMENTEDREFERENCECURVE((#14,#19),.F.,#8,$);",
+            "#21=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#20);",
+            "#22=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#20);",
+            "#23=IFCAXIS2PLACEMENTLINEAR(#21,$,$);",
+            "#24=IFCAXIS2PLACEMENTLINEAR(#22,$,$);",
+            "#25=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.2);",
+            "#26=IFCSECTIONEDSOLIDHORIZONTAL(#20,(#25,#25),(#23,#24));",
+        });
+        var file = try parser.parseBytes(std.testing.allocator, text, "cant-twist.ifc");
+        defer file.deinit();
+        const solid = try buildTest(&file, a, file.byId(26).?, .{ .chord_error = 5e-5, .max_angle = 0.35, .max_segments = 4096 });
+        const metrics = try closed_mesh.measure(a, solid);
+        try std.testing.expectEqual(2 * solid.verts.len - 4, solid.tris.len);
+        try std.testing.expectApproxEqRel(@as(f64, 5.0 * 1.0 * 0.2), metrics.volume, 2e-4);
+    }
 }

@@ -513,6 +513,7 @@ pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, 
     for (0..spans) |i| {
         const from: u32 = @intCast(i * n);
         const to: u32 = @intCast((i + 1) % stations.len * n);
+        const flip = (i & 1) != 0;
         var first: usize = 0;
         for (section.ends) |end| {
             for (first..end) |k| {
@@ -520,8 +521,15 @@ pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, 
                 const next: u32 = @intCast(if (k + 1 == end) first else k + 1);
                 // A section that reaches past a bend's centre runs backwards.
                 if (!(vec.dot(vec.sub(verts[to + j], verts[from + j]), stations[i].out.z) > 0)) return unsupported;
-                tris.appendAssumeCapacity(.{ from + j, from + next, to + next });
-                tris.appendAssumeCapacity(.{ from + j, to + next, to + j });
+                // Alternate the quad diagonal on every second ring so the
+                // fold bias of a twisted sweep cancels without extra triangles.
+                if (!flip) {
+                    tris.appendAssumeCapacity(.{ from + j, from + next, to + next });
+                    tris.appendAssumeCapacity(.{ from + j, to + next, to + j });
+                } else {
+                    tris.appendAssumeCapacity(.{ from + j, from + next, to + j });
+                    tris.appendAssumeCapacity(.{ from + next, to + next, to + j });
+                }
             }
             first = end;
         }
@@ -1038,4 +1046,115 @@ test "swept areas follow every directrix, trim and reference with a closed secti
     const token = @import("work.zig").Cancellation.init(1);
     var cancelled = Work{ .cancellation = &token };
     try testing.expectError(error.GeometryTooLarge, build(&file, a, file.byId(133).?, fine, &cancelled));
+}
+
+test "twisted surface-curve and fixed-reference sweeps alternate quad diagonals for accurate volume (#280)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const long: f64 = 5.0;
+    const wide: f64 = 0.08;
+    const thick: f64 = 0.05;
+    const expected_vol = long * wide * thick;
+    const default_quality = Quality{ .chord_error = 5e-4, .max_angle = 0.35, .max_segments = 4096 };
+    for ([_]f64{ 20.0, -20.0 }) |degrees| {
+        for ([_]usize{ 4, 12, 36 }) |pieces| {
+            var buf: std.ArrayListUnmanaged(u8) = .empty;
+            try buf.appendSlice(
+                a,
+                "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');\n" ++
+                    "FILE_NAME('twist.ifc','2026-01-01T00:00:00',(''),(''),'','','');\n" ++
+                    "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n" ++
+                    "#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n" ++
+                    "#2=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);\n" ++
+                    "#3=IFCUNITASSIGNMENT((#1,#2));\n" ++
+                    "#4=IFCPROJECT('p',$,$,$,$,$,$,$,#3);\n" ++
+                    "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.05,0.08);\n",
+            );
+            var next_id: usize = 10;
+            const curve_pts = try a.alloc(usize, pieces + 1);
+            const surf_lo = try a.alloc(usize, pieces + 1);
+            const surf_hi = try a.alloc(usize, pieces + 1);
+            for (0..pieces + 1) |k| {
+                const frac = @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(pieces));
+                const angle = degrees * std.math.pi / 180.0 * frac;
+                const x = long * frac;
+                const cy = @cos(angle);
+                const sy = @sin(angle);
+                curve_pts[k] = next_id;
+                try buf.print(a, "#{d}=IFCCARTESIANPOINT(({d:.9},0.,0.));\n", .{ next_id, x });
+                next_id += 1;
+                surf_hi[k] = next_id;
+                try buf.print(a, "#{d}=IFCCARTESIANPOINT(({d:.9},{d:.9},{d:.9}));\n", .{ next_id, x, (wide / 2) * cy, (wide / 2) * sy });
+                next_id += 1;
+                surf_lo[k] = next_id;
+                try buf.print(a, "#{d}=IFCCARTESIANPOINT(({d:.9},{d:.9},{d:.9}));\n", .{ next_id, x, -(wide / 2) * cy, -(wide / 2) * sy });
+                next_id += 1;
+            }
+            const curve_id = next_id;
+            next_id += 1;
+            try buf.print(a, "#{d}=IFCBSPLINECURVEWITHKNOTS(1,(", .{curve_id});
+            for (curve_pts, 0..) |id, k| {
+                if (k != 0) try buf.append(a, ',');
+                try buf.print(a, "#{d}", .{id});
+            }
+            try buf.appendSlice(a, "),.UNSPECIFIED.,.F.,.F.,(2");
+            for (1..pieces) |_| try buf.appendSlice(a, ",1");
+            try buf.appendSlice(a, ",2),(0.");
+            for (1..pieces + 1) |k| try buf.print(a, ",{d}.", .{k});
+            try buf.appendSlice(a, "),.UNSPECIFIED.);\n");
+
+            const surf_id = next_id;
+            next_id += 1;
+            try buf.print(a, "#{d}=IFCBSPLINESURFACEWITHKNOTS(1,1,(", .{surf_id});
+            for (0..pieces + 1) |k| {
+                if (k != 0) try buf.append(a, ',');
+                try buf.print(a, "(#{d},#{d})", .{ surf_hi[k], surf_lo[k] });
+            }
+            try buf.appendSlice(a, "),.UNSPECIFIED.,.F.,.F.,.F.,(2");
+            for (1..pieces) |_| try buf.appendSlice(a, ",1");
+            try buf.appendSlice(a, ",2),(2,2),(0.");
+            for (1..pieces + 1) |k| try buf.print(a, ",{d}.", .{k});
+            try buf.appendSlice(a, "),(0.,1.),.UNSPECIFIED.);\n");
+
+            const solid_id = next_id;
+            try buf.print(a, "#{d}=IFCSURFACECURVESWEPTAREASOLID(#5,$,#{d},$,$,#{d});\nENDSEC;\nEND-ISO-10303-21;\n", .{ solid_id, curve_id, surf_id });
+
+            var file = try @import("../parser/parser.zig").parseBytes(testing.allocator, buf.items, "twist.ifc");
+            defer file.deinit();
+            var work: Work = .{};
+            const solid = try build(&file, a, file.byId(solid_id).?, default_quality, &work);
+            const metrics = try closed_mesh.measure(a, solid);
+            // Zero extra triangles: 2 triangles per side quad + 2 per end cap.
+            try testing.expectEqual(2 * solid.verts.len - 4, solid.tris.len);
+            const rel_err = @abs(metrics.volume - expected_vol) / expected_vol;
+            try testing.expect(rel_err < 1e-4);
+        }
+    }
+
+    // Fixed-reference sweep along a 3D twisting curve (quarter-turn helix)
+    // stays watertight with accurate volume.
+    const helix_text = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+        "#2=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);",
+        "#3=IFCUNITASSIGNMENT((#1,#2));",
+        "#4=IFCPROJECT('p',$,$,$,$,$,$,$,#3);",
+        "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.05,0.08);",
+        "#6=IFCDIRECTION((0.,0.,1.));",
+        "#10=IFCCARTESIANPOINT((1.,0.,0.));",
+        "#11=IFCCARTESIANPOINT((1.,0.55228475,0.33333333));",
+        "#12=IFCCARTESIANPOINT((0.55228475,1.,0.66666667));",
+        "#13=IFCCARTESIANPOINT((0.,1.,1.));",
+        "#14=IFCBSPLINECURVEWITHKNOTS(3,(#10,#11,#12,#13),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);",
+        "#15=IFCFIXEDREFERENCESWEPTAREASOLID(#5,$,#14,$,$,#6);",
+    });
+    var helix_file = try @import("../parser/parser.zig").parseBytes(testing.allocator, helix_text, "helix.ifc");
+    defer helix_file.deinit();
+    var work: Work = .{};
+    const helix_solid = try build(&helix_file, a, helix_file.byId(15).?, fine, &work);
+    const helix_metrics = try closed_mesh.measure(a, helix_solid);
+    try testing.expectEqual(2 * helix_solid.verts.len - 4, helix_solid.tris.len);
+    const path = try Path.read(&helix_file, a, &work, helix_file.byId(14).?);
+    const arc_len = try path.pieces.items[0].length(&work, 1.0);
+    try testing.expectApproxEqRel(arc_len * wide * thick, helix_metrics.volume, 5e-4);
 }
