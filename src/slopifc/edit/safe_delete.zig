@@ -241,6 +241,7 @@ pub fn removeProducts(o: *edit.EditOverlay, base: edit.Base, ids: []const u64, o
     try work.removeEntities(ids, options, &owned, &holders);
     try work.resolveDependents(options, &owned);
     try work.cascade(&owned);
+    if (!options.dry_run) try work.squareDisconnectedWallEnds();
     if (options.report_retained) for (owned.candidates.items) |row| {
         if (row.retained) try work.retained.put(work.a(), row.id, {});
     };
@@ -716,12 +717,15 @@ const DeleteCacheBatch = struct {
     }
 };
 
+const DisconnectedWallEnd = struct { wall_id: u64, is_end: bool };
+
 const Work = struct {
     o: *edit.EditOverlay,
     base: edit.Base,
     arena: std.heap.ArenaAllocator,
     dependents: std.ArrayList(Dependent) = .empty,
     removed_boundaries: std.ArrayList(RemovedMember) = .empty,
+    disconnected_wall_ends: std.ArrayList(DisconnectedWallEnd) = .empty,
     fillings: Ids = .empty,
     seen_fillings: IdSet = .empty,
     member_rules_by_type: []u16 = &.{},
@@ -772,8 +776,9 @@ const Work = struct {
             const state = self.o.stagedState(self.base, change.row);
             if (change.operation == .create) {
                 if (state == .record) {
-                    const global_id = edit.reference.globalId(self.base, state.record, self.o.bytes(self.base, state.record)) orelse return error.InvalidPropertyGraph;
-                    try creations.append(self.a(), .{ .id = change.entity, .global_id = global_id });
+                    if (edit.reference.globalId(self.base, state.record, self.o.bytes(self.base, state.record))) |global_id| {
+                        try creations.append(self.a(), .{ .id = change.entity, .global_id = global_id });
+                    }
                 }
             } else if (state == .record) {
                 try updated.append(self.a(), change.entity);
@@ -950,6 +955,30 @@ const Work = struct {
             if (state != .record) continue;
             const record = state.record;
             const change = try self.detachMany(rel, batch.members.items);
+            if (change == .removed and self.isA(record.type_id, "IFCRELCONNECTSPATHELEMENTS")) {
+                const relating = self.attributeRef(record, "RelatingElement") orelse 0;
+                const related = self.attributeRef(record, "RelatedElement") orelse 0;
+                const rel_bytes = self.o.bytes(self.base, record);
+                for ([_]struct { partner: u64, slot: u32 }{
+                    .{ .partner = relating, .slot = 10 },
+                    .{ .partner = related, .slot = 9 },
+                }) |side| {
+                    if (side.partner == 0) continue;
+                    const removed_side = for (batch.members.items) |member| {
+                        if (member.id == side.partner) break true;
+                    } else false;
+                    if (removed_side) continue;
+                    if (attribute(rel_bytes, side.slot)) |conn_type| {
+                        if (conn_type.kind == .enum_) {
+                            if (std.ascii.eqlIgnoreCase(conn_type.payload, "ATSTART")) {
+                                try self.disconnected_wall_ends.append(self.a(), .{ .wall_id = side.partner, .is_end = false });
+                            } else if (std.ascii.eqlIgnoreCase(conn_type.payload, "ATEND")) {
+                                try self.disconnected_wall_ends.append(self.a(), .{ .wall_id = side.partner, .is_end = true });
+                            }
+                        }
+                    }
+                }
+            }
             if (change == .removed and self.isA(record.type_id, "IFCRELFILLSELEMENT")) {
                 if (self.attributeRef(record, "RelatingOpeningElement")) |opening| {
                     const matched = for (batch.members.items) |member| {
@@ -979,6 +1008,159 @@ const Work = struct {
             }
         }
         for (rows_to_delete.items) |row| try self.delete(row);
+    }
+
+    fn squareDisconnectedWallEnds(self: *Work) !void {
+        for (self.disconnected_wall_ends.items) |item| {
+            try self.squareWallEndIfSkewed(item.wall_id, item.is_end);
+        }
+    }
+
+    fn readPoint2d(self: *const Work, pt_id: u64) ?[2]f64 {
+        const row = (checks.rowForId(self.o, self.base, pt_id) catch return null) orelse return null;
+        const state = self.o.stagedState(self.base, row);
+        if (state != .record or !self.isA(state.record.type_id, "IFCCARTESIANPOINT")) return null;
+        const coords = attribute(self.o.bytes(self.base, state.record), 0) orelse return null;
+        if (coords.kind != .list or coords.childCount() != 2) return null;
+        const c0 = coords.child(0) orelse return null;
+        const c1 = coords.child(1) orelse return null;
+        const x: f64 = switch (c0.kind) {
+            .real => c0.real,
+            .integer => @floatFromInt(c0.integer),
+            else => return null,
+        };
+        const y: f64 = switch (c1.kind) {
+            .real => c1.real,
+            .integer => @floatFromInt(c1.integer),
+            else => return null,
+        };
+        if (!std.math.isFinite(x) or !std.math.isFinite(y)) return null;
+        return .{ x, y };
+    }
+
+    fn isPrivateTo(self: *Work, target_id: u64, owner_id: u64) !bool {
+        for (try self.o.referenceHolders(self.base, target_id, self.a())) |holder| {
+            if (holder == owner_id) continue;
+            const row = (try checks.rowForId(self.o, self.base, holder)) orelse continue;
+            const state = self.o.stagedState(self.base, row);
+            if (state != .record) continue;
+            if (self.isA(state.record.type_id, "IFCSTYLEDITEM") or self.isA(state.record.type_id, "IFCPRESENTATIONLAYERASSIGNMENT")) continue;
+            return false;
+        }
+        return true;
+    }
+
+    fn squareWallEndIfSkewed(self: *Work, wall_id: u64, is_end: bool) !void {
+        const wall_row = (try checks.rowForId(self.o, self.base, wall_id)) orelse return;
+        const wall_state = self.o.stagedState(self.base, wall_row);
+        if (wall_state != .record or !self.isA(wall_state.record.type_id, "IFCWALL")) return;
+        const pds_id = self.attributeRef(wall_state.record, "Representation") orelse return;
+        const pds_row = (try checks.rowForId(self.o, self.base, pds_id)) orelse return;
+        const pds_state = self.o.stagedState(self.base, pds_row);
+        if (pds_state != .record) return;
+        // Require private shape chain so squaring never mutates another wall's shared representation.
+        if (!try self.isPrivateTo(pds_id, wall_id)) return;
+        const reps_raw = attribute(self.o.bytes(self.base, pds_state.record), 2) orelse return;
+        const reps = try self.refList(reps_raw);
+        var body_rep: u64 = 0;
+        for (reps) |rep_id| {
+            const rep_row = (try checks.rowForId(self.o, self.base, rep_id)) orelse continue;
+            const rep_state = self.o.stagedState(self.base, rep_row);
+            if (rep_state != .record or !self.isA(rep_state.record.type_id, "IFCSHAPEREPRESENTATION")) continue;
+            const ident = attribute(self.o.bytes(self.base, rep_state.record), 1) orelse continue;
+            if (ident.kind == .string and std.ascii.eqlIgnoreCase(ident.payload, "Body")) {
+                body_rep = rep_id;
+                break;
+            }
+        }
+        if (body_rep == 0) return;
+        if (!try self.isPrivateTo(body_rep, pds_id)) return;
+        const body_row = (try checks.rowForId(self.o, self.base, body_rep)) orelse return;
+        const items_raw = attribute(self.o.bytes(self.base, self.o.stagedState(self.base, body_row).record), 3) orelse return;
+        const items = try self.refList(items_raw);
+        if (items.len != 1) return;
+        var parent_item: u64 = body_rep;
+        var solid_id = items[0];
+        var clip_depth: usize = 0;
+        while (clip_depth < 3) : (clip_depth += 1) {
+            const srow = (try checks.rowForId(self.o, self.base, solid_id)) orelse return;
+            const sstate = self.o.stagedState(self.base, srow);
+            if (sstate != .record) return;
+            if (!self.isA(sstate.record.type_id, "IFCBOOLEANCLIPPINGRESULT")) break;
+            if (!try self.isPrivateTo(solid_id, parent_item)) return;
+            const first_attr = attribute(self.o.bytes(self.base, sstate.record), 1) orelse return;
+            if (first_attr.kind != .ref) return;
+            parent_item = solid_id;
+            solid_id = first_attr.ref;
+        }
+        const solid_row = (try checks.rowForId(self.o, self.base, solid_id)) orelse return;
+        const solid_state = self.o.stagedState(self.base, solid_row);
+        if (solid_state != .record or !self.isA(solid_state.record.type_id, "IFCEXTRUDEDAREASOLID")) return;
+        if (!try self.isPrivateTo(solid_id, parent_item)) return;
+        const prof_attr = attribute(self.o.bytes(self.base, solid_state.record), 0) orelse return;
+        if (prof_attr.kind != .ref) return;
+        const prof_id = prof_attr.ref;
+        const prof_row = (try checks.rowForId(self.o, self.base, prof_id)) orelse return;
+        const prof_state = self.o.stagedState(self.base, prof_row);
+        if (prof_state != .record or !self.isA(prof_state.record.type_id, "IFCARBITRARYCLOSEDPROFILEDEF")) return;
+        if (!try self.isPrivateTo(prof_id, solid_id)) return;
+        const curve_attr = attribute(self.o.bytes(self.base, prof_state.record), 2) orelse return;
+        if (curve_attr.kind != .ref) return;
+        const poly_id = curve_attr.ref;
+        const poly_row = (try checks.rowForId(self.o, self.base, poly_id)) orelse return;
+        const poly_state = self.o.stagedState(self.base, poly_row);
+        if (poly_state != .record or !self.isA(poly_state.record.type_id, "IFCPOLYLINE")) return;
+        if (!try self.isPrivateTo(poly_id, prof_id)) return;
+        const pt_list_raw = attribute(self.o.bytes(self.base, poly_state.record), 0) orelse return;
+        const pt_ids = try self.refList(pt_list_raw);
+        if (pt_ids.len != 5) return;
+        if (pt_ids[0] != pt_ids[4]) return;
+        var pts: [4][2]f64 = undefined;
+        for (0..4) |k| {
+            pts[k] = self.readPoint2d(pt_ids[k]) orelse return;
+        }
+        // Match bim_common.readRect's 2-row trapezoid layout.
+        const k0: usize = if (@abs(pts[0][1] - pts[1][1]) <= 1e-9) 0 else 1;
+        var idx_a = k0;
+        var idx_b = k0 + 1;
+        var idx_d = (k0 + 3) % 4;
+        var idx_e = (k0 + 2) % 4;
+        if (@abs(pts[idx_a][1] - pts[idx_b][1]) > 1e-9 or @abs(pts[idx_d][1] - pts[idx_e][1]) > 1e-9) return;
+        if (pts[idx_a][1] > pts[idx_d][1]) {
+            std.mem.swap(usize, &idx_a, &idx_d);
+            std.mem.swap(usize, &idx_b, &idx_e);
+        }
+        if (pts[idx_a][0] > pts[idx_b][0]) {
+            std.mem.swap(usize, &idx_a, &idx_b);
+            std.mem.swap(usize, &idx_d, &idx_e);
+        }
+        if (pts[idx_a][0] >= pts[idx_b][0] or pts[idx_d][0] >= pts[idx_e][0] or @abs(pts[idx_a][1] - pts[idx_d][1]) <= 1e-9) return;
+        const pair = if (is_end) [2]usize{ idx_b, idx_e } else [2]usize{ idx_a, idx_d };
+        const x0 = pts[pair[0]][0];
+        const x1 = pts[pair[1]][0];
+        if (@abs(x1 - x0) <= 1e-9) return;
+        const mid = (x0 + x1) / 2;
+        var poly_ids: [5]Value = undefined;
+        for (0..5) |p| poly_ids[p] = .{ .ref = pt_ids[p] };
+        var poly_changed = false;
+        for (pair) |slot| {
+            const pid = pt_ids[slot];
+            const y = pts[slot][1];
+            const coords = [_]Value{ .{ .real64 = mid }, .{ .real64 = y } };
+            const pt_holders = try self.o.referenceHolders(self.base, pid, self.a());
+            const private = pt_holders.len == 1 and pt_holders[0] == poly_id;
+            if (private) {
+                try self.o.setAttribute(self.base, pid, 0, .{ .list = &coords });
+            } else {
+                const new_pt = try self.o.createTyped(self.base, "IFCCARTESIANPOINT", &.{.{ .list = &coords }});
+                poly_ids[slot] = .{ .ref = new_pt };
+                if (slot == 0) poly_ids[4] = .{ .ref = new_pt };
+                poly_changed = true;
+            }
+        }
+        if (poly_changed) {
+            try self.o.setAttribute(self.base, poly_id, 0, .{ .list = &poly_ids });
+        }
     }
 
     fn requireProductOwner(self: *Work, owned: *Owned, entry: edit.Entry, product: u64, attribute_name: []const u8, target: []const u8, inverse: []const u8) !void {

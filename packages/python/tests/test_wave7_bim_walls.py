@@ -27,7 +27,7 @@ from slopifc import Enumeration as E, Ref
 def _validate_ifc(path) -> None:
     logger = ifcopenshell.validate.json_logger()
     f = ifcopenshell.open(str(path))
-    ifcopenshell.validate.validate(f, logger)
+    ifcopenshell.validate.validate(f, logger, express_rules=True)
     errors = [entry for entry in logger.statements if entry.get("level") == "error"]
     assert errors == [], f"ifcopenshell.validate errors: {errors}"
 
@@ -176,6 +176,40 @@ def test_issue_225_ifcopenshell_add_filling_wall_updates(tmp_path):
         f = ifcopenshell.open(str(dst))
         got = get_local_placement(f.by_type("IfcDoor")[0].ObjectPlacement)[:3, 3]
         np.testing.assert_allclose(got, exp_xyz, atol=1e-6)
+
+
+def test_issue_225_wall_placed_filling_leaves_zero_orphan_placements(tmp_path):
+    """Finding #7: reparenting a wall-placed window across translate/rotate/raise leaves 0 orphan placements."""
+    with slopifc.create("IFC4") as model:
+        at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+        wall = model.execute_bim_command(
+            "create_straight_wall",
+            dict(storey_id=Ref(at.storey), start=(0, 0), end=(5, 0), base_z=0, thickness=0.2, height=3.0, name="W"),
+        ).output["wall_id"]
+        win = model.execute_bim_command(
+            "place_hosted_window",
+            dict(wall_id=wall, offset_along_wall=1.0, sill_height=0.9, width=1.0, height=1.2, frame_width=0.05, frame_depth=0.08, name="Win"),
+        ).output["window_id"]
+        wall_pl = model.by_id(wall).ObjectPlacement.id
+        win_pl = model.by_id(win).ObjectPlacement.id
+        # Reparent window placement directly onto wall placement (instead of its opening).
+        with model.transaction() as tx:
+            axis = Ref(tx.create_typed("IfcAxis2Placement3D", (Ref(tx.create_typed("IfcCartesianPoint", ([1.5, 0.0, 0.9],))), None, None)))
+            tx.stage_attributes([(win_pl, 0, Ref(wall_pl)), (win_pl, 1, axis)])
+
+        for change in (
+            dict(start=(0, 2), end=(5, 2)),
+            dict(base_z=0.5),
+            dict(start=(0, 2), end=(0, 7)),
+        ):
+            model.execute_bim_command("update_wall", {"wall_id": wall, **change})
+            out = tmp_path / "no_orphans.ifc"
+            model.save(out)
+            _validate_ifc(out)
+            f = ifcopenshell.open(str(out))
+            orphans = [pl.id() for pl in f.by_type("IfcLocalPlacement") if len(f.get_inverse(pl)) == 0]
+            assert orphans == [], f"Orphan IfcLocalPlacement entities found: {orphans}"
+            assert f.by_id(int(wall)).ObjectPlacement.id() == int(wall_pl)
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +364,116 @@ def test_issue_201_concave_l_roof_notch_and_gable_overhang(tmp_path):
         assert verts[verts[:, 0] > 5.1][:, 2].max() == pytest.approx(8.0, abs=1e-2)
 
 
+def test_issue_201_initially_covered_wall_keeps_roof_boundary_on_extend_and_move(tmp_path):
+    """Finding #2: initially covered wall retains roof polygon across extend, window, and move outside roof."""
+    with slopifc.create("IFC4") as model:
+        at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+        roof = do(
+            "create_roof",
+            storey_id=Ref(at.storey),
+            outline=[(0, -1), (5, -1), (5, 1), (0, 1)],
+            eave_z=2.5,
+            thickness=0.2,
+            pitch_radians=0.3,
+            slope_direction=(1, 0),
+            name="Roof",
+        )["id"]
+        wall = do(
+            "create_straight_wall",
+            storey_id=Ref(at.storey),
+            start=(0, 0),
+            end=(5, 0),
+            base_z=0,
+            thickness=0.3,
+            height=12,
+            name="W",
+        )["wall_id"]
+        do("clip_wall_to_roof", wall_id=wall, roof_id=roof)
+        do("update_wall", wall_id=wall, end=(10, 0))
+        # High window past roof edge succeeds because roof clip stays bounded to x <= 5.
+        do(
+            "place_hosted_window",
+            wall_id=wall,
+            offset_along_wall=7.0,
+            sill_height=6.0,
+            width=1.0,
+            height=2.0,
+            frame_width=0.05,
+            frame_depth=0.08,
+            name="PastRoof",
+        )
+        out_ext = tmp_path / "extended.ifc"
+        model.save(out_ext)
+        _validate_ifc(out_ext)
+        with slopifc.open(out_ext) as f:
+            g = f.prepare_geometry()
+            m = next(g.instance_mesh(i) for i, r in enumerate(g.instances.entity_indices) if int(g.entities.express_ids[int(r)]) == wall)
+            assert m.vertices[m.vertices[:, 0] > 5.1][:, 2].max() == pytest.approx(12.0, abs=1e-2)
+            assert m.vertices[m.vertices[:, 0] < 4.9][:, 2].max() <= 2.5 + 5.0 * math.tan(0.3) + 1e-2
+
+        # Moving wall completely outside roof footprint drops the clip cleanly.
+        do("update_wall", wall_id=wall, start=(0, 3), end=(10, 3))
+        assert model.execute_bim_query("recognize_wall_details", wall)["clip_count"] == 0
+        out_out = tmp_path / "moved_out.ifc"
+        model.save(out_out)
+        with slopifc.open(out_out) as f:
+            g = f.prepare_geometry()
+            m = next(g.instance_mesh(i) for i, r in enumerate(g.instances.entity_indices) if int(g.entities.express_ids[int(r)]) == wall)
+            assert m.vertices[:, 2].max() == pytest.approx(12.0, abs=1e-2)
+
+
+def test_issue_201_gable_roof_retains_both_slopes_across_height_and_move(tmp_path):
+    """Finding #3: clipping a 3 m wall under one gable slope retains the other slope for later height/move edits."""
+    results = {}
+    for initial in (3.0, 8.0):
+        with slopifc.create("IFC4") as model:
+            at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+            do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+            r = do(
+                "create_gable_roof",
+                storey_id=Ref(at.storey),
+                ridge_start=(0, 0),
+                ridge_end=(5, 0),
+                span=4,
+                eave_z=2.5,
+                thickness=0.2,
+                pitch_radians=0.4,
+                name="g",
+            )["wall_id"]
+            a = do(
+                "create_straight_wall",
+                storey_id=Ref(at.storey),
+                start=(0, -1),
+                end=(9, -1),
+                base_z=0,
+                thickness=0.2,
+                height=initial,
+                name="a",
+            )["wall_id"]
+            do("clip_wall_to_roof", wall_id=a, roof_id=r)
+            do("update_wall", wall_id=a, height=8.0)
+            do("update_wall", wall_id=a, start=(0, 1), end=(9, 1))
+            out = tmp_path / f"gable_{int(initial)}.ifc"
+            model.save(out)
+        _validate_ifc(out)
+        with slopifc.open(out) as f:
+            g = f.prepare_geometry()
+            m = next(g.instance_mesh(i) for i, row in enumerate(g.instances.entity_indices) if int(g.entities.express_ids[int(row)]) == a)
+            slop_z = float(m.vertices[m.vertices[:, 0] < 4.9, 2].max())
+        ios = ifcopenshell.open(str(out))
+        settings = ifcopenshell.geom.settings()
+        settings.set("use-world-coords", True)
+        v = np.array(ifcopenshell.geom.create_shape(settings, ios.by_id(int(a))).geometry.verts).reshape(-1, 3)
+        ios_z = float(v[v[:, 0] < 4.9, 2].max())
+        results[initial] = (slop_z, ios_z)
+        expected = 2.5 + 1.1 * math.tan(0.4)
+        assert slop_z == pytest.approx(expected, abs=1e-4)
+        assert ios_z == pytest.approx(expected, abs=1e-4)
+    assert results[3.0][0] == pytest.approx(results[8.0][0], abs=1e-4)
+    assert results[3.0][1] == pytest.approx(results[8.0][1], abs=1e-4)
+
+
 # ---------------------------------------------------------------------------
 # Issue #200: Elements in IfcElementAssembly (walls, slabs, curtain walls)
 # ---------------------------------------------------------------------------
@@ -372,7 +516,7 @@ def test_issue_200_walls_slabs_and_curtain_walls_in_element_assembly(tmp_path):
             unit_e = Ref(
                 tx.create_typed(
                     "IfcElementAssembly",
-                    (slopifc.generate_global_id(), None, "PrefabUnit", None, None, None, None, None, None, E("USERDEFINED")),
+                    (slopifc.generate_global_id(), None, "PrefabUnit", None, "PREFAB_UNIT", None, None, None, None, E("USERDEFINED")),
                 )
             )
             tx.create_typed(
@@ -486,7 +630,8 @@ def test_issue_199_preserves_reference_line_layers_and_placement(tmp_path, sense
             to_world = get_local_placement(w.ObjectPlacement)
             settings = ifcopenshell.geom.settings()
             settings.set("use-world-coords", True)
-            y = np.array(ifcopenshell.geom.create_shape(settings, w).geometry.verts).reshape(-1, 3)[:, 1]
+            verts = np.array(ifcopenshell.geom.create_shape(settings, w).geometry.verts).reshape(-1, 3)
+            y = verts[:, 1]
             axis_rep = next(r for r in w.Representation.Representations if r.RepresentationIdentifier == "Axis")
             axis_pt = axis_rep.Items[0].Points[0].Coordinates
             usage = f.by_type("IfcMaterialLayerSetUsage")[0]
@@ -495,34 +640,103 @@ def test_issue_199_preserves_reference_line_layers_and_placement(tmp_path, sense
             layer_a = ref_y + usage.OffsetFromReferenceLine
             layer_b = layer_a + sign * 0.4
             s = f.by_type("IfcOutlet")[0].ObjectPlacement
+            sock_xyz = get_local_placement(s)[:3, 3]
             return (
                 (float(y.min()), float(y.max())),
                 ref_y,
                 (min(layer_a, layer_b), max(layer_a, layer_b)),
+                sock_xyz,
                 s.PlacementRelTo == w.ObjectPlacement,
             )
 
         # Height change: placement, reference line, layers, and socket attachment all stay intact.
         model.execute_bim_command("update_wall", {"wall_id": wall, "height": 3.5})
-        body_y, ref_y, layer_y, hangs = inspect("height")
+        body_y, ref_y, layer_y, sock_xyz, hangs = inspect("height")
         assert body_y == pytest.approx((0.0, 0.4), abs=1e-6)
         assert ref_y == pytest.approx(0.0, abs=1e-6)
         assert layer_y == pytest.approx((0.0, 0.4), abs=1e-6)
+        np.testing.assert_allclose(sock_xyz, (1.0, 0.4, 0.3), atol=1e-6)
         assert hangs is True
 
-        # Move wall by +2.0 in Y: reference line and layers stay aligned with the moved body.
+        # Move wall by +2.0 in Y: reference line, layers, AND socket move rigidly together (#199)!
         model.execute_bim_command("update_wall", {"wall_id": wall, "start": (0, 2.2), "end": (4, 2.2)})
-        body_y, ref_y, layer_y, _ = inspect("moved")
+        body_y, ref_y, layer_y, sock_xyz, hangs = inspect("moved")
         assert body_y == pytest.approx((2.0, 2.4), abs=1e-6)
         assert ref_y == pytest.approx(2.0, abs=1e-6)
         assert layer_y == pytest.approx((2.0, 2.4), abs=1e-6)
+        np.testing.assert_allclose(sock_xyz, (1.0, 2.4, 0.3), atol=1e-6)
+        assert hangs is True
 
-        # Undo restores height-only state with socket still hanging on wall.
+        # Raise base_z by 0.5: socket moves up with the wall and stays attached.
+        model.execute_bim_command("update_wall", {"wall_id": wall, "base_z": 0.5})
+        _, _, _, sock_xyz, hangs = inspect("raised")
+        np.testing.assert_allclose(sock_xyz, (1.0, 2.4, 0.8), atol=1e-6)
+        assert hangs is True
+
+        # Rotate wall 90 deg: socket rotates rigidly with the wall and stays attached.
+        model.execute_bim_command("update_wall", {"wall_id": wall, "start": (0, 2.2), "end": (0, 6.2)})
+        _, _, _, sock_xyz, hangs = inspect("rotated")
+        np.testing.assert_allclose(sock_xyz, (-0.2, 3.2, 0.8), atol=1e-6)
+        assert hangs is True
+
+        # Undo restores raised -> moved -> height-only cleanly.
         model.undo()
-        body_y, ref_y, layer_y, hangs = inspect("undone")
+        model.undo()
+        model.undo()
+        body_y, ref_y, layer_y, sock_xyz, hangs = inspect("undone")
         assert body_y == pytest.approx((0.0, 0.4), abs=1e-6)
         assert ref_y == pytest.approx(0.0, abs=1e-6)
+        np.testing.assert_allclose(sock_xyz, (1.0, 0.4, 0.3), atol=1e-6)
         assert hangs is True
+
+
+def test_issue_199_three_point_straight_axis_preserves_offset(tmp_path):
+    """Finding #6: 3-point straight Axis polyline at y=0.1 keeps axis Y=0.1 across height edits."""
+    with slopifc.create("IFC4") as model:
+        at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+        storey_at = Ref(model.by_id(int(at.storey)).ObjectPlacement.id)
+        with model.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            root_e = lambda kind, *a: new(kind, slopifc.generate_global_id(), None, *a)
+            pt = lambda *c: new("IfcCartesianPoint", [float(v) for v in c])
+            axes = lambda *c: new("IfcAxis2Placement3D", pt(*c), None, None)
+            solid = new(
+                "IfcExtrudedAreaSolid",
+                new("IfcRectangleProfileDef", E("AREA"), None, None, 4.0, 0.4),
+                axes(2, 0.2, 0),
+                new("IfcDirection", [0.0, 0.0, 1.0]),
+                3.0,
+            )
+            line = new("IfcPolyline", [pt(0, 0.1), pt(2, 0.1), pt(4, 0.1)])
+            place = new("IfcLocalPlacement", storey_at, axes(0, 0, 0))
+            shape = new(
+                "IfcProductDefinitionShape",
+                None,
+                None,
+                [
+                    new("IfcShapeRepresentation", Ref(at.axis_context), "Axis", "Curve2D", [line]),
+                    new("IfcShapeRepresentation", Ref(at.body_context), "Body", "SweptSolid", [solid]),
+                ],
+            )
+            wall = root_e("IfcWall", "Wall3Pt", None, None, place, shape, None, E("SOLIDWALL"))
+            layers = new(
+                "IfcMaterialLayerSet",
+                [new("IfcMaterialLayer", new("IfcMaterial", "Concrete", None, None), 0.4, None, None, None, None, None)],
+                None,
+                None,
+            )
+            root_e("IfcRelAssociatesMaterial", None, None, [wall], new("IfcMaterialLayerSetUsage", layers, E("AXIS2"), E("POSITIVE"), -0.1, None))
+            root_e("IfcRelContainedInSpatialStructure", None, None, [wall], Ref(at.storey))
+
+        model.execute_bim_command("update_wall", {"wall_id": wall, "height": 3.5})
+        out = tmp_path / "three_pt_axis.ifc"
+        model.save(out)
+    _validate_ifc(out)
+    f = ifcopenshell.open(str(out))
+    w = f.by_type("IfcWall")[0]
+    axis_rep = next(r for r in w.Representation.Representations if r.RepresentationIdentifier == "Axis")
+    coords = [p.Coordinates for p in axis_rep.Items[0].Points]
+    assert all(c[1] == pytest.approx(0.1, abs=1e-6) for c in coords)
 
 
 # ---------------------------------------------------------------------------
@@ -624,3 +838,72 @@ def test_issue_177_l_butt_corner_re_solves_on_thickness_change(tmp_path):
         out = tmp_path / "l_butt.ifc"
         model.save(out)
     _validate_ifc(out)
+
+
+def test_issue_177_partner_t_joint_cascade_and_thickening_conflict(tmp_path):
+    """Finding #4: re-solving A-B cleans up stale B-D T-joints and refuses thickening into parallel T-stem."""
+    # Case 1: Moving A shortens B past D; stale B-D relation must be dropped cleanly.
+    with slopifc.create("IFC4") as model:
+        at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+        w = lambda n, s, e: do("create_straight_wall", storey_id=Ref(at.storey), start=s, end=e, base_z=0, thickness=0.3, height=3, name=n)["wall_id"]
+        a, b, c, d = w("A", (0, 0), (5, 0)), w("B", (5, 0), (5, 4)), w("C", (5, 4), (0, 4)), w("D", (5, 1), (8, 1))
+        do("join_walls", wall_a_id=a, wall_b_id=b)
+        do("join_walls", wall_a_id=b, wall_b_id=c)
+        do("join_walls", wall_a_id=b, wall_b_id=d, mode="t_butt")
+
+        do("update_wall", wall_id=a, start=(0, 3), end=(5, 3))
+        assert set(model.execute_bim_query("recognize_wall_details", b)["connected_wall_ids"]) == {a, c}
+        assert model.execute_bim_query("recognize_wall_details", d)["connected_wall_ids"] == []
+        out = tmp_path / "stale_cleaned.ifc"
+        model.save(out)
+    _validate_ifc(out)
+
+    # Case 2: Thickening B into a parallel T-stem D on A refuses atomically with AmbiguousWallJunction.
+    for mode in ("l_miter", "l_butt"):
+        with slopifc.create("IFC4") as model:
+            at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+            do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+            w = lambda n, s, e: do("create_straight_wall", storey_id=Ref(at.storey), start=s, end=e, base_z=0, thickness=0.3, height=3, name=n)["wall_id"]
+            a, b, d = w("A", (0, 0), (5, 0)), w("B", (5, 0), (5, 4)), w("D", (4.65, 0), (4.65, 3))
+            do("join_walls", wall_a_id=a, wall_b_id=b, mode=mode)
+            do("join_walls", wall_a_id=a, wall_b_id=d, mode="t_butt")
+            rev_before = model.get_revision()
+            with pytest.raises(slopifc.IfcEditError):
+                do("update_wall", wall_id=b, thickness=1.0)
+            assert model.get_revision() == rev_before
+            assert model.execute_bim_query("recognize_wall", b)["thickness"] == pytest.approx(0.3)
+
+
+def test_issue_177_remove_product_squares_partner_end_and_keeps_other_joints(tmp_path):
+    """Finding #5: remove_product(a) on A-B-C squares B's start while preserving B-C miter and undo/redo."""
+    with slopifc.create("IFC4") as model:
+        at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+        w = lambda n, s, e: do("create_straight_wall", storey_id=Ref(at.storey), start=s, end=e, base_z=0, thickness=0.3, height=3, name=n)["wall_id"]
+        a, b, c = w("A", (0, 0), (5, 0)), w("B", (5, 0), (5, 4)), w("C", (5, 4), (0, 4))
+        do("join_walls", wall_a_id=a, wall_b_id=b)
+        do("join_walls", wall_a_id=b, wall_b_id=c)
+
+        model.remove_product(a)
+        db = model.execute_bim_query("recognize_wall_details", b)
+        assert db["start_skew"] == pytest.approx(0.0)
+        assert db["end_skew"] == pytest.approx(-0.15)
+        assert db["connected_wall_ids"] == [c]
+
+        out = tmp_path / "removed_partner.ifc"
+        model.save(out)
+        _validate_ifc(out)
+
+        # Verify actual mesh of B starts square at y = 0.0 (not mitered -0.15..+0.15).
+        ios = ifcopenshell.open(str(out))
+        settings = ifcopenshell.geom.settings()
+        settings.set("use-world-coords", True)
+        v = np.array(ifcopenshell.geom.create_shape(settings, ios.by_id(int(b))).geometry.verts).reshape(-1, 3)
+        assert float(v[:, 1].min()) == pytest.approx(0.0, abs=1e-6)
+
+        # Undo restores A and B's start miter cleanly.
+        model.undo()
+        db_undo = model.execute_bim_query("recognize_wall_details", b)
+        assert db_undo["start_skew"] == pytest.approx(0.15)
+        assert set(db_undo["connected_wall_ids"]) == {a, c}

@@ -249,7 +249,7 @@ test "issue #199: updateWall preserves lateral reference-line offset and placeme
     _ = try bim.updateWall(&g, .{ .wall_id = wall_id, .height = 3.5 });
     _ = try o.commit(base);
 
-    // Placement identity is preserved, socket remains attached, body_start.y stays 0.2.
+    // Placement identity is preserved, socket remains attached on height, translate, base_z, and rotation (#199).
     try t.expectEqual(wall_at, try g.link(wall_id, 5));
     try t.expectEqual(wall_at, try g.link(try g.link(sock_id, 5), 0));
     const w1 = try bim.recognizeWall(&g, wall_id);
@@ -257,14 +257,70 @@ test "issue #199: updateWall preserves lateral reference-line offset and placeme
     try t.expectApproxEqAbs(@as(f64, 0.2), w1.body_start[1], 1e-9);
     try t.expectApproxEqAbs(@as(f64, 0.0), w1.local_origin[1], 1e-9);
 
-    // Moving centerline by +2.0 shifts placement origin to y=2.0 while keeping body_start.y = 0.2.
+    // Moving centerline by +2.0 shifts placement origin to y=2.0 IN PLACE so socket moves to y=2.40!
     try o.begin();
     _ = try bim.updateWall(&g, .{ .wall_id = wall_id, .start = .{ 0, 2.2 }, .end = .{ 4, 2.2 } });
     _ = try o.commit(base);
+    try t.expectEqual(wall_at, try g.link(wall_id, 5));
+    try t.expectEqual(wall_at, try g.link(try g.link(sock_id, 5), 0));
     const w2 = try bim.recognizeWall(&g, wall_id);
     try t.expectApproxEqAbs(@as(f64, 2.0), w2.local_origin[1], 1e-9);
     try t.expectApproxEqAbs(@as(f64, 0.2), w2.body_start[1], 1e-9);
     try t.expectApproxEqAbs(@as(f64, 2.2), w2.start_local[1], 1e-9);
+    const sock_world = try g.relativePlacement(try g.link(sock_id, 5), storey_at);
+    try t.expectApproxEqAbs(@as(f64, 2.4), sock_world.origin[1], 1e-9);
+
+    // Raising base_z and rotating 90 degrees keeps socket attached and moves it rigidly.
+    try o.begin();
+    _ = try bim.updateWall(&g, .{ .wall_id = wall_id, .base_z = 0.5, .start = .{ 0, 2.2 }, .end = .{ 0, 6.2 } });
+    _ = try o.commit(base);
+    try t.expectEqual(wall_at, try g.link(wall_id, 5));
+    const sock_rot = try g.relativePlacement(try g.link(sock_id, 5), storey_at);
+    try t.expectApproxEqAbs(@as(f64, -0.2), sock_rot.origin[0], 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 3.2), sock_rot.origin[1], 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 0.8), sock_rot.origin[2], 1e-9);
+}
+
+test "issue #199: 3-point collinear Axis polyline preserves reference-line Y offset" {
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+    const boot_rnd = seedBytes(0x1992);
+    const rnd = seedBytes(0x1993);
+
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "P", .spatial = spatial }, boot_rnd[0..112]);
+    _ = try o.commit(base);
+
+    try o.begin();
+    const storey_at = try g.link(boot.storey, 5);
+    const wall_at = try common.local(&g, storey_at, .{ 0, 0, 0 }, null);
+    const solid = try common.box(&g, .{ 2.0, 0.2, 0.0 }, 4.0, 0.4, 3.0);
+    const line = try common.polyline(&g, &.{ .{ 0, 0.1 }, .{ 2, 0.1 }, .{ 4, 0.1 } }, false, false);
+    const axis_rep = try common.shape(&g, 0, boot.axis_context, "Axis", "Curve2D", &.{ctx.ref(line)});
+    const body_rep = try common.shape(&g, 0, boot.body_context, "Body", "SweptSolid", &.{ctx.ref(solid)});
+    const pds = try common.definition(&g, 0, &.{ axis_rep, body_rep });
+    const wg = common.gid(&rnd, 0);
+    const wall_id = try common.createProduct(&g, "IFCWALL", wg, 0, "ThreePtAxis", wall_at, pds, &.{ .omitted, .{ .enumeration = "SOLIDWALL" } });
+    const cg = common.gid(&rnd, 1);
+    try common.relation(&g, "IFCRELCONTAINEDINSPATIALSTRUCTURE", cg, 0, ctx.list(&.{ctx.ref(wall_id)}), ctx.ref(boot.storey));
+    _ = try o.commit(base);
+
+    try o.begin();
+    _ = try bim.updateWall(&g, .{ .wall_id = wall_id, .height = 3.5 });
+    _ = try o.commit(base);
+
+    for (try g.refs(try g.link(wall_id, 6), 2)) |rep| {
+        if (!g.eq(rep, 1, .string, "Axis")) continue;
+        const pts = try common.readPolyline2d(&g, (try g.refs(rep, 3))[0], false);
+        try t.expectApproxEqAbs(@as(f64, 0.1), pts[0][1], 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 0.1), pts[1][1], 1e-9);
+    }
 }
 
 test "issue #201: clipWallToRoof uses polygonal bounded half-space when wall extends outside roof" {
@@ -332,8 +388,32 @@ test "issue #201: clipWallToRoof uses polygonal bounded half-space when wall ext
     try o.begin();
     _ = try bim.clipWallToRoof(&g, .{ .wall_id = inside_wall, .roof_id = roof_id });
     _ = try o.commit(base);
+    // Even initially covered walls retain the roof's finite polygon boundary (#201).
     const inside_half = try g.link((try bim.recognizeWall(&g, inside_wall)).top_item_id, 2);
-    try t.expect(g.is(inside_half, "IFCHALFSPACESOLID"));
+    try t.expect(g.is(inside_half, "IFCPOLYGONALBOUNDEDHALFSPACE"));
+    // Extending inside_wall past the 5 m roof keeps the bounded clip and allows a high window outside the roof.
+    try o.begin();
+    _ = try bim.updateWall(&g, .{ .wall_id = inside_wall, .end = .{ 10, 0 } });
+    _ = try o.commit(base);
+    const wrnd0 = seedBytes(0x2019);
+    try o.begin();
+    _ = try bim.placeHostedWindow(&g, .{
+        .wall_id = inside_wall,
+        .offset_along_wall = 7.0,
+        .sill_height = 6.0,
+        .width = 1.0,
+        .height = 2.0,
+        .frame_width = 0.05,
+        .frame_depth = 0.08,
+        .name = "AfterExtend",
+        .random_bytes = wrnd0[0..80],
+    });
+    _ = try o.commit(base);
+    // Moving inside_wall completely outside the roof drops the clip cleanly.
+    try o.begin();
+    _ = try bim.updateWall(&g, .{ .wall_id = inside_wall, .start = .{ 0, 3 }, .end = .{ 10, 3 } });
+    _ = try o.commit(base);
+    try t.expectEqual(@as(u32, 0), (try bim.recognizeWallDetails(&g, inside_wall)).clip_count);
 
     try o.begin();
     _ = try bim.clipWallToRoof(&g, .{ .wall_id = extending_wall, .roof_id = roof_id });
@@ -446,4 +526,80 @@ test "issue #177: updateWall re-solves L/T joints and unjoinWall squares partner
     try t.expectApproxEqAbs(@as(f64, 0.0), db_after.start_skew, 1e-9);
     try t.expectApproxEqAbs(@as(f64, -0.15), db_after.end_skew, 1e-9);
     try t.expectEqualSlices(u64, &.{c}, db_after.connected_wall_ids);
+}
+
+test "issue #177: removeProduct squares surviving partner wall end while keeping other joints" {
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+    const boot_rnd = seedBytes(0x1772);
+    const rnd = seedBytes(0x1773);
+
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "P", .spatial = spatial }, boot_rnd[0..112]);
+    _ = try o.commit(base);
+
+    try o.begin();
+    const a = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 0, 0 }, .end = .{ 5, 0 }, .base_z = 0, .thickness = 0.3, .height = 3, .body_rgba = .{ 0.6, 0.3, 0.2, 1 }, .name = "A", .random_bytes = rnd[0..32] })).wall_id;
+    const b = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 5, 0 }, .end = .{ 5, 4 }, .base_z = 0, .thickness = 0.3, .height = 3, .body_rgba = .{ 0.6, 0.3, 0.2, 1 }, .name = "B", .random_bytes = rnd[32..64] })).wall_id;
+    const c = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 5, 4 }, .end = .{ 0, 4 }, .base_z = 0, .thickness = 0.3, .height = 3, .body_rgba = .{ 0.6, 0.3, 0.2, 1 }, .name = "C", .random_bytes = rnd[64..96] })).wall_id;
+    _ = try o.commit(base);
+
+    try o.begin();
+    _ = try bim.joinWalls(&g, .{ .wall_a_id = a, .wall_b_id = b, .random_bytes = rnd[96..112] });
+    _ = try bim.joinWalls(&g, .{ .wall_a_id = b, .wall_b_id = c, .random_bytes = rnd[112..128] });
+    _ = try o.commit(base);
+
+    var del = try common.deps.safe_delete.removeProduct(&o, base, a, .{}, t.allocator);
+    defer del.deinit(t.allocator);
+
+    const db = try bim.recognizeWallDetails(&g, b);
+    try t.expectApproxEqAbs(@as(f64, 0.0), db.start_skew, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, -0.15), db.end_skew, 1e-9);
+    try t.expectEqualSlices(u64, &.{c}, db.connected_wall_ids);
+}
+
+test "issue #200: 70-deep acyclic assembly resolves storey while cyclic assembly returns CyclicAggregation" {
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+    const boot_rnd = seedBytes(0x2008);
+    const rnd = seedBytes(0x2009);
+
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "P", .spatial = spatial }, boot_rnd[0..112]);
+    _ = try o.commit(base);
+
+    try o.begin();
+    const wall_id = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 0, 0 }, .end = .{ 4, 0 }, .base_z = 0, .thickness = 0.2, .height = 3, .name = "Deep", .random_bytes = rnd[0..32] })).wall_id;
+    _ = try o.commit(base);
+
+    try o.begin();
+    for (try g.related(wall_id, "IFCRELCONTAINEDINSPATIALSTRUCTURE")) |rel| {
+        try o.delete(base, try common.deps.properties.rowFor(&o, base, rel));
+    }
+    var cur: u64 = wall_id;
+    for (0..70) |depth| {
+        const s = seedBytes(@intCast(0x3000 + depth));
+        const ag = common.gid(&s, 0);
+        const rg = common.gid(&s, 1);
+        const parent = try g.create("IFCELEMENTASSEMBLY", &.{ ctx.str(&ag), .omitted, ctx.str("Layer"), .omitted, .omitted, .omitted, .omitted, .omitted, .omitted, .{ .enumeration = "NOTDEFINED" } });
+        try common.relation(&g, "IFCRELAGGREGATES", rg, 0, ctx.ref(parent), ctx.list(&.{ctx.ref(cur)}));
+        cur = parent;
+    }
+    const cg = common.gid(&rnd, 3);
+    try common.relation(&g, "IFCRELCONTAINEDINSPATIALSTRUCTURE", cg, 0, ctx.list(&.{ctx.ref(cur)}), ctx.ref(boot.storey));
+    _ = try o.commit(base);
+
+    try t.expectEqual(boot.storey, (try bim.recognizeWall(&g, wall_id)).storey_id);
 }

@@ -406,12 +406,10 @@ pub fn group(g: *const Graph, aggregate: bool, bytes: []const u8, index: usize, 
 pub fn parentOf(g: *const Graph, id: u64, aggregate: bool) !u64 {
     @branchHint(.cold);
     if (aggregate) return g.parent(id, "IFCRELAGGREGATES", 5, 4);
-    var path: [64]u64 = undefined;
-    var seen = std.ArrayList(u64).initBuffer(&path);
+    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
     var current = id;
     while (true) {
-        if (std.mem.indexOfScalar(u64, seen.items, current) != null) return error.CyclicAggregation;
-        seen.appendBounded(current) catch return error.CyclicAggregation;
+        if ((try seen.getOrPut(g.a, current)).found_existing) return error.CyclicAggregation;
         if (g.parent(current, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5)) |container| {
             return container;
         } else |err| if (err != error.MissingParent) return err;
