@@ -716,3 +716,251 @@ def test_issue_202_update_curtain_wall_preserves_pane_and_transom_grid_slots():
         assert model.save_buffered().bytes == before_resize
         model.redo()
         assert model.save_buffered().bytes == after_grow
+
+
+# ------------------------------------------------------------------ Round-1 Review Regressions
+
+
+@pytest.mark.parametrize("schema", ["IFC4", "IFC4X3_ADD2", "IFC2X3"])
+@pytest.mark.parametrize("port_parent", ["world", "building"])
+def test_review_232_world_and_building_relative_ports_move_with_storey(schema: str, port_parent: str):
+    """#232 review: World- and building-relative ports move with update_storey across IFC4/IFC4X3_ADD2/IFC2X3."""
+    with slopifc.create(schema, timestamp="2026-01-01T00:00:00Z") as model:
+        owner = (
+            {
+                "person": "Test",
+                "organization": "Org",
+                "application": "App",
+                "application_identifier": "app",
+                "application_version": "1",
+                "timestamp": 0,
+            }
+            if schema == "IFC2X3"
+            else None
+        )
+        at = model.bootstrap(
+            "P",
+            spatial={"site": "S", "building": "B", "storey": "Ground"},
+            owner=owner,
+        ).created_ids.bootstrap
+        oh = Ref(at.owner_history) if schema == "IFC2X3" else None
+        with model.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            guid = slopifc.generate_global_id
+            place = lambda parent, *p: new(
+                "IfcLocalPlacement",
+                parent,
+                new("IfcAxis2Placement3D", new("IfcCartesianPoint", list(p)), None, None),
+            )
+            storey_pl = model.by_id(at.storey).ObjectPlacement
+            building_pl = model.by_id(at.building).ObjectPlacement
+            pan_pl = place(storey_pl, 1.0, 1.0, 0.0)
+            if schema == "IFC2X3":
+                pan = new("IfcFlowTerminal", guid(), oh, "Pan", None, None, pan_pl, None, None)
+            else:
+                pan = new("IfcSanitaryTerminal", guid(), oh, "Pan", None, None, pan_pl, None, None, E("TOILETPAN"))
+            new("IfcRelContainedInSpatialStructure", guid(), oh, None, None, [pan], Ref(at.storey))
+
+            parent_ref = None if port_parent == "world" else building_pl
+            port_pl = place(parent_ref, 1.0, 1.2, 0.2)
+            if schema == "IFC2X3":
+                port = new("IfcDistributionPort", guid(), oh, "Outlet", None, None, port_pl, None, E("SOURCE"))
+                new("IfcRelConnectsPortToElement", guid(), oh, None, None, port, pan)
+            else:
+                port = new(
+                    "IfcDistributionPort",
+                    guid(),
+                    oh,
+                    "Outlet",
+                    None,
+                    None,
+                    port_pl,
+                    None,
+                    E("SOURCE"),
+                    E("PIPE"),
+                    E("SEWAGE"),
+                )
+                new("IfcRelNests", guid(), oh, None, None, pan, [port])
+
+        before_bytes = model.save_buffered().bytes
+        pan_kind = "IfcFlowTerminal" if schema == "IFC2X3" else "IfcSanitaryTerminal"
+        for elev, expected_port_z in [(3.0, 3.2), (-1.0, -0.8)]:
+            model.execute_bim_command("update_storey", {"storey_id": at.storey, "elevation": elev})
+            zs = {
+                e.Name: round(_world_z(e.ObjectPlacement), 6)
+                for kind in (pan_kind, "IfcDistributionPort")
+                for e in model.by_type(kind)
+            }
+            assert zs == {"Pan": elev, "Outlet": expected_port_z}
+
+        after_bytes = model.save_buffered().bytes
+        _validate_ifcopenshell(after_bytes)
+        model.undo()
+        model.undo()
+        assert model.save_buffered().bytes == before_bytes
+        model.redo()
+        model.redo()
+        assert model.save_buffered().bytes == after_bytes
+
+
+def test_review_216_curtain_wall_last_pane_and_grid_axis_reclamation():
+    """#216 review: Curtain wall shrink/regrow cycles and repeated grid axis updates keep entity counts flat."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        at = model.bootstrap(
+            "P", spatial={"site": "S", "building": "B", "storey": "G"}
+        ).created_ids.bootstrap
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+
+        # 1. Grid axis endpoint updates 3x keep entity and polyline counts flat.
+        grid = do(
+            "create_grid",
+            container_id=Ref(at.storey),
+            name="Grid",
+            u_axes=[{"tag": "A", "start": [0.0, 0.0], "end": [0.0, 1.0]}],
+            v_axes=[{"tag": "1", "start": [0.0, 0.0], "end": [1.0, 0.0]}],
+        )
+        grid_made = (len(model), len(model.by_type("IfcPolyline")))
+        for y in (2.0, 3.0, 4.0):
+            do(
+                "update_grid",
+                grid_id=grid["grid_id"],
+                u_axes=[{"axis_id": grid["u_axis_ids"][0], "tag": "A", "start": [0.0, 0.0], "end": [0.0, y]}],
+            )
+        assert (len(model), len(model.by_type("IfcPolyline"))) == grid_made
+        assert model.purge_unreferenced().removed_ids == ()
+
+        # 2. Curtain wall 2x1 -> remove pane 0 -> shrink to 1 col -> regrow to 2 cols (3 cycles) stays flat.
+        cw = do(
+            "create_curtain_wall",
+            storey_id=Ref(at.storey),
+            start=(0, 0),
+            end=(4, 0),
+            base_z=0,
+            height=3.0,
+            columns=2,
+            rows=1,
+            mullion_width=0.05,
+            mullion_depth=0.15,
+            transom_height=0.05,
+            panel_thickness=0.028,
+            name="CW",
+        )
+        cw_id = cw["curtain_wall_id"]
+        model.remove_product(cw["plate_ids"][0])
+
+        empty_counts = []
+        for _ in range(3):
+            shrunk = do("update_curtain_wall", curtain_wall_id=cw_id, columns=1)
+            assert shrunk["plate_ids"] == []
+            empty_counts.append(
+                (
+                    len(model),
+                    len(model.by_type("IfcRepresentationMap")),
+                    len(model.by_type("IfcExtrudedAreaSolid")),
+                    len(model.by_type("IfcStyledItem")),
+                )
+            )
+            assert model.purge_unreferenced().removed_ids == ()
+            regrown = do("update_curtain_wall", curtain_wall_id=cw_id, columns=2, panel_thickness=0.028)
+            assert len(regrown["plate_ids"]) == 1
+        assert empty_counts[0] == empty_counts[1] == empty_counts[2]
+        _validate_ifcopenshell(model.save_buffered().bytes)
+
+
+def test_review_203_empty_curtain_wall_regrow_and_mixed_spandrel_thickness():
+    """#203 review: 0-pane curtain walls regrow without panel_thickness, and deeper spandrel panes are preserved."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        storey = Ref(
+            model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap.storey
+        )
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+
+        # 1. Remove all 8 panes from a 4x2 wall, then regrow rows=3 and columns=5 without panel_thickness.
+        cw = do(
+            "create_curtain_wall",
+            storey_id=storey,
+            start=(0, 0),
+            end=(6, 0),
+            base_z=0,
+            height=3.6,
+            columns=4,
+            rows=2,
+            mullion_width=0.05,
+            mullion_depth=0.15,
+            transom_height=0.05,
+            panel_thickness=0.028,
+            name="EmptyRegrow",
+        )
+        cw_id = cw["curtain_wall_id"]
+        for pid in cw["plate_ids"]:
+            model.remove_product(pid)
+        assert model.execute_bim_query("recognize_curtain_wall", cw_id)["plate_ids"] == []
+
+        grown_rows = do("update_curtain_wall", curtain_wall_id=cw_id, rows=3)
+        assert len(grown_rows["plate_ids"]) == 4
+        rec_rows = model.execute_bim_query("recognize_curtain_wall", cw_id)
+        assert rec_rows["panel_thickness"] > 0
+
+        grown_cols = do("update_curtain_wall", curtain_wall_id=cw_id, columns=5)
+        assert len(grown_cols["plate_ids"]) == 7
+
+        # Overflowing dimensions and malformed pane coordinates fail cleanly without panicking.
+        with pytest.raises(slopifc.IfcEditError):
+            do("update_curtain_wall", curtain_wall_id=cw_id, columns=65536, rows=65536)
+
+        pane_pt = model.by_id(grown_cols["plate_ids"][0]).ObjectPlacement.RelativePlacement.Location.id
+        with model.transaction() as tx:
+            tx.stage_attributes([(pane_pt, 0, [1e20, 0.0, 0.05])])
+        with pytest.raises(slopifc.IfcEditError):
+            model.execute_bim_query("recognize_curtain_wall", cw_id)
+        model.undo()
+
+        # 2. Mixed pane thickness: give one pane a deeper 43 mm spandrel thickness and verify recognition & update.
+        cw2 = do(
+            "create_curtain_wall",
+            storey_id=storey,
+            start=(0, 5),
+            end=(6, 5),
+            base_z=0,
+            height=3.6,
+            columns=4,
+            rows=2,
+            mullion_width=0.05,
+            mullion_depth=0.15,
+            transom_height=0.05,
+            panel_thickness=0.028,
+            name="SpandrelWall",
+        )
+        cw2_id = cw2["curtain_wall_id"]
+        spandrel_id = cw2["plate_ids"][0]
+        body_ctx = Ref(model.by_type("IfcGeometricRepresentationSubContext")[0].id)
+        rec2 = model.execute_bim_query("recognize_curtain_wall", cw2_id)
+        bay_w = (rec2["length"] - 5 * 0.05) / 4
+        bay_h = (rec2["height"] - 3 * 0.05) / 2
+        with model.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            pt2 = new("IfcCartesianPoint", [0.0, 0.0])
+            ax2 = new("IfcAxis2Placement2D", pt2, None)
+            prof = new("IfcRectangleProfileDef", E("AREA"), None, ax2, bay_w, 0.043)
+            pt3 = new("IfcCartesianPoint", [0.0, 0.0, 0.0])
+            ax3 = new("IfcAxis2Placement3D", pt3, None, None)
+            zdir = new("IfcDirection", [0.0, 0.0, 1.0])
+            solid = new("IfcExtrudedAreaSolid", prof, ax3, zdir, bay_h)
+            rep = new("IfcShapeRepresentation", body_ctx, "Body", "SweptSolid", [solid])
+            pds = new("IfcProductDefinitionShape", None, None, [rep])
+            tx.stage_attributes([(spandrel_id, 6, pds)])
+        model.purge_unreferenced()
+
+        rec_spandrel = model.execute_bim_query("recognize_curtain_wall", cw2_id)
+        assert rec_spandrel["panel_thickness"] == pytest.approx(0.028)
+        assert len(rec_spandrel["plate_ids"]) == 8
+
+        before_h_count = len(model)
+        do("update_curtain_wall", curtain_wall_id=cw2_id, height=4.2)
+        assert len(model) == before_h_count
+        # Spandrel keeps 43 mm depth while canonical panes keep 28 mm depth.
+        spandrel_solid = model.by_id(spandrel_id).Representation.Representations[0].Items[0]
+        assert spandrel_solid.SweptArea.YDim == pytest.approx(0.043)
+        assert spandrel_solid.Depth == pytest.approx((4.2 - 3 * 0.05) / 2)
+        assert model.execute_bim_query("recognize_curtain_wall", cw2_id)["panel_thickness"] == pytest.approx(0.028)
+        _validate_ifcopenshell(model.save_buffered().bytes)
