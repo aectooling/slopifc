@@ -22,6 +22,7 @@ test {
     _ = @import("edit/safe_delete_test.zig");
     _ = @import("edit/scoped_geometry_test.zig");
     _ = @import("edit/transform_test.zig");
+    _ = @import("edit/tx_batch_dedup_test.zig");
     _ = @import("edit/value_test.zig");
     _ = @import("edit/writer_test.zig");
     _ = @import("live_geometry.zig");
