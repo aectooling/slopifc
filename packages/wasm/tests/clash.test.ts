@@ -974,4 +974,174 @@ ${pipe(10, 'A', a[0], a[1], '$')}${pipe(20, 'B', b[0], b[1], '#33')}ENDSEC;END-I
       model.close()
     }
   })
+
+  it('keeps curved open sheets fast and exact on curved vaults and cladding rails (#332)', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    type Mesh = { points: number[][]; faces: number[][] }
+    const vault = (n: number, rise: number, lift: number, thick: number): Mesh => {
+      const points: number[][] = []
+      const faces: number[][] = []
+      const at = (i: number, j: number) => i * (n + 1) + j + 1
+      const k = (n + 1) ** 2
+      const range = [...Array(n).keys()]
+      for (const low of thick ? [0, thick] : [0]) {
+        for (let i = 0; i <= n; i++) {
+          for (let j = 0; j <= n; j++) {
+            points.push([(10 * i) / n, (10 * j) / n, rise * Math.sin((Math.PI * i) / n) + lift - low])
+          }
+        }
+      }
+      for (const i of range) {
+        for (const j of range) {
+          faces.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)], [at(i, j), at(i + 1, j + 1), at(i, j + 1)])
+        }
+      }
+      if (!thick) return { points, faces }
+      const rim = [
+        ...range.map((i) => at(i, 0)),
+        ...range.map((j) => at(n, j)),
+        ...range.map((i) => at(n - i, n)),
+        ...range.map((j) => at(0, n - j)),
+      ]
+      faces.push(
+        ...faces.map((f) => f.map((v) => v + k).reverse()),
+        ...rim.flatMap((a, i) => {
+          const b = rim[(i + 1) % rim.length]!
+          return [[a, a + k, b + k], [a, b + k, b]]
+        }),
+      )
+      return { points, faces }
+    }
+    const runPair = async (a: Mesh, b: Mesh, hardToleranceM: number) => {
+      const lines = [
+        "#1=IFCPROJECT('0YvctVUKr0kugbFTf53O9L',$,'P',$,$,$,$,(#2),#5);",
+        "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#3,$);",
+        '#3=IFCAXIS2PLACEMENT3D(#4,$,$);',
+        '#4=IFCCARTESIANPOINT((0.,0.,0.));',
+        '#5=IFCUNITASSIGNMENT((#6));',
+        '#6=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);',
+        '#7=IFCLOCALPLACEMENT($,#3);',
+      ]
+      for (const [i, { points, faces }] of [a, b].entries()) {
+        const k = 10 * i + 10
+        lines.push(
+          `#${k}=IFCCARTESIANPOINTLIST3D((${points.map((p) => `(${p.map((v) => v.toFixed(6))})`)}));`,
+          `#${k + 1}=IFCTRIANGULATEDFACESET(#${k},$,$,(${faces.map((f) => `(${f})`)}),$);`,
+          `#${k + 2}=IFCSHAPEREPRESENTATION(#2,'Body','Tessellation',(#${k + 1}));`,
+          `#${k + 3}=IFCPRODUCTDEFINITIONSHAPE($,$,(#${k + 2}));`,
+          `#${k + 4}=IFCBUILDINGELEMENTPROXY('${i}YvctVUKr0kugbFTf53O9M',$,$,$,$,#7,#${k + 3},$,$);`,
+        )
+      }
+      const ifc = `ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n${lines.join('\n')}\nENDSEC;\nEND-ISO-10303-21;\n`
+      const session = await runtime.openSession(new TextEncoder().encode(ifc), { worker: false })
+      try {
+        await session.prepareSnapshot()
+        return await session.detectClashes({ mode: 'hard', checkContainment: false, hardToleranceM })
+      } finally {
+        session.dispose()
+      }
+    }
+
+    const slab = vault(7, 2, 0, 0.1)
+    for (const [n, expect5mm, exactDepth] of [
+      [10, 1, 0.0234703],
+      [14, 0, 0.0039631],
+      [20, 1, 0.0096894],
+    ] as const) {
+      const sheet = vault(n, 2, -0.004, 0)
+      const r5 = await runPair(sheet, slab, 0.005)
+      expect(r5.rows, `curved n=${n} @ 5mm`).toHaveLength(expect5mm)
+      expect(Number(r5.summary.detect_ns) / 1e6, `curved n=${n} @ 5mm ms`).toBeLessThan(500)
+      if (expect5mm === 1) expect(r5.rows[0]!.penetration_depth_m).toBeCloseTo(exactDepth, 4)
+
+      const r0 = await runPair(sheet, slab, 0)
+      expect(r0.rows, `curved n=${n} @ 0mm`).toHaveLength(1)
+      expect(r0.rows[0]!.penetration_depth_m).toBeCloseTo(exactDepth, 4)
+    }
+
+    // Positive control & order symmetry: n=14 at 12 mm penetration detects cleanly in both orders.
+    const deep = vault(14, 2, -0.012, 0)
+    const fwd = await runPair(deep, slab, 0.005)
+    const rev = await runPair(slab, deep, 0.005)
+    expect(fwd.rows).toHaveLength(1)
+    expect(rev.rows).toHaveLength(1)
+    expect(fwd.rows[0]!.penetration_depth_m).toBeGreaterThan(0.0115)
+    expect(fwd.rows[0]!.penetration_depth_m).toBeCloseTo(rev.rows[0]!.penetration_depth_m, 7)
+    expect(fwd.rows[0]!.contact_point[0]).toBeCloseTo(rev.rows[0]!.contact_point[0], 7)
+    expect(fwd.rows[0]!.contact_point[1]).toBeCloseTo(rev.rows[0]!.contact_point[1], 7)
+    expect(fwd.rows[0]!.contact_point[2]).toBeCloseTo(rev.rows[0]!.contact_point[2], 7)
+
+    // Cyclic vertex-order invariance on a single crossing triangle (PR #344 Finding 3).
+    const cube: Mesh = {
+      points: [
+        [0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+        [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1],
+      ],
+      faces: [
+        [1, 3, 2], [1, 4, 3], [5, 6, 7], [5, 7, 8],
+        [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6],
+        [3, 4, 8], [3, 8, 7], [4, 1, 5], [4, 5, 8],
+      ],
+    }
+    for (const high of [0.03125, 0.031251]) {
+      const hExact = Math.fround(high)
+      let refDepth: number | null = null
+      let refCp: number[] | null = null
+      const basePts = [
+        [0.25, 0.625, 0.03125],
+        [0.5, 0.875, high],
+        [-0.25, 0.625, 0.03125],
+      ]
+      for (let rotIdx = 0; rotIdx < 3; rotIdx++) {
+        const triSheet: Mesh = {
+          points: basePts.slice(rotIdx).concat(basePts.slice(0, rotIdx)),
+          faces: [[1, 2, 3]],
+        }
+        const rLow = await runPair(triSheet, cube, 0.001)
+        expect(rLow.rows).toHaveLength(1)
+        expect(rLow.rows[0]!.penetration_depth_m).toBeCloseTo(hExact, 7)
+        if (refDepth === null) {
+          refDepth = rLow.rows[0]!.penetration_depth_m
+          refCp = [...rLow.rows[0]!.contact_point]
+        } else {
+          expect(rLow.rows[0]!.penetration_depth_m).toBe(refDepth)
+          expect(rLow.rows[0]!.contact_point).toEqual(refCp)
+        }
+        const rBelow = await runPair(triSheet, cube, hExact - 1e-12)
+        expect(rBelow.rows).toHaveLength(1)
+        const rAt = await runPair(triSheet, cube, hExact)
+        expect(rAt.rows).toHaveLength(1)
+        const rAbove = await runPair(triSheet, cube, hExact + 1e-12)
+        expect(rAbove.rows).toHaveLength(0)
+      }
+    }
+
+    // 64-triangle crossing strip with a 0.031251 vertex peak (standalone and paired
+    // with an unrelated 64-triangle exterior strip) must preserve exact depth and
+    // Contact X = 0.375 regardless of BVH path selection (PR #344 Round-2 P2).
+    const peakExact = Math.fround(0.031251)
+    for (const otherSteps of [0, 32, 33]) {
+      const strip: Mesh = { points: [], faces: [] }
+      for (const compIdx of [0, 1]) {
+        const steps = compIdx === 0 ? 32 : otherSteps
+        if (!steps) continue
+        const start = strip.points.length + 1
+        for (let j = 0; j <= steps; j++) {
+          const x = compIdx === 0 ? -0.25 + j / steps : 2 + j / steps
+          const z = compIdx === 1 ? 0.015625 : j === 16 ? 0.031251 : 0.03125
+          strip.points.push([x, 0.375, z], [x, 0.625, z])
+          const u = start + 2 * j
+          if (j > 0) strip.faces.push([u - 2, u, u + 1], [u - 2, u + 1, u - 1])
+        }
+      }
+      for (const tol of [0.001, peakExact]) {
+        const res = await runPair(strip, cube, tol)
+        expect(res.rows, `strip other=${otherSteps} tol=${tol}`).toHaveLength(1)
+        expect(res.rows[0]!.penetration_depth_m).toBe(peakExact)
+        expect(res.rows[0]!.contact_point[0]).toBeCloseTo(0.375, 12)
+      }
+      const resAbove = await runPair(strip, cube, peakExact + 1e-12)
+      expect(resAbove.rows, `strip other=${otherSteps} above`).toHaveLength(0)
+    }
+  })
 })
