@@ -45,6 +45,7 @@ pub const BufferedSave = struct {
 };
 pub const EditState = struct {
     diff_bytes: ?[]u8 = null,
+    bim_bytes: ?[]u8 = null,
     visibility: ?@import("../edit/properties.zig").VisibilityCache = null,
     property_names: ?@import("../edit/properties.zig").PropertyNames = null,
     prepared_index: ?PreparedIndex = null,

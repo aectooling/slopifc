@@ -637,3 +637,26 @@ test "metadata of many entities stops when its token is requested" {
     try eq(Status.cancelled, native.slopifc_native_edit_project_metadata(owner, &.{ wall, 2 }, 2, token, &result, null));
     try expect(result == null);
 }
+
+test "opening a path longer than 32,767 bytes returns an io_error instead of crashing (#185)" {
+    const long_path = try a.alloc(u8, 40_000);
+    defer a.free(long_path);
+    @memset(long_path, 'x');
+    var handle: ?*session.Owner = null;
+    var err_handle: ?*native.testing.EditError = null;
+    const status = native.slopifc_native_edit_open_path(long_path.ptr, long_path.len, null, &handle, &err_handle);
+    try eq(Status.io_error, status);
+    try expect(handle == null);
+    try expect(err_handle != null);
+    defer native.slopifc_native_edit_error_release(err_handle);
+    var view: native.testing.EditErrorView = undefined;
+    try eq(Status.ok, native.slopifc_native_edit_error_view(err_handle, &view, @sizeOf(@TypeOf(view))));
+    const reason = view.reason.ptr.?[0..@intCast(view.reason.len)];
+    try expect(std.mem.startsWith(u8, reason, "NameTooLong:"));
+
+    // Truncated multibyte UTF-8 tail must return BadPathName without panicking in calcUtf16LeLen.
+    const owner = try model();
+    defer close(owner);
+    const bad_utf8 = [_]u8{ 'a', 0xe2 };
+    try std.testing.expectError(error.BadPathName, session.readSource(owner, &bad_utf8, null));
+}

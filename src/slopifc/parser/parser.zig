@@ -4,6 +4,7 @@
 //!   defer file.deinit();
 
 const std = @import("std");
+const builtin = @import("builtin");
 pub const Tokenizer = @import("step_tokenizer.zig");
 pub const EntityInstance = @import("entity_instance.zig");
 pub const IfcFile_ = @import("ifc_file.zig");
@@ -125,11 +126,17 @@ fn ownSourceName(file: *IfcFile, name: []const u8) Error!void {
 
 /// The whole file, owned by the caller.
 pub fn readSource(io: std.Io, allocator: std.mem.Allocator, path: []const u8) Error![]u8 {
+    if (!std.unicode.utf8ValidateSlice(path)) return Error.BadPathName;
+    if (builtin.os.tag == .windows) {
+        const wide_len = std.unicode.calcUtf16LeLen(path) catch return Error.BadPathName;
+        if (wide_len > std.os.windows.PATH_MAX_WIDE) return Error.IoError;
+    }
     return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited) catch |e| {
         return switch (e) {
             error.FileNotFound => Error.FileNotFound,
             error.AccessDenied => Error.AccessDenied,
             error.IsDir => Error.IsDir,
+            error.BadPathName => Error.BadPathName,
             error.OutOfMemory => Error.OutOfMemory,
             error.StreamTooLong => Error.FileTooBig,
             else => Error.IoError,
@@ -179,4 +186,11 @@ test "strict parsing validates complex entity record syntax" {
         try std.testing.expect(result.file == null);
         try std.testing.expectEqual(DiagnosticCode.malformed_token, result.diagnostics[0].code);
     }
+}
+
+test "readSource rejects truncated multibyte UTF-8 path without panicking (#185)" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const bad_utf8 = [_]u8{ 'a', 0xe2 };
+    try std.testing.expectError(Error.BadPathName, readSource(threaded.io(), std.testing.allocator, &bad_utf8));
 }

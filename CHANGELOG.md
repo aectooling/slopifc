@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Core performance: add runtime x86_64 CPUID SHA-NI dispatch in baseline libraries, batch `removeProducts` member-list rewrites once per relationship, make `.NET` `EntityAt`/`Count` and Python `len(model)` O(1) via `slopifc_native_edit_read_state`, index `ReplaceProductGeometry` holder lookups across base and bulk rows, cache product property-set assignment indexes for `psets([id])`, and keep `addPropertySet`/`addQuantitySet` GUID and occurrence-name checks O(1) (#268, #271, #254, #237, #137, #129).
+- Localized planar CSG cuts, multi-level spatial plane-hash indexing, windowed plane-pair tracing, and face-backed opening intersection pre-checks allow large triangulated ground meshes and thin curved plates with hundreds of openings to cut cleanly within the per-product work budget (#133, #148).
 - `IfcAdvancedBrep` faces on an `IfcSphericalSurface` or an `IfcToroidalSurface` are drawn, with or without a seam and with any holes. A record for a face that cannot be drawn names its surface or curve (#255).
 - `IfcSweptDiskSolidPolygonal` rounds its corners with a `FilletRadius` (#125).
 - A solid with several large curved faces is drawn coarser instead of left out when it exceeds its limits, and one large face no longer depends on how late it does (#122).

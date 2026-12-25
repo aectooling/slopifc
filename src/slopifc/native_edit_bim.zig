@@ -215,7 +215,16 @@ fn prepare(al: std.mem.Allocator, bytes: []const u8) ConvertError!Prepared {
         inline for (request.command_names, 0..) |label, i| {
             const handler = @field(request.commands, label);
             if (opcode == 0 and std.mem.eql(u8, name, label)) {
-                payload = try toValue(Input(handler), al, input, false);
+                const In = Input(handler);
+                // Scalar-ID wall commands (`unjoin_wall`, `unclip_wall`) accept either a bare
+                // entity ID or `{"wall_id": id}` like every other wall command.
+                if (In == u64 and input == .object) {
+                    if (input.object.count() != 1) return error.MalformedValue;
+                    const wall_id = input.object.get("wall_id") orelse return error.MalformedValue;
+                    payload = try toValue(u64, al, wall_id, false);
+                } else {
+                    payload = try toValue(In, al, input, false);
+                }
                 opcode = i + 1;
                 index = i;
             }
@@ -335,4 +344,99 @@ test "BIM JSON authors a wall with a window and a slab, and recognizes the wall"
     const again = try std.fmt.bufPrint(&buffer, "{{\"command\":\"create_slab\",\"input\":{{\"storey_id\":{d},\"outline\":[[0,0],[1,0],[1,1]],\"base_z\":0,\"thickness\":0.2}}}}", .{storey});
     try std.testing.expectEqual(native.EditStatus.stale_revision, slopifc_native_edit_bim_execute(owner, again.ptr, again.len, &stale, &result, null));
     try std.testing.expect(result == null);
+}
+
+test "BIM JSON queries all return named objects and unjoin/unclip accept wall_id or scalar (#189, #191)" {
+    comptime {
+        for (queries) |q| {
+            const info = @typeInfo(q.Output);
+            if (info != .@"struct" or info.@"struct".is_tuple)
+                @compileError("BIM query " ++ q.name ++ " must return a named struct");
+        }
+        for (request.command_names) |label| {
+            const out_t = Payload(@field(request.commands, label));
+            const info = @typeInfo(out_t);
+            if (info != .@"struct" or info.@"struct".is_tuple)
+                @compileError("BIM command " ++ label ++ " must return a named struct");
+        }
+    }
+
+    const native = abi.testing;
+    var model: ?*session.Owner = null;
+    try std.testing.expectEqual(native.EditStatus.ok, create.slopifc_native_edit_create(0, "2026-12-13T00:00:00Z", 20, null, &model, null));
+    const owner = model.?;
+    defer {
+        abi.slopifc_native_edit_close(owner);
+        abi.slopifc_native_edit_release(owner);
+    }
+    var boot: create.Bootstrap = .{ .flags = 1, .project_name = .from("BIM"), .site = .from("Site"), .building = .from("Building"), .storey = .from("Ground") };
+    var result: ?*session.Result = null;
+    try std.testing.expectEqual(native.EditStatus.ok, create.slopifc_native_edit_bootstrap(owner, &boot, null, &result, null));
+    const storey = result.?.created.?.bootstrap.storey;
+    result.?.release();
+
+    var buffer: [512]u8 = undefined;
+    const w1_req = try std.fmt.bufPrint(&buffer, "{{\"command\":\"create_straight_wall\",\"input\":{{\"storey_id\":{d},\"start\":[0,0],\"end\":[4,0],\"base_z\":0,\"thickness\":0.2,\"height\":3,\"name\":\"A\"}}}}", .{storey});
+    try std.testing.expectEqual(native.EditStatus.ok, slopifc_native_edit_bim_execute(owner, w1_req.ptr, w1_req.len, null, &result, null));
+    const wall_a = try std.fmt.parseInt(u64, result.?.bytes[11..std.mem.indexOfScalar(u8, result.?.bytes, ',').?], 10);
+    result.?.release();
+
+    const w2_req = try std.fmt.bufPrint(&buffer, "{{\"command\":\"create_straight_wall\",\"input\":{{\"storey_id\":{d},\"start\":[4,0],\"end\":[4,3],\"base_z\":0,\"thickness\":0.2,\"height\":3,\"name\":\"B\"}}}}", .{storey});
+    try std.testing.expectEqual(native.EditStatus.ok, slopifc_native_edit_bim_execute(owner, w2_req.ptr, w2_req.len, null, &result, null));
+    const wall_b = try std.fmt.parseInt(u64, result.?.bytes[11..std.mem.indexOfScalar(u8, result.?.bytes, ',').?], 10);
+    result.?.release();
+
+    const join_req = try std.fmt.bufPrint(&buffer, "{{\"command\":\"join_walls\",\"input\":{{\"wall_a_id\":{d},\"wall_b_id\":{d}}}}}", .{ wall_a, wall_b });
+    try std.testing.expectEqual(native.EditStatus.ok, slopifc_native_edit_bim_execute(owner, join_req.ptr, join_req.len, null, &result, null));
+    result.?.release();
+
+    // #191: recognize_wall_details returns a JSON object with named fields.
+    const details_req = try std.fmt.bufPrint(&buffer, "{{\"query\":\"recognize_wall_details\",\"input\":{d}}}", .{wall_a});
+    try std.testing.expectEqual(native.EditStatus.ok, slopifc_native_edit_bim_execute(owner, details_req.ptr, details_req.len, null, &result, null));
+    try std.testing.expect(std.mem.startsWith(u8, result.?.bytes, "{\"wall_id\":"));
+    try std.testing.expect(std.mem.indexOf(u8, result.?.bytes, "\"connected_wall_ids\":[") != null);
+    result.?.release();
+
+    // #189: unjoin_wall accepts {"wall_id": ...} as well as bare scalar ID, and refuses unknown keys.
+    const bad_unjoin = try std.fmt.bufPrint(&buffer, "{{\"command\":\"unjoin_wall\",\"input\":{{\"id\":{d}}}}}", .{wall_a});
+    try std.testing.expectEqual(native.EditStatus.invalid_value, slopifc_native_edit_bim_execute(owner, bad_unjoin.ptr, bad_unjoin.len, null, &result, null));
+
+    const obj_unjoin = try std.fmt.bufPrint(&buffer, "{{\"command\":\"unjoin_wall\",\"input\":{{\"wall_id\":{d}}}}}", .{wall_a});
+    try std.testing.expectEqual(native.EditStatus.ok, slopifc_native_edit_bim_execute(owner, obj_unjoin.ptr, obj_unjoin.len, null, &result, null));
+    result.?.release();
+
+    const scalar_unjoin = try std.fmt.bufPrint(&buffer, "{{\"command\":\"unjoin_wall\",\"input\":{d}}}", .{wall_a});
+    try std.testing.expectEqual(native.EditStatus.ok, slopifc_native_edit_bim_execute(owner, scalar_unjoin.ptr, scalar_unjoin.len, null, &result, null));
+    result.?.release();
+
+    // #191: recognize_slab, recognize_space, recognize_roof return JSON objects with named fields.
+    const slab_req = try std.fmt.bufPrint(&buffer, "{{\"command\":\"create_slab\",\"input\":{{\"storey_id\":{d},\"outline\":[[0,0],[5,0],[5,4]],\"base_z\":0,\"thickness\":0.25,\"name\":\"S\"}}}}", .{storey});
+    try std.testing.expectEqual(native.EditStatus.ok, slopifc_native_edit_bim_execute(owner, slab_req.ptr, slab_req.len, null, &result, null));
+    const slab_id = try std.fmt.parseInt(u64, result.?.bytes[6 .. result.?.bytes.len - 1], 10);
+    result.?.release();
+    const r_slab = try std.fmt.bufPrint(&buffer, "{{\"query\":\"recognize_slab\",\"input\":{d}}}", .{slab_id});
+    try std.testing.expectEqual(native.EditStatus.ok, slopifc_native_edit_bim_execute(owner, r_slab.ptr, r_slab.len, null, &result, null));
+    try std.testing.expect(std.mem.startsWith(u8, result.?.bytes, "{\"slab_id\":"));
+    try std.testing.expect(std.mem.indexOf(u8, result.?.bytes, "\"thickness\":0.25") != null);
+    result.?.release();
+
+    const space_req = try std.fmt.bufPrint(&buffer, "{{\"command\":\"create_space\",\"input\":{{\"storey_id\":{d},\"outline\":[[0,0],[5,0],[5,4]],\"base_z\":0,\"height\":2.5,\"name\":\"Room\"}}}}", .{storey});
+    try std.testing.expectEqual(native.EditStatus.ok, slopifc_native_edit_bim_execute(owner, space_req.ptr, space_req.len, null, &result, null));
+    const space_id = try std.fmt.parseInt(u64, result.?.bytes[6 .. result.?.bytes.len - 1], 10);
+    result.?.release();
+    const r_space = try std.fmt.bufPrint(&buffer, "{{\"query\":\"recognize_space\",\"input\":{d}}}", .{space_id});
+    try std.testing.expectEqual(native.EditStatus.ok, slopifc_native_edit_bim_execute(owner, r_space.ptr, r_space.len, null, &result, null));
+    try std.testing.expect(std.mem.startsWith(u8, result.?.bytes, "{\"space_id\":"));
+    try std.testing.expect(std.mem.indexOf(u8, result.?.bytes, "\"height\":2.5") != null);
+    result.?.release();
+
+    const roof_req = try std.fmt.bufPrint(&buffer, "{{\"command\":\"create_roof\",\"input\":{{\"storey_id\":{d},\"outline\":[[0,0],[5,0],[5,4]],\"eave_z\":2.5,\"thickness\":0.25,\"pitch_radians\":0.3,\"name\":\"R\"}}}}", .{storey});
+    try std.testing.expectEqual(native.EditStatus.ok, slopifc_native_edit_bim_execute(owner, roof_req.ptr, roof_req.len, null, &result, null));
+    const roof_id = try std.fmt.parseInt(u64, result.?.bytes[6 .. result.?.bytes.len - 1], 10);
+    result.?.release();
+    const r_roof = try std.fmt.bufPrint(&buffer, "{{\"query\":\"recognize_roof\",\"input\":{d}}}", .{roof_id});
+    try std.testing.expectEqual(native.EditStatus.ok, slopifc_native_edit_bim_execute(owner, r_roof.ptr, r_roof.len, null, &result, null));
+    try std.testing.expect(std.mem.startsWith(u8, result.?.bytes, "{\"roof_id\":"));
+    try std.testing.expect(std.mem.indexOf(u8, result.?.bytes, "\"pitch_radians\":") != null);
+    result.?.release();
 }

@@ -71,6 +71,6 @@ pub fn codeForParserError(err: Error) DiagnosticCode {
         error.UnsupportedSchema, error.UnknownSchema => .unsupported_schema,
         error.DuplicateId => .duplicate_id,
         error.UnknownRef => .dangling_reference,
-        error.FileNotFound, error.AccessDenied, error.IsDir, error.IoError, error.FileTooBig, error.OutOfMemory => .resource_limit,
+        error.FileNotFound, error.AccessDenied, error.IsDir, error.BadPathName, error.IoError, error.FileTooBig, error.OutOfMemory => .resource_limit,
     };
 }

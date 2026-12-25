@@ -914,3 +914,256 @@ test "tapered extrusion boolean at >=64 m and distant faceted-brep openings (#14
         try testing.expectApproxEqAbs(@as(f64, 0.8), result.volume, 1e-4);
     }
 }
+
+/// Appends a wavy 240 x 180 x 20 m `IfcTriangulatedFaceSet` ground block over an
+/// `n x n` grid (`4*n*n + 8*n` triangles) and returns its entity id and uncut volume.
+/// When `split_corner` is set, one triangle uses a duplicated copy of that vertex
+/// index so the localized frontier does not join edge-to-edge and must fall back.
+fn addWavyGroundFaceSet(m: *Model, n: usize, split_corner: ?usize) !struct { id: u32, volume: f64 } {
+    const dim = n + 1;
+    const low: usize = dim * dim;
+    const nf: f64 = @floatFromInt(n);
+    var pts = try testing.allocator.alloc(V, 2 * low);
+    defer testing.allocator.free(pts);
+    for (0..dim) |i| for (0..dim) |j| {
+        const fi: f64 = @floatFromInt(i);
+        const fj: f64 = @floatFromInt(j);
+        const x = 240.0 * fi / nf;
+        const y = 180.0 * fj / nf;
+        const z = @round(400.0 * @sin(fi * 60.0 / nf) * @cos(fj * 40.0 / nf)) / 1000.0;
+        pts[i * dim + j] = .{ x, y, z };
+        pts[low + i * dim + j] = .{ x, y, -20.0 };
+    };
+
+    const point_list = m.next;
+    try m.text.writer.print("#{d}=IFCCARTESIANPOINTLIST3D((", .{point_list});
+    for (pts, 0..) |p, idx| {
+        if (idx > 0) try m.text.writer.writeByte(',');
+        try m.text.writer.print("({d:.6},{d:.6},{d:.6})", .{ p[0], p[1], p[2] });
+    }
+    if (split_corner) |sc| {
+        const p = pts[sc];
+        try m.text.writer.print(",({d:.6},{d:.6},{d:.6})", .{ p[0], p[1], p[2] });
+    }
+    try m.text.writer.writeAll("));\n");
+    m.next += 1;
+
+    const face_set = m.next;
+    try m.text.writer.print("#{d}=IFCTRIANGULATEDFACESET(#{d},$,.T.,(", .{ face_set, point_list });
+    var first = true;
+    var volume6: f64 = 0;
+    var split_applied = false;
+    const emit = struct {
+        fn tri(writer: anytype, is_first: *bool, vol6: *f64, verts: []const V, a: usize, b: usize, c: usize, a_out: usize) !void {
+            if (!is_first.*) try writer.writeByte(',');
+            is_first.* = false;
+            try writer.print("({d},{d},{d})", .{ a_out + 1, b + 1, c + 1 });
+            const pa = verts[a];
+            const pb = verts[b];
+            const pc = verts[c];
+            vol6.* += geom.vec.dot(pa, geom.vec.cross(pb, pc));
+        }
+    }.tri;
+    const dup_idx = 2 * low;
+    for (0..n) |i| for (0..n) |j| {
+        const a = i * dim + j;
+        const b = (i + 1) * dim + j;
+        const c = (i + 1) * dim + j + 1;
+        const d = i * dim + j + 1;
+        const a1 = if (split_corner != null and !split_applied and a == split_corner.?) blk: {
+            split_applied = true;
+            break :blk dup_idx;
+        } else a;
+        try emit(&m.text.writer, &first, &volume6, pts, a, b, c, a1);
+        try emit(&m.text.writer, &first, &volume6, pts, a, c, d, a);
+        try emit(&m.text.writer, &first, &volume6, pts, c + low, b + low, a + low, c + low);
+        try emit(&m.text.writer, &first, &volume6, pts, d + low, c + low, a + low, d + low);
+    };
+    for (0..n) |k| {
+        const edges = [_][2]usize{
+            .{ k * dim, (k + 1) * dim },
+            .{ n * dim + k, n * dim + k + 1 },
+            .{ (k + 1) * dim + n, k * dim + n },
+            .{ k + 1, k },
+        };
+        for (edges) |e| {
+            try emit(&m.text.writer, &first, &volume6, pts, e[0] + low, e[1] + low, e[1], e[0] + low);
+            try emit(&m.text.writer, &first, &volume6, pts, e[0] + low, e[1], e[0], e[0] + low);
+        }
+    }
+    try m.text.writer.writeAll("),$);\n");
+    m.next += 1;
+    return .{ .id = face_set, .volume = volume6 / 6.0 };
+}
+
+test "large wavy ground mesh pit cut stays sub-linear and closes seam fallbacks (#133)" {
+    // 90 x 90 wavy top -> 33,120 triangles (the exact threshold where #133 tripped resource_limit).
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const ground = try addWavyGroundFaceSet(&m, 90, null);
+        const pit = try m.box(.{ 102, 73, -10 }, .{ 158, 107, 5 });
+        const host = try m.wall(ground.id, &.{pit});
+        const result = try m.prepare(host, .strict);
+        try testing.expectEqual(geom.diagnostic.Outcome.complete, result.outcome);
+        try testing.expectEqual(@as(?Detail, null), result.detail);
+        const cut_volume = ground.volume - result.volume;
+        try testing.expectApproxEqAbs(@as(f64, 19030.0), cut_volume, 30.0);
+    }
+
+    // Fallback seam closure and volume equivalence: a 20 x 20 wavy ground (1,760 triangles > Far.least)
+    // with one duplicated vertex index along the pit frontier must fall back to full evaluation and
+    // produce the exact same closed volume as the welded mesh.
+    const pit_lo: V = .{ 102, 73, -10 };
+    const pit_hi: V = .{ 158, 107, 5 };
+    var welded_vol: f64 = 0;
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const ground = try addWavyGroundFaceSet(&m, 20, null);
+        const host = try m.wall(ground.id, &.{try m.box(pit_lo, pit_hi)});
+        const res = try m.prepare(host, .strict);
+        try testing.expectEqual(geom.diagnostic.Outcome.complete, res.outcome);
+        welded_vol = res.volume;
+    }
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        // Cell (8, 8) lies on the boundary of the pit in the 20 x 20 grid (x=96..108, y=72..81).
+        const ground = try addWavyGroundFaceSet(&m, 20, 8 * 21 + 8);
+        const host = try m.wall(ground.id, &.{try m.box(pit_lo, pit_hi)});
+        const res = try m.prepare(host, .strict);
+        try testing.expectEqual(geom.diagnostic.Outcome.complete, res.outcome);
+        try testing.expectApproxEqRel(welded_vol, res.volume, 1e-6);
+    }
+}
+
+fn prepareWithCurveQuality(m: *Model, id: u32, quality: @import("curve_quality.zig").Options) !struct { volume: f64, triangles: usize, outcome: geom.diagnostic.Outcome, detail: ?Detail } {
+    const full = @import("geom.zig");
+    const a = testing.allocator;
+    var file = try m.parse();
+    defer file.deinit();
+    var context = try full.PreparationContext.initWithQuality(a, &file, 0, quality);
+    defer context.deinit();
+    var records: [4]geom.diagnostic.Record = undefined;
+    var report: Report = .{ .mode = .strict, .records = &records };
+    const groups = (try full.walkElementGrouped(&context, &file, a, file.byId(id).?, .{ .diagnostics = &report, .curve_quality = quality }, false)) orelse try a.alloc(full.ItemMesh, 0);
+    defer {
+        for (groups) |*g| g.mesh.deinit();
+        a.free(groups);
+    }
+    var volume: f64 = 0;
+    var triangles: usize = 0;
+    for (groups) |group| {
+        // Verify closed mesh by f32 edge orientation cancellation.
+        var edges: std.AutoHashMapUnmanaged([2][3]u32, i32) = .empty;
+        defer edges.deinit(a);
+        for (0..group.mesh.nt) |t| for (0..3) |i| {
+            var ends: [2][3]u32 = undefined;
+            for (&ends, [_]usize{ i, (i + 1) % 3 }) |*end, corner| for (end, 0..) |*x, axis| {
+                x.* = @bitCast(group.mesh.verts[3 * group.mesh.tris[3 * t + corner] + axis] + 0);
+            };
+            const forward = std.mem.order(u32, &ends[0], &ends[1]) == .lt;
+            if (!forward) std.mem.swap([3]u32, &ends[0], &ends[1]);
+            const entry = try edges.getOrPutValue(a, ends, 0);
+            entry.value_ptr.* += if (forward) 1 else -1;
+        };
+        var it = edges.valueIterator();
+        while (it.next()) |sum| try testing.expectEqual(@as(i32, 0), sum.*);
+        volume += full.meshSignedVolume6(group.mesh) / 6.0;
+        triangles += group.mesh.nt;
+    }
+    var outcome: geom.diagnostic.Outcome = undefined;
+    for (std.enums.values(geom.diagnostic.Outcome)) |o| {
+        if (report.counts.products[@backingInt(o)] == 1) outcome = o;
+    }
+    return .{
+        .volume = volume,
+        .triangles = triangles,
+        .outcome = outcome,
+        .detail = if (report.details().len > 0) report.details()[0].detail else null,
+    };
+}
+
+fn buildWeirModel(m: *Model, notches: usize, as_chain: bool) !struct { host: u32, expected_volume: f64 } {
+    try m.declare(1e-5);
+    const nf: f64 = @floatFromInt(notches);
+    const radius = nf * 0.2 / (2.0 * std.math.pi);
+    const ring_profile = try m.add("IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,$,$,{d:.12},0.004)", .{radius});
+    var body = try m.add("IFCEXTRUDEDAREASOLID(#{d},$,#1,0.3)", .{ring_profile});
+
+    const p0 = try m.add("IFCCARTESIANPOINT((0.,-0.06))", .{});
+    const p1 = try m.add("IFCCARTESIANPOINT((0.07,0.01))", .{});
+    const p2 = try m.add("IFCCARTESIANPOINT((-0.07,0.01))", .{});
+    const notch_poly = try m.polyline(&.{ p0, p1, p2, p0 });
+    const notch_profile = try m.add("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#{d})", .{notch_poly});
+
+    var cuts = try testing.allocator.alloc(u32, notches);
+    defer testing.allocator.free(cuts);
+    for (0..notches) |i| {
+        const angle = 2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / nf;
+        const c = @cos(angle);
+        const s = @sin(angle);
+        const at = try m.placement(.{ (radius - 0.05) * c, (radius - 0.05) * s, 0.3 }, .{ c, s, 0 }, .{ -s, c, 0 });
+        cuts[i] = try m.add("IFCEXTRUDEDAREASOLID(#{d},#{d},#1,0.1)", .{ notch_profile, at });
+    }
+
+    const host = if (as_chain) blk: {
+        for (cuts) |cut| body = try m.boolean(.subtract, body, cut);
+        break :blk try m.wall(body, &.{});
+    } else try m.wall(body, cuts);
+
+    const expected = 2.0 * std.math.pi * (radius - 0.002) * 0.004 * 0.3 - nf * 0.06 * 0.06 * 0.004;
+    return .{ .host = host, .expected_volume = expected };
+}
+
+test "thin hollow circular plate with 240 notched openings matches boolean chain (#148)" {
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 4096,
+    };
+
+    // Exact #148 reproducer: 240 radial notches as IfcOpeningElement on a 4 mm thin circular weir.
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        const weir = try buildWeirModel(&m, 240, false);
+        const res = try prepareWithCurveQuality(&m, weir.host, quality);
+        try testing.expectEqual(geom.diagnostic.Outcome.complete, res.outcome);
+        try testing.expectEqual(@as(?Detail, null), res.detail);
+        try testing.expectApproxEqAbs(weir.expected_volume, res.volume, 1e-4);
+    }
+
+    // Volume equivalence between IfcOpeningElement voids and an IfcBooleanResult DIFFERENCE chain.
+    {
+        var m_open = try Model.init(testing.allocator);
+        defer m_open.text.deinit();
+        const open_weir = try buildWeirModel(&m_open, 24, false);
+        const open_res = try prepareWithCurveQuality(&m_open, open_weir.host, quality);
+
+        var m_chain = try Model.init(testing.allocator);
+        defer m_chain.text.deinit();
+        const chain_weir = try buildWeirModel(&m_chain, 24, true);
+        const chain_res = try prepareWithCurveQuality(&m_chain, chain_weir.host, quality);
+
+        try testing.expectEqual(geom.diagnostic.Outcome.complete, open_res.outcome);
+        try testing.expectEqual(geom.diagnostic.Outcome.complete, chain_res.outcome);
+        try testing.expectApproxEqAbs(chain_res.volume, open_res.volume, 1e-6);
+    }
+}
+
+test "review292 IFC rounded opening" {
+    var m = try Model.init(std.testing.allocator);
+    defer m.text.deinit();
+    try m.declare(1e-6);
+    const body = try m.boolean(.join, try m.box(.{ 0, 0, 999 }, .{ 1, 1, 1000.00002 }), try m.box(.{ 2, 0, 999 }, .{ 3, 1, 1000.00002 }));
+    const opening = try m.rod(.{ 1.5, 0.5, 1000 }, .{ 1.5, 0.5, 4000 }, 1.5);
+    const wall = try m.wall(body, &.{opening});
+    const result = try m.prepare(wall, .best_effort);
+    try testing.expectEqual(Detail.opening_no_intersection, result.detail);
+    try std.testing.expectError(error.IncompleteGeometry, m.prepare(wall, .strict));
+}

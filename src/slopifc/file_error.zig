@@ -20,6 +20,8 @@ fn cause(err: anyerror, action: Action) ?[]const u8 {
     const opening = action == .open;
     return switch (err) {
         error.FileNotFound => if (opening) "the file does not exist" else "the folder does not exist",
+        error.NameTooLong => "the path is too long",
+        error.BadPathName => "the path is not valid",
         error.NotDir => "part of the path is a file, not a folder",
         error.IsDir, error.DestinationIsFolder => "the path is a folder, not a file",
         error.AccessDenied, error.PermissionDenied => if (opening) "no permission to read the file" else "no permission to write in the folder",
@@ -49,4 +51,6 @@ test "file errors name the cause and the path" {
     const text = describe(&buffer, error.DestinationReadOnly, .save, &long).?;
     try std.testing.expect(std.unicode.utf8ValidateSlice(text));
     try std.testing.expect(std.mem.endsWith(u8, text, "é/end.ifc\""));
+    try std.testing.expectEqualStrings("NameTooLong: the path is too long: \"a.ifc\"", describe(&buffer, error.NameTooLong, .open, "a.ifc").?);
+    try std.testing.expectEqualStrings("BadPathName: the path is not valid: \"a.ifc\"", describe(&buffer, error.BadPathName, .open, "a.ifc").?);
 }
