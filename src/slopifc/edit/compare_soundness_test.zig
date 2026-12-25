@@ -833,3 +833,160 @@ test "compare review: commented STEP placement attributes produce zero unresolve
     try t.expectEqual(compare.result.Status.complete, fast.status);
     try t.expectEqual(@as(usize, 1), fast.products.items.len);
 }
+
+test "compare review: duplicate-heavy GUID indexing is O(N) on buildFast and indexFromAudit with exact rank order and OOM/cancel safety" {
+    const census_mod = @import("compare/census.zig");
+    const control_mod = @import("compare/control.zig");
+    const dup_guid: [22]u8 = "0000000000000000000000".*;
+
+    const buildDupSource = struct {
+        fn make(alloc: std.mem.Allocator, dup_count: usize, with_cycle: bool) ![]u8 {
+            var extra: std.Io.Writer.Allocating = .init(alloc);
+            defer extra.deinit();
+            const w = &extra.writer;
+            for (0..dup_count) |i| {
+                try w.print("#{d}=IFCWALL('{s}',#2,'Dup {d}',$,$,#111,#112,$,$);\n", .{ 1000 + i, dup_guid, i });
+            }
+            if (with_cycle) {
+                try w.writeAll("#950=IFCSHAPEREPRESENTATION(#20,'Body','SweptSolid',(#951));\n#951=IFCMAPPEDITEM(#952,#951);\n#952=IFCREPRESENTATIONMAP(#21,#950);\n");
+            }
+            return ct.Fixture.source(alloc, .{ .extra_records = extra.written() });
+        }
+    }.make;
+
+    // 1. Scaling & exact rank order on 4,096 walls sharing the placeholder GUID.
+    const dup_count: usize = 4096;
+    const big_src = try buildDupSource(a, dup_count, false);
+    defer a.free(big_src);
+    const big_model = try Model.open(a, big_src, 430);
+    defer big_model.deinit();
+    const big_base = try big_model.acquire();
+    defer big_base.releaseLocked();
+
+    {
+        var borrow = try pin.Borrow.begin(big_base);
+        defer borrow.end();
+        var table = try compare.evidence.TypeTable.init(a, borrow.schema());
+        defer table.deinit(a);
+
+        // Direct buildFast path.
+        var fast_census: compare.engine.Census = .{};
+        defer fast_census.deinit(a);
+        _ = try fast_census.buildFast(a, &borrow, &table, .{});
+        try t.expect(fast_census.guid_insert_probes <= fast_census.roots.len * 4);
+
+        var expected_ranks: std.ArrayList(u32) = .empty;
+        defer expected_ranks.deinit(a);
+        for (fast_census.roots, 0..) |root, rank| {
+            if (root.valid and std.mem.eql(u8, &root.guid, &dup_guid)) {
+                try expected_ranks.append(a, @intCast(rank));
+            }
+        }
+        try t.expectEqual(dup_count, expected_ranks.items.len);
+
+        var fast_occupied: usize = 0;
+        for (fast_census.guid_table) |head| {
+            if (head != census_mod.empty_rank) fast_occupied += 1;
+        }
+        // Only one bucket per distinct valid GUID (base fixture roots + 1 shared placeholder GUID).
+        try t.expectEqual(fast_census.roots.len - dup_count + 1, fast_occupied);
+
+        var fast_matches: std.ArrayList(u32) = .empty;
+        defer fast_matches.deinit(a);
+        try fast_census.appendRootsWithGuid(dup_guid, a, &fast_matches);
+        try t.expectEqualSlices(u32, expected_ranks.items, fast_matches.items);
+
+        // Unique GUID and absent GUID lookups still work cleanly.
+        var unique_matches: std.ArrayList(u32) = .empty;
+        defer unique_matches.deinit(a);
+        var proj_guid: [22]u8 = undefined;
+        _ = ct.Fixture.guid(&proj_guid, 1);
+        try fast_census.appendRootsWithGuid(proj_guid, a, &unique_matches);
+        try t.expectEqual(@as(usize, 1), unique_matches.items.len);
+        unique_matches.clearRetainingCapacity();
+        try fast_census.appendRootsWithGuid("0Cmp999999999999999999".*, a, &unique_matches);
+        try t.expectEqual(@as(usize, 0), unique_matches.items.len);
+
+        // Direct indexFromAudit path over the exact same roots.
+        var audit_census: compare.engine.Census = .{};
+        defer audit_census.deinit(a);
+        audit_census.roots = try a.dupe(@import("compare/identity.zig").Root, fast_census.roots);
+        try audit_census.indexFromAudit(a, &borrow, &table, .{});
+        try t.expect(audit_census.guid_insert_probes <= audit_census.roots.len * 4);
+
+        var audit_occupied: usize = 0;
+        for (audit_census.guid_table) |head| {
+            if (head != census_mod.empty_rank) audit_occupied += 1;
+        }
+        try t.expectEqual(fast_occupied, audit_occupied);
+        try t.expectEqualSlices(u32, fast_census.irregular, audit_census.irregular);
+
+        var audit_matches: std.ArrayList(u32) = .empty;
+        defer audit_matches.deinit(a);
+        try audit_census.appendRootsWithGuid(dup_guid, a, &audit_matches);
+        try t.expectEqualSlices(u32, expected_ranks.items, audit_matches.items);
+
+        // End-to-end buildCensus (exercises buildFast -> full audit -> indexFromAudit).
+        var built = try compare.engine.buildCensus(a, &borrow, &table, .{}, null);
+        defer built.deinit(a);
+        try t.expect(built.guid_insert_probes <= built.roots.len * 4);
+        var built_matches: std.ArrayList(u32) = .empty;
+        defer built_matches.deinit(a);
+        try built.appendRootsWithGuid(dup_guid, a, &built_matches);
+        try t.expectEqualSlices(u32, expected_ranks.items, built_matches.items);
+    }
+
+    // Fast-path vs full compare parity on a duplicate-heavy model after an edit.
+    try edit(big_model, &.{"#110=IFCWALL('0Cmp000000000000000110',#2,'RenamedWithDups',$,$,#111,#112,$,$);"});
+    const big_head = try big_model.acquire();
+    defer big_head.releaseLocked();
+    const parity = try expectParity(big_base, big_head, .{});
+    defer parity.destroy();
+    try t.expect(parity.execution.fast_path);
+
+    // 2. OOM injection & cancellation safety on duplicate-heavy fixtures (both buildFast and indexFromAudit).
+    const ProbeCtx = struct {
+        token: std.atomic.Value(u32) = .init(0),
+        target: control_mod.Phase,
+
+        fn observe(ctx: *anyopaque, phase: control_mod.Phase, _: usize, after: bool) void {
+            if (after) return;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (phase == self.target) self.token.store(1, .release);
+        }
+    };
+    const CheckAlloc = struct {
+        fn run(alloc: std.mem.Allocator, borrow: *const pin.Borrow, table: *const compare.evidence.TypeTable) !void {
+            var census = try compare.engine.buildCensus(alloc, borrow, table, .{}, null);
+            census.deinit(alloc);
+        }
+    };
+
+    const oom_sources = [_][]const u8{
+        try buildDupSource(a, 16, false),
+        try buildDupSource(a, 16, true),
+    };
+    defer for (oom_sources) |s| a.free(s);
+
+    for (oom_sources, 0..) |src, idx| {
+        const model = try Model.open(a, src, 435 + idx);
+        defer model.deinit();
+        const snap = try model.acquire();
+        defer snap.releaseLocked();
+        var borrow = try pin.Borrow.begin(snap);
+        defer borrow.end();
+        var table = try compare.evidence.TypeTable.init(a, borrow.schema());
+        defer table.deinit(a);
+
+        for ([_]control_mod.Phase{ .walk, .traversal }) |phase| {
+            var probe_ctx: ProbeCtx = .{ .target = phase };
+            const ctrl: control_mod.Control = .{
+                .cancellation = &probe_ctx.token,
+                .probe = .{ .context = &probe_ctx, .observe = ProbeCtx.observe },
+            };
+            try t.expectError(error.Cancelled, compare.engine.buildCensus(a, &borrow, &table, ctrl, null));
+        }
+
+        try t.checkAllAllocationFailures(a, CheckAlloc.run, .{ &borrow, &table });
+    }
+}

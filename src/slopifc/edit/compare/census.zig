@@ -40,8 +40,12 @@ pub const BuildOutcome = struct {
 pub const Census = struct {
     /// Base roots in ascending `slot` order (`rankOf` binary-searches directly).
     roots: []identity.Root = &.{},
-    /// Open-addressed hash table of valid root ranks keyed by 22-byte GlobalId.
+    /// Open-addressed hash table with one bucket head per distinct valid 22-byte GlobalId.
     guid_table: []u32 = &.{},
+    /// Intrusive rank-indexed next pointer chaining duplicate ranks within each GUID bucket.
+    guid_next: []u32 = &.{},
+    /// Total open-addressing probe steps performed while building `guid_table`.
+    guid_insert_probes: usize = 0,
     /// Ranks of base roots with an invalid or duplicated GlobalId.
     irregular: []u32 = &.{},
     routing: routing.Routing = .{},
@@ -91,11 +95,8 @@ pub const Census = struct {
         errdefer roots.deinit(a);
         try roots.ensureTotalCapacityPrecise(a, root_cap);
 
-        const table_len: usize = if (root_cap == 0) 0 else try std.math.ceilPowerOfTwo(usize, @max(16, root_cap * 2));
-        self.guid_table = try a.alloc(u32, table_len);
-        const guid_table = self.guid_table;
-        @memset(guid_table, empty_rank);
-        const mask = if (table_len == 0) 0 else table_len - 1;
+        var guid_index = try GuidBuilder.init(self, a, root_cap);
+        defer guid_index.deinit(a);
 
         var irregular_bits = try std.DynamicBitSetUnmanaged.initEmpty(a, root_cap);
         defer irregular_bits.deinit(a);
@@ -121,21 +122,11 @@ pub const Census = struct {
             }
             if (!root.valid) {
                 if (rank < irregular_bits.bit_length) irregular_bits.set(rank);
-            } else if (table_len != 0) {
-                var idx = hashGuid(root.guid) & mask;
-                while (true) : (idx = (idx + 1) & mask) {
-                    const existing = guid_table[idx];
-                    if (existing == empty_rank) {
-                        guid_table[idx] = rank;
-                        break;
-                    }
-                    if (std.mem.eql(u8, &roots.items[existing].guid, &root.guid)) {
-                        if (existing < irregular_bits.bit_length) irregular_bits.set(existing);
-                        if (rank < irregular_bits.bit_length) irregular_bits.set(rank);
-                    }
-                }
+            } else {
+                guid_index.insert(self, roots.items, &irregular_bits, rank, root.guid);
             }
         }
+        guid_index.deinit(a);
 
         const irregular_count = irregular_bits.count();
         var irregular: std.ArrayList(u32) = .empty;
@@ -298,11 +289,8 @@ pub const Census = struct {
         }.less);
 
         const root_count = census.roots.len;
-        const table_len: usize = if (root_count == 0) 0 else try std.math.ceilPowerOfTwo(usize, @max(16, root_count * 2));
-        census.guid_table = try a.alloc(u32, table_len);
-        const guid_table = census.guid_table;
-        @memset(guid_table, empty_rank);
-        const mask = if (table_len == 0) 0 else table_len - 1;
+        var guid_index = try GuidBuilder.init(census, a, root_count);
+        defer guid_index.deinit(a);
 
         var irregular_bits = try std.DynamicBitSetUnmanaged.initEmpty(a, root_count);
         defer irregular_bits.deinit(a);
@@ -310,21 +298,11 @@ pub const Census = struct {
             try control.rows(.traversal, rank);
             if (!root.valid) {
                 irregular_bits.set(rank);
-            } else if (table_len != 0) {
-                var idx = hashGuid(root.guid) & mask;
-                while (true) : (idx = (idx + 1) & mask) {
-                    const existing = guid_table[idx];
-                    if (existing == empty_rank) {
-                        guid_table[idx] = @intCast(rank);
-                        break;
-                    }
-                    if (std.mem.eql(u8, &census.roots[existing].guid, &root.guid)) {
-                        irregular_bits.set(existing);
-                        irregular_bits.set(rank);
-                    }
-                }
+            } else {
+                guid_index.insert(census, census.roots, &irregular_bits, @intCast(rank), root.guid);
             }
         }
+        guid_index.deinit(a);
         var irregular: std.ArrayList(u32) = .empty;
         defer irregular.deinit(a);
         try irregular.ensureTotalCapacityPrecise(a, irregular_bits.count());
@@ -342,6 +320,7 @@ pub const Census = struct {
         self.attachments.deinit(a);
         a.free(self.roots);
         a.free(self.guid_table);
+        a.free(self.guid_next);
         a.free(self.irregular);
         self.routing.deinit(a);
         a.free(self.holders);
@@ -352,7 +331,7 @@ pub const Census = struct {
 
     pub fn bytes(self: *const Census) usize {
         return self.attachments.bytes() + self.roots.len * @sizeOf(identity.Root) +
-            self.guid_table.len * @sizeOf(u32) + (self.irregular.len + self.dangling.len + self.unresolved.len) * @sizeOf(u32) +
+            (self.guid_table.len + self.guid_next.len + self.irregular.len + self.dangling.len + self.unresolved.len) * @sizeOf(u32) +
             @as(usize, @intCast(self.routing.bytes())) + self.holders.len * @sizeOf(Holder);
     }
 
@@ -365,16 +344,22 @@ pub const Census = struct {
         return if (i < self.roots.len and self.roots[i].slot == slot) @intCast(i) else null;
     }
 
-    /// Append every valid base root rank whose GlobalId equals `guid`.
+    /// Append every valid base root rank whose GlobalId equals `guid`, in ascending rank order.
     pub fn appendRootsWithGuid(self: *const Census, guid: [22]u8, a: std.mem.Allocator, out: *std.ArrayList(u32)) !void {
         if (self.guid_table.len == 0) return;
         const mask = self.guid_table.len - 1;
         var idx = hashGuid(guid) & mask;
         while (true) : (idx = (idx + 1) & mask) {
-            const rank = self.guid_table[idx];
-            if (rank == empty_rank) break;
-            const root = self.roots[rank];
-            if (root.valid and std.mem.eql(u8, &root.guid, &guid)) try out.append(a, rank);
+            const head = self.guid_table[idx];
+            if (head == empty_rank) break;
+            const root = self.roots[head];
+            if (root.valid and std.mem.eql(u8, &root.guid, &guid)) {
+                var cur = head;
+                while (cur != empty_rank) : (cur = self.guid_next[cur]) {
+                    try out.append(a, cur);
+                }
+                break;
+            }
         }
     }
 
@@ -445,6 +430,58 @@ pub const Census = struct {
         holders.shrinkRetainingCapacity(n);
         self.holders = try holders.toOwnedSlice(a);
         self.dangling = try dangling.toOwnedSlice(a);
+    }
+};
+
+const GuidBuilder = struct {
+    tails: []u32 = &.{},
+
+    fn init(census: *Census, a: std.mem.Allocator, root_count: usize) !GuidBuilder {
+        std.debug.assert(census.guid_table.len == 0 and census.guid_next.len == 0);
+        if (root_count == 0) return .{};
+        const table_len: usize = try std.math.ceilPowerOfTwo(usize, @max(16, root_count * 2));
+        census.guid_table = try a.alloc(u32, table_len);
+        @memset(census.guid_table, empty_rank);
+        census.guid_next = try a.alloc(u32, root_count);
+        @memset(census.guid_next, empty_rank);
+        const tails = try a.alloc(u32, table_len);
+        @memset(tails, empty_rank);
+        return .{ .tails = tails };
+    }
+
+    fn deinit(self: *GuidBuilder, a: std.mem.Allocator) void {
+        a.free(self.tails);
+        self.tails = &.{};
+    }
+
+    fn insert(
+        self: *GuidBuilder,
+        census: *Census,
+        roots: []const identity.Root,
+        irregular_bits: *std.DynamicBitSetUnmanaged,
+        rank: u32,
+        guid: [22]u8,
+    ) void {
+        if (census.guid_table.len == 0) return;
+        std.debug.assert(rank < census.guid_next.len);
+        const mask = census.guid_table.len - 1;
+        var idx = hashGuid(guid) & mask;
+        while (true) : (idx = (idx + 1) & mask) {
+            census.guid_insert_probes += 1;
+            const head = census.guid_table[idx];
+            if (head == empty_rank) {
+                census.guid_table[idx] = rank;
+                self.tails[idx] = rank;
+                return;
+            }
+            if (std.mem.eql(u8, &roots[head].guid, &guid)) {
+                if (head < irregular_bits.bit_length) irregular_bits.set(head);
+                if (rank < irregular_bits.bit_length) irregular_bits.set(rank);
+                census.guid_next[self.tails[idx]] = rank;
+                self.tails[idx] = rank;
+                return;
+            }
+        }
     }
 };
 
