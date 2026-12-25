@@ -829,6 +829,116 @@ const Far = struct {
     }
 };
 
+/// Spatial BVH over vertices to check whether any untouched far face comes
+/// within f32 rounding of a non-coplanar vertex (`Plane.blurs`).
+const VertexTree = struct {
+    const leaf_size = 16;
+    const Node = struct {
+        box: Box,
+        first: u32,
+        count: u32,
+        right: u32,
+    };
+
+    order: []u32,
+    nodes: []Node,
+    verts: []const V,
+
+    fn init(a: A, budget: *Budget, verts: []const V) Error!VertexTree {
+        const order = try a.alloc(u32, verts.len);
+        for (order, 0..) |*id, i| id.* = @intCast(i);
+        var nodes: std.ArrayList(Node) = .empty;
+        if (verts.len > 0) {
+            const depth: usize = 1 + std.math.log2_int(usize, verts.len);
+            try budget.chargePairs(verts.len, depth);
+            try nodes.ensureTotalCapacity(a, 2 * (verts.len / leaf_size + 1));
+            _ = try build(a, verts, order, 0, &nodes);
+        }
+        return .{ .order = order, .nodes = nodes.items, .verts = verts };
+    }
+
+    fn build(a: A, verts: []const V, slice: []u32, base: u32, nodes: *std.ArrayList(Node)) Error!u32 {
+        var box: Box = .{};
+        for (slice) |id| box.add(verts[id]);
+        const idx: u32 = @intCast(nodes.items.len);
+        try nodes.append(a, .{ .box = box, .first = base, .count = @intCast(slice.len), .right = none });
+        if (slice.len <= leaf_size) return idx;
+        const size = vec.sub(box.hi, box.lo);
+        const axis: usize = if (size[0] >= size[1] and size[0] >= size[2]) 0 else if (size[1] >= size[2]) 1 else 2;
+        const Along = struct {
+            verts: []const V,
+            axis: usize,
+            fn before(ctx: @This(), x: u32, y: u32) bool {
+                const xv = ctx.verts[x][ctx.axis];
+                const yv = ctx.verts[y][ctx.axis];
+                return if (xv != yv) xv < yv else x < y;
+            }
+        };
+        std.mem.sortUnstable(u32, slice, Along{ .verts = verts, .axis = axis }, Along.before);
+        const half = slice.len / 2;
+        _ = try build(a, verts, slice[0..half], base, nodes);
+        const right = try build(a, verts, slice[half..], base + @as(u32, @intCast(half)), nodes);
+        nodes.items[idx].count = 0;
+        nodes.items[idx].right = right;
+        return idx;
+    }
+
+    fn blursAny(self: *const VertexTree, budget: *Budget, tolerance: Tolerance, plane: *const Plane, near: Box) Error!bool {
+        if (self.nodes.len == 0) return false;
+        var stack: [64]u32 = undefined;
+        var top: usize = 1;
+        stack[0] = 0;
+        while (top > 0) {
+            top -= 1;
+            const idx = stack[top];
+            const node = self.nodes[idx];
+            try budget.charge(1);
+            if (!node.box.overlaps(near)) continue;
+            if (node.count > 0) {
+                try budget.charge(node.count);
+                for (self.order[node.first .. node.first + node.count]) |id| {
+                    const p = self.verts[id];
+                    if (p[0] < near.lo[0] or p[0] > near.hi[0] or p[1] < near.lo[1] or p[1] > near.hi[1] or p[2] < near.lo[2] or p[2] > near.hi[2]) continue;
+                    if (!tolerance.on(p, plane) and plane.blurs(p)) return true;
+                }
+            } else {
+                stack[top] = node.right;
+                stack[top + 1] = idx + 1;
+                top += 2;
+            }
+        }
+        return false;
+    }
+};
+
+/// Checks whether any untouched far face blurs a non-coplanar vertex under f32
+/// storage, matching the `Plane.blurs` check that full evaluation runs in `share()`.
+fn farBlurs(budget: *Budget, tolerance: Tolerance, solid: Solid, faces: []const u32) Error!bool {
+    var arena: std.heap.ArenaAllocator = .init(budget.scratch);
+    defer arena.deinit();
+    var tree: ?VertexTree = null;
+    for (faces) |face| {
+        const t = solid.tris[face];
+        const p0 = solid.verts[t[0]];
+        const p1 = solid.verts[t[1]];
+        const p2 = solid.verts[t[2]];
+        const n64 = vec.cross(vec.sub(p1, p0), vec.sub(p2, p0));
+        const len = vec.length(n64);
+        if (!(len > 0)) continue;
+        const box: Box = .of(&.{ p0, p1, p2 });
+        const near = tolerance.grow(box, 0x1p-23);
+        const plane: Plane = .{ .normal = vec.scale(n64, 1 / len), .origin = p0, .box = box };
+        var max_blur: f64 = 0;
+        for (plane.normal, box.lo, box.hi, near.lo, near.hi) |n, lo, hi, nlo, nhi| {
+            max_blur += @abs(n) * (greater(@abs(nlo), @abs(nhi)) + greater(@abs(lo), @abs(hi)));
+        }
+        if (max_blur * 0x1p-24 <= tolerance.everywhere) continue;
+        if (tree == null) tree = try .init(arena.allocator(), budget, solid.verts);
+        if (try tree.?.blursAny(budget, tolerance, &plane, near)) return true;
+    }
+    return false;
+}
+
 /// Subtracts the cutters from what is close to them and leaves the rest of a
 /// large solid alone. Fails where that saves little, and where the two parts do
 /// not join edge to edge. The whole solid has to be evaluated then.
@@ -880,16 +990,28 @@ fn cutNearby(a: A, budget: *Budget, tolerance: Tolerance, solid: Solid, cutters:
     };
     var corners: std.ArrayList(u32) = .empty;
     var verts: std.ArrayList(V) = .empty;
+    var near_pos: std.AutoHashMapUnmanaged([3]u64, void) = .empty;
     for (points, solid.verts, 0..) |*place, p, i| if (place.* != none) {
         place.* = @intCast(corners.items.len);
         try corners.append(tmp, @intCast(i));
         try verts.append(tmp, p);
+        try near_pos.put(tmp, @bitCast(V{ p[0] + 0.0, p[1] + 0.0, p[2] + 0.0 }), {});
     };
+    // Distinct source indices with identical coordinates on the frontier would
+    // hide shared edges between `near` and `far`; fall back to full evaluation.
+    if (near_pos.count() > 0) {
+        try budget.charge(solid.verts.len);
+        for (points, solid.verts) |place, p| if (place == none) {
+            if (near_pos.contains(@bitCast(V{ p[0] + 0.0, p[1] + 0.0, p[2] + 0.0 }))) return error.BooleanOperationFailed;
+        };
+    }
     for (near.items) |*t| for (t) |*corner| {
         corner.* = points[corner.*];
     };
     var rest: Far = .{ .solid = solid, .faces = far[0..count], .parts = parts.items, .near = corners.items, .points = points };
-    return arrange(a, budget, tolerance, &.{.{ .verts = verts.items, .tris = near.items }}, cutters, .subtract, purpose, .outlined, &rest);
+    const result = (try arrange(a, budget, tolerance, &.{.{ .verts = verts.items, .tris = near.items }}, cutters, .subtract, purpose, .outlined, &rest)) orelse return null;
+    if (!budget.narrow and try farBlurs(budget, tolerance, solid, far[0..count])) budget.narrow = true;
+    return result;
 }
 
 /// Accepts a boundary that encloses volume once, or an error when it has gaps,
@@ -3657,4 +3779,131 @@ test "review292 far inversion" {
     }
 
     try testing.expectEqual([4]usize{ 0, 0, 0, 0 }, flipped);
+}
+
+test "extra292 duplicated apex" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var net = try testGround(a, 20);
+    for (@constCast(net.verts)) |*p| {
+        if (p[0] == 11) p[0] = 10.0000008;
+        if (p[2] != -5) p[2] = if (p[0] <= 5) 2 else 0;
+    }
+    const i = (10 * 20 + 10) * 4;
+    const t = net.tris[i];
+    const idx: u32 = @intCast(net.verts.len);
+    net.verts = try std.mem.concat(a, V, &.{ net.verts, &.{ net.verts[t[0]], net.verts[t[1]], net.verts[t[2]], .{ 10.0000005, 10.4, 1 } } });
+    net.tris = try std.mem.concat(a, Tri, &.{ net.tris[0..i], net.tris[i + 1 ..], &.{ .{ idx, idx + 1, idx + 3 }, .{ idx + 1, idx + 2, idx + 3 }, .{ idx + 2, idx, idx + 3 } } });
+    var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-6 };
+    const host = try close(a, &budget, net, .exact);
+    const tip = try testBox(a, .{ 3.25, 10.2, 0.5 }, .{ 10.25, 10.8, 3 });
+    try testing.expect(try removes(a, &budget, host, tip));
+    var full_budget = budget;
+    const rest = (try subtract(a, &budget, host, &.{tip})).?;
+    const full = (try settle(a, &full_budget, toleranceOf(&full_budget, &.{&.{host}}), &.{host}, &.{tip}, .subtract, .cut, .outlined)).?;
+    try testing.expectEqual(0, try reviewBadEdges(a, host));
+    try testing.expectEqual(0, try reviewBadEdges(a, try narrowed(a, full)));
+    try testing.expectEqual(0, try reviewBadEdges(a, try narrowed(a, rest)));
+}
+
+test "extra292 thin floor" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const net = try testGround(a, 20);
+    for (@constCast(net.verts)) |*p| {
+        p[2] = if (p[2] == -5) 1000000 else if (p[0] >= 3 and p[0] <= 5 and p[1] >= 3 and p[1] <= 5) 1000000.01 else 1000005;
+    }
+    var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-6 };
+    const host = try close(a, &budget, net, .exact);
+    const pit = try testBox(a, .{ 10.25, 10.25, 1000003 }, .{ 10.75, 10.75, 1000006 });
+    var full_budget = budget;
+    const rest = (try subtract(a, &budget, host, &.{pit})).?;
+    const accepted = try storable(a, &budget, rest);
+    const full = (try settle(a, &full_budget, toleranceOf(&full_budget, &.{&.{host}}), &.{host}, &.{pit}, .subtract, .cut, .outlined)).?;
+    try testing.expectEqual(0, reviewDegens(try narrowed(a, rest)));
+    try testing.expect(!try storable(a, &full_budget, full));
+    try testing.expect(!accepted);
+}
+
+test "extra292 IFC apex" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var net = try testGround(a, 20);
+    for (@constCast(net.verts)) |*p| {
+        if (p[0] == 11) p[0] = 10.0000008;
+        if (p[2] != -5) p[2] = if (p[0] <= 5) 2 else 0;
+    }
+    const i = (10 * 20 + 10) * 4;
+    const t = net.tris[i];
+    const idx: u32 = @intCast(net.verts.len);
+    net.verts = try std.mem.concat(a, V, &.{ net.verts, &.{ net.verts[t[0]], net.verts[t[1]], net.verts[t[2]], .{ 10.0000005, 10.4, 1 } } });
+    net.tris = try std.mem.concat(a, Tri, &.{ net.tris[0..i], net.tris[i + 1 ..], &.{ .{ idx, idx + 1, idx + 3 }, .{ idx + 1, idx + 2, idx + 3 }, .{ idx + 2, idx, idx + 3 } } });
+
+    const Model = @import("boolean_model.zig").Model;
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    try m.declare(1e-6);
+    const points = m.next;
+    try m.text.writer.print("#{d}=IFCCARTESIANPOINTLIST3D((", .{points});
+    for (net.verts, 0..) |p, ii| {
+        if (ii > 0) try m.text.writer.writeByte(',');
+        try m.text.writer.print("({d:.9},{d:.9},{d:.9})", .{ p[0], p[1], p[2] });
+    }
+    try m.text.writer.writeAll("));\n");
+    m.next += 1;
+    const firstface = m.next;
+    for (net.tris) |tri| _ = try m.add("IFCINDEXEDPOLYGONALFACE(({d},{d},{d}))", .{ tri[0] + 1, tri[1] + 1, tri[2] + 1 });
+    const shape = m.next;
+    try m.text.writer.print("#{d}=IFCPOLYGONALFACESET(#{d},.T.,(", .{ shape, points });
+    for (net.tris, 0..) |_, ii| {
+        if (ii > 0) try m.text.writer.writeByte(',');
+        try m.text.writer.print("#{d}", .{firstface + ii});
+    }
+    try m.text.writer.writeAll("),$);\n");
+    m.next += 1;
+    const pit = try m.box(.{ 9.75, 10.2, 0.5 }, .{ 10.25, 10.8, 3 });
+    const host = try m.wall(try m.boolean(.subtract, shape, pit), &.{});
+    const r = try m.prepare(host, .strict);
+    try testing.expectEqual(geom.diagnostic.Outcome.complete, r.outcome);
+}
+
+test "extra292 IFC floor loses thickness without flipped triangles" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const net = try testGround(a, 20);
+    for (@constCast(net.verts)) |*p| {
+        if (p[2] == -5) {
+            p[2] = 999.999972;
+            // Stagger the lower grid to keep the two faces' vertex pools separate.
+            if (p[0] >= 1 and p[0] <= 8 and p[1] >= 1 and p[1] <= 8) p[0] += 0.25;
+        } else p[2] = if (p[0] >= 3 and p[0] <= 5 and p[1] >= 3 and p[1] <= 5) 1000.000028 else 1000.125;
+    }
+    const Model = @import("boolean_model.zig").Model;
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    try m.declare(0.000032);
+    const points = m.next;
+    try m.text.writer.print("#{d}=IFCCARTESIANPOINTLIST3D((", .{points});
+    for (net.verts, 0..) |p, ii| {
+        if (ii > 0) try m.text.writer.writeByte(',');
+        try m.text.writer.print("({d:.9},{d:.9},{d:.9})", .{ p[0], p[1], p[2] });
+    }
+    try m.text.writer.writeAll("));\n");
+    m.next += 1;
+    const shape = m.next;
+    try m.text.writer.print("#{d}=IFCTRIANGULATEDFACESET(#{d},$,.T.,(", .{ shape, points });
+    for (net.tris, 0..) |tri, ii| {
+        if (ii > 0) try m.text.writer.writeByte(',');
+        try m.text.writer.print("({d},{d},{d})", .{ tri[0] + 1, tri[1] + 1, tri[2] + 1 });
+    }
+    try m.text.writer.writeAll("),$);\n");
+    m.next += 1;
+    const pit = try m.box(.{ 10.25, 10.25, 1000.0625 }, .{ 10.75, 10.75, 1001 });
+    const host = try m.wall(shape, &.{pit});
+    try testing.expectError(error.IncompleteGeometry, m.prepare(host, .strict));
+    try testing.expectEqual(geom.diagnostic.Detail.precision_loss, (try m.prepare(host, .best_effort)).detail.?);
 }
