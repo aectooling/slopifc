@@ -16,6 +16,8 @@ const curves = @import("../analytic/curves.zig");
 const types = @import("../analytic/types.zig");
 const nurbs = @import("nurbs.zig");
 const pure_mesh = @import("pure_mesh.zig");
+const convex_loop = @import("convex_loop.zig");
+const spatial_holes = @import("spatial_holes.zig");
 const wall_check = @import("wall_check.zig");
 const Spline = @import("trimmed_surface.zig").Spline;
 const tax = @import("taxonomy.zig");
@@ -506,18 +508,23 @@ pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, 
     const stations = loft.stations.items;
     const n = section.points.len;
     if (n > max_vertices / stations.len) return error.GeometryTooLarge;
-    const verts = try a.alloc(V, n * stations.len);
-    for (stations, 0..) |station, i| try outline(station, section, verts[i * n ..][0..n]);
-    var tris: std.ArrayListUnmanaged([3]u32) = .empty;
+    var verts: std.ArrayListUnmanaged(V) = .empty;
+    try verts.ensureTotalCapacity(a, n * stations.len);
+    verts.items.len = n * stations.len;
+    for (stations, 0..) |station, i| try outline(station, section, verts.items[i * n ..][0..n]);
+
     const spans = if (loft.closed) stations.len else stations.len - 1;
-    try tris.ensureTotalCapacity(a, 2 * n * spans + 2 * section.caps.len);
-    var volume_bias: f64 = 0;
+    const span_deltas = try a.alloc(f64, spans);
+    defer a.free(span_deltas);
+    const span_must_check = try a.alloc(bool, spans);
+    defer a.free(span_must_check);
+    var max_span_sagitta: f64 = 0;
     for (0..spans) |i| {
         const from: u32 = @intCast(i * n);
-        const to: u32 = @intCast((i + 1) % stations.len * n);
+        const next_station = (i + 1) % stations.len;
+        const to: u32 = @intCast(next_station * n);
         var parallel_delta: f64 = 0;
-        var uniform_delta: f64 = 0;
-        var quad_twisted = false;
+        var max_sagitta: f64 = 0;
         var first: usize = 0;
         for (section.ends, 0..) |end, ring_idx| {
             const is_hole = ring_idx != 0;
@@ -525,66 +532,60 @@ pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, 
                 const j: u32 = @intCast(k);
                 const next: u32 = @intCast(if (k + 1 == end) first else k + 1);
                 // A section that reaches past a bend's centre runs backwards.
-                if (!(vec.dot(vec.sub(verts[to + j], verts[from + j]), stations[i].out.z) > 0)) return unsupported;
-                const q = quadVolumeDiff(verts[from + j], verts[from + next], verts[to + next], verts[to + j]);
-                if (q != 0) quad_twisted = true;
+                if (!(vec.dot(vec.sub(verts.items[to + j], verts.items[from + j]), stations[i].out.z) > 0)) return unsupported;
+                const a0 = verts.items[from + j];
+                const b0 = verts.items[from + next];
+                const d1 = verts.items[to + next];
+                const e1 = verts.items[to + j];
+                const q = quadVolumeDiff(a0, b0, d1, e1);
                 parallel_delta += if (is_hole) -q else q;
-                uniform_delta += q;
+                max_sagitta = @max(max_sagitta, quadSagitta(a0, b0, d1, e1));
             }
             first = end;
         }
-        // Choose the spatial fold polarity that cancels accumulated signed
-        // volume bias (handling both monotonic and reversing twists), and flip
-        // inner CW hole rings relative to outer CCW rings so hollow walls fold
-        // in parallel instead of toward each other.
-        const preferred_flip = volume_bias * parallel_delta > 0;
-        const modes = [4]StripMode{
-            .{ .outer_alt = preferred_flip, .hole_alt = !preferred_flip, .delta = if (preferred_flip) -parallel_delta else parallel_delta },
-            .{ .outer_alt = !preferred_flip, .hole_alt = preferred_flip, .delta = if (!preferred_flip) -parallel_delta else parallel_delta },
-            .{ .outer_alt = false, .hole_alt = false, .delta = uniform_delta },
-            .{ .outer_alt = true, .hole_alt = true, .delta = -uniform_delta },
-        };
-        const strip_start = tris.items.len;
-        emitSpan(&tris, section, from, to, modes[0]);
-        var chosen = modes[0];
-        if (section.ends.len > 1 and quad_twisted) {
-            const along = vec.sub(verts[to], verts[from]);
-            try work.spend(tris.items.len - strip_start);
-            const initial_cross = wall_check.cross(a, verts, tris.items[strip_start..], along) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => false,
-            };
-            if (initial_cross) {
-                var found = false;
-                for (modes[1..]) |candidate| {
-                    tris.items.len = strip_start;
-                    emitSpan(&tris, section, from, to, candidate);
-                    try work.spend(tris.items.len - strip_start);
-                    const crosses = wall_check.cross(a, verts, tris.items[strip_start..], along) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => true,
-                    };
-                    if (!crosses) {
-                        chosen = candidate;
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    tris.items.len = strip_start;
-                    emitSpan(&tris, section, from, to, modes[0]);
-                }
-            }
-        }
-        volume_bias += chosen.delta;
+        span_deltas[i] = parallel_delta;
+        max_span_sagitta = @max(max_span_sagitta, max_sagitta);
+        const s0 = stations[i];
+        const s1 = stations[next_station];
+        const unmitred = vec.dot(s0.in.z, s0.out.z) > 1.0 - 1e-12 and vec.dot(s1.in.z, s1.out.z) > 1.0 - 1e-12;
+        const turn = s0.out.turn(s1.in);
+        const span_len = vec.distance(s0.point, s1.point);
+        span_must_check[i] = !unmitred or turn >= 0.25 or span_len <= 2.0 * section.reach * @sin(turn * 0.5);
+    }
+
+    const convex_single = section.ends.len == 1 and convex_loop.weakConvexWinding(section.points) != null;
+    const min_clearance: f64 = if (convex_single or max_span_sagitta == 0)
+        std.math.inf(f64)
+    else
+        try sectionMinClearance(a, section, 4.0 * max_span_sagitta);
+
+    const lpt_flips = try assignLptFlips(a, span_deltas);
+    defer a.free(lpt_flips);
+
+    var tris: std.ArrayListUnmanaged([3]u32) = .empty;
+    try tris.ensureTotalCapacity(a, 2 * n * spans + 2 * section.caps.len);
+    var emitter = SpanEmitter{
+        .a = a,
+        .work = work,
+        .section = section,
+        .verts = &verts,
+        .tris = &tris,
+        .check_walls = !convex_single,
+        .min_clearance = min_clearance,
+    };
+    for (0..spans) |i| {
+        const from: u32 = @intCast(i * n);
+        const to: u32 = @intCast((i + 1) % stations.len * n);
+        try emitter.emitOrBisect(from, to, lpt_flips[i], span_must_check[i], 0);
     }
     if (!loft.closed) {
+        try tris.ensureUnusedCapacity(a, 2 * section.caps.len);
         const last: u32 = @intCast((stations.len - 1) * n);
         for (section.caps) |t| tris.appendAssumeCapacity(.{ t[0], t[2], t[1] });
         for (section.caps) |t| tris.appendAssumeCapacity(.{ last + t[0], last + t[1], last + t[2] });
     }
-    for (verts) |*p| p.* = position.transformPoint(p.*);
-    return .{ .verts = verts, .tris = tris.items, .verts_are_welded = true };
+    for (verts.items) |*p| p.* = position.transformPoint(p.*);
+    return .{ .verts = verts.items, .tris = tris.items, .verts_are_welded = true };
 }
 
 /// 6 * (V(a, b, d) + V(a, d, e) - V(a, b, e) - V(b, d, e)).
@@ -593,26 +594,254 @@ fn quadVolumeDiff(a: V, b: V, d: V, e: V) f64 {
     return vec.dot(vec.cross(vec.sub(d, a), vec.sub(b, a)), vec.sub(e, a));
 }
 
-const StripMode = struct { outer_alt: bool, hole_alt: bool, delta: f64 };
+/// Exact maximum Euclidean deviation between a triangulated quad and its bilinear ruled surface.
+fn quadSagitta(a: V, b: V, d: V, e: V) f64 {
+    const ad = vec.add(a, d);
+    const be = vec.add(b, e);
+    return 0.25 * vec.length(vec.sub(ad, be));
+}
 
-fn emitSpan(tris: *std.ArrayListUnmanaged([3]u32), section: Section, from: u32, to: u32, mode: StripMode) void {
-    var first: usize = 0;
-    for (section.ends, 0..) |end, ring_idx| {
-        const use_alt = if (ring_idx == 0) mode.outer_alt else mode.hole_alt;
-        for (first..end) |k| {
-            const j: u32 = @intCast(k);
-            const next: u32 = @intCast(if (k + 1 == end) first else k + 1);
-            if (!use_alt) {
-                tris.appendAssumeCapacity(.{ from + j, from + next, to + next });
-                tris.appendAssumeCapacity(.{ from + j, to + next, to + j });
-            } else {
-                tris.appendAssumeCapacity(.{ from + j, from + next, to + j });
-                tris.appendAssumeCapacity(.{ from + next, to + next, to + j });
-            }
+fn assignLptFlips(a: A, deltas: []const f64) ![]bool {
+    const order = try a.alloc(usize, deltas.len);
+    defer a.free(order);
+    for (order, 0..) |*slot, i| slot.* = i;
+    std.sort.pdq(usize, order, deltas, struct {
+        fn less(ds: []const f64, lhs: usize, rhs: usize) bool {
+            const al = @abs(ds[lhs]);
+            const ar = @abs(ds[rhs]);
+            if (al != ar) return al > ar;
+            return lhs < rhs;
         }
+    }.less);
+    const flips = try a.alloc(bool, deltas.len);
+    var bias: f64 = 0;
+    for (order) |idx| {
+        const d = deltas[idx];
+        const flip = bias * d > 0;
+        flips[idx] = flip;
+        bias += if (flip) -d else d;
+    }
+    return flips;
+}
+
+fn pointSegmentDistSq2(p: P, a: P, b: P) f64 {
+    const abx = b[0] - a[0];
+    const aby = b[1] - a[1];
+    const len2 = abx * abx + aby * aby;
+    const t = if (len2 > 0) std.math.clamp(((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len2, 0, 1) else 0;
+    const dx = p[0] - (a[0] + t * abx);
+    const dy = p[1] - (a[1] + t * aby);
+    return dx * dx + dy * dy;
+}
+
+fn segmentDistSq2(a: P, b: P, c: P, d: P) f64 {
+    return @min(
+        @min(pointSegmentDistSq2(a, c, d), pointSegmentDistSq2(b, c, d)),
+        @min(pointSegmentDistSq2(c, a, b), pointSegmentDistSq2(d, a, b)),
+    );
+}
+
+/// Minimum 2D distance between any two non-adjacent edges of `section` if less
+/// than `threshold`; otherwise returns +inf so callers can safely skip wall_check.
+fn sectionMinClearance(a: A, section: Section, threshold: f64) !f64 {
+    const n = section.points.len;
+    const next_idx = try a.alloc(u32, n);
+    defer a.free(next_idx);
+    var first: usize = 0;
+    for (section.ends) |end| {
+        for (first..end) |k| next_idx[k] = @intCast(if (k + 1 == end) first else k + 1);
         first = end;
     }
+    const thresh2 = threshold * threshold;
+    var min_d2 = std.math.inf(f64);
+    if (n <= 128) {
+        for (0..n) |i| {
+            const ni = next_idx[i];
+            const pa = section.points[i];
+            const pb = section.points[ni];
+            for (i + 1..n) |j| {
+                const nj = next_idx[j];
+                if (ni == j or nj == i) continue;
+                const d2 = segmentDistSq2(pa, pb, section.points[j], section.points[nj]);
+                if (d2 < min_d2) min_d2 = d2;
+            }
+        }
+        return if (min_d2 < thresh2) @sqrt(min_d2) else std.math.inf(f64);
+    }
+    const items = try a.alloc(spatial_holes.Bvh2D.Item, n);
+    defer a.free(items);
+    for (0..n) |i| {
+        const pa = section.points[i];
+        const pb = section.points[next_idx[i]];
+        var box: spatial_holes.Bounds = .{};
+        box.include(pa);
+        box.include(pb);
+        items[i] = .{ .bounds = box, .id = @intCast(i), .centroid = .{ (pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5 } };
+    }
+    var bvh = try spatial_holes.Bvh2D.build(a, items);
+    defer bvh.deinit(a);
+    const Ctx = struct {
+        pts: []const P,
+        next: []const u32,
+        i: usize,
+        ni: usize,
+        pa: P,
+        pb: P,
+        min_d2: f64,
+    };
+    var ctx = Ctx{ .pts = section.points, .next = next_idx, .i = 0, .ni = 0, .pa = .{ 0, 0 }, .pb = .{ 0, 0 }, .min_d2 = thresh2 };
+    for (0..n) |i| {
+        const ni = next_idx[i];
+        const pa = section.points[i];
+        const pb = section.points[ni];
+        var qbox: spatial_holes.Bounds = .{};
+        qbox.include(pa);
+        qbox.include(pb);
+        ctx.i = i;
+        ctx.ni = ni;
+        ctx.pa = pa;
+        ctx.pb = pb;
+        bvh.queryBounds(qbox, threshold, &ctx, struct {
+            fn visit(c: *Ctx, j_u32: u32) bool {
+                const j: usize = j_u32;
+                if (j <= c.i) return true;
+                const nj = c.next[j];
+                if (c.ni == j or nj == c.i) return true;
+                const d2 = segmentDistSq2(c.pa, c.pb, c.pts[j], c.pts[nj]);
+                if (d2 < c.min_d2) c.min_d2 = d2;
+                return true;
+            }
+        }.visit);
+    }
+    return if (ctx.min_d2 < thresh2) @sqrt(ctx.min_d2) else std.math.inf(f64);
 }
+
+const StripMode = struct { outer_alt: bool, hole_alt: bool, delta: f64 };
+
+const SpanEmitter = struct {
+    const max_bisect_depth = 8;
+
+    a: A,
+    work: *Work,
+    section: Section,
+    verts: *std.ArrayListUnmanaged(V),
+    tris: *std.ArrayListUnmanaged([3]u32),
+    check_walls: bool,
+    min_clearance: f64,
+    running_bias: f64 = 0,
+    bisected_any: bool = false,
+
+    fn emitMode(self: *SpanEmitter, from: u32, to: u32, mode: StripMode) Error!void {
+        try self.tris.ensureUnusedCapacity(self.a, 2 * self.section.points.len);
+        var first: usize = 0;
+        for (self.section.ends, 0..) |end, ring_idx| {
+            const use_alt = if (ring_idx == 0) mode.outer_alt else mode.hole_alt;
+            for (first..end) |k| {
+                const j: u32 = @intCast(k);
+                const next: u32 = @intCast(if (k + 1 == end) first else k + 1);
+                if (!use_alt) {
+                    self.tris.appendAssumeCapacity(.{ from + j, from + next, to + next });
+                    self.tris.appendAssumeCapacity(.{ from + j, to + next, to + j });
+                } else {
+                    self.tris.appendAssumeCapacity(.{ from + j, from + next, to + j });
+                    self.tris.appendAssumeCapacity(.{ from + next, to + next, to + j });
+                }
+            }
+            first = end;
+        }
+    }
+
+    fn emitOrBisect(self: *SpanEmitter, from: u32, to: u32, lpt_flip: bool, force_check: bool, depth: usize) Error!void {
+        const n = self.section.points.len;
+        var parallel_delta: f64 = 0;
+        var uniform_delta: f64 = 0;
+        var max_sagitta: f64 = 0;
+        var first: usize = 0;
+        for (self.section.ends, 0..) |end, ring_idx| {
+            const is_hole = ring_idx != 0;
+            for (first..end) |k| {
+                const j: u32 = @intCast(k);
+                const next: u32 = @intCast(if (k + 1 == end) first else k + 1);
+                const a0 = self.verts.items[from + j];
+                const b0 = self.verts.items[from + next];
+                const d1 = self.verts.items[to + next];
+                const e1 = self.verts.items[to + j];
+                const q = quadVolumeDiff(a0, b0, d1, e1);
+                parallel_delta += if (is_hole) -q else q;
+                uniform_delta += q;
+                max_sagitta = @max(max_sagitta, quadSagitta(a0, b0, d1, e1));
+            }
+            first = end;
+        }
+        const eps_bias = 1e-12 * @abs(parallel_delta);
+        const preferred_flip = if (depth == 0 and !self.bisected_any)
+            lpt_flip
+        else if (@abs(self.running_bias) <= eps_bias)
+            false
+        else
+            self.running_bias * parallel_delta > 0;
+        const modes = [4]StripMode{
+            .{ .outer_alt = preferred_flip, .hole_alt = !preferred_flip, .delta = if (preferred_flip) -parallel_delta else parallel_delta },
+            .{ .outer_alt = !preferred_flip, .hole_alt = preferred_flip, .delta = if (!preferred_flip) -parallel_delta else parallel_delta },
+            .{ .outer_alt = false, .hole_alt = false, .delta = uniform_delta },
+            .{ .outer_alt = true, .hole_alt = true, .delta = -uniform_delta },
+        };
+        const strip_start = self.tris.items.len;
+        if (depth == 0 and self.bisected_any and @abs(self.running_bias + modes[0].delta) > @abs(self.running_bias) + eps_bias and
+            self.verts.items.len + n <= max_vertices)
+        {
+            const mid: u32 = @intCast(self.verts.items.len);
+            const ring = try self.verts.addManyAsSlice(self.a, n);
+            for (ring, 0..) |*dst, k| {
+                dst.* = vec.scale(vec.add(self.verts.items[from + k], self.verts.items[to + k]), 0.5);
+            }
+            try self.emitOrBisect(from, mid, preferred_flip, force_check, depth + 1);
+            return self.emitOrBisect(mid, to, preferred_flip, force_check, depth + 1);
+        }
+        try self.emitMode(from, to, modes[0]);
+        const need_check = self.check_walls and max_sagitta > 0 and (force_check or 4.0 * max_sagitta >= self.min_clearance);
+        if (!need_check) {
+            self.running_bias += modes[0].delta;
+            return;
+        }
+        const along = vec.sub(self.verts.items[to], self.verts.items[from]);
+        try self.work.spend(self.tris.items.len - strip_start);
+        const initial_cross = wall_check.cross(self.a, self.verts.items, self.tris.items[strip_start..], along) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => true,
+        };
+        if (!initial_cross) {
+            self.running_bias += modes[0].delta;
+            return;
+        }
+        self.bisected_any = true;
+        if (depth < max_bisect_depth and self.verts.items.len + n <= max_vertices) {
+            self.tris.items.len = strip_start;
+            const mid: u32 = @intCast(self.verts.items.len);
+            const ring = try self.verts.addManyAsSlice(self.a, n);
+            for (ring, 0..) |*dst, k| {
+                dst.* = vec.scale(vec.add(self.verts.items[from + k], self.verts.items[to + k]), 0.5);
+            }
+            try self.emitOrBisect(from, mid, preferred_flip, force_check, depth + 1);
+            return self.emitOrBisect(mid, to, preferred_flip, force_check, depth + 1);
+        }
+        const mode_count: usize = if (self.section.ends.len > 1) 4 else 2;
+        for (modes[1..mode_count]) |candidate| {
+            self.tris.items.len = strip_start;
+            try self.emitMode(from, to, candidate);
+            try self.work.spend(self.tris.items.len - strip_start);
+            const crosses = wall_check.cross(self.a, self.verts.items, self.tris.items[strip_start..], along) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => true,
+            };
+            if (!crosses) {
+                self.running_bias += candidate.delta;
+                return;
+            }
+        }
+        return unsupported;
+    }
+};
 
 /// Extend the section along both tangents of a station to its bisector plane.
 fn outline(station: Station, section: Section, out: []V) Error!void {
@@ -1347,5 +1576,15 @@ test "hollow and reversing twisted sweeps avoid wall intersections and fold ampl
                 try testing.expect(!try wall_check.cross(a, solid.verts, strip, along));
             }
         }
+    }
+
+    // 3. Equal-span reversing twist [0, 0.5, 1, 0] deg via LPT balancing stays < 0.01% error.
+    const rev3_angles = [_]f64{ 0.0, 0.5, 1.0, 0.0 };
+    for ([_]?f64{ null, 0.001 }) |wall_t| {
+        const area = if (wall_t) |t| wide * thick - (wide - 2 * t) * (thick - 2 * t) else wide * thick;
+        const expected = long * area;
+        const solid = try Helper.run(a, &rev3_angles, wall_t, default_quality);
+        const metrics = try closed_mesh.measure(a, solid);
+        try testing.expect(@abs(metrics.volume - expected) / expected < 1e-4);
     }
 }

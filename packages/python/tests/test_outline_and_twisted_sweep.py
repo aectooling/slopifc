@@ -630,3 +630,210 @@ def test_hollow_cant_sectioned_solid_renders_without_crossings_280(tmp_path, sig
         assert len(mesh.triangles) == 272
         assert _count_non_adjacent_triangle_intersections(mesh) == 0
         assert abs(vol / expected_vol - 1.0) < 0.0002
+
+
+def _build_profile_sweep(
+    tmp_path,
+    name: str,
+    stations_x: list[float],
+    angles: list[float],
+    outer_pts: list[tuple[float, float]],
+    hole_rings: list[list[tuple[float, float]]],
+):
+    wide = 0.08
+    pieces = len(angles) - 1
+    path = tmp_path / f"{name}.ifc"
+    with slopifc.create("IFC4") as model:
+        ids = model.bootstrap(
+            "P", spatial={"site": "S", "building": "B", "storey": "G"}
+        ).created_ids.bootstrap
+        with model.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            point = lambda *p: new("IfcCartesianPoint", [round(v, 9) for v in p])
+
+            def poly(pts):
+                ps = [new("IfcCartesianPoint", list(p)) for p in pts]
+                return new("IfcPolyline", [*ps, ps[0]])
+
+            def turned(k: int, y: float, z: float):
+                a = math.radians(angles[k])
+                return (
+                    stations_x[k],
+                    round(y * math.cos(a) - z * math.sin(a), 9),
+                    round(y * math.sin(a) + z * math.cos(a), 9),
+                )
+
+            curve = new(
+                "IfcBSplineCurveWithKnots",
+                1,
+                [point(*turned(k, 0.0, 0.0)) for k in range(pieces + 1)],
+                E("UNSPECIFIED"),
+                False,
+                False,
+                [2, *[1] * (pieces - 1), 2],
+                [float(k) for k in range(pieces + 1)],
+                E("UNSPECIFIED"),
+            )
+            rows = [
+                [point(*turned(k, y, 0.0)) for y in (wide / 2, -wide / 2)]
+                for k in range(pieces + 1)
+            ]
+            surface = new(
+                "IfcBSplineSurfaceWithKnots",
+                1,
+                1,
+                rows,
+                E("UNSPECIFIED"),
+                False,
+                False,
+                False,
+                [2, *[1] * (pieces - 1), 2],
+                [2, 2],
+                [float(k) for k in range(pieces + 1)],
+                [0.0, 1.0],
+                E("UNSPECIFIED"),
+            )
+            if hole_rings:
+                profile = new(
+                    "IfcArbitraryProfileDefWithVoids",
+                    E("AREA"),
+                    None,
+                    poly(outer_pts),
+                    [poly(h) for h in hole_rings],
+                )
+            else:
+                profile = new("IfcArbitraryClosedProfileDef", E("AREA"), None, poly(outer_pts))
+            item = new("IfcSurfaceCurveSweptAreaSolid", profile, None, curve, None, None, surface)
+            shape = new(
+                "IfcProductDefinitionShape",
+                None,
+                None,
+                [
+                    new(
+                        "IfcShapeRepresentation",
+                        Ref(ids.body_context),
+                        "Body",
+                        "AdvancedSweptSolid",
+                        [item],
+                    )
+                ],
+            )
+            place = new(
+                "IfcLocalPlacement",
+                None,
+                new(
+                    "IfcAxis2Placement3D",
+                    new("IfcCartesianPoint", [0.0, 0.0, 0.0]),
+                    None,
+                    None,
+                ),
+            )
+            member = new(
+                "IfcMember",
+                slopifc.generate_global_id(),
+                None,
+                "Member",
+                None,
+                None,
+                place,
+                shape,
+                None,
+                None,
+            )
+            new(
+                "IfcRelContainedInSpatialStructure",
+                slopifc.generate_global_id(),
+                None,
+                None,
+                None,
+                [member],
+                Ref(ids.storey),
+            )
+        model.save(path)
+
+    area = abs(_polygon_area(outer_pts)) - sum(abs(_polygon_area(h)) for h in hole_rings)
+    expected_vol = (stations_x[-1] - stations_x[0]) * area
+    with slopifc.open(path) as file:
+        mesh = file.prepare_geometry().instance_mesh(0)
+        vol, watertight = _mesh_volume_and_watertight(mesh)
+        hits = _count_non_adjacent_triangle_intersections(mesh)
+        return vol, expected_vol, watertight, hits
+
+
+@pytest.mark.parametrize("degrees", [-20.0, 20.0])
+@pytest.mark.parametrize("web", [0.0003, 0.0001])
+def test_multihole_thin_web_twisted_sweep_zero_crossings_and_accurate_volume_280(
+    tmp_path, degrees, web
+):
+    """Two-void bar with 0.3 mm / 0.1 mm central web twisting +/-20 deg has 0 crossings and <0.05% error."""
+    stations_x = [5.0 * k / 36.0 for k in range(37)]
+    angles = [degrees * k / 36.0 for k in range(37)]
+    outer = [(-0.025, -0.04), (0.025, -0.04), (0.025, 0.04), (-0.025, 0.04)]
+    half_web = web / 2.0
+    h1 = [(-0.0247, -0.0397), (-half_web, -0.0397), (-half_web, 0.0397), (-0.0247, 0.0397)]
+    h2 = [(half_web, -0.0397), (0.0247, -0.0397), (0.0247, 0.0397), (half_web, 0.0397)]
+    vol, expected_vol, watertight, hits = _build_profile_sweep(
+        tmp_path, f"twin_{int(degrees)}_{web}", stations_x, angles, outer, [h1, h2]
+    )
+    assert watertight
+    assert hits == 0
+    assert abs(vol / expected_vol - 1.0) < 0.0005
+
+
+@pytest.mark.parametrize("degrees", [-20.0, 20.0])
+def test_concave_void_thin_slot_twisted_sweep_zero_crossings_280(tmp_path, degrees):
+    """Concave void with 0.3 mm slot and adjacent 0.3 mm leg twisting +/-20 deg has 0 crossings."""
+    stations_x = [5.0 * k / 36.0 for k in range(37)]
+    angles = [degrees * k / 36.0 for k in range(37)]
+    outer = [(-0.025, -0.04), (0.025, -0.04), (0.025, 0.04), (-0.025, 0.04)]
+    w = 0.0003
+    x = -0.015
+    void = [
+        (x, -0.035),
+        (0.015, -0.035),
+        (0.015, 0.035),
+        (x + 2 * w, 0.035),
+        (x + 2 * w, -0.03),
+        (x + w, -0.03),
+        (x + w, 0.035),
+        (x, 0.035),
+    ]
+    vol, expected_vol, watertight, hits = _build_profile_sweep(
+        tmp_path, f"notch_{int(degrees)}", stations_x, angles, outer, [void]
+    )
+    assert watertight
+    assert hits == 0
+    assert abs(vol / expected_vol - 1.0) < 0.0002
+
+
+@pytest.mark.parametrize(
+    "label,stations_x,angles",
+    [
+        ("nonuniform", [0.0, 1.25, 2.5, 5.0], [0.0, 1.0, 2.0, 1.0]),
+        ("equal3", [0.0, 5.0 / 3.0, 10.0 / 3.0, 5.0], [0.0, 0.5, 1.0, 0.0]),
+    ],
+)
+@pytest.mark.parametrize("hollow_wall", [None, 0.001])
+def test_nonuniform_reversing_twist_lpt_volume_accuracy_280(
+    tmp_path, label, stations_x, angles, hollow_wall
+):
+    """LPT balancing keeps non-uniform and 3-piece reversing twists within <0.02% volume error."""
+    outer = [(-0.025, -0.04), (0.025, -0.04), (0.025, 0.04), (-0.025, 0.04)]
+    holes = (
+        []
+        if hollow_wall is None
+        else [
+            [
+                (-0.025 + hollow_wall, -0.04 + hollow_wall),
+                (0.025 - hollow_wall, -0.04 + hollow_wall),
+                (0.025 - hollow_wall, 0.04 - hollow_wall),
+                (-0.025 + hollow_wall, 0.04 - hollow_wall),
+            ]
+        ]
+    )
+    vol, expected_vol, watertight, hits = _build_profile_sweep(
+        tmp_path, f"rev_{label}_{hollow_wall}", stations_x, angles, outer, holes
+    )
+    assert watertight
+    assert hits == 0
+    assert abs(vol / expected_vol - 1.0) < 0.0002

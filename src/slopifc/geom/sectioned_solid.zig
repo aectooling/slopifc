@@ -551,14 +551,14 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
         prev = current;
         previous_frame = frame;
     }
-    if (loft.vertices.items.len + fans.items.len > max_vertices) return error.GeometryTooLarge;
+    const initial_verts = loft.vertices.items.len;
+    if (initial_verts + fans.items.len > max_vertices) return error.GeometryTooLarge;
     try loft.vertices.ensureUnusedCapacity(a, fans.items.len);
-    const vertices = loft.vertices.items;
     var triangles: std.ArrayListUnmanaged([3]u32) = .empty;
-    try triangles.ensureTotalCapacity(a, 2 * (vertices.len + fans.items.len) + 4 * sections[0].len - 8);
+    try triangles.ensureTotalCapacity(a, 2 * (initial_verts + fans.items.len) + 4 * sections[0].len - 8);
     for ([_]Frame{ first_frame, previous_frame }, 0..) |basis, end| {
-        const offset = if (end == 0) 0 else vertices.len - n;
-        const cap = try triangulate(a, vertices[offset..][0..n], sections[0], basis.transformVec(.{ 1, 0, 0 }));
+        const offset = if (end == 0) 0 else initial_verts - n;
+        const cap = try triangulate(a, loft.vertices.items[offset..][0..n], sections[0], basis.transformVec(.{ 1, 0, 0 }));
         if (cap.len != n + 2 * sections[0].len - 4) return error.MalformedGeometry;
         const base: u32 = @intCast(offset);
         for (cap) |tri| triangles.appendAssumeCapacity(if (end == 0)
@@ -569,12 +569,54 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
     const width: u32 = @intCast(n);
     const outer_len = sections[0][0].len;
     const has_holes = outer_len < n;
-    const span_count = (vertices.len - n) / n;
+    const span_count = (initial_verts - n) / n;
+    const span_deltas = try a.alloc(f64, span_count);
+    defer a.free(span_deltas);
+    {
+        var scan_next: usize = 0;
+        for (0..span_count) |span_idx| {
+            const base_i = span_idx * n;
+            var parallel_delta: f64 = 0;
+            for (0..n) |local| {
+                const j: u32 = @intCast(base_i + local);
+                if (scan_next < fans.items.len and fans.items[scan_next] == j) {
+                    scan_next += 1;
+                    continue;
+                }
+                const k: u32 = @intCast(base_i + following.items[local]);
+                const q = quadVolumeDiff(
+                    loft.vertices.items[j],
+                    loft.vertices.items[k],
+                    loft.vertices.items[k + width],
+                    loft.vertices.items[j + width],
+                );
+                parallel_delta += if (local >= outer_len) -q else q;
+            }
+            span_deltas[span_idx] = parallel_delta;
+        }
+    }
+    const lpt_flips = try assignLptFlips(a, span_deltas);
+    defer a.free(lpt_flips);
+
+    var emitter = SectionSpanEmitter{
+        .a = a,
+        .work = work,
+        .vertices = &loft.vertices,
+        .triangles = &triangles,
+        .following = following.items,
+        .outer_len = outer_len,
+        .has_holes = has_holes,
+        .curved = path.curved(),
+    };
     const StripMode = struct { outer_alt: bool, hole_alt: bool, delta: f64 };
     var next: usize = 0;
-    var volume_bias: f64 = 0;
     for (0..span_count) |span_idx| {
         const base_i = span_idx * n;
+        const has_fan = next < fans.items.len and fans.items[next] < base_i + n;
+        if (!has_fan) {
+            try emitter.emitOrBisect(@intCast(base_i), @intCast(base_i + n), lpt_flips[span_idx], 0);
+            continue;
+        }
         var parallel_delta: f64 = 0;
         var uniform_delta: f64 = 0;
         var scan_next = next;
@@ -585,14 +627,16 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
                 continue;
             }
             const k: u32 = @intCast(base_i + following.items[local]);
-            const q = quadVolumeDiff(vertices[j], vertices[k], vertices[k + width], vertices[j + width]);
+            const q = quadVolumeDiff(
+                loft.vertices.items[j],
+                loft.vertices.items[k],
+                loft.vertices.items[k + width],
+                loft.vertices.items[j + width],
+            );
             parallel_delta += if (local >= outer_len) -q else q;
             uniform_delta += q;
         }
-        // Choose the spatial fold polarity that cancels accumulated signed
-        // volume bias, keeping inner CW hole rings parallel to the outer CCW
-        // ring and falling back cleanly if wall_check detects a crossing.
-        const preferred_flip = volume_bias * parallel_delta > 0;
+        const preferred_flip = if (!emitter.bisected_any) lpt_flips[span_idx] else (emitter.running_bias * parallel_delta > 0);
         const candidates = [4]StripMode{
             .{ .outer_alt = preferred_flip, .hole_alt = !preferred_flip, .delta = if (preferred_flip) -parallel_delta else parallel_delta },
             .{ .outer_alt = !preferred_flip, .hole_alt = preferred_flip, .delta = if (!preferred_flip) -parallel_delta else parallel_delta },
@@ -608,7 +652,6 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
             triangles.items.len = strip;
             loft.vertices.items.len = vert_mark;
             next = fan_mark;
-            var twisted = false;
             for (0..n) |local| {
                 const j: u32 = @intCast(base_i + local);
                 const k: u32 = @intCast(base_i + following.items[local]);
@@ -616,31 +659,26 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
                     // Choosing either diagonal biases the signed volume of a
                     // twisted side. The bilinear centre gives their exact mean.
                     next += 1;
-                    twisted = true;
                     const center: u32 = @intCast(loft.vertices.items.len);
-                    const d1 = vec.add(vertices[j], vertices[k + width]);
-                    const d2 = vec.add(vertices[k], vertices[j + width]);
-                    loft.vertices.appendAssumeCapacity(vec.scale(vec.add(d1, d2), 0.25));
-                    triangles.appendSliceAssumeCapacity(&.{ .{ j, k, center }, .{ k, k + width, center }, .{ k + width, j + width, center }, .{ j + width, j, center } });
+                    const d1 = vec.add(loft.vertices.items[j], loft.vertices.items[k + width]);
+                    const d2 = vec.add(loft.vertices.items[k], loft.vertices.items[j + width]);
+                    try loft.vertices.append(a, vec.scale(vec.add(d1, d2), 0.25));
+                    try triangles.appendSlice(a, &.{ .{ j, k, center }, .{ k, k + width, center }, .{ k + width, j + width, center }, .{ j + width, j, center } });
                 } else {
                     const use_alt = if (local < outer_len) mode.outer_alt else mode.hole_alt;
                     if (!use_alt) {
-                        triangles.appendAssumeCapacity(.{ j, k, k + width });
-                        triangles.appendAssumeCapacity(.{ j, k + width, j + width });
+                        try triangles.append(a, .{ j, k, k + width });
+                        try triangles.append(a, .{ j, k + width, j + width });
                     } else {
-                        triangles.appendAssumeCapacity(.{ j, k, j + width });
-                        triangles.appendAssumeCapacity(.{ k, k + width, j + width });
+                        try triangles.append(a, .{ j, k, j + width });
+                        try triangles.append(a, .{ k, k + width, j + width });
                     }
                 }
             }
-            // `collides` settles flat walls. Triangles stand off twisted ones, and
-            // a bend twists even the walls of an unchanging section.
-            if (twisted or path.curved()) {
-                const along = vec.sub(vertices[base_i + n], vertices[base_i]);
-                try work.spend(triangles.items.len - strip);
-                if (try wall_check.cross(a, loft.vertices.items, triangles.items[strip..], along)) continue;
-            }
-            volume_bias += mode.delta;
+            const along = vec.sub(loft.vertices.items[base_i + n], loft.vertices.items[base_i]);
+            try work.spend(triangles.items.len - strip);
+            if (try wall_check.cross(a, loft.vertices.items, triangles.items[strip..], along)) continue;
+            emitter.running_bias += mode.delta;
             accepted = true;
             break;
         }
@@ -648,6 +686,137 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
     }
     return .{ .verts = loft.vertices.items, .tris = triangles.items, .verts_are_welded = true };
 }
+
+fn assignLptFlips(a: A, deltas: []const f64) ![]bool {
+    const order = try a.alloc(usize, deltas.len);
+    defer a.free(order);
+    for (order, 0..) |*slot, i| slot.* = i;
+    std.sort.pdq(usize, order, deltas, struct {
+        fn less(ds: []const f64, lhs: usize, rhs: usize) bool {
+            const al = @abs(ds[lhs]);
+            const ar = @abs(ds[rhs]);
+            if (al != ar) return al > ar;
+            return lhs < rhs;
+        }
+    }.less);
+    const flips = try a.alloc(bool, deltas.len);
+    var bias: f64 = 0;
+    for (order) |idx| {
+        const d = deltas[idx];
+        const flip = bias * d > 0;
+        flips[idx] = flip;
+        bias += if (flip) -d else d;
+    }
+    return flips;
+}
+
+const SectionSpanEmitter = struct {
+    const max_bisect_depth = 8;
+    const StripMode = struct { outer_alt: bool, hole_alt: bool, delta: f64 };
+
+    a: A,
+    work: *Work,
+    vertices: *std.ArrayListUnmanaged(V),
+    triangles: *std.ArrayListUnmanaged([3]u32),
+    following: []const u32,
+    outer_len: usize,
+    has_holes: bool,
+    curved: bool,
+    running_bias: f64 = 0,
+    bisected_any: bool = false,
+
+    fn emitMode(self: *SectionSpanEmitter, from: u32, to: u32, mode: StripMode) !void {
+        const n = self.following.len;
+        try self.triangles.ensureUnusedCapacity(self.a, 2 * n);
+        for (0..n) |local| {
+            const j: u32 = from + @as(u32, @intCast(local));
+            const k: u32 = from + self.following[local];
+            const j_top: u32 = to + @as(u32, @intCast(local));
+            const k_top: u32 = to + self.following[local];
+            const use_alt = if (local < self.outer_len) mode.outer_alt else mode.hole_alt;
+            if (!use_alt) {
+                self.triangles.appendAssumeCapacity(.{ j, k, k_top });
+                self.triangles.appendAssumeCapacity(.{ j, k_top, j_top });
+            } else {
+                self.triangles.appendAssumeCapacity(.{ j, k, j_top });
+                self.triangles.appendAssumeCapacity(.{ k, k_top, j_top });
+            }
+        }
+    }
+
+    fn emitOrBisect(self: *SectionSpanEmitter, from: u32, to: u32, lpt_flip: bool, depth: usize) !void {
+        const n = self.following.len;
+        var parallel_delta: f64 = 0;
+        var uniform_delta: f64 = 0;
+        for (0..n) |local| {
+            const j: u32 = from + @as(u32, @intCast(local));
+            const k: u32 = from + self.following[local];
+            const j_top: u32 = to + @as(u32, @intCast(local));
+            const k_top: u32 = to + self.following[local];
+            const q = quadVolumeDiff(self.vertices.items[j], self.vertices.items[k], self.vertices.items[k_top], self.vertices.items[j_top]);
+            parallel_delta += if (local >= self.outer_len) -q else q;
+            uniform_delta += q;
+        }
+        const eps_bias = 1e-12 * @abs(parallel_delta);
+        const preferred_flip = if (depth == 0 and !self.bisected_any)
+            lpt_flip
+        else if (@abs(self.running_bias) <= eps_bias)
+            false
+        else
+            self.running_bias * parallel_delta > 0;
+        const candidates = [4]StripMode{
+            .{ .outer_alt = preferred_flip, .hole_alt = !preferred_flip, .delta = if (preferred_flip) -parallel_delta else parallel_delta },
+            .{ .outer_alt = !preferred_flip, .hole_alt = preferred_flip, .delta = if (!preferred_flip) -parallel_delta else parallel_delta },
+            .{ .outer_alt = false, .hole_alt = false, .delta = uniform_delta },
+            .{ .outer_alt = true, .hole_alt = true, .delta = -uniform_delta },
+        };
+        const strip = self.triangles.items.len;
+        if (depth == 0 and self.bisected_any and @abs(self.running_bias + candidates[0].delta) > @abs(self.running_bias) + eps_bias and
+            self.vertices.items.len + n <= max_vertices)
+        {
+            const mid: u32 = @intCast(self.vertices.items.len);
+            const ring = try self.vertices.addManyAsSlice(self.a, n);
+            for (ring, 0..) |*dst, k| {
+                dst.* = vec.scale(vec.add(self.vertices.items[from + k], self.vertices.items[to + k]), 0.5);
+            }
+            try self.emitOrBisect(from, mid, preferred_flip, depth + 1);
+            return self.emitOrBisect(mid, to, preferred_flip, depth + 1);
+        }
+        try self.emitMode(from, to, candidates[0]);
+        if (!self.curved) {
+            self.running_bias += candidates[0].delta;
+            return;
+        }
+        const along = vec.sub(self.vertices.items[to], self.vertices.items[from]);
+        try self.work.spend(self.triangles.items.len - strip);
+        if (!try wall_check.cross(self.a, self.vertices.items, self.triangles.items[strip..], along)) {
+            self.running_bias += candidates[0].delta;
+            return;
+        }
+        self.bisected_any = true;
+        if (depth < max_bisect_depth and self.vertices.items.len + n <= max_vertices) {
+            self.triangles.items.len = strip;
+            const mid: u32 = @intCast(self.vertices.items.len);
+            const ring = try self.vertices.addManyAsSlice(self.a, n);
+            for (ring, 0..) |*dst, k| {
+                dst.* = vec.scale(vec.add(self.vertices.items[from + k], self.vertices.items[to + k]), 0.5);
+            }
+            try self.emitOrBisect(from, mid, preferred_flip, depth + 1);
+            return self.emitOrBisect(mid, to, preferred_flip, depth + 1);
+        }
+        const mode_count: usize = if (self.has_holes) 4 else 2;
+        for (candidates[1..mode_count]) |mode| {
+            self.triangles.items.len = strip;
+            try self.emitMode(from, to, mode);
+            try self.work.spend(self.triangles.items.len - strip);
+            if (!try wall_check.cross(self.a, self.vertices.items, self.triangles.items[strip..], along)) {
+                self.running_bias += mode.delta;
+                return;
+            }
+        }
+        return error.UnsupportedEntity;
+    }
+};
 
 /// 6 * (V(a, b, d) + V(a, d, e) - V(a, b, e) - V(b, d, e)).
 /// Positive when diagonal a-d encloses more signed volume than diagonal b-e.
