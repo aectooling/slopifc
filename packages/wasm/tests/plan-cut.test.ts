@@ -495,6 +495,38 @@ it('nests cross-instance stitched holes, keeps overlapping wall SVG fills solid,
   expect(nestedIslandPlan.elements[0]!.polygons).toHaveLength(2)
   expect(nestedIslandPlan.elements[0]!.polygons.map(p => [signedArea(p.outer), ...p.holes.map(signedArea)])).toEqual([[16, -4], [1]])
 
+  // 1b2. Concentric mixed 4x4, 2x2, 1x1, 0.5x0.5 rings: outer 4x4 + inner 0.5x0.5 in one
+  //      closed mesh, middle 2x2 + 1x1 stitched from open halves (both instance orders).
+  const outerWithTinyHole = verticalRibbonMesh([
+    [[0, 0], [4, 0]], [[4, 0], [4, 4]], [[4, 4], [0, 4]], [[0, 4], [0, 0]],
+    [[1.75, 1.75], [1.75, 2.25]], [[1.75, 2.25], [2.25, 2.25]], [[2.25, 2.25], [2.25, 1.75]], [[2.25, 1.75], [1.75, 1.75]],
+  ])
+  for (const order of [
+    [outerWithTinyHole, holeHalfA, holeHalfB, islandHalfA, islandHalfB],
+    [islandHalfB, islandHalfA, holeHalfB, holeHalfA, outerWithTinyHole],
+  ]) {
+    const mixedData = makeWallRenderData(order)
+    const mixedPlan = slicePlanCut({
+      renderData: mixedData,
+      typeNames: wallTypeNames,
+      absoluteElevationMetres: 1.0,
+    })
+    expect(mixedPlan.elements).toHaveLength(1)
+    expect(mixedPlan.elements[0]!.segments).toHaveLength(0)
+    expect(mixedPlan.elements[0]!.polygons.map(p => [signedArea(p.outer), ...p.holes.map(signedArea)])).toEqual([
+      [16, -4],
+      [1, -0.25],
+    ])
+    // Cropping strictly inside the smallest 0.5x0.5 void must return 0 elements.
+    const tinyVoidCrop = slicePlanCut({
+      renderData: mixedData,
+      typeNames: wallTypeNames,
+      absoluteElevationMetres: 1.0,
+      cropEngineeringXY: [1.85, 1.85, 2.15, 2.15],
+    })
+    expect(tinyVoidCrop.elements).toHaveLength(0)
+  }
+
   // 1c. Two overlapping 4x4 watertight boxes offset by 1 m, each with its own stitched 0.5x0.5 cutout,
   //     must never nest one box into the other (in either instance order).
   const boxA = verticalRibbonMesh([[[0, 0], [4, 0]], [[4, 0], [4, 4]], [[4, 4], [0, 4]], [[0, 4], [0, 0]]])
