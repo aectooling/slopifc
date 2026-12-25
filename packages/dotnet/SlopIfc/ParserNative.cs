@@ -52,8 +52,8 @@ internal struct NativeValue
     {
         Native.ValidateDescriptor(AbiVersion, DescriptorSize, Reserved, 96);
         if (KindAndReserved > 9) throw new IfcException("Invalid value kind or reserved bytes.");
-        return new IfcValue((IfcValueKind)KindAndReserved, ChildCount, Integer, Real,
-            Native.Decode(Text), ReferenceId, Native.Copy<byte>(Binary), BitLength);
+        return IfcValue.FromNative((IfcValueKind)KindAndReserved, ChildCount, Integer, Real,
+            Native.ReadSpan<byte>(Text), ReferenceId, Native.Copy<byte>(Binary), BitLength);
     }
 }
 internal sealed class CancellationHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid

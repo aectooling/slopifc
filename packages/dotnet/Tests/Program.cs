@@ -982,5 +982,7 @@ using (var m = IfcEditModel.Create(IfcEditSchema.Ifc4,
     m.ExecuteBimCommand(JsonSerializer.Serialize(new { command = "unclip_wall", input = new { wall_id = wallId } }));
 }
 
+SlopIfc.Tests.Wave7BindingChecks.Run(Check);
+
 Throws<IfcException>(() => IfcModel.Open(Encoding.UTF8.GetBytes("not IFC")).Dispose());
 Console.WriteLine($"SlopIfc managed smoke tests passed: {checks} checks.");

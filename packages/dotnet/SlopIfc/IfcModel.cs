@@ -7,7 +7,95 @@ namespace SlopIfc;
 public enum IfcValueKind : byte { Omitted, Derived, Integer, Real, String, Enumeration, Reference, List, TypedWrapper, Binary }
 /// <summary>An owned value descriptor. Query child paths explicitly to avoid eager graph decoding.</summary>
 public sealed record IfcValue(IfcValueKind Kind, ulong ChildCount, long Integer, double Real,
-    string Text, ulong ReferenceId, byte[] Binary, ulong BitLength);
+    string Text, ulong ReferenceId, byte[] Binary, ulong BitLength)
+{
+    private readonly string text = Text;
+    private byte[]? rawTextStorage;
+    private bool hasInvalidUtf8;
+
+    private IfcValue(IfcValueKind kind, ulong childCount, long integer, double real,
+        string text, ulong referenceId, byte[] binary, ulong bitLength, byte[]? rawTextStorage)
+        : this(kind, childCount, integer, real, text, referenceId, binary, bitLength)
+    {
+        this.rawTextStorage = rawTextStorage;
+        hasInvalidUtf8 = rawTextStorage is not null;
+    }
+
+    public string Text
+    {
+        get => text;
+        init
+        {
+            text = value;
+            // Replacing Text via a `with` expression clears any captured invalid-UTF-8 raw bytes.
+            rawTextStorage = null;
+            hasInvalidUtf8 = false;
+        }
+    }
+
+    /// <summary>True when the decoded STEP text payload bytes from the file were not valid UTF-8 and
+    /// <see cref="Text"/> therefore contains U+FFFD replacement characters. Inspect <see cref="RawTextBytes"/>
+    /// (or <see cref="TryGetUtf8Bytes"/>) before writing the text back.</summary>
+    public bool HasInvalidUtf8
+    {
+        get => hasInvalidUtf8;
+        init
+        {
+            hasInvalidUtf8 = value;
+            if (!value) rawTextStorage = null;
+        }
+    }
+
+    /// <summary>The decoded STEP text payload bytes before UTF-8 conversion.
+    /// Valid STEP escapes (such as <c>\X2\...</c>) are already UTF-8; when <see cref="HasInvalidUtf8"/> is true,
+    /// raw non-UTF-8 literal bytes from the file are preserved alongside them.</summary>
+    public ReadOnlyMemory<byte> RawTextBytes => hasInvalidUtf8 && rawTextStorage is not null
+        ? rawTextStorage
+        : string.IsNullOrEmpty(text) ? ReadOnlyMemory<byte>.Empty : Encoding.UTF8.GetBytes(text);
+
+    /// <summary>Outputs the decoded STEP text payload bytes in <paramref name="bytes"/> and returns <see langword="true"/>
+    /// when they are valid UTF-8, or <see langword="false"/> when they contain invalid UTF-8 sequences.</summary>
+    public bool TryGetUtf8Bytes(out ReadOnlyMemory<byte> bytes)
+    {
+        bytes = RawTextBytes;
+        return !hasInvalidUtf8;
+    }
+
+    public bool Equals(IfcValue? other) => ReferenceEquals(this, other) || (other is not null &&
+        Kind == other.Kind && ChildCount == other.ChildCount && Integer == other.Integer &&
+        Real.Equals(other.Real) && StringComparer.Ordinal.Equals(text, other.text) &&
+        ReferenceId == other.ReferenceId && Binary.AsSpan().SequenceEqual(other.Binary.AsSpan()) &&
+        BitLength == other.BitLength && hasInvalidUtf8 == other.hasInvalidUtf8 &&
+        (!hasInvalidUtf8 || (rawTextStorage ?? []).AsSpan().SequenceEqual(other.rawTextStorage ?? [])));
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(Kind);
+        hash.Add(ChildCount);
+        hash.Add(Integer);
+        hash.Add(Real);
+        hash.Add(text, StringComparer.Ordinal);
+        hash.Add(ReferenceId);
+        hash.Add(BitLength);
+        hash.Add(hasInvalidUtf8);
+        if (hasInvalidUtf8 && rawTextStorage is not null) hash.AddBytes(rawTextStorage);
+        if (Binary is not null) hash.AddBytes(Binary);
+        return hash.ToHashCode();
+    }
+
+    internal static IfcValue FromNative(IfcValueKind kind, ulong childCount, long integer, double real,
+        ReadOnlySpan<byte> textBytes, ulong referenceId, byte[] binary, ulong bitLength)
+    {
+        if (textBytes.IsEmpty)
+            return new(kind, childCount, integer, real, "", referenceId, binary, bitLength);
+        var validUtf8 = System.Text.Unicode.Utf8.IsValid(textBytes);
+        var decoded = Encoding.UTF8.GetString(textBytes);
+        return validUtf8
+            ? new(kind, childCount, integer, real, decoded, referenceId, binary, bitLength)
+            : new(kind, childCount, integer, real, decoded, referenceId, binary, bitLength, textBytes.ToArray());
+    }
+}
 
 /// <summary>A concrete IFC type and its exact instance count. The edit reader assigns model-local IDs to opaque types.
 /// The eager reader reports uint.MaxValue for such types.</summary>

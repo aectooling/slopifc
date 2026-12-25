@@ -132,20 +132,24 @@ public sealed partial class IfcEditValue : IEquatable<IfcEditValue>
         _ => throw new ArgumentOutOfRangeException(nameof(kind)),
     };
 
-    public bool Equals(IfcEditValue? other) => other is not null && Kind == other.Kind &&
+    public bool Equals(IfcEditValue? other) => ReferenceEquals(this, other) || (other is not null && Kind == other.Kind &&
         StringComparer.Ordinal.Equals(TextValue, other.TextValue) && IntegerValue == other.IntegerValue &&
         ReferenceId == other.ReferenceId && BitLength == other.BitLength &&
         BinaryBytes.AsSpan().SequenceEqual(other.BinaryBytes.AsSpan()) && Items.SequenceEqual(other.Items) &&
         RealValue.Equals(other.RealValue) && BooleanValue == other.BooleanValue &&
-        StringComparer.Ordinal.Equals(TypeName, other.TypeName) && Equals(Inner, other.Inner);
+        StringComparer.Ordinal.Equals(TypeName, other.TypeName) && Equals(Inner, other.Inner));
     public override bool Equals(object? obj) => Equals(obj as IfcEditValue);
+    public static bool operator ==(IfcEditValue? left, IfcEditValue? right) => Equals(left, right);
+    public static bool operator !=(IfcEditValue? left, IfcEditValue? right) => !Equals(left, right);
     public override int GetHashCode()
     {
         var hash = new HashCode();
         hash.Add(HashCode.Combine(Kind, TextValue, IntegerValue, RealValue, BooleanValue, TypeName, Inner));
         hash.Add(ReferenceId);
         hash.Add(BitLength);
+        hash.Add(BinaryBytes.Length);
         foreach (var value in BinaryBytes) hash.Add(value);
+        hash.Add(Items.Length);
         foreach (var value in Items) hash.Add(value);
         return hash.ToHashCode();
     }

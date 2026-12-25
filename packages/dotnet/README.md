@@ -93,7 +93,21 @@ var meshData = prepared.CopySnapshot();
 storage. Entity references contain identity only and query attributes on demand.
 `GetAttribute(2)` reads an attribute descriptor; `GetAttribute(2, 0)` reads its
 first child. Lists and typed wrappers report child counts without recursively
-building managed graphs. Text is UTF-8. Express IDs use `ulong`; type IDs are
+building managed graphs. Text is UTF-8. Files from older exporters sometimes store
+raw non-UTF-8 bytes (such as Latin-1 / Windows-1252) inside STEP strings; when
+that happens, `IfcValue.Text` replaces invalid sequences with U+FFFD,
+`IfcValue.HasInvalidUtf8` is `true`, `IfcValue.RawTextBytes` holds the decoded
+STEP payload bytes (valid STEP escapes such as `\X2\...` are already UTF-8,
+alongside any raw non-UTF-8 literal bytes from the file), and
+`IfcValue.TryGetUtf8Bytes(out var bytes)` returns `false` while still exposing
+those bytes. Re-decode non-UTF-8 bytes with the source encoding (avoid blindly
+decoding the entire span as Latin-1 if the string mixes UTF-8 STEP escapes with
+raw legacy bytes) before writing the text back so replacement characters are not
+saved to the file; untouched records keep their original bytes verbatim on save.
+Table and semantic-batch reads flag the same condition with
+`IfcTableValueKind.InvalidUtf8String` (`IfcTable.GetUtf8`) and
+`IfcSemanticValueKind.InvalidUtf8String` (`IfcSemanticValue.Bytes`). Express IDs
+use `ulong`; type IDs are
 schema-specific, with `uint.MaxValue` for unknown extension types.
 
 Files that declare a schema release without generated tables, such as `IFC4X3`,
@@ -250,6 +264,13 @@ Dispose an uncommitted transaction to abort it. `HistoryBytes` is only in
 `MarkSaved` after delivery. Stream saves acknowledge after flushing. With `markSaved: false`, the caller
 owns the returned receipt and can acknowledge after flushing the destination.
 
+`StampHeader` and `IfcBootstrapOptions.Header` keep the existing header values for
+any omitted (`null`) optional field (`Authors`, `OriginatingSystem`, `Description`,
+`Organizations`, `PreprocessorVersion`), defaulting to a single empty author or
+`"SlopIfc"` when the model has none. `IfcEditValue` supports value equality via
+`==`, `!=` and `Equals`, and implicit conversions from `null` string or array
+values produce `IfcEditValue.Omitted` (`$`).
+
 `AddQuantitySet` accepts the same request as `AddPropertySet`. Use typed
 length, area, volume, count, mass or time measures to choose the quantity
 class. `FindPropertyByName` and `SetProperty` also work on simple quantities.
@@ -339,8 +360,14 @@ Walls, slabs, roofs and spaces accept `bodyRgba`. Openings accept `frameRgba`
 and either `glassRgba` or `panelRgba`. Each colour contains four components in
 0..1, with alpha 1 for opaque. Slabs accept `predefinedType: IfcSlabType.Landing`
 and default to `IfcSlabType.Floor`.
-`PlaceGeometry` and
-`ReplaceProductGeometry` place or swap a single Z-up metre triangle mesh.
+Linear coordinates and dimensions in BIM helpers (`IfcPlanPoint`, wall/slab/roof/space
+sizes, `PlaceHostedWindow`/`PlaceHostedDoor` offsets, and `IfcPlacementFrame.Position`)
+use project length units; omitting `frameWidth` or `frameDepth` on `PlaceHostedWindow`
+or `PlaceHostedDoor` defaults to 0.05 m and 0.08 m scaled to the project length unit.
+`PlaceGeometry` and `ReplaceProductGeometry` place or swap a single Z-up metre triangle
+mesh (`IfcGeometryAsset`), scaling mesh vertices to project length units (`Closed = true`
+emits an `IfcTriangulatedFaceSet` with `Closed=.T.` in IFC4/IFC4X3 or an `IfcFacetedBrep`
+in IFC2X3).
 
 ```csharp
 var wall = model.CreateStraightWall(storey, (0, 0), (5, 0), 0.2, 3, "Wall").Id("wall_id");
