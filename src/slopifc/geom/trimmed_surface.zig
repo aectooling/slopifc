@@ -868,6 +868,14 @@ pub fn append(ctx: *Context, e: Entity, same_sense: bool, authored: []const []co
         for (ring.uv) |*uv| uv.* = plus(uv.*, shift, 1);
     };
     std.mem.swap(Ring, &rings[0], &rings[outer]);
+    if (surface == .torus and around == 0) {
+        const signed = area(rings[0].uv);
+        if (signed == 0) return invalid;
+        // A contractible torus loop whose winding opposes same_sense bounds
+        // the genus-1 complement rather than the loop's interior. Never flip it
+        // into the interior patch.
+        if ((signed > 0) != same_sense) return unsupported;
+    }
     var extent: f64 = 0;
     for (rings[0].uv) |uv| {
         for (0..2) |k| extent = @max(extent, @abs(uv[k] - rings[0].uv[0][k]) * metric[k]);

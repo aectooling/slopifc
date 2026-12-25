@@ -1205,3 +1205,74 @@ test "reversed octant on a sphere routes to stereographic complement and closes 
     const found = try closed_mesh.measure(a, solid);
     try testing.expectApproxEqRel(4.0 * pi / 3.0, found.volume, 1e-2);
 }
+
+test "torus grid rejects meridian sweeps past one revolution and reversed contractible bounds" {
+    const quality = Quality{ .chord_error = 2e-3, .max_angle = 0.35, .max_segments = 4096 };
+    // 1) A 5*pi/2 polyline meridian paired with a 3*pi/2 circular meridian on a
+    //    major=3, minor=1 torus wraps twice around the tube and must fail cleanly.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const major = Round.major;
+        const minor = Round.minor;
+        const v0 = try t.vertex(.{ major + minor, 0, 0 });
+        const v1 = try t.vertex(.{ major, 0, minor });
+        const outer = try t.arc(v0, v0, @splat(0), up, ahead, major + minor);
+        const top = try t.arc(v1, v1, .{ 0, 0, minor }, up, ahead, major);
+        // 5*pi/2 meridian polyline from v0 (theta=0) to v1 (theta=5*pi/2).
+        const steps: usize = 120;
+        const pts = try a.alloc(V, steps + 1);
+        for (pts, 0..) |*p, i| {
+            const theta = 2.5 * pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps));
+            p.* = Turned.place(.{ major + minor * @cos(theta), 0, minor * @sin(theta) });
+        }
+        const long_meridian = try t.w.edge(v0, v1, try t.w.polyline(pts), true);
+        // 3*pi/2 circular meridian from v1 (theta=pi/2) back to v0 (theta=2*pi).
+        const short_meridian = try t.arc(v1, v0, .{ major, 0, 0 }, .{ 0, -1, 0 }, ahead, minor);
+        const surf = try t.torus(major, minor);
+        const item = try t.w.brep(&.{
+            try t.w.face(surf, true, &.{&.{ outer, long_meridian, -top, -long_meridian }}),
+            try t.w.face(surf, true, &.{&.{ top, short_meridian, -outer, -short_meridian }}),
+        });
+        var file = try t.w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        try testing.expectError(error.MalformedGeometry, brep.collect(&file, a, file.byId(item).?, .identity(), quality, &work));
+    }
+    // 2) Reversed contractible torus patch (U, V in [0, pi/2], same_sense = true)
+    //    never silently flips into the 8.97-area interior patch; it rejects
+    //    cleanly as UnsupportedEntity naming the IfcToroidalSurface.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const major = Round.major;
+        const minor = Round.minor;
+        const p00 = try t.vertex(.{ major + minor, 0, 0 });
+        const p10 = try t.vertex(.{ 0, major + minor, 0 });
+        const p11 = try t.vertex(.{ 0, major, minor });
+        const p01 = try t.vertex(.{ major, 0, minor });
+        const e_bot = try t.arc(p00, p10, @splat(0), up, ahead, major + minor);
+        const e_right = try t.arc(p10, p11, .{ 0, major, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, minor);
+        const e_top = try t.arc(p01, p11, .{ 0, 0, minor }, up, ahead, major);
+        const e_left = try t.arc(p00, p01, .{ major, 0, 0 }, .{ 0, -1, 0 }, ahead, minor);
+        const surf = try t.torus(major, minor);
+        const forward = try t.w.face(surf, true, &.{&.{ e_bot, e_right, -e_top, -e_left }});
+        const reversed = try t.w.face(surf, true, &.{&.{ e_left, e_top, -e_right, -e_bot }});
+        const rev_only = try t.w.brep(&.{reversed});
+        const combined = try t.w.brep(&.{ forward, reversed });
+        var file = try t.w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        var culprit: ?u64 = null;
+        try testing.expectError(error.UnsupportedEntity, brep.collectOpen(&file, a, file.byId(rev_only).?, .identity(), quality, &work));
+        try testing.expectError(error.UnsupportedEntity, brep.collectForDisplay(&file, a, file.byId(rev_only).?, .identity(), quality, &work, &culprit));
+        try testing.expectEqual(surf, culprit);
+        culprit = null;
+        try testing.expectError(error.UnsupportedEntity, brep.collectForDisplay(&file, a, file.byId(combined).?, .identity(), quality, &work, &culprit));
+        try testing.expectEqual(surf, culprit);
+    }
+}

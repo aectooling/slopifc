@@ -703,6 +703,30 @@ fn segmentStations(r: *Reader, solid: Entity, radius: f64, quality: ?quality_mod
 }
 
 fn sweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, quality: ?quality_mod.Resolved, localize: bool, radius: f64, inner: ?f64, stations: *std.ArrayListUnmanaged(Station)) Error!Result {
+    // Collapse redundant sub-tolerance collinear interior steps after trimming
+    // so they cannot make surrounding straight segments appear non-adjacent to
+    // the intersection check, while leaving 2-station trimmed rails untouched.
+    if (stations.items.len > 2) {
+        const last = stations.items[stations.items.len - 1];
+        var write: usize = 1;
+        for (stations.items[1..]) |st| {
+            const prev = &stations.items[write - 1];
+            if (vec.distance(prev.point, st.point) <= r.join_tolerance and
+                vec.dot(prev.outgoing, st.incoming) >= 1 - 1e-8 and
+                (vec.dot(prev.incoming, prev.outgoing) >= 1 - 1e-8 or vec.dot(st.incoming, st.outgoing) >= 1 - 1e-8))
+            {
+                prev.outgoing = st.outgoing;
+                continue;
+            }
+            stations.items[write] = st;
+            write += 1;
+        }
+        if (write == 1) {
+            stations.items[1] = last;
+            write = 2;
+        }
+        stations.shrinkRetainingCapacity(write);
+    }
     const closed = stations.items.len > 2 and vec.distance(stations.items[0].point, stations.items[stations.items.len - 1].point) <= r.join_tolerance;
     if (closed) {
         stations.items[0].incoming = stations.items[stations.items.len - 1].incoming;
@@ -979,11 +1003,14 @@ test "polygonal disk mitres a corner or rounds it with its fillet" {
         // Nearly 180-degree hairpin reversal.
         .{ &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1e-9, 0 } }, "$,$,0.2", .{ .detail = .invalid_direction } },
         // Sub-tolerance collinear segments preserve authored edge parameters
-        // instead of merging into the next edge.
+        // instead of merging into the next edge, and collapse cleanly after
+        // trimming so interior tiny steps never trigger false self-intersection.
         .{ &.{ .{ 0, 0, 0 }, .{ 1e-12, 0, 0 }, .{ 2, 0, 0 } }, "1.,2.,0.2", .{ .length = 2 } },
         .{ &.{ .{ 0, 0, 0 }, .{ 1e-12, 0, 0 }, .{ 2, 0, 0 } }, "0.,1.,0.2", .{ .length = 1e-12 } },
         .{ &.{ .{ 10, 0, 0 }, .{ 10 + 1e-12, 0, 0 }, .{ 12, 0, 0 } }, "0.,1.,0.2", .{ .detail = .precision_loss } },
         .{ &.{ .{ 0, 0, 0 }, .{ 1e-12, 0, 0 }, .{ 2, 0, 0 }, .{ 2, 1, 0 } }, "1.,3.,0.2", .{ .length = 3 - 0.2 * quarter } },
+        .{ &.{ .{ -1, 0, 0 }, .{ 0, 0, 0 }, .{ 1e-12, 0, 0 }, .{ 2, 0, 0 } }, "$,$,0.2", .{ .length = 3 } },
+        .{ &.{ .{ -1, 0, 0 }, .{ 0, 0, 0 }, .{ 1e-12, 0, 0 }, .{ 2, 0, 0 } }, "0.5,2.5,0.2", .{ .length = 1.5 } },
         // Rotated equal-radius bend is rejected regardless of axis orientation.
         .{ &.{ .{ 0, 0, 0 }, .{ 1, 6, 0 }, .{ 1, 6, 1 } }, "$,$,0.02", .{ .detail = .bend_radius } },
     };

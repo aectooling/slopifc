@@ -435,7 +435,10 @@ const Tube = struct {
         const l = try self.parameters(ctx, left);
         const r = try self.parameters(ctx, right);
         const arc = l[l.len - 1].angle - l[0].angle;
-        if (!(@abs(arc) > 1e-8 and @abs(arc - (r[r.len - 1].angle - r[0].angle)) < 1e-5 and @abs(end_sweep - sweep - r[r.len - 1].azimuth + l[l.len - 1].azimuth) < 1e-5)) return unsupported;
+        if (!(@abs(arc) > 1e-8 and @abs(arc) <= std.math.tau + 1e-7 and
+            @abs(sweep) <= std.math.tau + 1e-7 and @abs(end_sweep) <= std.math.tau + 1e-7 and
+            @abs(arc - (r[r.len - 1].angle - r[0].angle)) < 1e-5 and
+            @abs(end_sweep - sweep - r[r.len - 1].azimuth + l[l.len - 1].azimuth) < 1e-5)) return unsupported;
         const x = vec.normalize(self.axis.split(ctx.verts.items[top[0]]).radial) orelse return invalid;
         const y = vec.cross(self.axis.normal, x);
         const rim_segments = @max(top.len, bottom.len) - 1;

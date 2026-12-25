@@ -7518,3 +7518,60 @@ test "exhausted advanced brep coarsening preserves culprit sub-id in best-effort
     try std.testing.expectEqual(diagnostics.Detail.resource_limit, rec.detail);
     try std.testing.expectEqual(@as(u64, 7), rec.sub_id);
 }
+
+test "cached resource failures preserve culprit sub-id after an unreported lookup" {
+    const a = std.testing.allocator;
+    const source = step_fixture.document("IFC4", &.{
+        test_model_context,
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCDIRECTION((0.,0.,1.));",
+        "#3=IFCDIRECTION((1.,0.,0.));",
+        "#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);",
+        "#5=IFCCARTESIANPOINT((1.,0.,0.));",
+        "#6=IFCVERTEXPOINT(#5);",
+        "#7=IFCCIRCLE(#4,1.);",
+        "#8=IFCEDGECURVE(#6,#6,#7,.T.);",
+        "#9=IFCORIENTEDEDGE(*,*,#8,.T.);",
+        "#10=IFCEDGELOOP((#9));",
+        "#11=IFCFACEOUTERBOUND(#10,.T.);",
+        "#12=IFCSPHERICALSURFACE(#4,1.);",
+        "#13=IFCADVANCEDFACE((#11),#12,.T.);",
+        "#14=IFCDIRECTION((0.,0.,-1.));",
+        "#15=IFCAXIS2PLACEMENT3D(#1,#14,#3);",
+        "#16=IFCPLANE(#15);",
+        "#17=IFCORIENTEDEDGE(*,*,#8,.F.);",
+        "#18=IFCEDGELOOP((#17));",
+        "#19=IFCFACEOUTERBOUND(#18,.T.);",
+        "#20=IFCADVANCEDFACE((#19),#16,.T.);",
+        "#21=IFCCLOSEDSHELL((#13,#20));",
+        "#22=IFCADVANCEDBREP(#21);",
+        "#23=IFCSHAPEREPRESENTATION(#990003,'Body','AdvancedBrep',(#22));",
+        "#24=IFCREPRESENTATIONMAP(#4,#23);",
+        "#25=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);",
+        "#26=IFCMAPPEDITEM(#24,#25);",
+        "#27=IFCSHAPEREPRESENTATION(#990003,'Body','MappedRepresentation',(#26));",
+        "#28=IFCPRODUCTDEFINITIONSHAPE($,$,(#27));",
+        "#29=IFCBUILDINGELEMENTPROXY('dome-a',$,$,$,$,$,#28,$,$);",
+        "#30=IFCMAPPEDITEM(#24,#25);",
+        "#31=IFCSHAPEREPRESENTATION(#990003,'Body','MappedRepresentation',(#30));",
+        "#32=IFCPRODUCTDEFINITIONSHAPE($,$,(#31));",
+        "#33=IFCBUILDINGELEMENTPROXY('dome-b',$,$,$,$,$,#32,$,$);",
+    });
+    var file = try parser.parseBytes(a, source, "dome-cached-culprit.ifc");
+    defer file.deinit();
+    var context = try PreparationContext.init(a, &file);
+    defer context.deinit();
+    context.curve_quality = .{ .chord_error = 1e-3, .max_angle = 0.35, .max_segments = 3 };
+    // First product walks without diagnostics, populating an unreported negative cache entry.
+    try std.testing.expectError(error.GeometryTooLarge, walkElementGrouped(&context, &file, a, file.byId(29).?, .{}, false));
+    // Second product shares the same representation map and preparation context with diagnostics.
+    var records: [8]diagnostics.Record = undefined;
+    var report = diagnostics.Report{ .mode = .best_effort, .records = &records };
+    const groups = try walkElementGrouped(&context, &file, a, file.byId(33).?, .{ .diagnostics = &report }, false);
+    try std.testing.expectEqual(@as(?[]ItemMesh, null), groups);
+    try std.testing.expectEqual(@as(usize, 1), report.details().len);
+    const rec = report.details()[0];
+    try std.testing.expectEqual(diagnostics.Reason.resource_limit, rec.reason);
+    try std.testing.expectEqual(diagnostics.Detail.resource_limit, rec.detail);
+    try std.testing.expectEqual(@as(u64, 7), rec.sub_id);
+}
