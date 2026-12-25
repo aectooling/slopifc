@@ -954,11 +954,14 @@ pub fn append(ctx: *Context, e: Entity, same_sense: bool, authored: []const []co
         }
     }
     const up = V{ 0, 0, 1 };
-    const cut = if (flat.len == 1) pure_mesh.triangulateLoop(ctx.alloc, flat[0], up) else pure_mesh.triangulateWithHoles(ctx.alloc, flat[0], flat[1..], up, null);
-    const triangles = cut catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.MeshTooLarge => return error.GeometryTooLarge,
-        else => return invalid,
+    const strip_tris = if (flat.len == 1) try triangulateConvexStrip(ctx.alloc, face.vertices.items) else null;
+    const triangles = if (strip_tris) |tris| tris else blk: {
+        const cut = if (flat.len == 1) pure_mesh.triangulateLoop(ctx.alloc, flat[0], up) else pure_mesh.triangulateWithHoles(ctx.alloc, flat[0], flat[1..], up, null);
+        break :blk cut catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.MeshTooLarge => return error.GeometryTooLarge,
+            else => return invalid,
+        };
     };
     for (triangles) |t| {
         const v = face.vertices.items;
@@ -990,12 +993,129 @@ const Side = [2]u32;
 /// How far a side leaves the surface, and where to split it.
 const Bow = struct { off: f64 = 0, at: f64 = 0.5 };
 
-/// A constrained Delaunay triangulation in length-scaled parameters. Sides
-/// without a twin are the face boundary.
+fn orientExact(a: UV, b: UV, c: UV) f128 {
+    const bx = @as(f128, b[0]) - @as(f128, a[0]);
+    const by = @as(f128, b[1]) - @as(f128, a[1]);
+    const cx = @as(f128, c[0]) - @as(f128, a[0]);
+    const cy = @as(f128, c[1]) - @as(f128, a[1]);
+    return bx * cy - by * cx;
+}
+
+/// O(N) zigzag triangulation for a simple weakly-convex CCW parameter ring
+/// (such as a rectangular UV patch or a seam-cut ruled face). Avoids the O(N^2)
+/// fan triangulation produced by ear clipping on long thin two-rail strips.
+/// Requires exact non-negative turns in f128, no zero-length edges or
+/// 180-degree fold-backs, winding number 1, and exact monotone chains (zero
+/// tolerance); any ring failing these checks falls back to general ear clipping.
+fn triangulateConvexStrip(alloc: A, verts: []const Vertex) Error!?[][3]u32 {
+    const n = verts.len;
+    if (n < 8) return null;
+    const upperHalf = struct {
+        fn check(e: UV) bool {
+            return e[1] > 0 or (e[1] == 0 and e[0] >= 0);
+        }
+    }.check;
+    var signed2: f128 = 0;
+    var wraps: usize = 0;
+    for (0..n) |i| {
+        const a = verts[i].uv;
+        const b = verts[(i + 1) % n].uv;
+        const c = verts[(i + 2) % n].uv;
+        const e1 = UV{ b[0] - a[0], b[1] - a[1] };
+        const e2 = UV{ c[0] - b[0], c[1] - b[1] };
+        const len1_sq = e1[0] * e1[0] + e1[1] * e1[1];
+        const len2_sq = e2[0] * e2[0] + e2[1] * e2[1];
+        if (!(len1_sq > 0 and len2_sq > 0 and std.math.isFinite(len1_sq + len2_sq))) return null;
+        const turn = orientExact(a, b, c);
+        if (!std.math.isFinite(turn) or turn < 0) return null;
+        // Reject 180-degree fold-backs on collinear consecutive edges.
+        const dot = (@as(f128, b[0]) - @as(f128, a[0])) * (@as(f128, c[0]) - @as(f128, b[0])) +
+            (@as(f128, b[1]) - @as(f128, a[1])) * (@as(f128, c[1]) - @as(f128, b[1]));
+        if (turn == 0 and !(dot > 0)) return null;
+        if (upperHalf(e1) != upperHalf(e2) and upperHalf(e2)) {
+            wraps += 1;
+            if (wraps > 1) return null;
+        }
+        signed2 += @as(f128, a[0]) * @as(f128, b[1]) - @as(f128, a[1]) * @as(f128, b[0]);
+    }
+    if (!(signed2 > 0) or wraps != 1) return null;
+    var lo_uv = verts[0].uv;
+    var hi_uv = verts[0].uv;
+    for (verts[1..]) |v| {
+        lo_uv = .{ @min(lo_uv[0], v.uv[0]), @min(lo_uv[1], v.uv[1]) };
+        hi_uv = .{ @max(hi_uv[0], v.uv[0]), @max(hi_uv[1], v.uv[1]) };
+    }
+    const axis: usize = if (hi_uv[0] - lo_uv[0] >= hi_uv[1] - lo_uv[1]) 0 else 1;
+    const other: usize = 1 - axis;
+    const sign: f64 = if (axis == 0) 1 else -1;
+    var left: usize = 0;
+    var right: usize = 0;
+    for (1..n) |i| {
+        const p = verts[i].uv;
+        const l = verts[left].uv;
+        if (p[axis] < l[axis] or (p[axis] == l[axis] and sign * p[other] < sign * l[other])) left = i;
+        const r = verts[right].uv;
+        if (p[axis] > r[axis] or (p[axis] == r[axis] and sign * p[other] > sign * r[other])) right = i;
+    }
+    if (left == right) return null;
+    const lower_len = (right + n - left) % n + 1;
+    const upper_len = (left + n - right) % n + 1;
+    if (lower_len < 2 or upper_len < 2) return null;
+    for (0..lower_len - 1) |k| {
+        if (!(verts[(left + k + 1) % n].uv[axis] >= verts[(left + k) % n].uv[axis])) return null;
+    }
+    for (0..upper_len - 1) |k| {
+        if (!(verts[(left + n - k - 1) % n].uv[axis] >= verts[(left + n - k) % n].uv[axis])) return null;
+    }
+    const tris = try alloc.alloc([3]u32, n - 2);
+    var keep = false;
+    defer if (!keep) alloc.free(tris);
+    var out: usize = 0;
+    var i: usize = 0;
+    var j: usize = 0;
+    if (lower_len > 2 and (upper_len == 2 or verts[(left + 1) % n].uv[axis] < verts[(left + n - 1) % n].uv[axis])) {
+        i = 1;
+    } else {
+        j = 1;
+    }
+    while (out < n - 2) {
+        const li: u32 = @intCast((left + i) % n);
+        const uj: u32 = @intCast((left + n - j) % n);
+        if (i + 1 == lower_len - 1 and j + 1 == upper_len - 1) {
+            const t = [3]u32{ li, @intCast(right), uj };
+            if (!(orientExact(verts[t[0]].uv, verts[t[1]].uv, verts[t[2]].uv) > 0 and orient(verts[t[0]].uv, verts[t[1]].uv, verts[t[2]].uv) > 0)) return null;
+            tris[out] = t;
+            out += 1;
+            break;
+        }
+        const advance_lower = j + 1 == upper_len - 1 or
+            (i + 1 < lower_len - 1 and verts[(left + i + 1) % n].uv[axis] <= verts[(left + n - j - 1) % n].uv[axis]);
+        if (advance_lower) {
+            const nxt: u32 = @intCast((left + i + 1) % n);
+            const t = [3]u32{ li, nxt, uj };
+            if (!(orientExact(verts[t[0]].uv, verts[t[1]].uv, verts[t[2]].uv) > 0 and orient(verts[t[0]].uv, verts[t[1]].uv, verts[t[2]].uv) > 0)) return null;
+            tris[out] = t;
+            out += 1;
+            i += 1;
+        } else {
+            const nxt: u32 = @intCast((left + n - j - 1) % n);
+            const t = [3]u32{ li, nxt, uj };
+            if (!(orientExact(verts[t[0]].uv, verts[t[1]].uv, verts[t[2]].uv) > 0 and orient(verts[t[0]].uv, verts[t[1]].uv, verts[t[2]].uv) > 0)) return null;
+            tris[out] = t;
+            out += 1;
+            j += 1;
+        }
+    }
+    if (out != n - 2) return null;
+    keep = true;
+    return tris;
+}
+
+/// A constrained Delaunay triangulation in length-scaled parameters. Half-edges
+/// without a twin (`twins[e] == none`) are the face boundary.
 pub const Face = struct {
-    // A flip or split can relink an unchanged side many times. Whether it
-    // meets the chord tolerance depends only on its immutable endpoints.
-    const Link = packed struct(u32) { triangle: u31, flat: bool };
+    const none = std.math.maxInt(u32);
+    const InitEdge = struct { ends: u64, edge: u32 };
 
     alloc: A,
     work: *Work,
@@ -1009,18 +1129,25 @@ pub const Face = struct {
     turn: f64,
     vertices: std.ArrayListUnmanaged(Vertex) = .empty,
     triangles: std.ArrayListUnmanaged([3]u32) = .empty,
-    sides: std.AutoHashMapUnmanaged(Side, Link) = .empty,
-    unflipped: std.ArrayListUnmanaged(Side) = .empty,
-    unchecked: std.ArrayListUnmanaged(Side) = .empty,
+    /// Half-edge adjacency (`3 * tri + corner -> twin half-edge` or `none`).
+    twins: std.ArrayListUnmanaged(u32) = .empty,
+    /// Whether half-edge `e` has already met the chord/angle tolerance.
+    flat_edges: std.ArrayListUnmanaged(bool) = .empty,
+    flip_queued: std.ArrayListUnmanaged(bool) = .empty,
+    check_queued: std.ArrayListUnmanaged(bool) = .empty,
+    unflipped: std.ArrayListUnmanaged(u32) = .empty,
+    unchecked: std.ArrayListUnmanaged(u32) = .empty,
     /// Triangles whose interior is still to be compared with the surface, and
     /// whether each triangle is among them.
     uninspected: std.ArrayListUnmanaged(u32) = .empty,
     waiting: std.ArrayListUnmanaged(bool) = .empty,
+    /// Scratch buffer for pairing initial half-edges once before refinement.
+    init_edges: std.ArrayListUnmanaged(InitEdge) = .empty,
     /// Where the side at hand crosses knot lines.
     cuts: std.ArrayListUnmanaged(f64) = .empty,
 
     fn reuse(self: *Face, spare: Face) void {
-        inline for (.{ "vertices", "triangles", "sides", "unflipped", "unchecked", "uninspected", "waiting", "cuts" }) |name| {
+        inline for (.{ "vertices", "triangles", "twins", "flat_edges", "flip_queued", "check_queued", "unflipped", "unchecked", "uninspected", "waiting", "init_edges", "cuts" }) |name| {
             @field(self, name) = @field(spare, name);
             @field(self, name).clearRetainingCapacity();
         }
@@ -1042,48 +1169,140 @@ pub const Face = struct {
     fn add(self: *Face, t: [3]u32) Error!void {
         try self.triangles.append(self.alloc, t);
         try self.waiting.append(self.alloc, false);
-        try self.link(@intCast(self.triangles.items.len - 1));
     }
 
-    fn set(self: *Face, index: u32, t: [3]u32) Error!void {
-        self.triangles.items[index] = t;
-        try self.link(index);
-    }
-
-    fn link(self: *Face, index: u32) Error!void {
-        const t = self.triangles.items[index];
-        for (t, 0..) |a, i| {
-            const side = Side{ a, t[(i + 1) % 3] };
-            const entry = try self.sides.getOrPut(self.alloc, side);
-            const checked = entry.found_existing and entry.value_ptr.flat;
-            entry.value_ptr.* = .{ .triangle = @intCast(index), .flat = checked };
-            try self.unflipped.append(self.alloc, side);
-            if (!checked) try self.unchecked.append(self.alloc, side);
+    fn bind(self: *Face, e: u32, twin: u32, is_flat: bool) void {
+        self.twins.items[e] = twin;
+        self.flat_edges.items[e] = is_flat;
+        if (twin != none) {
+            self.twins.items[twin] = e;
+            self.flat_edges.items[twin] = is_flat;
         }
+    }
+
+    fn queueFlip(self: *Face, e: u32) Error!void {
+        const f = self.twins.items[e];
+        if (f == none or self.flip_queued.items[e] or self.flip_queued.items[f]) return;
+        self.flip_queued.items[e] = true;
+        try self.unflipped.append(self.alloc, e);
+    }
+
+    fn queueCheck(self: *Face, e: u32) Error!void {
+        const f = self.twins.items[e];
+        if (f == none or self.flat_edges.items[e] or self.check_queued.items[e] or self.check_queued.items[f]) return;
+        self.check_queued.items[e] = true;
+        try self.unchecked.append(self.alloc, e);
+    }
+
+    fn queueTriangle(self: *Face, index: u32) Error!void {
         if (self.surface != .spline or self.waiting.items[index]) return;
         self.waiting.items[index] = true;
         try self.uninspected.append(self.alloc, index);
     }
 
-    fn opposite(self: Face, index: u32, side: Side) u32 {
-        for (self.triangles.items[index]) |id| if (id != side[0] and id != side[1]) return id;
-        unreachable;
+    fn appendTriangleSlot(self: *Face, t: [3]u32) Error!u32 {
+        const index: u32 = @intCast(self.triangles.items.len);
+        try self.triangles.append(self.alloc, t);
+        try self.waiting.append(self.alloc, false);
+        try self.twins.appendSlice(self.alloc, &.{ none, none, none });
+        try self.flat_edges.appendSlice(self.alloc, &.{ false, false, false });
+        try self.flip_queued.appendSlice(self.alloc, &.{ false, false, false });
+        try self.check_queued.appendSlice(self.alloc, &.{ false, false, false });
+        return index;
+    }
+
+    /// Build flat O(1) half-edge adjacency from the initial triangles once.
+    fn buildTopology(self: *Face) Error!void {
+        const nt = self.triangles.items.len;
+        const ne = 3 * nt;
+        try self.twins.resize(self.alloc, ne);
+        @memset(self.twins.items, none);
+        try self.flat_edges.resize(self.alloc, ne);
+        @memset(self.flat_edges.items, false);
+        try self.flip_queued.resize(self.alloc, ne);
+        @memset(self.flip_queued.items, false);
+        try self.check_queued.resize(self.alloc, ne);
+        @memset(self.check_queued.items, false);
+        self.init_edges.clearRetainingCapacity();
+        try self.init_edges.ensureTotalCapacity(self.alloc, ne);
+        for (self.triangles.items, 0..) |t, ti| {
+            inline for (0..3) |k| {
+                const a = t[k];
+                const b = t[(k + 1) % 3];
+                self.init_edges.appendAssumeCapacity(.{
+                    .ends = (@as(u64, @min(a, b)) << 32) | @max(a, b),
+                    .edge = @intCast(3 * ti + k),
+                });
+            }
+        }
+        std.mem.sortUnstable(InitEdge, self.init_edges.items, {}, struct {
+            fn less(_: void, p: InitEdge, q: InitEdge) bool {
+                return p.ends < q.ends;
+            }
+        }.less);
+        var start: usize = 0;
+        while (start < ne) {
+            var end = start + 1;
+            while (end < ne and self.init_edges.items[end].ends == self.init_edges.items[start].ends) end += 1;
+            const group = self.init_edges.items[start..end];
+            start = end;
+            if (group.len != 2) continue;
+            const e = group[0].edge;
+            const f = group[1].edge;
+            if (self.triangles.items[e / 3][e % 3] == self.triangles.items[f / 3][f % 3]) continue;
+            self.twins.items[e] = f;
+            self.twins.items[f] = e;
+            try self.queueFlip(e);
+            try self.queueCheck(e);
+        }
+        if (self.surface == .spline) {
+            for (0..nt) |ti| try self.queueTriangle(@intCast(ti));
+        }
     }
 
     fn flip(self: *Face) Error!void {
-        while (self.unflipped.pop()) |side| {
-            const left = (self.sides.get(side) orelse continue).triangle;
-            const right = (self.sides.get(.{ side[1], side[0] }) orelse continue).triangle;
-            const c = self.opposite(left, side);
-            const d = self.opposite(right, side);
+        while (self.unflipped.pop()) |e| {
+            self.flip_queued.items[e] = false;
+            const f = self.twins.items[e];
+            if (f == none) continue;
+            const i = e / 3;
+            const ek = e % 3;
+            const j = f / 3;
+            const fk = f % 3;
+            const a = self.triangles.items[i][ek];
+            const b = self.triangles.items[i][(ek + 1) % 3];
+            const c = self.triangles.items[i][(ek + 2) % 3];
+            const d = self.triangles.items[j][(fk + 2) % 3];
             const v = self.vertices.items;
-            if (legal(v[side[0]].uv, v[side[1]].uv, v[c].uv, v[d].uv)) continue;
+            if (legal(v[a].uv, v[b].uv, v[c].uv, v[d].uv)) continue;
             // Never trade a side for a triangle that rounding could flatten.
-            if (!(proper(v[side[0]].uv, v[d].uv, v[c].uv) and proper(v[d].uv, v[side[1]].uv, v[c].uv))) continue;
-            _ = self.sides.remove(side);
-            _ = self.sides.remove(.{ side[1], side[0] });
-            try self.set(left, .{ side[0], d, c });
-            try self.set(right, .{ d, side[1], c });
+            if (!(proper(v[a].uv, v[d].uv, v[c].uv) and proper(v[d].uv, v[b].uv, v[c].uv))) continue;
+            const e_bc = 3 * i + (ek + 1) % 3;
+            const e_ca = 3 * i + (ek + 2) % 3;
+            const e_ad = 3 * j + (fk + 1) % 3;
+            const e_db = 3 * j + (fk + 2) % 3;
+            const t_bc = self.twins.items[e_bc];
+            const f_bc = self.flat_edges.items[e_bc];
+            const t_ca = self.twins.items[e_ca];
+            const f_ca = self.flat_edges.items[e_ca];
+            const t_ad = self.twins.items[e_ad];
+            const f_ad = self.flat_edges.items[e_ad];
+            const t_db = self.twins.items[e_db];
+            const f_db = self.flat_edges.items[e_db];
+            self.triangles.items[i] = .{ a, d, c };
+            self.triangles.items[j] = .{ d, b, c };
+            self.bind(3 * i + 0, t_ad, f_ad);
+            self.bind(3 * i + 2, t_ca, f_ca);
+            self.bind(3 * j + 0, t_db, f_db);
+            self.bind(3 * j + 1, t_bc, f_bc);
+            self.bind(3 * i + 1, 3 * j + 2, false);
+            for ([_]u32{ 3 * i + 0, 3 * i + 2, 3 * j + 0, 3 * j + 1 }) |outer| {
+                try self.queueFlip(outer);
+                try self.queueCheck(outer);
+            }
+            try self.queueCheck(3 * i + 1);
+            try self.queueTriangle(i);
+            try self.queueTriangle(j);
         }
     }
 
@@ -1195,7 +1414,7 @@ pub const Face = struct {
         for (0..3) |i| {
             const j = (i + 1) % 3;
             longest = @max(longest, vec.distance(v[i].point, v[j].point));
-            if (!self.sides.contains(.{ t[j], t[i] })) allowed = @max(allowed, (try self.bow(v[i], v[j])).off);
+            if (self.twins.items[3 * index + i] == none) allowed = @max(allowed, (try self.bow(v[i], v[j])).off);
         }
         const normal = vec.normalize(vec.cross(vec.sub(v[1].point, v[0].point), vec.sub(v[2].point, v[0].point)));
         var worst: f64 = 0;
@@ -1231,13 +1450,12 @@ pub const Face = struct {
     // The boundary stays as the neighbouring face sampled it. Next to a side
     // that is too coarse itself, splitting any shorter edge gains nothing and
     // would approach that side forever.
-    fn limited(self: *Face, index: u32, side: Side) Error!bool {
+    fn limited(self: *Face, index: u32, length: f64) Error!bool {
         const v = self.vertices.items;
-        const length = vec.distance2(v[side[0]].uv, v[side[1]].uv);
         const t = self.triangles.items[index];
         for (t, 0..) |a, i| {
             const b = t[(i + 1) % 3];
-            if (self.sides.contains(.{ b, a }) or vec.distance2(v[a].uv, v[b].uv) < length) continue;
+            if (self.twins.items[3 * index + i] != none or vec.distance2(v[a].uv, v[b].uv) < length) continue;
             const off = (try self.bow(v[a], v[b])).off;
             if (!(off <= (self.rim orelse self.chord) and self.gentle(off, vec.distance(v[a].point, v[b].point)))) return true;
         }
@@ -1256,12 +1474,17 @@ pub const Face = struct {
         try self.triangles.ensureTotalCapacityPrecise(self.alloc, 2 * vertices);
         try self.waiting.ensureTotalCapacityPrecise(self.alloc, 2 * vertices);
         try self.uninspected.ensureTotalCapacityPrecise(self.alloc, 2 * vertices);
+        try self.twins.ensureTotalCapacityPrecise(self.alloc, 6 * vertices);
+        try self.flat_edges.ensureTotalCapacityPrecise(self.alloc, 6 * vertices);
+        try self.flip_queued.ensureTotalCapacityPrecise(self.alloc, 6 * vertices);
+        try self.check_queued.ensureTotalCapacityPrecise(self.alloc, 6 * vertices);
+        try self.unflipped.ensureTotalCapacityPrecise(self.alloc, 6 * vertices);
         try self.unchecked.ensureTotalCapacityPrecise(self.alloc, 6 * vertices);
-        try self.sides.ensureTotalCapacity(self.alloc, @intCast(6 * vertices));
     }
 
     /// False if the face needs more than so many interior vertices.
     fn refine(self: *Face, limit: usize) Error!bool {
+        try self.buildTopology();
         const boundary = self.vertices.items.len;
         var reserved = false;
         while (true) {
@@ -1272,22 +1495,28 @@ pub const Face = struct {
             try self.flip();
             // Sides first: once they follow the surface, few triangles need a
             // vertex of their own.
-            if (self.unchecked.pop()) |side| {
-                const edge = self.sides.getPtr(side) orelse continue;
-                if (edge.flat) continue;
-                const twin = self.sides.getPtr(.{ side[1], side[0] }) orelse continue;
-                const left = edge.triangle;
-                const right = twin.triangle;
-                const a = self.vertices.items[side[0]];
-                const b = self.vertices.items[side[1]];
+            if (self.unchecked.pop()) |e| {
+                self.check_queued.items[e] = false;
+                if (self.flat_edges.items[e]) continue;
+                const f = self.twins.items[e];
+                if (f == none) continue;
+                const left = e / 3;
+                const ek = e % 3;
+                const right = f / 3;
+                const fk = f % 3;
+                const a_id = self.triangles.items[left][ek];
+                const b_id = self.triangles.items[left][(ek + 1) % 3];
+                const a = self.vertices.items[a_id];
+                const b = self.vertices.items[b_id];
                 const at = try self.split(a, b) orelse {
-                    edge.flat = true;
-                    twin.flat = true;
+                    self.flat_edges.items[e] = true;
+                    self.flat_edges.items[f] = true;
                     continue;
                 };
-                if (try self.limited(left, side) or try self.limited(right, side)) continue;
-                const c = self.opposite(left, side);
-                const d = self.opposite(right, side);
+                const length = vec.distance2(a.uv, b.uv);
+                if (try self.limited(left, length) or try self.limited(right, length)) continue;
+                const c = self.triangles.items[left][(ek + 2) % 3];
+                const d = self.triangles.items[right][(fk + 2) % 3];
                 const mid = self.between(a, b, at);
                 const v = self.vertices.items;
                 // Never mark an out-of-tolerance edge flat when UV precision
@@ -1297,21 +1526,69 @@ pub const Face = struct {
                     return invalid;
                 if (self.vertices.items.len - boundary >= limit) return false;
                 const m = try self.added(mid);
-                _ = self.sides.remove(side);
-                _ = self.sides.remove(.{ side[1], side[0] });
-                try self.set(left, .{ side[0], m, c });
-                try self.set(right, .{ side[1], m, d });
-                try self.add(.{ m, side[1], c });
-                try self.add(.{ m, side[0], d });
+                const e_bc = 3 * left + (ek + 1) % 3;
+                const e_ca = 3 * left + (ek + 2) % 3;
+                const e_ad = 3 * right + (fk + 1) % 3;
+                const e_db = 3 * right + (fk + 2) % 3;
+                const t_bc = self.twins.items[e_bc];
+                const f_bc = self.flat_edges.items[e_bc];
+                const t_ca = self.twins.items[e_ca];
+                const f_ca = self.flat_edges.items[e_ca];
+                const t_ad = self.twins.items[e_ad];
+                const f_ad = self.flat_edges.items[e_ad];
+                const t_db = self.twins.items[e_db];
+                const f_db = self.flat_edges.items[e_db];
+                self.triangles.items[left] = .{ a_id, m, c };
+                self.triangles.items[right] = .{ b_id, m, d };
+                const t2 = try self.appendTriangleSlot(.{ m, b_id, c });
+                const t3 = try self.appendTriangleSlot(.{ m, a_id, d });
+                self.bind(3 * left + 2, t_ca, f_ca);
+                self.bind(3 * t2 + 1, t_bc, f_bc);
+                self.bind(3 * right + 2, t_db, f_db);
+                self.bind(3 * t3 + 1, t_ad, f_ad);
+                self.bind(3 * left + 0, 3 * t3 + 0, false);
+                self.bind(3 * left + 1, 3 * t2 + 2, false);
+                self.bind(3 * t2 + 0, 3 * right + 0, false);
+                self.bind(3 * right + 1, 3 * t3 + 2, false);
+                for ([_]u32{
+                    3 * left + 0, 3 * left + 1, 3 * left + 2,
+                    3 * t2 + 0,   3 * t2 + 1,   3 * right + 1,
+                    3 * right + 2, 3 * t3 + 1,
+                }) |edge| {
+                    try self.queueFlip(edge);
+                    try self.queueCheck(edge);
+                }
+                for ([_]u32{ left, right, t2, t3 }) |tri| try self.queueTriangle(tri);
             } else if (self.uninspected.pop()) |index| {
                 self.waiting.items[index] = false;
                 const inside = try self.bulge(index) orelse continue;
                 if (self.vertices.items.len - boundary >= limit) return false;
                 const m = try self.added(inside);
                 const t = self.triangles.items[index];
-                try self.set(index, .{ t[0], t[1], m });
-                try self.add(.{ t[1], t[2], m });
-                try self.add(.{ t[2], t[0], m });
+                const t01 = self.twins.items[3 * index + 0];
+                const f01 = self.flat_edges.items[3 * index + 0];
+                const t12 = self.twins.items[3 * index + 1];
+                const f12 = self.flat_edges.items[3 * index + 1];
+                const t20 = self.twins.items[3 * index + 2];
+                const f20 = self.flat_edges.items[3 * index + 2];
+                self.triangles.items[index] = .{ t[0], t[1], m };
+                const t1 = try self.appendTriangleSlot(.{ t[1], t[2], m });
+                const t2 = try self.appendTriangleSlot(.{ t[2], t[0], m });
+                self.bind(3 * index + 0, t01, f01);
+                self.bind(3 * t1 + 0, t12, f12);
+                self.bind(3 * t2 + 0, t20, f20);
+                self.bind(3 * index + 1, 3 * t1 + 2, false);
+                self.bind(3 * t1 + 1, 3 * t2 + 2, false);
+                self.bind(3 * t2 + 1, 3 * index + 2, false);
+                for ([_]u32{
+                    3 * index + 0, 3 * index + 1,
+                    3 * t1 + 0,    3 * t1 + 1,
+                    3 * t2 + 0,    3 * t2 + 1,
+                }) |edge| {
+                    try self.queueFlip(edge);
+                    try self.queueCheck(edge);
+                }
+                for ([_]u32{ index, t1, t2 }) |tri| try self.queueTriangle(tri);
             } else return true;
         }
     }
@@ -1571,4 +1848,62 @@ test "narrow knot span never silently accepts an out-of-tolerance mesh" {
             try std.testing.expect(err == error.MalformedGeometry or err == error.GeometryTooLarge);
         }
     }
+}
+
+test "triangulateConvexStrip declines narrow self-intersecting UV rings and cylinder append rejects them (#313)" {
+    const a = std.testing.allocator;
+    const uv_ring = [_]UV{
+        .{ 0.0, 0.0 },
+        .{ 2e-13, -0.1 },
+        .{ 3e-13, 0.1 },
+        .{ 1e-13, 0.2 },
+        .{ 0.5e-13, 0.0 },
+        .{ 1e-13, -0.1 },
+        .{ 0.5, -0.1 },
+        .{ 1.0, 0.0 },
+        .{ 1e-13, 0.0 },
+    };
+    var verts: [uv_ring.len]Vertex = undefined;
+    for (uv_ring, &verts) |uv, *v| v.* = .{ .uv = uv, .point = .{ uv[0], uv[1], 0 } };
+    try std.testing.expectEqual(@as(?[][3]u32, null), try triangulateConvexStrip(a, &verts));
+
+    // Through trimmed_surface.append on a unit cylinder, the exact same 9-point UV
+    // ring must be rejected as MalformedGeometry rather than emitting overlapping tris.
+    const fixture = @import("../testing/step_fixture.zig");
+    const src = fixture.document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCCYLINDRICALSURFACE(#2,1.);",
+    });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var file = try @import("../parser/parser.zig").parseBytes(aa, src, "self_intersect_cyl.ifc");
+    defer file.deinit();
+    var work: Work = .{};
+    var ctx = Context{ .alloc = aa, .file = &file, .work = &work, .quality = .{ .chord_error = 0.001, .max_angle = 0.2, .max_segments = 4096 } };
+    var loop: [uv_ring.len]u32 = undefined;
+    for (uv_ring, &loop, 0..) |uv, *id, i| {
+        id.* = @intCast(i);
+        try ctx.verts.append(aa, .{ @cos(uv[0]), @sin(uv[0]), uv[1] });
+    }
+    try std.testing.expectError(error.MalformedGeometry, append(&ctx, file.byId(3).?, true, &.{&loop}));
+
+    // (0,0), (1,0.1), (5,0.5) evaluates to 0.0 in f64 but has a negative f128
+    // determinant; triangulateConvexStrip must decline any ring containing it.
+    const f64_tie_ring = [_]UV{
+        .{ 0.0, 0.0 },
+        .{ 1.0, 0.1 },
+        .{ 5.0, 0.5 },
+        .{ 5.0, 1.0 },
+        .{ 4.0, 1.0 },
+        .{ 3.0, 1.0 },
+        .{ 2.0, 1.0 },
+        .{ 0.0, 1.0 },
+    };
+    var tie_verts: [f64_tie_ring.len]Vertex = undefined;
+    for (f64_tie_ring, &tie_verts) |uv, *v| v.* = .{ .uv = uv, .point = .{ uv[0], uv[1], 0 } };
+    try std.testing.expectEqual(@as(f64, 0.0), orient(f64_tie_ring[0], f64_tie_ring[1], f64_tie_ring[2]));
+    try std.testing.expect(orientExact(f64_tie_ring[0], f64_tie_ring[1], f64_tie_ring[2]) < 0);
+    try std.testing.expectEqual(@as(?[][3]u32, null), try triangulateConvexStrip(a, &tie_verts));
 }

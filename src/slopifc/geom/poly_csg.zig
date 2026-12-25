@@ -277,6 +277,7 @@ const Tree = struct {
     openings: *const geom.openings.OpeningsIndex,
     /// From coordinates of the item to those of the finished mesh. Solids are
     /// placed before any evaluation, so its tolerance fits the stored mesh.
+    placement: Mat4 = .identity(),
     transform: Mat4,
     reflected: bool,
     /// The sizes of all that was summed up in `transform`, however little is left.
@@ -586,10 +587,23 @@ const Tree = struct {
 
     fn collectFaceted(tree: *Tree, item: Entity, issues: *Issues) !PolySolid {
         const scratch = tree.budget.scratch;
-        const collected = (try mapping.collectFacetedReported(tree.file, scratch, item, .identity(), issues)) orelse return error.UnsupportedBooleanOperand;
+        const surface_model = item.isType("IFCSHELLBASEDSURFACEMODEL") or item.isType("IFCFACEBASEDSURFACEMODEL");
+        const quality: Quality = if (tree.quality) |q| q else if (surface_model) blk: {
+            const default_q = geom.quality_options.Resolved.init(tree.file, .{
+                .chord_error_metres = 0.0005,
+                .max_angle_radians = 0.35,
+                .max_segments = 4096,
+            }) catch |err| switch (err) {
+                error.GeometryTooLarge => return error.GeometryTooLarge,
+                error.InvalidOptions => return error.MalformedGeometry,
+            };
+            break :blk try geom.transform_quality(default_q, tree.placement, tree.transform, null);
+        } else null;
+        const collected = (try mapping.collectFacetedWithQuality(tree.file, scratch, item, .identity(), issues, false, quality, false, null, planar.cancellation)) orelse return error.UnsupportedBooleanOperand;
         defer {
             scratch.free(collected.verts);
             scratch.free(collected.tris);
+            if (collected.tri_faces.len != 0) scratch.free(collected.tri_faces);
         }
         return .{
             .verts = try tree.a.dupe(V, collected.verts),
@@ -923,6 +937,7 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
             .a = a,
             .file = file,
             .openings = openings,
+            .placement = placement,
             .transform = transform,
             .sizes = sizesOf(transform),
             .reflected = first_affine.reflected,
@@ -1161,6 +1176,7 @@ const Cutting = struct {
             .a = self.a,
             .file = self.file,
             .openings = self.index,
+            .placement = self.placement,
             .transform = transform,
             .sizes = sizesOf(transform),
             .reflected = (geom.affine(transform) orelse return null).reflected,
@@ -1409,6 +1425,7 @@ const Cutting = struct {
                     .a = probe_a,
                     .file = file,
                     .openings = self.index,
+                    .placement = self.placement,
                     .transform = transform,
                     .reflected = frame.reflected,
                     .sizes = sizes,
