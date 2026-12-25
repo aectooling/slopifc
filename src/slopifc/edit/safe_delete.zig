@@ -12,6 +12,7 @@ const ref_scan = cold_host.ref_scan;
 const Scanner = ref_scan.Scanner;
 const checks = cold_host.checks;
 const delete_check = cold_host.delete_check;
+const delete_index = cold_host.delete_index;
 const Map = cold_host.map.Map;
 const IdSet = Map(u64, void);
 const Ids = std.ArrayList(u64);
@@ -126,7 +127,96 @@ pub fn reclaimReplacedGeometry(o: *edit.EditOverlay, base: edit.Base, changes_st
         }
         try work.expandOwned(&owned, &cursor);
     }
-    try work.deleteUnretained(&owned, null);
+    try work.deleteUnretained(&owned, null, null);
+}
+
+/// Reclaim old geometry discarded by `ReplaceProductGeometry` (replaced Body
+/// items and dropped non-Body representations), along with their unshared
+/// mapped sources, annotations, and unreferenced presentation styles.
+pub fn reclaimDiscardedGeometry(o: *edit.EditOverlay, base: edit.Base, changes_start: usize, discarded: []const u64) !void {
+    var work = try Work.begin(o, base, false, true);
+    defer work.deinit();
+    var owned: Owned = .{ .include_mapping_sources = true };
+    for (discarded) |id| try work.addOwned(&owned, id, .representation);
+    for (o.pending.?.changes.items[changes_start..]) |change| {
+        if (change.previous != .record or change.next != .record) continue;
+        const entry = change.previous.record;
+        if (work.isA(entry.type_id, "IFCSHAPEREPRESENTATION")) {
+            try work.addAttribute(&owned, entry, "Items", .representation);
+        }
+    }
+    if (owned.candidates.items.len == 0) return;
+    try o.ensureReferenceIndexForHelper(base);
+    var cursor: usize = 0;
+    try work.expandOwned(&owned, &cursor);
+    const has_uncovered_base = for (owned.candidates.items) |candidate| {
+        if (!o.hasIndexedReferenceHolders(base, candidate.id)) break true;
+    } else false;
+    if (has_uncovered_base) work.ensureDeleteIndex();
+    const face_set = base.schema.entityIndex("IFCTESSELLATEDFACESET");
+    var indexed_ok = true;
+    if (face_set) |face_type| {
+        const count = owned.candidates.items.len;
+        var uncovered_faces: IdSet = .empty;
+        for (0..count) |i| {
+            const candidate = owned.candidates.items[i];
+            if (!base.schema.isA(o.stagedState(base, candidate.row).record.type_id, face_type)) continue;
+            if (!o.hasIndexedReferenceHolders(base, candidate.id))
+                try uncovered_faces.put(work.a(), candidate.id, {});
+        }
+        var cache_batch: ?DeleteCacheBatch = if (uncovered_faces.count() != 0)
+            try DeleteCacheBatch.init(o, base, &uncovered_faces, work.a())
+        else
+            null;
+        defer if (cache_batch) |*b| b.deinit(o.allocator);
+        for (0..count) |i| {
+            const candidate = owned.candidates.items[i];
+            if (!base.schema.isA(o.stagedState(base, candidate.row).record.type_id, face_type)) continue;
+            if (o.hasIndexedReferenceHolders(base, candidate.id)) {
+                const holders = try o.referenceHolders(base, candidate.id, o.allocator);
+                defer o.allocator.free(holders);
+                for (holders) |id| {
+                    const entry = o.stagedState(base, try props.rowFor(o, base, id)).record;
+                    if (!work.isA(entry.type_id, "IFCINDEXEDCOLOURMAP") and !work.isA(entry.type_id, "IFCTEXTURECOORDINATE")) continue;
+                    if (!work.referencesAttribute(entry, "MappedTo", candidate.id)) continue;
+                    try work.addOwned(&owned, id, .representation);
+                    try work.addAttachment(&owned, candidate.id, id);
+                }
+            } else if (cache_batch != null and try cache_batch.?.holderRows(o, base, candidate.id, o.allocator)) {
+                for (cache_batch.?.scratch_rows.items) |holder_row| {
+                    const state = o.stagedState(base, holder_row);
+                    if (state != .record) continue;
+                    const entry = state.record;
+                    if (!work.isA(entry.type_id, "IFCINDEXEDCOLOURMAP") and !work.isA(entry.type_id, "IFCTEXTURECOORDINATE")) continue;
+                    if (!work.referencesAttribute(entry, "MappedTo", candidate.id)) continue;
+                    const id = o.idAt(base, holder_row);
+                    try work.addOwned(&owned, id, .representation);
+                    try work.addAttachment(&owned, candidate.id, id);
+                }
+            } else {
+                indexed_ok = false;
+                break;
+            }
+        }
+        if (indexed_ok) try work.expandOwned(&owned, &cursor);
+    }
+    var deleted_styles: Ids = .empty;
+    if (indexed_ok) {
+        try work.deleteUnretained(&owned, null, &deleted_styles);
+    } else {
+        try work.cascadeWithDeletedStyles(&owned, &deleted_styles);
+    }
+    if (deleted_styles.items.len != 0) {
+        var style_owned: Owned = .{};
+        for (deleted_styles.items) |style_id| try work.addOwned(&style_owned, style_id, .style);
+        if (style_owned.candidates.items.len != 0) {
+            var style_cursor: usize = 0;
+            try work.expandOwned(&style_owned, &style_cursor);
+            work.scanned_targets.clearRetainingCapacity();
+            work.scanned_holders.clearRetainingCapacity();
+            try work.deleteUnretained(&style_owned, null, null);
+        }
+    }
 }
 
 pub fn removeProduct(o: *edit.EditOverlay, base: edit.Base, id: u64, options: ProductOptions, allocator: std.mem.Allocator) !Result {
@@ -161,7 +251,7 @@ pub fn removeRelationshipMember(o: *edit.EditOverlay, base: edit.Base, relations
     var work = try Work.begin(o, base, options.dry_run, false);
     work.before_commit = options.before_commit;
     defer work.deinit();
-    const rel = try work.requireType(relationship, "IFCRELATIONSHIP", error.NotRelationship);
+    const rel = try work.requireRelationship(relationship);
     const row = try props.rowFor(o, base, member);
     if (try work.detach(rel, member, o.stagedState(base, row).record.type_id) == .none)
         return work.fail(relationship, error.NotRelationshipMember, .invalid_value, null);
@@ -286,7 +376,7 @@ pub fn purgeUnreferenced(o: *edit.EditOverlay, base: edit.Base, options: PurgeOp
         try graph.targets.put(work.a(), o.idAt(base, row), .{ .row = row });
     }
     if (graph.targets.count() == 0) return work.finish(allocator);
-    const mapped_slots = try work.mappedSlots();
+    const mapped_slots = try work.purgeAttachmentSlots();
     for (0..bound) |i| {
         const row: u32 = @intCast(i);
         const state = o.stagedState(base, row);
@@ -407,7 +497,7 @@ const PurgeGraph = struct {
     }
 };
 
-const Ownership = enum { placement, representation, property };
+const Ownership = enum { placement, representation, property, style };
 pub const RequiredRelation = struct {
     name: []const u8,
     attribute: []const u8,
@@ -474,8 +564,9 @@ const Owned = struct {
     attachments: Map(u64, Ids) = .empty,
     annotations: Map(u32, Annotation) = .empty,
     replacements: ?[]const Replacement = null,
+    include_mapping_sources: bool = false,
 
-    const Annotation = enum { style, layer };
+    const Annotation = enum { style, layer, property_relation };
     const BlockerKey = struct { target: u64, holder: u64 };
     const OwnerRequirement = struct {
         former_product: u64,
@@ -492,11 +583,145 @@ const Owned = struct {
     }
 };
 
+/// One-pass reverse index over dynamic overlay layers (`delete_cache.delta`,
+/// `o.pending.latest`, and hit live bulk batches' intra-batch edges) restricted
+/// to a queried target set, so checking holders for N uncovered targets via
+/// `delete_cache` stays O(N) total instead of O(N * (|delta| + |pending| + |bulk|)).
+const DeleteCacheBatch = struct {
+    cache: *delete_index.Cache,
+    index: *const delete_index.Index,
+    dynamic: Map(u64, std.ArrayList(u32)) = .empty,
+    scratch_rows: std.ArrayList(u32) = .empty,
+
+    fn bulkIndexForId(o: *const edit.EditOverlay, id: u64) ?usize {
+        var lo: usize = 0;
+        var hi = o.bulk_batches.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (o.bulk_batches.items[mid].ids.first <= id) lo = mid + 1 else hi = mid;
+        }
+        if (lo == 0) return null;
+        const batch = o.bulk_batches.items[lo - 1];
+        return if (id - batch.ids.first < batch.ids.count) lo - 1 else null;
+    }
+
+    fn init(o: *edit.EditOverlay, base: edit.Base, targets: *const IdSet, a: std.mem.Allocator) !?DeleteCacheBatch {
+        const cache = if (o.delete_cache) |*c| c else return null;
+        const index = if (cache.index) |*idx| idx else return null;
+        var self: DeleteCacheBatch = .{ .cache = cache, .index = index };
+        if (targets.count() == 0) return self;
+        const latest = if (o.pending) |*p| &p.latest else null;
+        var delta = cache.delta.rows.iterator();
+        while (delta.next()) |entry| {
+            const row = entry.key_ptr.*;
+            if (latest != null and latest.?.contains(row)) continue;
+            for (entry.value_ptr.*) |ref_id| {
+                if (!targets.contains(ref_id)) continue;
+                const list = try self.dynamic.getOrPut(a, ref_id);
+                if (!list.found_existing) list.value_ptr.* = .empty;
+                if (list.value_ptr.getLastOrNull() != row) try list.value_ptr.append(a, row);
+            }
+        }
+        if (latest) |staged| {
+            var it = staged.keyIterator();
+            while (it.next()) |row_ptr| {
+                const row = row_ptr.*;
+                const state = o.stagedState(base, row);
+                if (state != .record) continue;
+                var refs = Scanner.init(o.bytes(base, state.record));
+                while (refs.next()) |ref_id| {
+                    if (!targets.contains(ref_id)) continue;
+                    const list = try self.dynamic.getOrPut(a, ref_id);
+                    if (!list.found_existing) list.value_ptr.* = .empty;
+                    if (list.value_ptr.getLastOrNull() != row) try list.value_ptr.append(a, row);
+                }
+            }
+        }
+        if (o.bulk_batches.items.len != 0) {
+            const hit = try a.alloc(bool, o.bulk_batches.items.len);
+            @memset(hit, false);
+            var target_it = targets.keyIterator();
+            while (target_it.next()) |id_ptr| {
+                if (bulkIndexForId(o, id_ptr.*)) |batch_index| hit[batch_index] = true;
+            }
+            for (o.bulk_batches.items, hit) |batch, is_hit| {
+                if (!is_hit or !batch.live) continue;
+                for (0..batch.ids.count) |offset| {
+                    const row = batch.first_row + @as(u32, @intCast(offset));
+                    const state = o.stagedState(base, row);
+                    if (state != .record or !o.isBulkConstructed(row, state)) continue;
+                    var refs = Scanner.init(o.bytes(base, state.record));
+                    while (refs.next()) |ref_id| {
+                        if (ref_id < batch.ids.first or ref_id - batch.ids.first >= batch.ids.count) continue;
+                        if (!targets.contains(ref_id)) continue;
+                        const list = try self.dynamic.getOrPut(a, ref_id);
+                        if (!list.found_existing) list.value_ptr.* = .empty;
+                        if (list.value_ptr.getLastOrNull() != row) try list.value_ptr.append(a, row);
+                    }
+                }
+            }
+        }
+        return self;
+    }
+
+    fn deinit(self: *DeleteCacheBatch, scratch_alloc: std.mem.Allocator) void {
+        self.scratch_rows.deinit(scratch_alloc);
+    }
+
+    /// Populates `self.scratch_rows` with unique live holder rows of `target`.
+    /// Returns false if `target` cannot be answered by the delete cache.
+    fn holderRows(self: *DeleteCacheBatch, o: *edit.EditOverlay, base: edit.Base, target: u64, scratch_alloc: std.mem.Allocator) !bool {
+        self.scratch_rows.clearRetainingCapacity();
+        const above_base = target > @max(base.store.max_express_id, self.index.highest);
+        if (!above_base) {
+            const target_row = self.index.rowForId(base, target) orelse return false;
+            for (self.index.incoming(target_row)) |row| {
+                const state = o.stagedState(base, row);
+                if (state == .record and state.record.handle == .base) try self.scratch_rows.append(scratch_alloc, row);
+            }
+        }
+        if (self.dynamic.get(target)) |dyn_rows| {
+            try self.scratch_rows.appendSlice(scratch_alloc, dyn_rows.items);
+        }
+        for (o.bulk_batches.items, 0..) |batch, i| {
+            if (!batch.live or !batch.cross_range_refs) continue;
+            if (target >= batch.ids.first and target - batch.ids.first < batch.ids.count) continue;
+            const edges = if (o.reference_index) |*reference|
+                try reference.bulkEdges(o, batch, i)
+            else
+                try self.cache.bulkEdges(o, batch, i);
+            if (edges.len == 0 or target < edges[0].target or target > edges[edges.len - 1].target) continue;
+            const start = std.sort.lowerBound(edit.reference.BulkEdge, edges, target, struct {
+                fn order(key: u64, edge: edit.reference.BulkEdge) std.math.Order {
+                    return std.math.order(key, edge.target);
+                }
+            }.order);
+            for (edges[start..]) |edge| {
+                if (edge.target != target) break;
+                const state = o.stagedState(base, edge.row);
+                if (state == .record and o.isBulkConstructed(edge.row, state))
+                    try self.scratch_rows.append(scratch_alloc, edge.row);
+            }
+        }
+        wasm_sort.sortUnstable(u32, self.scratch_rows.items, {}, std.sort.asc(u32));
+        var unique: usize = 0;
+        for (self.scratch_rows.items) |row| {
+            if (unique == 0 or self.scratch_rows.items[unique - 1] != row) {
+                self.scratch_rows.items[unique] = row;
+                unique += 1;
+            }
+        }
+        self.scratch_rows.items.len = unique;
+        return true;
+    }
+};
+
 const Work = struct {
     o: *edit.EditOverlay,
     base: edit.Base,
     arena: std.heap.ArenaAllocator,
     dependents: std.ArrayList(Dependent) = .empty,
+    removed_boundaries: std.ArrayList(RemovedMember) = .empty,
     fillings: Ids = .empty,
     seen_fillings: IdSet = .empty,
     member_rules_by_type: []u16 = &.{},
@@ -608,6 +833,24 @@ const Work = struct {
         };
         if (!self.isA(actual, expected)) {
             const failure = self.fail(id, err, .wrong_entity_type, expected);
+            self.o.last_write_failure.?.entity_type = if (actual == edit.unknown_type) null else self.base.schema.entityName(actual);
+            return failure;
+        }
+        return row;
+    }
+
+    fn requireRelationship(self: *Work, id: u64) !u32 {
+        const row = try props.rowFor(self.o, self.base, id);
+        const actual = self.o.stagedState(self.base, row).record.type_id;
+        checks.requireEditableType(self.base, actual) catch |failure| {
+            self.o.last_write_failure = .{ .entity = id, .reason = .entity_not_editable, .entity_type = self.base.store.opaqueTypeName(actual) };
+            return failure;
+        };
+        if (!self.isA(actual, "IFCRELATIONSHIP") and
+            !self.isA(actual, "IFCRESOURCELEVELRELATIONSHIP") and
+            !self.isA(actual, "IFCDOCUMENTINFORMATIONRELATIONSHIP"))
+        {
+            const failure = self.fail(id, error.NotRelationship, .wrong_entity_type, "IFCRELATIONSHIP");
             self.o.last_write_failure.?.entity_type = if (actual == edit.unknown_type) null else self.base.schema.entityName(actual);
             return failure;
         }
@@ -774,11 +1017,53 @@ const Work = struct {
         }
     }
 
+    fn detachRemovedBoundaries(self: *Work, cursor: *usize) !void {
+        if (cursor.* >= self.removed_boundaries.items.len) return;
+        const boundary_1st = self.base.schema.entityIndex("IFCRELSPACEBOUNDARY1STLEVEL") orelse {
+            cursor.* = self.removed_boundaries.items.len;
+            return;
+        };
+        const end = self.removed_boundaries.items.len;
+        const batch_items = self.removed_boundaries.items[cursor.*..end];
+        cursor.* = end;
+        var holders: RelationshipHolders = .empty;
+        for (batch_items) |item| try holders.put(self.a(), item.id, .empty);
+        try self.gatherRelationshipHolders(&holders);
+        var rel_batches: Map(u32, usize) = .empty;
+        var rel_list: std.ArrayList(RelationshipBatch) = .empty;
+        for (batch_items) |item| {
+            for (holders.get(item.id).?.items) |holder| {
+                if (holder == item.id) continue;
+                const rel = (try checks.rowForId(self.o, self.base, holder)) orelse continue;
+                const record = self.o.stagedState(self.base, rel).record;
+                if (record.type_id == edit.unknown_type or !self.base.schema.isA(record.type_id, boundary_1st)) continue;
+                const slot = try rel_batches.getOrPut(self.a(), rel);
+                if (!slot.found_existing) {
+                    slot.value_ptr.* = rel_list.items.len;
+                    try rel_list.append(self.a(), .{ .row = rel });
+                }
+                try rel_list.items[slot.value_ptr.*].members.append(self.a(), item);
+            }
+        }
+        for (rel_list.items) |*batch| {
+            if (self.o.stagedState(self.base, batch.row) != .record) continue;
+            _ = try self.detachMany(batch.row, batch.members.items);
+        }
+    }
+
     fn resolveDependents(self: *Work, options: ProductOptions, owned: *Owned) !void {
         var missing: std.ArrayList(checks.RequiredInverse) = .empty;
         var dependent_cursor: usize = 0;
         var filling_cursor: usize = 0;
-        while (dependent_cursor < self.dependents.items.len or (options.cascade_fillings and filling_cursor < self.fillings.items.len)) {
+        var boundary_cursor: usize = 0;
+        while (dependent_cursor < self.dependents.items.len or
+            (options.cascade_fillings and filling_cursor < self.fillings.items.len) or
+            boundary_cursor < self.removed_boundaries.items.len)
+        {
+            if (boundary_cursor < self.removed_boundaries.items.len)
+                try self.detachRemovedBoundaries(&boundary_cursor);
+            if (dependent_cursor >= self.dependents.items.len and (!options.cascade_fillings or filling_cursor >= self.fillings.items.len))
+                continue;
             const dependent_end = self.dependents.items.len;
             const filling_end = if (options.cascade_fillings) self.fillings.items.len else 0;
             var holders: RelationshipHolders = .empty;
@@ -945,6 +1230,13 @@ const Work = struct {
         return self.detachMany(row, &.{.{ .id = id, .type_id = member_type }});
     }
 
+    fn deleteRelationship(self: *Work, row: u32, entry: edit.Entry) !void {
+        if (self.isA(entry.type_id, "IFCRELSPACEBOUNDARY")) {
+            try self.removed_boundaries.append(self.a(), .{ .id = self.o.idAt(self.base, row), .type_id = entry.type_id });
+        }
+        try self.delete(row);
+    }
+
     /// Batched version of `detach`: removes all `members` from relationship
     /// `row` in a single pass so each member list is parsed and rewritten once.
     fn detachMany(self: *Work, row: u32, members: []const RemovedMember) !DetachResult {
@@ -952,6 +1244,12 @@ const Work = struct {
         const entry = self.o.stagedState(self.base, row).record;
         const schema = self.base.schema;
         const table = schema.validationTable();
+        const start_col: u16 = if (self.isA(entry.type_id, "IFCRELATIONSHIP"))
+            4
+        else if (self.isA(entry.type_id, "IFCRESOURCELEVELRELATIONSHIP"))
+            2
+        else
+            0;
         const Lookup = struct {
             single: ?RemovedMember = null,
             map: Map(u64, u16) = .empty,
@@ -973,7 +1271,7 @@ const Work = struct {
         var col: u16 = 0;
         while (attrs.next()) |raw| : (col += 1) {
             if (col >= schema.totalAttributeCount(entry.type_id)) break;
-            if (col < 4) continue;
+            if (col < start_col) continue;
             const value = lazy.scan(raw) orelse continue;
             const desc = table.node(schema.validationTypeAt(entry.type_id, col));
             if (value.kind == .ref) {
@@ -983,7 +1281,7 @@ const Work = struct {
                 const endpoint = std.ascii.startsWithIgnoreCase(name, "Related") or std.ascii.startsWithIgnoreCase(name, "Relating");
                 if (endpoint or !schema.attributeOptionalAt(entry.type_id, col)) {
                     try self.noteDependents(row, entry, null);
-                    try self.delete(row);
+                    try self.deleteRelationship(row, entry);
                     return .removed;
                 }
                 try edits.append(self.a(), .{ .col = col, .value = .omitted });
@@ -1026,7 +1324,7 @@ const Work = struct {
                 if (!removed_any) continue;
                 const kept = ids[0..len];
                 if (kept.len == 0) {
-                    try self.delete(row);
+                    try self.deleteRelationship(row, entry);
                     return .removed;
                 }
                 try edits.append(self.a(), .{ .col = col, .value = try self.definitionValue(kept) });
@@ -1065,7 +1363,7 @@ const Work = struct {
                 const kept = ids[0..len];
                 if (kept.len == 0 or !meetsAggregateMinimum(desc, kept.len)) {
                     try self.noteDependents(row, entry, null);
-                    try self.delete(row);
+                    try self.deleteRelationship(row, entry);
                     return .removed;
                 }
                 try edits.append(self.a(), .{ .col = col, .value = try self.refValue(kept) });
@@ -1148,19 +1446,29 @@ const Work = struct {
         return null;
     }
 
-    fn ownsType(self: *Work, t: u16, kind: Ownership) bool {
+    fn ownsType(self: *Work, t: u16, kind: Ownership, include_mapping_sources: bool) bool {
         switch (kind) {
             .placement => for ([_][]const u8{ "IFCOBJECTPLACEMENT", "IFCPLACEMENT", "IFCPOINT", "IFCDIRECTION", "IFCVECTOR" }) |name| {
                 if (self.isA(t, name)) return true;
             },
-            .representation => for ([_][]const u8{
-                "IFCPRODUCTREPRESENTATION",    "IFCREPRESENTATION",    "IFCREPRESENTATIONITEM", "IFCPROFILEDEF",        "IFCSHAPEASPECT",
-                "IFCINDEXEDCOLOURMAP",         "IFCTEXTURECOORDINATE", "IFCCOLOURRGBLIST",      "IFCTEXTUREVERTEXLIST", "IFCTEXTUREVERTEX",
-                "IFCTEXTURECOORDINATEINDICES",
-            }) |name| {
-                if (self.isA(t, name)) return true;
+            .representation => {
+                if (include_mapping_sources and self.isA(t, "IFCREPRESENTATIONMAP")) return true;
+                for ([_][]const u8{
+                    "IFCPRODUCTREPRESENTATION",    "IFCREPRESENTATION",    "IFCREPRESENTATIONITEM", "IFCPROFILEDEF",        "IFCSHAPEASPECT",
+                    "IFCINDEXEDCOLOURMAP",         "IFCTEXTURECOORDINATE", "IFCCOLOURRGBLIST",      "IFCTEXTUREVERTEXLIST", "IFCTEXTUREVERTEX",
+                    "IFCTEXTURECOORDINATEINDICES",
+                }) |name| {
+                    if (self.isA(t, name)) return true;
+                }
             },
             .property => for ([_][]const u8{ "IFCPROPERTYSETDEFINITION", "IFCPROPERTY", "IFCPHYSICALQUANTITY", "IFCPROPERTYENUMERATION" }) |name| {
+                if (self.isA(t, name)) return true;
+            },
+            .style => for ([_][]const u8{
+                "IFCPRESENTATIONSTYLEASSIGNMENT", "IFCPRESENTATIONSTYLE",       "IFCSURFACESTYLESHADING",
+                "IFCSURFACESTYLELIGHTING",        "IFCSURFACESTYLEREFRACTION",  "IFCSURFACESTYLEWITHTEXTURES",
+                "IFCSURFACETEXTURE",              "IFCCOLOURSPECIFICATION",     "IFCPREDEFINEDCOLOUR",
+            }) |name| {
                 if (self.isA(t, name)) return true;
             },
         }
@@ -1172,7 +1480,7 @@ const Work = struct {
         if (existing) |pos| if (owned.candidates.items[pos].kinds.contains(kind)) return;
         const row = if (existing) |pos| owned.candidates.items[pos].row else (try checks.rowForId(self.o, self.base, id)) orelse return;
         const state = self.o.stagedState(self.base, row);
-        if (state != .record or !self.ownsType(state.record.type_id, kind)) return;
+        if (state != .record or !self.ownsType(state.record.type_id, kind, owned.include_mapping_sources)) return;
         const pos = existing orelse blk: {
             const new = owned.candidates.items.len;
             try owned.positions.put(self.a(), id, new);
@@ -1200,7 +1508,8 @@ const Work = struct {
         var col: u16 = 0;
         while (attrs.next()) |raw| : (col += 1) {
             const name = schema.attributeNameAt(entry.type_id, col) orelse break;
-            if (std.ascii.eqlIgnoreCase(name, "PlacementRelTo") or std.ascii.eqlIgnoreCase(name, "MappingSource")) continue;
+            if (std.ascii.eqlIgnoreCase(name, "PlacementRelTo") or
+                (!owned.include_mapping_sources and std.ascii.eqlIgnoreCase(name, "MappingSource"))) continue;
             try self.addFromAttribute(owned, raw, kind);
         }
     }
@@ -1262,6 +1571,18 @@ const Work = struct {
         return slots;
     }
 
+    fn purgeAttachmentSlots(self: *Work) ![]?u16 {
+        const slots = try self.mappedSlots();
+        const schema = self.base.schema;
+        if (schema.entityIndex("IFCSTYLEDITEM")) |styled| {
+            for (slots, 0..) |*slot, t| {
+                const type_id: u16 = @intCast(t);
+                if (schema.isA(type_id, styled)) slot.* = schema.attrIndex(type_id, "Item");
+            }
+        }
+        return slots;
+    }
+
     fn referencesAttribute(self: *const Work, entry: edit.Entry, name: []const u8, id: u64) bool {
         const col = self.base.schema.attrIndex(entry.type_id, name) orelse return false;
         const value = attribute(self.o.bytes(self.base, entry), col) orelse return false;
@@ -1293,27 +1614,76 @@ const Work = struct {
                 return;
             }
         }
+        if (owned.candidates.items[pos].kinds.contains(.property)) {
+            const target_entry = self.o.stagedState(self.base, owned.candidates.items[pos].row).record;
+            if (self.isA(target_entry.type_id, "IFCPROPERTYSETDEFINITION") and
+                try props.isSetMetadataHolder(self.o, self.base, self.o.idAt(self.base, row), target))
+            {
+                try owned.annotations.put(self.a(), row, .property_relation);
+                return;
+            }
+        }
         try owned.retain(target, retained, self.a());
+    }
+
+    fn ensureDeleteIndex(self: *Work) void {
+        if (self.o.delete_cache == null) self.o.delete_cache = delete_index.Cache.init(self.o.allocator);
+        if (self.o.delete_cache) |*cache| {
+            if (cache.index != null or cache.released) return;
+            const total: u32 = @intCast(self.base.store.count());
+            while (cache.index == null) {
+                cache.step(self.base, self.o, .{}, @max(total, 1), false, self.o.delete_fallback_scans) catch break;
+            }
+        }
     }
 
     fn gatherOutsideHolders(self: *Work, owned: *Owned, retained: *Ids) !void {
         var uncovered: IdSet = .empty;
+        var cache_targets: IdSet = .empty;
         var queried: IdSet = .empty;
         for (owned.candidates.items) |candidate| try queried.put(self.a(), candidate.id, {});
         var required = owned.required_owners.keyIterator();
         while (required.next()) |target| try queried.put(self.a(), target.*, {});
+        const has_delete_cache = if (self.o.delete_cache) |c| c.index != null else false;
         var ids = queried.keyIterator();
         while (ids.next()) |target| {
-            if (!self.o.hasIndexedReferenceHolders(self.base, target.*)) {
-                try uncovered.put(self.a(), target.*, {});
+            if (self.o.hasIndexedReferenceHolders(self.base, target.*)) {
+                const holders = try self.o.referenceHolders(self.base, target.*, self.o.allocator);
+                defer self.o.allocator.free(holders);
+                for (holders) |holder| {
+                    if (owned.positions.contains(holder)) continue;
+                    const row = try props.rowFor(self.o, self.base, holder);
+                    try self.outsideHolder(owned, retained, row, self.o.stagedState(self.base, row).record, target.*);
+                }
                 continue;
             }
-            const holders = try self.o.referenceHolders(self.base, target.*, self.o.allocator);
-            defer self.o.allocator.free(holders);
-            for (holders) |holder| {
-                if (owned.positions.contains(holder)) continue;
-                const row = try props.rowFor(self.o, self.base, holder);
-                try self.outsideHolder(owned, retained, row, self.o.stagedState(self.base, row).record, target.*);
+            if (has_delete_cache) {
+                try cache_targets.put(self.a(), target.*, {});
+            } else {
+                try uncovered.put(self.a(), target.*, {});
+            }
+        }
+        if (cache_targets.count() != 0) {
+            var maybe_batch = try DeleteCacheBatch.init(self.o, self.base, &cache_targets, self.a());
+            if (maybe_batch) |*batch| {
+                defer batch.deinit(self.o.allocator);
+                var cache_ids = cache_targets.keyIterator();
+                while (cache_ids.next()) |target| {
+                    if (try batch.holderRows(self.o, self.base, target.*, self.o.allocator)) {
+                        for (batch.scratch_rows.items) |row| {
+                            const state = self.o.stagedState(self.base, row);
+                            if (state != .record) continue;
+                            const holder = self.o.idAt(self.base, row);
+                            if (owned.positions.contains(holder)) continue;
+                            try self.outsideHolder(owned, retained, row, state.record, target.*);
+                        }
+                    } else {
+                        try uncovered.put(self.a(), target.*, {});
+                    }
+                }
+            } else {
+                var cache_ids = cache_targets.keyIterator();
+                while (cache_ids.next()) |target| try uncovered.put(self.a(), target.*, {});
             }
         }
         if (uncovered.count() == 0) {
@@ -1406,7 +1776,7 @@ const Work = struct {
         _ = try self.o.createTyped(self.base, "IFCSTYLEDITEM", &.{ .{ .ref = target }, try self.refValue(styles), label });
     }
 
-    fn detachAnnotations(self: *Work, owned: *Owned) !void {
+    fn detachAnnotations(self: *Work, owned: *Owned, deleted_styles: ?*Ids) !void {
         if (owned.annotations.count() == 0) return;
         // Both walls of a join can branch from one item. Index successors
         // once so even a model-wide layer needs only one membership pass.
@@ -1419,10 +1789,29 @@ const Work = struct {
         var items = owned.annotations.iterator();
         while (items.next()) |item| {
             const row = item.key_ptr.*;
-            const entry = self.o.stagedState(self.base, row).record;
+            const state = self.o.stagedState(self.base, row);
+            if (state != .record) continue;
+            const entry = state.record;
+            if (item.value_ptr.* == .property_relation) {
+                var removed_sets: std.ArrayList(RemovedMember) = .empty;
+                var refs = Scanner.init(self.o.bytes(self.base, entry));
+                var seen_sets: IdSet = .empty;
+                while (refs.next()) |id| {
+                    if (!willDelete(owned, id)) continue;
+                    const pos = owned.positions.get(id) orelse continue;
+                    if (!owned.candidates.items[pos].kinds.contains(.property)) continue;
+                    if ((try seen_sets.getOrPut(self.a(), id)).found_existing) continue;
+                    const target_entry = self.o.stagedState(self.base, owned.candidates.items[pos].row).record;
+                    if (!self.isA(target_entry.type_id, "IFCPROPERTYSETDEFINITION")) continue;
+                    try removed_sets.append(self.a(), .{ .id = id, .type_id = target_entry.type_id });
+                }
+                if (removed_sets.items.len != 0) _ = try self.detachMany(row, removed_sets.items);
+                continue;
+            }
             const name = switch (item.value_ptr.*) {
                 .style => "Item",
                 .layer => "AssignedItems",
+                .property_relation => unreachable,
             };
             const col = self.base.schema.attrIndex(entry.type_id, name).?;
             const value = attribute(self.o.bytes(self.base, entry), col).?;
@@ -1434,7 +1823,15 @@ const Work = struct {
                     const label = attribute(self.o.bytes(self.base, entry), 2) orelse return error.UnsupportedBody;
                     if (label.kind != .omitted) return error.UnsupportedBody;
                 }
-                if (willDelete(owned, value.ref)) try self.delete(row);
+                if (willDelete(owned, value.ref)) {
+                    if (deleted_styles) |styles_out| {
+                        if (edit.EditOverlay.attr(self.o.bytes(self.base, entry), 1)) |raw_styles| {
+                            var refs = Scanner.initFragment(raw_styles);
+                            while (refs.next()) |style_id| try styles_out.append(self.a(), style_id);
+                        }
+                    }
+                    try self.delete(row);
+                }
                 continue;
             }
             const ids = try self.refList(value);
@@ -1465,6 +1862,10 @@ const Work = struct {
     }
 
     fn cascade(self: *Work, owned: *Owned) !void {
+        return self.cascadeWithDeletedStyles(owned, null);
+    }
+
+    fn cascadeWithDeletedStyles(self: *Work, owned: *Owned, deleted_styles: ?*Ids) !void {
         if (owned.candidates.items.len == 0 and owned.required_owners.count() == 0) return;
         const mappings = try self.gatherRepresentationAttachments(owned);
         var cursor: usize = 0;
@@ -1476,7 +1877,7 @@ const Work = struct {
         }
         try self.expandOwned(owned, &cursor);
         var placement_parents: Ids = .empty;
-        try self.deleteUnretained(owned, if (owned.replacements == null) &placement_parents else null);
+        try self.deleteUnretained(owned, if (owned.replacements == null) &placement_parents else null, deleted_styles);
         if (placement_parents.items.len != 0) try self.reclaimOrphanedPlacementAncestors(placement_parents.items);
     }
 
@@ -1539,7 +1940,7 @@ const Work = struct {
             self.scanned_targets.clearRetainingCapacity();
             self.scanned_holders.clearRetainingCapacity();
             var next_parents: Ids = .empty;
-            try self.deleteUnretained(&ancestor_owned, &next_parents);
+            try self.deleteUnretained(&ancestor_owned, &next_parents, null);
             for (next_parents.items) |parent_id| {
                 if (!(try seen_frontier.getOrPut(self.a(), parent_id)).found_existing)
                     try frontier.append(self.a(), parent_id);
@@ -1547,12 +1948,105 @@ const Work = struct {
         }
     }
 
-    fn deleteUnretained(self: *Work, owned: *Owned, deleted_placement_parents: ?*Ids) !void {
+    /// Protects any `IfcStyledItem` slated for deletion that still has a
+    /// surviving incoming holder (e.g. an `IfcStyledRepresentation`). When a
+    /// styled item survives, its `Item` and descendants must survive too.
+    fn retainReferencedStyles(self: *Work, owned: *Owned, retained: *Ids, cursor: *usize) !void {
+        if (owned.annotations.count() == 0) return;
+        var style_items: Map(u64, u64) = .empty;
+        var ann_it = owned.annotations.iterator();
+        while (ann_it.next()) |ann| {
+            if (ann.value_ptr.* != .style) continue;
+            const row = ann.key_ptr.*;
+            const state = self.o.stagedState(self.base, row);
+            if (state != .record) continue;
+            const entry = state.record;
+            const col = self.base.schema.attrIndex(entry.type_id, "Item") orelse continue;
+            const val = attribute(self.o.bytes(self.base, entry), col) orelse continue;
+            if (val.kind != .ref or !willDelete(owned, val.ref)) continue;
+            try style_items.put(self.a(), self.o.idAt(self.base, row), val.ref);
+        }
+        if (style_items.count() == 0) return;
+
+        var cache_targets: IdSet = .empty;
+        var uncovered: IdSet = .empty;
+        const has_delete_cache = if (self.o.delete_cache) |c| c.index != null else false;
+        var sty_it = style_items.iterator();
+        while (sty_it.next()) |kv| {
+            const style_id = kv.key_ptr.*;
+            const item_id = kv.value_ptr.*;
+            if (self.o.hasIndexedReferenceHolders(self.base, style_id)) {
+                const holders = try self.o.referenceHolders(self.base, style_id, self.o.allocator);
+                defer self.o.allocator.free(holders);
+                for (holders) |holder| {
+                    if (holder == style_id or willDelete(owned, holder)) continue;
+                    try owned.retain(item_id, retained, self.a());
+                    break;
+                }
+                continue;
+            }
+            if (has_delete_cache) {
+                try cache_targets.put(self.a(), style_id, {});
+            } else {
+                try uncovered.put(self.a(), style_id, {});
+            }
+        }
+        if (cache_targets.count() != 0) {
+            var maybe_batch = try DeleteCacheBatch.init(self.o, self.base, &cache_targets, self.a());
+            if (maybe_batch) |*batch| {
+                defer batch.deinit(self.o.allocator);
+                var cache_ids = cache_targets.keyIterator();
+                while (cache_ids.next()) |style_ptr| {
+                    const style_id = style_ptr.*;
+                    if (try batch.holderRows(self.o, self.base, style_id, self.o.allocator)) {
+                        for (batch.scratch_rows.items) |row| {
+                            const state = self.o.stagedState(self.base, row);
+                            if (state != .record) continue;
+                            const holder = self.o.idAt(self.base, row);
+                            if (holder == style_id or willDelete(owned, holder)) continue;
+                            try owned.retain(style_items.get(style_id).?, retained, self.a());
+                            break;
+                        }
+                    } else {
+                        try uncovered.put(self.a(), style_id, {});
+                    }
+                }
+            } else {
+                var cache_ids = cache_targets.keyIterator();
+                while (cache_ids.next()) |style_ptr| try uncovered.put(self.a(), style_ptr.*, {});
+            }
+        }
+        if (uncovered.count() != 0) {
+            for (0..edit.reference.bound(self.o)) |i| {
+                const row: u32 = @intCast(i);
+                const state = self.o.stagedState(self.base, row);
+                if (state != .record) continue;
+                const holder = self.o.idAt(self.base, row);
+                if (willDelete(owned, holder)) continue;
+                var refs = Scanner.init(self.o.bytes(self.base, state.record));
+                while (refs.next()) |target| {
+                    if (target == holder or !uncovered.contains(target)) continue;
+                    try owned.retain(style_items.get(target).?, retained, self.a());
+                    _ = uncovered.remove(target);
+                    if (uncovered.count() == 0) break;
+                }
+                if (uncovered.count() == 0) break;
+            }
+        }
+        try self.propagateRetained(owned, retained, cursor);
+    }
+
+    fn deleteUnretained(self: *Work, owned: *Owned, deleted_placement_parents: ?*Ids, deleted_styles: ?*Ids) !void {
         var retained: Ids = .empty;
         try self.gatherOutsideHolders(owned, &retained);
         var cursor: usize = 0;
         try self.propagateRetained(owned, &retained, &cursor);
-        try self.retainMemberOwners(owned, &retained, &cursor);
+        while (true) {
+            const before = retained.items.len;
+            try self.retainMemberOwners(owned, &retained, &cursor);
+            try self.retainReferencedStyles(owned, &retained, &cursor);
+            if (retained.items.len == before) break;
+        }
         var missing: std.ArrayList(checks.RequiredInverse) = .empty;
         var required = owned.required_owners.iterator();
         var added_fillings = false;
@@ -1586,7 +2080,7 @@ const Work = struct {
         }
         wasm_sort.sort(checks.RequiredInverse, missing.items, {}, requiredInverseLess);
         try self.checkMissingInverses(missing.items);
-        try self.detachAnnotations(owned);
+        try self.detachAnnotations(owned, deleted_styles);
         // retainMemberOwners keeps an owner for every surviving required
         // member, so staging these deletes cannot orphan one.
         for (owned.candidates.items) |candidate| {

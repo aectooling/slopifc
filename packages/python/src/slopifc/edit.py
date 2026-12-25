@@ -101,6 +101,15 @@ class IfcEditError(RuntimeError):
             if "schemaArity" in self.details:
                 expected = f"{self.details['schemaArity']} attributes"
             text = f"{context}: {text}" + (f", expected {expected}" if expected else "")
+        elif code == "entity_referenced" and self.details.get("referrers"):
+            referrers = self.details["referrers"]
+            shown = ", ".join(
+                f"#{ref.entity_id} {ref.entity_type} -> #{ref.referenced_id}"
+                for ref in referrers[:3]
+            )
+            total = self.details.get("referrerCount", len(referrers))
+            extra = f", +{total - len(referrers[:3])} more" if total > 3 else ""
+            text = f"{text} ({shown}{extra})"
         super().__init__(f"{code}: {text}")
 
     def __getattr__(self, name: str):

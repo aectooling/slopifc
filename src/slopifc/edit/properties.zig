@@ -118,6 +118,31 @@ fn plainName(a: std.mem.Allocator, text: []const u8, index: usize) !?[]const u8 
 fn sameName(a: ?[]const u8, b: ?[]const u8) bool {
     return a != null and b != null and std.mem.eql(u8, a.?, b.?);
 }
+/// Whether `holder` is a non-owning metadata relationship about `set`
+/// (template definition, context declaration, or non-material association),
+/// rather than another product or type sharing `set`.
+pub fn isSetMetadataHolder(o: *edit.EditOverlay, base: edit.Base, holder: u64, set: u64) !bool {
+    const row = try rowFor(o, base, holder);
+    const entry = o.stagedState(base, row).record;
+    const col: usize = if (reference.isA(base, entry.type_id, "IFCRELDEFINESBYTEMPLATE"))
+        4
+    else if (reference.isA(base, entry.type_id, "IFCRELDECLARES"))
+        5
+    else if (reference.isA(base, entry.type_id, "IFCRELASSOCIATES") and !reference.isA(base, entry.type_id, "IFCRELASSOCIATESMATERIAL"))
+        4
+    else
+        return false;
+    const text = o.bytes(base, entry);
+    const raw = edit.EditOverlay.attr(text, col) orelse return false;
+    if (!containsReference(raw, set)) return false;
+    var attrs = cold_host.parser_record_store.AttrIterator.init(text);
+    var i: usize = 0;
+    while (attrs.next()) |attr_raw| : (i += 1) {
+        if (i != col and containsReference(attr_raw, set)) return false;
+    }
+    return true;
+}
+
 /// Typed ownership queries use the session reference index from #352. No second
 /// graph is retained; references always reflect commit, undo and redo.
 fn containsReference(raw: []const u8, id: u64) bool {
@@ -1292,6 +1317,7 @@ pub const Batch = struct {
             for (try references(self.a(), edit.EditOverlay.attr(original, member_index) orelse return error.NotPropertySet)) |candidate| {
                 if (sameName(try name(self.a(), try record(self.o, self.base, candidate), 0), property_name)) return error.DuplicateProperty;
             }
+            request.value = try self.wrapSingleValue(request, 0);
             try singleValue(self.o, self.base, 0, request.value);
             request.property = try self.o.createTyped(self.base, "IFCPROPERTYSINGLEVALUE", &.{ .{ .string = property_name }, .omitted, request.value, .omitted });
             request.new_property = true;
@@ -1393,13 +1419,42 @@ pub const Batch = struct {
         }
         return result;
     }
+    fn wrapSingleValue(self: *Batch, request: Edit, existing_property: u64) !Value {
+        if (request.value == .typed or request.value == .omitted) return request.value;
+        switch (request.value) {
+            .list, .ref, .derived => return error.ExpectedTypedPropertyValue,
+            else => {},
+        }
+        const wrapper: []const u8 = request.value_type orelse blk: {
+            if (existing_property == 0) return error.ExpectedTypedPropertyValue;
+            const previous = cold_host.parser_lazy_value.scan(edit.EditOverlay.attr(try record(self.o, self.base, existing_property), 2) orelse return error.InvalidPropertyGraph) orelse return error.InvalidPropertyGraph;
+            if (previous.kind == .typed) break :blk try self.a().dupe(u8, previous.payload);
+            const row = try rowFor(self.o, self.base, existing_property);
+            const committed = self.o.state(self.base, row);
+            if (previous.kind == .omitted and committed == .record) {
+                if (edit.EditOverlay.attr(self.o.bytes(self.base, committed.record), 2)) |orig| {
+                    if (cold_host.parser_lazy_value.scan(orig)) |orig_val| {
+                        if (orig_val.kind == .typed) break :blk try self.a().dupe(u8, orig_val.payload);
+                    }
+                }
+            }
+            return error.ExpectedTypedPropertyValue;
+        };
+        const boxed = try self.a().create(Value);
+        boxed.* = request.value;
+        return .{ .typed = .{ .name = wrapper, .value = boxed } };
+    }
+
     const Checked = struct { kind: SetKind, set_text: []const u8, property_ids: []const u64 };
     /// Value, set and property checks shared by the product and type paths.
-    fn checkValueRequest(self: *Batch, request: Edit, missing: bool) !Checked {
+    fn checkValueRequest(self: *Batch, request: *Edit, missing: bool) !Checked {
         try self.sync();
         const kind = try self.setKind(request.set);
         try self.requireType(request.property, if (kind == .quantity) "IFCPHYSICALSIMPLEQUANTITY" else "IFCPROPERTYSINGLEVALUE", error.NotSingleValue);
-        if (kind == .property) try singleValue(self.o, self.base, request.property, request.value) else switch (request.value) {
+        if (kind == .property) {
+            request.value = try self.wrapSingleValue(request.*, request.property);
+            try singleValue(self.o, self.base, request.property, request.value);
+        } else switch (request.value) {
             .real32, .real64, .integer => {},
             else => return error.InvalidPropertyRequest,
         }
@@ -1424,14 +1479,15 @@ pub const Batch = struct {
         for (try self.holders(set)) |holder| {
             for (owners) |owner| {
                 if (owner.id == holder) break;
-            } else return true;
+            } else if (!try isSetMetadataHolder(self.o, self.base, holder, set)) return true;
         }
         return false;
     }
-    fn editValueImpl(self: *Batch, request: Edit, missing: bool) anyerror!u64 {
+    fn editValueImpl(self: *Batch, input: Edit, missing: bool) anyerror!u64 {
+        var request = input;
         errdefer self.o.abort();
         try self.products(request.products);
-        const checked = try self.checkValueRequest(request, missing);
+        const checked = try self.checkValueRequest(&request, missing);
         const set_text = checked.set_text;
         const property_ids = checked.property_ids;
         const owners = try self.ownersFor(request.set);
@@ -1560,9 +1616,10 @@ pub const Batch = struct {
         try self.recordValueRoutes(request.products, request.set, final_property);
         return request.set;
     }
-    fn editSharedImpl(self: *Batch, request: Edit, missing: bool) anyerror!u64 {
+    fn editSharedImpl(self: *Batch, input: Edit, missing: bool) anyerror!u64 {
+        var request = input;
         errdefer self.o.abort();
-        const checked = try self.checkValueRequest(request, missing);
+        const checked = try self.checkValueRequest(&request, missing);
         const owners = try self.ownersFor(request.set);
         return self.writeShared(request, missing, owners, checked, try self.otherHolders(request.set, owners));
     }
@@ -1587,8 +1644,9 @@ pub const Batch = struct {
         if (existing) |id| {
             request.property = id;
         } else {
-            try singleValue(self.o, self.base, 0, value);
-            request.property = try self.o.createTyped(self.base, "IFCPROPERTYSINGLEVALUE", &.{ .{ .string = property_name }, .omitted, value, .omitted });
+            request.value = try self.wrapSingleValue(request, 0);
+            try singleValue(self.o, self.base, 0, request.value);
+            request.property = try self.o.createTyped(self.base, "IFCPROPERTYSINGLEVALUE", &.{ .{ .string = property_name }, .omitted, request.value, .omitted });
             request.new_property = true;
         }
         return self.editSharedImpl(request, existing == null);
@@ -1612,8 +1670,15 @@ pub const Batch = struct {
             if (!contains(listed.items, source)) return self.problem(holder, error.TypeDoesNotOwnSet, null);
             try self.requireType(source, "IFCPROPERTYSET", error.NotPropertySet);
             var target = source;
-            const set_holders = try self.holders(source);
-            if (!(set_holders.len == 1 and set_holders[0] == holder)) {
+            var shared_set = false;
+            for (try self.holders(source)) |set_holder| {
+                if (set_holder == holder) continue;
+                if (!try isSetMetadataHolder(self.o, self.base, set_holder, source)) {
+                    shared_set = true;
+                    break;
+                }
+            }
+            if (shared_set) {
                 const source_text = try record(self.o, self.base, source);
                 target = try self.clone(source);
                 const id = try self.guid(.type_split_pset, 0);
@@ -1655,15 +1720,16 @@ pub const Batch = struct {
             try self.o.setAttribute(self.base, set, 4, try self.refsValue(extended));
             return;
         };
-        _ = try self.checkValueRequest(.{ .products = &.{}, .set = set, .property = existing, .value = property.value, .value_type = property.value_type }, false);
+        var req: Edit = .{ .products = &.{}, .set = set, .property = existing, .value = property.value, .value_type = property.value_type };
+        _ = try self.checkValueRequest(&req, false);
         const property_holders = try self.holders(existing);
         const kept = if (self.keep_records) |records| records.contains(existing) else false;
         if (!kept and property_holders.len == 1 and property_holders[0] == set) {
-            try self.o.setPropertyValue(self.base, existing, property.value, property.value_type);
+            try self.o.setPropertyValue(self.base, existing, req.value, req.value_type);
             return;
         }
         const replacement = try self.clone(existing);
-        try self.o.setPropertyValue(self.base, replacement, property.value, property.value_type);
+        try self.o.setPropertyValue(self.base, replacement, req.value, req.value_type);
         const ids = try self.a().dupe(u64, try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, set), 4) orelse return error.InvalidPropertyGraph));
         for (ids) |*id| if (id.* == existing) {
             id.* = replacement;

@@ -243,12 +243,13 @@ export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'ge
           if (options.convert && !options.valueType) namedEditError('invalid_argument', 'convert requires valueType.', details, 'Supply the target wrapper explicitly for the intentional conversion.')
           const hint = options.valueType?.toUpperCase()
           if (expected && hint && hint !== expected && !options.convert) namedEditError('property_type_change', `Expected existing wrapper ${expected}, received creation hint ${hint}.`, { ...details, expectedKind: expected, receivedKind: typeof value === 'object' && value !== null ? value.kind === 'typed' ? value.value.kind : value.kind : scalar(value).kind }, `Omit the creation hint for this existing property. ${scalarRecovery(expected, table.wrappers[expected], value)}`)
-          const wrapper = options.convert || expected === undefined ? hint ?? expected : expected
+          const initialWrapper = options.convert || expected === undefined ? hint ?? expected : expected
           let input = typeof value === 'object' && value !== null ? value : scalar(value as Exclude<IfcPropertyInput, EditValue>)
           if (!input || typeof input.kind !== 'string' || (input.kind === 'typed' && (typeof input.name !== 'string' || !input.value))) {
-            namedEditError('property_type_change', `Expected ${wrapper ?? 'an explicit valueType'}, received ${typeof value}.`, { ...details, expectedKind: wrapper ?? 'an explicit valueType', receivedKind: typeof value }, scalarRecovery(wrapper, wrapper === undefined ? undefined : table.wrappers[wrapper], value))
+            namedEditError('property_type_change', `Expected ${initialWrapper ?? 'an explicit valueType'}, received ${typeof value}.`, { ...details, expectedKind: initialWrapper ?? 'an explicit valueType', receivedKind: typeof value }, scalarRecovery(initialWrapper, initialWrapper === undefined ? undefined : table.wrappers[initialWrapper], value))
           }
           const suppliedWrapper = input.kind === 'typed' ? input.name.toUpperCase() : undefined
+          const wrapper = options.convert ? hint ?? expected : expected === undefined ? hint ?? suppliedWrapper : expected
           const payload = input.kind === 'typed' ? input.value : input
           const category = wrapper === undefined ? undefined : table.wrappers[wrapper]
           // No inference from lexical payload: the schema determines the wrapper category.

@@ -789,8 +789,13 @@ fn setPropertyNamed(model: *Owner, id: u64, set_name: []const u8, property_name:
             context.received_kind = received_kind;
             return error.PropertyTypeChange;
         }
-        const wrapper: ?[]const u8 = if (convert or expected_wrapper == null) hint orelse expected_wrapper else expected_wrapper;
         const supplied: ?[]const u8 = if (input == .typed) try std.ascii.allocUpperString(scratch, input.typed.name) else null;
+        const wrapper: ?[]const u8 = if (convert)
+            hint orelse expected_wrapper
+        else if (expected_wrapper == null)
+            hint orelse supplied
+        else
+            expected_wrapper;
         const payload = if (input == .typed) input.typed.value.* else input;
         const category = if (wrapper) |w| wrapperCategory(model.schema, w) else null;
         if (!quantity and input != .omitted and (wrapper == null or category == null or !matches(category.?, payload) or payload == .derived or

@@ -793,7 +793,9 @@ const Graph = struct {
             } else if (self.isA(holder, "IFCRELDEFINESBYPROPERTIES") and self.refsContain(holder, 5, set)) {
                 try rels.append(self.a, holder);
                 try occurrences.appendSlice(self.a, try self.refsAt(holder, 4));
-            } else other = true;
+            } else if (!try properties.isSetMetadataHolder(self.o, self.base, holder, set)) {
+                other = true;
+            }
         }
         std.mem.sortUnstable(u64, types.items, {}, std.sort.asc(u64));
         // Sorted, then deduplicated: a set can reach one product through

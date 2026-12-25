@@ -646,3 +646,138 @@ test "rel6_cache keeps stride-32 and stride-64 alternating property/type relatio
         try t.expect(cached_type);
     }
 }
+
+test "editValue edits property set in place despite template, declares, or association metadata (#136)" {
+    const doc = fixture.document("IFC4", &.{
+        "#1=IFCPROJECT('0000000000000000000001',$,'Template',$,$,$,$,$,$);",
+        "#10=IFCPUMP('0000000000000000000010',$,'Pump1',$,$,$,$,$,$);",
+        "#11=IFCPUMP('0000000000000000000011',$,'Pump2',$,$,$,$,$,$);",
+        "#20=IFCPROPERTYSINGLEVALUE('SerialNumber',$,IFCIDENTIFIER('OLD'),$);",
+        "#21=IFCPROPERTYSET('0000000000000000000021',$,'Client_Asset',$,(#20));",
+        "#22=IFCRELDEFINESBYPROPERTIES('0000000000000000000022',$,$,$,(#10),#21);",
+        "#30=IFCSIMPLEPROPERTYTEMPLATE('0000000000000000000030',$,'SerialNumber',$,.P_SINGLEVALUE.,$,$,$,$,$,$,$);",
+        "#31=IFCPROPERTYSETTEMPLATE('0000000000000000000031',$,'Client_Asset',$,$,$,(#30));",
+        "#32=IFCRELDEFINESBYTEMPLATE('0000000000000000000032',$,$,$,(#21),#31);",
+        "#33=IFCRELDECLARES('0000000000000000000033',$,$,$,#1,(#21));",
+        "#34=IFCDOCUMENTREFERENCE($,$,'Manual',$,$);",
+        "#35=IFCRELASSOCIATESDOCUMENT('0000000000000000000035',$,$,$,(#21),#34);",
+        "#36=IFCCLASSIFICATIONREFERENCE($,'A.1','Code',$,$,$);",
+        "#37=IFCRELASSOCIATESCLASSIFICATION('0000000000000000000037',$,$,$,(#21),#36);",
+        // Shared set across two pumps with template metadata: only-this must still split.
+        "#40=IFCPROPERTYSINGLEVALUE('SerialNumber',$,IFCIDENTIFIER('SHARED'),$);",
+        "#41=IFCPROPERTYSET('0000000000000000000041',$,'Shared_Asset',$,(#40));",
+        "#42=IFCRELDEFINESBYPROPERTIES('0000000000000000000042',$,$,$,(#10,#11),#41);",
+        "#43=IFCRELDEFINESBYTEMPLATE('0000000000000000000043',$,$,$,(#41),#31);",
+    });
+    for ([_]bool{ false, true }) |indexed| {
+        for ([_]p.Scope{ .products, .shared_definition }) |scope| {
+            var s = try open(&schemas[1], doc);
+            defer s.deinit();
+            const base: edit.Base = .{ .store = &s, .schema = .ifc4 };
+            var o = edit.EditOverlay.init(a, @intCast(s.count()));
+            defer o.deinit();
+            if (indexed) try o.prepareReferenceIndex(base, std.math.maxInt(u64)) else o.releaseReferenceIndex();
+
+            const raw_new: edit.values.Value = .{ .string = "NEW" };
+            const val_new: edit.values.Value = .{ .typed = .{ .name = "IFCIDENTIFIER", .value = &raw_new } };
+            const resulting_set = try apply(&o, base, .{
+                .products = &.{10},
+                .set = 21,
+                .property = 20,
+                .value = val_new,
+                .scope = scope,
+            }, 1);
+            try t.expectEqual(@as(u64, 21), resulting_set);
+            try check(&o, base, 10, "Client_Asset", "SerialNumber", "IFCIDENTIFIER('NEW')");
+            // Template still points to #21.
+            try t.expectEqualStrings("(#21)", edit.EditOverlay.attr(try p.record(&o, base, 32), 4).?);
+
+            // Undo/redo restores OLD and re-applies NEW in place.
+            _ = try o.undo();
+            try check(&o, base, 10, "Client_Asset", "SerialNumber", "IFCIDENTIFIER('OLD')");
+            _ = try o.redo();
+            try check(&o, base, 10, "Client_Asset", "SerialNumber", "IFCIDENTIFIER('NEW')");
+        }
+
+        // Negative control: shared pset across two products with template still splits for .products.
+        var s = try open(&schemas[1], doc);
+        defer s.deinit();
+        const base: edit.Base = .{ .store = &s, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(a, @intCast(s.count()));
+        defer o.deinit();
+        if (indexed) try o.prepareReferenceIndex(base, std.math.maxInt(u64)) else o.releaseReferenceIndex();
+        const split_set = try apply(&o, base, .{
+            .products = &.{10},
+            .set = 41,
+            .property = 40,
+            .value = .{ .string = "PUMP1_ONLY" },
+            .scope = .products,
+        }, 2);
+        try t.expect(split_set != 41);
+        try check(&o, base, 10, "Shared_Asset", "SerialNumber", "IFCIDENTIFIER('PUMP1_ONLY')");
+        try check(&o, base, 11, "Shared_Asset", "SerialNumber", "IFCIDENTIFIER('SHARED')");
+    }
+
+    // OOM safety for in-place metadata pset edit.
+    var s = try open(&schemas[1], doc);
+    defer s.deinit();
+    const base: edit.Base = .{ .store = &s, .schema = .ifc4 };
+    const oom = struct {
+        fn run(alloc: std.mem.Allocator, b: edit.Base) !void {
+            var ov = edit.EditOverlay.init(alloc, @intCast(b.store.count()));
+            defer ov.deinit();
+            try ov.begin();
+            errdefer ov.abort();
+            var batch = try p.Batch.init(&ov, b, &entropy(7));
+            defer batch.deinit();
+            const out_set = try batch.editValue(.{ .products = &.{10}, .set = 21, .property = 20, .value = .{ .string = "NEW" } });
+            try batch.flush();
+            _ = try ov.commit(b);
+            try t.expectEqual(@as(u64, 21), out_set);
+        }
+    };
+    try t.checkAllAllocationFailures(a, oom.run, .{base});
+}
+
+test "Batch.editValue accepts plain scalar values preserving or applying wrapper types (#139)" {
+    const doc = fixture.document("IFC4", &.{
+        "#10=IFCPUMP('0000000000000000000010',$,'Pump',$,$,$,$,$,$);",
+        "#20=IFCPROPERTYSINGLEVALUE('Full',$,IFCIDENTIFIER('A'),$);",
+        "#21=IFCPROPERTYSINGLEVALUE('Empty',$,$,$);",
+        "#22=IFCPROPERTYSINGLEVALUE('Count',$,IFCINTEGER(1),$);",
+        "#23=IFCPROPERTYSINGLEVALUE('Flag',$,IFCBOOLEAN(.F.),$);",
+        "#24=IFCPROPERTYSINGLEVALUE('Length',$,IFCLENGTHMEASURE(1.5),$);",
+        "#30=IFCPROPERTYSET('0000000000000000000030',$,'Set',$,(#20,#21,#22,#23,#24));",
+        "#40=IFCRELDEFINESBYPROPERTIES('0000000000000000000040',$,$,$,(#10),#30);",
+    });
+    var s = try open(&schemas[1], doc);
+    defer s.deinit();
+    const base: edit.Base = .{ .store = &s, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(a, @intCast(s.count()));
+    defer o.deinit();
+
+    // Plain values preserve existing IFC wrappers.
+    _ = try apply(&o, base, .{ .products = &.{10}, .set = 30, .property = 20, .value = .{ .string = "E" } }, 1);
+    try check(&o, base, 10, "Set", "Full", "IFCIDENTIFIER('E')");
+
+    _ = try apply(&o, base, .{ .products = &.{10}, .set = 30, .property = 22, .value = .{ .integer = 42 } }, 2);
+    try check(&o, base, 10, "Set", "Count", "IFCINTEGER(42)");
+
+    _ = try apply(&o, base, .{ .products = &.{10}, .set = 30, .property = 23, .value = .{ .boolean = true } }, 3);
+    try check(&o, base, 10, "Set", "Flag", "IFCBOOLEAN(.T.)");
+
+    _ = try apply(&o, base, .{ .products = &.{10}, .set = 30, .property = 24, .value = .{ .real64 = 2.25 } }, 4);
+    try check(&o, base, 10, "Set", "Length", "IFCLENGTHMEASURE(2.25)");
+
+    // Mismatched plain scalar kind against existing wrapper is rejected.
+    try t.expectError(error.WriteCheckFailed, apply(&o, base, .{ .products = &.{10}, .set = 30, .property = 20, .value = .{ .integer = 7 } }, 5));
+
+    // Empty property rejects plain value without value_type, accepts plain value with value_type, and accepts TypedValue.
+    try t.expectError(error.ExpectedTypedPropertyValue, apply(&o, base, .{ .products = &.{10}, .set = 30, .property = 21, .value = .{ .string = "X" } }, 6));
+    _ = try apply(&o, base, .{ .products = &.{10}, .set = 30, .property = 21, .value = .{ .string = "X" }, .value_type = "IFCIDENTIFIER" }, 7);
+    try check(&o, base, 10, "Set", "Empty", "IFCIDENTIFIER('X')");
+
+    // Creating a new property with plain value + value_type succeeds.
+    _ = try apply(&o, base, .{ .products = &.{10}, .set = 30, .property = 0, .create_name = "Added", .value = .{ .string = "hello" }, .value_type = "IFCLABEL" }, 8);
+    try check(&o, base, 10, "Set", "Added", "IFCLABEL('hello')");
+}
