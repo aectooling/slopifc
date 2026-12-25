@@ -1397,7 +1397,8 @@ test "a cubic B-spline advanced brep face with zero-length boundary spans closes
 }
 
 test "entirely collapsed B-spline edge on a far thin box is rejected as MalformedGeometry" {
-    for ([_]bool{ false, true }) |rational| {
+    const Kind = enum { cubic, rational_cubic_unit, rational_linear_unequal, rational_cubic_unequal };
+    for ([_]Kind{ .cubic, .rational_cubic_unit, .rational_linear_unequal, .rational_cubic_unequal }) |kind| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         var w = Writer{ .a = arena.allocator() };
@@ -1410,10 +1411,12 @@ test "entirely collapsed B-spline edge on a far thin box is rejected as Malforme
             id.* = try w.vertex(corner.*);
         }
         const collapsed_pt = try w.point(p[0]);
-        const collapsed_curve = if (rational)
-            try w.put("IFCRATIONALBSPLINECURVEWITHKNOTS(3,(#{d},#{d},#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.,(1.,1.,1.,1.))", .{ collapsed_pt, collapsed_pt, collapsed_pt, collapsed_pt })
-        else
-            try w.put("IFCBSPLINECURVEWITHKNOTS(3,(#{d},#{d},#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", .{ collapsed_pt, collapsed_pt, collapsed_pt, collapsed_pt });
+        const collapsed_curve = switch (kind) {
+            .cubic => try w.put("IFCBSPLINECURVEWITHKNOTS(3,(#{d},#{d},#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", .{ collapsed_pt, collapsed_pt, collapsed_pt, collapsed_pt }),
+            .rational_cubic_unit => try w.put("IFCRATIONALBSPLINECURVEWITHKNOTS(3,(#{d},#{d},#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.,(1.,1.,1.,1.))", .{ collapsed_pt, collapsed_pt, collapsed_pt, collapsed_pt }),
+            .rational_linear_unequal => try w.put("IFCRATIONALBSPLINECURVEWITHKNOTS(1,(#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.,(0.01,2.74))", .{ collapsed_pt, collapsed_pt }),
+            .rational_cubic_unequal => try w.put("IFCRATIONALBSPLINECURVEWITHKNOTS(3,(#{d},#{d},#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.,(1.,0.69,1.,1.))", .{ collapsed_pt, collapsed_pt, collapsed_pt, collapsed_pt }),
+        };
         const rings = [6][4]u8{ .{ 0, 4, 6, 2 }, .{ 1, 3, 7, 5 }, .{ 0, 1, 5, 4 }, .{ 2, 6, 7, 3 }, .{ 0, 2, 3, 1 }, .{ 4, 5, 7, 6 } };
         var edges: [8][8]i64 = @splat(@splat(0));
         var faces: [6]u64 = undefined;

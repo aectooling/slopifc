@@ -154,8 +154,13 @@ fn slopeOf(d: H, p: V, w: f64) V {
 pub const Curve = struct {
     basis: Basis,
     net: []const H,
+    /// Exact Cartesian control points prior to homogeneous weighting, when
+    /// available, eliminating (w * P) / w cancellation at large coordinates.
+    cartesian: ?[]const V = null,
 
     pub const Sample = struct { point: V, tangent: V };
+    const Side = enum { left, right };
+    const LocalSample = struct { delta: V, tangent: V, tangent_scale: f64 };
 
     pub fn read(file: *const IfcFile, alloc: A, e: Entity) Error!Curve {
         const rational = e.isType("IFCRATIONALBSPLINECURVEWITHKNOTS");
@@ -165,38 +170,67 @@ pub const Curve = struct {
         if (refs.len > max_controls) return error.GeometryTooLarge;
         const weights = if (rational) e.listAt(8) orelse return invalid else null;
         if (weights) |w| if (w.len != refs.len) return invalid;
+        const cartesian = try alloc.alloc(V, refs.len);
         const net = try alloc.alloc(H, refs.len);
-        for (net, refs, 0..) |*h, ref, i| {
-            h.* = homogeneous(try mapping.curvePoint(file, ref.value), if (weights) |w| try weightOf(w[i].value) else 1);
+        for (cartesian, refs) |*p, ref| p.* = try mapping.curvePoint(file, ref.value);
+        const origin = cartesian[0];
+        for (net, cartesian, 0..) |*h, p, i| {
+            h.* = homogeneous(vec.sub(p, origin), if (weights) |w| try weightOf(w[i].value) else 1);
         }
-        return .{ .basis = try Basis.read(alloc, e, refs.len, 0, 5, 6), .net = net };
+        return .{ .basis = try Basis.read(alloc, e, refs.len, 0, 5, 6), .net = net, .cartesian = cartesian };
+    }
+
+    fn controlPoint(self: Curve, index: usize) V {
+        return if (self.cartesian) |pts| pts[index] else project(self.net[index]);
     }
 
     pub fn transformed(self: Curve, alloc: A, frame: mapping.Mat4) Error!Curve {
-        const net = try alloc.dupe(H, self.net);
-        for (net) |*h| h.* = homogeneous(frame.transformPoint(project(h.*)), h[3]);
-        return .{ .basis = self.basis, .net = net };
+        const cartesian = try alloc.alloc(V, self.net.len);
+        const net = try alloc.alloc(H, self.net.len);
+        for (0..self.net.len) |i| cartesian[i] = frame.transformPoint(self.controlPoint(i));
+        const origin = cartesian[0];
+        for (0..self.net.len) |i| net[i] = homogeneous(vec.sub(cartesian[i], origin), self.net[i][3]);
+        return .{ .basis = self.basis, .net = net, .cartesian = cartesian };
     }
 
     pub fn at(self: Curve, u: f64) Sample {
         return self.on(self.basis.find(u), u);
     }
 
-    /// Evaluate the polynomial of one span. At a knot the tangent may break,
-    /// so each of the two spans that meet there has its own.
-    pub fn on(self: Curve, span: usize, u: f64) Sample {
+    fn spanRef(self: Curve, span: usize, u: f64) V {
+        const k = self.basis.knots;
+        const first = span - self.basis.degree;
+        return if (u <= (k[span] + k[span + 1]) / 2) self.controlPoint(first) else self.controlPoint(span);
+    }
+
+    fn onLocal(self: Curve, span: usize, u: f64, ref: V) LocalSample {
         var n: Row = undefined;
         var d: Row = undefined;
         self.basis.at(span, u, &n, &d);
         const first = span - self.basis.degree;
         var h: H = @splat(0);
         var dh: H = @splat(0);
-        for (self.net[first..][0 .. self.basis.degree + 1], 0..) |cp, i| {
+        var dh_abs: f64 = 0;
+        for (0..self.basis.degree + 1) |i| {
+            const w = self.net[first + i][3];
+            const diff = vec.sub(self.controlPoint(first + i), ref);
+            const cp = homogeneous(diff, w);
             accumulate(&h, cp, n[i]);
             accumulate(&dh, cp, d[i]);
+            dh_abs += @abs(d[i]) * w * vec.length(diff);
         }
-        const p = project(h);
-        return .{ .point = p, .tangent = slopeOf(dh, p, h[3]) };
+        const delta = project(h);
+        const tangent = slopeOf(dh, delta, h[3]);
+        const tangent_scale = (dh_abs + vec.length(delta) * @abs(dh[3])) / h[3];
+        return .{ .delta = delta, .tangent = tangent, .tangent_scale = tangent_scale };
+    }
+
+    /// Evaluate the polynomial of one span. At a knot the tangent may break,
+    /// so each of the two spans that meet there has its own.
+    pub fn on(self: Curve, span: usize, u: f64) Sample {
+        const ref = self.spanRef(span, u);
+        const local = self.onLocal(span, u, ref);
+        return .{ .point = vec.add(ref, local.delta), .tangent = local.tangent };
     }
 
     /// How far a chord may turn and bow. An offset of the curve by `offset`
@@ -207,9 +241,9 @@ pub const Curve = struct {
     /// normalization tolerance, so the span has zero length.
     pub fn constantSpan(self: Curve, span: usize) bool {
         const first = span - self.basis.degree;
-        const p0 = project(self.net[first]);
-        for (self.net[first + 1 ..][0..self.basis.degree]) |cp| {
-            if (vec.normalize(vec.sub(project(cp), p0)) != null) return false;
+        const p0 = self.controlPoint(first);
+        for (1..self.basis.degree + 1) |i| {
+            if (vec.normalize(vec.sub(self.controlPoint(first + i), p0)) != null) return false;
         }
         return true;
     }
@@ -235,13 +269,62 @@ pub const Curve = struct {
         try out.append(alloc, u);
     }
 
-    /// Unit tangent at `u`, or the one-sided limit tangent toward `toward` when
-    /// repeated control points make the first derivative vanish at an endpoint.
-    fn oneSidedTangent(self: Curve, span: usize, u: f64, toward: f64) ?V {
-        if (vec.normalize(self.on(span, u).tangent)) |dir| return dir;
-        for ([_]f64{ 1e-4, 1e-3, 1e-2, 5e-2, 2e-1, 5e-1 }) |step| {
-            const probe = u + (toward - u) * step;
-            if (vec.normalize(self.on(span, probe).tangent)) |dir| return dir;
+    fn unitTangent(local: LocalSample) ?V {
+        const len = vec.length(local.tangent);
+        if (!std.math.isFinite(len) or !(len > 0)) return null;
+        if (len <= 1e-12 * local.tangent_scale) return null;
+        return vec.scale(local.tangent, 1.0 / len);
+    }
+
+    /// Exact analytic one-sided limiting unit tangent at `u` on `span` via
+    /// de Boor knot insertion to multiplicity `degree` in shifted coordinates.
+    /// Works for any degree, positive weights, and coordinate offset.
+    fn oneSidedTangent(self: Curve, span: usize, u: f64, side: Side, ref: V) ?V {
+        const p = self.basis.degree;
+        const k = self.basis.knots;
+        const first = span - p;
+        var tri: [max_degree + 1][max_degree + 1]H = undefined;
+        for (0..p + 1) |j| {
+            const w = self.net[first + j][3];
+            tri[0][j] = homogeneous(vec.sub(self.controlPoint(first + j), ref), w);
+        }
+        for (1..p + 1) |r| {
+            for (r..p + 1) |j| {
+                const left = k[first + j];
+                const right = k[span + 1 + j - r];
+                const denom = right - left;
+                if (!(denom > 0)) return null;
+                const alpha = (u - left) / denom;
+                const beta = 1.0 - alpha;
+                for (0..4) |c| {
+                    tri[r][j][c] = beta * tri[r - 1][j - 1][c] + alpha * tri[r - 1][j][c];
+                }
+            }
+        }
+        var pts: [max_degree + 1]V = undefined;
+        for (0..p + 1) |r| {
+            const h = switch (side) {
+                .right => tri[p - r][p],
+                .left => tri[p - r][p - r],
+            };
+            if (!(h[3] > 0) or !std.math.isFinite(h[3])) return null;
+            pts[r] = project(h);
+        }
+        var max_dist: f64 = 0;
+        for (1..p + 1) |r| {
+            const d = vec.distance(pts[r], pts[0]);
+            if (!std.math.isFinite(d)) return null;
+            max_dist = @max(max_dist, d);
+        }
+        if (!(max_dist > 0)) return null;
+        const tol = 1e-12 * @max(max_dist, vec.length(pts[0]));
+        for (1..p + 1) |r| {
+            const delta = switch (side) {
+                .right => vec.sub(pts[r], pts[0]),
+                .left => vec.sub(pts[0], pts[r]),
+            };
+            const len = vec.length(delta);
+            if (len > tol) return vec.scale(delta, 1.0 / len);
         }
         return null;
     }
@@ -249,24 +332,24 @@ pub const Curve = struct {
     fn bisect(self: Curve, alloc: A, work: *Work, out: *std.ArrayListUnmanaged(f64), span: usize, lo: f64, hi: f64, limit: Limit, depth: usize) Error!void {
         try work.spend(3 * (16 + self.basis.degree));
         const mid = (lo + hi) / 2;
-        const a = self.on(span, lo);
-        const m = self.on(span, mid);
-        const b = self.on(span, hi);
-        const middle = vec.normalize(m.tangent) orelse {
+        const ref = self.spanRef(span, mid);
+        const a = self.onLocal(span, lo, ref);
+        const m = self.onLocal(span, mid, ref);
+        const b = self.onLocal(span, hi, ref);
+        const middle = unitTangent(m) orelse {
             if (depth == 16) return invalid;
             try self.bisect(alloc, work, out, span, lo, mid, limit, depth + 1);
             try put(alloc, out, mid, limit);
             try self.bisect(alloc, work, out, span, mid, hi, limit, depth + 1);
             return;
         };
-        var turn: f64 = 0;
-        for ([_]struct { u: f64, tangent: V }{ .{ .u = lo, .tangent = a.tangent }, .{ .u = hi, .tangent = b.tangent } }) |end| {
-            const dir = vec.normalize(end.tangent) orelse self.oneSidedTangent(span, end.u, mid) orelse return invalid;
-            turn += 2 * std.math.asin(@min(1, vec.distance(dir, middle) / 2));
-        }
-        const chord = vec.sub(b.point, a.point);
+        const start_dir = unitTangent(a) orelse self.oneSidedTangent(span, lo, .right, ref) orelse return invalid;
+        const end_dir = unitTangent(b) orelse self.oneSidedTangent(span, hi, .left, ref) orelse return invalid;
+        const turn = 2 * std.math.asin(@min(1, vec.distance(start_dir, middle) / 2)) +
+            2 * std.math.asin(@min(1, vec.distance(end_dir, middle) / 2));
+        const chord = vec.sub(b.delta, a.delta);
         const width = vec.length(chord);
-        const sagitta = if (width > 0) vec.length(vec.cross(vec.sub(m.point, a.point), chord)) / width else std.math.inf(f64);
+        const sagitta = if (width > 0) vec.length(vec.cross(vec.sub(m.delta, a.delta), chord)) / width else vec.distance(m.delta, a.delta);
         if (turn <= limit.turn and sagitta + limit.offset * turn * turn / 8 <= limit.sagitta) return;
         if (depth == 16) return error.GeometryTooLarge;
         try self.bisect(alloc, work, out, span, lo, mid, limit, depth + 1);
@@ -310,8 +393,9 @@ pub const Surface = struct {
     pub fn extrude(alloc: A, curve: Curve, sweep: V) Error!Surface {
         const net = try alloc.alloc(H, curve.net.len * 2);
         for (curve.net, 0..) |h, i| {
-            net[2 * i] = h;
-            net[2 * i + 1] = homogeneous(vec.add(project(h), sweep), h[3]);
+            const p = curve.controlPoint(i);
+            net[2 * i] = homogeneous(p, h[3]);
+            net[2 * i + 1] = homogeneous(vec.add(p, sweep), h[3]);
         }
         return .{ .u = curve.basis, .v = try Basis.init(1, &.{ 0, 0, 1, 1 }), .net = net };
     }
@@ -471,4 +555,29 @@ test "opposite sides close an unclamped periodic net and proportional weights" {
     try testing.expectEqual([2]bool{ true, false }, try rational.closed(&work));
     sides[7] = homogeneous(.{ 1, 1, 0 }, 5);
     try testing.expectEqual([2]bool{ false, false }, try rational.closed(&work));
+}
+
+test "de Boor one-sided tangent is exact for high-degree curved stationary endpoints and far coordinates" {
+    // Curved degree-9 spline with stationary start (9 copies of A, then M, then B)
+    // shifted to x = 1e8 with unequal weights: exact limiting tangent at u=0+ is normalize(M - A).
+    const a = V{ 1e8, 0, 0 };
+    const m = V{ 1e8, 1, 2 };
+    const b = V{ 1e8 + 3, 4, 0 };
+    const pts = [10]V{ a, a, a, a, a, a, a, a, m, b };
+    var net: [10]H = undefined;
+    for (pts, 0..) |p, i| net[i] = homogeneous(vec.sub(p, a), 0.5 + 0.3 * @as(f64, @floatFromInt(i)));
+    const curve = Curve{
+        .basis = try Basis.init(9, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 }),
+        .net = &net,
+        .cartesian = &pts,
+    };
+    const expected = vec.normalize(vec.sub(m, a)).?;
+    const got = curve.oneSidedTangent(9, 0, .right, a).?;
+    try testing.expect(vec.distance(expected, got) < 1e-13);
+
+    var work: Work = .{};
+    var params: std.ArrayListUnmanaged(f64) = .empty;
+    defer params.deinit(testing.allocator);
+    try curve.divide(testing.allocator, &work, &params, 0, 1, .{ .turn = 0.1, .sagitta = 1e-3, .count = 4096 });
+    try testing.expect(params.items.len > 0);
 }
