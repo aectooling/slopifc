@@ -9,8 +9,12 @@ const mapping = @import("mapping.zig");
 const nurbs = @import("nurbs.zig");
 const pure_mesh = @import("pure_mesh.zig");
 const vec = @import("vec.zig");
+const curve_quality = @import("curve_quality.zig");
+const tax = @import("taxonomy.zig");
+const units = @import("../units.zig");
+const advanced_brep = @import("advanced_brep.zig");
 const Work = @import("work.zig").Work;
-const Context = @import("advanced_brep.zig").Context;
+const Context = advanced_brep.Context;
 const IfcFile = @import("../parser/ifc_file.zig").IfcFile;
 const Entity = @import("../parser/entity_instance.zig").EntityInstance;
 const A = std.mem.Allocator;
@@ -1593,6 +1597,727 @@ pub const Face = struct {
         }
     }
 };
+
+pub fn supportsStandalone(item: Entity) bool {
+    return item.isType("IFCBSPLINESURFACEWITHKNOTS") or
+        item.isType("IFCRATIONALBSPLINESURFACEWITHKNOTS") or
+        item.isType("IFCRECTANGULARTRIMMEDSURFACE");
+}
+
+/// Tessellate a standalone `IfcBSplineSurfaceWithKnots`,
+/// `IfcRationalBSplineSurfaceWithKnots`, or `IfcRectangularTrimmedSurface`
+/// item from a `Body`/`Surface3D` representation. Supports display coarsening
+/// (with `culprit` reporting for `resource_limit`) and fails closed on
+/// unsupported basis surfaces or invalid trim domains.
+pub fn collectStandalone(
+    file: *const IfcFile,
+    alloc: A,
+    item: Entity,
+    transform: mapping.Mat4,
+    quality: ?curve_quality.Resolved,
+    work: *Work,
+    culprit: *?u64,
+    display: bool,
+) Error!tax.Faceted {
+    if (!supportsStandalone(item)) return unsupported;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var ctx = Context{
+        .file = file,
+        .alloc = arena.allocator(),
+        .work = work,
+        .quality = quality,
+        .display = display,
+        .surface_model = true,
+    };
+    errdefer culprit.* = if (ctx.at != 0) ctx.at else item.id;
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        ctx.at = item.id;
+        appendStandalone(&ctx, item) catch |err| {
+            if (!ctx.display or err != error.GeometryTooLarge or tries == 2 or !ctx.coarsen()) return err;
+            culprit.* = if (ctx.at != 0) ctx.at else item.id;
+            continue;
+        };
+        break;
+    }
+    if (ctx.tris.items.len == 0) return invalid;
+    return try advanced_brep.finishFaceted(&ctx, alloc, transform);
+}
+
+fn boolFlag(e: Entity, index: usize) Error!bool {
+    const value = e.enumAt(index) orelse return invalid;
+    if (std.ascii.eqlIgnoreCase(value, ".T.") or std.ascii.eqlIgnoreCase(value, ".TRUE.")) return true;
+    if (std.ascii.eqlIgnoreCase(value, ".F.") or std.ascii.eqlIgnoreCase(value, ".FALSE.")) return false;
+    return invalid;
+}
+
+fn nonPeriodicRange(t_start: f64, t_end: f64, sense: bool, domain: ?UV) Error!UV {
+    if (!std.math.isFinite(t_start) or !std.math.isFinite(t_end) or t_start == t_end) return invalid;
+    if (sense != (t_end > t_start)) return invalid;
+    var lo = @min(t_start, t_end);
+    var hi = @max(t_start, t_end);
+    if (domain) |dom| {
+        const tol = 1e-12 * @max(1.0, dom[1] - dom[0]);
+        if (lo < dom[0] - tol or hi > dom[1] + tol) return invalid;
+        lo = @max(lo, dom[0]);
+        hi = @min(hi, dom[1]);
+    }
+    if (!(hi > lo)) return invalid;
+    return .{ lo, hi };
+}
+
+fn periodicAngleRange(a1: f64, a2: f64, sense: bool) Error!UV {
+    if (!std.math.isFinite(a1) or !std.math.isFinite(a2) or a1 == a2) return invalid;
+    const raw = if (sense) a2 - a1 else a1 - a2;
+    if (!std.math.isFinite(raw) or raw == 0) return invalid;
+    const span = if (raw > 0) blk: {
+        if (raw > std.math.tau + 1e-9) return invalid;
+        break :blk @min(raw, std.math.tau);
+    } else blk: {
+        if (raw < -std.math.tau - 1e-9) return invalid;
+        const wrapped = raw + std.math.tau;
+        if (!(wrapped > 1e-12 and wrapped <= std.math.tau + 1e-9)) return invalid;
+        break :blk @min(wrapped, std.math.tau);
+    };
+    return if (sense) .{ a1, a1 + span } else .{ a1 - span, a1 };
+}
+
+fn angularSegments(ctx: *Context, radius: f64, span: f64) Error!usize {
+    const min_segs: u32 = @max(@as(u32, 2), @as(u32, @intFromFloat(@ceil(span / (std.math.pi * 0.5)))));
+    if (ctx.quality) |q| return try q.segments(radius, span, min_segs);
+    return @max(@as(usize, min_segs), @as(usize, @intFromFloat(@ceil(32.0 * span / std.math.tau))));
+}
+
+fn appendTriOriented(ctx: *Context, a: u32, b: u32, c: u32, same_sense: bool) Error!void {
+    if (a == b or b == c or c == a) return;
+    const pa = ctx.verts.items[a];
+    const pb = ctx.verts.items[b];
+    const pc = ctx.verts.items[c];
+    const cross = vec.cross(vec.sub(pb, pa), vec.sub(pc, pa));
+    if (cross[0] == 0 and cross[1] == 0 and cross[2] == 0) return;
+    if (same_sense) {
+        try ctx.tris.append(ctx.alloc, .{ a, b, c });
+    } else {
+        try ctx.tris.append(ctx.alloc, .{ a, c, b });
+    }
+}
+
+fn appendQuadOriented(ctx: *Context, q00: u32, q10: u32, q11: u32, q01: u32, same_sense: bool) Error!void {
+    try appendTriOriented(ctx, q00, q10, q11, same_sense);
+    try appendTriOriented(ctx, q00, q11, q01, same_sense);
+}
+
+fn appendStandalone(ctx: *Context, item: Entity) Error!void {
+    if (item.isType("IFCBSPLINESURFACEWITHKNOTS") or item.isType("IFCRATIONALBSPLINESURFACEWITHKNOTS")) {
+        const spline = try Spline.read(ctx.file, ctx.alloc, ctx.work, item);
+        return tessellateSplineRect(ctx, spline, spline.net.u.domain(), spline.net.v.domain(), true);
+    }
+    if (!item.isType("IFCRECTANGULARTRIMMEDSURFACE")) return unsupported;
+    const basis = ctx.file.refAt(item, 0) orelse return invalid;
+    if (basis.id == item.id) return invalid;
+    const u_start = try number(item, 1);
+    const v_start = try number(item, 2);
+    const u_end = try number(item, 3);
+    const v_end = try number(item, 4);
+    const usense = try boolFlag(item, 5);
+    const vsense = try boolFlag(item, 6);
+    if (u_start == u_end or v_start == v_end) return invalid;
+    const same_sense = usense == vsense;
+    ctx.at = basis.id;
+
+    if (basis.isType("IFCPLANE")) {
+        const u_range = try nonPeriodicRange(u_start, u_end, usense, null);
+        const v_range = try nonPeriodicRange(v_start, v_end, vsense, null);
+        const frame = try placement(ctx.file, basis, 0);
+        const base: u32 = @intCast(ctx.verts.items.len);
+        const corners = [4]V{
+            frame.transformPoint(.{ u_range[0], v_range[0], 0 }),
+            frame.transformPoint(.{ u_range[1], v_range[0], 0 }),
+            frame.transformPoint(.{ u_range[1], v_range[1], 0 }),
+            frame.transformPoint(.{ u_range[0], v_range[1], 0 }),
+        };
+        try ctx.verts.appendSlice(ctx.alloc, &corners);
+        try appendQuadOriented(ctx, base, base + 1, base + 2, base + 3, same_sense);
+        return;
+    }
+    if (basis.isType("IFCBSPLINESURFACEWITHKNOTS") or basis.isType("IFCRATIONALBSPLINESURFACEWITHKNOTS")) {
+        const spline = try Spline.read(ctx.file, ctx.alloc, ctx.work, basis);
+        const u_range = try nonPeriodicRange(u_start, u_end, usense, spline.net.u.domain());
+        const v_range = try nonPeriodicRange(v_start, v_end, vsense, spline.net.v.domain());
+        return tessellateSplineRect(ctx, spline, u_range, v_range, same_sense);
+    }
+    if (basis.isType("IFCCYLINDRICALSURFACE")) {
+        const frame = try placement(ctx.file, basis, 0);
+        const radius = try number(basis, 1);
+        if (!(radius > 0)) return invalid;
+        const angle_scale = units.resolvePlaneAngle(ctx.file).factor() orelse return invalid;
+        const u_range = try periodicAngleRange(u_start * angle_scale, u_end * angle_scale, usense);
+        const v_range = try nonPeriodicRange(v_start, v_end, vsense, null);
+        return tessellateCylinderRect(ctx, frame, radius, u_range, v_range, same_sense);
+    }
+    if (basis.isType("IFCSPHERICALSURFACE")) {
+        const frame = try placement(ctx.file, basis, 0);
+        const radius = try number(basis, 1);
+        if (!(radius > 0)) return invalid;
+        const angle_scale = units.resolvePlaneAngle(ctx.file).factor() orelse return invalid;
+        const u_range = try periodicAngleRange(u_start * angle_scale, u_end * angle_scale, usense);
+        const half_pi = std.math.pi * 0.5;
+        const v_range = try nonPeriodicRange(v_start * angle_scale, v_end * angle_scale, vsense, .{ -half_pi, half_pi });
+        return tessellateSphereRect(ctx, frame, radius, u_range, v_range, same_sense);
+    }
+    if (basis.isType("IFCTOROIDALSURFACE")) {
+        const frame = try placement(ctx.file, basis, 0);
+        const major = try number(basis, 1);
+        const minor = try number(basis, 2);
+        if (!(minor > 0 and minor < major)) return invalid;
+        const angle_scale = units.resolvePlaneAngle(ctx.file).factor() orelse return invalid;
+        const u_range = try periodicAngleRange(u_start * angle_scale, u_end * angle_scale, usense);
+        const v_range = try periodicAngleRange(v_start * angle_scale, v_end * angle_scale, vsense);
+        return tessellateTorusRect(ctx, frame, major, minor, u_range, v_range, same_sense);
+    }
+    if (basis.isType("IFCSURFACEOFLINEAREXTRUSION")) {
+        return tessellateTrimmedExtrusion(ctx, basis, u_start, v_start, u_end, v_end, usense, vsense, same_sense);
+    }
+    if (basis.isType("IFCSURFACEOFREVOLUTION")) {
+        return tessellateTrimmedRevolution(ctx, basis, u_start, v_start, u_end, v_end, usense, vsense, same_sense);
+    }
+    return unsupported;
+}
+
+/// Sample one isoparametric boundary edge of a rectangular spline patch.
+fn sampleBoundaryEdge(
+    ctx: *Context,
+    face: *Face,
+    a: UV,
+    b: UV,
+    out: *std.ArrayListUnmanaged(UV),
+    budget: usize,
+) Error!void {
+    var todo: std.ArrayListUnmanaged(UV) = .empty;
+    try todo.append(ctx.alloc, .{ 0.0, 1.0 });
+    while (todo.pop()) |range| {
+        const p0 = UV{ lerp(.{ a[0], b[0] }, range[0]), lerp(.{ a[1], b[1] }, range[0]) };
+        const p1 = UV{ lerp(.{ a[0], b[0] }, range[1]), lerp(.{ a[1], b[1] }, range[1]) };
+        const from = face.vertex(p0);
+        const to = face.vertex(p1);
+        if (range[1] - range[0] > 1e-12) {
+            if (try face.split(from, to)) |at| {
+                if (out.items.len + todo.items.len >= budget) return error.GeometryTooLarge;
+                const mid = lerp(range, at);
+                if (mid > range[0] and mid < range[1]) {
+                    try todo.append(ctx.alloc, .{ mid, range[1] });
+                    try todo.append(ctx.alloc, .{ range[0], mid });
+                    continue;
+                }
+            }
+        }
+        if (range[1] < 1.0) try out.append(ctx.alloc, p1);
+    }
+}
+
+/// Emit an exact O(N) conformal triangulation of an axis-aligned rectangle
+/// whose 4 sides have been subdivided into `bot`, `top` (increasing U) and
+/// `left`, `right` (increasing V). Every emitted triangle has strictly positive
+/// UV orientation.
+fn triangulateRectPatch(
+    face: *Face,
+    bot: []const u32,
+    top: []const u32,
+    left: []const u32,
+    right: []const u32,
+) Error!void {
+    // Pure vertical 2-rail merge when top and bottom have no interior vertices.
+    if (bot.len == 2 and top.len == 2) {
+        var i: usize = 0;
+        var j: usize = 0;
+        const v = face.vertices.items;
+        while (i + 1 < left.len or j + 1 < right.len) {
+            const advance_left = j + 1 == right.len or
+                (i + 1 < left.len and v[left[i + 1]].uv[1] <= v[right[j + 1]].uv[1]);
+            if (advance_left) {
+                // left runs up (+V) at u=u0, right at u=u1: CCW is (left[i], right[j], left[i+1]).
+                try face.add(.{ left[i], right[j], left[i + 1] });
+                i += 1;
+            } else {
+                try face.add(.{ left[i], right[j], right[j + 1] });
+                j += 1;
+            }
+        }
+        return;
+    }
+
+    // Horizontal 2-rail merge between bot and top (`p + q >= 3` triangles, so
+    // the first triangle touching the left side and the last triangle touching
+    // the right side are always distinct). Replace the first triangle with a
+    // left-side fan and the last triangle with a right-side fan.
+    const v = face.vertices.items;
+    var i: usize = 0;
+    var j: usize = 0;
+    var first = true;
+    while (i + 1 < bot.len or j + 1 < top.len) {
+        const advance_bot = j + 1 == top.len or
+            (i + 1 < bot.len and v[bot[i + 1]].uv[0] <= v[top[j + 1]].uv[0]);
+        const is_last = (if (advance_bot) i + 2 == bot.len and j + 1 == top.len else i + 1 == bot.len and j + 2 == top.len);
+        if (first) {
+            first = false;
+            const apex = if (advance_bot) bot[i + 1] else top[j + 1];
+            for (0..left.len - 1) |k| {
+                try face.add(.{ left[k], apex, left[k + 1] });
+            }
+        } else if (is_last) {
+            const apex = if (advance_bot) bot[i] else top[j];
+            for (0..right.len - 1) |k| {
+                try face.add(.{ apex, right[k], right[k + 1] });
+            }
+        } else if (advance_bot) {
+            try face.add(.{ bot[i], bot[i + 1], top[j] });
+        } else {
+            try face.add(.{ bot[i], top[j + 1], top[j] });
+        }
+        if (advance_bot) i += 1 else j += 1;
+    }
+}
+
+fn tessellateSplineRect(ctx: *Context, spline: Spline, u_range: UV, v_range: UV, same_sense: bool) Error!void {
+    var metric: UV = .{ 0, 0 };
+    for (0..25) |idx| {
+        try ctx.work.spend(spline.net.cost());
+        const s = spline.at(.{
+            lerp(u_range, ratio(idx % 5, 5) + 0.1),
+            lerp(v_range, ratio(idx / 5, 5) + 0.1),
+        });
+        metric[0] += vec.length(s.du) / 25;
+        metric[1] += vec.length(s.dv) / 25;
+    }
+    if (!(metric[0] > 0 and metric[1] > 0 and std.math.isFinite(metric[0] + metric[1]))) return invalid;
+    const extent = @max((u_range[1] - u_range[0]) * metric[0], (v_range[1] - v_range[0]) * metric[1]);
+    if (!(extent > 0 and std.math.isFinite(extent))) return invalid;
+
+    const chord = if (ctx.quality) |q| q.chord_error orelse return invalid else std.math.inf(f64);
+    var face = Face{
+        .alloc = ctx.alloc,
+        .work = ctx.work,
+        .surface = .{ .spline = spline },
+        .origin = .{ u_range[0], v_range[0] },
+        .scale = .{ metric[0] / extent, metric[1] / extent },
+        .extent = extent,
+        .chord = chord,
+        .turn = 1.01 * if (ctx.quality) |q| q.max_angle else @as(f64, std.math.pi / 16.0),
+    };
+    if (ctx.spare) |spare| face.reuse(spare);
+    defer ctx.spare = face;
+
+    const c00_uv = UV{ u_range[0], v_range[0] };
+    const c10_uv = UV{ u_range[1], v_range[0] };
+    const c11_uv = UV{ u_range[1], v_range[1] };
+    const c01_uv = UV{ u_range[0], v_range[1] };
+
+    var bot_int: std.ArrayListUnmanaged(UV) = .empty;
+    var top_int: std.ArrayListUnmanaged(UV) = .empty;
+    var left_int: std.ArrayListUnmanaged(UV) = .empty;
+    var right_int: std.ArrayListUnmanaged(UV) = .empty;
+    const side_budget = max_boundary / 4;
+    try sampleBoundaryEdge(ctx, &face, c00_uv, c10_uv, &bot_int, side_budget);
+    try sampleBoundaryEdge(ctx, &face, c01_uv, c11_uv, &top_int, side_budget);
+    try sampleBoundaryEdge(ctx, &face, c00_uv, c01_uv, &left_int, side_budget);
+    try sampleBoundaryEdge(ctx, &face, c10_uv, c11_uv, &right_int, side_budget);
+
+    const total_boundary = 4 + bot_int.items.len + top_int.items.len + left_int.items.len + right_int.items.len;
+    if (total_boundary > max_boundary) return error.GeometryTooLarge;
+
+    try face.vertices.ensureTotalCapacity(ctx.alloc, total_boundary);
+    const id00 = try face.added(face.vertex(c00_uv));
+    const id10 = try face.added(face.vertex(c10_uv));
+    const id11 = try face.added(face.vertex(c11_uv));
+    const id01 = try face.added(face.vertex(c01_uv));
+
+    const bot = try ctx.alloc.alloc(u32, bot_int.items.len + 2);
+    bot[0] = id00;
+    for (bot_int.items, 0..) |uv, k| bot[k + 1] = try face.added(face.vertex(uv));
+    bot[bot.len - 1] = id10;
+
+    const top = try ctx.alloc.alloc(u32, top_int.items.len + 2);
+    top[0] = id01;
+    for (top_int.items, 0..) |uv, k| top[k + 1] = try face.added(face.vertex(uv));
+    top[top.len - 1] = id11;
+
+    const left = try ctx.alloc.alloc(u32, left_int.items.len + 2);
+    left[0] = id00;
+    for (left_int.items, 0..) |uv, k| left[k + 1] = try face.added(face.vertex(uv));
+    left[left.len - 1] = id01;
+
+    const right = try ctx.alloc.alloc(u32, right_int.items.len + 2);
+    right[0] = id10;
+    for (right_int.items, 0..) |uv, k| right[k + 1] = try face.added(face.vertex(uv));
+    right[right.len - 1] = id11;
+
+    try triangulateRectPatch(&face, bot, top, left, right);
+    if (!try face.refine(if (ctx.display) max_display else max_added)) return error.GeometryTooLarge;
+
+    const base: u32 = @intCast(ctx.verts.items.len);
+    if (face.vertices.items.len > advanced_brep.max_samples - ctx.verts.items.len) return error.GeometryTooLarge;
+    try ctx.verts.ensureUnusedCapacity(ctx.alloc, face.vertices.items.len);
+    for (face.vertices.items) |vtx| ctx.verts.appendAssumeCapacity(vtx.point);
+
+    try ctx.tris.ensureUnusedCapacity(ctx.alloc, face.triangles.items.len);
+    for (face.triangles.items) |t| {
+        try appendTriOriented(ctx, base + t[0], base + t[1], base + t[2], same_sense);
+    }
+    if (ctx.tris.items.len == 0) return invalid;
+}
+
+fn tessellateCylinderRect(ctx: *Context, frame: mapping.Mat4, radius: f64, u_range: UV, v_range: UV, same_sense: bool) Error!void {
+    const span_u = u_range[1] - u_range[0];
+    const nu = try angularSegments(ctx, radius, span_u);
+    const full_u = @abs(span_u - std.math.tau) <= 1e-9;
+    const cols = if (full_u) nu else nu + 1;
+    const limit: usize = if (ctx.display) max_display else max_added;
+    if (cols * 2 > limit) return error.GeometryTooLarge;
+    try ctx.work.spend(16 * cols);
+
+    const base: u32 = @intCast(ctx.verts.items.len);
+    try ctx.verts.ensureUnusedCapacity(ctx.alloc, cols * 2);
+    for (0..cols) |i| {
+        const u = u_range[0] + span_u * ratio(i, nu);
+        const cx = radius * @cos(u);
+        const cy = radius * @sin(u);
+        ctx.verts.appendAssumeCapacity(frame.transformPoint(.{ cx, cy, v_range[0] }));
+        ctx.verts.appendAssumeCapacity(frame.transformPoint(.{ cx, cy, v_range[1] }));
+    }
+    try ctx.tris.ensureUnusedCapacity(ctx.alloc, nu * 2);
+    for (0..nu) |i| {
+        const next = if (full_u) (i + 1) % nu else i + 1;
+        const q00 = base + @as(u32, @intCast(2 * i));
+        const q01 = base + @as(u32, @intCast(2 * i + 1));
+        const q10 = base + @as(u32, @intCast(2 * next));
+        const q11 = base + @as(u32, @intCast(2 * next + 1));
+        try appendQuadOriented(ctx, q00, q10, q11, q01, same_sense);
+    }
+}
+
+fn tessellateSphereRect(ctx: *Context, frame: mapping.Mat4, radius: f64, u_range: UV, v_range: UV, same_sense: bool) Error!void {
+    const span_u = u_range[1] - u_range[0];
+    const span_v = v_range[1] - v_range[0];
+    const nu = try angularSegments(ctx, radius, span_u);
+    const nv = try angularSegments(ctx, radius, span_v);
+    const full_u = @abs(span_u - std.math.tau) <= 1e-9;
+    const cols = if (full_u) nu else nu + 1;
+    const limit: usize = if (ctx.display) max_display else max_added;
+    const est_verts = std.math.mul(usize, cols, nv + 1) catch return error.GeometryTooLarge;
+    if (est_verts > limit) return error.GeometryTooLarge;
+    try ctx.work.spend(16 * est_verts);
+
+    const half_pi = std.math.pi * 0.5;
+    const row_ids = try ctx.alloc.alloc([]u32, nv + 1);
+    for (0..nv + 1) |j| {
+        const v = v_range[0] + span_v * ratio(j, nv);
+        const at_south = @abs(v + half_pi) <= 1e-12;
+        const at_north = @abs(v - half_pi) <= 1e-12;
+        if (at_south or at_north) {
+            const pole_id: u32 = @intCast(ctx.verts.items.len);
+            try ctx.verts.append(ctx.alloc, frame.transformPoint(.{ 0, 0, if (at_north) radius else -radius }));
+            row_ids[j] = try ctx.alloc.alloc(u32, 1);
+            row_ids[j][0] = pole_id;
+        } else {
+            const r_lat = radius * @cos(v);
+            const z = radius * @sin(v);
+            const row = try ctx.alloc.alloc(u32, cols);
+            for (0..cols) |i| {
+                const u = u_range[0] + span_u * ratio(i, nu);
+                row[i] = @intCast(ctx.verts.items.len);
+                try ctx.verts.append(ctx.alloc, frame.transformPoint(.{ r_lat * @cos(u), r_lat * @sin(u), z }));
+            }
+            row_ids[j] = row;
+        }
+    }
+    for (0..nv) |j| {
+        const bot = row_ids[j];
+        const top = row_ids[j + 1];
+        for (0..nu) |i| {
+            const next = if (full_u) (i + 1) % nu else i + 1;
+            const q00 = if (bot.len == 1) bot[0] else bot[i];
+            const q10 = if (bot.len == 1) bot[0] else bot[next];
+            const q01 = if (top.len == 1) top[0] else top[i];
+            const q11 = if (top.len == 1) top[0] else top[next];
+            if (bot.len == 1) {
+                try appendTriOriented(ctx, q00, q11, q01, same_sense);
+            } else if (top.len == 1) {
+                try appendTriOriented(ctx, q00, q10, q01, same_sense);
+            } else {
+                try appendQuadOriented(ctx, q00, q10, q11, q01, same_sense);
+            }
+        }
+    }
+}
+
+fn tessellateTorusRect(ctx: *Context, frame: mapping.Mat4, major: f64, minor: f64, u_range: UV, v_range: UV, same_sense: bool) Error!void {
+    const span_u = u_range[1] - u_range[0];
+    const span_v = v_range[1] - v_range[0];
+    const nu = try angularSegments(ctx, major + minor, span_u);
+    const nv = try angularSegments(ctx, minor, span_v);
+    const full_u = @abs(span_u - std.math.tau) <= 1e-9;
+    const full_v = @abs(span_v - std.math.tau) <= 1e-9;
+    const cols = if (full_u) nu else nu + 1;
+    const rows = if (full_v) nv else nv + 1;
+    const limit: usize = if (ctx.display) max_display else max_added;
+    const total = std.math.mul(usize, cols, rows) catch return error.GeometryTooLarge;
+    if (total > limit) return error.GeometryTooLarge;
+    try ctx.work.spend(16 * total);
+
+    const base: u32 = @intCast(ctx.verts.items.len);
+    try ctx.verts.ensureUnusedCapacity(ctx.alloc, total);
+    for (0..rows) |j| {
+        const v = v_range[0] + span_v * ratio(j, nv);
+        const r = major + minor * @cos(v);
+        const z = minor * @sin(v);
+        for (0..cols) |i| {
+            const u = u_range[0] + span_u * ratio(i, nu);
+            ctx.verts.appendAssumeCapacity(frame.transformPoint(.{ r * @cos(u), r * @sin(u), z }));
+        }
+    }
+    try ctx.tris.ensureUnusedCapacity(ctx.alloc, nu * nv * 2);
+    for (0..nv) |j| {
+        const next_j = if (full_v) (j + 1) % nv else j + 1;
+        for (0..nu) |i| {
+            const next_i = if (full_u) (i + 1) % nu else i + 1;
+            const q00 = base + @as(u32, @intCast(j * cols + i));
+            const q10 = base + @as(u32, @intCast(j * cols + next_i));
+            const q01 = base + @as(u32, @intCast(next_j * cols + i));
+            const q11 = base + @as(u32, @intCast(next_j * cols + next_i));
+            try appendQuadOriented(ctx, q00, q10, q11, q01, same_sense);
+        }
+    }
+}
+
+fn readProfileDirection(file: *const IfcFile, owner: Entity, index: usize) Error!V {
+    const dir_ent = file.refAt(owner, index) orelse return invalid;
+    if (!dir_ent.isType("IFCDIRECTION")) return invalid;
+    const ratios = dir_ent.listAt(0) orelse return invalid;
+    if (ratios.len != 2 and ratios.len != 3) return invalid;
+    var v: V = .{ 0, 0, 0 };
+    for (ratios, 0..) |r, i| {
+        const c = r.value.asReal() orelse return invalid;
+        if (!std.math.isFinite(c)) return invalid;
+        v[i] = c;
+    }
+    return vec.normalize(v) orelse invalid;
+}
+
+/// Sample a profile curve over parameter interval `[t1, t2]` with sense `sense`.
+fn sampleTrimmedProfileCurve(ctx: *Context, curve: Entity, t1: f64, t2: f64, sense: bool) Error![]V {
+    const limit: usize = if (ctx.display) max_display else max_added;
+    if (curve.isType("IFCLINE")) {
+        const range = try nonPeriodicRange(t1, t2, sense, null);
+        const origin = try mapping.curvePoint(ctx.file, curve.valueAt(0) orelse return invalid);
+        const vec_ent = ctx.file.refAt(curve, 1) orelse return invalid;
+        if (!vec_ent.isType("IFCVECTOR")) return invalid;
+        const mag = try number(vec_ent, 1);
+        if (!(mag > 0)) return invalid;
+        const dir = try readProfileDirection(ctx.file, vec_ent, 0);
+        const step = vec.scale(dir, mag);
+        const pts = try ctx.alloc.alloc(V, 2);
+        pts[0] = vec.add(origin, vec.scale(step, range[0]));
+        pts[1] = vec.add(origin, vec.scale(step, range[1]));
+        return pts;
+    }
+    if (curve.isType("IFCPOLYLINE")) {
+        const refs = curve.listAt(0) orelse return invalid;
+        if (refs.len < 2) return invalid;
+        if (refs.len > limit) return error.GeometryTooLarge;
+        const max_u: f64 = @floatFromInt(refs.len - 1);
+        const range = try nonPeriodicRange(t1, t2, sense, .{ 0.0, max_u });
+        const raw = try ctx.alloc.alloc(V, refs.len);
+        for (refs, raw) |ref, *p| p.* = try mapping.curvePoint(ctx.file, ref.value);
+        const evalPoly = struct {
+            fn at(pts: []const V, u: f64) V {
+                const max_idx = pts.len - 1;
+                const clamped = std.math.clamp(u, 0.0, @as(f64, @floatFromInt(max_idx)));
+                const seg: usize = @min(max_idx - 1, @as(usize, @intFromFloat(@floor(clamped))));
+                const frac = clamped - @as(f64, @floatFromInt(seg));
+                return vec.add(pts[seg], vec.scale(vec.sub(pts[seg + 1], pts[seg]), frac));
+            }
+        }.at;
+        var out: std.ArrayListUnmanaged(V) = .empty;
+        try out.append(ctx.alloc, evalPoly(raw, range[0]));
+        const first_int: usize = @intFromFloat(@floor(range[0]) + 1.0);
+        const last_int: usize = @min(refs.len - 1, @as(usize, @intFromFloat(@ceil(range[1]) - 1.0)));
+        if (first_int <= last_int) {
+            for (first_int..last_int + 1) |k| {
+                const kf: f64 = @floatFromInt(k);
+                if (kf > range[0] + 1e-12 and kf < range[1] - 1e-12) {
+                    try out.append(ctx.alloc, raw[k]);
+                }
+            }
+        }
+        try out.append(ctx.alloc, evalPoly(raw, range[1]));
+        if (out.items.len < 2) return invalid;
+        return out.items;
+    }
+    if (curve.isType("IFCCIRCLE")) {
+        const pos = ctx.file.refAt(curve, 0) orelse return invalid;
+        const frame = mapping.strictAxisPlacementTransform(ctx.file, pos.id) orelse return invalid;
+        const radius = try number(curve, 1);
+        if (!(radius > 0)) return invalid;
+        const angle_scale = units.resolvePlaneAngle(ctx.file).factor() orelse return invalid;
+        const range = try periodicAngleRange(t1 * angle_scale, t2 * angle_scale, sense);
+        const span = range[1] - range[0];
+        const n = try angularSegments(ctx, radius, span);
+        if (n + 1 > limit) return error.GeometryTooLarge;
+        const pts = try ctx.alloc.alloc(V, n + 1);
+        for (0..n + 1) |i| {
+            const a = range[0] + span * ratio(i, n);
+            pts[i] = frame.transformPoint(.{ radius * @cos(a), radius * @sin(a), 0 });
+        }
+        return pts;
+    }
+    if (curve.isType("IFCBSPLINECURVEWITHKNOTS") or curve.isType("IFCRATIONALBSPLINECURVEWITHKNOTS")) {
+        const c = try nurbs.Curve.read(ctx.file, ctx.alloc, curve);
+        const range = try nonPeriodicRange(t1, t2, sense, c.basis.domain());
+        const chord = if (ctx.quality) |q| q.chord_error orelse return invalid else 1e-3;
+        const max_angle = if (ctx.quality) |q| q.max_angle else std.math.pi / 16.0;
+        const div_limit = nurbs.Curve.Limit{
+            .turn = max_angle,
+            .sagitta = chord,
+            .count = @min(limit, max_boundary),
+        };
+        var params: std.ArrayListUnmanaged(f64) = .empty;
+        try params.append(ctx.alloc, range[0]);
+        var spans = c.basis.spans();
+        while (spans.next()) |sp| {
+            const lo = @max(sp[0], range[0]);
+            const hi = @min(sp[1], range[1]);
+            if (!(hi > lo)) continue;
+            if (lo > range[0]) try nurbs.Curve.put(ctx.alloc, &params, lo, div_limit);
+            if (!c.constantSpan(c.basis.find((lo + hi) * 0.5))) {
+                try c.divide(ctx.alloc, ctx.work, &params, lo, hi, div_limit);
+            }
+        }
+        try params.append(ctx.alloc, range[1]);
+        const pts = try ctx.alloc.alloc(V, params.items.len);
+        for (params.items, pts) |u, *p| p.* = c.at(u).point;
+        return pts;
+    }
+    return unsupported;
+}
+
+fn tessellateTrimmedExtrusion(ctx: *Context, basis: Entity, u_start: f64, v_start: f64, u_end: f64, v_end: f64, usense: bool, vsense: bool, same_sense: bool) Error!void {
+    const profile = ctx.file.refAt(basis, 0) orelse return invalid;
+    if (!profile.isType("IFCARBITRARYOPENPROFILEDEF")) return unsupported;
+    const curve = ctx.file.refAt(profile, 2) orelse return invalid;
+    const direction = mapping.strictPlacementDirection(ctx.file, basis, 2, 3, @splat(0)) orelse return invalid;
+    const depth = try number(basis, 3);
+    if (!(depth > 0) or basis.refIdAt(2) == null) return invalid;
+    const frame = if ((basis.valueAt(1) orelse return invalid) == .omitted) mapping.Mat4.identity() else try placement(ctx.file, basis, 1);
+    const v_range = try nonPeriodicRange(v_start, v_end, vsense, null);
+
+    if (curve.isType("IFCBSPLINECURVEWITHKNOTS") or curve.isType("IFCRATIONALBSPLINECURVEWITHKNOTS")) {
+        const spline = try Spline.read(ctx.file, ctx.alloc, ctx.work, basis);
+        const u_range = try nonPeriodicRange(u_start, u_end, usense, spline.net.u.domain());
+        return tessellateSplineRect(ctx, spline, u_range, v_range, same_sense);
+    }
+
+    const pts = try sampleTrimmedProfileCurve(ctx, curve, u_start, u_end, usense);
+    const axis_vec = vec.scale(direction, depth);
+    const off0 = vec.scale(axis_vec, v_range[0]);
+    const off1 = vec.scale(axis_vec, v_range[1]);
+    const base: u32 = @intCast(ctx.verts.items.len);
+    const limit: usize = if (ctx.display) max_display else max_added;
+    if (pts.len * 2 > limit) return error.GeometryTooLarge;
+    try ctx.verts.ensureUnusedCapacity(ctx.alloc, pts.len * 2);
+    for (pts) |p| {
+        ctx.verts.appendAssumeCapacity(frame.transformPoint(vec.add(p, off0)));
+        ctx.verts.appendAssumeCapacity(frame.transformPoint(vec.add(p, off1)));
+    }
+    try ctx.tris.ensureUnusedCapacity(ctx.alloc, (pts.len - 1) * 2);
+    for (0..pts.len - 1) |i| {
+        const q00 = base + @as(u32, @intCast(2 * i));
+        const q01 = base + @as(u32, @intCast(2 * i + 1));
+        const q10 = base + @as(u32, @intCast(2 * (i + 1)));
+        const q11 = base + @as(u32, @intCast(2 * (i + 1) + 1));
+        try appendQuadOriented(ctx, q00, q10, q11, q01, same_sense);
+    }
+}
+
+fn rotateAroundAxis(radial: V, axis_dir: V, angle: f64) V {
+    const c = @cos(angle);
+    const s = @sin(angle);
+    const perp = vec.cross(axis_dir, radial);
+    return vec.add(vec.scale(radial, c), vec.scale(perp, s));
+}
+
+fn tessellateTrimmedRevolution(ctx: *Context, basis: Entity, u_start: f64, v_start: f64, u_end: f64, v_end: f64, usense: bool, vsense: bool, same_sense: bool) Error!void {
+    const profile = ctx.file.refAt(basis, 0) orelse return invalid;
+    if (!profile.isType("IFCARBITRARYOPENPROFILEDEF")) return unsupported;
+    const curve = ctx.file.refAt(profile, 2) orelse return invalid;
+    const frame = if ((basis.valueAt(1) orelse return invalid) == .omitted) mapping.Mat4.identity() else try placement(ctx.file, basis, 1);
+    const axis_ent = ctx.file.refAt(basis, 2) orelse return invalid;
+    if (!axis_ent.isType("IFCAXIS1PLACEMENT")) return invalid;
+    const axis_origin = try mapping.curvePoint(ctx.file, axis_ent.valueAt(0) orelse return invalid);
+    const axis_dir = mapping.strictPlacementDirection(ctx.file, axis_ent, 1, 3, .{ 0, 0, 1 }) orelse return invalid;
+
+    const angle_scale = units.resolvePlaneAngle(ctx.file).factor() orelse return invalid;
+    const u_range = try periodicAngleRange(u_start * angle_scale, u_end * angle_scale, usense);
+    const pts = try sampleTrimmedProfileCurve(ctx, curve, v_start, v_end, vsense);
+
+    var max_radius: f64 = 0;
+    const centers = try ctx.alloc.alloc(V, pts.len);
+    const radials = try ctx.alloc.alloc(V, pts.len);
+    for (pts, centers, radials) |p, *center, *radial| {
+        const rel = vec.sub(p, axis_origin);
+        center.* = vec.add(axis_origin, vec.scale(axis_dir, vec.dot(rel, axis_dir)));
+        radial.* = vec.sub(p, center.*);
+        max_radius = @max(max_radius, vec.length(radial.*));
+    }
+    if (!(max_radius > 0 and std.math.isFinite(max_radius))) return invalid;
+
+    const span_u = u_range[1] - u_range[0];
+    const nu = try angularSegments(ctx, max_radius, span_u);
+    const full_u = @abs(span_u - std.math.tau) <= 1e-9;
+    const cols = if (full_u) nu else nu + 1;
+    const limit: usize = if (ctx.display) max_display else max_added;
+    const est_verts = std.math.mul(usize, cols, pts.len) catch return error.GeometryTooLarge;
+    if (est_verts > limit) return error.GeometryTooLarge;
+    try ctx.work.spend(16 * est_verts);
+
+    const row_ids = try ctx.alloc.alloc([]u32, pts.len);
+    for (pts, centers, radials, 0..) |_, center, radial, j| {
+        const r = vec.length(radial);
+        if (r <= 1e-12 * max_radius) {
+            const pole_id: u32 = @intCast(ctx.verts.items.len);
+            try ctx.verts.append(ctx.alloc, frame.transformPoint(center));
+            row_ids[j] = try ctx.alloc.alloc(u32, 1);
+            row_ids[j][0] = pole_id;
+        } else {
+            const row = try ctx.alloc.alloc(u32, cols);
+            for (0..cols) |i| {
+                const angle = u_range[0] + span_u * ratio(i, nu);
+                row[i] = @intCast(ctx.verts.items.len);
+                try ctx.verts.append(ctx.alloc, frame.transformPoint(vec.add(center, rotateAroundAxis(radial, axis_dir, angle))));
+            }
+            row_ids[j] = row;
+        }
+    }
+    for (0..pts.len - 1) |j| {
+        const bot = row_ids[j];
+        const top = row_ids[j + 1];
+        for (0..nu) |i| {
+            const next = if (full_u) (i + 1) % nu else i + 1;
+            const q00 = if (bot.len == 1) bot[0] else bot[i];
+            const q10 = if (bot.len == 1) bot[0] else bot[next];
+            const q01 = if (top.len == 1) top[0] else top[i];
+            const q11 = if (top.len == 1) top[0] else top[next];
+            if (bot.len == 1 and top.len == 1) continue;
+            if (bot.len == 1) {
+                try appendTriOriented(ctx, q00, q11, q01, same_sense);
+            } else if (top.len == 1) {
+                try appendTriOriented(ctx, q00, q10, q01, same_sense);
+            } else {
+                try appendQuadOriented(ctx, q00, q10, q11, q01, same_sense);
+            }
+        }
+    }
+}
 
 test "a doubly curved face with a hole follows its surface and keeps its boundary" {
     const fixture = @import("../testing/step_fixture.zig");

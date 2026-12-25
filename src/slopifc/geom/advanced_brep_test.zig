@@ -1655,3 +1655,165 @@ test "closed ruled 3x1 B-spline face matches 6-face volume and scales linearly (
         if (chord == 5e-4) try testing.expect(one_tris >= 1500);
     }
 }
+
+test "standalone B-spline and rectangular trimmed surfaces (#295)" {
+    const trimmed = @import("trimmed_surface.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Writer{ .a = a };
+
+    // 4x4 m bicubic Bezier dome: middle 4 control points at z = 3.0 -> exact crown z = 3 * 3/4 * 3/4 = 1.6875 m.
+    var net: [4][4]u64 = undefined;
+    var row_strs: [4][]const u8 = undefined;
+    for (0..4) |i| {
+        for (0..4) |j| {
+            const z: f64 = if (i > 0 and i < 3 and j > 0 and j < 3) 3.0 else 0.0;
+            net[i][j] = try w.point(.{ 4.0 * @as(f64, @floatFromInt(i)) / 3.0, 4.0 * @as(f64, @floatFromInt(j)) / 3.0, z });
+        }
+        row_strs[i] = try w.refs(&net[i]);
+    }
+    const dome = try w.put(
+        "IFCBSPLINESURFACEWITHKNOTS(3,3,({s},{s},{s},{s}),.UNSPECIFIED.,.F.,.F.,.F.,(4,4),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+        .{ row_strs[0], row_strs[1], row_strs[2], row_strs[3] },
+    );
+    const rational_dome = try w.put(
+        "IFCRATIONALBSPLINESURFACEWITHKNOTS(3,3,({s},{s},{s},{s}),.UNSPECIFIED.,.F.,.F.,.F.,(4,4),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.,((1.,1.,1.,1.),(1.,2.,2.,1.),(1.,2.,2.,1.),(1.,1.,1.,1.)))",
+        .{ row_strs[0], row_strs[1], row_strs[2], row_strs[3] },
+    );
+    const quarter_dome = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},0.5,0.5,1.,1.,.T.,.T.)", .{dome});
+    const flipped_quarter = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},1.,0.5,0.5,1.,.F.,.T.)", .{dome});
+    const flat_plane = try w.plane(up, ahead, @splat(0));
+    const rect_plane = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},0.,0.,4.,4.,.T.,.T.)", .{flat_plane});
+
+    // Elementary & swept surfaces under IfcRectangularTrimmedSurface.
+    const origin_frame = try w.frame(@splat(0), up, ahead);
+    const cyl = try w.put("IFCCYLINDRICALSURFACE(#{d},2.)", .{origin_frame});
+    const cyl_quarter = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},0.,0.,{e},3.,.T.,.T.)", .{ cyl, std.math.pi * 0.5 });
+    const cyl_wrap = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},{e},0.,{e},3.,.T.,.T.)", .{ cyl, 1.5 * std.math.pi, 0.5 * std.math.pi });
+    const cyl_comp = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},0.,0.,{e},3.,.F.,.T.)", .{ cyl, std.math.pi * 0.5 });
+    const sph = try w.put("IFCSPHERICALSURFACE(#{d},2.)", .{origin_frame});
+    const sph_hemi = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},0.,0.,{e},{e},.T.,.T.)", .{ sph, std.math.tau, std.math.pi * 0.5 });
+    const tor = try w.put("IFCTOROIDALSURFACE(#{d},3.,1.)", .{origin_frame});
+    const tor_patch = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},0.,0.,{e},{e},.T.,.T.)", .{ tor, std.math.pi * 0.5, std.math.pi });
+
+    const p0 = try w.point(.{ 1, 0, 0 });
+    const p1 = try w.point(.{ 1, 0, 2 });
+    const gen_pl = try w.put("IFCPOLYLINE((#{d},#{d}))", .{ p0, p1 });
+    const gen_prof = try w.put("IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#{d})", .{gen_pl});
+    const dir_y = try w.put("IFCDIRECTION((0.,1.,0.))", .{});
+    const ext_surf = try w.put("IFCSURFACEOFLINEAREXTRUSION(#{d},$,#{d},4.)", .{ gen_prof, dir_y });
+    const ext_trim = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},0.,0.,1.,0.5,.T.,.T.)", .{ext_surf});
+    const axis_z = try w.put("IFCAXIS1PLACEMENT(#{d},#{d})", .{ try w.point(.{ 0, 0, 0 }), try w.put("IFCDIRECTION((0.,0.,1.))", .{}) });
+    const rev_surf = try w.put("IFCSURFACEOFREVOLUTION(#{d},$,#{d})", .{ gen_prof, axis_z });
+    const rev_trim = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},0.,0.,{e},1.,.T.,.T.)", .{ rev_surf, std.math.pi });
+
+    // Invalid trims & unsupported basis surface.
+    const bad_zero = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},0.5,0.5,0.5,1.,.T.,.T.)", .{dome});
+    const bad_sense = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},0.5,0.5,1.,1.,.F.,.T.)", .{dome});
+    const bad_domain = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},-0.1,0.5,1.,1.,.T.,.T.)", .{dome});
+    const bad_sph_v = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},0.,0.,1.,2.0,.T.,.T.)", .{sph});
+    const bad_cyl_span = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},0.,0.,7.0,1.,.T.,.T.)", .{cyl});
+    const cone = try w.put("IFCCONICALSURFACE(#{d},1.,0.5)", .{origin_frame});
+    const unsup_trim = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},0.,0.,1.,1.,.T.,.T.)", .{cone});
+
+    var file = try w.parse();
+    defer file.deinit();
+
+    const q_fine = Quality{ .chord_error = 5e-4, .max_angle = 0.35, .max_segments = 4096 };
+    const q_coarse = Quality{ .chord_error = 2e-2, .max_angle = 0.5, .max_segments = 4096 };
+
+    const meshArea = struct {
+        fn area(m: @import("taxonomy.zig").Faceted) f64 {
+            var sum: f64 = 0;
+            for (m.tris) |t| {
+                const pa = m.verts[t[0]];
+                sum += 0.5 * vec.length(vec.cross(vec.sub(m.verts[t[1]], pa), vec.sub(m.verts[t[2]], pa)));
+            }
+            return sum;
+        }
+        fn maxZ(m: @import("taxonomy.zig").Faceted) f64 {
+            var z: f64 = -std.math.inf(f64);
+            for (m.verts) |p| z = @max(z, p[2]);
+            return z;
+        }
+    };
+
+    // 1. Whole dome & quarter dome crown height = 1.6875 m; quality sensitivity.
+    var work: Work = .{};
+    var culprit: ?u64 = null;
+    const dome_fine = try trimmed.collectStandalone(&file, a, file.byId(dome).?, .identity(), q_fine, &work, &culprit, true);
+    try testing.expectEqual(@as(?u64, null), culprit);
+    try testing.expectApproxEqAbs(@as(f64, 1.6875), meshArea.maxZ(dome_fine), 1e-3);
+
+    const dome_coarse = try trimmed.collectStandalone(&file, a, file.byId(dome).?, .identity(), q_coarse, &work, &culprit, true);
+    try testing.expect(dome_fine.tris.len > dome_coarse.tris.len);
+
+    // 2. Rational dome (higher interior weight pulls crown above 1.6875 m).
+    const rat_mesh = try trimmed.collectStandalone(&file, a, file.byId(rational_dome).?, .identity(), q_fine, &work, &culprit, true);
+    try testing.expect(meshArea.maxZ(rat_mesh) > 2.0);
+
+    // 3. Quarter dome & flipped sense.
+    const q_mesh = try trimmed.collectStandalone(&file, a, file.byId(quarter_dome).?, .identity(), q_fine, &work, &culprit, true);
+    try testing.expectApproxEqAbs(@as(f64, 1.6875), meshArea.maxZ(q_mesh), 1e-3);
+    for (q_mesh.verts) |p| {
+        try testing.expect(p[0] >= 2.0 - 1e-6 and p[1] >= 2.0 - 1e-6);
+    }
+    const flip_mesh = try trimmed.collectStandalone(&file, a, file.byId(flipped_quarter).?, .identity(), q_fine, &work, &culprit, true);
+    var sum_nz_pos: f64 = 0;
+    for (q_mesh.tris) |t| sum_nz_pos += vec.cross(vec.sub(q_mesh.verts[t[1]], q_mesh.verts[t[0]]), vec.sub(q_mesh.verts[t[2]], q_mesh.verts[t[0]]))[2];
+    var sum_nz_neg: f64 = 0;
+    for (flip_mesh.tris) |t| sum_nz_neg += vec.cross(vec.sub(flip_mesh.verts[t[1]], flip_mesh.verts[t[0]]), vec.sub(flip_mesh.verts[t[2]], flip_mesh.verts[t[0]]))[2];
+    try testing.expect(sum_nz_pos > 0 and sum_nz_neg < 0);
+
+    // 4. Planar rectangle: exact 2 triangles, area 16.
+    const plane_mesh = try trimmed.collectStandalone(&file, a, file.byId(rect_plane).?, .identity(), q_fine, &work, &culprit, true);
+    try testing.expectEqual(@as(usize, 2), plane_mesh.tris.len);
+    try testing.expectApproxEqAbs(@as(f64, 16.0), meshArea.area(plane_mesh), 1e-9);
+
+    // 5. Elementary & swept rectangular trims.
+    const cyl_q_mesh = try trimmed.collectStandalone(&file, a, file.byId(cyl_quarter).?, .identity(), q_fine, &work, &culprit, true);
+    try testing.expectApproxEqRel(@as(f64, 2.0 * (std.math.pi * 0.5) * 3.0), meshArea.area(cyl_q_mesh), 2e-3);
+
+    const cyl_w_mesh = try trimmed.collectStandalone(&file, a, file.byId(cyl_wrap).?, .identity(), q_fine, &work, &culprit, true);
+    try testing.expectApproxEqRel(@as(f64, 2.0 * std.math.pi * 3.0), meshArea.area(cyl_w_mesh), 2e-3);
+
+    const cyl_c_mesh = try trimmed.collectStandalone(&file, a, file.byId(cyl_comp).?, .identity(), q_fine, &work, &culprit, true);
+    try testing.expectApproxEqRel(@as(f64, 2.0 * (1.5 * std.math.pi) * 3.0), meshArea.area(cyl_c_mesh), 2e-3);
+
+    const sph_mesh = try trimmed.collectStandalone(&file, a, file.byId(sph_hemi).?, .identity(), q_fine, &work, &culprit, true);
+    try testing.expectApproxEqRel(@as(f64, 2.0 * std.math.pi * 4.0), meshArea.area(sph_mesh), 5e-3);
+
+    const tor_mesh = try trimmed.collectStandalone(&file, a, file.byId(tor_patch).?, .identity(), q_fine, &work, &culprit, true);
+    try testing.expectApproxEqRel(@as(f64, 0.25 * 0.5 * 4.0 * std.math.pi * std.math.pi * 3.0 * 1.0), meshArea.area(tor_mesh), 1e-2);
+
+    const ext_mesh = try trimmed.collectStandalone(&file, a, file.byId(ext_trim).?, .identity(), q_fine, &work, &culprit, true);
+    try testing.expectApproxEqAbs(@as(f64, 4.0), meshArea.area(ext_mesh), 1e-9);
+
+    const rev_mesh = try trimmed.collectStandalone(&file, a, file.byId(rev_trim).?, .identity(), q_fine, &work, &culprit, true);
+    try testing.expectApproxEqRel(@as(f64, 2.0 * std.math.pi), meshArea.area(rev_mesh), 5e-3);
+
+    // 6. Invalid trims fail closed with MalformedGeometry; unsupported basis fails with UnsupportedEntity.
+    for ([_]u64{ bad_zero, bad_sense, bad_domain, bad_sph_v, bad_cyl_span }) |bad_id| {
+        try testing.expectError(error.MalformedGeometry, trimmed.collectStandalone(&file, a, file.byId(bad_id).?, .identity(), q_fine, &work, &culprit, true));
+    }
+    culprit = null;
+    try testing.expectError(error.UnsupportedEntity, trimmed.collectStandalone(&file, a, file.byId(unsup_trim).?, .identity(), q_fine, &work, &culprit, true));
+    try testing.expectEqual(@as(?u64, cone), culprit);
+
+    // 7. Display coarsening with resource_limit culprit when work budget is tight.
+    var ample: Work = .{};
+    var ample_culprit: ?u64 = null;
+    const exact_dome = try trimmed.collectStandalone(&file, a, file.byId(dome).?, .identity(), q_fine, &ample, &ample_culprit, true);
+    try testing.expectEqual(@as(?u64, null), ample_culprit);
+    const scarce = ((1 << 29) - ample.remaining) / 2;
+    var coarse_work = Work{ .remaining = scarce };
+    var reduced: ?u64 = null;
+    try testing.expectError(error.GeometryTooLarge, trimmed.collectStandalone(&file, a, file.byId(dome).?, .identity(), q_fine, &coarse_work, &reduced, false));
+    coarse_work = Work{ .remaining = scarce };
+    reduced = null;
+    const coarsened = try trimmed.collectStandalone(&file, a, file.byId(dome).?, .identity(), q_fine, &coarse_work, &reduced, true);
+    try testing.expectEqual(@as(?u64, dome), reduced);
+    try testing.expect(coarsened.tris.len < exact_dome.tris.len);
+    try testing.expectApproxEqAbs(@as(f64, 1.6875), meshArea.maxZ(coarsened), 1e-2);
+}

@@ -1,0 +1,645 @@
+"""Regression tests for Wave 5 PR U (#295, #283)."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+import slopifc
+from slopifc import CurveQuality, Enumeration as E, GeometryOptions, Ref, TypedValue as T
+
+
+def test_standalone_bspline_and_rectangular_trimmed_surfaces_295(tmp_path):
+    """Exact reproducer from #295 plus rational B-spline, elementary/swept trims,
+    invalid trims, unsupported basis surfaces, and CurveQuality sensitivity."""
+    model = slopifc.create("IFC4X3_ADD2")
+    body = Ref(model.bootstrap("P").created_ids.bootstrap.body_context)
+    tx = model.transaction().begin()
+    new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+
+    # 4 x 4 m bicubic Bezier dome, middle 4 control points at z = 3.0 -> crown = 1.6875 m.
+    up = lambda i, j: 3.0 if 0 < i < 3 and 0 < j < 3 else 0.0
+    net = [
+        [new("IfcCartesianPoint", [4.0 * i / 3.0, 4.0 * j / 3.0, up(i, j)]) for j in range(4)]
+        for i in range(4)
+    ]
+    dome = new(
+        "IfcBSplineSurfaceWithKnots",
+        3,
+        3,
+        net,
+        E("UNSPECIFIED"),
+        False,
+        False,
+        False,
+        [4, 4],
+        [4, 4],
+        [0.0, 1.0],
+        [0.0, 1.0],
+        E("UNSPECIFIED"),
+    )
+    rat_dome = new(
+        "IfcRationalBSplineSurfaceWithKnots",
+        3,
+        3,
+        net,
+        E("UNSPECIFIED"),
+        False,
+        False,
+        False,
+        [4, 4],
+        [4, 4],
+        [0.0, 1.0],
+        [0.0, 1.0],
+        E("UNSPECIFIED"),
+        [
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, 2.0, 2.0, 1.0],
+            [1.0, 2.0, 2.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ],
+    )
+    origin_axis = new(
+        "IfcAxis2Placement3D", new("IfcCartesianPoint", [0.0, 0.0, 0.0]), None, None
+    )
+    flat = new("IfcPlane", origin_axis)
+    cyl = new("IfcCylindricalSurface", origin_axis, 2.0)
+    sph = new("IfcSphericalSurface", origin_axis, 2.0)
+    tor = new("IfcToroidalSurface", origin_axis, 3.0, 1.0)
+    prof_pl = new(
+        "IfcPolyline",
+        [
+            new("IfcCartesianPoint", [1.0, 0.0, 0.0]),
+            new("IfcCartesianPoint", [1.0, 0.0, 2.0]),
+        ],
+    )
+    prof = new("IfcArbitraryOpenProfileDef", E("CURVE"), None, prof_pl)
+    ext_surf = new(
+        "IfcSurfaceOfLinearExtrusion",
+        prof,
+        None,
+        new("IfcDirection", [0.0, 1.0, 0.0]),
+        4.0,
+    )
+    rev_surf = new(
+        "IfcSurfaceOfRevolution",
+        prof,
+        None,
+        new(
+            "IfcAxis1Placement",
+            new("IfcCartesianPoint", [0.0, 0.0, 0.0]),
+            new("IfcDirection", [0.0, 0.0, 1.0]),
+        ),
+    )
+    unsupported_basis = new(
+        "IfcCurveBoundedPlane",
+        flat,
+        new(
+            "IfcPolyline",
+            [
+                new("IfcCartesianPoint", [0.0, 0.0]),
+                new("IfcCartesianPoint", [1.0, 0.0]),
+                new("IfcCartesianPoint", [1.0, 1.0]),
+                new("IfcCartesianPoint", [0.0, 0.0]),
+            ],
+        ),
+        [],
+    )
+
+    cases = {
+        "whole_dome": dome,
+        "rational_dome": rat_dome,
+        "quarter_dome": new("IfcRectangularTrimmedSurface", dome, 0.5, 0.5, 1.0, 1.0, True, True),
+        "plane_rect": new("IfcRectangularTrimmedSurface", flat, 0.0, 0.0, 4.0, 4.0, True, True),
+        "cyl_quarter": new(
+            "IfcRectangularTrimmedSurface", cyl, 0.0, 0.0, math.pi / 2, 3.0, True, True
+        ),
+        "cyl_seam_wrap": new(
+            "IfcRectangularTrimmedSurface", cyl, 1.5 * math.pi, 0.0, 0.5 * math.pi, 3.0, True, True
+        ),
+        "sph_hemi": new(
+            "IfcRectangularTrimmedSurface", sph, 0.0, 0.0, 2 * math.pi, math.pi / 2, True, True
+        ),
+        "tor_patch": new(
+            "IfcRectangularTrimmedSurface", tor, 0.0, 0.0, math.pi / 2, math.pi, True, True
+        ),
+        "ext_trim": new("IfcRectangularTrimmedSurface", ext_surf, 0.0, 0.0, 1.0, 0.5, True, True),
+        "rev_trim": new(
+            "IfcRectangularTrimmedSurface", rev_surf, 0.0, 0.0, math.pi, 1.0, True, True
+        ),
+        "invalid_out_of_domain": new(
+            "IfcRectangularTrimmedSurface", dome, -0.1, 0.5, 1.0, 1.0, True, True
+        ),
+        "invalid_inverted_sense": new(
+            "IfcRectangularTrimmedSurface", dome, 0.5, 0.5, 1.0, 1.0, False, True
+        ),
+        "invalid_zero_area": new(
+            "IfcRectangularTrimmedSurface", flat, 1.0, 0.0, 1.0, 4.0, True, True
+        ),
+        "unsupported_basis": new(
+            "IfcRectangularTrimmedSurface", unsupported_basis, 0.0, 0.0, 1.0, 1.0, True, True
+        ),
+    }
+
+    for i, (name, item) in enumerate(cases.items()):
+        shape = new(
+            "IfcProductDefinitionShape",
+            None,
+            None,
+            [new("IfcShapeRepresentation", body, "Body", "Surface3D", [item])],
+        )
+        new(
+            "IfcPlate",
+            slopifc.generate_global_id(bytes([i + 1] * 16)),
+            None,
+            name,
+            None,
+            None,
+            None,
+            shape,
+            None,
+            None,
+        )
+
+    tx.publish()
+    path = tmp_path / "surfaces295.ifc"
+    model.save(str(path))
+    model.close()
+
+    with slopifc.open(str(path)) as f:
+        g = f.prepare_geometry(
+            GeometryOptions(diagnostics="best_effort", diagnostic_capacity=99)
+        )
+        row = {int(g.entities.express_ids[int(r)]): i for i, r in enumerate(g.instances.entity_indices)}
+        by_name = {p.Name: p for p in f.by_type("IfcPlate")}
+
+        def tri_area(mesh) -> float:
+            v = np.asarray(mesh.vertices, float)
+            t = np.asarray(mesh.triangles, int)
+            e1 = v[t[:, 1]] - v[t[:, 0]]
+            e2 = v[t[:, 2]] - v[t[:, 0]]
+            return float(0.5 * np.linalg.norm(np.cross(e1, e2), axis=1).sum())
+
+        # Issue #295 exact cases.
+        for name in ("whole_dome", "quarter_dome"):
+            plate = by_name[name]
+            assert plate.id in row
+            recs = [r for r in g.report["records"] if int(r["product_id"]) == plate.id]
+            assert recs == []
+            mesh = g.instance_mesh(row[plate.id])
+            verts = np.asarray(mesh.vertices, float)
+            assert verts[:, 2].max() == pytest.approx(1.6875, abs=0.005)
+            assert round(float(verts[:, 2].max()), 2) == 1.69
+
+        rat_mesh = g.instance_mesh(row[by_name["rational_dome"].id])
+        assert np.asarray(rat_mesh.vertices, float)[:, 2].max() > 2.0
+
+        plane_mesh = g.instance_mesh(row[by_name["plane_rect"].id])
+        assert len(plane_mesh.triangles) == 2
+        assert tri_area(plane_mesh) == pytest.approx(16.0, abs=1e-5)
+
+        # Elementary & swept trimmed surfaces.
+        assert tri_area(g.instance_mesh(row[by_name["cyl_quarter"].id])) == pytest.approx(
+            2.0 * (math.pi / 2) * 3.0, rel=5e-3
+        )
+        assert tri_area(g.instance_mesh(row[by_name["cyl_seam_wrap"].id])) == pytest.approx(
+            2.0 * math.pi * 3.0, rel=5e-3
+        )
+        assert tri_area(g.instance_mesh(row[by_name["sph_hemi"].id])) == pytest.approx(
+            2.0 * math.pi * 4.0, rel=1e-2
+        )
+        assert tri_area(g.instance_mesh(row[by_name["tor_patch"].id])) == pytest.approx(
+            0.25 * 0.5 * 4.0 * math.pi * math.pi * 3.0, rel=1e-2
+        )
+        assert tri_area(g.instance_mesh(row[by_name["ext_trim"].id])) == pytest.approx(
+            4.0, abs=1e-5
+        )
+        assert tri_area(g.instance_mesh(row[by_name["rev_trim"].id])) == pytest.approx(
+            2.0 * math.pi, rel=1e-2
+        )
+
+        # Invalid trims fail closed with invalid_geometry.
+        for bad in ("invalid_out_of_domain", "invalid_inverted_sense", "invalid_zero_area"):
+            plate = by_name[bad]
+            assert plate.id not in row
+            recs = [r for r in g.report["records"] if int(r["product_id"]) == plate.id]
+            assert any(r["reason"] == "invalid_geometry" for r in recs)
+
+        # Unsupported basis surface fails closed with unsupported_item.
+        unsup = by_name["unsupported_basis"]
+        assert unsup.id not in row
+        recs = [r for r in g.report["records"] if int(r["product_id"]) == unsup.id]
+        assert any(r["reason"] == "unsupported_item" for r in recs)
+
+        # CurveQuality sensitivity on the standalone B-spline dome.
+        dome_id = by_name["whole_dome"].id
+        g_coarse = f.prepare_geometry(
+            GeometryOptions(
+                express_ids=[dome_id],
+                curve_quality=CurveQuality(chord_error_metres=0.05, max_angle_radians=0.6),
+            )
+        )
+        g_fine = f.prepare_geometry(
+            GeometryOptions(
+                express_ids=[dome_id],
+                curve_quality=CurveQuality(chord_error_metres=0.0005, max_angle_radians=0.2),
+            )
+        )
+        assert len(g_fine.instance_mesh(0).triangles) > len(g_coarse.instance_mesh(0).triangles)
+
+
+def test_linear_placement_issue_283_reproducer(tmp_path):
+    """Exact 6-case reproducer from #283: quarter circle R = 10 m, S = 7.5 m."""
+    R, S = 10.0, 7.5
+    on = lambda a: (R * math.sin(a), 0.0, R - R * math.cos(a))
+    here = on(S / R)
+
+    model = slopifc.create("IFC4X3_ADD2")
+    ids = model.bootstrap(
+        "P", spatial={"site": "S", "building": "B", "storey": "G"}
+    ).created_ids.bootstrap
+    with model.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        point = lambda p: new("IfcCartesianPoint", [float(v) for v in p])
+        way = lambda *d: new("IfcDirection", [float(v) for v in d])
+        quarter = math.pi / 2
+        k = 4 / 3 * (math.sqrt(2) - 1) * R
+        curves = {
+            "polyline of 200 chords": new(
+                "IfcPolyline", [point(on(quarter * i / 200)) for i in range(201)]
+            ),
+            "B-spline": new(
+                "IfcBSplineCurveWithKnots",
+                3,
+                [point(p) for p in ((0, 0, 0), (k, 0, 0), (R, 0, R - k), (R, 0, R))],
+                E("UNSPECIFIED"),
+                False,
+                False,
+                [4, 4],
+                [0.0, 1.0],
+                E("UNSPECIFIED"),
+            ),
+            "indexed arc": new(
+                "IfcIndexedPolyCurve",
+                new("IfcCartesianPointList3D", [on(0), on(quarter / 2), on(quarter)], None),
+                [T("IfcArcIndex", ([1, 2, 3],))],
+                False,
+            ),
+        }
+        shape = new(
+            "IfcProductDefinitionShape",
+            None,
+            None,
+            [
+                new(
+                    "IfcShapeRepresentation",
+                    Ref(ids.body_context),
+                    "Body",
+                    "CSG",
+                    [
+                        new(
+                            "IfcBlock",
+                            new("IfcAxis2Placement3D", point((-0.1, -0.1, -0.1)), None, None),
+                            0.2,
+                            0.2,
+                            0.2,
+                        )
+                    ],
+                )
+            ],
+        )
+        boxes = []
+        for name, curve in curves.items():
+            for said in (False, True):
+                along = new(
+                    "IfcAxis2PlacementLinear",
+                    new("IfcPointByDistanceExpression", T("IfcLengthMeasure", S), None, None, None, curve),
+                    way(-math.sin(S / R), 0, math.cos(S / R)),
+                    way(math.cos(S / R), 0, math.sin(S / R)),
+                )
+                plain = (
+                    new(
+                        "IfcAxis2Placement3D",
+                        point(here),
+                        way(-math.sin(S / R), 0, math.cos(S / R)),
+                        way(math.cos(S / R), 0, math.sin(S / R)),
+                    )
+                    if said
+                    else None
+                )
+                boxes.append(
+                    new(
+                        "IfcBuildingElementProxy",
+                        slopifc.generate_global_id(),
+                        None,
+                        f"{name}{', with CartesianPosition' if said else ''}",
+                        None,
+                        None,
+                        new("IfcLinearPlacement", None, along, plain),
+                        shape,
+                        None,
+                        None,
+                    )
+                )
+        new(
+            "IfcRelContainedInSpatialStructure",
+            slopifc.generate_global_id(),
+            None,
+            None,
+            None,
+            boxes,
+            Ref(ids.storey),
+        )
+    path = tmp_path / "place283.ifc"
+    model.save(str(path))
+    model.close()
+
+    with slopifc.open(str(path)) as f:
+        g = f.prepare_geometry(
+            GeometryOptions(diagnostics="best_effort", diagnostic_capacity=20)
+        )
+        assert g.report["records"] == []
+        row = {int(g.entities.express_ids[int(r)]): i for i, r in enumerate(g.instances.entity_indices)}
+        for box in f.by_type("IfcBuildingElementProxy"):
+            assert box.id in row, f"{box.Name} was left out"
+            v = np.asarray(g.instance_mesh(row[box.id]).vertices, float)
+            center = (v.min(0) + v.max(0)) / 2
+            np.testing.assert_allclose(center, here, atol=1e-3, err_msg=box.Name)
+
+
+def test_linear_placement_degree5_3d_spline_indexed_arcs_and_offsets_283(tmp_path):
+    """900 m degree-5 3D B-spline at S = 412.60 m, 2D/3D IfcIndexedPolyCurve arcs,
+    IfcOffsetCurveByDistances on B-spline (constant + varying offsets), and malformed/cyclic guards."""
+
+    # Construct a smooth 3D degree-5 B-spline ~900 m long that turns, climbs, and undulates.
+    n_ctrl = 40
+    ctrl_pts = []
+    for i in range(n_ctrl):
+        t = i / (n_ctrl - 1)
+        angle = 2.5 * math.pi * t
+        radius = 80.0 + 30.0 * math.sin(2.0 * math.pi * t)
+        x = radius * math.cos(angle) + 250.0 * t
+        y = radius * math.sin(angle) + 120.0 * math.sin(math.pi * t)
+        z = 45.0 * t + 18.0 * math.sin(3.0 * math.pi * t)
+        ctrl_pts.append((x, y, z))
+
+    # Clamped uniform knot vector for degree 5 with n_ctrl control points.
+    deg = 5
+    n_spans = n_ctrl - deg
+    knot_mults = [deg + 1] + [1] * (n_spans - 1) + [deg + 1]
+    knot_vals = [float(i) / n_spans for i in range(n_spans + 1)]
+    expanded_knots = [v for v, m in zip(knot_vals, knot_mults) for _ in range(m)]
+
+    # Independent de Boor evaluator in Python to compute high-precision reference at S = 412.60 m.
+    def eval_bspline(u: float) -> np.ndarray:
+        k = deg
+        while k < n_ctrl - 1 and expanded_knots[k + 1] <= u:
+            k += 1
+        d = [np.array(ctrl_pts[j + k - deg], float) for j in range(deg + 1)]
+        for r in range(1, deg + 1):
+            for j in range(deg, r - 1, -1):
+                left = expanded_knots[j + k - deg]
+                right = expanded_knots[j + 1 + k - r]
+                alpha = (u - left) / (right - left)
+                d[j] = (1.0 - alpha) * d[j - 1] + alpha * d[j]
+        return d[deg]
+
+    # Sample densely (20,000 segments) to get sub-0.1 mm reference at S = 412.60 m.
+    samples_u = np.linspace(0.0, 1.0, 20001)
+    pts_dense = np.array([eval_bspline(float(u)) for u in samples_u])
+    seg_lens = np.linalg.norm(np.diff(pts_dense, axis=0), axis=1)
+    cum = np.concatenate(([0.0], np.cumsum(seg_lens)))
+    total_len = float(cum[-1])
+    assert total_len > 600.0
+    target_s = 412.60
+    idx = int(np.searchsorted(cum, target_s))
+    frac = (target_s - cum[idx - 1]) / (cum[idx] - cum[idx - 1])
+    ref_pos = pts_dense[idx - 1] + frac * (pts_dense[idx] - pts_dense[idx - 1])
+    ref_tan = pts_dense[idx] - pts_dense[idx - 1]
+    ref_tan /= np.linalg.norm(ref_tan)
+    ref_lat = np.array([-ref_tan[1], ref_tan[0], 0.0])
+    ref_lat /= np.linalg.norm(ref_lat)
+    ref_vert = np.cross(ref_tan, ref_lat)
+    ref_offset_pos = ref_pos + 2.5 * ref_lat + 1.2 * ref_vert + 0.5 * ref_tan
+
+    model = slopifc.create("IFC4X3_ADD2")
+    ids = model.bootstrap(
+        "P", spatial={"site": "S", "building": "B", "storey": "G"}
+    ).created_ids.bootstrap
+    with model.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        point = lambda p: new("IfcCartesianPoint", [float(v) for v in p])
+
+        deg5_curve = new(
+            "IfcBSplineCurveWithKnots",
+            deg,
+            [point(p) for p in ctrl_pts],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            knot_mults,
+            knot_vals,
+            E("UNSPECIFIED"),
+        )
+        # Constant + varying IfcOffsetCurveByDistances on the degree-5 spline.
+        off_curve = new(
+            "IfcOffsetCurveByDistances",
+            deg5_curve,
+            [
+                new(
+                    "IfcPointByDistanceExpression",
+                    T("IfcLengthMeasure", 0.0),
+                    1.0,
+                    0.0,
+                    None,
+                    deg5_curve,
+                ),
+                new(
+                    "IfcPointByDistanceExpression",
+                    T("IfcLengthMeasure", target_s * 2.0),
+                    4.0,
+                    2.4,
+                    None,
+                    deg5_curve,
+                ),
+            ],
+            None,
+        )
+        # Mixed 2D IfcIndexedPolyCurve: straight 5 m + semicircle radius 4 m + straight 3 m.
+        arc_2d_curve = new(
+            "IfcIndexedPolyCurve",
+            new(
+                "IfcCartesianPointList2D",
+                [(0.0, 0.0), (5.0, 0.0), (9.0, 4.0), (5.0, 8.0), (2.0, 8.0)],
+                None,
+            ),
+            [
+                T("IfcLineIndex", ([1, 2],)),
+                T("IfcArcIndex", ([2, 3, 4],)),
+                T("IfcLineIndex", ([4, 5],)),
+            ],
+            False,
+        )
+        # Cyclic offset curve (malformed guard: BasisCurve points to itself).
+        cyclic_off_id = tx.create_typed("IfcOffsetCurveByDistances", (deg5_curve, [], None))
+        cyclic_off = Ref(cyclic_off_id)
+        cyclic_pt = new(
+            "IfcPointByDistanceExpression",
+            T("IfcLengthMeasure", 0.0),
+            1.0,
+            0.0,
+            None,
+            cyclic_off,
+        )
+        tx.stage_attributes([(cyclic_off_id, 0, cyclic_off), (cyclic_off_id, 1, [cyclic_pt])])
+
+        shape = new(
+            "IfcProductDefinitionShape",
+            None,
+            None,
+            [
+                new(
+                    "IfcShapeRepresentation",
+                    Ref(ids.body_context),
+                    "Body",
+                    "CSG",
+                    [
+                        new(
+                            "IfcBlock",
+                            new("IfcAxis2Placement3D", point((-0.1, -0.1, -0.1)), None, None),
+                            0.2,
+                            0.2,
+                            0.2,
+                        )
+                    ],
+                )
+            ],
+        )
+
+        cases = [
+            (
+                "deg5_spline",
+                new(
+                    "IfcPointByDistanceExpression",
+                    T("IfcLengthMeasure", target_s),
+                    None,
+                    None,
+                    None,
+                    deg5_curve,
+                ),
+            ),
+            (
+                "deg5_with_offsets",
+                new(
+                    "IfcPointByDistanceExpression",
+                    T("IfcLengthMeasure", target_s),
+                    2.5,
+                    1.2,
+                    0.5,
+                    deg5_curve,
+                ),
+            ),
+            (
+                "offset_curve_on_deg5",
+                new(
+                    "IfcPointByDistanceExpression",
+                    T("IfcLengthMeasure", target_s),
+                    None,
+                    None,
+                    None,
+                    off_curve,
+                ),
+            ),
+            (
+                "indexed_2d_mixed_arc",
+                new(
+                    "IfcPointByDistanceExpression",
+                    T("IfcLengthMeasure", 5.0 + 4.0 * math.pi / 2.0),
+                    None,
+                    None,
+                    None,
+                    arc_2d_curve,
+                ),
+            ),
+            (
+                "cyclic_offset_guard",
+                new(
+                    "IfcPointByDistanceExpression",
+                    T("IfcLengthMeasure", 10.0),
+                    None,
+                    None,
+                    None,
+                    cyclic_off,
+                ),
+            ),
+            (
+                "out_of_range_spline",
+                new(
+                    "IfcPointByDistanceExpression",
+                    T("IfcLengthMeasure", total_len + 50.0),
+                    None,
+                    None,
+                    None,
+                    deg5_curve,
+                ),
+            ),
+        ]
+        boxes = []
+        for name, expr in cases:
+            boxes.append(
+                new(
+                    "IfcBuildingElementProxy",
+                    slopifc.generate_global_id(),
+                    None,
+                    name,
+                    None,
+                    None,
+                    new("IfcLinearPlacement", None, new("IfcAxis2PlacementLinear", expr, None, None), None),
+                    shape,
+                    None,
+                    None,
+                )
+            )
+        new(
+            "IfcRelContainedInSpatialStructure",
+            slopifc.generate_global_id(),
+            None,
+            None,
+            None,
+            boxes,
+            Ref(ids.storey),
+        )
+
+    path = tmp_path / "place283_complex.ifc"
+    model.save(str(path))
+    model.close()
+
+    with slopifc.open(str(path)) as f:
+        g = f.prepare_geometry(
+            GeometryOptions(diagnostics="best_effort", diagnostic_capacity=50)
+        )
+        row = {int(g.entities.express_ids[int(r)]): i for i, r in enumerate(g.instances.entity_indices)}
+        by_name = {b.Name: b for b in f.by_type("IfcBuildingElementProxy")}
+
+        def center_of(name: str) -> np.ndarray:
+            v = np.asarray(g.instance_mesh(row[by_name[name].id]).vertices, float)
+            return (v.min(0) + v.max(0)) / 2
+
+        # Degree-5 3D B-spline exact to < 1 mm at S = 412.60 m!
+        np.testing.assert_allclose(center_of("deg5_spline"), ref_pos, atol=1e-3)
+        # Lateral + vertical + longitudinal offsets on degree-5 3D B-spline!
+        np.testing.assert_allclose(center_of("deg5_with_offsets"), ref_offset_pos, atol=1e-3)
+        # IfcOffsetCurveByDistances linearly interpolated at midpoint: lat=2.5, vert=1.2!
+        expected_off_curve = ref_pos + 2.5 * ref_lat + 1.2 * ref_vert
+        np.testing.assert_allclose(center_of("offset_curve_on_deg5"), expected_off_curve, atol=1e-3)
+        # 2D mixed line+arc: 5 m straight + quarter circle (r=4) -> (9.0, 4.0, 0.0)!
+        np.testing.assert_allclose(center_of("indexed_2d_mixed_arc"), [9.0, 4.0, 0.0], atol=1e-5)
+
+        # Malformed/cyclic/out-of-range placements fail cleanly with unsupported_placement.
+        for bad in ("cyclic_offset_guard", "out_of_range_spline"):
+            box = by_name[bad]
+            assert box.id not in row
+            recs = [r for r in g.report["records"] if int(r["product_id"]) == box.id]
+            assert any(r["reason"] == "unsupported_placement" for r in recs)
