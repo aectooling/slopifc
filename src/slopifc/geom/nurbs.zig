@@ -254,9 +254,12 @@ pub const Curve = struct {
         const span = self.basis.find((from + to) / 2);
         // A piece this short cannot hide an inflection from its middle.
         const parts = self.basis.degree;
+        const start = @min(from, to);
+        const finish = @max(from, to);
         var lo = from;
         for (1..parts + 1) |i| {
-            const hi = if (i == parts) to else from + (to - from) * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(parts));
+            const k = if (from <= to) i else parts - i;
+            const hi = if (i == parts) to else start + (finish - start) * @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(parts));
             try self.bisect(alloc, work, out, span, lo, hi, limit, 0);
             if (i < parts) try put(alloc, out, hi, limit);
             lo = hi;
@@ -331,11 +334,13 @@ pub const Curve = struct {
 
     fn bisect(self: Curve, alloc: A, work: *Work, out: *std.ArrayListUnmanaged(f64), span: usize, lo: f64, hi: f64, limit: Limit, depth: usize) Error!void {
         try work.spend(3 * (16 + self.basis.degree));
-        const mid = (lo + hi) / 2;
+        const low = @min(lo, hi);
+        const high = @max(lo, hi);
+        const mid = (low + high) / 2;
         const ref = self.spanRef(span, mid);
-        const a = self.onLocal(span, lo, ref);
+        const a = self.onLocal(span, low, ref);
         const m = self.onLocal(span, mid, ref);
-        const b = self.onLocal(span, hi, ref);
+        const b = self.onLocal(span, high, ref);
         const middle = unitTangent(m) orelse {
             if (depth == 16) return invalid;
             try self.bisect(alloc, work, out, span, lo, mid, limit, depth + 1);
@@ -343,8 +348,8 @@ pub const Curve = struct {
             try self.bisect(alloc, work, out, span, mid, hi, limit, depth + 1);
             return;
         };
-        const start_dir = unitTangent(a) orelse self.oneSidedTangent(span, lo, if (lo <= hi) .right else .left, ref) orelse return invalid;
-        const end_dir = unitTangent(b) orelse self.oneSidedTangent(span, hi, if (lo <= hi) .left else .right, ref) orelse return invalid;
+        const start_dir = unitTangent(a) orelse self.oneSidedTangent(span, low, .right, ref) orelse return invalid;
+        const end_dir = unitTangent(b) orelse self.oneSidedTangent(span, high, .left, ref) orelse return invalid;
         const turn = 2 * std.math.asin(@min(1, vec.distance(start_dir, middle) / 2)) +
             2 * std.math.asin(@min(1, vec.distance(end_dir, middle) / 2));
         const chord = vec.sub(b.delta, a.delta);
@@ -602,13 +607,13 @@ test "reverse divide handles stationary endpoints identically to forward divide"
         try testing.expectEqual(fwd.items.len, rev.items.len);
         for (fwd.items, 0..) |u, i| {
             const rv = rev.items[rev.items.len - 1 - i];
-            try testing.expectApproxEqAbs(u, rv, 1e-14);
-            try testing.expect(vec.distance(curve.at(u).point, curve.at(rv).point) < 1e-14);
+            try testing.expectEqual(u, rv);
+            try testing.expectEqual(curve.at(u).point, curve.at(rv).point);
         }
     }
 
     // Curved weighted degree-9 stationary-endpoint splines (leading and trailing)
-    // at x = 1e8: reverse divide(1, 0) matches forward divide(0, 1) in reverse order.
+    // at x = 1e8: reverse divide(1, 0) matches forward divide(0, 1) bit-for-bit in reverse order.
     const fa = V{ 1e8, 0, 0 };
     const fm = V{ 1e8, 1, 2 };
     const fb = V{ 1e8 + 3, 4, 0 };
@@ -632,8 +637,8 @@ test "reverse divide handles stationary endpoints identically to forward divide"
         try testing.expectEqual(fwd.items.len, rev.items.len);
         for (fwd.items, 0..) |u, i| {
             const rv = rev.items[rev.items.len - 1 - i];
-            try testing.expectApproxEqAbs(u, rv, 1e-13);
-            try testing.expect(vec.distance(curve.at(u).point, curve.at(rv).point) < 1e-10);
+            try testing.expectEqual(u, rv);
+            try testing.expectEqual(curve.at(u).point, curve.at(rv).point);
         }
     }
 }
