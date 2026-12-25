@@ -8,10 +8,20 @@ import type { IfcPreparedModel } from './model.types.js'
 import type { IfcSemanticRelationIndex } from '../tables/semantic-relation-index.types.js'
 import type { IfcRevisionChange, IfcAttributeEdit, IfcMutationResult, EnterEditingOptions, IfcEditingState } from '../snapshot/editing.types.js'
 
+import type { CurveQualityOptions } from './prepare-options.types.js'
+
+export interface ModelReadViewAccess {
+  raw: WasmRawApi
+  handle: number
+  memory: WebAssembly.Memory
+  hasActiveBatch: () => boolean
+  applyLiveCurveQuality: (quality: Required<CurveQualityOptions> | null, explicit: boolean) => void
+}
+
 export const modelFaults = new WeakMap<object, () => IfcAbiError | undefined>()
-export const readViewAccess = new WeakMap<object, () => { raw: WasmRawApi; handle: number; memory: WebAssembly.Memory; hasActiveBatch: () => boolean }>()
+export const readViewAccess = new WeakMap<object, () => ModelReadViewAccess>()
 /** Internal seam for `core/read-view.ts`: the open model's raw adapter and handle. */
-export function modelReadViewAccess(model: object): { raw: WasmRawApi; handle: number; memory: WebAssembly.Memory; hasActiveBatch: () => boolean } {
+export function modelReadViewAccess(model: object): ModelReadViewAccess {
   const access = readViewAccess.get(model)
   if (access === undefined) throw new IfcInvalidStateError('unknown model')
   return access()

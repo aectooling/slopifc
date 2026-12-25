@@ -193,7 +193,7 @@ pub export fn slopifc_wasm_edit_refresh_scene_open(handle: u32, pin_id: u32, own
         .products = o.products,
         .cache = cache.cache,
         .bail = cache.bail,
-        .quality = model.curve_quality_options,
+        .quality = live.curveQuality(model, state),
         .limit_bytes = live.limitOf(o.limit_bytes),
     }) catch |err| return live.failure(err);
     const id = state.next_scene;
