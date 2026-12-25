@@ -2248,18 +2248,45 @@ test "shapeless IfcEarthworksCut and IfcOpeningElement skip cleanly without open
             "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#3,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
             Detail.invalid_attribute,
         },
-        // Non-subtraction targets (IfcProject, IfcProjectLibrary, shapeless IfcWall) must NOT get shapeless exemption.
+        // Non-subtraction targets (IfcProject, IfcProjectLibrary, IfcWall with $, Reference,
+        // Reference+#3, or Reference+#999999 — direct and inherited) must report opening_fallback
+        // and leave the best-effort host completely uncut (12 triangles).
         .{
             "#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#6);",
-            Detail.missing_reference,
+            Detail.invalid_attribute,
         },
         .{
             "#30=IFCPROJECTLIBRARY('L1',$,'Lib',$,$,$,$,$,#2);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
-            Detail.missing_reference,
+            Detail.invalid_attribute,
         },
         .{
             "#30=IFCWALL('W1',$,'EmptyWall',$,$,#7,$,$,$);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
-            Detail.missing_reference,
+            Detail.invalid_attribute,
+        },
+        .{
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25));\n" ++
+                "#30=IFCWALL('W1',$,'RefWall',$,$,#7,#26,$,$);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.invalid_attribute,
+        },
+        .{
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n" ++
+                "#30=IFCWALL('W1',$,'RefWall',$,$,#7,#26,$,$);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.invalid_attribute,
+        },
+        .{
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#999999));\n" ++
+                "#30=IFCWALL('W1',$,'RefWall',$,$,#7,#26,$,$);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.invalid_attribute,
+        },
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n" ++
+                "#30=IFCWALL('W1',$,'RefWall',$,$,#7,#26,$,$);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.invalid_attribute,
         },
         // IfcMaterialDefinitionRepresentation and IfcPresentationLayerAssignment are not IfcProductDefinitionShape
         // and must NEVER subtract a host even when attribute 2 holds a Body representation list.
@@ -2285,7 +2312,7 @@ test "shapeless IfcEarthworksCut and IfcOpeningElement skip cleanly without open
             "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
                 "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n" ++
                 "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
-            Detail.empty_representation,
+            Detail.invalid_attribute,
         },
         // Displaced inherited openings with malformed Reference siblings must still report opening_fallback.
         .{
@@ -2302,15 +2329,29 @@ test "shapeless IfcEarthworksCut and IfcOpeningElement skip cleanly without open
                 "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
                 "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n" ++
                 "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#44,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
-            Detail.empty_representation,
+            Detail.invalid_attribute,
         },
-        // Displaced inherited opening with Body + malformed sibling must also report opening_fallback.
+        // Displaced inherited opening with Body + malformed sibling (#999999 or #3 in either order).
         .{
             "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
                 "#42=IFCCARTESIANPOINT((100.,0.,0.));\n#43=IFCAXIS2PLACEMENT3D(#42,$,$);\n#44=IFCLOCALPLACEMENT($,#43);\n" ++
                 "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#22,#999999));\n" ++
                 "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#44,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
             Detail.missing_reference,
+        },
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#42=IFCCARTESIANPOINT((100.,0.,0.));\n#43=IFCAXIS2PLACEMENT3D(#42,$,$);\n#44=IFCLOCALPLACEMENT($,#43);\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#22,#3));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#44,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.invalid_attribute,
+        },
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#42=IFCCARTESIANPOINT((100.,0.,0.));\n#43=IFCAXIS2PLACEMENT3D(#42,$,$);\n#44=IFCLOCALPLACEMENT($,#43);\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#3,#22));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#44,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.invalid_attribute,
         },
         // Malformed inherited openings (dangling #ref, wrong-type Representation, non-subtraction target).
         .{
@@ -2326,7 +2367,7 @@ test "shapeless IfcEarthworksCut and IfcOpeningElement skip cleanly without open
         .{
             "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
                 "#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#6);",
-            Detail.missing_reference,
+            Detail.invalid_attribute,
         },
     };
     inline for (broken_cases) |case| {
@@ -2358,7 +2399,45 @@ test "shapeless IfcEarthworksCut and IfcOpeningElement skip cleanly without open
         try testing.expectError(error.IncompleteGeometry, full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(14).?, .{ .diagnostics = &strict }, true));
     }
 
-    // 3) Direct poly_csg.subtractOpenings with an unfiltered OpeningsIndex skips shapeless openings cleanly.
+    // 2b) Intersecting direct & inherited openings with Body + wrong-type sibling (#22,#3) / (#3,#22):
+    //     retain the valid Body cut in best_effort (32 tris) while reporting opening_fallback and failing strict!
+    const body_plus_bad_cases = .{
+        "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#22,#3));\n#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+        "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#3,#22));\n#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+        "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#22,#3));\n#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+        "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#3,#22));\n#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+    };
+    inline for (body_plus_bad_cases) |extra| {
+        const src = step.document("IFC4X3_ADD2", &.{ base_decls, extra });
+        var file = try parser.parseBytes(testing.allocator, src, "bodybad154.ifc");
+        defer file.deinit();
+        var ctx = try full.PreparationContext.init(testing.allocator, &file);
+        defer ctx.deinit();
+        var records: [8]geom.diagnostic.Record = undefined;
+        var report: geom.diagnostic.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+        const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(14).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+        defer {
+            for (groups) |*g| g.mesh.deinit();
+            testing.allocator.free(groups);
+        }
+        try testing.expectEqual(@as(usize, 1), groups.len);
+        try testing.expectEqual(@as(u32, 32), groups[0].mesh.nt);
+        var found = false;
+        for (report.details()) |rec| {
+            if (rec.reason == geom.diagnostic.Reason.opening_fallback and rec.detail == Detail.invalid_attribute) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+
+        var strict: geom.diagnostic.Report = .{ .mode = .strict };
+        try testing.expectError(error.IncompleteGeometry, full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(14).?, .{ .diagnostics = &strict }, true));
+    }
+
+    // 3) Direct poly_csg.subtractOpenings with an unfiltered OpeningsIndex:
+    //    - skips shapeless openings cleanly,
+    //    - flags Body + wrong-type sibling (#22,#3) and (#3,#22) as incomplete with opening_fallback.
     {
         const poly = @import("poly_csg.zig");
         const src = step.document("IFC4X3_ADD2", &.{
@@ -2376,5 +2455,24 @@ test "shapeless IfcEarthworksCut and IfcOpeningElement skip cleanly without open
         try testing.expect(!sub.cut_any);
         try testing.expect(!sub.incomplete);
         try testing.expect(!issues.incomplete());
+    }
+    inline for (.{ "(#22,#3)", "(#3,#22)" }) |pair| {
+        const poly = @import("poly_csg.zig");
+        const src = step.document("IFC4X3_ADD2", &.{
+            base_decls,
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$," ++ pair ++ ");\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+        });
+        var file = try parser.parseBytes(testing.allocator, src, "directbodybad154.ifc");
+        defer file.deinit();
+        var openings = try geom.openings.buildOpeningsIndex(&file, testing.allocator);
+        defer geom.openings.deinitOpeningsIndex(&openings, testing.allocator);
+        var mesh: ?geom.MeshType = null;
+        var issues: geom.diagnostic.Issues = .{};
+        const sub = try poly.subtractOpenings(testing.allocator, &openings, &file, file.byId(14).?, file.byId(11).?, geom.mapping.Mat4.identity(), &mesh, geom.mapping.Mat4.identity(), &issues, null, null);
+        defer if (mesh) |*m| m.deinit();
+        try testing.expect(sub.cut_any);
+        try testing.expect(sub.incomplete);
+        try testing.expect(issues.has(.opening_fallback));
     }
 }

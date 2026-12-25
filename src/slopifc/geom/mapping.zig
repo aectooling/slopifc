@@ -7021,6 +7021,13 @@ fn mapResolvedExtrude(
     } };
 }
 
+pub fn isRepresentationEntity(file: *const IfcFile, rep: EntityInstance) bool {
+    if (rep.isType("IFCSHAPEREPRESENTATION")) return true;
+    const schema = file.header.schemaName() orelse return false;
+    const isA = @import("../serializers/common.zig").schemaIsAFor(schema) orelse return false;
+    return isA(rep.type_name, "IFCREPRESENTATION");
+}
+
 /// Every item of an opening's Body, or of all its representations when it has
 /// no Body.
 pub fn openingItems(file: *const IfcFile, alloc: std.mem.Allocator, opening: EntityInstance, observed: *diagnostics.Issues) error{OutOfMemory}![]BodyItem {
@@ -7028,6 +7035,10 @@ pub fn openingItems(file: *const IfcFile, alloc: std.mem.Allocator, opening: Ent
         observed.addDetail(.opening_fallback, .missing_reference, opening.refIdAt(6) orelse opening.id);
         return &.{};
     };
+    if (!pds.isType("IFCPRODUCTDEFINITIONSHAPE")) {
+        observed.addDetail(.opening_fallback, .invalid_attribute, pds.id);
+        return &.{};
+    }
     const reps = pds.listAt(2) orelse {
         observed.addDetail(.opening_fallback, .invalid_attribute, pds.id);
         return &.{};
@@ -7039,6 +7050,7 @@ pub fn openingItems(file: *const IfcFile, alloc: std.mem.Allocator, opening: Ent
     var has_body = false;
     for (reps) |arg| {
         const rep = file.byId(arg.value.asRef() orelse continue) orelse continue;
+        if (!rep.isType("IFCSHAPEREPRESENTATION")) continue;
         if (rep.stringAt(1)) |name| if (std.ascii.eqlIgnoreCase(name, "Body")) {
             has_body = true;
             break;
@@ -7053,7 +7065,13 @@ pub fn openingItems(file: *const IfcFile, alloc: std.mem.Allocator, opening: Ent
             observed.addDetail(.opening_fallback, .missing_reference, arg.value.asRef() orelse 0);
             continue;
         };
+        if (!isRepresentationEntity(file, rep)) {
+            observed.addDetail(.opening_fallback, .invalid_attribute, rep.id);
+            observed.addDetail(.invalid_representation, .unexpected_type, rep.id);
+            continue;
+        }
         if (has_body) {
+            if (!rep.isType("IFCSHAPEREPRESENTATION")) continue;
             const name = rep.stringAt(1) orelse continue;
             if (!std.ascii.eqlIgnoreCase(name, "Body")) continue;
         }

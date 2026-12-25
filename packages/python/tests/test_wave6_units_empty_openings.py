@@ -265,17 +265,47 @@ def test_issue_154_opening_empty_pds_inherited_and_broken_refs():
         ),
         (
             "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#6);\n",
-            "missing_reference",
+            "invalid_attribute",
         ),
         (
             "#30=IFCPROJECTLIBRARY('0000000000000000000030',$,'Lib',$,$,$,$,$,#2);\n"
             "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#30);\n",
-            "missing_reference",
+            "invalid_attribute",
         ),
         (
             "#30=IFCWALL('0000000000000000000030',$,'EmptyWall',$,$,#7,$,$,$);\n"
             "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#30);\n",
-            "missing_reference",
+            "invalid_attribute",
+        ),
+        (
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n"
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25));\n"
+            "#30=IFCWALL('0000000000000000000030',$,'RefWall',$,$,#7,#26,$,$);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#30);\n",
+            "invalid_attribute",
+        ),
+        (
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n"
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n"
+            "#30=IFCWALL('0000000000000000000030',$,'RefWall',$,$,#7,#26,$,$);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#30);\n",
+            "invalid_attribute",
+        ),
+        (
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n"
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#999999));\n"
+            "#30=IFCWALL('0000000000000000000030',$,'RefWall',$,$,#7,#26,$,$);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#30);\n",
+            "invalid_attribute",
+        ),
+        (
+            "#40=IFCELEMENTASSEMBLY('0000000000000000000040',$,'Asm',$,$,#7,$,$,$,$);\n"
+            "#41=IFCRELAGGREGATES('0000000000000000000041',$,$,$,#40,(#14));\n"
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n"
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n"
+            "#30=IFCWALL('0000000000000000000030',$,'RefWall',$,$,#7,#26,$,$);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#40,#30);\n",
+            "invalid_attribute",
         ),
         (
             "#28=IFCPRESENTATIONLAYERASSIGNMENT('L',$,(#22),$);\n"
@@ -295,7 +325,7 @@ def test_issue_154_opening_empty_pds_inherited_and_broken_refs():
             "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n"
             "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#7,#26,$,.OPENING.);\n"
             "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#30);\n",
-            "empty_representation",
+            "invalid_attribute",
         ),
         (
             "#40=IFCELEMENTASSEMBLY('0000000000000000000040',$,'Asm',$,$,#7,$,$,$,$);\n"
@@ -319,7 +349,29 @@ def test_issue_154_opening_empty_pds_inherited_and_broken_refs():
             "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n"
             "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#44,#26,$,.OPENING.);\n"
             "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#40,#30);\n",
-            "empty_representation",
+            "invalid_attribute",
+        ),
+        (
+            "#40=IFCELEMENTASSEMBLY('0000000000000000000040',$,'Asm',$,$,#7,$,$,$,$);\n"
+            "#41=IFCRELAGGREGATES('0000000000000000000041',$,$,$,#40,(#14));\n"
+            "#42=IFCCARTESIANPOINT((100.,0.,0.));\n"
+            "#43=IFCAXIS2PLACEMENT3D(#42,$,$);\n"
+            "#44=IFCLOCALPLACEMENT($,#43);\n"
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#22,#3));\n"
+            "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#44,#26,$,.OPENING.);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#40,#30);\n",
+            "invalid_attribute",
+        ),
+        (
+            "#40=IFCELEMENTASSEMBLY('0000000000000000000040',$,'Asm',$,$,#7,$,$,$,$);\n"
+            "#41=IFCRELAGGREGATES('0000000000000000000041',$,$,$,#40,(#14));\n"
+            "#42=IFCCARTESIANPOINT((100.,0.,0.));\n"
+            "#43=IFCAXIS2PLACEMENT3D(#42,$,$);\n"
+            "#44=IFCLOCALPLACEMENT($,#43);\n"
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#3,#22));\n"
+            "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#44,#26,$,.OPENING.);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#40,#30);\n",
+            "invalid_attribute",
         ),
         (
             "#40=IFCELEMENTASSEMBLY('0000000000000000000040',$,'Asm',$,$,#7,$,$,$,$);\n"
@@ -344,6 +396,46 @@ def test_issue_154_opening_empty_pds_inherited_and_broken_refs():
             assert len(g.instance_mesh(0).triangles) == 12
             details = [(r["reason"], r["detail"]) for r in g.report["records"]]
             assert ("opening_fallback", expected_detail) in details, details
+            assert g.products.opening_fallbacks >= 1
+            with pytest.raises(Exception):
+                model.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))
+
+    # Intersecting direct & inherited openings with Body + wrong-type sibling (#22,#3) / (#3,#22):
+    # best_effort retains the valid Body cut (32 triangles) while reporting opening_fallback,
+    # and strict mode fails.
+    for extra in [
+        (
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#22,#3));\n"
+            "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#7,#26,$,.OPENING.);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#30);\n"
+        ),
+        (
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#3,#22));\n"
+            "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#7,#26,$,.OPENING.);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#30);\n"
+        ),
+        (
+            "#40=IFCELEMENTASSEMBLY('0000000000000000000040',$,'Asm',$,$,#7,$,$,$,$);\n"
+            "#41=IFCRELAGGREGATES('0000000000000000000041',$,$,$,#40,(#14));\n"
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#22,#3));\n"
+            "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#7,#26,$,.OPENING.);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#40,#30);\n"
+        ),
+        (
+            "#40=IFCELEMENTASSEMBLY('0000000000000000000040',$,'Asm',$,$,#7,$,$,$,$);\n"
+            "#41=IFCRELAGGREGATES('0000000000000000000041',$,$,$,#40,(#14));\n"
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#3,#22));\n"
+            "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#7,#26,$,.OPENING.);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#40,#30);\n"
+        ),
+    ]:
+        with slopifc.open_bytes((_HEAD_IFC4 + base + extra + _END).encode()) as model:
+            g = model.prepare_geometry(
+                slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=16)
+            )
+            assert len(g.instance_mesh(0).triangles) == 32
+            details = [(r["reason"], r["detail"]) for r in g.report["records"]]
+            assert ("opening_fallback", "invalid_attribute") in details, details
             assert g.products.opening_fallbacks >= 1
             with pytest.raises(Exception):
                 model.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))

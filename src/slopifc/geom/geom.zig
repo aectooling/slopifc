@@ -4804,24 +4804,20 @@ fn hasInvalidMappedTransform(file: *const IfcFile, alloc: std.mem.Allocator, pro
     return (try mappedTransformIssues(file, alloc, product, analytical)).bits != 0;
 }
 
-fn isRepresentationEntity(file: *const IfcFile, rep: EntityInstance) bool {
-    if (rep.isType("IFCSHAPEREPRESENTATION")) return true;
-    const schema = file.header.schemaName() orelse return false;
-    const isA = @import("../serializers/common.zig").schemaIsAFor(schema) orelse return false;
-    return isA(rep.type_name, "IFCREPRESENTATION");
-}
-
 pub const OpeningDisposition = enum {
     /// Normal opening that may carry cutting geometry.
     none,
     /// Valid non-cutting opening: skip silently with zero diagnostics.
     silent,
-    /// Malformed opening representation that must never cut the host; record
-    /// `issues_out` as `opening_fallback` and fail strict mode.
+    /// Malformed opening target or representation that must never cut the host;
+    /// record `issues_out` as `opening_fallback` and fail strict mode.
     with_issues,
 };
 
-/// Classify openings that carry no cutting geometry:
+/// Classify openings that carry no cutting geometry or have an invalid target:
+/// - a resolved non-`IfcFeatureElementSubtraction` target (e.g. `IfcWall`,
+///   `IfcProject`, `IfcProjectLibrary`) returns `.with_issues` so it can never
+///   subtract `Reference` or arbitrary geometry from the host,
 /// - `Representation` omitted (`$`) on an `IfcFeatureElementSubtraction`,
 /// - an `IfcProductDefinitionShape` with empty `Representations = ()` on an
 ///   `IfcFeatureElementSubtraction`,
@@ -4833,9 +4829,15 @@ pub const OpeningDisposition = enum {
 ///   `IfcPresentationLayerAssignment` or `IfcMaterialDefinitionRepresentation`),
 ///   which returns `.with_issues` so its items cannot masquerade as a cutter.
 fn classifyNonCuttingOpening(file: *const IfcFile, opening: EntityInstance, issues_out: ?*diagnostics.Issues) OpeningDisposition {
-    const is_subtraction = scope_mod.isFeatureSubtraction(file, opening.type_name);
+    if (!scope_mod.isFeatureSubtraction(file, opening.type_name)) {
+        // Synthetic placeholder for a dangling IfcRelVoidsElement target has an
+        // empty type_name and keeps its existing missing_reference diagnostic.
+        if (opening.type_name.len == 0) return .none;
+        if (issues_out) |dst| dst.addDetail(.opening_fallback, .invalid_attribute, opening.id);
+        return .with_issues;
+    }
     const rep_value = opening.valueAt(6) orelse return .none;
-    if (rep_value == .omitted) return if (is_subtraction) .silent else .none;
+    if (rep_value == .omitted) return .silent;
     const pds_id = rep_value.asRef() orelse return .none;
     const pds = file.byId(pds_id) orelse return .none;
     if (!pds.isType("IFCPRODUCTDEFINITIONSHAPE")) {
@@ -4843,7 +4845,7 @@ fn classifyNonCuttingOpening(file: *const IfcFile, opening: EntityInstance, issu
         return .with_issues;
     }
     const reps = pds.listAt(2) orelse return .none;
-    if (reps.len == 0) return if (is_subtraction) .silent else .none;
+    if (reps.len == 0) return .silent;
     var has_body = false;
     var has_reference = false;
     var malformed: diagnostics.Issues = .{};
@@ -4856,8 +4858,8 @@ fn classifyNonCuttingOpening(file: *const IfcFile, opening: EntityInstance, issu
             malformed.addDetail(.opening_fallback, .missing_reference, rep_id);
             continue;
         };
-        if (!isRepresentationEntity(file, rep)) {
-            malformed.addDetail(.opening_fallback, .empty_representation, rep.id);
+        if (!mapping_mod.isRepresentationEntity(file, rep)) {
+            malformed.addDetail(.opening_fallback, .invalid_attribute, rep.id);
             continue;
         }
         if (!rep.isType("IFCSHAPEREPRESENTATION")) continue;
@@ -4871,7 +4873,7 @@ fn classifyNonCuttingOpening(file: *const IfcFile, opening: EntityInstance, issu
         }
     }
     if (has_body) return .none;
-    if (has_reference and is_subtraction) {
+    if (has_reference) {
         if (malformed.bits == 0) return .silent;
         if (issues_out) |dst| dst.merge(malformed);
         return .with_issues;
