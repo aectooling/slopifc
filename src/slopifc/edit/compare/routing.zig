@@ -15,6 +15,7 @@ const ev = @import("evidence.zig");
 const identity = @import("identity.zig");
 const units = @import("units.zig");
 const types = @import("types.zig");
+const Resolver = @import("resolve.zig").Resolver;
 
 pub const Role = enum(u8) {
     storey,
@@ -100,7 +101,7 @@ pub const Routing = struct {
     }
 
     /// Replace just the member lists reached by rebuilt relationships.
-    pub fn patch(a: std.mem.Allocator, base: *const Routing, old: *const Routing, new: *const Routing, affected: std.DynamicBitSetUnmanaged, control: Control) !Routing {
+    pub fn patch(a: std.mem.Allocator, base: *const Routing, old: *const Routing, new: *const Routing, affected: *const std.AutoHashMapUnmanaged(u32, void), control: Control) !Routing {
         var result: Routing = .{ .base = base, .edge_count = base.edge_count };
         errdefer result.deinit(a);
         for ([_]*const Routing{ old, new }) |changes| for (changes.edges, 0..) |edge, i| {
@@ -111,7 +112,7 @@ pub const Routing = struct {
             const originals = base.of(edge.member);
             for (originals, 0..) |original, j| {
                 try control.rows(.traversal, j);
-                if (!affected.isSet(original.rel)) try edges.append(a, original);
+                if (!affected.contains(original.rel)) try edges.append(a, original);
             }
             try edges.appendSlice(a, new.of(edge.member));
             try control.sort(a, .traversal, Edge, edges.items, {}, Edge.less);
@@ -144,12 +145,12 @@ pub fn spec(table: *const ev.TypeTable, t: u16) ?Spec {
     return null;
 }
 
-fn refsOf(borrow: *const pin.Borrow, row: pin.Row, index: u16, out: *std.ArrayList(u32), a: std.mem.Allocator, control: Control) !void {
+fn refsOf(borrow: *const pin.Borrow, resolver: *Resolver, row: pin.Row, index: u16, out: *std.ArrayList(u32), a: std.mem.Allocator, control: Control) !void {
     out.clearRetainingCapacity();
     const raw = borrow.attribute(row, index) orelse return;
     const value = lazy.scan(raw) orelse return;
     if (value.kind == .ref) {
-        try out.append(a, if (borrow.byId(value.ref)) |r| r.slot else dangling);
+        try out.append(a, if (resolver.row(borrow, value.ref)) |r| r.slot else dangling);
         return;
     }
     if (value.kind != .list) return;
@@ -159,7 +160,48 @@ fn refsOf(borrow: *const pin.Borrow, row: pin.Row, index: u16, out: *std.ArrayLi
         try control.rows(.traversal, i);
         const member = lazy.scan(element) orelse continue;
         if (member.kind != .ref) continue;
-        try out.append(a, if (borrow.byId(member.ref)) |r| r.slot else dangling);
+        try out.append(a, if (resolver.row(borrow, member.ref)) |r| r.slot else dangling);
+    }
+}
+
+/// True when `row`'s attribute `index` references `want_slot`.
+pub fn attributeHasSlot(borrow: *const pin.Borrow, row: pin.Row, index: u16, want_slot: u32, control: Control) !bool {
+    const raw = borrow.attribute(row, index) orelse return false;
+    const value = lazy.scan(raw) orelse return false;
+    var resolver: Resolver = .{};
+    if (value.kind == .ref) {
+        const r = resolver.row(borrow, value.ref) orelse return false;
+        return r.slot == want_slot;
+    }
+    if (value.kind != .list) return false;
+    var elements = lazy.ElementIterator.init(value.inner);
+    var i: usize = 0;
+    while (elements.next()) |element| : (i += 1) {
+        try control.rows(.traversal, i);
+        const member = lazy.scan(element) orelse continue;
+        if (member.kind != .ref) continue;
+        if (resolver.row(borrow, member.ref)) |r| if (r.slot == want_slot) return true;
+    }
+    return false;
+}
+
+/// Append all referenced slots from `row`'s attribute `index` (ignoring dangling).
+pub fn appendRefSlots(borrow: *const pin.Borrow, row: pin.Row, index: u16, out: *std.ArrayList(u32), a: std.mem.Allocator, control: Control) !void {
+    const raw = borrow.attribute(row, index) orelse return;
+    const value = lazy.scan(raw) orelse return;
+    var resolver: Resolver = .{};
+    if (value.kind == .ref) {
+        if (resolver.row(borrow, value.ref)) |r| try out.append(a, r.slot);
+        return;
+    }
+    if (value.kind != .list) return;
+    var elements = lazy.ElementIterator.init(value.inner);
+    var i: usize = 0;
+    while (elements.next()) |element| : (i += 1) {
+        try control.rows(.traversal, i);
+        const member = lazy.scan(element) orelse continue;
+        if (member.kind != .ref) continue;
+        if (resolver.row(borrow, member.ref)) |r| try out.append(a, r.slot);
     }
 }
 
@@ -172,14 +214,53 @@ pub fn build(a: std.mem.Allocator, evidence: *ev.Evidence, roots: []const identi
     defer members.deinit(a);
     var targets: std.ArrayList(u32) = .empty;
     defer targets.deinit(a);
+    var resolver: Resolver = .{};
     for (roots, 0..) |root, i| {
         try control.rows(.traversal, i);
         if (!evidence.table.flagsOf(root.type_id).relationship) continue;
         const s = spec(evidence.table, root.type_id) orelse continue;
         try evidence.work.charge(1, borrow);
         const row = borrow.rowAt(root.slot) orelse continue;
-        try refsOf(borrow, row, s.member_attr, &members, a, control);
-        try refsOf(borrow, row, s.target_attr, &targets, a, control);
+        try refsOf(borrow, &resolver, row, s.member_attr, &members, a, control);
+        try refsOf(borrow, &resolver, row, s.target_attr, &targets, a, control);
+        for (members.items, 0..) |member, j| {
+            try control.rows(.traversal, j);
+            if (member == dangling) continue;
+            for (targets.items, 0..) |target, k| {
+                try control.rows(.traversal, k);
+                try edges.append(a, .{ .member = member, .target = target, .rel = row.slot, .role = s.role_member });
+            }
+        }
+        if (s.inverse) |inverse| for (targets.items, 0..) |target, j| {
+            try control.rows(.traversal, j);
+            if (target == dangling) continue;
+            for (members.items, 0..) |member, k| {
+                try control.rows(.traversal, k);
+                try edges.append(a, .{ .member = target, .target = member, .rel = row.slot, .role = inverse });
+            }
+        };
+    }
+    const slice = try edges.toOwnedSlice(a);
+    errdefer a.free(slice);
+    try control.sort(a, .traversal, Edge, slice, {}, Edge.less);
+    return .{ .edges = slice, .edge_count = slice.len };
+}
+
+/// Build base routing directly from a list of relationship slots (no `Evidence` or work charge).
+pub fn buildFromSlots(a: std.mem.Allocator, borrow: *const pin.Borrow, table: *const ev.TypeTable, rel_slots: []const u32, control: Control) !Routing {
+    var edges: std.ArrayList(Edge) = .empty;
+    errdefer edges.deinit(a);
+    var members: std.ArrayList(u32) = .empty;
+    defer members.deinit(a);
+    var targets: std.ArrayList(u32) = .empty;
+    defer targets.deinit(a);
+    var resolver: Resolver = .{};
+    for (rel_slots, 0..) |slot, i| {
+        try control.rows(.traversal, i);
+        const row = borrow.rowAt(slot) orelse continue;
+        const s = spec(table, row.type_id) orelse continue;
+        try refsOf(borrow, &resolver, row, s.member_attr, &members, a, control);
+        try refsOf(borrow, &resolver, row, s.target_attr, &targets, a, control);
         for (members.items, 0..) |member, j| {
             try control.rows(.traversal, j);
             if (member == dangling) continue;

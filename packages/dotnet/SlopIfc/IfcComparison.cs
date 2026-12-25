@@ -20,20 +20,34 @@ public enum IfcCompareCategories : uint
     Representation = 1 << 3, Placement = 1 << 4, Provenance = 1 << 5,
 }
 
+/// <summary>Execution and budget limits for Compare v1. Zero leaves a limit at its engine default.</summary>
 public sealed record IfcCompareLimits
 {
+    /// <summary>Node, edge and leaf visits across evidence hashing and descent. Default: 0 (unbounded).</summary>
     public ulong Work { get; init; }
+    /// <summary>Paired node, edge or leaf visits for tolerance and mismatch descent. Default (0): 4,194,304 (scales at 32 per paired root).</summary>
     public ulong ToleranceVisits { get; init; }
+    /// <summary>Typed tolerance-path payload bytes charged during descent. Default (0): 128 MiB (scales at 512 bytes per paired root).</summary>
     public ulong TolerancePayloadBytes { get; init; }
+    /// <summary>Maximum root descriptors per side before capacity_exceeded. Default: 0 (unbounded).</summary>
     public ulong Roots { get; init; }
+    /// <summary>Same-base fast path: marked rows before overflowing to the full comparison. Default (0): 1,048,576.</summary>
     public ulong WalkRows { get; init; }
+    /// <summary>Fault-injection work count at which to cancel deterministically. Default: 0 (disabled).</summary>
     public ulong CancelAtWork { get; init; }
+    /// <summary>Total memory cap in bytes for the comparison job and its result. Default: 0 (unbounded).</summary>
     public ulong ScratchLimitBytes { get; init; }
+    /// <summary>Owner-local shared subgraph digest memo entries per side. Default (0): 1,048,576.</summary>
     public uint MemoEntries { get; init; }
+    /// <summary>Maximum retained unresolved entries; further issues are counted only. Default (0): 10,000.</summary>
     public uint Issues { get; init; }
+    /// <summary>Recursion depth bound for anonymous subgraphs; deeper scopes are over_budget. Default (0): 192.</summary>
     public uint Depth { get; init; }
+    /// <summary>Default rows per page (up to 500). Default (0): 50.</summary>
     public uint PageRows { get; init; }
+    /// <summary>Maximum bytes retained in each STEP value preview. Default (0): 4,096.</summary>
     public uint PreviewBytes { get; init; }
+    /// <summary>Same-base fast path: upward walk passes before overflowing to the full comparison. Default (0): 16.</summary>
     public uint WalkPasses { get; init; }
 }
 

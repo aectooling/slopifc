@@ -40,9 +40,24 @@ pub const Step = struct {
 };
 pub const none: u32 = std.math.maxInt(u32);
 
+pub const ExhaustedLimit = enum(u8) {
+    none,
+    tolerance_visits,
+    tolerance_payload_bytes,
+
+    pub fn reason(self: ExhaustedLimit) []const u8 {
+        return switch (self) {
+            .none => "",
+            .tolerance_visits => "tolerance_visits",
+            .tolerance_payload_bytes => "tolerance_payload_bytes",
+        };
+    }
+};
+
 pub const Outcome = struct {
     verdict: Verdict = .equal,
     reason: types.Reason = .tolerance_unresolved,
+    exhausted_limit: ExhaustedLimit = .none,
     path: []const Step = &.{},
     before: []const u8 = "",
     after: []const u8 = "",
@@ -86,6 +101,7 @@ pub const Stats = struct {
     payload_bytes: u64 = 0,
     memo_hits: u64 = 0,
     exhausted: bool = false,
+    exhausted_limit: ExhaustedLimit = .none,
 };
 
 const Labels = struct {
@@ -278,13 +294,20 @@ pub const Descent = struct {
     fn exhausted(self: *Descent) Outcome {
         self.stats.exhausted = true;
         self.volatile_events += 1;
-        return .{ .verdict = .unresolved, .reason = .tolerance_unresolved };
+        return .{ .verdict = .unresolved, .reason = .tolerance_unresolved, .exhausted_limit = self.stats.exhausted_limit };
     }
 
     fn charge(self: *Descent, bytes: u64) bool {
         self.stats.visits += 1;
         self.stats.payload_bytes += bytes;
-        if (self.stats.visits > self.visit_limit or self.stats.payload_bytes > self.payload_limit) return false;
+        if (self.stats.visits > self.visit_limit) {
+            if (self.stats.exhausted_limit == .none) self.stats.exhausted_limit = .tolerance_visits;
+            return false;
+        }
+        if (self.stats.payload_bytes > self.payload_limit) {
+            if (self.stats.exhausted_limit == .none) self.stats.exhausted_limit = .tolerance_payload_bytes;
+            return false;
+        }
         return true;
     }
 

@@ -439,3 +439,180 @@ test "compare review: fast path equals the full path over random edit scripts" {
         }
     }
 }
+
+test "compare (#296): zero-hashing census and O(affected) delta parity on scaled models and structural edge cases" {
+    // 1. 500 walls: 1 name edit, 1 added pset, 1 placement change, 1 geometry change,
+    //    1 added wall, 1 deleted wall, undo/redo, and save parity.
+    const scaled = try ct.Fixture.source(a, .{ .walls = 500 });
+    defer a.free(scaled);
+    const model = try Model.open(a, scaled, 301);
+    defer model.deinit();
+    const base = try model.acquire();
+    defer base.releaseLocked();
+
+    // Name edit on wall 1: fast path hashes only wall 1, exact parity with full.
+    try edit(model, &.{"#110=IFCWALL('0Cmp000000000000000110',#2,'Renamed Wall 1',$,$,#111,#112,$,$);"});
+    const renamed = try model.acquire();
+    defer renamed.releaseLocked();
+    {
+        const fast = try expectParity(base, renamed, .{});
+        defer fast.destroy();
+        try t.expect(fast.execution.fast_path);
+        try t.expect(fast.execution.hashed_base_rows <= 2);
+        try t.expectEqual(@as(usize, 1), fast.products.items.len);
+    }
+
+    // Add a new property set attached to wall 2 only (all appended rows).
+    {
+        try model.overlay.begin();
+        const o = &model.overlay;
+        const pval_id = try o.reserveIds(model.base(), 3);
+        const pset_id = pval_id + 1;
+        const rel_id = pval_id + 2;
+        var buf: [256]u8 = undefined;
+        _ = try o.create(model.base(), try std.fmt.bufPrint(&buf, "#{d}=IFCPROPERTYSINGLEVALUE('Acoustic',$,IFCLABEL('Rw50'),$);", .{pval_id}));
+        _ = try o.create(model.base(), try std.fmt.bufPrint(&buf, "#{d}=IFCPROPERTYSET('0Cmp000000000000900001',#2,'Pset_Acoustic',$,(#{d}));", .{ pset_id, pval_id }));
+        _ = try o.create(model.base(), try std.fmt.bufPrint(&buf, "#{d}=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000900002',#2,$,$,(#120),#{d});", .{ rel_id, pset_id }));
+        _ = try o.commit(model.base());
+    }
+    const with_pset = try model.acquire();
+    defer with_pset.releaseLocked();
+    {
+        const fast = try expectParity(renamed, with_pset, .{});
+        defer fast.destroy();
+        try t.expect(fast.execution.fast_path);
+        try t.expect(fast.execution.hashed_base_rows <= 60);
+        try t.expectEqual(@as(usize, 1), fast.products.items.len);
+        try t.expectEqual(@as(u64, 120), fast.products.items[0].to.?.id);
+    }
+
+    // Placement change, geometry change, and delete + undo/redo parity.
+    try edit(model, &.{"#114=IFCCARTESIANPOINT((9.,0.,0.));"});
+    const moved = try model.acquire();
+    defer moved.releaseLocked();
+    {
+        const fast = try expectParity(with_pset, moved, .{});
+        defer fast.destroy();
+    }
+    try edit(model, &.{"#117=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,6.,0.3);"});
+    const reshaped = try model.acquire();
+    defer reshaped.releaseLocked();
+    {
+        const fast = try expectParity(moved, reshaped, .{});
+        defer fast.destroy();
+    }
+    // Update containment, delete unreferenced wall 4 (#140), and add a new wall; verify parity + undo/redo.
+    {
+        try model.overlay.begin();
+        const o = &model.overlay;
+        try model.replace(50, "#50=IFCRELCONTAINEDINSPATIALSTRUCTURE('0Cmp000000000000000050',#2,$,$,(#110,#120),#40);");
+        _ = try o.delete(model.base(), 140);
+        const new_wall_id = try o.reserveIds(model.base(), 1);
+        var buf: [256]u8 = undefined;
+        _ = try o.create(model.base(), try std.fmt.bufPrint(&buf, "#{d}=IFCWALL('0Cmp000000000000900099',#2,'Added Wall',$,$,#111,#112,$,$);", .{new_wall_id}));
+        _ = try o.commit(model.base());
+    }
+    const deleted = try model.acquire();
+    defer deleted.releaseLocked();
+    {
+        const fast = try expectParity(reshaped, deleted, .{});
+        defer fast.destroy();
+        try t.expectEqual(@as(u64, 1), fast.counts.removed);
+        try t.expectEqual(@as(u64, 1), fast.counts.added);
+    }
+    _ = try model.overlay.undo();
+    const undone = try model.acquire();
+    defer undone.releaseLocked();
+    {
+        const fast = try expectParity(reshaped, undone, .{});
+        defer fast.destroy();
+        try t.expectEqual(@as(usize, 0), fast.entryCount());
+    }
+    _ = try model.overlay.redo();
+    const redone = try model.acquire();
+    defer redone.releaseLocked();
+    {
+        const fast = try expectParity(base, redone, .{});
+        defer fast.destroy();
+        const saved = try model.save();
+        defer a.free(saved);
+        const reopened = try ct.compareSources(scaled, saved, .{});
+        defer reopened.destroy();
+        const x = try ct.content(a, fast, 10);
+        defer a.free(x);
+        const y = try ct.content(a, reopened, 10);
+        defer a.free(y);
+        try t.expectEqualStrings(y, x);
+    }
+
+    // 2. Structural edge cases: top-down anonymous ordering (target > slot),
+    //    cyclic IfcLocalPlacement, and unsupported IfcGridPlacement.
+    const edge_rows =
+        \\#900=IFCWALL('0Cmp000000000000000900',#2,'TopDown',$,$,#901,#902,$,$);
+        \\#901=IFCLOCALPLACEMENT(#901,#903);
+        \\#902=IFCPRODUCTDEFINITIONSHAPE($,$,(#904));
+        \\#903=IFCAXIS2PLACEMENT3D(#905,$,$);
+        \\#904=IFCSHAPEREPRESENTATION(#20,'Body','SweptSolid',(#906));
+        \\#905=IFCCARTESIANPOINT((1.,2.,3.));
+        \\#906=IFCEXTRUDEDAREASOLID(#907,#903,#23,2.);
+        \\#907=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);
+        \\#910=IFCGRIDPLACEMENT(#903,$);
+        \\#911=IFCWALL('0Cmp000000000000000911',#2,'GridWall',$,$,#910,$,$,$);
+        \\
+    ;
+    const edge_src = try ct.Fixture.source(a, .{ .extra_records = edge_rows });
+    defer a.free(edge_src);
+    const edge_model = try Model.open(a, edge_src, 302);
+    defer edge_model.deinit();
+    const edge_base = try edge_model.acquire();
+    defer edge_base.releaseLocked();
+    try edit(edge_model, &.{"#110=IFCWALL('0Cmp000000000000000110',#2,'Edited',$,$,#111,#112,$,$);"});
+    const edge_head = try edge_model.acquire();
+    defer edge_head.releaseLocked();
+    const edge_fast = try expectParity(edge_base, edge_head, .{});
+    defer edge_fast.destroy();
+    try t.expect(edge_fast.execution.fast_path);
+}
+
+test "compare (#239): tolerance limits name the exhausted limit in coverage.reason" {
+    const defaults: compare.types.Limits = .{};
+    try t.expect(defaults.tolerance_visits >= 4_194_304);
+    try t.expect(defaults.tolerance_payload_bytes >= 128 << 20);
+
+    const before = try ct.Fixture.source(a, .{ .walls = 20 });
+    defer a.free(before);
+    const model = try Model.open(a, before, 303);
+    defer model.deinit();
+    const base = try model.acquire();
+    defer base.releaseLocked();
+
+    // Change the profile width of every wall so all 20 trigger representation descent.
+    try model.overlay.begin();
+    var buf: [128]u8 = undefined;
+    for (1..21) |k| {
+        const prof_id: u64 = 100 + 10 * @as(u64, @intCast(k)) + 7;
+        const stmt = try std.fmt.bufPrint(&buf, "#{d}=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,5.5,0.3);", .{prof_id});
+        try model.replace(prof_id, stmt);
+    }
+    _ = try model.overlay.commit(model.base());
+    const after = try model.acquire();
+    defer after.releaseLocked();
+
+    // Exhaust tolerance_visits first.
+    const by_visits = try expectParity(base, after, .{ .limits = .{ .tolerance_visits = 20, .tolerance_payload_bytes = 10_000_000 } });
+    defer by_visits.destroy();
+    try t.expectEqual(compare.result.Status.partial, by_visits.status);
+    try t.expect(by_visits.execution.tolerance_exhausted);
+    const rep_v = by_visits.coverage[@backingInt(compare.types.Category.representation)];
+    try t.expectEqual(compare.types.CoverageState.partial, rep_v.state);
+    try t.expectEqualStrings("tolerance_visits", rep_v.reason);
+
+    // Exhaust tolerance_payload_bytes first.
+    const by_bytes = try expectParity(base, after, .{ .limits = .{ .tolerance_visits = 10_000_000, .tolerance_payload_bytes = 400 } });
+    defer by_bytes.destroy();
+    try t.expectEqual(compare.result.Status.partial, by_bytes.status);
+    try t.expect(by_bytes.execution.tolerance_exhausted);
+    const rep_b = by_bytes.coverage[@backingInt(compare.types.Category.representation)];
+    try t.expectEqual(compare.types.CoverageState.partial, rep_b.state);
+    try t.expectEqualStrings("tolerance_payload_bytes", rep_b.reason);
+}

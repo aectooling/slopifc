@@ -139,6 +139,13 @@ pub const RequestError = error{
     OutOfMemory,
 };
 
+pub const default_tolerance_visits: u64 = 4_194_304;
+pub const default_tolerance_payload_bytes: u64 = 128 << 20;
+/// Minimum default tolerance budget per paired root so large models sharing a
+/// changed representation complete under the default limits.
+pub const tolerance_visits_per_pair: u64 = 32;
+pub const tolerance_payload_bytes_per_pair: u64 = 512;
+
 pub const Limits = struct {
     /// Node, edge and leaf visits across evidence hashing and descent. 0 = unbounded.
     work: u64 = 0,
@@ -147,9 +154,9 @@ pub const Limits = struct {
     /// Retained unresolved entries; further issues are counted only.
     issues: u32 = 10_000,
     /// Paired node/edge or leaf visits for tolerance and mismatch descent.
-    tolerance_visits: u64 = 262_144,
+    tolerance_visits: u64 = default_tolerance_visits,
     /// Typed tolerance-path payload bytes (charged encoded size on native).
-    tolerance_payload_bytes: u64 = 8 << 20,
+    tolerance_payload_bytes: u64 = default_tolerance_payload_bytes,
     /// Recursion bound for anonymous subgraphs; deeper scopes are over_budget.
     depth: u32 = 192,
     /// Default and maximum page size.

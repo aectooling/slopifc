@@ -94,6 +94,16 @@ pub const Control = struct {
     /// Stable order, with checks even while sorting a large single group.
     /// Sort bounded runs first, then merge runs with the same tie order.
     pub fn sort(self: Control, a: std.mem.Allocator, phase: Phase, comptime T: type, items: []T, context: anytype, comptime less: fn (@TypeOf(context), T, T) bool) !void {
+        if (items.len <= 1) return self.check(phase, items.len);
+        var sorted = true;
+        for (items[1..], 1..) |item, i| {
+            try self.rows(phase, i);
+            if (less(context, item, items[i - 1])) {
+                sorted = false;
+                break;
+            }
+        }
+        if (sorted) return self.check(phase, items.len);
         if (self.closed[0] == null and self.closed[1] == null and self.cancellation == null and self.poll == null and self.probe == null) {
             wasm_sort.sort(T, items, context, less);
             return;
