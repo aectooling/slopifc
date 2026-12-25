@@ -474,3 +474,264 @@ test "selected and full preparation of edited revisions equal save/reopen" {
     while (o.redo()) |_| {} else |_| {}
     try expectRevisionMatches(&owner);
 }
+
+test "full live projection omits non-geometric records and matches oracle (#299)" {
+    var base_owner = try Owner.open(document("IFC4", &base_rows));
+    defer base_owner.deinit();
+    var base_rev = try Revision.acquire(&base_owner);
+    defer base_rev.release();
+    var base_full = try base_rev.prepare(&base_owner, .full, null, 0);
+    defer base_full.result.render_storage.deinit(a);
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('t.ifc','2026',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;DATA;\n");
+    for (base_rows) |row| {
+        try w.writeAll(row);
+        try w.writeByte('\n');
+    }
+    for (0..500) |i| {
+        const prop_id = 1000 + i * 3;
+        const load_id = prop_id + 1;
+        const act_id = prop_id + 2;
+        try w.print(
+            "#{d}=IFCPROPERTYSINGLEVALUE('P{d}',$,IFCLABEL('V{d}'),$);\n" ++
+                "#{d}=IFCSTRUCTURALLOADSINGLEFORCE($,{d}.,0.,-10.,$,$,$);\n" ++
+                "#{d}=IFCSTRUCTURALPOINTACTION('0000000000000000000001',$,'Act',$,$,#22,$,#{d},.GLOBAL_COORDS.,.F.);\n",
+            .{ prop_id, i, i, load_id, i, act_id, load_id },
+        );
+    }
+    try w.writeAll("ENDSEC;END-ISO-10303-21;\n");
+
+    var bloated_owner = try Owner.open(out.written());
+    defer bloated_owner.deinit();
+    var bloated_rev = try Revision.acquire(&bloated_owner);
+    defer bloated_rev.release();
+    var bloated_full = try bloated_rev.prepare(&bloated_owner, .full, null, 0);
+    defer bloated_full.result.render_storage.deinit(a);
+
+    // Same projected row count and byte-identical render output as the clean baseline.
+    try t.expectEqual(base_full.stats.projected_rows, bloated_full.stats.projected_rows);
+    try expectRevisionMatches(&bloated_owner);
+}
+
+test "edited, appended, deleted and restored omitted rows stay visible in window mode (#299)" {
+    const rows = base_rows ++ [_][]const u8{
+        "#500=IFCPROPERTYSINGLEVALUE('Initial',$,IFCLABEL('A'),$);",
+        "#501=IFCSTRUCTURALLOADSINGLEFORCE('F',0.,0.,-10.,$,$,$);",
+        "#502=IFCSTRUCTURALPOINTACTION('0000000000000000000502',$,'Act',$,$,#22,#13,#501,.GLOBAL_COORDS.,.F.);",
+    };
+    var owner = try Owner.open(document("IFC4", &rows));
+    defer owner.deinit();
+    const model = owner.model;
+    const o = &model.overlay;
+
+    const expectByIdParity = struct {
+        fn run(own: *Owner, check_ids: []const u64) !void {
+            var rev = try Revision.acquire(own);
+            defer rev.release();
+            for (modes) |mode| {
+                var stats: scoped.Stats = .{};
+                var proj: scoped.Projection = undefined;
+                proj.init(a, &rev.borrow, .{ .scope = .full, .topology = mode }, &stats) catch |err| {
+                    if (mode == .window and err == error.AddressWindow) continue;
+                    return err;
+                };
+                defer proj.deinit();
+                const prev = proj.bind();
+                defer proj.unbind(prev);
+                for (check_ids) |id| {
+                    const expected = rev.oracle.file.byId(id);
+                    const actual = proj.file.byId(id);
+                    if (expected) |exp| {
+                        const got = actual orelse return error.TestUnexpectedResult;
+                        try t.expectEqualStrings(exp.type_name, got.type_name);
+                        try t.expectEqual(rev.oracle.file.productPlacementAttr(exp), proj.file.productPlacementAttr(got));
+                    } else {
+                        try t.expect(actual == null);
+                    }
+                }
+            }
+        }
+    }.run;
+
+    // 1. Edit structural activity representation #13 -> $ (transitions semantic -> omitted).
+    try o.begin();
+    try model.replace(502, "#502=IFCSTRUCTURALPOINTACTION('0000000000000000000502',$,'Act',$,$,#22,$,#501,.GLOBAL_COORDS.,.F.);");
+    _ = try o.commit(model.base());
+    try expectByIdParity(&owner, &.{ 500, 501, 502 });
+    try expectRevisionMatches(&owner);
+
+    // 2. Delete omitted structural activity and property, then undo-of-delete and redo.
+    try o.begin();
+    try o.delete(model.base(), model.rowOf(500));
+    try o.delete(model.base(), model.rowOf(502));
+    _ = try o.commit(model.base());
+    try expectByIdParity(&owner, &.{ 500, 501, 502 });
+
+    _ = try o.undo();
+    try expectByIdParity(&owner, &.{ 500, 501, 502 });
+
+    _ = try o.redo();
+    try expectByIdParity(&owner, &.{ 500, 501, 502 });
+
+    _ = try o.undo();
+    try expectByIdParity(&owner, &.{ 500, 501, 502 });
+
+    // 3. Edit base omitted property and append a new omitted property, then point wall bodies at each.
+    try o.begin();
+    try model.replace(500, "#500=IFCPROPERTYSINGLEVALUE('Edited',$,IFCLABEL('B'),$);");
+    const created = try o.reserveIds(model.base(), 3);
+    const appended_prop = created;
+    const rep2 = created + 1;
+    const shape2 = created + 2;
+    var buf: [160]u8 = undefined;
+    _ = try o.create(model.base(), try print(&buf, "#{d}=IFCPROPERTYSINGLEVALUE('Appended',$,IFCLABEL('C'),$);", .{appended_prop}));
+    _ = try o.create(model.base(), try print(&buf, "#{d}=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#{d}));", .{ rep2, appended_prop }));
+    _ = try o.create(model.base(), try print(&buf, "#{d}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{d}));", .{ shape2, rep2 }));
+    try model.replace(12, "#12=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#500));");
+    try model.replace(33, try print(&buf, "#33=IFCWALL('2O2Fr$t4X7Zf8NOew3FLOI',$,'Wall B',$,$,#32,#{d},$,$);", .{shape2}));
+    _ = try o.commit(model.base());
+    try expectByIdParity(&owner, &.{ 500, 501, 502, appended_prop });
+
+    // Malformed bodies referencing edited & appended omitted properties report unsupported_item (not missing_reference)
+    // identically across save/reopen oracle, native hook, and window mode.
+    var rev = try Revision.acquire(&owner);
+    defer rev.release();
+    var oracle_records: [8]diagnostics.Record = undefined;
+    var oracle_report: diagnostics.Report = .{ .records = &oracle_records };
+    var oracle_res = try rev.oracle.render(&.{ 23, 33 }, &oracle_report);
+    defer oracle_res.render_storage.deinit(a);
+    try t.expectEqual(@as(usize, 2), oracle_report.stored_count);
+    for (oracle_report.details()) |rec| {
+        try t.expectEqual(diagnostics.Reason.unsupported_item, rec.reason);
+    }
+
+    for (modes) |mode| {
+        var records: [8]diagnostics.Record = undefined;
+        var report: diagnostics.Report = .{ .records = &records };
+        var res = rev.prepareWith(&owner, .{ .selected_full = &.{ 23, 33 } }, &report, 0, mode, flags) catch |err| {
+            if (mode == .window and err == error.AddressWindow) continue;
+            return err;
+        };
+        defer res.result.render_storage.deinit(a);
+        try expectSameDetails(&oracle_report, &report);
+    }
+}
+
+test "window mode adds leading_row to untouched base row after deleted slot (#299)" {
+    // Downward bump allocator places patched overlay bodies at strictly lower
+    // addresses than the base store, deterministically forcing leading_row > 0.
+    const ReverseBump = struct {
+        buf: []u8,
+        cursor: usize,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const base_addr = @intFromPtr(self.buf.ptr);
+            const cur_addr = base_addr + self.cursor;
+            if (cur_addr < len) return null;
+            const raw_addr = cur_addr - len;
+            const aligned_addr = raw_addr & ~(alignment.toByteUnits() - 1);
+            if (aligned_addr < base_addr) return null;
+            self.cursor = aligned_addr - base_addr;
+            return @ptrFromInt(aligned_addr);
+        }
+        fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+            return false;
+        }
+        fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+            return null;
+        }
+        fn free(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
+    };
+
+    const backing = try a.alloc(u8, 512 * 1024);
+    defer a.free(backing);
+    var bump: ReverseBump = .{ .buf = backing, .cursor = backing.len };
+    const rev_alloc = bump.allocator();
+
+    const rows = [_][]const u8{
+        "#10=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#11=IFCDIRECTION((0.,0.,1.));",
+        "#12=IFCDIRECTION((1.,0.,0.));",
+        "#13=IFCAXIS2PLACEMENT3D(#10,#11,#12);",
+        "#14=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+        "#15=IFCUNITASSIGNMENT((#14));",
+        "#16=IFCPROJECT('0YvctVUKr0kugbFTf53O9L',$,'P',$,$,$,$,$,#15);",
+        "#20=IFCCARTESIANPOINT((10.,20.,30.));",
+        "#21=IFCAXIS2PLACEMENT3D(#20,#11,#12);",
+        "#22=IFCLOCALPLACEMENT($,#21);",
+        "#501=IFCSTRUCTURALLOADSINGLEFORCE('F',0.,0.,-10.,$,$,$);",
+        "#1=IFCPROPERTYSINGLEVALUE('Prop1',$,IFCLABEL('One'),$);",
+        "#2=IFCPROPERTYSINGLEVALUE('Prop2',$,IFCLABEL('Two'),$);",
+        "#3=IFCSTRUCTURALPOINTACTION('0000000000000000000003',$,'Act',$,$,#22,$,#501,.GLOBAL_COORDS.,.F.);",
+    };
+
+    const model = try pin_test.Model.open(rev_alloc, document("IFC4", &rows), 77);
+    const o = &model.overlay;
+    try o.begin();
+    try model.replace(1, "#1=IFCPROPERTYSINGLEVALUE('Prop1Edited',$,IFCLABEL('Updated'),$);");
+    try o.delete(model.base(), model.rowOf(2));
+    _ = try o.commit(model.base());
+
+    const snapshot = try model.acquire();
+    defer snapshot.releaseLocked();
+    var borrow = try pin.Borrow.begin(snapshot);
+    defer borrow.end();
+    const saved = try pin_test.saveSnapshot(a, snapshot);
+    defer a.free(saved);
+    const oracle = try Oracle.open(saved);
+    defer oracle.close();
+
+    const analytic = @import("../analytic/queries.zig");
+    var oracle_ctx = try analytic.Context.initFile(a, &oracle.file);
+    defer oracle_ctx.deinit();
+    var oracle_batch = try oracle_ctx.query(a, &.{ 1, 2, 3 }, .{});
+    defer oracle_batch.deinit();
+    const oracle_json = try oracle_batch.json(a);
+    defer a.free(oracle_json);
+
+    var saw_window_leading = false;
+    for (modes) |mode| {
+        var stats: scoped.Stats = .{};
+        var proj: scoped.Projection = undefined;
+        try proj.init(a, &borrow, .{ .scope = .full, .topology = mode }, &stats);
+        defer proj.deinit();
+        if (mode == .window) {
+            try t.expect(proj.window != null);
+            try t.expect(proj.window.?.leading_row > 0);
+            saw_window_leading = true;
+        }
+        const prev = proj.bind();
+        defer proj.unbind(prev);
+
+        for ([_]u64{ 1, 2, 3 }) |id| {
+            const exp = oracle.file.byId(id);
+            const got = proj.file.byId(id);
+            if (exp) |e| {
+                const g = got orelse return error.TestUnexpectedResult;
+                try t.expectEqualStrings(e.type_name, g.type_name);
+                try t.expectEqualStrings(std.mem.trimEnd(u8, e.source, " \t\r\n"), std.mem.trimEnd(u8, g.source, " \t\r\n"));
+                try t.expectEqual(oracle.file.productPlacementAttr(e), proj.file.productPlacementAttr(g));
+            } else {
+                try t.expect(got == null);
+            }
+        }
+        try t.expectEqual(@import("../parser/ifc_file.zig").ProductPlacementAttr{ .ref_ = 22 }, proj.file.productPlacementAttr(proj.file.byId(3).?));
+
+        var ctx = try analytic.Context.initFile(a, &proj.file);
+        defer ctx.deinit();
+        var batch = try ctx.query(a, &.{ 1, 2, 3 }, .{});
+        defer batch.deinit();
+        const got_json = try batch.json(a);
+        defer a.free(got_json);
+        try t.expectEqualStrings(oracle_json, got_json);
+        try t.expectEqualSlices(f64, &.{ 10, 20, 30 }, &batch.products[2].records[0].frame.?.origin);
+    }
+    try t.expect(saw_window_leading);
+}

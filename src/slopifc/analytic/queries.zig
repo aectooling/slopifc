@@ -207,6 +207,10 @@ const Extraction = struct {
             };
         } else {
             var issues: @import("../geom/diagnostics.zig").Issues = .{};
+            const placement_ref: ?u64 = switch (file.productPlacementAttr(e)) {
+                .ref_ => |ref_id| ref_id,
+                else => null,
+            };
             const placement = mapping.productPlacementReported(file, e, &issues);
             var scale = Mat.identity();
             scale.m[0] = self.context.length_scale.?;
@@ -215,13 +219,13 @@ const Extraction = struct {
             const world = Mat.mul(scale, placement);
             if (issues.incomplete()) {
                 inline for (std.enums.values(Kind)) |kind| if (self.options.includes(kind)) {
-                    var r = self.makeRecord(kind, kind == .placement, e.refIdAt(5), .{});
+                    var r = self.makeRecord(kind, kind == .placement, placement_ref, .{});
                     r.status = if (issues.has(.placement_cycle)) .cycle else if (issues.has(.unsupported_placement)) .unsupported else .malformed;
                     r.reason = "invalid_product_placement";
                     try self.append(r);
                 };
             } else {
-                if (e.refIdAt(5)) |placement_id| {
+                if (placement_ref) |placement_id| {
                     var r = self.makeRecord(.placement, true, placement_id, .{});
                     r.frame = frame(world);
                     try self.append(r);

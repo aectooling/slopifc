@@ -73,7 +73,11 @@ pub export fn slopifc_wasm_product_anchor(handle: u32, express_id: u64, out: *al
     out.* = .{ 0, 0, 0, 0 };
     const file = model.projection_file orelse return ok;
     const product = file.byId(express_id) orelse return ok;
-    const placement = file.refAt(product, 5) orelse return ok;
+    const placement_id = switch (file.productPlacementAttr(product)) {
+        .ref_ => |id| id,
+        else => return ok,
+    };
+    const placement = file.byId(placement_id) orelse return ok;
     if (!placement.isType("IFCLOCALPLACEMENT") and !placement.isType("IFCLINEARPLACEMENT")) return ok;
     var issues: @import("../geom/diagnostics.zig").Issues = .{};
     const matrix = @import("../geom/mapping.zig").productPlacementReported(file, product, &issues);
