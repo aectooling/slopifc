@@ -233,6 +233,7 @@ function segmentsProperlyCross(a: PlanPoint, b: PlanPoint, c: PlanPoint, d: Plan
 /** True when `inner` lies geometrically inside `outer` with strictly smaller area. */
 function ringContainsRing(outer: readonly PlanPoint[], inner: readonly PlanPoint[]): boolean {
   if (Math.abs(signedArea(inner)) >= Math.abs(signedArea(outer)) - weld * weld) return false
+  if (ringsCoincident(outer, inner)) return false
   if (!contains(outer as PlanPoint[], interiorPoint(inner as PlanPoint[]))) return false
   for (let i = 0; i < inner.length; i++) {
     const a = inner[i]!, b = inner[(i + 1) % inner.length]!

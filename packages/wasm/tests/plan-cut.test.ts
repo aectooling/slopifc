@@ -628,6 +628,41 @@ it('nests cross-instance stitched holes, keeps overlapping wall SVG fills solid,
     expect(dedupDxf.match(/\nLWPOLYLINE\n/g)?.length).toBe(4) // 2 outers + 2 unique holes (not 3)
   }
 
+  // 1b6b. Float32-jittered coincident holes (1m mesh translated by (+0.1, +0.1) with (-0.1, -0.1)
+  //       local vertices) must not nest one copy inside the other as a spurious island.
+  const shifted1WithTinyHole = verticalRibbonMesh([
+    ...ringOf(1.5, 2.5),
+    ...ringOf(1.75, 2.25),
+  ].map(([[x0, y0], [x1, y1]]) => [[x0 - 0.1, y0 - 0.1] as const, [x1 - 0.1, y1 - 0.1] as const]))
+  for (const [order, shiftedIndex] of [
+    [[outerWithTinyHole, shifted1WithTinyHole, holeHalfA, holeHalfB], 1],
+    [[holeHalfB, holeHalfA, shifted1WithTinyHole, outerWithTinyHole], 2],
+  ] as const) {
+    const data = makeWallRenderData(order)
+    data.instances.matrices[shiftedIndex * 16 + 12] = 0.1
+    data.instances.matrices[shiftedIndex * 16 + 13] = 0.1
+    const plan = slicePlanCut({ renderData: data, typeNames: wallTypeNames, absoluteElevationMetres: 1.0 })
+    expect(plan.elements).toHaveLength(1)
+    expect(plan.elements[0]!.segments).toHaveLength(0)
+    const areas = plan.elements[0]!.polygons.map(p => [signedArea(p.outer), ...p.holes.map(signedArea)])
+    expect(areas).toHaveLength(2)
+    expect(areas[0]![0]).toBeCloseTo(16, 5)
+    expect(areas[0]![1]).toBeCloseTo(-4, 5)
+    expect(areas[0]!).toHaveLength(2)
+    expect(areas[1]![0]).toBeCloseTo(1, 5)
+    expect(areas[1]![1]).toBeCloseTo(-0.25, 5)
+    expect(areas[1]!).toHaveLength(2)
+    const voidCropJitter = slicePlanCut({
+      renderData: data,
+      typeNames: wallTypeNames,
+      absoluteElevationMetres: 1.0,
+      cropEngineeringXY: [1.85, 1.85, 2.15, 2.15],
+    })
+    expect(voidCropJitter.elements).toHaveLength(0)
+    const jitterDxf = emitPlanDxf(plan, { includeHatches: true })
+    expect(jitterDxf.match(/\nLWPOLYLINE\n/g)?.length).toBe(4)
+  }
+
   // 1b7. Depth-30 overlapping-nested DAG stays fast (O(1) ancestor lookup, no exponential recursion).
   const deepMeshes: { vertices: Float32Array; indices: Uint32Array }[] = []
   for (let d = 0; d < 30; d++) {
