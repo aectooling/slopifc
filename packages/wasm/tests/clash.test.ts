@@ -699,4 +699,99 @@ ENDSEC;END-ISO-10303-21;`
       }
     }
   })
+
+  it('keeps touching open split-edge tubes fast, cancels double slivers, and detects level/upright zero-thickness sheets (#290, #275)', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+
+    // #290: touching tubes with one split edge (open) at 5 mm tolerance reject quickly with 0 clashes.
+    const ring = (n: number, z: number, r: number) =>
+      Array.from({ length: n }, (_, i) => [r * Math.cos((2 * Math.PI * i) / n), r * Math.sin((2 * Math.PI * i) / n), z])
+    const makeTube = (n: number, r: number, s: number, wall: number, split: boolean) => {
+      const h = 0.0413
+      const points = [...ring(n, 0, r), ...ring(n, h, s), ...ring(n, 0, r - wall), ...ring(n, h, s - wall), [(r + s) / 2, 0, h / 2]]
+      const faces = Array.from({ length: n }, (_, i) => {
+        const j = (i + 1) % n
+        return [
+          [i, j, j + n],
+          ...(split && !i ? [[i, j + n, 4 * n], [4 * n, j + n, i + n]] : [[i, j + n, i + n]]),
+          [i + 2 * n, j + 3 * n, j + 2 * n],
+          [i + 2 * n, i + 3 * n, j + 3 * n],
+          [i, j + 2 * n, j],
+          [i, i + 2 * n, j + 2 * n],
+          [i + n, j + n, j + 3 * n],
+          [i + n, j + 3 * n, i + 3 * n],
+        ]
+      }).flat()
+      return { points, faces }
+    }
+    for (const n of [12, 48]) {
+      const t0 = makeTube(n, 0.01685, 0.01685, 0.00325, true)
+      const t1 = makeTube(n, 0.01685, 0.01065, 0.0026, false)
+      const model = await runtime.createModel({ schema: 'IFC4', timestamp: '2026-01-01T00:00:00' })
+      try {
+        const { bodyContext } = model.edit.bootstrap({ projectName: 'P' })
+        model.edit.transaction((tx) => {
+          type Val = string | number | bigint | null | Val[] | { kind: 'omitted' } | { kind: 'string'; value: string } | { kind: 'real64'; value: number } | { kind: 'ref'; expressID: bigint } | { kind: 'list'; values: any[] }
+          const enc = (v: Val): any =>
+            v === null ? { kind: 'omitted' } : typeof v === 'string' ? { kind: 'string', value: v } : typeof v === 'number' ? { kind: 'real64', value: v } : typeof v === 'bigint' ? { kind: 'ref', expressID: v } : Array.isArray(v) ? { kind: 'list', values: v.map(enc) } : v
+          const make = (type: string, ...values: Val[]) => tx.createTyped(type, values.map(enc))
+          for (const [k, { points, faces }] of [t0, t0, t1].entries()) {
+            const at = k ? [Math.round((42.57935 + (k - 1) * 0.0413) * 1e6) / 1e6, 8, 2.89] : [0, 0, 0]
+            const { meshIDs } = tx.addTriangleMeshes({ positions: Float64Array.from(points.flat()), indices: Uint32Array.from(faces.flat()), offsets: Uint32Array.of(0, 0), closed: Uint8Array.of(0) })
+            make('IfcPipeFitting', model.edit.generateGlobalId(), null, null, null, null, make('IfcLocalPlacement', null, make('IfcAxis2Placement3D', make('IfcCartesianPoint', at), make('IfcDirection', [1, 0, 0]), make('IfcDirection', [0, 1, 0]))), make('IfcProductDefinitionShape', null, null, [make('IfcShapeRepresentation', bodyContext, 'Body', 'Tessellation', [meshIDs[0]!])]), null, null)
+          }
+        })
+        const session = await runtime.openSession(model.edit.save(), { worker: false })
+        try {
+          await session.prepareSnapshot({ render: {} })
+          const { rows, summary } = await session.detectClashes({ mode: 'hard', hardToleranceM: 0.005, checkContainment: false })
+          expect(rows).toHaveLength(0)
+          expect(Number(summary.detect_ns) / 1e6).toBeLessThan(100)
+        } finally {
+          session.dispose()
+        }
+      } finally {
+        model.close()
+      }
+    }
+
+    // #275: level (XY) and upright (YZ) zero-thickness sheets piercing a 2x2x20 m column detect at every tolerance.
+    for (const [upright, expectedDepth] of [[false, 1.0], [true, 0.7]] as const) {
+      const model = await runtime.createModel({ schema: 'IFC4X3_ADD2', timestamp: '2026-01-01T00:00:00' })
+      try {
+        const { bodyContext } = model.edit.bootstrap({ projectName: 'P' })
+        const [sheetId, colId] = model.edit.transaction((tx) => {
+          type Val = string | number | bigint | null | Val[] | { kind: 'enumeration'; value: string }
+          const enc = (v: Val): any =>
+            v === null ? { kind: 'omitted' } : typeof v === 'string' ? { kind: 'string', value: v } : typeof v === 'number' ? { kind: 'real64', value: v } : typeof v === 'bigint' ? { kind: 'ref', expressID: v } : Array.isArray(v) ? { kind: 'list', values: v.map(enc) } : v
+          const make = (type: string, ...values: Val[]) => tx.createTyped(type, values.map(enc))
+          const at = (p: number[]) => make('IfcLocalPlacement', null, make('IfcAxis2Placement3D', make('IfcCartesianPoint', p), null, null))
+          const prod = (type: string, kind: string, item: bigint, p: number[]) =>
+            make(type, model.edit.generateGlobalId(), null, null, null, null, at(p), make('IfcProductDefinitionShape', null, null, [make('IfcShapeRepresentation', bodyContext, 'Body', kind, [item])]), null, null)
+          const corners = [[-50, -50], [50, -50], [50, 50], [-50, 50]].map(([a, b]) => (upright ? [0, a!, b!] : [a!, b!, 10]))
+          const { meshIDs } = tx.addTriangleMeshes({ positions: Float64Array.from(corners.flat()), indices: Uint32Array.of(0, 1, 2, 0, 2, 3), offsets: Uint32Array.of(0, 0), closed: Uint8Array.of(0) })
+          const box = make('IfcExtrudedAreaSolid', make('IfcRectangleProfileDef', { kind: 'enumeration', value: 'AREA' }, null, null, 2, 2), null, make('IfcDirection', [0, 0, 1]), 20)
+          return [prod('IfcBuildingElementProxy', 'Tessellation', meshIDs[0]!, [0, 0, 0]), prod('IfcColumn', 'SweptSolid', box, [0.3, 12, 0])]
+        })
+        const session = await runtime.openSession(model.edit.save(), { worker: false })
+        try {
+          await session.prepareSnapshot({ render: {} })
+          for (const hardToleranceM of [0, 0.001, 0.01, 0.1]) {
+            const { rows } = await session.detectClashes({
+              mode: 'hard',
+              hardToleranceM,
+              setA: [{ expressIDs: [Number(sheetId)] }],
+              setB: [{ expressIDs: [Number(colId)] }],
+            })
+            expect(rows).toHaveLength(1)
+            expect(rows[0]!.penetration_depth_m).toBeCloseTo(expectedDepth, 3)
+          }
+        } finally {
+          session.dispose()
+        }
+      } finally {
+        model.close()
+      }
+    }
+  })
 })
