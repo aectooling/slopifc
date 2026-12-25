@@ -1716,6 +1716,41 @@ noinline fn openBoxDepthBound(
     }
     return upper;
 }
+/// Fast interior witness probe for an uncrossed open component whose depth
+/// search was pruned by `hard_tolerance_m`, preserving whole-mesh containment
+/// metadata independently of tolerance.
+noinline fn openComponentHasInteriorPoint(
+    s: Shape,
+    s_comps: Components,
+    comp: Component,
+    other: Shape,
+    ob_cap: Box,
+    c: *t.Control,
+) !bool {
+    const sv = s.m.apply(comp.sample);
+    if (ob_cap.contains(Box.point(sv))) {
+        const pr = try ray(other, sv, c);
+        if (pr.inside and !pr.grazed and (try surfaceDistance(other, sv, c)) > eps) return true;
+    }
+    for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
+        try c.tick();
+        const w = s.m.apply(lv);
+        if (!ob_cap.contains(Box.point(w))) continue;
+        const pr = try ray(other, w, c);
+        if (pr.inside and !pr.grazed and (try surfaceDistance(other, w, c)) > eps) return true;
+    }
+    const ob_center = ob_cap.center();
+    for (s_comps.open_tris[comp.first_tri..][0..comp.tri_count]) |ti| {
+        try c.tick();
+        const tr = s.tri(ti);
+        for ([2]V{ scale(tr[0] + tr[1] + tr[2], 1.0 / 3.0), closestPoint(ob_center, tr) }) |w| {
+            if (!ob_cap.contains(Box.point(w))) continue;
+            const pr = try ray(other, w, c);
+            if (pr.inside and !pr.grazed and (try surfaceDistance(other, w, c)) > eps) return true;
+        }
+    }
+    return false;
+}
 pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *t.Control) !Hit {
     if (a_in.mesh.indices.len < 3 or b_in.mesh.indices.len < 3) return .{};
     var a = a_in;
@@ -1737,13 +1772,15 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
 
     var local_comps_arena = std.heap.ArenaAllocator.init(alloc);
     defer local_comps_arena.deinit();
-    const a_comps = try a.resolveComponents(local_comps_arena.allocator(), alloc, c);
-    const b_comps = try b.resolveComponents(local_comps_arena.allocator(), alloc, c);
-    a.comps = a_comps;
-    b.comps = b_comps;
+    var a_comps: Components = .{ .items = &.{}, .unique_verts = &.{}, .all_closed = false, .any_closed = false };
+    var b_comps: Components = .{ .items = &.{}, .unique_verts = &.{}, .all_closed = false, .any_closed = false };
     var hard = false;
     var extent = closed_extent;
     if (may_hard) {
+        a_comps = try a.resolveComponents(local_comps_arena.allocator(), alloc, c);
+        b_comps = try b.resolveComponents(local_comps_arena.allocator(), alloc, c);
+        a.comps = a_comps;
+        b.comps = b_comps;
         a.bindRayTree();
         b.bindRayTree();
         a.ray_dirs = shapeRayDirs(a.m, a_comps.ray_basis);
@@ -1767,6 +1804,17 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
             }
             hard = extent > eps and extent >= c.req.hard_tolerance_m;
         }
+    } else {
+        // Separated clearance-only pairs skip topology/ray-tree construction;
+        // reuse already-cached components if a previous touching pair built them.
+        if (a.comps_slot) |slot| if (slot.*) |existing| {
+            a_comps = existing;
+            a.comps = existing;
+        };
+        if (b.comps_slot) |slot| if (slot.*) |existing| {
+            b_comps = existing;
+            b.comps = existing;
+        };
     }
     if (!hard and hit.closest.sq == 0) return hit;
     const solid_extent = if (a_comps.all_closed and b_comps.all_closed) closed_extent else extent;
@@ -2051,52 +2099,20 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                     // local slab axes before entering exact branch-and-bound.
                     const open_cap = openBoxDepthBound(comp.bounds, s.m, cb, other_local, other, ob_cap, s_from_other, other_from_s);
                     if (open_cap <= eps) continue;
-                    if (c.req.hard_tolerance_m > 0 and open_cap < c.req.hard_tolerance_m) {
-                        // Even when this shallow component cannot reach hard_tolerance_m,
-                        // preserve whole-mesh containment metadata if every component of a
-                        // multi-component open mesh lies strictly inside `other`.
-                        if (check_containment and !comp_crossed and !any_crossed_comp and s_comps.items.len > 1 and ob_all.contains(cb)) {
-                            var found_inside = false;
-                            const sv = s.m.apply(comp.sample);
-                            if (ob_cap.contains(Box.point(sv))) {
-                                const pr = try ray(other, sv, c);
-                                if (pr.inside and !pr.grazed and (try surfaceDistance(other, sv, c)) > eps) {
-                                    found_inside = true;
-                                }
-                            }
-                            if (!found_inside) {
-                                for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
-                                    try c.tick();
-                                    const w = s.m.apply(lv);
-                                    if (!ob_cap.contains(Box.point(w))) continue;
-                                    const pr = try ray(other, w, c);
-                                    if (pr.inside and !pr.grazed and (try surfaceDistance(other, w, c)) > eps) {
-                                        found_inside = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (!found_inside) {
-                                for (s_comps.open_tris[comp.first_tri..][0..comp.tri_count]) |ti| {
-                                    try c.tick();
-                                    const tr = s.tri(ti);
-                                    const w = scale(tr[0] + tr[1] + tr[2], 1.0 / 3.0);
-                                    if (!ob_cap.contains(Box.point(w))) continue;
-                                    const pr = try ray(other, w, c);
-                                    if (pr.inside and !pr.grazed and (try surfaceDistance(other, w, c)) > eps) {
-                                        found_inside = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (found_inside) inside_uncrossed_comps += 1;
-                        }
-                        continue;
+                    var max_depth: f64 = 0;
+                    if (c.req.hard_tolerance_m <= 0 or open_cap >= c.req.hard_tolerance_m) {
+                        max_depth = try maxOpenComponentDepth(alloc, s, s_comps, comp, other, ob_cap, open_cap, &hit.box, c);
                     }
-                    const max_depth = try maxOpenComponentDepth(alloc, s, s_comps, comp, other, ob_cap, open_cap, &hit.box, c);
                     if (max_depth > eps) {
                         if (!comp_crossed) inside_uncrossed_comps += 1;
                         hit.depth = @max(hit.depth, max_depth);
+                    } else if (c.req.hard_tolerance_m > 0 and check_containment and !comp_crossed and !any_crossed_comp and s_comps.items.len > 1 and ob_all.contains(cb)) {
+                        // Even when hard_tolerance_m pruned either the whole component
+                        // or every constituent triangle inside maxOpenComponentDepth,
+                        // preserve whole-mesh containment metadata.
+                        if (try openComponentHasInteriorPoint(s, s_comps, comp, other, ob_cap, c)) {
+                            inside_uncrossed_comps += 1;
+                        }
                     }
                     continue;
                 }

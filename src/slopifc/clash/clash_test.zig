@@ -2652,4 +2652,77 @@ test "review regressions: component-local cancellation, large-offset cap, OOM sa
             try std.testing.checkAllAllocationFailures(std.testing.allocator, oomCache, .{m});
         }
     }
+
+    // 6. Folded multi-triangle open component whose component cap >= tol while every constituent
+    //    triangle has tri_cap < tol must still preserve whole-mesh containment=true across tolerances.
+    {
+        const fv = [_]f32{ 0.125, 0.125, 0, 0.125, 0.125, 1, 0.125, 0.5, 0, 0.5, 0.125, 0, 0.375, 0.375, 0.5, 0.625, 0.375, 0.5, 0.5, 0.625, 0.5 };
+        var fm = t.Mesh{ .vertices = &fv, .indices = &.{ 0, 1, 2, 1, 0, 3, 4, 5, 6 }, .stride = 3, .bounds = .{} };
+        for (0..3) |i| fm.bounds = fm.bounds.join(t.Box.triangle(fm.triangle(@intCast(i))));
+        var q = product(2, 0);
+        q.geometry = 1;
+        const d: f64 = 5e-10;
+        q.matrix.offset[2] = d;
+        q.matrix.cols[2][2] = 1 - 2 * d;
+        for ([_]f64{ 0.001, 0.10, 0.25 }) |tol| {
+            var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = tol } };
+            const r = try engine.run(a, std.testing.allocator, .{ .products = &.{ p, q }, .meshes = &.{ mesh, fm }, .excluded = .{} }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 1), r.rows.len);
+            try std.testing.expect(r.rows[0].containment);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.5), r.rows[0].penetration_depth_m, 1e-4);
+        }
+    }
+
+    // 7. Separated clearance-only queries skip component/ray-tree construction and stay well within
+    //    the 300k work budget on a 4,096-segment oblique cylinder and 128 MiB limit on 256x256 & 400x400 grids.
+    {
+        const Counter = @import("../edit/compare/counter.zig").Counter;
+        var data = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer data.deinit();
+
+        // 4,096-segment oblique cylinder vs separated unit cube (flags=2, work_budget=300k).
+        const h = @sqrt(@as(f64, 0.5));
+        const pipe = try buildPipeMesh(data.allocator(), 4096, 1, 32, .{ .cols = .{ .{ -h, h, 0 }, .{ 0, 0, 1 }, .{ h, h, 0 } }, .offset = @splat(0) });
+        var q_pipe = product(2, 0);
+        q_pipe.matrix.offset = .{ 0.25, 0.25, 1.0625 };
+        q_pipe.geometry = 1;
+        {
+            var counter = Counter{ .child = std.heap.page_allocator };
+            var run_arena = std.heap.ArenaAllocator.init(counter.interface());
+            defer run_arena.deinit();
+            var ctrl = t.Control{ .req = .{ .flags = 2, .clearance_m = 0.125, .work_budget = 300_000 } };
+            const r = try engine.run(run_arena.allocator(), counter.interface(), .{ .products = &.{ p, q_pipe }, .meshes = &.{ pipe, mesh }, .excluded = .{} }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 1), r.rows.len);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.0625), r.rows[0].clearance_distance_m, 1e-6);
+            try std.testing.expect(ctrl.work <= 300_000);
+        }
+
+        // 256x256 (shared arena scratch) and 400x400 (separate scratch) flat grids vs separated cube
+        // under 128 MiB memory limit at flags 2 and 34.
+        for ([_]u32{ 256, 400 }) |n| {
+            var b = MeshBuilder{ .a = data.allocator() };
+            for (0..n + 1) |y| for (0..n + 1) |x| {
+                try b.vertex(.{ @floatFromInt(x), @floatFromInt(y), 0 });
+            };
+            for (0..n) |y| for (0..n) |x| {
+                const i: u32 = @intCast(y * (n + 1) + x);
+                try b.quad(i, i + 1, i + n + 2, i + n + 1);
+            };
+            const grid_m = b.mesh();
+            var q_grid = product(2, 0);
+            q_grid.matrix.offset = .{ 0.25, 0.25, 0.0625 };
+            q_grid.geometry = 1;
+            const shared_arena = n == 256;
+            for ([_]u32{ 2, 34 }) |flags| {
+                var counter = Counter{ .child = std.heap.page_allocator, .limit = 128 << 20 };
+                var run_arena = std.heap.ArenaAllocator.init(counter.interface());
+                defer run_arena.deinit();
+                var ctrl = t.Control{ .req = .{ .flags = flags, .clearance_m = 0.125, .memory_limit_bytes = 128 << 20 } };
+                const r = try engine.run(run_arena.allocator(), if (shared_arena) run_arena.allocator() else counter.interface(), .{ .products = &.{ p, q_grid }, .meshes = &.{ grid_m, mesh }, .excluded = .{} }, &ctrl);
+                try std.testing.expectEqual(@as(usize, 1), r.rows.len);
+                try std.testing.expectApproxEqAbs(@as(f64, 0.0625), r.rows[0].clearance_distance_m, 1e-6);
+                try std.testing.expect(!counter.refused);
+            }
+        }
+    }
 }
