@@ -21,7 +21,7 @@ type Keys<T> = { readonly [K in keyof Required<T>]: true }
 const selection = { expressIDs: true, entityTypes: true, includeSubtypes: true } as const
 const output = { scopes: true, subtractOpenings: true, coordinateToOrigin: true, includeBounds: true, includeNormals: true, creaseNormals: true } as const
 const batchLimits = { diagnostics: true, targetBytes: true, outputLimitBytes: true, scratchLimitBytes: true, contextLimitBytes: true, cacheLimitBytes: true } as const
-const edited = { ...output, expectedRevision: true, maxRequestBytes: true } as const
+const edited = { ...output, curveQuality: true, expectedRevision: true, maxRequestBytes: true } as const
 const wasmSource = { wasmUrl: true, wasmBinary: true, wasmModule: true, initialMemoryPages: true, maximumMemoryPages: true } as const
 
 export const createKeys: Keys<CreateSlopIfcOptions> = { ...wasmSource, fetch: true }
@@ -43,7 +43,7 @@ const batchKeys: Keys<IfcGeometryBatchOptions> = { ...output, ...selection, ...b
 export const editedPrepareKeys: Keys<IfcGeometryPrepareOptions> = { ...edited, ...selection, modelOrigin: true }
 export const editedBatchKeys: Keys<IfcEditedGeometryBatchOptions> = { ...edited, ...selection, ...batchLimits }
 export const editedStreamKeys: Keys<IfcEditedGeometryStreamOptions> = { ...edited, ...batchLimits, windowBytes: true, frame: true }
-export const viewGeometryKeys: Keys<IfcViewGeometryOptions> = { ...output, expressIDs: true, includeSubtypes: true, maxRequestBytes: true, modelOrigin: true }
+export const viewGeometryKeys: Keys<IfcViewGeometryOptions> = { ...output, curveQuality: true, expressIDs: true, includeSubtypes: true, maxRequestBytes: true, modelOrigin: true }
 export const refreshSceneKeys: Keys<IfcGeometryRefreshSceneOptions> = { ...edited, modelOrigin: true, sceneProducts: true, cacheState: true, cacheBailedOut: true }
 export const refreshKeys: Keys<IfcGeometryRefreshOptions> = { maxRequestBytes: true, maxVisits: true, maxProducts: true, scenePercent: true, buildIndex: true, fullRefresh: true, fullMaxRequestBytes: true, windowBytes: true }
 
@@ -84,9 +84,13 @@ export function checkOptionKeys(options: unknown, keys: Readonly<Record<string, 
   }
 }
 
+export function checkCurveQualityKeys(curveQuality: unknown): void {
+  checkOptionKeys(curveQuality, curveKeys, 'curveQuality')
+}
+
 function checkRenderKeys(render: unknown, keys: Readonly<Record<string, true>>, where: string): void {
   checkOptionKeys(render, keys, where)
-  checkOptionKeys((render as RenderOptions | undefined)?.curveQuality, curveKeys, 'curveQuality')
+  checkCurveQualityKeys((render as RenderOptions | undefined)?.curveQuality)
 }
 
 export function checkBatchOptions(options: IfcGeometryBatchOptions): void {

@@ -253,3 +253,148 @@ it('handles negative cut offsets with includeBelowCut, control chars in DXF text
   expect(chained.polygons).toHaveLength(1)
   expect(chained.polygons[0]!.holes).toHaveLength(1)
 })
+
+// Multi-body product fixture for #261: build one product whose Body representation
+// contains the requested extruded rectangular solids (and optional hollow box).
+function multiBodySource(
+  type: 'IFCDOOR' | 'IFCWALL',
+  solids: readonly { x: number; y: number; w: number; d: number; hole?: { w: number; d: number } }[],
+): Uint8Array {
+  const seed = readFileSync(new URL('../../../src/slopifc/testing/bootstrap-ifc4.ifc.txt', import.meta.url), 'utf8')
+  const rows = ['#26=IFCDIRECTION((0.,0.,1.));']
+  let id = 50
+  const add = (entity: string, args: string) => {
+    const ref = '#' + id++
+    rows.push(ref + '=' + entity + '(' + args + ');')
+    return ref
+  }
+  const guid = () => "'" + String(id).padStart(22, '0') + "'"
+  const poly = (pts: readonly (readonly [number, number])[]) => {
+    const refs = pts.map(([px, py]) => add('IFCCARTESIANPOINT', `(${px}.,${py}.)`))
+    return add('IFCPOLYLINE', `(${[...refs, refs[0]!].join(',')})`)
+  }
+  const itemRefs = solids.map(s => {
+    const pt = add('IFCCARTESIANPOINT', `(${s.x}.,${s.y}.,0.)`)
+    const axes = add('IFCAXIS2PLACEMENT3D', `${pt},$,$`)
+    let profile: string
+    if (s.hole) {
+      const hw = s.w / 2, hd = s.d / 2, ihw = s.hole.w / 2, ihd = s.hole.d / 2
+      const outer = poly([[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]])
+      const inner = poly([[-ihw, -ihd], [ihw, -ihd], [ihw, ihd], [-ihw, ihd]])
+      profile = add('IFCARBITRARYPROFILEDEFWITHVOIDS', `.AREA.,$,${outer},(${inner})`)
+    } else {
+      profile = add('IFCRECTANGLEPROFILEDEF', `.AREA.,$,$,${s.w}.,${s.d}.`)
+    }
+    return add('IFCEXTRUDEDAREASOLID', `${profile},${axes},#26,2200.`)
+  })
+  const placement = add('IFCLOCALPLACEMENT', '#16,#7')
+  const rep = add('IFCSHAPEREPRESENTATION', `#9,'Body','SweptSolid',(${itemRefs.join(',')})`)
+  const shape = add('IFCPRODUCTDEFINITIONSHAPE', `$,$,(${rep})`)
+  const tail = type === 'IFCDOOR' ? ',$,$,$,$,$,$' : ',$,$'
+  const product = add(type, `${guid()},$,'MultiBody',$,$,${placement},${shape}${tail}`)
+  add('IFCRELCONTAINEDINSPATIALSTRUCTURE', `${guid()},$,$,$,(${product}),#17`)
+  return new TextEncoder().encode(seed.replace(/ENDSEC;\s*END-ISO/, rows.join('\n') + '\nENDSEC;\nEND-ISO'))
+}
+
+it('chains touching multi-body products into closed outlines without loose lines (#261)', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const runtime = await createSlopIfc({ wasmBinary })
+
+  // All 5 cases from #261 (millimetre project):
+  const cases = [
+    {
+      name: 'one box',
+      solids: [{ x: 450, y: 0, w: 900, d: 50 }],
+      expectedPolygons: 1,
+    },
+    {
+      name: 'two boxes apart',
+      solids: [{ x: 50, y: 0, w: 100, d: 50 }, { x: 850, y: 0, w: 100, d: 50 }],
+      expectedPolygons: 2,
+    },
+    {
+      name: 'panel between two stiles, same thickness',
+      solids: [
+        { x: 50, y: 0, w: 100, d: 50 },
+        { x: 450, y: 0, w: 700, d: 50 },
+        { x: 850, y: 0, w: 100, d: 50 },
+      ],
+      expectedPolygons: 3,
+    },
+    {
+      name: 'thinner panel between two stiles',
+      solids: [
+        { x: 50, y: 0, w: 100, d: 50 },
+        { x: 450, y: 0, w: 700, d: 30 },
+        { x: 850, y: 0, w: 100, d: 50 },
+      ],
+      expectedPolygons: 3,
+    },
+    {
+      name: 'panel 5 mm let into stiles',
+      solids: [
+        { x: 50, y: 0, w: 100, d: 50 },
+        { x: 450, y: 0, w: 710, d: 30 },
+        { x: 850, y: 0, w: 100, d: 50 },
+      ],
+      expectedPolygons: 3,
+    },
+  ] as const
+
+  for (const c of cases) {
+    const snapshot = await runtime.prepareSnapshot(multiBodySource('IFCDOOR', c.solids), {
+      worker: false,
+      includeLevels: true,
+      metadata: { attributes: ['GlobalId'] },
+    })
+    const plan = slicePlanCut({ ...snapshot, absoluteElevationMetres: 1.0 })
+    expect(plan.elements, c.name).toHaveLength(1)
+    const door = plan.elements[0]!
+    expect(door.polygons, `${c.name} outlines`).toHaveLength(c.expectedPolygons)
+    expect(door.segments, `${c.name} loose lines`).toHaveLength(0)
+
+    // Cropping across touching bodies also keeps closed polygons with 0 loose lines.
+    if (c.expectedPolygons === 3) {
+      const cropped = slicePlanCut({ ...snapshot, absoluteElevationMetres: 1.0, cropEngineeringXY: [0.05, -0.1, 0.85, 0.1] })
+      expect(cropped.elements).toHaveLength(1)
+      expect(cropped.elements[0]!.polygons, `${c.name} cropped outlines`).toHaveLength(3)
+      expect(cropped.elements[0]!.segments, `${c.name} cropped loose lines`).toHaveLength(0)
+
+      // SVG emits one closed path with 3 subpaths and no loose <line> elements in the door group.
+      const svg = emitPlanSvg(plan)
+      const root = parseXml(svg)
+      const doorGroup = descendants(root).find(n => n.name === 'g' && n.attributes['data-layer'] === 'A-DOOR-CUT')!
+      expect(descendants(doorGroup).filter(n => n.name === 'line')).toHaveLength(0)
+      const path = descendants(doorGroup).find(n => n.name === 'path')!
+      expect(path.attributes.d!.split('Z').filter(s => s.trim())).toHaveLength(3)
+    }
+  }
+
+  // Hollow body (outer + interior hole) touching a solid sibling body in one product,
+  // plus DXF hatch emission on A-WALL-CUT.
+  const hollowSnapshot = await runtime.prepareSnapshot(multiBodySource('IFCWALL', [
+    { x: 200, y: 0, w: 400, d: 400, hole: { w: 200, d: 200 } },
+    { x: 500, y: 0, w: 200, d: 400 },
+  ]), {
+    worker: false,
+    includeLevels: true,
+    metadata: { attributes: ['GlobalId'] },
+  })
+  const hollowPlan = slicePlanCut({ ...hollowSnapshot, absoluteElevationMetres: 1.0 })
+  expect(hollowPlan.elements).toHaveLength(1)
+  const wall = hollowPlan.elements[0]!
+  expect(wall.polygons).toHaveLength(2)
+  expect(wall.segments).toHaveLength(0)
+  expect(wall.polygons.map(p => p.holes.length).sort()).toEqual([0, 1])
+
+  const dxf = emitPlanDxf(hollowPlan, { includeHatches: true })
+  expect(dxf.match(/\nLWPOLYLINE\n/g)?.length).toBe(3) // 1 outer + 1 hole + 1 touching box
+  expect(dxf.match(/\nHATCH\n/g)?.length).toBe(2)
+  // No loose LINE entities on A-WALL-CUT.
+  const dxfLines = dxf.split('\n')
+  for (let i = 0; i < dxfLines.length - 6; i++) {
+    if (dxfLines[i] === 'LINE' && dxfLines[i + 6] === 'A-WALL-CUT') {
+      throw new Error('Unexpected loose LINE on A-WALL-CUT for hollow touching body')
+    }
+  }
+})

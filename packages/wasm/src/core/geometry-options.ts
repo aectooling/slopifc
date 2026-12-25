@@ -8,6 +8,7 @@ import type { RawBatchOptions } from '../abi/raw-api.types.js'
 import type { IfcGeometryRefresh, IfcGeometryRefreshOptions, IfcGeometryRefreshScene, IfcGeometryRefreshSceneOptions } from './geometry-refresh.types.js'
 import type { IfcEditedGeometryStreamSummary, IfcEditedGeometryStreamStep, IfcAsyncEditedGeometryStream, IfcGeometryStreamFrame } from './geometry-stream.types.js'
 import { resolvePrepareOptions } from './prepare-options.js'
+import { checkCurveQualityKeys } from './option-keys.js'
 
 export function resolveBatchLimits(options: IfcGeometryBatchOptions): RawBatchOptions {
   const defaults = { targetBytes: 8 << 20, outputLimitBytes: 64 << 20, scratchLimitBytes: 96 << 20, contextLimitBytes: 160 << 20, cacheLimitBytes: 64 << 20 }
@@ -152,12 +153,18 @@ export function createAsyncEditedGeometryStream(
 export function geometryAdmissionCompatible(displayed: IfcGeometryAdmission, next: IfcGeometryAdmission): boolean {
   return displayed.normalMode === next.normalMode && displayed.normalMode !== 'unknown' && displayed.preflightEnabled === next.preflightEnabled
 }
+function copyCurveQuality(value: unknown): import('./prepare-options.types.js').CurveQualityOptions | null {
+  if (value === null) return null
+  if (typeof value !== 'object' || Array.isArray(value)) throw new IfcInvalidArgumentError('curveQuality must be an options object or null')
+  return { ...(value as import('./prepare-options.types.js').CurveQualityOptions) }
+}
 /** Read caller options once, by index, before they cross a worker boundary. */
 export function copyEditedOptions<T extends IfcGeometryPrepareOptions>(options: T | undefined): T {
   if (options === undefined) return {} as T
   if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new IfcInvalidArgumentError('edited geometry options must be an object')
   // The spread reads each property once; everything after reads the copy.
   const copy = { ...options }
+  if (copy.curveQuality !== undefined) copy.curveQuality = copyCurveQuality(copy.curveQuality)
   if (copy.modelOrigin !== undefined) {
     const origin = copy.modelOrigin
     if (origin === null || typeof origin !== 'object' || origin.length !== 3) throw new IfcInvalidArgumentError('modelOrigin must contain three finite coordinates')
@@ -238,7 +245,12 @@ export function createAsyncEditedGeometry(
  * so both refuse the same options with `invalid_argument`.
  */
 export function validateEditedOptions(options: IfcEditedGeometryOptions) {
-  if ('curveQuality' in options && (options as { curveQuality?: unknown }).curveQuality !== undefined) throw new IfcInvalidArgumentError('curveQuality is not supported for edited geometry')
+  if (options.curveQuality !== undefined) {
+    if (options.curveQuality !== null && (typeof options.curveQuality !== 'object' || Array.isArray(options.curveQuality))) {
+      throw new IfcInvalidArgumentError('curveQuality must be an options object or null')
+    }
+    checkCurveQualityKeys(options.curveQuality)
+  }
   if (options.expressIDs !== undefined && !Array.isArray(options.expressIDs)) throw new IfcInvalidArgumentError('expressIDs must be an array')
   if (options.scopes !== undefined && !Array.isArray(options.scopes)) throw new IfcInvalidArgumentError('scopes must be an array')
   for (const key of ['subtractOpenings', 'coordinateToOrigin', 'includeBounds', 'includeNormals', 'creaseNormals', 'includeSubtypes'] as const) {
@@ -307,6 +319,7 @@ export function copySceneOptions(options: IfcGeometryRefreshSceneOptions | undef
     if (origin === null || typeof origin !== 'object' || typeof origin.length !== 'number' || origin.length !== 3) throw new IfcInvalidArgumentError('modelOrigin must hold three numbers')
     copy.modelOrigin = [Number(origin[0]), Number(origin[1]), Number(origin[2])]
   }
+  if (copy.curveQuality !== undefined) copy.curveQuality = copyCurveQuality(copy.curveQuality)
   if (copy.scopes !== undefined) copy.scopes = Array.isArray(copy.scopes) ? [...copy.scopes] : copy.scopes
   return copy
 }

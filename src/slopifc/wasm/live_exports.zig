@@ -35,6 +35,7 @@ const roles = @import("../edit/role_index.zig");
 const scoped = @import("../edit/scoped_geometry.zig");
 const live = @import("../live_geometry.zig");
 const batches = @import("../geometry_batches.zig");
+const curve_quality = @import("../geom/curve_quality.zig");
 const geometry_report = @import("../geometry_report.zig");
 const models = @import("model.zig");
 const Model = models.Model;
@@ -183,6 +184,11 @@ pub const LiveState = struct {
     patches: std.ArrayList(PatchEntry) = .empty,
     next_scene: u32 = 1,
     next_patch: u32 = 1,
+    /// Optional per-model override for live/refresh geometry curve sampling.
+    /// When `curve_quality_set` is false, live/refresh calls inherit
+    /// `model.curve_quality_options`.
+    curve_quality_set: bool = false,
+    curve_quality_options: ?curve_quality.Options = null,
 };
 
 pub const SceneEntry = struct { id: u32, scene: *refresh.Scene };
@@ -484,7 +490,7 @@ fn prepareInto(model: *Model, state: *LiveState, snapshot: *pin.Snapshot, flags:
         .scope = if (selected) |s| .{ .selected = s } else .full,
         .index = view,
         .frame = frame,
-        .quality = model.curve_quality_options,
+        .quality = curveQuality(model, state),
         .limit_bytes = limitOf(o.limit_bytes),
     }, stats) catch |err| return failure(err);
     state.stats.retained_bytes = batch.output.active_bytes;
@@ -531,7 +537,7 @@ pub export fn slopifc_wasm_edit_live_begin_batches(handle: u32, pin_id: u32, own
             .cache_limit_bytes = o.cache_limit_bytes,
             .mode = if (o.mode == 0) .best_effort else .strict,
         },
-        .quality = model.curve_quality_options,
+        .quality = curveQuality(model, state),
         .limit_bytes = limitOf(o.limit_bytes),
     }, &stats) catch |err| {
         const status = failureIn(snapshot, err);
@@ -658,6 +664,45 @@ pub export fn slopifc_wasm_edit_live_admission(handle: u32, pin_id: u32, owner: 
         .mapped_items = admission.mapped_items,
         .representation_maps = admission.representation_maps,
     };
+    return ok;
+}
+
+pub fn curveQuality(model: *const Model, state: *const LiveState) ?curve_quality.Options {
+    return if (state.curve_quality_set) state.curve_quality_options else model.curve_quality_options;
+}
+
+/// Configure curve sampling for subsequent live-geometry and refresh calls.
+/// mode 0 = legacy (null), mode 1 = adaptive options, mode 2 = inherit model's
+/// `prepare()` curve quality. Allowed while open, sealed or editing; never
+/// mutates `model.curve_quality_options`.
+pub export fn slopifc_wasm_edit_live_curve_quality(
+    handle: u32,
+    mode: u32,
+    chord_error_metres: f64,
+    max_angle_radians: f64,
+    max_segments: u32,
+) i32 {
+    const model = switch (requireLive(handle)) {
+        .status => |s| return s,
+        .model => |m| m,
+    };
+    const next_set: bool, const next_options: ?curve_quality.Options = switch (mode) {
+        0 => .{ true, null },
+        1 => blk: {
+            const options: curve_quality.Options = .{
+                .chord_error_metres = chord_error_metres,
+                .max_angle_radians = max_angle_radians,
+                .max_segments = max_segments,
+            };
+            options.validate() catch return mem.fail(.invalid_argument, "invalid curve sampling error, angle or segment cap", .{});
+            break :blk .{ true, options };
+        },
+        2 => .{ false, null },
+        else => return mem.fail(.invalid_argument, "invalid curve sampling error, angle or segment cap", .{}),
+    };
+    const state = stateOf(model) catch |err| return failure(err);
+    state.curve_quality_set = next_set;
+    state.curve_quality_options = next_options;
     return ok;
 }
 
@@ -892,7 +937,7 @@ pub export fn slopifc_wasm_edit_live_begin_stream(handle: u32, pin_id: u32, owne
         .index = base,
         .batch = streamBatchOptions(o),
         .window_bytes = o.window_bytes,
-        .quality = model.curve_quality_options,
+        .quality = curveQuality(model, state),
         .frame = if (o.has_frame == 1) .{ .fixed = true, .reference = o.reference, .origin = o.origin } else null,
         .limit_bytes = limitOf(o.limit_bytes),
     }, &stats) catch |err| {

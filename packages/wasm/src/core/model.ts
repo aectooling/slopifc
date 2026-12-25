@@ -164,6 +164,7 @@ export function createIfcModel(
     if (buffer !== observedBuffer) { observedBuffer = buffer; memoryGeneration++ }
   }
   let configuredQuality: Required<CurveQualityOptions> | null | undefined
+  const sceneQualities = new Map<number, { quality: Required<CurveQualityOptions> | null; explicit: boolean }>()
   const typeNames = new Map<number, string>()
   const typeIDsByName = new Map<string, number | undefined>()
   // Schema lookups are immutable across open/sealed states. Keep a bounded JS
@@ -230,6 +231,32 @@ export function createIfcModel(
       configuredQuality = null
     }
   }
+  const effectiveLiveCurveQuality = (
+    resolvedQuality: Required<CurveQualityOptions> | null,
+    explicit: boolean,
+  ): Required<CurveQualityOptions> | null => {
+    if (explicit) return resolvedQuality
+    if (configuredQuality !== undefined) return configuredQuality
+    return resolvedQuality
+  }
+  const applyLiveCurveQuality = (
+    activeRaw: WasmRawApi,
+    resolvedQuality: Required<CurveQualityOptions> | null,
+    explicit: boolean,
+  ) => {
+    const target = effectiveLiveCurveQuality(resolvedQuality, explicit)
+    if (activeRaw.supportsLiveCurveQuality()) {
+      activeRaw.configureLiveCurveQuality(handle, target)
+      return
+    }
+    if (!explicit) return
+    const matchesExisting =
+      (configuredQuality !== undefined && state !== 'editing' && sameCurveQuality(target, configuredQuality)) ||
+      (target === null && (configuredQuality === undefined || state === 'editing'))
+    if (!matchesExisting) {
+      throw new IfcAbiError('WASM module does not support curveQuality for edited geometry')
+    }
+  }
   const selectGeometryIDs = (options: ReturnType<typeof resolveGeometrySelection> | undefined) => {
     let selected = options?.expressIDs === undefined ? undefined : new Set(options.expressIDs)
     if (options?.entityTypes !== undefined) {
@@ -257,8 +284,10 @@ export function createIfcModel(
     if (activeBatchIterator) throw new IfcInvalidStateError('close the geometry batch iterator before edited geometry')
     // `options` is the copy: caller arrays were copied once, by index.
     const { resolved, cap } = validateEditedOptions(options as IfcEditedGeometryOptions)
+    const explicitQuality = options.curveQuality !== undefined
+    const curveQuality = effectiveLiveCurveQuality(resolved.render!.curveQuality, explicitQuality)
     const ids = selectGeometryIDs(resolved.render)
-    return { options, flags: prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, ids, cap, expected: options.expectedRevision }
+    return { options, flags: prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, ids, cap, expected: options.expectedRevision, curveQuality, explicitQuality }
   }
 
   let hasEdited = false
@@ -528,6 +557,7 @@ export function createIfcModel(
       checkOptionKeys(options, editedPrepareKeys, 'prepareEditedGeometry()')
       const request = resolveEditedGeometry('prepareEditedGeometry()', options)
       const activeRaw = requireRaw()
+      applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
       return prepareEditedGeometry(activeRaw, requireMemory(), handle, request.flags, request.ids, request.cap, request.expected, request.options.modelOrigin)
     },
     iterEditedGeometry(caller: IfcEditedGeometryBatchOptions = {}) {
@@ -538,7 +568,9 @@ export function createIfcModel(
       if (!['best_effort', 'strict'].includes(diagnostics)) throw new IfcInvalidArgumentError('edited geometry batches support best_effort/strict counters only')
       const limits = resolveBatchLimits({ ...options, diagnostics })
       if (activeEditedIterator) throw new IfcInvalidStateError('an edited geometry iterator is already active')
-      const created = createEditedGeometryIterator(requireRaw(), requireMemory(), handle, request.flags, request.ids, limits, request.cap, request.expected, () => {
+      const activeRaw = requireRaw()
+      applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
+      const created = createEditedGeometryIterator(activeRaw, requireMemory(), handle, request.flags, request.ids, limits, request.cap, request.expected, () => {
         activeEditedIterator = undefined
         detachEditedIterator = undefined
       })
@@ -559,6 +591,7 @@ export function createIfcModel(
       if (!['best_effort', 'strict'].includes(diagnostics)) throw new IfcInvalidArgumentError('edited geometry streams support best_effort/strict counters only')
       const limits = resolveBatchLimits({ ...options, diagnostics })
       const activeRaw = requireRaw()
+      applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
       const pin = pinCurrent(activeRaw, handle, request.expected)
       try { activeRaw.liveBeginStream(handle, pin.id, request.flags, { ...limits, windowBytes, limitBytes: request.cap, ...(frame === undefined ? {} : { frame }) }, pin.owner) }
       catch (error) {
@@ -593,7 +626,10 @@ export function createIfcModel(
       const request = resolveEditedGeometry('openGeometryRefreshScene()', render)
       const activeRaw = requireRaw()
       if (!activeRaw.refreshSupported()) throw new IfcAbiError('WASM module does not support geometry refresh')
-      return openGeometryRefreshScene(activeRaw, handle, request.flags, options, request.expected)
+      applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
+      const scene = openGeometryRefreshScene(activeRaw, handle, request.flags, options, request.expected)
+      sceneQualities.set(scene.id, { quality: request.curveQuality, explicit: request.explicitQuality })
+      return scene
     },
     refreshGeometry(scene: import('./geometry-refresh.types.js').IfcGeometryRefreshScene, caller: import('./geometry-refresh.types.js').IfcGeometryRefreshOptions = {}) {
       assertModelState(['open', 'sealed', 'editing'], 'refreshGeometry()')
@@ -606,6 +642,14 @@ export function createIfcModel(
       return refreshEditedGeometry(activeRaw, requireMemory(), handle, scene, options, () => lastEditedGeometryStats(activeRaw, handle), {
         opened: (stream, detach) => { activeStreams.set(stream, detach) },
         closed: stream => { activeStreams.delete(stream) },
+      }, () => {
+        const saved = sceneQualities.get(scene.id)
+        if (saved !== undefined) {
+          applyLiveCurveQuality(activeRaw, saved.quality, saved.explicit)
+        } else {
+          const fallback = resolvePrepareOptions({ render: {}, metadata: false }).render!.curveQuality
+          applyLiveCurveQuality(activeRaw, fallback, false)
+        }
       })
     },
     publishGeometryRefresh(scene: import('./geometry-refresh.types.js').IfcGeometryRefreshScene, refresh: import('./geometry-refresh.types.js').IfcGeometryRefresh) {
@@ -639,6 +683,7 @@ export function createIfcModel(
     closeGeometryRefreshScene(scene: import('./geometry-refresh.types.js').IfcGeometryRefreshScene) {
       if (state === 'closed') return
       requireRaw().refreshSceneClose(handle, scene.id, scene.owner)
+      sceneQualities.delete(scene.id)
     },
     async prepare(options: Parameters<IfcModel['prepare']>[0] = {}) {
       assertModelState(['open'], 'prepare()')
@@ -932,6 +977,7 @@ export function createIfcModel(
       detachEditedIterator?.()
       for (const detach of [...activeStreams.values()]) detach()
       activeStreams.clear()
+      sceneQualities.clear()
       raw = undefined
       memory = undefined
       sealedMemory = undefined
@@ -951,7 +997,13 @@ export function createIfcModel(
   })
   modelFaults.set(model, () => fault)
   // M6 A1a read views borrow the raw adapter only for the duration of a call.
-  readViewAccess.set(model, () => ({ raw: requireRaw(), handle, memory: requireMemory(), hasActiveBatch: () => activeBatchIterator !== undefined }))
+  readViewAccess.set(model, () => ({
+    raw: requireRaw(),
+    handle,
+    memory: requireMemory(),
+    hasActiveBatch: () => activeBatchIterator !== undefined,
+    applyLiveCurveQuality: (quality, explicit) => applyLiveCurveQuality(requireRaw(), quality, explicit),
+  }))
   editingControls.set(model, {
     rebindSessionPrepared() {
       // Only the session owns these borrowed tables. Its public snapshot was
@@ -1172,7 +1224,7 @@ export function createIfcModel(
 /** Prepare directly from the read-view registry in the owning session queue. */
 export function prepareSelectedViewGeometry(model: IfcModel, selection: ViewSelection | number, options: IfcViewGeometryOptions) {
   if (model.getState() === 'sealed') throw new IfcInvalidStateError('enter editing before preparing read-view geometry')
-  const { raw, handle, memory, hasActiveBatch } = modelReadViewAccess(model)
+  const { raw, handle, memory, hasActiveBatch, applyLiveCurveQuality } = modelReadViewAccess(model)
   if (!raw.viewSupported()) throw new IfcReadViewError('unsupported', 'view: this WASM binary has no read-view exports')
   if (!raw.liveGeometrySupported()) throw new IfcAbiError('WASM module does not support edited geometry')
   if (hasActiveBatch()) throw new IfcInvalidStateError('close the geometry batch iterator before edited geometry')
@@ -1183,6 +1235,7 @@ export function prepareSelectedViewGeometry(model: IfcModel, selection: ViewSele
   if (!ids) throw new IfcInvalidArgumentError('view geometry requires expressIDs')
   const acquired = typeof selection !== 'number'
   try {
+    applyLiveCurveQuality(resolved.render!.curveQuality, options.curveQuality !== undefined)
     const view = acquired ? acquireSelectedView(raw, handle, selection) : selection
     return withCleanup(
       () => prepareEditedGeometry(raw, memory, handle, prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, ids, cap, undefined, options.modelOrigin, view),

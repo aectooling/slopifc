@@ -7,7 +7,7 @@ export interface PlanContours { polygons: PlanPolygon[]; segments: PlanSegment[]
 const weld = 1e-6 // engineering metres
 const compare = (a: PlanPoint, b: PlanPoint) => a[0] - b[0] || a[1] - b[1]
 const ordered = (a: PlanPoint, b: PlanPoint): PlanSegment => compare(a, b) <= 0 ? [a, b] : [b, a]
-const compareEdges = (a: PlanSegment, b: PlanSegment) => compare(a[0], b[0]) || compare(a[1], b[1])
+export const compareEdges = (a: PlanSegment, b: PlanSegment) => compare(a[0], b[0]) || compare(a[1], b[1])
 
 export function signedArea(ring: readonly PlanPoint[]) {
   // Triangulate about a local vertex to avoid subtracting products of UTM eastings/northings.
@@ -41,7 +41,7 @@ function canonicalRing(ring: PlanPoint[], ccw: boolean) {
   return ring.slice(start).concat(ring.slice(0, start))
 }
 
-function ringOrder(a: PlanPoint[], b: PlanPoint[]) {
+export function ringOrder(a: PlanPoint[], b: PlanPoint[]) {
   const minY = (r: PlanPoint[]) => r.reduce((y, p) => Math.min(y, p[1]), Infinity)
   return a[0]![0] - b[0]![0] || minY(a) - minY(b) || signedArea(a) - signedArea(b) || compare(a[0]!, b[0]!)
 }
@@ -199,30 +199,42 @@ export function clipLine([a, b]: PlanSegment, box: PlanBounds, lo = 0, hi = 1): 
 }
 
 export function cropContours(contours: PlanContours, box: PlanBounds): PlanContours {
-  let edges = contours.polygons.flatMap(p => [p.outer, ...p.holes].flatMap(ringEdges))
-  // On each crop edge the inside intervals alternate. Pair crossings across all
-  // rings so cropped holes open into their outer and concave rings may split.
-  for (const side of [0, 1, 2, 3] as const) {
-    const axis = side % 2 as 0 | 1, limit = box[side]
-    const hits: PlanPoint[] = [], kept: PlanSegment[] = []
-    for (const [a, b] of edges) {
-      const inside = (p: PlanPoint) => side < 2 ? p[axis] > limit : p[axis] < limit
-      if (inside(a) && inside(b)) kept.push([a, b])
-      else if (inside(a) !== inside(b)) {
-        const t = (limit - a[axis]) / (b[axis] - a[axis])
-        const hit: PlanPoint = axis === 0 ? [limit, a[1] + t * (b[1] - a[1])] : [a[0] + t * (b[0] - a[0]), limit]
-        hits.push(hit)
-        kept.push([inside(a) ? a : b, hit])
+  const polygons: PlanPolygon[] = []
+  const segments: PlanSegment[] = []
+  // Crop each polygon independently so touching sibling bodies do not fuse
+  // into T-junctions when re-chaining, while each polygon's outer and holes
+  // still pair their crop-edge crossings together.
+  for (const polygon of contours.polygons) {
+    let edges = [polygon.outer, ...polygon.holes].flatMap(ringEdges)
+    // On each crop edge the inside intervals alternate. Pair crossings across all
+    // rings of this polygon so cropped holes open into their outer and concave rings may split.
+    for (const side of [0, 1, 2, 3] as const) {
+      const axis = side % 2 as 0 | 1, limit = box[side]
+      const hits: PlanPoint[] = [], kept: PlanSegment[] = []
+      for (const [a, b] of edges) {
+        const inside = (p: PlanPoint) => side < 2 ? p[axis] > limit : p[axis] < limit
+        if (inside(a) && inside(b)) kept.push([a, b])
+        else if (inside(a) !== inside(b)) {
+          const t = (limit - a[axis]) / (b[axis] - a[axis])
+          const hit: PlanPoint = axis === 0 ? [limit, a[1] + t * (b[1] - a[1])] : [a[0] + t * (b[0] - a[0]), limit]
+          hits.push(hit)
+          kept.push([inside(a) ? a : b, hit])
+        }
       }
+      hits.sort(compare)
+      for (let i = 1; i < hits.length; i += 2) kept.push([hits[i - 1]!, hits[i]!])
+      edges = kept
     }
-    hits.sort(compare)
-    for (let i = 1; i < hits.length; i += 2) kept.push([hits[i - 1]!, hits[i]!])
-    edges = kept
+    const clipped = chainSegments(edges)
+    polygons.push(...clipped.polygons)
+    segments.push(...clipped.segments)
   }
-  const clipped = chainSegments(edges)
   for (const edge of contours.segments) {
     const line = clipLine(edge, box)
-    if (line) clipped.segments.push(line)
+    if (line) segments.push(line)
   }
-  return clipped
+  return {
+    polygons: polygons.sort((a, b) => ringOrder(a.outer, b.outer)),
+    segments: segments.sort(compareEdges),
+  }
 }
