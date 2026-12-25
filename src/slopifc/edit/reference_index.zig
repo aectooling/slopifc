@@ -57,9 +57,11 @@ const BulkIndex = struct {
 
 const BulkDelta = struct {
     edges: ?[]BulkEdge = null,
+    intra_edges: ?[]BulkEdge = null,
 
     fn deinit(self: *BulkDelta, a: std.mem.Allocator) void {
         if (self.edges) |edges| a.free(edges);
+        if (self.intra_edges) |edges| a.free(edges);
         self.* = .{};
     }
 };
@@ -146,6 +148,7 @@ pub const Shared = struct {
         }
         defer self.mutex.unlock();
         if (self.template == null) {
+            errdefer self.arena.reclaimFreeIndexRuns();
             self.template = (try Index.buildImpl(false, self.allocator, &self.arena, base, cap, cancellation)).?;
             self.builds += 1;
         }
@@ -196,6 +199,8 @@ pub const Index = struct {
     /// sync adds staged GlobalIds to it; every other base slice stays shared
     /// and read-only. `cap` bounds the segment as it does an owned build.
     pub fn borrow(a: std.mem.Allocator, arena: *storage.Arena, template: *const Index, cap: u64) !Index {
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         const retained = template.info.segment_bytes + template.info.filter_bytes;
         if (retained > cap) {
             mem.noteRequest(@intCast(@min(retained, std.math.maxInt(usize))));
@@ -227,6 +232,8 @@ pub const Index = struct {
         if (cancellation) |token| if (row & 4095 == 0) try token.check();
     }
     fn buildImpl(comptime probe_only: bool, a: std.mem.Allocator, arena: *storage.Arena, base: edit.Base, cap: u64, cancellation: ?Cancellation) !?Index {
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         const reserve = 2 * storage.page_bytes + if (probe_only) @as(usize, storage.page_bytes) else 0;
         const n = base.store.count();
         const by_id = base.store.max_express_id <= @as(u64, n) * 2 + 1024;
@@ -241,6 +248,9 @@ pub const Index = struct {
         const prop_abs_tid = base.schema.entityIndex("IFCPROPERTYABSTRACTION");
         const prop_tid = base.schema.entityIndex("IFCPROPERTY");
         const qty_tid = base.schema.entityIndex("IFCPHYSICALQUANTITY");
+        const prod_rep_tid = base.schema.entityIndex("IFCPRODUCTREPRESENTATION");
+        const rep_tid = base.schema.entityIndex("IFCREPRESENTATION");
+        const rep_ctx_tid = base.schema.entityIndex("IFCREPRESENTATIONCONTEXT");
         const owner_tid = base.schema.entityIndex("IFCOWNERHISTORY");
         for (kinds, 0..) |*kind, t| {
             const id: u16 = @intCast(t);
@@ -248,7 +258,10 @@ pub const Index = struct {
             const covered_t = root or
                 (if (prop_abs_tid) |r| base.schema.isA(id, r) else false) or
                 (if (prop_tid) |r| base.schema.isA(id, r) else false) or
-                (if (qty_tid) |r| base.schema.isA(id, r) else false);
+                (if (qty_tid) |r| base.schema.isA(id, r) else false) or
+                (if (prod_rep_tid) |r| base.schema.isA(id, r) else false) or
+                (if (rep_tid) |r| base.schema.isA(id, r) else false) or
+                (if (rep_ctx_tid) |r| base.schema.isA(id, r) else false);
             const owner_t = if (owner_tid) |r| base.schema.isA(id, r) else false;
             kind.* = @as(u8, @intFromBool(covered_t)) | (@as(u8, @intFromBool(root)) << 1) | (@as(u8, @intFromBool(owner_t)) << 2);
         }
@@ -314,6 +327,10 @@ pub const Index = struct {
             }
         }
         if (probe_only) return null;
+        // Pre-commit cold edit-metadata headroom before taking high-end index
+        // runs so the index lands at the top of committed memory rather than
+        // splitting the tail free run before memory grows.
+        try mem.prepareForEdit(n);
         const run = try arena.indexRun(header_size);
         errdefer arena.releaseIndexRun(run);
         const all: []u32 = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(arena.chunks.items[run].bytes[0..header_size])));
@@ -401,7 +418,6 @@ pub const Index = struct {
         self.info.build_peak = retained + kinds.len;
         self.info.scanned_bodies = n + scanned_fill;
         self.highest = highest;
-        try mem.prepareForEdit(n);
         return self;
     }
     noinline fn countChunk(self: *Index, base: edit.Base, kinds: []const u8, has_edge: []u32, start: usize, end: usize, highest_out: *u64) void {
@@ -473,14 +489,26 @@ pub const Index = struct {
     }
 
     pub fn bulkEdges(self: *Index, o: *edit.EditOverlay, batch: edit.bulk.Batch, i: usize) ![]const BulkEdge {
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         const delta = try self.bulkDelta(i);
         if (delta.edges == null) delta.edges = try scanBulkEdges(self.allocator, o, batch, &self.info.scanned_bodies);
         return delta.edges.?;
     }
 
+    pub fn bulkIntraEdges(self: *Index, o: *edit.EditOverlay, batch: edit.bulk.Batch, i: usize) ![]const BulkEdge {
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
+        const delta = try self.bulkDelta(i);
+        if (delta.intra_edges == null) delta.intra_edges = try scanBulkIntraEdges(self.allocator, o, batch, &self.info.scanned_bodies);
+        return delta.intra_edges.?;
+    }
+
     fn syncBulk(self: *Index, o: *edit.EditOverlay, base: edit.Base) !void {
         const index = &self.bulk_index;
         if (index.next == o.bulk_batches.items.len) return;
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         const a = self.allocator;
         // A partially indexed batch cannot be replayed over its own links.
         errdefer index.clear(a);
@@ -530,13 +558,18 @@ pub const Index = struct {
             self.filter[bit / 32] |= @as(u32, 1) << @intCast(bit % 32);
         }
     }
-    pub fn mayHaveGuid(self: *const Index, id: [22]u8) bool {
+    /// Probes only the immutable base GUID filter (never polluted by delta/staged rows).
+    pub fn mayHaveBaseGuid(self: *const Index, id: [22]u8) bool {
         const hash = guidHash(id);
         for ([_]u64{ hash, std.math.rotl(u64, hash, 21), std.math.rotl(u64, hash, 42) }) |h| {
             const bit: usize = @intCast(h & (@as(u64, self.filter.len) * 32 - 1));
             if (self.filter[bit / 32] & (@as(u32, 1) << @intCast(bit % 32)) == 0) return false;
         }
         return true;
+    }
+    /// True if `id` may exist in the base store or currently exists in staged/overlay rows.
+    pub fn mayHaveGuid(self: *const Index, id: [22]u8) bool {
+        return self.mayHaveBaseGuid(id) or self.stagedGuidCount(id) != 0;
     }
     fn unlink(self: *Index, row: u32) void {
         var cursor = self.rows.get(row) orelse return;
@@ -568,6 +601,8 @@ pub const Index = struct {
         // several times per write, so cost must follow the rows touched since
         // the last sync. An empty list costs nothing.
         if (o.reference_dirty_rows.items.len == 0) return;
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         for (o.reference_dirty_rows.items) |row| {
             const state = o.stagedState(base, row);
             const indexed = state == .record and state.record.handle == .arena and !o.isBulkOriginal(row, state);
@@ -588,7 +623,6 @@ pub const Index = struct {
             if (!indexed) continue;
             self.info.scanned_bodies += 1;
             if (globalId(base, state.record, o.bytes(base, state.record))) |id| {
-                self.addGuid(id);
                 self.guid_rows.putAssumeCapacity(row, id);
                 const held = self.guid_counts.getOrPutAssumeCapacity(id);
                 held.value_ptr.* = if (held.found_existing) held.value_ptr.* + 1 else 1;
@@ -628,6 +662,7 @@ pub const Index = struct {
         result.delta_bytes += self.bulk_index.bytes() + self.bulk_deltas.capacity * @sizeOf(BulkDelta);
         for (self.bulk_deltas.items) |delta| {
             if (delta.edges) |edges| result.delta_bytes += edges.len * @sizeOf(BulkEdge);
+            if (delta.intra_edges) |edges| result.delta_bytes += edges.len * @sizeOf(BulkEdge);
         }
         return result;
     }
@@ -645,6 +680,8 @@ pub const Index = struct {
     /// After sync, append exact live holder slots. Repeated tokens can emit a
     /// slot more than once. Callers choose how to deduplicate and order them.
     pub fn appendHolderRows(self: *Index, o: *edit.EditOverlay, base: edit.Base, target: u64, a: std.mem.Allocator, rows: *std.ArrayList(u32)) !void {
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         try self.appendIndexedRows(o, base, target, a, rows);
         try appendBulkEdgeRows(o, base, target, a, rows, self);
     }
@@ -677,6 +714,8 @@ pub const Index = struct {
     /// Stops at the second distinct holder, so a record that thousands of
     /// sets share costs the same as a private one.
     pub fn soleHolder(self: *Index, o: *edit.EditOverlay, base: edit.Base, target: u64, holder_row: u32, a: std.mem.Allocator) !bool {
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         try self.sync(o, base);
         var found = false;
         var cursor = self.targets.get(target) orelse none;
@@ -709,6 +748,8 @@ pub const Index = struct {
     /// Holders of the permitted types only. They are filtered before sorting:
     /// a storey can have one containment per element, none of them wanted.
     pub fn holdersOfTypes(self: *Index, o: *edit.EditOverlay, base: edit.Base, target: u64, permitted: ?[]const bool, a: std.mem.Allocator) ![]u64 {
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         // If the requested holder families never occur in the builders,
         // only original base rows and live overrides can contribute.
         const include_bulk = if (permitted) |types| include: {
@@ -720,17 +761,17 @@ pub const Index = struct {
         defer rows.deinit(a);
         try self.appendIndexedRows(o, base, target, a, &rows);
         if (include_bulk) {
-            // Cross-range edges omit local topology. Only the target's own
-            // batch can contain an unindexed original reference. Overrides
-            // and staged changes already came from appendIndexedRows.
-            for (o.bulk_batches.items) |batch| {
+            // Cross-range edges omit local topology. Index the target's own
+            // batch lazily once so repeated queries (e.g. ReplaceProductGeometry)
+            // answer in O(log batch_size) instead of scanning the batch each time.
+            for (o.bulk_batches.items, 0..) |batch, i| {
                 if (!batch.live or target < batch.ids.first or target - batch.ids.first >= batch.ids.count) continue;
-                for (0..batch.ids.count) |offset| {
-                    const row = batch.first_row + @as(u32, @intCast(offset));
-                    const state = o.stagedState(base, row);
-                    if (!allows(permitted, state) or !o.isBulkOriginal(row, state)) continue;
-                    self.info.scanned_bodies += 1;
-                    if (scan.contains(o.bytes(base, state.record), target)) try rows.append(a, row);
+                const intra = try self.bulkIntraEdges(o, batch, i);
+                const start = std.sort.lowerBound(BulkEdge, intra, target, BulkEdge.order);
+                for (intra[start..]) |edge| {
+                    if (edge.target != target) break;
+                    const state = o.stagedState(base, edge.row);
+                    if (allows(permitted, state) and o.isBulkOriginal(edge.row, state)) try rows.append(a, edge.row);
                 }
                 break;
             }
@@ -771,6 +812,25 @@ pub fn scanBulkEdges(a: std.mem.Allocator, o: *edit.EditOverlay, batch: edit.bul
         var refs = scan.Scanner.init(o.arena.body(record.handle, record.len));
         while (refs.next()) |target| {
             if (target < batch.ids.first or target - batch.ids.first >= batch.ids.count)
+                try edges.append(a, .{ .target = target, .row = row });
+        }
+    }
+    wasm_sort.sortUnstable(BulkEdge, edges.items, {}, BulkEdge.lessThan);
+    return edges.toOwnedSlice(a);
+}
+
+/// Intra-batch edges of one constructed batch, sorted by target. Built lazily
+/// on first intra-batch holder query so repeated lookups avoid scanning the batch.
+pub fn scanBulkIntraEdges(a: std.mem.Allocator, o: *edit.EditOverlay, batch: edit.bulk.Batch, scanned: *u64) ![]BulkEdge {
+    var edges: std.ArrayList(BulkEdge) = .empty;
+    errdefer edges.deinit(a);
+    for (0..batch.ids.count) |offset| {
+        const row = batch.first_row + @as(u32, @intCast(offset));
+        const record = batch.record(@intCast(offset));
+        scanned.* += 1;
+        var refs = scan.Scanner.init(o.arena.body(record.handle, record.len));
+        while (refs.next()) |target| {
+            if (target >= batch.ids.first and target - batch.ids.first < batch.ids.count)
                 try edges.append(a, .{ .target = target, .row = row });
         }
     }

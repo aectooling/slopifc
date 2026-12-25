@@ -819,20 +819,27 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
       return publish(settings, () => {
         const active = raw()
         const before = active.editRevision(handle)
-        active.editBegin(handle)
-        let revision: bigint
-        try {
-          for (const [requestIndex, edit] of staged.entries()) {
-            try { active.editSetTyped(handle, edit.expressID, edit.attribute, edit.value) }
-            catch (error) { editErrorContext(error, { requestIndex }) }
+        let hadIndex = false
+        try { hadIndex = active.editIndexInfo(handle).present } catch { /* ignore */ }
+        for (let attempt = 0; ; attempt += 1) {
+          active.editBegin(handle)
+          let revision: bigint
+          try {
+            for (const [requestIndex, edit] of staged.entries()) {
+              try { active.editSetTyped(handle, edit.expressID, edit.attribute, edit.value) }
+              catch (error) { editErrorContext(error, { requestIndex }) }
+            }
+            revision = active.editCommit(handle)
+          } catch (error) {
+            try { active.editAbort(handle) } catch { /* Preserve the failing edit. */ }
+            if (attempt === 0 && hadIndex && error instanceof IfcOutOfMemoryError) {
+              continue
+            }
+            attributeBatchFailure(error, edits)
           }
-          revision = active.editCommit(handle)
-        } catch (error) {
-          try { active.editAbort(handle) } catch { /* Preserve the failing edit. */ }
-          attributeBatchFailure(error, edits)
+          if (revision !== before) changed()
+          return revision
         }
-        if (revision !== before) changed()
-        return revision
       })
     },
     deleteEntities(target, options) {

@@ -562,15 +562,33 @@ fn commitStaged(model: *Owner, staged: []const Staged, products: []const u64, op
         };
     }
     const old = model.cursor();
+    const retry_mark = model.retryMark();
     const result = try helpers.mutationResult(staged.len);
     errdefer result.release();
     const extra = try Extra();
     result.helper = extra;
     extra.routes = try a.alloc(properties.ValueRoute, products.len);
     for (products, extra.routes) |id, *route| route.* = .{ .product = id, .set = 0, .property = 0 };
+    extra.finish();
+    const saved_context = context.*;
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        stageAndPublishNamed(model, staged, result, old, options, context) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and model.recoverFromOom(retry_mark)) {
+                context.* = saved_context;
+                continue;
+            }
+            return err;
+        };
+        break;
+    }
+    return result;
+}
+
+fn stageAndPublishNamed(model: *Owner, staged: []const Staged, result: *Result, old: session.Cursor, options: Named, context: *Context) !void {
     const o = &model.overlay;
     try helpers.beginOverlay(model);
-    errdefer o.abort();
+    errdefer if (!model.staging) o.abort();
     for (staged) |item| {
         try Cancellation.check(options.cancellation);
         checks.set(o, model.base(), item.id, item.attribute, item.value) catch |err| {
@@ -582,11 +600,10 @@ fn commitStaged(model: *Owner, staged: []const Staged, products: []const u64, op
             return err;
         };
     }
-    extra.finish();
     try Cancellation.check(options.cancellation);
     try model.checkOpen();
     // A staged command leaves the final checks and publication to apply_commands.
-    if (model.staging) return result;
+    if (model.staging) return;
     try reserve(result, model);
     const summary = o.commit(model.base()) catch |err| {
         if (o.last_write_failure) |detail| {
@@ -604,7 +621,6 @@ fn commitStaged(model: *Owner, staged: []const Staged, products: []const u64, op
         return err;
     };
     model.mutation(result, summary, old);
-    return result;
 }
 fn reserve(result: *Result, model: *Owner) !void {
     const pending = model.overlay.pending orelse return;

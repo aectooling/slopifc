@@ -251,8 +251,9 @@ pub export fn slopifc_wasm_close(handle: u32) i32 {
         slopifc_compare_model_closed();
     }
     model.state = .closed;
-    model.deinit();
     wasm_model.active = null;
+    wasm_model.uninstallOomReclaimer();
+    model.deinit();
     wasm_memory.statics.error_len = 0;
     wasm_memory.wasm_pages_high_water = 0;
     return ok;

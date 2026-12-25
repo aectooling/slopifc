@@ -271,49 +271,75 @@ fn run(handle: u32, model: *models.Model, flags: u32, ids: []u64, out: *align(1)
     memory.bulk_clock = if (types.is_wasm and flags & timing_flag != 0) mesh.clock else null;
     defer memory.bulk_clock = null;
     const now = memory.bulk_clock;
-    const bookkeeping = if (now) |read| read() else 0;
-    const status = editing.beginBuilder(handle, model);
-    if (status != types.ok) {
-        if (builder == .analytic_breps) @memset(ids, 0);
-        return status;
+    const is_composing = editing.composing(model);
+    const can_retry = !is_composing or model.pendingIsEmpty();
+    const id_mark: @import("../edit/overlay.zig").EditOverlay.IdCursor = if (model.overlay) |o| o.idCursor() else .{ .next = 0, .first = null, .exhausted = false };
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        const bookkeeping = if (now) |read| read() else 0;
+        const status = editing.beginBuilder(handle, model);
+        if (status != types.ok) {
+            if (builder == .analytic_breps) @memset(ids, 0);
+            return status;
+        }
+        const setup_ms = if (now) |read| read() - bookkeeping else 0;
+        var metrics: construct.Metrics = .{};
+        if (flags & cancel_flag != 0) model.overlay.?.bulk_cancellation = mesh.hostCancellation();
+        const staged = context.stage(model.overlay.?, model.editBase(), ids, &metrics, memory.bulk_clock);
+        model.overlay.?.bulk_cancellation = null;
+        const map_id = staged catch |err| {
+            model.abortTransaction();
+            if (err == error.OutOfMemory and attempt == 0 and can_retry and model.reclaimReferenceIndexForOom()) {
+                if (model.overlay) |o| {
+                    o.restoreIdCursor(id_mark);
+                    if (is_composing) {
+                        o.begin() catch return editing.failure(error.OutOfMemory);
+                        o.composeBuilders();
+                    }
+                }
+                continue;
+            }
+            if (builder == .analytic_breps) @memset(ids, 0);
+            return failure(model, err, builder);
+        };
+        const commit = if (now) |read| read() else 0;
+        const summary = editing.finishBuilder(model) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and can_retry and model.reclaimReferenceIndexForOom()) {
+                if (model.overlay) |o| {
+                    o.restoreIdCursor(id_mark);
+                    if (is_composing) {
+                        o.begin() catch return editing.failure(error.OutOfMemory);
+                        o.composeBuilders();
+                    }
+                }
+                continue;
+            }
+            if (builder == .analytic_breps) @memset(ids, 0);
+            return editing.failure(err);
+        };
+        const range = summary.created_range.?;
+        out.* = .{
+            .first_id = range.first,
+            .revision = summary.revision,
+            .record_count = range.count,
+            .map_id = map_id,
+            .metrics = .{
+                .upper_bound = metrics.upper_bound,
+                .body_bytes = metrics.body_bytes,
+                .grow_calls = memory.growCalls() - before_grows,
+                .committed_bytes = @as(u64, mem.noteWasmPages()) * memory.page,
+                .committed_slack = memory.committedSlack(),
+                .grow_ms = memory.bulk_grow_ms - before_grow_ms,
+                .checks_ms = metrics.checks_ms,
+                .interning_ms = metrics.interning_ms,
+                .formatting_ms = metrics.formatting_ms,
+                .assembly_ms = metrics.assembly_ms,
+                .bookkeeping_ms = metrics.bookkeeping_ms + setup_ms,
+                .commit_ms = if (now) |read| read() - commit else 0,
+            },
+        };
+        return types.ok;
     }
-    const setup_ms = if (now) |read| read() - bookkeeping else 0;
-    var metrics: construct.Metrics = .{};
-    if (flags & cancel_flag != 0) model.overlay.?.bulk_cancellation = mesh.hostCancellation();
-    const staged = context.stage(model.overlay.?, model.editBase(), ids, &metrics, memory.bulk_clock);
-    model.overlay.?.bulk_cancellation = null;
-    const map_id = staged catch |err| {
-        model.abortTransaction();
-        if (builder == .analytic_breps) @memset(ids, 0);
-        return failure(model, err, builder);
-    };
-    const commit = if (now) |read| read() else 0;
-    const summary = editing.finishBuilder(model) catch |err| {
-        if (builder == .analytic_breps) @memset(ids, 0);
-        return editing.failure(err);
-    };
-    const range = summary.created_range.?;
-    out.* = .{
-        .first_id = range.first,
-        .revision = summary.revision,
-        .record_count = range.count,
-        .map_id = map_id,
-        .metrics = .{
-            .upper_bound = metrics.upper_bound,
-            .body_bytes = metrics.body_bytes,
-            .grow_calls = memory.growCalls() - before_grows,
-            .committed_bytes = @as(u64, mem.noteWasmPages()) * memory.page,
-            .committed_slack = memory.committedSlack(),
-            .grow_ms = memory.bulk_grow_ms - before_grow_ms,
-            .checks_ms = metrics.checks_ms,
-            .interning_ms = metrics.interning_ms,
-            .formatting_ms = metrics.formatting_ms,
-            .assembly_ms = metrics.assembly_ms,
-            .bookkeeping_ms = metrics.bookkeeping_ms + setup_ms,
-            .commit_ms = if (now) |read| read() - commit else 0,
-        },
-    };
-    return types.ok;
 }
 
 /// Resolve an editable model and check the request header.
@@ -574,25 +600,37 @@ pub export fn slopifc_wasm_edit_byog(handle: u32, request: *align(1) const ByogR
     const ids = outputIds(&ranges, r.ids, out) orelse return invalid(.byog, "ids");
     ranges.add(r.ids, 8);
     const maps = outputIds(&ranges, r.maps, out) orelse return invalid(.byog, "maps");
-    const begin = editing.slopifc_wasm_edit_begin(handle);
-    if (begin != types.ok) return begin;
-    var arena = std.heap.ArenaAllocator.init(mem.abi_allocator);
-    defer arena.deinit();
-    if (r.flags & 2 != 0) model.overlay.?.bulk_cancellation = mesh.hostCancellation();
-    defer model.overlay.?.bulk_cancellation = null;
-    byog.stage(&.{ .a = arena.allocator(), .o = model.overlay, .base = model.editBase() }, .{ .mesh = .{ .positions = positions, .indices = indices, .offsets = offsets, .closed = closed }, .materials = materials, .rgba = rgba, .flags = flags, .names = names, .name_offsets = name_offsets, .parts = parts, .groups = groups, .nodes = nodes, .frames = .{ .positions = positions_xyz, .axes = axes, .ref_directions = refs }, .scales = scales, .mirrored = @ptrCast(mirrored) }, wire, r.mode, r.flags, ids, maps) catch |err| {
-        model.abortTransaction();
-        @memset(ids, 0);
-        @memset(maps, 0);
-        return editing.typedFailure(model, err);
-    };
-    var revision: u64 = 0;
-    const status = editing.slopifc_wasm_edit_commit(handle, &revision);
-    if (status != types.ok) {
-        @memset(ids, 0);
-        @memset(maps, 0);
-        return status;
+    const id_mark: @import("../edit/overlay.zig").EditOverlay.IdCursor = if (model.overlay) |o| o.idCursor() else .{ .next = 0, .first = null, .exhausted = false };
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        const begin = editing.slopifc_wasm_edit_begin(handle);
+        if (begin != types.ok) return begin;
+        var arena = std.heap.ArenaAllocator.init(mem.abi_allocator);
+        defer arena.deinit();
+        if (r.flags & 2 != 0) model.overlay.?.bulk_cancellation = mesh.hostCancellation();
+        defer model.overlay.?.bulk_cancellation = null;
+        byog.stage(&.{ .a = arena.allocator(), .o = model.overlay, .base = model.editBase() }, .{ .mesh = .{ .positions = positions, .indices = indices, .offsets = offsets, .closed = closed }, .materials = materials, .rgba = rgba, .flags = flags, .names = names, .name_offsets = name_offsets, .parts = parts, .groups = groups, .nodes = nodes, .frames = .{ .positions = positions_xyz, .axes = axes, .ref_directions = refs }, .scales = scales, .mirrored = @ptrCast(mirrored) }, wire, r.mode, r.flags, ids, maps) catch |err| {
+            model.abortTransaction();
+            if (err == error.OutOfMemory and attempt == 0 and model.reclaimReferenceIndexForOom()) {
+                if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                continue;
+            }
+            @memset(ids, 0);
+            @memset(maps, 0);
+            return editing.typedFailure(model, err);
+        };
+        var revision: u64 = 0;
+        const status = editing.slopifc_wasm_edit_commit(handle, &revision);
+        if (status != types.ok) {
+            if (status == @backingInt(types.Status.out_of_memory) and attempt == 0 and model.reclaimReferenceIndexForOom()) {
+                if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                continue;
+            }
+            @memset(ids, 0);
+            @memset(maps, 0);
+            return status;
+        }
+        out.* = .{ .first_id = 0, .revision = revision, .record_count = 0, .metrics = .{} };
+        return types.ok;
     }
-    out.* = .{ .first_id = 0, .revision = revision, .record_count = 0, .metrics = .{} };
-    return types.ok;
 }

@@ -1725,7 +1725,7 @@ pub const Runner = struct {
         defer abi.slopifc_native_edit_result_release(result.?);
         const data = bytesOf(result.?);
         var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+        slopifc.sha256.hash(data, &digest, .{});
         if (try self.flag(get(op, "markSaved"), "markSaved")) {
             const status = abi.slopifc_native_edit_mark_saved(self.owner, save, null, &err);
             if (status != .ok) {

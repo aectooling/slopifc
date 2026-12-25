@@ -774,10 +774,11 @@ pub const Batch = struct {
         };
         const entry = try self.minted.getOrPut(self.a(), id);
         if (entry.found_existing) return error.DuplicateGlobalId;
-        entry.value_ptr.* = if (self.o.reference_index) |*index|
-            if (index.mayHaveGuid(id) or try index.hasBulkGuid(self.o, self.base, id)) 0 else std.math.maxInt(u32)
-        else
-            0;
+        entry.value_ptr.* = if (self.o.reference_index) |*index| blk: {
+            const borrow_guard = cold_host.memory.borrowReferenceIndex();
+            defer borrow_guard.release();
+            break :blk if (index.mayHaveBaseGuid(id) or index.stagedGuidCount(id) != 0 or try index.hasBulkGuid(self.o, self.base, id)) 0 else std.math.maxInt(u32);
+        } else 0;
         return id;
     }
     /// Only minted IDs are retained. One raw live-root pass at flush checks
@@ -786,6 +787,8 @@ pub const Batch = struct {
         if (self.minted.count() == 0) return;
         try self.sync();
         if (self.o.reference_index) |*index| {
+            const borrow_guard = cold_host.memory.borrowReferenceIndex();
+            defer borrow_guard.release();
             var minted = self.minted.iterator();
             while (minted.next()) |entry| {
                 if (entry.value_ptr.* != std.math.maxInt(u32)) continue;
@@ -852,7 +855,11 @@ pub const Batch = struct {
         return self.o.referenceHolders(self.base, target, self.a());
     }
     fn soleHolder(self: *Batch, target: u64, holder: u64) !bool {
-        if (self.o.reference_index) |*index| return index.soleHolder(self.o, self.base, target, try rowFor(self.o, self.base, holder), self.a());
+        if (self.o.reference_index) |*index| {
+            const borrow_guard = cold_host.memory.borrowReferenceIndex();
+            defer borrow_guard.release();
+            return index.soleHolder(self.o, self.base, target, try rowFor(self.o, self.base, holder), self.a());
+        }
         const all = try self.holders(target);
         return all.len == 1 and all[0] == holder;
     }
@@ -981,7 +988,11 @@ pub const Batch = struct {
     fn ownerHistoryRows(self: *Batch) ![]const u32 {
         var rows: std.ArrayList(u32) = .empty;
         if (self.o.reference_index) |*index| {
-            try rows.appendSlice(self.a(), index.owner_rows);
+            {
+                const borrow_guard = cold_host.memory.borrowReferenceIndex();
+                defer borrow_guard.release();
+                try rows.appendSlice(self.a(), index.owner_rows);
+            }
             // Raw replacement can turn any original base type into OwnerHistory.
             var touched = self.o.touched_map.keyIterator();
             while (touched.next()) |row| try rows.append(self.a(), row.*);
@@ -1601,16 +1612,42 @@ pub const Batch = struct {
             }
         } = .{ .batch = self, .targets = &targets, .existing = existing, .ignored = ignored_relationships };
         const relationship_types = reference.holderTypes(self.base, &.{"IFCRELDEFINESBYPROPERTIES"});
-        if (self.o.reference_index == null) {
-            try self.eachRowOfTypes(relationship_types, &collect);
-        } else {
-            // The index names each product's holders: visit those once.
-            var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
-            for (products_ids) |product| {
-                const candidates = try self.o.reference_index.?.holdersOfTypes(self.o, self.base, product, relationship_types, self.a());
-                for (candidates) |id| try self.visitRelationship(&visited, id, relationship_types, &collect);
+        var indexed_done = false;
+        if (self.o.reference_index) |*index| {
+            const indexed_ok = blk: {
+                const borrow_guard = cold_host.memory.borrowReferenceIndex();
+                defer borrow_guard.release();
+                // The index names each product's holders: visit those once.
+                var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
+                for (products_ids) |product| {
+                    const candidates = index.holdersOfTypes(self.o, self.base, product, relationship_types, self.a()) catch |err| {
+                        if (err == error.OutOfMemory and cold_host.memory.is_wasm) break :blk false;
+                        return err;
+                    };
+                    for (candidates) |id| self.visitRelationship(&visited, id, relationship_types, &collect) catch |err| {
+                        if (err == error.OutOfMemory and cold_host.memory.is_wasm) break :blk false;
+                        return err;
+                    };
+                }
+                for (self.memberships().extended.items) |id| self.visitRelationship(&visited, id, relationship_types, &collect) catch |err| {
+                    if (err == error.OutOfMemory and cold_host.memory.is_wasm) break :blk false;
+                    return err;
+                };
+                break :blk true;
+            };
+            if (indexed_ok) {
+                indexed_done = true;
+            } else {
+                if (cold_host.memory.referenceIndexBorrowed()) return error.OutOfMemory;
+                // Borrow released: evict the optional index in-place and fall
+                // through to the single-pass exact scan without losing state.
+                self.o.reclaimReferenceIndexInPlace();
+                _ = cold_host.memory.reclaimUnusedPages();
+                for (existing) |*list| list.clearRetainingCapacity();
             }
-            for (self.memberships().extended.items) |id| try self.visitRelationship(&visited, id, relationship_types, &collect);
+        }
+        if (!indexed_done) {
+            try self.eachRowOfTypes(relationship_types, &collect);
         }
         for (products_ids) |id| {
             if (!try self.isType(id)) continue;
@@ -1712,7 +1749,40 @@ pub const Batch = struct {
             var rows = latest.?.keyIterator();
             while (rows.next()) |row| if (row.* < o.base_rows) try self.visitStaged(row.*, wanted, visitor);
         }
-        for (o.base_rows..stagedBound(o)) |row| try self.visitStaged(@intCast(row), wanted, visitor);
+        // Visit appended rows by type so non-matching types (e.g. hundreds of
+        // thousands of IfcCartesianPoint rows) are skipped in O(1).
+        var lists = o.per_type_appended.iterator();
+        while (lists.next()) |item| {
+            const type_id = item.key_ptr.*;
+            if (type_id >= wanted.len or !wanted[type_id]) continue;
+            for (item.value_ptr.items) |row| {
+                if (latest != null and latest.?.contains(row)) continue;
+                const state = o.state(self.base, row);
+                if (state == .record and state.record.type_id == type_id) try visitor.visit(row, state.record);
+            }
+        }
+        for (o.bulk_batches.items) |batch| {
+            if (!batch.live) continue;
+            const runs = batch.types.items;
+            for (runs, 0..) |run, i| {
+                if (run.type_id >= wanted.len or !wanted[run.type_id]) continue;
+                const end = if (i + 1 < runs.len) runs[i + 1].first else batch.ids.count;
+                for (run.first..end) |offset| {
+                    const row = batch.first_row + @as(u32, @intCast(offset));
+                    if (o.bulk_overrides.contains(row) or (latest != null and latest.?.contains(row))) continue;
+                    try self.visitStaged(row, wanted, visitor);
+                }
+            }
+        }
+        var overrides = o.bulk_overrides.keyIterator();
+        while (overrides.next()) |row| {
+            if (latest != null and latest.?.contains(row.*)) continue;
+            try self.visitStaged(row.*, wanted, visitor);
+        }
+        if (latest) |staged| {
+            var rows = staged.keyIterator();
+            while (rows.next()) |row| if (row.* >= o.base_rows) try self.visitStaged(row.*, wanted, visitor);
+        }
     }
     fn visitRelationship(self: *Batch, visited: *std.AutoHashMapUnmanaged(u64, void), id: u64, wanted: []const bool, visitor: anytype) !void {
         if ((try visited.getOrPut(self.a(), id)).found_existing) return;

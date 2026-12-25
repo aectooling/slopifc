@@ -577,3 +577,108 @@ test "column names no type has and too many cells are refused" {
     defer empty.deinit();
     try expectEqual(@as(usize, 0), empty.data.values.items.len);
 }
+
+test "cached property index matches uncached build and invalidates across edits (#137)" {
+    const source = comptime fixture("IFC4", "");
+    const file = try NativeFile.openBytes(a, source);
+    defer file.close();
+    const input = file.records();
+
+    const cached = try file.propertyIndex(null);
+    // Repeated lookups reuse the exact same cached index pointer.
+    try expectEqual(cached, try file.propertyIndex(null));
+
+    for ([_]bool{ true, false }) |include_type| {
+        var uncached_all = try properties.build(a, .ifc4, input, null, .{ .include_type = include_type }, null);
+        defer uncached_all.deinit();
+        var indexed_all = try properties.buildWithIndex(a, .ifc4, input, cached, null, .{ .include_type = include_type }, null);
+        defer indexed_all.deinit();
+        try expectSame(uncached_all, indexed_all);
+        try expectEqual(uncached_all.data.skipped, indexed_all.data.skipped);
+
+        for ([_]u64{ 1, 2, 3 }) |id| {
+            var uncached_one = try properties.build(a, .ifc4, input, &.{id}, .{ .include_type = include_type }, null);
+            defer uncached_one.deinit();
+            var indexed_one = try properties.buildWithIndex(a, .ifc4, input, cached, &.{id}, .{ .include_type = include_type }, null);
+            defer indexed_one.deinit();
+            try expectSame(uncached_one, indexed_one);
+            try expectEqual(uncached_one.data.skipped, indexed_one.data.skipped);
+        }
+    }
+
+    // Edit session caches the index and invalidates it when an edit publishes or undoes.
+    var owner: ?*session.Owner = null;
+    try expectEqual(native.testing.EditStatus.ok, native.slopifc_native_edit_open_bytes(source.ptr, source.len, null, &owner, null));
+    defer {
+        native.slopifc_native_edit_close(owner);
+        native.slopifc_native_edit_release(owner);
+    }
+    const one_id = [_]u64{1};
+    var before: ?*table_abi.PropertyTable = null;
+    try expectEqual(native.testing.EditStatus.ok, tables.slopifc_native_edit_property_table(owner, &one_id, 1, 0, 1, null, &before, null));
+    defer table_abi.slopifc_property_table_close(before);
+    try std.testing.expect(owner.?.property_index != null);
+
+    // Edit property #20 NominalValue and verify the property index is invalidated and refreshed.
+    const val_bytes = try @import("../edit/value.zig").encode(a, .{ .typed = .{ .name = "IFCLABEL", .value = &.{ .string = "Updated" } } });
+    defer a.free(val_bytes);
+    const attr_edits = [_]native.testing.AttributeEdit{.{ .entity_id = 20, .attribute_index = 2, .value = .from(val_bytes) }};
+    var commit_res: ?*session.Result = null;
+    try expectEqual(native.testing.EditStatus.ok, native.slopifc_native_edit_commit(owner, &attr_edits, attr_edits.len, null, &commit_res, null));
+    commit_res.?.release();
+    try std.testing.expect(owner.?.property_index == null);
+
+    var after: ?*table_abi.PropertyTable = null;
+    try expectEqual(native.testing.EditStatus.ok, tables.slopifc_native_edit_property_table(owner, &one_id, 1, 0, 1, null, &after, null));
+    defer table_abi.slopifc_property_table_close(after);
+    try std.testing.expect(owner.?.property_index != null);
+    var found_updated = false;
+    for (after.?.data.values[0..after.?.data.value_count]) |v| {
+        if (v.kind == .string and std.mem.eql(u8, after.?.data.text[v.text.offset..][0..v.text.len], "Updated")) found_updated = true;
+    }
+    try std.testing.expect(found_updated);
+}
+
+test "owner property index charges owner budget and falls back cleanly under tight cap" {
+    const source = comptime fixture("IFC4", "");
+    const one_id = [_]u64{1};
+
+    // (a) Generous cap: retained property index is charged to the owner's budget and refunded on invalidation.
+    {
+        var opts: native.Options = .{ .memory_cap_bytes = 500_000 };
+        var owner: ?*session.Owner = null;
+        try expectEqual(native.testing.EditStatus.ok, native.slopifc_native_edit_open_bytes(source.ptr, source.len, &opts, &owner, null));
+        defer {
+            native.slopifc_native_edit_close(owner);
+            native.slopifc_native_edit_release(owner);
+        }
+        const live_before = owner.?.budget.live;
+        var table: ?*table_abi.PropertyTable = null;
+        try expectEqual(native.testing.EditStatus.ok, tables.slopifc_native_edit_property_table(owner, &one_id, 1, 0, 1, null, &table, null));
+        defer table_abi.slopifc_property_table_close(table);
+        try std.testing.expect(owner.?.property_index != null);
+        try std.testing.expect(owner.?.budget.live > live_before);
+        try std.testing.expect(owner.?.budget.live <= 500_000);
+        try std.testing.expect(owner.?.budget.peak <= 500_000);
+    }
+
+    // (b) Tight 10,000-byte cap: index build does not fit, so property table falls back to uncached without exceeding cap.
+    {
+        var opts: native.Options = .{ .memory_cap_bytes = 10_000 };
+        var owner: ?*session.Owner = null;
+        try expectEqual(native.testing.EditStatus.ok, native.slopifc_native_edit_open_bytes(source.ptr, source.len, &opts, &owner, null));
+        defer {
+            native.slopifc_native_edit_close(owner);
+            native.slopifc_native_edit_release(owner);
+        }
+        const live_before = owner.?.budget.live;
+        var table: ?*table_abi.PropertyTable = null;
+        try expectEqual(native.testing.EditStatus.ok, tables.slopifc_native_edit_property_table(owner, &one_id, 1, 0, 1, null, &table, null));
+        defer table_abi.slopifc_property_table_close(table);
+        try std.testing.expect(owner.?.property_index == null);
+        try expectEqual(live_before, owner.?.budget.live);
+        try std.testing.expect(owner.?.budget.peak <= 10_000);
+        try expectEqual(@as(u64, 1), table.?.product_count);
+        try std.testing.expect(table.?.products[0].assignment_count > 0);
+    }
+}

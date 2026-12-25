@@ -45,7 +45,10 @@ const class_count = 29; // 8 .. 2^31 bytes
 const small_class_count = 13;
 const large_class_count = class_count - small_class_count;
 var funded_large: std.StaticBitSet(large_class_count) = .empty;
+var small_multi_page: std.StaticBitSet(small_class_count) = .empty;
 var small_free_heads: [small_class_count]usize = @splat(0);
+var small_single_page: [small_class_count]usize = @splat(0);
+var small_live: [small_class_count]usize = @splat(0);
 // Large slots are page-aligned, so a u16 page index can address every head
 // through the final wasm32 page. Page zero is reserved as the empty sentinel.
 var large_free_heads: [large_class_count]u16 = @splat(0);
@@ -77,6 +80,18 @@ pub fn grow(bytes: usize) ?[*]u8 {
     if (bulk_clock) |clock| bulk_grow_ms += clock() - start;
     if (pages == null) last_request = bytes;
     return pages;
+}
+pub fn growHigh(bytes: usize) ?[*]u8 {
+    if (!is_wasm) unreachable;
+    std.debug.assert(bytes != 0 and bytes % page == 0);
+    const start = if (bulk_clock) |clock| clock() else 0;
+    const first = page_heap.heap.takePagesHigh(@intCast(bytes / page)) orelse {
+        if (bulk_clock) |clock| bulk_grow_ms += clock() - start;
+        last_request = bytes;
+        return null;
+    };
+    if (bulk_clock) |clock| bulk_grow_ms += clock() - start;
+    return @ptrFromInt(page_heap.heap.memory.address(first));
 }
 pub fn availableBytes() u64 {
     if (!is_wasm) return std.math.maxInt(u64);
@@ -229,13 +244,21 @@ fn alloc(_: *anyopaque, n: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8
     } else if (size < page) small: {
         if (next[c] == 0) {
             const bytes = grow(@intCast(page)) orelse return null;
+            if (!small_multi_page.isSet(c)) {
+                if (small_single_page[c] == 0) {
+                    small_single_page[c] = @intFromPtr(bytes);
+                } else {
+                    small_single_page[c] = 0;
+                    small_multi_page.set(c);
+                }
+            }
             next[c] = @intFromPtr(bytes);
         }
         const cursor = next[c];
         next[c] = if (bytesToPageEnd(cursor) == size) 0 else cursor + size;
         break :small @ptrFromInt(cursor);
     } else grow(size) orelse return null;
-    if (c >= small_class_count) funded_large.set(c - small_class_count);
+    if (c < small_class_count) small_live[c] += 1 else funded_large.set(c - small_class_count);
     return ptr;
 }
 fn resize(_: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, n: usize, _: usize) bool {
@@ -248,6 +271,10 @@ fn remap(ctx: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, n: usize, r
 }
 fn free(_: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, _: usize) void {
     const c = class(slot(bytes.len, alignment).?);
+    if (c < small_class_count) {
+        std.debug.assert(small_live[c] != 0);
+        small_live[c] -= 1;
+    }
     @as(*usize, @ptrCast(@alignCast(bytes.ptr))).* = freeHead(c);
     setFreeHead(c, @intFromPtr(bytes.ptr));
 }
@@ -274,24 +301,77 @@ pub fn prepareCost(rows: usize) usize {
     }
     return bytes;
 }
+var reference_index_borrows: u32 = 0;
+
+/// RAII borrow pin preventing WASM page-heap OOM reclamation from freeing a
+/// reference index while a stack frame holds a pointer or slice into it (or
+/// while one is being built). Compiled away on native targets.
+pub const ReferenceIndexBorrow = struct {
+    pub fn release(_: ReferenceIndexBorrow) void {
+        if (is_wasm) {
+            std.debug.assert(reference_index_borrows != 0);
+            reference_index_borrows -= 1;
+        }
+    }
+};
+
+pub fn borrowReferenceIndex() ReferenceIndexBorrow {
+    if (is_wasm) reference_index_borrows += 1;
+    return .{};
+}
+
+pub fn referenceIndexBorrowed() bool {
+    return is_wasm and reference_index_borrows != 0;
+}
+
+/// Return untouched pre-funded small-class pages and free large-class runs
+/// back to the shared WASM page heap so general allocations (such as
+/// `editSchema`) and tight-memory retries can reuse them. Never touches any
+/// page that holds a live allocation.
+pub fn reclaimUnusedPages() bool {
+    if (!is_wasm) return false;
+    var reclaimed = false;
+    for (0..next.len) |c| {
+        if (small_live[c] == 0 and small_single_page[c] != 0) {
+            const addr = small_single_page[c];
+            small_single_page[c] = 0;
+            small_free_heads[c] = 0;
+            next[c] = 0;
+            releasePages(@as([*]u8, @ptrFromInt(addr))[0..@intCast(page)]);
+            reclaimed = true;
+            continue;
+        }
+        const addr = next[c];
+        if (addr != 0 and addr % page == 0) {
+            next[c] = 0;
+            if (small_single_page[c] == addr) small_single_page[c] = 0;
+            releasePages(@as([*]u8, @ptrFromInt(addr))[0..@intCast(page)]);
+            reclaimed = true;
+        }
+    }
+    for (small_class_count..class_count) |c| {
+        const size: usize = @as(usize, 8) << @intCast(c);
+        var released_any = false;
+        while (freeHead(c) != 0) {
+            const addr = freeHead(c);
+            setFreeHead(c, nextFree(addr));
+            releasePages(@as([*]u8, @ptrFromInt(addr))[0..size]);
+            released_any = true;
+            reclaimed = true;
+        }
+        if (released_any) funded_large.unset(c - small_class_count);
+    }
+    return reclaimed;
+}
+
+/// Pre-commit cold edit metadata pages in one grow and return them to the
+/// shared page heap as one contiguous free run so subsequent edits allocate
+/// only the size classes they actually touch contiguously without creating
+/// checkerboard page fragmentation across untouched classes.
 pub fn prepareForEdit(rows: usize) !void {
     if (!is_wasm) return;
     const size = prepareCost(rows);
     if (size == 0) return;
     const bytes = grow(size) orelse return error.OutOfMemory;
-    var offset: usize = 0;
-    for (0..next.len) |c| {
-        if (next[c] != 0 or freeHead(c) != 0) continue;
-        next[c] = @intFromPtr(bytes + offset);
-        offset += page;
-    }
-    const classes = largeClasses(rows);
-    for (classes, 0..) |c, i| {
-        if (c < small_class_count or (i != 0 and c == classes[0]) or funded_large.isSet(c - small_class_count) or freeHead(c) != 0) continue;
-        @as(*usize, @ptrCast(@alignCast(bytes + offset))).* = 0;
-        setFreeHead(c, @intFromPtr(bytes + offset));
-        funded_large.set(c - small_class_count);
-        offset += @as(usize, 8) << @intCast(c);
-    }
-    std.debug.assert(offset == size);
+    releasePages(bytes[0..size]);
 }

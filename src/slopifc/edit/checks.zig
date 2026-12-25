@@ -478,12 +478,13 @@ fn setImpl(o: *edit.EditOverlay, base: edit.Base, id: u64, index: u32, value: va
         }
     }
     const table = base.schema.validationTable();
-    const encoded = (if (known) values.stepAllocWithType(o.allocator, value, table, table.node(base.schema.validationTypeAt(current.type_id, @intCast(index)))) else values.stepAlloc(o.allocator, value)) catch |err| {
+    const scratch = if (value == .string and value.string.len >= 32 * 1024) cold_host.memory.exactAllocator(o.allocator) else o.allocator;
+    var encoded: ?[]u8 = (if (known) values.stepAllocWithType(scratch, value, table, table.node(base.schema.validationTypeAt(current.type_id, @intCast(index)))) else values.stepAlloc(scratch, value)) catch |err| {
         o.last_write_failure = .{ .entity = id, .attribute = index, .reason = .invalid_value, .cause = err };
         return err;
     };
-    defer o.allocator.free(encoded);
-    if (known) try attribute(o, base, id, current.type_id, @intCast(index), lazy.scan(encoded).?);
+    defer if (encoded) |buf| scratch.free(buf);
+    if (known) try attribute(o, base, id, current.type_id, @intCast(index), lazy.scan(encoded.?).?);
     if (target_attr) |attr| {
         // Preserve existing prefixes and vendor extension arguments verbatim.
         // On a mismatched layout, do not guess at an implausible slot.
@@ -493,10 +494,14 @@ fn setImpl(o: *edit.EditOverlay, base: edit.Base, id: u64, index: u32, value: va
                 !kindMatches(base.schema, base.schema.validationTable().node(base.schema.validationTypeAt(current.type_id, @intCast(index))), previous, 0))
                 return arity(o, id, index, actual, expected, true);
         }
-        if (std.mem.eql(u8, attr, encoded)) return;
+        if (std.mem.eql(u8, attr, encoded.?)) return;
         const start = @intFromPtr(attr.ptr) - @intFromPtr(old.ptr);
-        const text = try std.mem.concat(o.allocator, u8, &.{ old[0..start], encoded, old[start + attr.len ..] });
-        defer o.allocator.free(text);
+        const text = try std.mem.concat(scratch, u8, &.{ old[0..start], encoded.?, old[start + attr.len ..] });
+        defer scratch.free(text);
+        // Release `encoded` before `replaceAttribute` allocates the arena body
+        // chunk so large edits never hold encoded + text + arena simultaneously.
+        scratch.free(encoded.?);
+        encoded = null;
         try o.replaceAttribute(base, row, text, index);
         return;
     }
@@ -511,7 +516,9 @@ fn setImpl(o: *edit.EditOverlay, base: edit.Base, id: u64, index: u32, value: va
     for (actual..expected) |i| {
         if (i != 0) try out.writer.writeByte(',');
         if (i == index) {
-            try out.writer.writeAll(encoded);
+            try out.writer.writeAll(encoded.?);
+            scratch.free(encoded.?);
+            encoded = null;
         } else {
             const derived = i < 64 and (base.schema.derivedSlotMask(current.type_id) & (@as(u64, 1) << @intCast(i))) != 0;
             if (!derived and !base.schema.attributeOptionalAt(current.type_id, @intCast(i))) {

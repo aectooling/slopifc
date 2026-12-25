@@ -23,6 +23,7 @@ test {
         @import("limited_allocator.zig"),
         @import("reusable_scratch_allocator.zig"),
         @import("units.zig"),
+        @import("sha256.zig"),
         @import("validator.zig"),
         @import("wasm_sort.zig"),
         @import("georeferencing.zig"),

@@ -590,6 +590,7 @@ internal static unsafe partial class EditNative
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_close_checked")] private static partial uint CloseChecked(nint model, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_release")] internal static partial void Release(nint model);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_get_state")] internal static partial uint GetState(EditModelHandle model, out nint result, out nint error);
+    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_read_state")] internal static partial uint ReadState(EditModelHandle model, EditState* state, uint capacity, out nint error);
 
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_cursor_begin")] internal static partial uint CursorBegin(EditModelHandle model, EditCursor* cursor, uint capacity, out nint error);
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_read_entities")] internal static partial uint ReadEntities(EditModelHandle model, EditCursor* cursor, uint limit, out nint result, out nint error);

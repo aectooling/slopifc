@@ -257,7 +257,7 @@ fn spatialContainer(g: *const Graph, id: u64) !u64 {
         const parents = try g.holders(child, &.{ "IFCRELAGGREGATES", "IFCRELNESTS" });
         var parent: u64 = 0;
         for (parents) |rel| {
-            if (std.mem.indexOfScalar(u64, try g.refs(rel, 5), child) == null) continue;
+            if (!try g.hasRef(rel, 5, child)) continue;
             if (parent != 0) return error.AmbiguousParent;
             parent = try g.link(rel, 4);
         }
@@ -267,8 +267,8 @@ fn spatialContainer(g: *const Graph, id: u64) !u64 {
     return child;
 }
 
-// Mark foreign holders before staging geometry. Read the compact type column
-// once, regardless of the number of Axis, Box or other non-Body siblings.
+// Mark foreign holders before staging geometry. Use indexed holder lookups when
+// available; fall back to a single compact-type-column scan in scan mode.
 const HolderMap = std.AutoHashMapUnmanaged(u64, u64);
 fn foreignHolders(g: *const Graph, product: u64, pds: u64, reps: []const u64) !HolderMap {
     var foreign: HolderMap = .empty;
@@ -278,6 +278,52 @@ fn foreignHolders(g: *const Graph, product: u64, pds: u64, reps: []const u64) !H
     for (reps) |rep| {
         try foreign.put(g.a, rep, 0);
         lowest = @min(lowest, rep);
+    }
+    if (g.o) |o| {
+        const indexed_ok: ?bool = blk: {
+            const borrow_guard = deps.memory.borrowReferenceIndex();
+            defer borrow_guard.release();
+            if (!o.hasIndexedReferenceHolders(g.base, pds)) break :blk false;
+            for (reps) |rep| if (rep != pds and !o.hasIndexedReferenceHolders(g.base, rep)) break :blk false;
+            const pds_holders = g.holders(pds, &.{"IFCPRODUCT"}) catch |err| {
+                if (err == error.OutOfMemory and deps.memory.is_wasm) break :blk null;
+                return err;
+            };
+            for (pds_holders) |holder| {
+                if (holder == product or holder == pds) continue;
+                const linked = g.link(holder, 6) catch |err| {
+                    if (err == error.OutOfMemory and deps.memory.is_wasm) break :blk null;
+                    return err;
+                };
+                if (linked == pds) {
+                    foreign.getPtr(pds).?.* = holder;
+                    break;
+                }
+            }
+            for (reps) |rep| {
+                if (rep == pds) continue;
+                const rep_holders = g.holders(rep, &.{ "IFCPRODUCTREPRESENTATION", "IFCSHAPEASPECT", "IFCREPRESENTATIONMAP" }) catch |err| {
+                    if (err == error.OutOfMemory and deps.memory.is_wasm) break :blk null;
+                    return err;
+                };
+                for (rep_holders) |holder| {
+                    if (holder == product or holder == pds) continue;
+                    foreign.getPtr(rep).?.* = holder;
+                    break;
+                }
+            }
+            break :blk true;
+        };
+        if (indexed_ok == true) return foreign;
+        if (indexed_ok == null) {
+            if (deps.memory.referenceIndexBorrowed()) return error.OutOfMemory;
+            // Borrow released: evict optional index in-place and fall back to
+            // the single-pass scan without degrading to per-rep scans.
+            o.reclaimReferenceIndexInPlace();
+            _ = deps.memory.reclaimUnusedPages();
+            var vals = foreign.valueIterator();
+            while (vals.next()) |v| v.* = 0;
+        }
     }
     for (try g.scanRows(0, lowest, &.{ "IFCPRODUCT", "IFCPRODUCTREPRESENTATION", "IFCSHAPEASPECT", "IFCREPRESENTATIONMAP" })) |holder| {
         if (holder == product or holder == pds) continue;
@@ -299,6 +345,7 @@ pub fn replaceProductGeometry(g: *const Graph, a: Asset, payload: V, flags: u32,
     if (ids.len != 1 or r[0] != .ref) return error.InvalidColumns;
     const id = r[0].ref;
     if (!g.isA(id, "IFCELEMENT") or g.isA(id, "IFCFEATUREELEMENTSUBTRACTION")) return error.UnsupportedByogClass;
+    if (g.o) |o| try o.ensureReferenceIndexForHelper(g.base);
     if (flags & 16 == 0) for (try g.related(id, "IFCRELVOIDSELEMENT")) |rel| {
         if (try g.link(rel, 4) == id) return error.ProductHasOpenings;
     };

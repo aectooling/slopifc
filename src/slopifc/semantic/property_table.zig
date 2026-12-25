@@ -96,23 +96,117 @@ pub const Options = struct {
     max_assignments: usize = 1 << 26,
 };
 
+/// Reusable product -> property-set and type-assignment index. Built once per
+/// opened file or edit revision so single-product `psets([id])` queries answer
+/// in O(log E + k) without re-scanning all relationships or allocating O(N).
+pub const Index = struct {
+    allocator: std.mem.Allocator,
+    types: []TypeInfo,
+    layouts: []?Layout,
+    edges: []Edge,
+    products: []u32,
+    skipped_props: u64,
+    skipped_types: u64,
+    max_assignments: usize,
+
+    pub fn build(allocator: std.mem.Allocator, schema: Schema, source: reader.Source, options: Options, poll: Poll) Error!Index {
+        return buildImpl(allocator, schema, source, true, true, options.max_assignments, poll);
+    }
+
+    pub fn deinit(self: *Index) void {
+        self.allocator.free(self.types);
+        self.allocator.free(self.layouts);
+        self.allocator.free(self.edges);
+        self.allocator.free(self.products);
+        self.* = undefined;
+    }
+
+    fn buildImpl(
+        allocator: std.mem.Allocator,
+        schema: Schema,
+        source: reader.Source,
+        select_products: bool,
+        include_type: bool,
+        max_assignments: usize,
+        poll: Poll,
+    ) Error!Index {
+        if (poll) |token| try token.check();
+        const types = try classifyTypes(allocator, schema);
+        errdefer allocator.free(types);
+        const layouts = try buildLayouts(allocator, schema, types.len);
+        errdefer allocator.free(layouts);
+
+        var rel: Relator = .{
+            .allocator = allocator,
+            .source = source,
+            .types = types,
+            .include_type = include_type,
+            .max_assignments = max_assignments,
+            .poll = poll,
+        };
+        defer rel.deinit();
+        rel.seen = try allocator.alloc(u32, source.count());
+        @memset(rel.seen, none);
+        try rel.run(select_products);
+
+        const edges = try rel.edges.toOwnedSlice(allocator);
+        errdefer allocator.free(edges);
+        const products = try rel.selected.toOwnedSlice(allocator);
+        errdefer allocator.free(products);
+        return .{
+            .allocator = allocator,
+            .types = types,
+            .layouts = layouts,
+            .edges = edges,
+            .products = products,
+            .skipped_props = rel.skipped_props,
+            .skipped_types = rel.skipped_types,
+            .max_assignments = max_assignments,
+        };
+    }
+};
+
 /// Null `ids` selects every IfcProduct in file order. Any other entity with
 /// property sets, such as a type object, can be selected by ID. An ID the file
 /// lacks fails the call: it is the caller's mistake and not the file's.
 pub fn build(allocator: std.mem.Allocator, schema: Schema, source: reader.Source, ids: ?[]const u64, options: Options, poll: Poll) Error!Table {
+    var cached = try Index.buildImpl(allocator, schema, source, ids == null, options.include_type, options.max_assignments, poll);
+    defer cached.deinit();
+    return buildWithIndex(allocator, schema, source, &cached, ids, options, poll);
+}
+
+/// Build a property table using a pre-built `Index`, avoiding O(N) relationship
+/// scans and O(N) row-table allocations for small selections.
+pub fn buildWithIndex(allocator: std.mem.Allocator, schema: Schema, source: reader.Source, cached: *const Index, ids: ?[]const u64, options: Options, poll: Poll) Error!Table {
     if (poll) |token| try token.check();
-    var builder: Builder = .{ .allocator = allocator, .schema = schema, .source = source, .options = options, .poll = poll, .writer = .init(allocator), .out = .{ .data = .{ .allocator = allocator } } };
+    if (options.max_assignments < cached.max_assignments and cached.edges.len > options.max_assignments) {
+        return build(allocator, schema, source, ids, options, poll);
+    }
+    var builder: Builder = .{
+        .allocator = allocator,
+        .schema = schema,
+        .source = source,
+        .options = options,
+        .poll = poll,
+        .writer = .init(allocator),
+        .out = .{ .data = .{ .allocator = allocator } },
+        .types = cached.types,
+        .layouts = cached.layouts,
+        .edges = cached.edges,
+    };
     defer builder.deinit();
-    try builder.classify();
-    builder.rows = try allocator.alloc(u32, source.count());
-    @memset(builder.rows, none);
-    try builder.relate(ids == null);
+    builder.writer.data.skipped = cached.skipped_props + if (options.include_type) cached.skipped_types else 0;
+    const use_dense = ids == null or ids.?.len * 16 >= source.count();
+    if (use_dense) {
+        builder.rows = try allocator.alloc(u32, source.count());
+        @memset(builder.rows, none);
+    }
     if (ids) |selected| {
         for (selected) |id| {
             try builder.tick();
             try builder.product(source.row(id) orelse return error.UnknownEntity, id);
         }
-    } else for (builder.selected.items) |row| {
+    } else for (cached.products) |row| {
         try builder.tick();
         try builder.product(row, source.id(row));
     }
@@ -128,12 +222,93 @@ const TypeInfo = struct { role: Role = .other, classes: std.EnumSet(Class) = .{}
 /// Where a property type keeps what the table holds.
 const Layout = struct {
     kind: PropertyKind,
-    values: []const ?u16,
+    value_count: u8 = 0,
     unit: ?u16 = null,
     defined_unit: ?u16 = null,
     members: ?u16 = null,
     slots: [5]?u16 = @splat(null),
+
+    fn values(self: *const Layout) []const ?u16 {
+        return self.slots[0..self.value_count];
+    }
 };
+
+fn isNamedType(schema: Schema, type_id: u16, name: []const u8) bool {
+    return schema.isA(type_id, schema.entityIndex(name) orelse return false);
+}
+
+fn classifyTypes(allocator: std.mem.Allocator, schema: Schema) Error![]TypeInfo {
+    const types = try allocator.alloc(TypeInfo, schema.entityCount());
+    for (types, 0..) |*info, raw| {
+        const type_id: u16 = @intCast(raw);
+        info.* = .{};
+        inline for (.{
+            .{ Class.product, "IFCPRODUCT" },                 .{ Class.definition, "IFCPROPERTYSETDEFINITION" },
+            .{ Class.property_set, "IFCPROPERTYSET" },        .{ Class.quantity_set, "IFCELEMENTQUANTITY" },
+            .{ Class.type_object, "IFCTYPEOBJECT" },          .{ Class.property, "IFCPROPERTY" },
+            .{ Class.quantity, "IFCPHYSICALQUANTITY" },       .{ Class.unit, "IFCNAMEDUNIT" },
+            .{ Class.unit, "IFCDERIVEDUNIT" },                .{ Class.unit, "IFCMONETARYUNIT" },
+            .{ Class.derived_unit, "IFCDERIVEDUNIT" },        .{ Class.monetary_unit, "IFCMONETARYUNIT" },
+            .{ Class.enumeration, "IFCPROPERTYENUMERATION" },
+        }) |entry| {
+            if (isNamedType(schema, type_id, entry[1])) info.classes.insert(entry[0]);
+        }
+        const subjects, const relating = if (isNamedType(schema, type_id, "IFCRELDEFINESBYPROPERTIES")) names: {
+            info.role = .defines_properties;
+            break :names .{ "RelatedObjects", "RelatingPropertyDefinition" };
+        } else if (isNamedType(schema, type_id, "IFCRELDEFINESBYTYPE")) names: {
+            info.role = .defines_type;
+            break :names .{ "RelatedObjects", "RelatingType" };
+        } else if (info.classes.contains(.type_object)) names: {
+            info.role = .type_object;
+            break :names .{ "HasPropertySets", "HasPropertySets" };
+        } else continue;
+        info.subjects = schema.attrIndex(type_id, subjects).?;
+        info.target = schema.attrIndex(type_id, relating).?;
+    }
+    return types;
+}
+
+fn buildLayouts(allocator: std.mem.Allocator, schema: Schema, count: usize) Error![]?Layout {
+    const layouts = try allocator.alloc(?Layout, count);
+    @memset(layouts, null);
+    const Entry = struct { []const u8, PropertyKind, []const []const u8 };
+    const entries = [_]Entry{
+        .{ "IFCPROPERTYSINGLEVALUE", .single, &.{"NominalValue"} },
+        .{ "IFCPROPERTYENUMERATEDVALUE", .enumerated, &.{ "EnumerationValues", "EnumerationReference" } },
+        .{ "IFCPROPERTYLISTVALUE", .list, &.{"ListValues"} },
+        .{ "IFCPROPERTYBOUNDEDVALUE", .bounded, &.{ "UpperBoundValue", "LowerBoundValue", "SetPointValue", "Description" } },
+        .{ "IFCPROPERTYTABLEVALUE", .table, &.{ "DefiningValues", "DefinedValues", "Expression", "CurveInterpolation", "Description" } },
+        .{ "IFCPROPERTYREFERENCEVALUE", .reference, &.{ "PropertyReference", "UsageName", "Description" } },
+        .{ "IFCCOMPLEXPROPERTY", .complex, &.{ "UsageName", "Description" } },
+        .{ "IFCPHYSICALCOMPLEXQUANTITY", .complex_quantity, &.{ "Discrimination", "Quality", "Usage", "Description" } },
+    };
+    const attribute = struct {
+        fn attribute(s: Schema, owner: u16, name: []const u8) ?u16 {
+            // IFC4X3 renamed a property's Description.
+            return s.attrIndex(owner, name) orelse if (std.mem.eql(u8, name, "Description")) s.attrIndex(owner, "Specification") else null;
+        }
+    }.attribute;
+    for (layouts, 0..) |*slot, raw| {
+        const type_id: u16 = @intCast(raw);
+        for (entries) |entry| {
+            if (!isNamedType(schema, type_id, entry[0])) continue;
+            slot.* = .{ .kind = entry[1], .value_count = @intCast(entry[2].len) };
+            const found = &slot.*.?;
+            for (entry[2], 0..) |name, i| found.slots[i] = attribute(schema, type_id, name);
+            found.members = schema.attrIndex(type_id, "HasProperties") orelse schema.attrIndex(type_id, "HasQuantities");
+            break;
+        } else if (isNamedType(schema, type_id, "IFCPHYSICALSIMPLEQUANTITY") and schema.totalAttributeCount(type_id) > 3) {
+            // Name, Description and Unit come first, then e.g. LengthValue.
+            slot.* = .{ .kind = .quantity, .value_count = 1 };
+            slot.*.?.slots[0] = 3;
+        } else continue;
+        const found = &slot.*.?;
+        found.unit = schema.attrIndex(type_id, "Unit") orelse schema.attrIndex(type_id, "DefiningUnit");
+        found.defined_unit = schema.attrIndex(type_id, "DefinedUnit");
+    }
+    return layouts;
+}
 
 /// One set or type of a subject. `relation` is the ID of the relationship, or 0
 /// for a type object's own HasPropertySets.
@@ -156,6 +331,164 @@ const Edge = struct {
     }
 };
 
+const Relator = struct {
+    allocator: std.mem.Allocator,
+    source: reader.Source,
+    types: []const TypeInfo,
+    include_type: bool,
+    max_assignments: usize,
+    poll: Poll,
+    ticks: u32 = 0,
+    seen: []u32 = &.{},
+    edges: std.ArrayList(Edge) = .empty,
+    definitions: std.ArrayList(u32) = .empty,
+    selected: std.ArrayList(u32) = .empty,
+    skipped_props: u64 = 0,
+    skipped_types: u64 = 0,
+    counting_type: bool = false,
+
+    fn deinit(self: *Relator) void {
+        self.allocator.free(self.seen);
+        self.edges.deinit(self.allocator);
+        self.definitions.deinit(self.allocator);
+        self.selected.deinit(self.allocator);
+    }
+
+    fn tick(self: *Relator) error{Cancelled}!void {
+        self.ticks +%= 1;
+        if (self.ticks & 1023 == 0) if (self.poll) |token| try token.check();
+    }
+    fn skip(self: *Relator) void {
+        if (self.counting_type) self.skipped_types += 1 else self.skipped_props += 1;
+    }
+    fn typeOf(self: *const Relator, row: u32) ?u16 {
+        const type_id = self.source.typeId(row) orelse return null;
+        return if (type_id < self.types.len) type_id else null;
+    }
+    fn is(self: *const Relator, type_id: ?u16, class: Class) bool {
+        return self.types[type_id orelse return false].classes.contains(class);
+    }
+
+    /// Collect who has which set or type, tolerating bad records one by one.
+    fn run(self: *Relator, select_products: bool) Error!void {
+        for (0..self.source.count()) |raw| {
+            try self.tick();
+            const row: u32 = @intCast(raw);
+            const info = self.types[self.typeOf(row) orelse continue];
+            if (info.classes.contains(.product) and select_products) try self.selected.append(self.allocator, row);
+            if (info.role == .other or (info.role == .defines_type and !self.include_type)) continue;
+            self.counting_type = info.role == .defines_type;
+            self.definitions.clearRetainingCapacity();
+            if (info.role == .type_object) {
+                const value = self.source.attribute(row, info.target);
+                if (value != null and value.?.kind() == .omitted) continue;
+                try self.targets(value, info.role);
+                try self.connect(row, 0, info.role);
+                continue;
+            }
+            try self.targets(self.source.attribute(row, info.target), info.role);
+            if (self.definitions.items.len == 0) continue;
+            const relation = self.source.id(row);
+            var subjects = RelMembers.init(self, self.source.attribute(row, info.subjects));
+            while (try subjects.next()) |subject| try self.connect(subject, relation, info.role);
+        }
+        std.sort.pdq(Edge, self.edges.items, {}, Edge.less);
+        // A relationship that lists an element twice still relates it once.
+        var kept: usize = 0;
+        for (self.edges.items) |next| {
+            if (kept != 0 and std.meta.eql(self.edges.items[kept - 1], next)) continue;
+            self.edges.items[kept] = next;
+            kept += 1;
+        }
+        self.edges.shrinkRetainingCapacity(kept);
+        if (self.poll) |token| try token.check();
+    }
+
+    fn targets(self: *Relator, value: ?reader.Value, role: Role) Error!void {
+        try self.collect(value, role);
+        const found = self.definitions.items;
+        var i = found.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.seen[found[i]] == none) self.seen[found[i]] = @intCast(i);
+        }
+        var kept: usize = 0;
+        for (found, 0..) |row, at| {
+            if (self.seen[row] != at) continue;
+            self.seen[row] = none;
+            found[kept] = row;
+            kept += 1;
+        }
+        self.definitions.shrinkRetainingCapacity(kept);
+    }
+    fn collect(self: *Relator, value: ?reader.Value, role: Role) Error!void {
+        const authored = value orelse return self.skip();
+        switch (authored.kind()) {
+            .ref => try self.target(authored, role),
+            .list => {
+                var members = RelMembers.init(self, authored);
+                while (try members.next()) |row| try self.targetRow(row, role);
+            },
+            .typed => {
+                var wrapped = authored.children() catch return self.skip();
+                const list = (wrapped.next() catch null) orelse return self.skip();
+                var members = RelMembers.init(self, list);
+                while (try members.next()) |row| try self.targetRow(row, role);
+            },
+            else => self.skip(),
+        }
+    }
+    fn target(self: *Relator, value: reader.Value, role: Role) Error!void {
+        const row = self.source.row(value.ref().?) orelse return self.skip();
+        try self.targetRow(row, role);
+    }
+    fn targetRow(self: *Relator, row: u32, role: Role) Error!void {
+        if (!self.is(self.typeOf(row), if (role == .defines_type) .type_object else .definition)) return self.skip();
+        try self.definitions.append(self.allocator, row);
+    }
+    fn connect(self: *Relator, subject: u32, relation: u64, role: Role) Error!void {
+        for (self.definitions.items, 0..) |definition, position| {
+            try self.tick();
+            if (self.edges.items.len >= self.max_assignments) return error.ResourceLimit;
+            try self.edges.append(self.allocator, .{
+                .relation = relation,
+                .subject = subject,
+                .target = definition,
+                .position = @intCast(position),
+                .is_type = role == .defines_type,
+            });
+        }
+    }
+
+    const RelMembers = struct {
+        relator: *Relator,
+        items: ?reader.Children,
+
+        fn init(relator: *Relator, value: ?reader.Value) RelMembers {
+            const list = value orelse {
+                relator.skip();
+                return .{ .relator = relator, .items = null };
+            };
+            if (list.kind() == .list) if (list.children()) |items| return .{ .relator = relator, .items = items } else |_| {};
+            relator.skip();
+            return .{ .relator = relator, .items = null };
+        }
+        fn next(self: *RelMembers) error{Cancelled}!?u32 {
+            const items = if (self.items) |*items| items else return null;
+            while (true) {
+                try self.relator.tick();
+                const item = items.next() catch {
+                    self.relator.skip();
+                    self.items = null;
+                    return null;
+                } orelse return null;
+                if (item.ref()) |id| if (self.relator.source.row(id)) |row| return row;
+                self.relator.skip();
+            }
+        }
+    };
+};
+
 const Builder = struct {
     allocator: std.mem.Allocator,
     schema: Schema,
@@ -165,30 +498,37 @@ const Builder = struct {
     ticks: u32 = 0,
     writer: table_values.Writer,
     out: Table,
-    /// By schema type.
-    types: []TypeInfo = &.{},
-    layouts: []?Layout = &.{},
-    /// The set, property or unit index of a row already in the table. One row
-    /// has one type, so the three cannot mix.
+    /// Borrowed from `Index`.
+    types: []const TypeInfo,
+    layouts: []const ?Layout,
+    edges: []const Edge,
+    /// The set, property or unit index of a row already in the table. Uses a
+    /// dense array for full-file tables and a sparse map for small selections.
     rows: []u32 = &.{},
-    edges: std.ArrayList(Edge) = .empty,
-    definitions: std.ArrayList(u32) = .empty,
-    selected: std.ArrayList(u32) = .empty,
+    row_map: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     /// Properties with members, whose members are added after all sets.
     complex: std.ArrayList(u32) = .empty,
 
     fn deinit(self: *Builder) void {
         const allocator = self.allocator;
-        allocator.free(self.types);
-        allocator.free(self.layouts);
-        allocator.free(self.rows);
-        self.edges.deinit(allocator);
-        self.definitions.deinit(allocator);
-        self.selected.deinit(allocator);
+        if (self.rows.len != 0) allocator.free(self.rows);
+        self.row_map.deinit(allocator);
         self.complex.deinit(allocator);
         self.writer.data.deinit();
         self.writer.deinit();
         self.out.deinit();
+    }
+
+    fn rowGet(self: *const Builder, row: u32) u32 {
+        if (self.rows.len != 0) return self.rows[row];
+        return self.row_map.get(row) orelse none;
+    }
+    fn rowPut(self: *Builder, row: u32, position: u32) Error!void {
+        if (self.rows.len != 0) {
+            self.rows[row] = position;
+        } else {
+            try self.row_map.put(self.allocator, row, position);
+        }
     }
 
     fn tick(self: *Builder) error{Cancelled}!void {
@@ -206,138 +546,6 @@ const Builder = struct {
     }
     fn is(self: *const Builder, type_id: ?u16, class: Class) bool {
         return self.types[type_id orelse return false].classes.contains(class);
-    }
-    fn isNamed(self: *const Builder, type_id: u16, name: []const u8) bool {
-        return self.schema.isA(type_id, self.schema.entityIndex(name) orelse return false);
-    }
-
-    fn classify(self: *Builder) Error!void {
-        self.types = try self.allocator.alloc(TypeInfo, self.schema.entityCount());
-        self.layouts = try self.allocator.alloc(?Layout, self.types.len);
-        @memset(self.layouts, null);
-        for (self.types, 0..) |*info, raw| {
-            const type_id: u16 = @intCast(raw);
-            info.* = .{};
-            inline for (.{
-                .{ Class.product, "IFCPRODUCT" },                 .{ Class.definition, "IFCPROPERTYSETDEFINITION" },
-                .{ Class.property_set, "IFCPROPERTYSET" },        .{ Class.quantity_set, "IFCELEMENTQUANTITY" },
-                .{ Class.type_object, "IFCTYPEOBJECT" },          .{ Class.property, "IFCPROPERTY" },
-                .{ Class.quantity, "IFCPHYSICALQUANTITY" },       .{ Class.unit, "IFCNAMEDUNIT" },
-                .{ Class.unit, "IFCDERIVEDUNIT" },                .{ Class.unit, "IFCMONETARYUNIT" },
-                .{ Class.derived_unit, "IFCDERIVEDUNIT" },        .{ Class.monetary_unit, "IFCMONETARYUNIT" },
-                .{ Class.enumeration, "IFCPROPERTYENUMERATION" },
-            }) |entry| {
-                if (self.isNamed(type_id, entry[1])) info.classes.insert(entry[0]);
-            }
-            const subjects, const relating = if (self.isNamed(type_id, "IFCRELDEFINESBYPROPERTIES")) names: {
-                info.role = .defines_properties;
-                break :names .{ "RelatedObjects", "RelatingPropertyDefinition" };
-            } else if (self.isNamed(type_id, "IFCRELDEFINESBYTYPE")) names: {
-                info.role = .defines_type;
-                break :names .{ "RelatedObjects", "RelatingType" };
-            } else if (info.classes.contains(.type_object)) names: {
-                info.role = .type_object;
-                break :names .{ "HasPropertySets", "HasPropertySets" };
-            } else continue;
-            info.subjects = self.schema.attrIndex(type_id, subjects).?;
-            info.target = self.schema.attrIndex(type_id, relating).?;
-        }
-    }
-
-    // ------------------------------------------------------- relationships
-
-    /// Collect who has which set or type, tolerating bad records one by one.
-    fn relate(self: *Builder, select_products: bool) Error!void {
-        for (0..self.source.count()) |raw| {
-            try self.tick();
-            const row: u32 = @intCast(raw);
-            const info = self.types[self.typeOf(row) orelse continue];
-            if (info.classes.contains(.product) and select_products) try self.selected.append(self.allocator, row);
-            if (info.role == .other or (info.role == .defines_type and !self.options.include_type)) continue;
-            self.definitions.clearRetainingCapacity();
-            if (info.role == .type_object) {
-                const value = self.source.attribute(row, info.target);
-                if (value != null and value.?.kind() == .omitted) continue;
-                try self.targets(value, info.role);
-                try self.connect(row, 0, info.role);
-                continue;
-            }
-            try self.targets(self.source.attribute(row, info.target), info.role);
-            if (self.definitions.items.len == 0) continue;
-            const relation = self.source.id(row);
-            var subjects = Members.init(self, self.source.attribute(row, info.subjects));
-            while (try subjects.next()) |subject| try self.connect(subject, relation, info.role);
-        }
-        std.sort.pdq(Edge, self.edges.items, {}, Edge.less);
-        // A relationship that lists an element twice still relates it once.
-        var kept: usize = 0;
-        for (self.edges.items) |next| {
-            if (kept != 0 and std.meta.eql(self.edges.items[kept - 1], next)) continue;
-            self.edges.items[kept] = next;
-            kept += 1;
-        }
-        self.edges.shrinkRetainingCapacity(kept);
-        if (self.poll) |token| try token.check();
-    }
-
-    /// The definitions or type a relationship points at: one reference, a list
-    /// of them, or IFC4's IFCPROPERTYSETDEFINITIONSET wrapper around a list.
-    /// One that is listed twice counts at its last place, where it would win.
-    fn targets(self: *Builder, value: ?reader.Value, role: Role) Error!void {
-        try self.collect(value, role);
-        const found = self.definitions.items;
-        // `rows` is unused until the sets are read, so it can mark the seen ones.
-        var i = found.len;
-        while (i > 0) {
-            i -= 1;
-            if (self.rows[found[i]] == none) self.rows[found[i]] = @intCast(i);
-        }
-        var kept: usize = 0;
-        for (found, 0..) |row, at| {
-            if (self.rows[row] != at) continue;
-            self.rows[row] = none;
-            found[kept] = row;
-            kept += 1;
-        }
-        self.definitions.shrinkRetainingCapacity(kept);
-    }
-    fn collect(self: *Builder, value: ?reader.Value, role: Role) Error!void {
-        const authored = value orelse return self.skip();
-        switch (authored.kind()) {
-            .ref => try self.target(authored, role),
-            .list => {
-                var members = Members.init(self, authored);
-                while (try members.next()) |row| try self.targetRow(row, role);
-            },
-            .typed => {
-                var wrapped = authored.children() catch return self.skip();
-                const list = (wrapped.next() catch null) orelse return self.skip();
-                var members = Members.init(self, list);
-                while (try members.next()) |row| try self.targetRow(row, role);
-            },
-            else => self.skip(),
-        }
-    }
-    fn target(self: *Builder, value: reader.Value, role: Role) Error!void {
-        const row = self.source.row(value.ref().?) orelse return self.skip();
-        try self.targetRow(row, role);
-    }
-    fn targetRow(self: *Builder, row: u32, role: Role) Error!void {
-        if (!self.is(self.typeOf(row), if (role == .defines_type) .type_object else .definition)) return self.skip();
-        try self.definitions.append(self.allocator, row);
-    }
-    fn connect(self: *Builder, subject: u32, relation: u64, role: Role) Error!void {
-        for (self.definitions.items, 0..) |definition, position| {
-            try self.tick();
-            if (self.edges.items.len >= self.options.max_assignments) return error.ResourceLimit;
-            try self.edges.append(self.allocator, .{
-                .relation = relation,
-                .subject = subject,
-                .target = definition,
-                .position = @intCast(position),
-                .is_type = role == .defines_type,
-            });
-        }
     }
 
     /// Rows a list refers to. Anything that is not a reference to an existing
@@ -380,6 +588,7 @@ const Builder = struct {
                 try self.assign(position, edge_.target, edge_.relation, 0);
                 continue;
             }
+            if (!self.options.include_type) continue;
             const type_id = self.source.id(edge_.target);
             for (self.edgesOf(edge_.target)) |inherited| {
                 if (!inherited.is_type) try self.assign(position, inherited.target, edge_.relation, type_id);
@@ -392,8 +601,8 @@ const Builder = struct {
         });
     }
     fn edgesOf(self: *const Builder, row: u32) []const Edge {
-        const first, const end = std.sort.equalRange(Edge, self.edges.items, row, Edge.before);
-        return self.edges.items[first..end];
+        const first, const end = std.sort.equalRange(Edge, self.edges, row, Edge.before);
+        return self.edges[first..end];
     }
     fn assign(self: *Builder, position: u32, set_row: u32, relationship: u64, type_id: u64) Error!void {
         try self.tick();
@@ -407,7 +616,8 @@ const Builder = struct {
     }
 
     fn set(self: *Builder, row: u32) Error!u32 {
-        if (self.rows[row] != none) return self.rows[row];
+        const existing = self.rowGet(row);
+        if (existing != none) return existing;
         const position = try index(self.out.sets.items.len);
         const type_id = self.typeOf(row).?;
         const type_name = try self.writer.symbol(self.schema.entityName(type_id));
@@ -441,7 +651,7 @@ const Builder = struct {
             .first_member = first,
             .member_count = try index(self.out.members.items.len - first),
         });
-        self.rows[row] = position;
+        try self.rowPut(row, position);
         return position;
     }
     fn memberList(self: *Builder, value: ?reader.Value, quantities: bool) Error!void {
@@ -461,11 +671,13 @@ const Builder = struct {
     }
 
     fn property(self: *Builder, row: u32, type_id: u16, found: *const Layout) Error!u32 {
-        if (self.rows[row] != none) return self.rows[row];
+        const existing = self.rowGet(row);
+        if (existing != none) return existing;
         const position = try index(self.out.properties.items.len);
         const source = self.source;
-        const first = try self.writer.reserve(found.values.len);
-        for (found.values, first..) |slot, value| {
+        const values = found.values();
+        const first = try self.writer.reserve(values.len);
+        for (values, first..) |slot, value| {
             if (slot) |attribute| try self.writer.set(@intCast(value), source.attribute(row, attribute));
         }
         var result: Property = .{
@@ -474,14 +686,14 @@ const Builder = struct {
             .type = try self.writer.symbol(self.schema.entityName(type_id)),
             .kind = found.kind,
             .first_value = first,
-            .value_count = @intCast(found.values.len),
+            .value_count = @intCast(values.len),
         };
         if (found.unit) |slot| result.unit = try self.unit(source.attribute(row, slot));
         if (found.defined_unit) |slot| result.defined_unit = try self.unit(source.attribute(row, slot));
-        if (found.kind == .enumerated) result.unit = try self.enumerationUnit(source.attribute(row, found.values[1].?));
+        if (found.kind == .enumerated) result.unit = try self.enumerationUnit(source.attribute(row, values[1].?));
         try self.out.properties.append(self.allocator, result);
         if (found.members != null) try self.complex.append(self.allocator, row);
-        self.rows[row] = position;
+        try self.rowPut(row, position);
         return position;
     }
     fn enumerationUnit(self: *Builder, value: ?reader.Value) Error!u32 {
@@ -500,7 +712,8 @@ const Builder = struct {
         if (authored.kind() == .omitted) return none;
         const row = self.source.row(authored.ref() orelse return self.noUnit()) orelse return self.noUnit();
         if (!self.is(self.typeOf(row), .unit)) return self.noUnit();
-        if (self.rows[row] != none) return self.rows[row];
+        const existing = self.rowGet(row);
+        if (existing != none) return existing;
         const type_id = self.typeOf(row).?;
         const position = try index(self.out.units.items.len);
         const name_attribute = if (self.is(type_id, .derived_unit)) "UserDefinedType" else if (self.is(type_id, .monetary_unit)) "Currency" else "Name";
@@ -511,53 +724,15 @@ const Builder = struct {
             .name = try self.named(row, type_id, name_attribute),
             .type = try self.writer.symbol(self.schema.entityName(type_id)),
         });
-        self.rows[row] = position;
+        try self.rowPut(row, position);
         return position;
     }
     fn named(self: *Builder, row: u32, type_id: u16, name: []const u8) Error!Text {
         return self.writer.attributeText(self.source.attribute(row, self.schema.attrIndex(type_id, name) orelse return .{}));
     }
 
-    fn layout(self: *Builder, type_id: u16) ?*const Layout {
-        const cached = &self.layouts[type_id];
-        if (cached.* == null) {
-            const Entry = struct { []const u8, PropertyKind, []const []const u8 };
-            const entries = [_]Entry{
-                .{ "IFCPROPERTYSINGLEVALUE", .single, &.{"NominalValue"} },
-                .{ "IFCPROPERTYENUMERATEDVALUE", .enumerated, &.{ "EnumerationValues", "EnumerationReference" } },
-                .{ "IFCPROPERTYLISTVALUE", .list, &.{"ListValues"} },
-                .{ "IFCPROPERTYBOUNDEDVALUE", .bounded, &.{ "UpperBoundValue", "LowerBoundValue", "SetPointValue", "Description" } },
-                .{ "IFCPROPERTYTABLEVALUE", .table, &.{ "DefiningValues", "DefinedValues", "Expression", "CurveInterpolation", "Description" } },
-                .{ "IFCPROPERTYREFERENCEVALUE", .reference, &.{ "PropertyReference", "UsageName", "Description" } },
-                .{ "IFCCOMPLEXPROPERTY", .complex, &.{ "UsageName", "Description" } },
-                .{ "IFCPHYSICALCOMPLEXQUANTITY", .complex_quantity, &.{ "Discrimination", "Quality", "Usage", "Description" } },
-            };
-            const attribute = struct {
-                fn attribute(schema: Schema, owner: u16, name: []const u8) ?u16 {
-                    // IFC4X3 renamed a property's Description.
-                    return schema.attrIndex(owner, name) orelse if (std.mem.eql(u8, name, "Description")) schema.attrIndex(owner, "Specification") else null;
-                }
-            }.attribute;
-            for (entries) |entry| {
-                if (!self.isNamed(type_id, entry[0])) continue;
-                cached.* = .{ .kind = entry[1], .values = undefined };
-                const found = &cached.*.?;
-                for (entry[2], 0..) |name, i| found.slots[i] = attribute(self.schema, type_id, name);
-                found.values = found.slots[0..entry[2].len];
-                found.members = self.schema.attrIndex(type_id, "HasProperties") orelse self.schema.attrIndex(type_id, "HasQuantities");
-                break;
-            } else if (self.isNamed(type_id, "IFCPHYSICALSIMPLEQUANTITY") and self.schema.totalAttributeCount(type_id) > 3) {
-                // Name, Description and Unit come first, then e.g. LengthValue.
-                cached.* = .{ .kind = .quantity, .values = undefined };
-                const found = &cached.*.?;
-                found.slots[0] = 3;
-                found.values = found.slots[0..1];
-            } else return null;
-            const found = &cached.*.?;
-            found.unit = self.schema.attrIndex(type_id, "Unit") orelse self.schema.attrIndex(type_id, "DefiningUnit");
-            found.defined_unit = self.schema.attrIndex(type_id, "DefinedUnit");
-        }
-        return &cached.*.?;
+    fn layout(self: *const Builder, type_id: u16) ?*const Layout {
+        return if (self.layouts[type_id]) |*found| found else null;
     }
 
     /// Add the members of complex properties. A member may be complex itself
@@ -569,7 +744,7 @@ const Builder = struct {
             const found = self.layout(self.typeOf(row).?).?;
             const first = try index(self.out.members.items.len);
             try self.memberList(self.source.attribute(row, found.members.?), found.kind == .complex_quantity);
-            const owner = &self.out.properties.items[self.rows[row]];
+            const owner = &self.out.properties.items[self.rowGet(row)];
             owner.first_member = first;
             owner.member_count = try index(self.out.members.items.len - first);
         }
@@ -586,12 +761,12 @@ const Builder = struct {
         defer self.allocator.free(heights);
         const unknown = max_nesting;
         @memset(heights, 0);
-        for (self.complex.items) |row| heights[self.rows[row]] = unknown;
+        for (self.complex.items) |row| heights[self.rowGet(row)] = unknown;
         var progress = true;
         while (progress) {
             progress = false;
             for (self.complex.items) |row| {
-                const position = self.rows[row];
+                const position = self.rowGet(row);
                 if (heights[position] != unknown) continue;
                 const owner = properties[position];
                 var height: u8 = 1;
@@ -605,7 +780,7 @@ const Builder = struct {
             }
         }
         for (self.complex.items) |row| {
-            const position = self.rows[row];
+            const position = self.rowGet(row);
             if (heights[position] != unknown) continue;
             const owner = &properties[position];
             var kept: u32 = 0;

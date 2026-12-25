@@ -248,10 +248,13 @@ pub fn mutationResult(count: usize) !*Result {
 }
 
 /// Cancellable, lazy reference index preparation used before helper work.
-/// An allocation failure falls back to exact scans exactly as the helper
-/// path does. Cancellation leaves no index published.
+/// An allocation failure falls back to exact scans without retaining index
+/// pages or marking the owner's budget as refused. Cancellation leaves no
+/// index published.
 pub fn prepareIndex(model: *Owner, token: ?*Cancellation) !void {
+    const prev_refused = model.budget.refused_capacity;
     try model.overlay.ensureReferenceIndexForHelperCancellable(model.base(), if (token) |t| t.asPoller() else null);
+    if (model.overlay.reference_index == null) model.budget.refused_capacity = prev_refused;
 }
 
 fn propertyNames(model: *Owner, token: ?*Cancellation) !*properties.PropertyNames {
@@ -581,15 +584,23 @@ pub fn setValues(model: *Owner, edits: []const requests.ValueRequest, per_reques
             return err;
         };
     }
+    const retry_mark = model.retryMark();
     try prepareIndex(model, settings.cancellation);
     // A staged command cannot retry: its failure aborts the whole staged
     // transaction. It starts with a larger internal pool that never refills.
     var pool = try Pool.init(@as(usize, if (model.staging) staged_entropy_factor else 1) * 64 * product_total, settings.random, false);
     defer pool.deinit();
+    const saved_context = context.*;
+    var retried_oom = false;
     while (true) {
         var failure: requests.Failure = .{};
         var used: usize = 0;
         const result = stageValues(model, edits, settings, pool.bytes, routes_out, order, &failure, &used, scratch) catch |err| {
+            if (err == error.OutOfMemory and !retried_oom and model.recoverFromOom(retry_mark)) {
+                retried_oom = true;
+                context.* = saved_context;
+                continue;
+            }
             if (err == error.InsufficientEntropy) {
                 const needed = used + 16;
                 if (!pool.explicit and !model.staging) {
@@ -755,14 +766,46 @@ fn addSet(model: *Owner, request: AddPropertySet, props: []const properties.Prop
     }
     const pool = try Pool.init(32, if (request.flags & flag_random_bytes != 0) try request.random_bytes.slice() else null, true);
     defer pool.deinit();
+    const retry_mark = model.retryMark();
+    try prepareIndex(model, settings.cancellation);
     const old = model.cursor();
     const result = try mutationResult(0);
     errdefer result.release();
     const extra = try attachExtra(result);
+    const saved_context = context.*;
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        const set = stageAndPublishAddSet(model, request, products, name, props, pool.bytes, result, extra, old, settings, context) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and model.recoverFromOom(retry_mark)) {
+                extra.view.property_set_id = 0;
+                context.* = saved_context;
+                continue;
+            }
+            return err;
+        };
+        _ = set;
+        break;
+    }
+    _ = scratch;
+    return result;
+}
+
+fn stageAndPublishAddSet(
+    model: *Owner,
+    request: AddPropertySet,
+    products: []const u64,
+    name: []const u8,
+    props: []const properties.Property,
+    entropy: []const u8,
+    result: *Result,
+    extra: *Extra,
+    old: session.Cursor,
+    settings: Settings,
+    context: *Context,
+) !u64 {
     try beginOverlay(model);
-    errdefer model.overlay.abort();
-    // Adding a set needs no reference index: its checks scan the relationships.
-    var batch = try properties.Batch.initWithoutPreparingIndex(&model.overlay, model.base(), pool.bytes);
+    errdefer if (!model.staging) model.overlay.abort();
+    var batch = try properties.Batch.initWithoutPreparingIndex(&model.overlay, model.base(), entropy);
     defer batch.deinit();
     var failure: requests.Failure = .{};
     const history = try ownerHistory(request.owner_history);
@@ -782,8 +825,7 @@ fn addSet(model: *Owner, request: AddPropertySet, props: []const properties.Prop
     extra.view.property_set_id = set;
     extra.finish();
     try publish(model, result, old, settings.cancellation);
-    _ = scratch;
-    return result;
+    return set;
 }
 
 pub export fn slopifc_native_edit_add_property_set(owner: ?*Owner, request: ?*const AddPropertySet, input: ?*const HelperOptions, out: ?*?*Result, err_out: ?*?*Error) Status {
@@ -858,13 +900,30 @@ fn memberships(model: *Owner, edits: []const MembershipEdit, settings: Settings,
         try checkProducts(model, try ids(row.add, row.add_count), context);
         try checkProducts(model, try ids(row.remove, row.remove_count), context);
     }
+    const retry_mark = model.retryMark();
     try prepareIndex(model, settings.cancellation);
     const result = try mutationResult(0);
     errdefer result.release();
     _ = try attachExtra(result);
+    const saved_context = context.*;
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        stageAndPublishMemberships(model, edits, result, old, settings, context) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and model.recoverFromOom(retry_mark)) {
+                context.* = saved_context;
+                continue;
+            }
+            return err;
+        };
+        break;
+    }
+    return result;
+}
+
+fn stageAndPublishMemberships(model: *Owner, edits: []const MembershipEdit, result: *Result, old: session.Cursor, settings: Settings, context: *Context) !void {
     try model.overlay.begin();
     errdefer model.overlay.abort();
-    var batch = try properties.Batch.init(&model.overlay, model.base(), &.{});
+    var batch = try properties.Batch.initWithoutPreparingIndex(&model.overlay, model.base(), &.{});
     defer batch.deinit();
     var failure: requests.Failure = .{};
     for (edits, 0..) |row, index| {
@@ -878,7 +937,6 @@ fn memberships(model: *Owner, edits: []const MembershipEdit, settings: Settings,
     try requests.finish(&batch, null, &failure);
     result.helper.?.finish();
     try publish(model, result, old, settings.cancellation);
-    return result;
 }
 
 pub export fn slopifc_native_edit_update_relationship_members(owner: ?*Owner, edits_ptr: ?[*]const MembershipEdit, count: u64, input: ?*const HelperOptions, out: ?*?*Result, err_out: ?*?*Error) Status {
@@ -947,22 +1005,40 @@ fn removeAdded(model: *Owner, set: u64, settings: Settings, context: *Context) !
         if (typeOf(model, property) != single) return error.InvalidArgument;
         for (try referenceOwners(model, settings.cancellation, property, 0, s)) |holder| if (holder != id) return error.InvalidArgument;
     }
+    const retry_mark = model.retryMark();
     const result = try mutationResult(removals.items.len);
     errdefer result.release();
     const extra = try attachExtra(result);
-    try o.begin();
-    errdefer o.abort();
-    for (removals.items) |record| try o.delete(base, try properties.rowFor(o, base, record));
     extra.removed = try a.dupe(u64, removals.items);
     std.mem.sortUnstable(u64, extra.removed, {}, std.sort.asc(u64));
     extra.finish();
+    const saved_context = context.*;
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        stageAndPublishRemoveAdded(model, removals.items, result, old, settings, context) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and model.recoverFromOom(retry_mark)) {
+                context.* = saved_context;
+                continue;
+            }
+            return err;
+        };
+        break;
+    }
+    return result;
+}
+
+fn stageAndPublishRemoveAdded(model: *Owner, removals: []const u64, result: *Result, old: session.Cursor, settings: Settings, context: *Context) !void {
+    const o = &model.overlay;
+    const base = model.base();
+    try o.begin();
+    errdefer o.abort();
+    for (removals) |record| try o.delete(base, try properties.rowFor(o, base, record));
     o.complete_delete_refusal = true;
     defer o.complete_delete_refusal = false;
     publish(model, result, old, settings.cancellation) catch |err| {
         if (err == error.EntityReferenced) context.refusal = o.last_delete_refusal;
         return err;
     };
-    return result;
 }
 
 pub export fn slopifc_native_edit_remove_added_property_set(owner: ?*Owner, set: u64, input: ?*const HelperOptions, out: ?*?*Result, err_out: ?*?*Error) Status {
@@ -1208,14 +1284,34 @@ fn deleteEntities(model: *Owner, targets: []const u64, settings: Settings, conte
         try seen.put(a, id, {});
     }
     if (seen.count() == 0) return error.InvalidArgument;
-    const o = &model.overlay;
-    const base = model.base();
+    const retry_mark = model.retryMark();
     const result = try mutationResult(seen.count());
     errdefer result.release();
     const extra = try attachExtra(result);
+    extra.removed = try a.dupe(u64, seen.keys());
+    std.mem.sortUnstable(u64, extra.removed, {}, std.sort.asc(u64));
+    extra.finish();
+    const saved_context = context.*;
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        stageAndPublishDelete(model, seen.keys(), result, old, settings, context) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and model.recoverFromOom(retry_mark)) {
+                context.* = saved_context;
+                continue;
+            }
+            return err;
+        };
+        break;
+    }
+    return result;
+}
+
+fn stageAndPublishDelete(model: *Owner, targets: []const u64, result: *Result, old: session.Cursor, settings: Settings, context: *Context) !void {
+    const o = &model.overlay;
+    const base = model.base();
     try o.begin();
     errdefer o.abort();
-    for (seen.keys()) |id| {
+    for (targets) |id| {
         const row = properties.rowFor(o, base, id) catch |err| {
             context.entity = id;
             return err;
@@ -1225,16 +1321,12 @@ fn deleteEntities(model: *Owner, targets: []const u64, settings: Settings, conte
             return err;
         };
     }
-    extra.removed = try a.dupe(u64, seen.keys());
-    std.mem.sortUnstable(u64, extra.removed, {}, std.sort.asc(u64));
-    extra.finish();
     o.complete_delete_refusal = true;
     defer o.complete_delete_refusal = false;
     publish(model, result, old, settings.cancellation) catch |err| {
         if (err == error.EntityReferenced) context.refusal = o.last_delete_refusal;
         return err;
     };
-    return result;
 }
 
 /// Guarded delete in one undo step. A refusal returns REFERRERS_BLOCKED and
@@ -1303,45 +1395,62 @@ const SafeOperation = union(enum) {
 
 fn safeDelete(model: *Owner, operation: SafeOperation, settings: Settings, context: *Context) !*Result {
     const old = try begin(model, settings);
+    const retry_mark = model.retryMark();
     try prepareIndex(model, settings.cancellation);
     try Cancellation.check(settings.cancellation);
     const o = &model.overlay;
     const base = model.base();
     var entropy: ?Pool = null;
     defer if (entropy) |pool| pool.deinit();
+    if (operation == .drop) {
+        const d = operation.drop;
+        if (d.scope > 2) return error.InvalidArgument;
+        // Each split of a multi-definition relationship needs 16 bytes.
+        entropy = try Pool.init(16 * @max(@as(usize, 1), d.owners.len), settings.random, false);
+    }
     var prepared: Prepared = .{ .model = model, .token = settings.cancellation };
     errdefer if (prepared.result) |r| r.release();
     const hook: ?safe.BeforeCommit = if (settings.dry_run) null else .{ .context = &prepared, .run = Prepared.run };
-    const outcome = switch (operation) {
-        .product => |p| safe.removeProduct(o, base, p.id, .{
-            .dry_run = settings.dry_run,
-            .relationships = p.flags & product_relationships != 0,
-            .placement = p.flags & product_placement != 0,
-            .representation = p.flags & product_representation != 0,
-            .property_sets = p.flags & product_property_sets != 0,
-            .cascade_dependents = p.flags & product_cascade_dependents != 0,
-            .cascade_fillings = p.flags & product_cascade_fillings != 0,
-            .before_commit = hook,
-        }, a),
-        .member => |m| safe.removeRelationshipMember(o, base, m.relationship, m.member, .{ .dry_run = settings.dry_run, .cascade_dependents = m.cascade, .before_commit = hook }, a),
-        .drop => |d| drop: {
-            const scope: safe.PropertyScope = switch (d.scope) {
-                0 => .{ .products = d.owners },
-                1 => .{ .types = d.owners },
-                2 => .shared_definition,
-                else => return error.InvalidArgument,
+    const saved_context = context.*;
+    var attempt: u8 = 0;
+    const outcome = while (true) : (attempt += 1) {
+        break (switch (operation) {
+            .product => |p| safe.removeProduct(o, base, p.id, .{
+                .dry_run = settings.dry_run,
+                .relationships = p.flags & product_relationships != 0,
+                .placement = p.flags & product_placement != 0,
+                .representation = p.flags & product_representation != 0,
+                .property_sets = p.flags & product_property_sets != 0,
+                .cascade_dependents = p.flags & product_cascade_dependents != 0,
+                .cascade_fillings = p.flags & product_cascade_fillings != 0,
+                .before_commit = hook,
+            }, a),
+            .member => |m| safe.removeRelationshipMember(o, base, m.relationship, m.member, .{ .dry_run = settings.dry_run, .cascade_dependents = m.cascade, .before_commit = hook }, a),
+            .drop => |d| drop: {
+                const scope: safe.PropertyScope = switch (d.scope) {
+                    0 => .{ .products = d.owners },
+                    1 => .{ .types = d.owners },
+                    2 => .shared_definition,
+                    else => return error.InvalidArgument,
+                };
+                break :drop safe.dropPropertySet(o, base, d.set, scope, .{ .dry_run = settings.dry_run, .entropy = entropy.?.bytes, .before_commit = hook }, a);
+            },
+            .purge => |p| safe.purgeUnreferenced(o, base, .{ .dry_run = settings.dry_run, .types = p.types, .before_commit = hook }, a),
+        }) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and model.recoverFromOom(retry_mark)) {
+                if (prepared.result) |r| {
+                    r.release();
+                    prepared.result = null;
+                }
+                context.* = saved_context;
+                continue;
+            }
+            if (err == error.EntityReferenced) context.refusal = o.last_delete_refusal;
+            if (o.last_write_failure) |detail| if (err == error.WriteCheckFailed or (if (detail.cause) |cause| cause == err else false)) {
+                context.detail = detail;
             };
-            // Each split of a multi-definition relationship needs 16 bytes.
-            entropy = try Pool.init(16 * @max(@as(usize, 1), d.owners.len), settings.random, false);
-            break :drop safe.dropPropertySet(o, base, d.set, scope, .{ .dry_run = settings.dry_run, .entropy = entropy.?.bytes, .before_commit = hook }, a);
-        },
-        .purge => |p| safe.purgeUnreferenced(o, base, .{ .dry_run = settings.dry_run, .types = p.types, .before_commit = hook }, a),
-    } catch |err| {
-        if (err == error.EntityReferenced) context.refusal = o.last_delete_refusal;
-        if (o.last_write_failure) |detail| if (err == error.WriteCheckFailed or (if (detail.cause) |cause| cause == err else false)) {
-            context.detail = detail;
+            return err;
         };
-        return err;
     };
     defer outcome.deinit(a);
     if (outcome.summary) |summary| {

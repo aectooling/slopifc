@@ -1553,17 +1553,24 @@ scanned bodies includes count/fill and sync/fallback work. Ordinary shared arena
 bookkeeping and transient query/helper scratch are separate from these fields.
 
 `slopifc_wasm_edit_index_release(handle: u32) -> i32` releases all feature metadata
-and returns its page runs to a dedicated exact-size index pool. Body writes and
-clear-history copies cannot consume those runs, so scan-mode editing followed
-by re-prepare can reclaim the same index pages without memory growth. Helpers
-then use exact scans with zero live index storage until explicitly prepared
-again. It is valid
-before any transaction, while staging, and after clear-history. It does not
-change content/revision/history or create a model overlay. Clear-history leaves
-the index intact and excludes it from reclaimable history bytes. Released index
-runs remain committed and reserved for rebuilding; the copy preflight excludes
-them from available body-storage headroom. Model disposal releases the owner. Like body
-pages, committed WASM pages remain in the instance.
+and returns its index page runs and any untouched pre-funded edit-memory pages
+back to the shared WASM page heap so body writes, schema queries, clear-history
+copies, and later re-prepares can all reuse those pages without memory growth.
+Helpers then use exact scans with zero live index storage until explicitly
+prepared again. It is valid before any transaction, while staging, and after
+clear-history. It does not change content/revision/history or create a model
+overlay. Clear-history leaves an active index intact and excludes it from
+reclaimable history bytes unless headroom pressure requires reclaiming optional
+index storage; failed eager `slopifc_wasm_edit_prepare` also returns any
+partial unpublished index runs and untouched pre-funded pages to the shared page
+heap. When a WASM allocation (transfer buffer, typed/raw edit, bulk builder,
+composed transaction, `slopifc_wasm_edit_bim_exec`, schema read, or clear-history)
+runs out of memory while optional index storage is resident, the shared WASM page
+heap evicts unborrowed index runs and untouched pre-funded pages back to its free
+list in place (and operations whose reference lookup hits OOM while borrowed
+unpin, evict, restore any staged ID cursor on rollback, and retry once on the
+scan path) without clearing an explicit `scanMode` preference. Model disposal
+releases the owner. Like body pages, committed WASM pages remain in the instance.
 
 If a lazy build runs out of memory, the helper releases any partial index,
 reports the fallback through `index_info`, and continues in exact-scan mode.

@@ -695,7 +695,7 @@ fn guidEquals(payload: []const u8, guid: []const u8, scratch: []u8) bool {
 }
 
 pub fn openingDigest(source: []const u8, out: *align(1) [32]u8) void {
-    std.crypto.hash.sha2.Sha256.hash(source, out, .{});
+    @import("../sha256.zig").hash(source, out, .{});
 }
 
 test "findTypeIdPos returns null when from_index is at or past end" {

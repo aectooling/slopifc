@@ -269,6 +269,7 @@ pub const Model = struct {
         return if (self.overlay) |overlay| overlay.storage_generation else self.base_storage_generation;
     }
     pub fn beginTransaction(self: *Model, allocator: std.mem.Allocator) !void {
+        installOomReclaimer();
         if ((self.state != .open and self.state != .editing) or self.batch_iterator != null) return error.InvalidState;
         if (self.overlay == null) {
             const overlay = try allocator.create(EditOverlay);
@@ -280,6 +281,8 @@ pub const Model = struct {
                     overlay.reference_index = prepared.index;
                     if (prepared.index) |index| overlay.highest_base_reference = index.highest;
                     overlay.reference_scan_mode = prepared.scan_mode;
+                    overlay.reference_retry_after_clear = prepared.retry_after_clear;
+                    overlay.reference_build_fallbacks = prepared.build_fallbacks;
                     state.prepared_index = null;
                 }
                 overlay.delete_cache = state.prepared_delete_index;
@@ -292,6 +295,36 @@ pub const Model = struct {
         }
         try self.overlay.?.begin();
     }
+    /// Evict a resident or pooled reference index (and any untouched pre-funded
+    /// edit-memory pages) on OutOfMemory so affordable WASM edits/schema reads
+    /// can retry once without losing explicit scanMode.
+    pub fn reclaimReferenceIndexForOom(self: *Model) bool {
+        return self.reclaimReferenceIndexForOomMode(true);
+    }
+    /// In-place variant invoked by `page_heap.oom_reclaim`: releases index pages
+    /// without compacting `overlay.arena.chunks` mid-write.
+    pub fn reclaimReferenceIndexForOomInPlace(self: *Model) bool {
+        return self.reclaimReferenceIndexForOomMode(false);
+    }
+    fn reclaimReferenceIndexForOomMode(self: *Model, compact_chunks: bool) bool {
+        const edit_memory = @import("../edit/memory.zig");
+        if (edit_memory.referenceIndexBorrowed()) return false;
+        var reclaimed = false;
+        if (self.overlay) |o| {
+            if (o.reference_index != null or o.arena.hasFreeIndexRuns()) {
+                if (compact_chunks) o.reclaimReferenceIndexForRetry() else o.reclaimReferenceIndexInPlace();
+                reclaimed = true;
+            }
+            if (o.arena.reclaimFreeBodyPagesOnly()) reclaimed = true;
+        } else if (self.edit_abi) |state| {
+            if (state.prepared_index) |*prepared| {
+                if (prepared.reclaimForOom()) reclaimed = true;
+            }
+        }
+        if (edit_memory.reclaimUnusedPages()) reclaimed = true;
+        if (reclaimed) edit_memory.noteRequest(0);
+        return reclaimed;
+    }
     fn invalidateEditedCaches(self: *Model) void {
         if (self.semantic_queries) |context| {
             context.deinit();
@@ -301,10 +334,19 @@ pub const Model = struct {
         if (self.semantic_index) |*index| index.deinit();
         self.semantic_index = null;
     }
+    pub fn pendingIsEmpty(self: *const Model) bool {
+        const o = self.overlay orelse return false;
+        const p = o.pending orelse return false;
+        return p.changes.items.len == 0 and p.ranges.items.len == 0 and p.header == null and p.bulk_batch == null;
+    }
     pub fn commitTransaction(self: *Model) !edit.Summary {
         const overlay = self.overlay orelse return error.NoTransaction;
         errdefer overlay.abort();
-        try self.preflightTransactionText();
+        self.preflightTransactionText() catch |err| {
+            if (err == error.OutOfMemory and self.reclaimReferenceIndexForOom()) {
+                try self.preflightTransactionText();
+            } else return err;
+        };
         const summary = try overlay.commit(self.editBase());
         self.recordPublication(summary);
         return summary;
@@ -336,7 +378,19 @@ pub const Model = struct {
         if (summary.touched_ids.len != 0 or summary.created_range != null) self.invalidateEditedCaches();
     }
     pub fn abortTransaction(self: *Model) void {
-        if (self.overlay) |overlay| overlay.abort();
+        if (self.overlay) |overlay| {
+            overlay.abort();
+            self.reclaimAbortedScratch();
+        }
+    }
+    pub fn reclaimAbortedScratch(self: *Model) void {
+        if (self.overlay) |overlay| {
+            if (overlay.pending == null) {
+                _ = overlay.arena.reclaimFreeBodyPagesOnly();
+                overlay.arena.compactEmptyLists();
+                if (overlay.reference_index == null) _ = @import("../edit/memory.zig").reclaimUnusedPages();
+            }
+        }
     }
     pub fn undo(self: *Model) !edit.Summary {
         const summary = try (self.overlay orelse return error.NoUndo).undo();
@@ -624,6 +678,27 @@ fn editBaseRowForId(context: *const anyopaque, id: u64) ?u32 {
     const model: *const Model = @ptrCast(@alignCast(context));
     const row = model.baseIndexOfExpressId(id);
     return if (row == unresolved_entity_index) null else row;
+}
+
+/// Wire the WASM page heap's OOM reclaimer to evict optional reference-index
+/// pages and untouched pre-funded edit-memory pages before any allocation fails
+/// under a tight `maximumMemoryPages` cap.
+pub fn installOomReclaimer() void {
+    if (@import("types.zig").is_wasm) {
+        @import("page_heap.zig").heap.oom_reclaim = reclaimActiveModelForOom;
+    }
+}
+
+pub fn uninstallOomReclaimer() void {
+    if (@import("types.zig").is_wasm) {
+        @import("page_heap.zig").heap.oom_reclaim = null;
+    }
+}
+
+fn reclaimActiveModelForOom() bool {
+    const model = active orelse return false;
+    if (model.state == .closed) return false;
+    return model.reclaimReferenceIndexForOomInPlace();
 }
 
 /// The failure of a call that cannot leave out what needs an unreadable record.

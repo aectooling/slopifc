@@ -127,20 +127,33 @@ pub fn checkGuids(o: *edit.EditOverlay, base: edit.Base, random_bytes: []const u
     try o.ensureReferenceIndexForHelper(base);
     var end = edit.reference.bound(o);
     if (o.reference_index) |*index| {
-        try index.sync(o, base);
-        var fresh = seen.keyIterator();
-        while (fresh.next()) |id| if (index.stagedGuidCount(id.*) != 0) return duplicate(o, random_bytes, rows, id.*);
-        const check_bulk = try index.hasAnyBulkGuids(o, base);
-        const check_base = o.base_rows != 0;
-        if (!check_bulk and !check_base) return;
-        var base_candidate = false;
-        var keys = seen.keyIterator();
-        while (keys.next()) |id| {
-            if (check_bulk and try index.hasBulkGuid(o, base, id.*)) return duplicate(o, random_bytes, rows, id.*);
-            if (check_base and !base_candidate) base_candidate = index.mayHaveGuid(id.*);
+        const mem_mod = @import("memory.zig");
+        const indexed_end: error{ OutOfMemory, DuplicateGlobalId }!?u32 = blk: {
+            const borrow_guard = mem_mod.borrowReferenceIndex();
+            defer borrow_guard.release();
+            index.sync(o, base) catch |err| break :blk err;
+            var fresh = seen.keyIterator();
+            while (fresh.next()) |id| if (index.stagedGuidCount(id.*) != 0) break :blk duplicate(o, random_bytes, rows, id.*);
+            const check_bulk = index.hasAnyBulkGuids(o, base) catch |err| break :blk err;
+            const check_base = o.base_rows != 0;
+            if (!check_bulk and !check_base) break :blk @as(?u32, null);
+            var base_candidate = false;
+            var keys = seen.keyIterator();
+            while (keys.next()) |id| {
+                if (check_bulk and (index.hasBulkGuid(o, base, id.*) catch |err| break :blk err)) break :blk duplicate(o, random_bytes, rows, id.*);
+                if (check_base and !base_candidate) base_candidate = index.mayHaveBaseGuid(id.*);
+            }
+            if (!base_candidate) break :blk @as(?u32, null);
+            break :blk @as(?u32, o.base_rows);
+        };
+        if (indexed_end) |maybe_end| {
+            end = maybe_end orelse return;
+        } else |err| {
+            if (err == error.OutOfMemory and mem_mod.is_wasm and !mem_mod.referenceIndexBorrowed()) {
+                o.reclaimReferenceIndexInPlace();
+                _ = mem_mod.reclaimUnusedPages();
+            } else return err;
         }
-        if (!base_candidate) return;
-        end = o.base_rows;
     }
     const schema = base.schema;
     const is_root = try o.allocator.alloc(bool, schema.entityCount());
@@ -367,29 +380,41 @@ fn checkShapeOwners(o: *edit.EditOverlay, base: edit.Base, shapes: *const ShapeO
     const aspect = schema.entityIndex("IFCSHAPEASPECT").?;
     const map = schema.entityIndex("IFCREPRESENTATIONMAP").?;
     try o.ensureReferenceIndexForHelper(base);
-    // In scan mode, walk the model only once even for thousands of axes.
-    if (o.reference_index == null and shapes.count() > 1) {
-        for (0..edit.reference.bound(o)) |r| {
-            try poller.tick(1);
-            const state = o.stagedState(base, @intCast(r));
-            if (state != .record) continue;
-            const t = state.record.type_id;
-            if (t != aspect and t != map and !schema.isA(t, product)) continue;
-            var refs = @import("ref_scan.zig").Scanner.init(o.bytes(base, state.record));
-            while (refs.next()) |id| if (shapes.get(id)) |row| return c.fail(o, error.InvalidProductColumns, .{ .row = row, .column = "extraRepresentations", .entity = id });
-        }
-        return;
+    if (o.reference_index != null) {
+        const mem_mod = @import("memory.zig");
+        const indexed_ok = blk: {
+            const borrow_guard = mem_mod.borrowReferenceIndex();
+            defer borrow_guard.release();
+            var it = shapes.iterator();
+            while (it.next()) |shape| {
+                try poller.tick(1);
+                const holders = o.referenceHolders(base, shape.key_ptr.*, o.allocator) catch |err| {
+                    if (err == error.OutOfMemory and mem_mod.is_wasm) break :blk false;
+                    return err;
+                };
+                defer o.allocator.free(holders);
+                for (holders) |holder| {
+                    const entry = c.lookup(o, base, holder) orelse continue;
+                    const t = entry.type_id;
+                    if (t == aspect or t == map or schema.isA(t, product)) return c.fail(o, error.InvalidProductColumns, .{ .row = shape.value_ptr.*, .column = "extraRepresentations", .entity = shape.key_ptr.* });
+                }
+            }
+            break :blk true;
+        };
+        if (indexed_ok) return;
+        if (mem_mod.referenceIndexBorrowed()) return error.OutOfMemory;
+        o.reclaimReferenceIndexInPlace();
+        _ = mem_mod.reclaimUnusedPages();
     }
-    var it = shapes.iterator();
-    while (it.next()) |shape| {
+    // In scan mode (or after WASM OOM fallback), walk the model once.
+    for (0..edit.reference.bound(o)) |r| {
         try poller.tick(1);
-        const holders = try o.referenceHolders(base, shape.key_ptr.*, o.allocator);
-        defer o.allocator.free(holders);
-        for (holders) |holder| {
-            const entry = c.lookup(o, base, holder) orelse continue;
-            const t = entry.type_id;
-            if (t == aspect or t == map or schema.isA(t, product)) return c.fail(o, error.InvalidProductColumns, .{ .row = shape.value_ptr.*, .column = "extraRepresentations", .entity = shape.key_ptr.* });
-        }
+        const state = o.stagedState(base, @intCast(r));
+        if (state != .record) continue;
+        const t = state.record.type_id;
+        if (t != aspect and t != map and !schema.isA(t, product)) continue;
+        var refs = @import("ref_scan.zig").Scanner.init(o.bytes(base, state.record));
+        while (refs.next()) |id| if (shapes.get(id)) |row| return c.fail(o, error.InvalidProductColumns, .{ .row = row, .column = "extraRepresentations", .entity = id });
     }
 }
 

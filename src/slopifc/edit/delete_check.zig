@@ -128,12 +128,16 @@ fn collectRows(o: *edit.EditOverlay, base: edit.Base, targets: anytype, scanned:
         // Reuse the reference index's per-batch edges when it has them, and
         // free any copy the cache built before the reference index existed.
         if (o.reference_index) |*reference| {
+            const borrow_guard = mem.borrowReferenceIndex();
+            defer borrow_guard.release();
             cache.dropBulkEdges();
             try appendCrossBatch(o, base, targets, rows, reference);
         } else try appendCrossBatch(o, base, targets, rows, cache);
         return true;
     };
     if (o.reference_index) |*index| covered: {
+        const borrow_guard = mem.borrowReferenceIndex();
+        defer borrow_guard.release();
         var ids = Targets(@TypeOf(targets)).init(targets);
         while (ids.next()) |id| if (!index.coversTarget(base, id)) break :covered;
         try index.sync(o, base);

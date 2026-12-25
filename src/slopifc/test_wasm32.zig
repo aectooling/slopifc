@@ -2,6 +2,7 @@
 //! Keep here so imports stay inside src/slopifc.
 test {
     _ = @import("wasm_sort.zig");
+    _ = @import("sha256.zig");
     _ = @import("geom/tapered_extrude.zig");
     _ = @import("geom/csg_primitives.zig");
     _ = @import("geom/poly_csg.zig");

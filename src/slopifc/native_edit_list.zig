@@ -2197,7 +2197,7 @@ const Minter = struct {
     fn inBase(self: *Minter, candidate: [22]u8) !u32 {
         if (self.base_counts.get(candidate)) |count| return count;
         const o = self.engine.graph.o;
-        if (o.reference_index) |*index| if (index.filter.len != 0 and !index.mayHaveGuid(candidate)) return 0;
+        if (o.reference_index) |*index| if (index.filter.len != 0 and !index.mayHaveBaseGuid(candidate)) return 0;
         const store = self.engine.graph.base.store;
         const schema = self.engine.graph.base.schema;
         const root = schema.entityIndex("IFCROOT").?;

@@ -87,10 +87,13 @@ pub const PropertyRequest = struct {
         if (all > 1 or include_type > 1 or (all == 1 and count != 0)) return error.InvalidArgument;
         return .{ .ids = if (all == 1) null else try slice(u64, ids, count), .include_type = include_type == 1 };
     }
-    pub fn build(self: PropertyRequest, schema: Schema, source: reader.Source, poll: table_values.Poll) properties.Error!*PropertyTable {
+    pub fn build(self: PropertyRequest, schema: Schema, source: reader.Source, cached: ?*const properties.Index, poll: table_values.Poll) properties.Error!*PropertyTable {
         const owned = try a.create(OwnedProperties);
         errdefer a.destroy(owned);
-        owned.table = try properties.build(a, schema, source, self.ids, .{ .include_type = self.include_type }, poll);
+        owned.table = if (cached) |idx|
+            try properties.buildWithIndex(a, schema, source, idx, self.ids, .{ .include_type = self.include_type }, poll)
+        else
+            try properties.build(a, schema, source, self.ids, .{ .include_type = self.include_type }, poll);
         const table = &owned.table;
         owned.view = .{
             .data = .of(&table.data),
@@ -184,7 +187,30 @@ fn create(file: ?*const File, request: anytype, token: ?*Cancellation, out: anyt
 
 /// Calls may overlap on one file. A cancelled or failed call gives no table.
 pub export fn slopifc_property_table_create(file: ?*const File, ids: ?[*]const u64, count: u64, all: u32, include_type: u32, token: ?*Cancellation, out: ?*?*PropertyTable) u32 {
-    return create(file, PropertyRequest.init(ids, count, all, include_type), token, out);
+    const output = out orelse return fail(error.InvalidArgument);
+    output.* = null;
+    const wanted = PropertyRequest.init(ids, count, all, include_type) catch |err| return fail(err);
+    const opened = file orelse return fail(error.InvalidArgument);
+    const schema = opened.schema orelse return fail(error.UnsupportedSchema);
+    const source = opened.records();
+    const poll: table_values.Poll = if (token) |t| .{ .context = t, .requested = requested } else null;
+    if (poll) |p| p.check() catch |err| return fail(err);
+    if (wanted.ids) |selected| for (selected) |id| {
+        if (source.row(id) == null) {
+            const status = fail(error.UnknownEntity);
+            c.setLastError("UnknownEntity: #{d}", .{id});
+            return status;
+        }
+    };
+    const cached = @constCast(opened).propertyIndex(poll) catch |err| return fail(err);
+    output.* = wanted.build(schema, source, cached, poll) catch |err| {
+        const status = fail(err);
+        const culprit = wanted.culprit(schema, source, err);
+        if (err == error.UnknownEntity) c.setLastError("UnknownEntity: #{d}", .{culprit.entity});
+        return status;
+    };
+    c.setLastError("", .{});
+    return 0;
 }
 pub export fn slopifc_property_table_close(table: ?*PropertyTable) void {
     OwnedProperties.close(table);

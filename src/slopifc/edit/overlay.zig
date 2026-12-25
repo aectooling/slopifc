@@ -248,22 +248,56 @@ pub const EditOverlay = struct {
         get: *const fn (*const anyopaque) u64,
     };
 
+    pub const IdCursor = struct {
+        next: u64,
+        first: ?u64,
+        exhausted: bool,
+    };
+    /// Snapshot the Express ID allocator cursor so an internal OOM retry after
+    /// cache eviction does not burn Express IDs from a rolled-back attempt.
+    pub fn idCursor(self: *const EditOverlay) IdCursor {
+        return .{ .next = self.next_id, .first = self.first_new_id, .exhausted = self.ids_exhausted };
+    }
+    pub fn restoreIdCursor(self: *EditOverlay, cursor: IdCursor) void {
+        std.debug.assert(self.pending == null);
+        self.next_id = cursor.next;
+        self.first_new_id = cursor.first;
+        self.ids_exhausted = cursor.exhausted;
+    }
+
     /// A cache allocation failure must not prevent an otherwise affordable edit.
     /// Explicit release remains sticky; OOM deferral can be retried after clear.
     pub fn ensureReferenceIndexForHelper(self: *EditOverlay, base: Base) !void {
         return self.ensureReferenceIndexForHelperCancellable(base, null);
     }
     /// Native lazy preparation: the same fallback, polling the caller's token.
-    /// Cancellation propagates and leaves no index published.
+    /// Cancellation propagates and leaves no index or unpublished pages retained.
     pub fn ensureReferenceIndexForHelperCancellable(self: *EditOverlay, base: Base, cancellation: ?reference.Index.Cancellation) !void {
         if (self.reference_index != null or self.reference_scan_mode) return;
         self.prepareReferenceIndexImpl(base, std.math.maxInt(u64), cancellation) catch |err| {
             if (err != error.OutOfMemory) return err;
-            self.releaseReferenceIndex();
+            self.reclaimReferenceIndexForRetry();
+        };
+    }
+    /// Drop a reference index and free its index-pool pages so an edit that
+    /// hit OutOfMemory under a tight budget can retry on the scan path.
+    /// Preserves an explicit caller-selected scan mode across clearHistory().
+    pub fn reclaimReferenceIndexForRetry(self: *EditOverlay) void {
+        self.reclaimReferenceIndexImpl(true);
+    }
+    /// In-place variant for page-heap OOM reclamation: frees all index-pool
+    /// pages without mutating `arena.chunks` length or backing allocation.
+    pub fn reclaimReferenceIndexInPlace(self: *EditOverlay) void {
+        self.reclaimReferenceIndexImpl(false);
+    }
+    fn reclaimReferenceIndexImpl(self: *EditOverlay, compact_chunks: bool) void {
+        const explicit_scan_mode = self.reference_scan_mode and !self.reference_retry_after_clear;
+        self.releaseReferenceIndexImpl(compact_chunks);
+        if (!explicit_scan_mode) {
             self.reference_retry_after_clear = true;
             self.reference_build_fallbacks +|= 1;
-            memory.noteRequest(0);
-        };
+        }
+        memory.noteRequest(0);
     }
     pub fn referenceInfo(self: *const EditOverlay) reference.Info {
         const dirty_bytes = @import("map.zig").bytes(u32, void, &self.reference_dirty) + self.reference_dirty_rows.capacity * @sizeOf(u32);
@@ -285,6 +319,18 @@ pub const EditOverlay = struct {
     }
     fn prepareReferenceIndexImpl(self: *EditOverlay, base: Base, cap: u64, cancellation: ?reference.Index.Cancellation) !void {
         if (self.reference_index != null) return;
+        const borrow_guard = memory.borrowReferenceIndex();
+        defer borrow_guard.release();
+        // Reclaim any partial/unpublished index pages and dirty-set scratch on
+        // any preparation failure (OutOfMemory, Cancelled, etc.).
+        errdefer {
+            self.reference_dirty.deinit(self.allocator);
+            self.reference_dirty = .empty;
+            self.reference_dirty_rows.deinit(self.allocator);
+            self.reference_dirty_rows = .empty;
+            self.reference_dirty_removed = 0;
+            self.arena.reclaimFreeIndexRuns();
+        }
         const effective_cap = if (self.shared_reference_headroom) |h| @min(cap, h.get(h.ctx)) else cap;
         var index = if (self.shared_reference) |shared|
             try reference.Index.borrow(self.allocator, &self.arena, try shared.segment(base, effective_cap, cancellation), effective_cap)
@@ -310,8 +356,12 @@ pub const EditOverlay = struct {
         self.reference_retry_after_clear = false;
     }
     pub fn releaseReferenceIndex(self: *EditOverlay) void {
+        self.releaseReferenceIndexImpl(true);
+    }
+    fn releaseReferenceIndexImpl(self: *EditOverlay, compact_chunks: bool) void {
         if (self.reference_index) |*index| index.deinit(&self.arena);
         self.reference_index = null;
+        if (compact_chunks) self.arena.reclaimFreeIndexRuns() else self.arena.reclaimFreeIndexPagesOnly();
         self.reference_dirty.deinit(self.allocator);
         self.reference_dirty = .empty;
         self.reference_dirty_rows.deinit(self.allocator);
@@ -330,6 +380,8 @@ pub const EditOverlay = struct {
     }
     /// Room for `total` distinct dirty rows in both the set and the list.
     fn reserveReferenceDirty(self: *EditOverlay, total: usize) !void {
+        const borrow_guard = memory.borrowReferenceIndex();
+        defer borrow_guard.release();
         try self.reference_dirty.ensureTotalCapacity(self.allocator, @intCast(total));
         try self.reference_dirty_rows.ensureTotalCapacity(self.allocator, total);
     }
@@ -352,7 +404,11 @@ pub const EditOverlay = struct {
         return self.referenceHoldersOfTypes(base, target, null, a);
     }
     pub fn referenceHoldersOfTypes(self: *EditOverlay, base: Base, target: u64, permitted: ?[]const bool, a: std.mem.Allocator) ![]u64 {
-        if (self.reference_index) |*index| return index.holdersOfTypes(self, base, target, permitted, a);
+        if (self.reference_index) |*index| {
+            const borrow_guard = memory.borrowReferenceIndex();
+            defer borrow_guard.release();
+            return index.holdersOfTypes(self, base, target, permitted, a);
+        }
         return reference.exactHolders(self, base, target, permitted, a);
     }
     /// Whether this target's exact holder query avoids scanning the base.
@@ -559,6 +615,11 @@ pub const EditOverlay = struct {
             pending.ids.deinit(self.allocator);
             pending.deinitIndexes(self.allocator);
             self.pending = null;
+            if (memory.is_wasm) {
+                _ = self.arena.reclaimFreeBodyPagesOnly();
+                self.arena.compactEmptyLists();
+                if (self.reference_index == null) _ = memory.reclaimUnusedPages();
+            }
         }
     }
     /// Scan one already-indexed statement, never its trailing inter-record
@@ -675,7 +736,12 @@ pub const EditOverlay = struct {
             // I8: capacity covers the union of committed and pending rows.
             // Keep already-dirty aborted creations too, until the next sync.
             const required = self.touched_map.count() + self.appended.items.len + self.bulk_overrides.count() + self.pending.?.latest.count() + 1;
-            try self.reserveReferenceDirty(@max(required, self.reference_dirty_rows.items.len + 1));
+            self.reserveReferenceDirty(@max(required, self.reference_dirty_rows.items.len + 1)) catch |err| {
+                if (err == error.OutOfMemory and memory.is_wasm and !memory.referenceIndexBorrowed()) {
+                    self.reclaimReferenceIndexInPlace();
+                    _ = memory.reclaimUnusedPages();
+                } else return err;
+            };
         }
         const previous = self.stagedState(base, row);
         const referenced = if (next == .record) try highestReference(self.bytes(base, next.record)) else 0;
@@ -1271,7 +1337,12 @@ pub const EditOverlay = struct {
         const changes = self.history.items[index].changes.items;
         // A staged reference query can clear the dirty set before an abort
         // adds unrelated rows. Reserve for history rows before publishing.
-        if (self.reference_index != null) try self.reserveUnusedReferenceDirty(changes.len);
+        if (self.reference_index != null) self.reserveUnusedReferenceDirty(changes.len) catch |err| {
+            if (err == error.OutOfMemory and memory.is_wasm and !memory.referenceIndexBorrowed()) {
+                self.reclaimReferenceIndexInPlace();
+                _ = memory.reclaimUnusedPages();
+            } else return err;
+        };
         const delta = self.prepareDeleteDelta(changes, .backward);
         // Nothing below can fail, so bulk visibility changes only after the reservation.
         self.publishDeleteDelta(delta, changes, .backward);
@@ -1294,7 +1365,12 @@ pub const EditOverlay = struct {
         const revision = std.math.add(u64, self.revision, 1) catch return error.RevisionOverflow;
         const index = self.timeline.items[self.cursor];
         const changes = self.history.items[index].changes.items;
-        if (self.reference_index != null) try self.reserveUnusedReferenceDirty(changes.len);
+        if (self.reference_index != null) self.reserveUnusedReferenceDirty(changes.len) catch |err| {
+            if (err == error.OutOfMemory and memory.is_wasm and !memory.referenceIndexBorrowed()) {
+                self.reclaimReferenceIndexInPlace();
+                _ = memory.reclaimUnusedPages();
+            } else return err;
+        };
         const delta = self.prepareDeleteDelta(changes, .forward);
         self.publishDeleteDelta(delta, changes, .forward);
         if (self.history.items[index].bulk_index) |batch| self.setBulkLive(batch, true);
@@ -1308,7 +1384,7 @@ pub const EditOverlay = struct {
         self.revision = revision;
         return self.summary(index);
     }
-    fn head(self: *const EditOverlay) ?usize {
+    pub fn head(self: *const EditOverlay) ?usize {
         return if (self.cursor == 0) null else self.timeline.items[self.cursor - 1];
     }
     pub fn savePoint(self: *EditOverlay) !void {

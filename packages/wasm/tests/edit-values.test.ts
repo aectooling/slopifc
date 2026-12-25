@@ -2,6 +2,8 @@ import { readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
 import { createSlopIfc, IfcProductKind, IfcProfileKind, IfcSweepKind, type IfcEditTransaction } from '../src/index.js'
 import { encodeEditAttributes, encodeEditValue } from '../src/abi/edit-values.js'
+import { instantiateSlopIfc } from '../src/core/engine.js'
+import { compileSlopIfcModule, planMemoryLayout, readModuleMemoryInfo } from '../src/core/wasm-module.js'
 
 it('preserves byte lengths and little-endian fields across UTF-8 and numeric buffer growth', () => {
   const text = '日'.repeat(40) + '🌍'
@@ -343,5 +345,433 @@ it('reports actionable transaction and bulk-builder error messages and accepts n
     }))).toThrow(/container/i)
   } finally {
     m43.close()
+  }
+})
+
+const tightFixture = new TextEncoder().encode([
+  'ISO-10303-21;',
+  'HEADER;',
+  "FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');",
+  "FILE_NAME('tight.ifc','2026-01-01T00:00:00',('A'),('O'),'S','S','');",
+  "FILE_SCHEMA(('IFC4'));",
+  'ENDSEC;',
+  'DATA;',
+  "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,$,$);",
+  "#10=IFCWALL('0000000000000000000010',$,'W',$,$,$,$,$,$);",
+  "#20=IFCPROPERTYSINGLEVALUE('Old',$,IFCLABEL('x'),$);",
+  "#30=IFCPROPERTYSET('0000000000000000000030',$,'Existing',$,(#20));",
+  'ENDSEC;',
+  'END-ISO-10303-21;',
+  '',
+].join('\n'))
+
+it('reclaims prepared and released reference indexes so affordable WASM edits succeed at 58 pages', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const randomBytes = Uint8Array.from({ length: 32 }, (_, i) => i + 1)
+  for (const mode of ['fresh', 'prepared', 'prepared-and-released'] as const) {
+    const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 58 })
+    const model = await runtime.open(tightFixture)
+    try {
+      if (mode === 'prepared' || mode === 'prepared-and-released') model.edit.prepareReferenceIndex()
+      if (mode === 'prepared-and-released') model.edit.releaseReferenceIndex()
+      const setId = model.edit.addPropertySet({
+        products: [10n],
+        name: 'Added',
+        properties: [{ name: 'P', value: { kind: 'typed', name: 'IFCLABEL', value: { kind: 'string', value: 'v' } } }],
+        randomBytes,
+      })
+      expect(setId).toBe(32n)
+      expect(model.edit.getRevision()).toBe(1n)
+    } finally {
+      model.close()
+    }
+  }
+})
+
+it('preserves explicit scanMode across tight-memory edits, undo, redo, and clearHistory at 60 pages', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 60 })
+  const model = await runtime.open(tightFixture)
+  try {
+    model.edit.prepareReferenceIndex()
+    model.edit.releaseReferenceIndex()
+    expect(model.edit.getReferenceIndexInfo().scanMode).toBe(true)
+    expect(model.edit.getReferenceIndexInfo().lazyBuildDeferred).toBe(false)
+
+    const properties = Array.from({ length: 500 }, (_, i) => ({
+      name: `P${i}`,
+      value: { kind: 'typed' as const, name: 'IFCLABEL', value: { kind: 'string' as const, value: `v${i}` } },
+    }))
+    const setId = model.edit.addPropertySet({
+      products: [10n],
+      name: 'Bulk500',
+      properties,
+      randomBytes: Uint8Array.from({ length: 32 }, (_, i) => i + 17),
+    })
+    expect(setId).toBeGreaterThan(30n)
+
+    model.edit.undo()
+    model.edit.redo()
+    model.edit.clearHistory()
+
+    const info = model.edit.getReferenceIndexInfo()
+    expect(info.present).toBe(false)
+    expect(info.scanMode).toBe(true)
+    expect(info.lazyBuildDeferred).toBe(false)
+  } finally {
+    model.close()
+  }
+})
+
+it('reclaims prepared reference index during affordable WASM typed commit at 60 and 61 pages', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  for (const maximumMemoryPages of [60, 61]) {
+    const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages })
+    const model = await runtime.open(tightFixture)
+    try {
+      model.edit.prepareReferenceIndex()
+      expect(model.edit.getReferenceIndexInfo().present).toBe(true)
+      const value = 'A'.repeat(50_000)
+      model.edit.commit([{ expressID: 10n, attribute: 3, value: { kind: 'string', value } }])
+      expect(model.edit.getRevision()).toBe(1n)
+      expect(model.getEntities().get(10n)?.getString('Description')).toBe(value)
+    } finally {
+      model.close()
+    }
+  }
+})
+
+it('reclaims unpublished index pages when eager prepareReferenceIndex fails under cap', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 96 })
+  const model = await runtime.open(tightFixture)
+  try {
+    // Cap too small for the 131 KiB index forces prepareReferenceIndex to fail;
+    // it must leave zero unpublished index pages or pre-funded pages trapped.
+    expect(() => model.edit.prepareReferenceIndex(100_000n)).toThrow(/memory/i)
+    expect(model.edit.getReferenceIndexInfo().present).toBe(false)
+
+    // Repeat with an uncapped prepare that fails mid-build under a tight 50-page limit.
+    const tightRuntime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 50 })
+    const tightModel = await tightRuntime.open(tightFixture)
+    try {
+      const before = tightModel.getMemoryStats().wasmPagesCurrent
+      expect(() => tightModel.edit.prepareReferenceIndex()).toThrow(/memory/i)
+      expect(tightModel.edit.getReferenceIndexInfo().present).toBe(false)
+      // An affordable edit must still succeed after the failed eager prepare.
+      tightModel.edit.commit([{ expressID: 10n, attribute: 2, value: { kind: 'string', value: 'AfterFailedPrepare' } }])
+      expect(tightModel.edit.getRevision()).toBe(1n)
+      expect(tightModel.getEntities().get(10n)?.getString('Name')).toBe('AfterFailedPrepare')
+      expect(tightModel.getMemoryStats().wasmPagesCurrent).toBeGreaterThanOrEqual(before)
+    } finally {
+      tightModel.close()
+    }
+  } finally {
+    model.close()
+  }
+})
+
+it('reclaims prepared reference index during multi-attribute typed commits across tight WASM caps', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const longDesc = 'A'.repeat(120_000)
+  for (const maximumMemoryPages of [60, 61, 66, 67, 68, 69]) {
+    for (const mode of ['fresh', 'prepared', 'prepared-and-released'] as const) {
+      const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages })
+      const model = await runtime.open(tightFixture)
+      try {
+        if (mode === 'prepared' || mode === 'prepared-and-released') model.edit.prepareReferenceIndex()
+        if (mode === 'prepared-and-released') model.edit.releaseReferenceIndex()
+        model.edit.commit([
+          { expressID: 10n, attribute: 2, value: { kind: 'string', value: 'A' } },
+          { expressID: 10n, attribute: 3, value: { kind: 'string', value: longDesc } },
+        ])
+        expect(model.edit.getRevision()).toBe(1n)
+        expect(model.getEntities().get(10n)?.getString('Name')).toBe('A')
+        expect(model.getEntities().get(10n)?.getString('Description')).toBe(longDesc)
+      } finally {
+        model.close()
+      }
+    }
+  }
+})
+
+it('reclaims prepared reference index in slopifc_wasm_edit_bim_exec without leaking Express IDs at 53 pages', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const bootstrap = readFileSync(new URL('../../../src/slopifc/testing/bootstrap-ifc4.ifc.txt', import.meta.url))
+  const wallInput = {
+    storeyId: 17,
+    start: [0, 0] as const,
+    end: [4000, 0] as const,
+    baseZ: 0,
+    height: 3000,
+    thickness: 200,
+    name: 'Wall',
+    randomBytes: Uint8Array.from({ length: 64 }, (_, i) => i + 1),
+  }
+  for (const mode of ['fresh', 'prepared', 'prepared-and-released'] as const) {
+    const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 53 })
+    const model = await runtime.open(bootstrap)
+    try {
+      if (mode === 'prepared' || mode === 'prepared-and-released') model.edit.prepareReferenceIndex()
+      if (mode === 'prepared-and-released') model.edit.releaseReferenceIndex()
+      const result = model.edit.createWall(wallInput)
+      expect(result.wallId).toBe(39n)
+      expect(result.revision).toBe(1n)
+      expect(model.edit.getRevision()).toBe(1n)
+    } finally {
+      model.close()
+    }
+  }
+})
+
+it('reclaims prepared reference index for composed builders inside edit.transaction at 53 pages', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const bootstrap = readFileSync(new URL('../../../src/slopifc/testing/bootstrap-ifc4.ifc.txt', import.meta.url))
+
+  const makeStoreys = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({ name: `L${i}`, elevation: (i + 1) * 3000 }))
+
+  const makeTriangleMeshes = (count: number) => {
+    const positions = new Float64Array(count * 9)
+    const indices = new Uint32Array(count * 3)
+    const offsets = new Uint32Array(count * 2)
+    const closed = new Uint8Array(count)
+    for (let i = 0; i < count; i += 1) {
+      positions[i * 9 + 0] = i
+      positions[i * 9 + 3] = i + 1
+      positions[i * 9 + 7] = 1
+      indices[i * 3 + 0] = 0
+      indices[i * 3 + 1] = 1
+      indices[i * 3 + 2] = 2
+      offsets[i * 2 + 0] = i * 3
+      offsets[i * 2 + 1] = i
+    }
+    return { positions, indices, offsets, closed }
+  }
+
+  const makeSweptSolids = (count: number) => {
+    const profileKinds = new Uint8Array(count).fill(IfcProfileKind.rectangle)
+    const profileParameters = new Float64Array(count * 4)
+    const positions = new Float64Array(count * 3)
+    const kinds = new Uint8Array(count).fill(IfcSweepKind.extrusion)
+    const directions = new Float64Array(count * 3)
+    const depthsOrAngles = new Float64Array(count).fill(3)
+    for (let i = 0; i < count; i += 1) {
+      profileParameters[i * 4 + 0] = 4
+      profileParameters[i * 4 + 1] = 0.2
+      directions[i * 3 + 2] = 1
+    }
+    return { profileKinds, profileParameters, placements: { positions }, kinds, directions, depthsOrAngles }
+  }
+
+  const cases: readonly [string, (tx: IfcEditTransaction) => number][] = [
+    ['100 storeys', tx => tx.addStoreys(15n, makeStoreys(100)).length],
+    ['400 triangle meshes', tx => tx.addTriangleMeshes(makeTriangleMeshes(400)).meshIDs.length],
+    ['600 swept solids', tx => tx.addSweptSolids(makeSweptSolids(600)).solidIDs.length],
+  ]
+
+  for (const [, run] of cases) {
+    for (const mode of ['fresh', 'prepared', 'prepared-and-released'] as const) {
+      const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 53 })
+      const model = await runtime.open(bootstrap)
+      try {
+        if (mode === 'prepared' || mode === 'prepared-and-released') model.edit.prepareReferenceIndex()
+        if (mode === 'prepared-and-released') model.edit.releaseReferenceIndex()
+        const count = model.edit.transaction(tx => run(tx))
+        expect(count).toBeGreaterThan(0)
+        expect(model.edit.getRevision()).toBe(1n)
+      } finally {
+        model.close()
+      }
+    }
+  }
+
+  // Prior staged edits in the same transaction must be preserved when a
+  // subsequent composed builder triggers OOM eviction of the prepared index.
+  const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 53 })
+  const model = await runtime.open(bootstrap)
+  try {
+    model.edit.prepareReferenceIndex()
+    expect(model.edit.getReferenceIndexInfo().present).toBe(true)
+    const ids = model.edit.transaction(tx => {
+      tx.stageAttributes([{ expressID: 17n, attribute: 2, value: { kind: 'string', value: 'GroundRenamed' } }])
+      return tx.addStoreys(15n, makeStoreys(100))
+    })
+    expect(ids).toHaveLength(100)
+    expect(model.edit.getRevision()).toBe(1n)
+    expect(model.getEntities().get(17n)?.getString('Name')).toBe('GroundRenamed')
+    expect(model.edit.getReferenceIndexInfo().present).toBe(false)
+  } finally {
+    model.close()
+  }
+})
+
+it('keeps checkOccurrenceNames sound across multi-product allocation pressure and model close/reopen', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const productCount = 200
+  const lines = [
+    'ISO-10303-21;',
+    'HEADER;',
+    "FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');",
+    "FILE_NAME('pset-loop.ifc','2026-01-01T00:00:00',('A'),('O'),'S','S','');",
+    "FILE_SCHEMA(('IFC4'));",
+    'ENDSEC;',
+    'DATA;',
+    "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,$,$);",
+  ]
+  const products: bigint[] = []
+  for (let i = 0; i < productCount; i += 1) {
+    const wallId = 100 + i
+    const psetId = 1000 + i
+    const relId = 2000 + i
+    const g = (prefix: string) => `${prefix}${String(i).padStart(20, '0')}`
+    products.push(BigInt(wallId))
+    lines.push(`#${wallId}=IFCWALL('${g('1W')}',$,'W${i}',$,$,$,$,$,$);`)
+    lines.push(`#${psetId}=IFCPROPERTYSET('${g('2P')}',$,'Existing_${i}',$,());`)
+    lines.push(`#${relId}=IFCRELDEFINESBYPROPERTIES('${g('3R')}',$,$,$,(#${wallId}),#${psetId});`)
+  }
+  lines.push('ENDSEC;', 'END-ISO-10303-21;', '')
+  const doc = new TextEncoder().encode(lines.join('\n'))
+  const randomBytes = Uint8Array.from({ length: 32 }, (_, i) => i + 5)
+
+  // Sweep tight page limits where the reference index fits on prepare (56..60)
+  // and checkOccurrenceNames hits allocation pressure mid-loop (56..58),
+  // evicting cleanly and falling back to the exact scan without trapping.
+  for (const maximumMemoryPages of [56, 57, 58, 59, 60]) {
+    const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages })
+    const model = await runtime.open(doc)
+    try {
+      model.edit.prepareReferenceIndex()
+      expect(model.edit.getReferenceIndexInfo().present).toBe(true)
+      // Duplicate occurrence name on the last product must still be detected
+      // accurately even when the index is evicted mid-loop under tight memory.
+      expect(() =>
+        model.edit.addPropertySet({
+          products,
+          name: `Existing_${productCount - 1}`,
+          properties: [{ name: 'P', value: { kind: 'typed', name: 'IFCLABEL', value: { kind: 'string', value: 'v' } } }],
+          randomBytes,
+        }),
+      ).toThrow(/a set with this name already exists/i)
+      expect(model.edit.getRevision()).toBe(0n)
+
+      // Distinct property set across all 200 products must succeed cleanly.
+      const setId = model.edit.addPropertySet({
+        products,
+        name: 'SharedNew',
+        properties: [{ name: 'P', value: { kind: 'typed', name: 'IFCLABEL', value: { kind: 'string', value: 'v' } } }],
+        randomBytes,
+      })
+      expect(setId).toBe(2201n)
+      expect(model.edit.getRevision()).toBe(1n)
+    } finally {
+      model.close()
+    }
+  }
+})
+
+it('retains prepared reference index across consecutive large description resizes when memory headroom exists', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 1024 })
+  const model = await runtime.open(tightFixture)
+  try {
+    model.edit.prepareReferenceIndex()
+    expect(model.edit.getReferenceIndexInfo().present).toBe(true)
+
+    const desc50k = 'A'.repeat(50_000)
+    model.edit.commit([{ expressID: 10n, attribute: 3, value: { kind: 'string', value: desc50k } }])
+    expect(model.edit.getRevision()).toBe(1n)
+    expect(model.getEntities().get(10n)?.getString('Description')).toBe(desc50k)
+    expect(model.edit.getReferenceIndexInfo()).toMatchObject({
+      present: true,
+      lazyBuildDeferred: false,
+      lazyBuildFallbacks: 0,
+    })
+
+    const desc120k = 'B'.repeat(120_000)
+    model.edit.commit([{ expressID: 10n, attribute: 3, value: { kind: 'string', value: desc120k } }])
+    expect(model.edit.getRevision()).toBe(2n)
+    expect(model.getEntities().get(10n)?.getString('Description')).toBe(desc120k)
+    expect(model.edit.getReferenceIndexInfo()).toMatchObject({
+      present: true,
+      lazyBuildDeferred: false,
+      lazyBuildFallbacks: 0,
+    })
+  } finally {
+    model.close()
+  }
+})
+
+it('reclaims and coalesces aborted staging pages for 150k/180k/200k multi-attribute commits under tight caps', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const cases: readonly [number, readonly number[], readonly number[]][] = [
+    [150_000, [56, 57, 61, 62, 63, 64], [56, 57]],
+    [180_000, [56, 57, 62, 63, 64, 65, 66, 67, 68], [56, 57]],
+    [200_000, [59, 60, 63, 64, 65, 66, 67, 68, 69], [59, 60]],
+  ]
+  for (const [len, pagesList, evictionPages] of cases) {
+    const longDesc = 'A'.repeat(len)
+    for (const maximumMemoryPages of pagesList) {
+      for (const mode of ['prepared', 'prepared-and-released'] as const) {
+        const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages })
+        const model = await runtime.open(tightFixture)
+        try {
+          model.edit.prepareReferenceIndex()
+          if (mode === 'prepared-and-released') model.edit.releaseReferenceIndex()
+          model.edit.commit([
+            { expressID: 10n, attribute: 2, value: { kind: 'string', value: 'A' } },
+            { expressID: 10n, attribute: 3, value: { kind: 'string', value: longDesc } },
+          ])
+          expect(model.edit.getRevision()).toBe(1n)
+          expect(model.getEntities().get(10n)?.getString('Name')).toBe('A')
+          expect(model.getEntities().get(10n)?.getString('Description')).toBe(longDesc)
+          if (mode === 'prepared') {
+            const info = model.edit.getReferenceIndexInfo()
+            if (evictionPages.includes(maximumMemoryPages)) {
+              expect(info.present).toBe(false)
+              expect(info.lazyBuildDeferred).toBe(true)
+            } else if (info.present) {
+              expect(info.lazyBuildDeferred).toBe(false)
+            }
+          }
+        } finally {
+          model.close()
+        }
+      }
+    }
+  }
+})
+
+it('uninstalls oom_reclaim on slopifc_wasm_close and handles OOM pressure and reopen on the same WASM instance', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const module = await compileSlopIfcModule({ wasmBinary })
+  const raw = await instantiateSlopIfc(module, planMemoryLayout(readModuleMemoryInfo(module), undefined, 59))
+
+  // Open first model, prepare index (installs oom_reclaim), then close it.
+  const first = raw.open(tightFixture)
+  raw.editPrepare(first.handle)
+  expect(raw.editIndexInfo(first.handle).present).toBe(true)
+  raw.close(first.handle)
+
+  // Trigger OOM allocation pressure on the SAME WASM instance with no active
+  // model; uninstalled oom_reclaim must not dereference the closed model.
+  expect(() => raw.open(new Uint8Array(64 * 1024 * 64))).toThrow(/out of memory/i)
+
+  // Reopen a second model on the SAME WASM instance, prepare index, and run an
+  // edit that triggers OOM eviction of the reopened model's index.
+  const second = raw.open(tightFixture)
+  try {
+    raw.editPrepare(second.handle)
+    expect(raw.editIndexInfo(second.handle).present).toBe(true)
+    const desc = 'B'.repeat(360_000)
+    raw.editBegin(second.handle)
+    raw.editSetTyped(second.handle, 10n, 3, { kind: 'string', value: desc })
+    const rev = raw.editCommit(second.handle)
+    expect(rev).toBe(1n)
+    expect(raw.editIndexInfo(second.handle).present).toBe(false)
+    const row = raw.entityIndexForExpressID(second.handle, 10n)!
+    expect(raw.entityValue(second.handle, row, [3]).text).toBe(desc)
+  } finally {
+    raw.close(second.handle)
   }
 })

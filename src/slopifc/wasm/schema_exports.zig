@@ -75,9 +75,18 @@ pub export fn slopifc_wasm_edit_schema(handle: u32, out: *align(1) types.Span) i
     out.* = .{};
     const model = models.resolve(handle) orelse return mem.fail(.invalid_handle, "unknown model handle", .{});
     const schema = model.schema.bound orelse return types.ok;
-    var json: std.Io.Writer.Allocating = .init(mem.abi_allocator);
-    defer json.deinit();
-    write(schema, &json.writer) catch return mem.outOfMemory();
-    out.* = types.Span.of(json.toOwnedSlice() catch return mem.outOfMemory());
-    return types.ok;
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        var json: std.Io.Writer.Allocating = .init(mem.abi_allocator);
+        defer json.deinit();
+        write(schema, &json.writer) catch {
+            if (attempt == 0 and model.reclaimReferenceIndexForOom()) continue;
+            return mem.outOfMemory();
+        };
+        out.* = types.Span.of(json.toOwnedSlice() catch {
+            if (attempt == 0 and model.reclaimReferenceIndexForOom()) continue;
+            return mem.outOfMemory();
+        });
+        return types.ok;
+    }
 }

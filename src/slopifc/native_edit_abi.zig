@@ -825,7 +825,13 @@ fn inspect(model: *Owner, query: Query) !*Result {
     // A head snapshot that only the cache holds must not hide reclaimable
     // bodies. One that other pins hold stays, so they keep sharing it.
     if (query == .preflight) model.pins.invalidateUnshared();
-    const preflight: overlay.EditOverlay.ClearPreflight = if (query == .preflight) try model.overlay.nativeClearPreflight(model.budget.headroom()) else .{};
+    const preflight: overlay.EditOverlay.ClearPreflight = if (query == .preflight) preflight: {
+        const first = try model.overlay.nativeClearPreflight(model.budget.headroom());
+        if (first.fits == 0 and model.budget.cap != 0 and model.reclaimCachesForRetry()) {
+            break :preflight try model.overlay.nativeClearPreflight(model.budget.headroom());
+        }
+        break :preflight first;
+    } else .{};
     const result = try Result.create(if (query == .state) 1 else 4, 0);
     result.view.state = model.state();
     if (query == .state) result.view.history_bytes = model.overlay.nativeHistoryBytes();
@@ -846,6 +852,20 @@ fn inspectAbi(owner: ?*Owner, query: Query, out: ?*?*Result, err_out: ?*?*Error)
 }
 pub export fn slopifc_native_edit_get_state(owner: ?*Owner, out: ?*?*Result, err_out: ?*?*Error) Status {
     return inspectAbi(owner, .state, out, err_out);
+}
+/// O(1) counter read without allocating a result or walking live entries for
+/// `history_bytes`. Safe on open, frozen, and closed models.
+pub export fn slopifc_native_edit_read_state(owner: ?*Owner, out: ?*session.State, capacity: u32, err_out: ?*?*Error) Status {
+    reset(err_out);
+    const target = out orelse return fail(err_out, error.InvalidArgument, .{});
+    if (capacity < @sizeOf(session.State)) return fail(err_out, error.InvalidArgument, .{});
+    const model = owner orelse return fail(err_out, error.InvalidArgument, .{});
+    model.retain();
+    defer model.release();
+    model.lock();
+    defer model.unlock();
+    target.* = model.state();
+    return .ok;
 }
 pub export fn slopifc_native_edit_get_change_summary(owner: ?*Owner, out: ?*?*Result, err_out: ?*?*Error) Status {
     return inspectAbi(owner, .summary, out, err_out);
@@ -1040,6 +1060,23 @@ fn commit(model: *Owner, attrs: []const Attribute, options: Options, context: *C
     const result = try Result.create(2, attrs.len);
     errdefer result.release();
     const old = model.cursor();
+    const retry_mark = model.retryMark();
+    const saved_context = context.*;
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        commitAttempt(model, attrs, options, result, old, context) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and model.recoverFromOom(retry_mark)) {
+                context.* = saved_context;
+                continue;
+            }
+            return err;
+        };
+        break;
+    }
+    return result;
+}
+
+fn commitAttempt(model: *Owner, attrs: []const Attribute, options: Options, result: *Result, old: session.Cursor, context: *Context) !void {
     try model.overlay.begin();
     errdefer model.overlay.abort();
     for (attrs, 0..) |attr, i| {
@@ -1069,7 +1106,6 @@ fn commit(model: *Owner, attrs: []const Attribute, options: Options, context: *C
         return err;
     };
     model.mutation(result, summary, old);
-    return result;
 }
 pub export fn slopifc_native_edit_commit(owner: ?*Owner, attrs: ?[*]const Attribute, count: u64, input: ?*const Options, out: ?*?*Result, err_out: ?*?*Error) Status {
     reset(err_out);
@@ -1106,10 +1142,19 @@ fn history(model: *Owner, operation: History, options: Options) !*Result {
     // As for the preflight. A failed clear keeps a shared head, and a
     // successful one advances the stamp, so `mutation` drops the head.
     if (operation == .clear) model.pins.invalidateUnshared();
-    const summary = switch (operation) {
-        .undo => try o.undo(),
-        .redo => try o.redo(),
-        .clear => try o.nativeClearHistory(model.budget.headroom()),
+    const retry_mark = model.retryMark();
+    var attempt: u8 = 0;
+    const summary = while (true) : (attempt += 1) {
+        break (switch (operation) {
+            .undo => o.undo(),
+            .redo => o.redo(),
+            .clear => o.nativeClearHistory(model.budget.headroom()),
+        }) catch |err| {
+            if (attempt == 0 and (err == error.OutOfMemory or (operation == .clear and err == error.ClearHistoryHeadroom))) {
+                if (model.recoverFromOom(retry_mark)) continue;
+            }
+            return err;
+        };
     };
     model.mutation(result, summary, old);
     return result;

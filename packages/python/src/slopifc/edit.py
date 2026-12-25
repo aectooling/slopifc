@@ -2634,6 +2634,11 @@ class EditableFile(_Builders):
         self._check("slopifc_native_edit_get_revision", ctypes.byref(value))
         return int(value.value)
 
+    def _read_state(self) -> EditState:
+        state = abi.State()
+        self._check("slopifc_native_edit_read_state", ctypes.byref(state), ctypes.sizeof(state))
+        return EditState._from(state)
+
     def get_state(self) -> ModelState:
         with self._call("slopifc_native_edit_get_state") as result:
             view = result.view()
@@ -3578,7 +3583,7 @@ class EditableFile(_Builders):
             return result.json()
 
     def __len__(self) -> int:
-        return self.get_state().entity_count
+        return self._read_state().entity_count
 
     def __iter__(self) -> Iterator[EditEntity]:
         cursor = abi.init(abi.Cursor())
@@ -3663,7 +3668,7 @@ class EditableFile(_Builders):
         key = name.upper()
         if self._find_row(express_id)[4].upper() == key:
             return True
-        state = self.get_state()
+        state = self._read_state()
         stamp = (state.revision, state.storage_generation)
         with self._lock:
             cached = self._is_a_cache.get(key)
@@ -3757,7 +3762,7 @@ class EditableFile(_Builders):
         """An eager reader over the opening bytes, when the content still equals them."""
         unsupported = f"{operation} on edited content needs the M4 native projection, which edit ABI v1 does not export"
         for attempt in range(3):
-            state = self.get_state()
+            state = self._read_state()
             key = (state.owner_generation, state.revision, state.storage_generation)
             with self._lock:
                 if self._projection is not None and self._projection_key == key:
