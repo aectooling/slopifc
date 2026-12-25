@@ -322,8 +322,10 @@ subclasses are read through their internal slots.
   clockwise, each from its least vertex, so equivalent rings intern to one
   profile. Rings must be simple, with at least three vertices and nonzero
   area; voids lie strictly inside the outline and apart from it and each
-  other, by at least the larger of 1 mm and 1e-4 times the outline's largest
-  absolute coordinate. A
+  other, by at least the larger of 0.01 mm (converted to project length
+  units) and 2e-5 times the outline's own bounding-box extent, evaluated in
+  the profile's locally rebased frame (independent of distance from the
+  origin). A
   profile has at most 100,000 points, or 1,414 with voids, and coordinates
   within the binary32 range. Only extrusions take voids. A voided slab:
 

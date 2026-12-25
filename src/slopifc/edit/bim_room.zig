@@ -272,13 +272,7 @@ noinline fn face(g: *const Graph, i: RoomDetectInput, scale: f64, nodes: []Node,
             const b = cycle.items[(j + 1) % cycle.items.len];
             if (c.rings.pointSegment(p, a, b) > 1e-6 / scale) try outline.append(g.a, p);
         }
-        const min_room_edge = 0.001 / scale;
-        if (outline.items.len < 3) return error.DegenerateRoomBoundary;
-        for (outline.items, 0..) |p, j| {
-            const q = outline.items[(j + 1) % outline.items.len];
-            if (!(dist(p, q) >= min_room_edge)) return error.DegenerateRoomBoundary;
-        }
-        c.rings.validate(g.a, &.{outline.items}, scale) catch |err| return if (err == error.OutOfMemory) err else error.DegenerateRoomBoundary;
+        c.rings.validateWithMinSeparation(g.a, &.{outline.items}, scale, 0.001 / scale) catch |err| return if (err == error.OutOfMemory) err else error.DegenerateRoomBoundary;
         std.sort.heap(u64, ids.items, {}, std.sort.asc(u64));
         return .{ .storey_id = i.storey_id, .outline = outline.items, .area = c.rings.signedArea2(outline.items) / 2, .wall_ids = ids.items, .recommended_height = if (ids.items.len == 0) 3 / scale else height };
     }

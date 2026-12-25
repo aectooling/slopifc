@@ -346,8 +346,52 @@ it('addSweptSolids accepts thin walls, far offsets, and short tile edges while r
         profileRingOffsets: BigUint64Array.of(0n, 2n),
       }),
     ).toThrowError(expect.objectContaining({ code: 'invalid_profile' }))
+
+    // Unrenderable ultra-thin walls (0.002 mm on 1 m, 1 m @ 150 m, 100 m) are rejected at authoring time.
+    for (const [size, offset] of [[1, 0], [1, 150], [100, 0]] as const) {
+      expect(() =>
+        model.edit.addSweptSolids({
+          profileKinds: Uint8Array.of(IfcProfileKind.polyline),
+          profileParameters: new Float64Array(4),
+          placements: { positions: new Float64Array(3) },
+          kinds: Uint8Array.of(IfcSweepKind.extrusion),
+          directions: Float64Array.of(0, 0, 1),
+          depthsOrAngles: Float64Array.of(1),
+          ringPoints: Float64Array.from([...sq(offset, offset + size), ...sq(offset + 2e-6, offset + size - 2e-6)]),
+          ringOffsets: BigUint64Array.of(0n, 4n, 8n),
+          profileRingOffsets: BigUint64Array.of(0n, 2n),
+        }),
+      ).toThrowError(expect.objectContaining({ code: 'invalid_profile' }))
+    }
   } finally {
     model.close()
+  }
+
+  // Room boundary detection still rejects nonadjacent 0.5 mm indentations.
+  const roomModel = await rt.createModel({ schema: 'IFC4' })
+  try {
+    const storeyId = roomModel.edit.bootstrap({
+      projectName: 'P',
+      lengthPrefix: 'milli',
+      spatial: { site: 'S', building: 'B', storey: 'G' },
+    }).spatial!.storey
+    expect(() =>
+      roomModel.edit.detectRoomBoundary({
+        storeyId,
+        point: [500, 1500],
+        extraLines: [
+          [[0, 0], [4000, 0]],
+          [[4000, 0], [4000, 3000]],
+          [[4000, 3000], [2100, 3000]],
+          [[2100, 3000], [2000, 0.5]],
+          [[2000, 0.5], [1900, 3000]],
+          [[1900, 3000], [0, 3000]],
+          [[0, 3000], [0, 0]],
+        ],
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'degenerate_room_boundary' }))
+  } finally {
+    roomModel.close()
   }
 })
 
@@ -476,8 +520,19 @@ it('two fillings in one opening allow all wall and door commands while rejecting
       }),
     b => expect(b.edit.recognizeHostedDoor(b.doorId).width).toBe(900),
     b => {
-      b.edit.updateHostedDoor({ doorId: b.doorId, width: 1000 })
-      expect(b.edit.recognizeHostedDoor(b.doorId).width).toBe(1000)
+      // Position move updates the shared opening and all fillings together cleanly.
+      b.edit.updateHostedDoor({ doorId: b.doorId, offsetAlongWall: 1400, sillHeight: 100 })
+      expect(b.edit.recognizeHostedDoor(b.doorId)).toMatchObject({
+        offsetAlongWall: 1400,
+        sillHeight: 100,
+        width: 900,
+        height: 2100,
+      })
+      // Resizing a shared opening refuses cleanly with ambiguous_host.
+      expect(() => b.edit.updateHostedDoor({ doorId: b.doorId, width: 1000 })).toThrowError(
+        expect.objectContaining({ code: 'ambiguous_host' }),
+      )
+      expect(b.edit.recognizeHostedDoor(b.doorId).width).toBe(900)
     },
   ]
   for (const run of actions) {

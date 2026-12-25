@@ -577,6 +577,7 @@ fn updateHostedOpening(g: *const Graph, i: WindowUpdate, door: bool) !Ids {
     const b: Bounds = .{ .offset = i.offset_along_wall orelse win.offset_along_wall, .sill = i.sill_height orelse win.sill_height, .w = i.width orelse win.width, .h = i.height orelse win.height };
     try validateOpening(g, wall, win.wall_id, win.opening_id, b);
     const resize = b.w != win.width or b.h != win.height;
+    if (resize and (try common.openingFillings(g, win.opening_id)).len > 1) return error.AmbiguousHost;
     const frame = if (resize) (readFrame(g, win, door) catch |err| return if (door and err != error.OutOfMemory) error.UnsupportedDoorFrame else err) else null;
     const ob = try singleBox(g, win.opening_id, false);
     var origin = openingOrigin(wall, b);

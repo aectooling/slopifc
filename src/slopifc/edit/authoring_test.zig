@@ -1825,14 +1825,204 @@ test "two fillings in one opening do not lock wall or door commands (#241)" {
                     try t.expectEqual(share_door_placement, recognized.shared_placement);
                 },
                 7 => {
+                    // Position moves on a shared opening keep all fillings consistent.
                     try o.begin();
-                    _ = try bim.updateHostedDoor(&g, .{ .door_id = door.window_id, .width = 1000 });
+                    _ = try bim.updateHostedDoor(&g, .{ .door_id = door.window_id, .offset_along_wall = 1400, .sill_height = 100 });
                     _ = try o.commit(base);
-                    try t.expectEqual(@as(f64, 1000), (try bim.recognizeHostedDoor(&g, door.window_id)).width);
+                    const moved = try bim.recognizeHostedDoor(&g, door.window_id);
+                    try t.expectEqual(@as(f64, 1400), moved.offset_along_wall);
+                    try t.expectEqual(@as(f64, 100), moved.sill_height);
+                    try t.expectEqual(@as(f64, 900), moved.width);
+
+                    // Resizing a shared opening refuses cleanly rather than leaving sibling fillings inconsistent.
+                    const rev = o.revision;
+                    try o.begin();
+                    try t.expectError(error.AmbiguousHost, bim.updateHostedDoor(&g, .{ .door_id = door.window_id, .width = 1000 }));
+                    try t.expectEqual(rev, o.revision);
+                    try o.begin();
+                    try t.expectError(error.AmbiguousHost, bim.updateHostedDoor(&g, .{ .door_id = door.window_id, .height = 2000 }));
+                    try t.expectEqual(rev, o.revision);
+                    try t.expectEqual(@as(f64, 900), (try bim.recognizeHostedDoor(&g, door.window_id)).width);
                 },
                 else => unreachable,
             }
         }
+    }
+
+    // Two framed doors sharing one opening (both shared and independent placements):
+    // position moves keep both doors valid & recognizable; resizing rejects with AmbiguousHost
+    // so neither door's frame is silently desynchronized from the opening.
+    for ([_]bool{ true, false }) |share_door_placement| {
+        var store = try authoring.emptyStore(t.allocator, .ifc4);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{
+            .project_name = "TwoDoors",
+            .length_prefix = "milli",
+            .spatial = spatial,
+        }, &seededBytes());
+        _ = try o.commit(base);
+
+        var random: [256]u8 = undefined;
+        for (&random, 0..) |*b, idx| b.* = @truncate(idx * 41 + 19);
+
+        try o.begin();
+        const w = try bim.createStraightWall(&g, .{
+            .storey_id = boot.storey,
+            .start = .{ 0, 0 },
+            .end = .{ 5000, 0 },
+            .base_z = 0,
+            .thickness = 200,
+            .height = 3000,
+            .name = "Wall",
+            .random_bytes = random[0..32],
+        });
+        _ = try o.commit(base);
+
+        try o.begin();
+        const d1 = try bim.placeHostedDoor(&g, .{
+            .wall_id = w.wall_id,
+            .offset_along_wall = 1000,
+            .width = 900,
+            .height = 2100,
+            .frame_width = 50,
+            .frame_depth = 100,
+            .name = "Door 1",
+            .random_bytes = random[32..112],
+        });
+        _ = try o.commit(base);
+
+        // Place a second framed door at another slot first so we can reuse its valid 900x2100 frame,
+        // or construct a second framed IfcDoor sharing d1's opening directly.
+        try o.begin();
+        const d_donor = try bim.placeHostedDoor(&g, .{
+            .wall_id = w.wall_id,
+            .offset_along_wall = 3000,
+            .width = 900,
+            .height = 2100,
+            .frame_width = 50,
+            .frame_depth = 100,
+            .name = "Door 2 Donor",
+            .random_bytes = random[112..192],
+        });
+        _ = try o.commit(base);
+
+        // Clone a second framed IfcDoor sharing d1.opening_id (with shared or independent placement).
+        try o.begin();
+        const d2_place = if (share_door_placement)
+            try g.link(d1.window_id, 5)
+        else
+            try common.local(&g, try g.link(d1.opening_id, 5), .{ 0, 0, 0 }, null);
+        const d2_rep = try g.link(d_donor.window_id, 6);
+        const d2_gid = authoring.globalId(random[192..208].*);
+        const rel_gid = authoring.globalId(random[208..224].*);
+        const cont_gid = authoring.globalId(random[224..240].*);
+        const d2_id = try g.create("IFCDOOR", &.{
+            ctx.str(&d2_gid),
+            .omitted,
+            ctx.str("Door 2"),
+            .omitted,
+            .omitted,
+            ctx.ref(d2_place),
+            ctx.ref(d2_rep),
+            .omitted,
+            ctx.real(2100),
+            ctx.real(900),
+            .{ .enumeration = "DOOR" },
+            .omitted,
+            .omitted,
+        });
+        _ = try g.create("IFCRELFILLSELEMENT", &.{
+            ctx.str(&rel_gid),
+            .omitted,
+            .omitted,
+            .omitted,
+            ctx.ref(d1.opening_id),
+            ctx.ref(d2_id),
+        });
+        _ = try g.create("IFCRELCONTAINEDINSPATIALSTRUCTURE", &.{
+            ctx.str(&cont_gid),
+            .omitted,
+            .omitted,
+            .omitted,
+            ctx.list(&.{ctx.ref(d2_id)}),
+            ctx.ref(boot.storey),
+        });
+        _ = try o.commit(base);
+
+        // Both doors recognize consistently at 900 x 2100.
+        try t.expectEqual(@as(f64, 900), (try bim.recognizeHostedDoor(&g, d1.window_id)).width);
+        try t.expectEqual(@as(f64, 900), (try bim.recognizeHostedDoor(&g, d2_id)).width);
+
+        // Moving the shared opening moves both doors together cleanly.
+        try o.begin();
+        _ = try bim.updateHostedDoor(&g, .{ .door_id = d1.window_id, .offset_along_wall = 1300, .sill_height = 100 });
+        _ = try o.commit(base);
+        for ([_]u64{ d1.window_id, d2_id }) |did| {
+            const rec = try bim.recognizeHostedDoor(&g, did);
+            try t.expectEqual(@as(f64, 1300), rec.offset_along_wall);
+            try t.expectEqual(@as(f64, 100), rec.sill_height);
+            try t.expectEqual(@as(f64, 900), rec.width);
+            try t.expectEqual(@as(f64, 2100), rec.height);
+        }
+
+        // Resizing either door on the shared opening fails cleanly with AmbiguousHost.
+        const rev_before = o.revision;
+        try o.begin();
+        try t.expectError(error.AmbiguousHost, bim.updateHostedDoor(&g, .{ .door_id = d1.window_id, .width = 700, .height = 1900 }));
+        try t.expectEqual(rev_before, o.revision);
+        for ([_]u64{ d1.window_id, d2_id }) |did| {
+            const rec = try bim.recognizeHostedDoor(&g, did);
+            try t.expectEqual(@as(f64, 900), rec.width);
+            try t.expectEqual(@as(f64, 2100), rec.height);
+        }
+
+        // Resizing the UNRELATED single-filling door on the same wall still succeeds!
+        try o.begin();
+        _ = try bim.updateHostedDoor(&g, .{ .door_id = d_donor.window_id, .width = 1000 });
+        _ = try o.commit(base);
+        try t.expectEqual(@as(f64, 1000), (try bim.recognizeHostedDoor(&g, d_donor.window_id)).width);
+    }
+
+    // Room boundary protection still rejects nonadjacent 0.5 mm slivers (#244).
+    {
+        const room = @import("bim_room.zig");
+        var store = try authoring.emptyStore(t.allocator, .ifc4);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{
+            .project_name = "RoomSliver",
+            .length_prefix = "milli",
+            .spatial = spatial,
+        }, &seededBytes());
+        _ = try o.commit(base);
+        const lines = [_][2][2]f64{
+            .{ .{ 0, 0 }, .{ 4000, 0 } },
+            .{ .{ 4000, 0 }, .{ 4000, 3000 } },
+            .{ .{ 4000, 3000 }, .{ 2100, 3000 } },
+            .{ .{ 2100, 3000 }, .{ 2000, 0.5 } },
+            .{ .{ 2000, 0.5 }, .{ 1900, 3000 } },
+            .{ .{ 1900, 3000 }, .{ 0, 3000 } },
+            .{ .{ 0, 3000 }, .{ 0, 0 } },
+        };
+        try t.expectError(error.DegenerateRoomBoundary, room.detectRoomBoundary(&g, .{
+            .storey_id = boot.storey,
+            .point = .{ 500, 1500 },
+            .extra_lines = &lines,
+        }));
     }
 
     // Negative control: one door filling TWO openings simultaneously must still return AmbiguousHost.

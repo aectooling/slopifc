@@ -7,15 +7,17 @@ const wasm_sort = @import("../wasm_sort.zig");
 pub const Point = [2]f64;
 
 /// Rings, their edges and their neighbours must stay at least this far
-/// apart: 1 micrometre, converted to project length units, or 1e-9 times the
-/// outer ring's own bounding-box extent, whichever is larger (bounded below
-/// by the reader's 1e-10 cleanLoop epsilon and f64 coordinate rounding).
-/// Measuring relative to the profile's own extent keeps validation
-/// translation-invariant for profiles placed far from the origin and admits
-/// thin sheet-metal walls, fine chamfer cuts, and sub-millimetre features
-/// that the geometry reader renders cleanly.
-pub const min_separation_metres: f64 = 1e-6;
-pub const min_separation_ratio: f64 = 1e-9;
+/// apart: 0.01 mm (1e-5 m, matching the bootstrap context precision),
+/// converted to project length units, or 2e-5 times the outer ring's own
+/// bounding-box extent, whichever is larger (bounded below by the reader's
+/// 1e-10 cleanLoop epsilon and f64 coordinate rounding).
+/// The 2e-5 extent ratio stays safely above the geometry reader's f32 mesh
+/// resolution floor (`64 * sqrt(2) * floatEps(f32) ~= 1.08e-5`) so accepted
+/// profiles pass strict geometry preparation without `precision_loss`, while
+/// remaining translation-invariant for profiles placed far from the origin
+/// and admitting thin sheet-metal walls, fine chamfer cuts, and sub-mm tiles.
+pub const min_separation_metres: f64 = 1e-5;
+pub const min_separation_ratio: f64 = 2e-5;
 /// The reader's hole-aware extrusion refuses more points than this.
 pub const max_points: usize = 100_000;
 /// Bound on candidate edge pairs examined per profile. Profiles beyond it
@@ -100,10 +102,22 @@ pub fn validate(a: std.mem.Allocator, rings: []const []const Point, metres_per_u
     return validateRing(a, rings, metres_per_unit, &failed);
 }
 
+/// Validate with an additional minimum separation floor in project length units
+/// (e.g., room boundaries that require at least 1 mm separation across both
+/// consecutive edges and nonadjacent edges).
+pub fn validateWithMinSeparation(a: std.mem.Allocator, rings: []const []const Point, metres_per_unit: f64, min_floor: f64) Error!void {
+    var failed: ?u32 = null;
+    return validateRingWithFloor(a, rings, metres_per_unit, min_floor, &failed);
+}
+
 /// `validate`, also naming the refused ring (0 is the outline) in `failed`.
 /// A refusal between two rings names the later one. Profile-wide refusals
 /// (`ProfileTooComplex`, `OutOfMemory`) leave it null.
 pub fn validateRing(a: std.mem.Allocator, rings: []const []const Point, metres_per_unit: f64, failed: *?u32) Error!void {
+    return validateRingWithFloor(a, rings, metres_per_unit, 0, failed);
+}
+
+fn validateRingWithFloor(a: std.mem.Allocator, rings: []const []const Point, metres_per_unit: f64, min_floor: f64, failed: *?u32) Error!void {
     std.debug.assert(rings.len != 0);
     failed.* = null;
     var total: usize = 0;
@@ -118,7 +132,7 @@ pub fn validateRing(a: std.mem.Allocator, rings: []const []const Point, metres_p
     for (rings, 0..) |ring, r| {
         if (ring.len < 3) return refuse(failed, r, error.DegenerateProfileRing);
     }
-    const floor = separation(rings[0], metres_per_unit);
+    const floor = @max(separation(rings[0], metres_per_unit), min_floor);
 
     // Rebase all ring points around the outer ring's bounding-box origin so
     // every geometric predicate is translation-invariant and preserves full
@@ -390,8 +404,8 @@ test "ring validation accepts thin walls, far offsets, and short edges while rej
         }
     }
 
-    // 2. 1 x 1 m frames far from origin (50 m, 150 m, and km-scale site coords).
-    for ([_][2]f64{ .{ 50.0, 0.004 }, .{ 150.0, 0.005 }, .{ 500_000.0, 0.001 } }) |fc| {
+    // 2. 1 x 1 m frames far from origin (50 m, 150 m, km-scale, and 1e9 coords).
+    for ([_][2]f64{ .{ 50.0, 0.004 }, .{ 150.0, 0.005 }, .{ 500_000.0, 0.001 }, .{ 1_000_000_000.0, 0.001 } }) |fc| {
         const at = fc[0];
         const wall = fc[1];
         const outer = [_]Point{ .{ at, at }, .{ at + 1.0, at }, .{ at + 1.0, at + 1.0 }, .{ at, at + 1.0 } };
@@ -452,4 +466,34 @@ test "ring validation accepts thin walls, far offsets, and short edges while rej
         .{ 0.0, 119.0 },
     };
     try t.expectError(error.SelfIntersectingProfileRing, validate(t.allocator, &.{&touching_nick}, 0.001));
+
+    // 6. Ultra-thin unrenderable walls (0.002 mm on 1 m in m/mm, 1 m @ 150 m, 100 m square)
+    // must be rejected at authoring time rather than failing geometry preparation.
+    for ([_]struct { size: f64, wall: f64, at: f64, mpu: f64 }{
+        .{ .size = 1.0, .wall = 2e-6, .at = 0.0, .mpu = 1.0 },
+        .{ .size = 1000.0, .wall = 0.002, .at = 0.0, .mpu = 0.001 },
+        .{ .size = 1.0, .wall = 2e-6, .at = 150.0, .mpu = 1.0 },
+        .{ .size = 100.0, .wall = 2e-6, .at = 0.0, .mpu = 1.0 },
+    }) |uc| {
+        const o_ring = [_]Point{ .{ uc.at, uc.at }, .{ uc.at + uc.size, uc.at }, .{ uc.at + uc.size, uc.at + uc.size }, .{ uc.at, uc.at + uc.size } };
+        const i_ring = [_]Point{
+            .{ uc.at + uc.wall, uc.at + uc.wall },
+            .{ uc.at + uc.size - uc.wall, uc.at + uc.wall },
+            .{ uc.at + uc.size - uc.wall, uc.at + uc.size - uc.wall },
+            .{ uc.at + uc.wall, uc.at + uc.size - uc.wall },
+        };
+        try t.expectError(error.ProfileVoidIntersectsOuter, validate(t.allocator, &.{ &o_ring, &i_ring }, uc.mpu));
+    }
+
+    // 7. Custom min_floor rejects nonadjacent 0.5 mm room-boundary indentations.
+    const room_indent = [_]Point{
+        .{ 0.0, 0.0 },
+        .{ 4000.0, 0.0 },
+        .{ 4000.0, 3000.0 },
+        .{ 2100.0, 3000.0 },
+        .{ 2000.0, 0.5 },
+        .{ 1900.0, 3000.0 },
+        .{ 0.0, 3000.0 },
+    };
+    try t.expectError(error.SelfIntersectingProfileRing, validateWithMinSeparation(t.allocator, &.{&room_indent}, 0.001, 1.0));
 }

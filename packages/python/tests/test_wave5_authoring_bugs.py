@@ -63,7 +63,7 @@ def test_add_swept_solids_accepts_thin_hollow_tubes(tmp_path, size: float, wall:
         model.save(out_path)
 
     with slopifc.open(out_path) as reopened:
-        geom = reopened.prepare_geometry(GeometryOptions(diagnostics="best_effort"))
+        geom = reopened.prepare_geometry(GeometryOptions(diagnostics="strict"))
         assert len(geom.instances) == 1
         assert len(geom.instance_mesh(0).triangles) == 32
 
@@ -121,23 +121,110 @@ def test_add_swept_solids_translation_invariant_offset_profiles(
         model.save(out_path)
 
     with slopifc.open(out_path) as reopened:
-        geom = reopened.prepare_geometry(GeometryOptions(diagnostics="best_effort"))
+        geom = reopened.prepare_geometry(GeometryOptions(diagnostics="strict"))
         assert len(geom.instances) == 1
         assert len(geom.instance_mesh(0).triangles) == expected_tris
 
 
-def test_add_swept_solids_accepts_sub_mm_tile_features_and_rejects_degenerate_rings():
-    def push(rings):
+@pytest.mark.parametrize(
+    ("size", "wall", "at", "milli"),
+    [
+        (1.0, 2e-6, 0.0, False),
+        (1.0, 2e-6, 0.0, True),
+        (1.0, 2e-6, 150.0, False),
+        (100.0, 2e-6, 0.0, False),
+    ],
+)
+def test_add_swept_solids_rejects_unrenderable_ultra_thin_walls(
+    size: float, wall: float, at: float, milli: bool
+):
+    k = 1000.0 if milli else 1.0
+    sq = lambda a, b: [(a * k, a * k), (b * k, a * k), (b * k, b * k), (a * k, b * k)]
+    rings = [sq(at, at + size), sq(at + wall, at + size - wall)]
+
+    with slopifc.create("IFC4") as model:
+        model.bootstrap(
+            "P",
+            length_prefix="MILLI" if milli else None,
+            spatial={"site": "S", "building": "B", "storey": "G"},
+        )
+        with pytest.raises(slopifc.IfcEditError, match="ProfileVoidIntersectsOuter"):
+            model.add_swept_solids(
+                {
+                    "profile_kinds": [3],
+                    "profile_parameters": [[0.0, 0.0, 0.0, 0.0]],
+                    "placements": [[0.0, 0.0, 0.0]],
+                    "kinds": [0],
+                    "directions": [[0.0, 0.0, 1.0]],
+                    "depths_or_angles": [k],
+                    "ring_points": [pt for ring in rings for pt in ring],
+                    "ring_offsets": [0, 4, 8],
+                    "profile_ring_offsets": [0, 2],
+                }
+            )
+
+
+def test_add_swept_solids_accepts_large_coordinate_offset_1e9():
+    at = 1_000_000_000.0
+    wall = 0.001
+    sq = lambda a, b: [(a, a), (b, a), (b, b), (a, b)]
+    rings = [sq(at, at + 1.0), sq(at + wall, at + 1.0 - wall)]
+    with slopifc.create("IFC4") as model:
+        model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"})
+        res = model.add_swept_solids(
+            {
+                "profile_kinds": [3],
+                "profile_parameters": [[0.0, 0.0, 0.0, 0.0]],
+                "placements": [[0.0, 0.0, 0.0]],
+                "kinds": [0],
+                "directions": [[0.0, 0.0, 1.0]],
+                "depths_or_angles": [1.0],
+                "ring_points": [pt for ring in rings for pt in ring],
+                "ring_offsets": [0, 4, 8],
+                "profile_ring_offsets": [0, 2],
+            }
+        )
+        assert len(res.created_ids.row_ids) == 1
+
+
+def test_detect_room_boundary_rejects_nonadjacent_0_5mm_sliver():
+    with slopifc.create("IFC4") as model:
+        storey = model.bootstrap(
+            "P",
+            length_prefix="MILLI",
+            spatial={"site": "S", "building": "B", "storey": "G"},
+        ).created_ids.bootstrap.storey
+        with pytest.raises(slopifc.IfcEditError, match="DegenerateRoomBoundary"):
+            model.execute_bim_query(
+                "detect_room_boundary",
+                {
+                    "storey_id": storey,
+                    "point": [500.0, 1500.0],
+                    "extra_lines": [
+                        [[0.0, 0.0], [4000.0, 0.0]],
+                        [[4000.0, 0.0], [4000.0, 3000.0]],
+                        [[4000.0, 3000.0], [2100.0, 3000.0]],
+                        [[2100.0, 3000.0], [2000.0, 0.5]],
+                        [[2000.0, 0.5], [1900.0, 3000.0]],
+                        [[1900.0, 3000.0], [0.0, 3000.0]],
+                        [[0.0, 3000.0], [0.0, 0.0]],
+                    ],
+                },
+            )
+
+
+def test_add_swept_solids_accepts_sub_mm_tile_features_and_rejects_degenerate_rings(tmp_path):
+    def push(rings, check_strict=False):
         with slopifc.create("IFC4") as model:
-            model.bootstrap(
+            boot = model.bootstrap(
                 "P",
                 length_prefix="MILLI",
                 spatial={"site": "S", "building": "B", "storey": "G"},
-            )
+            ).created_ids.bootstrap
             offsets = [0]
             for ring in rings:
                 offsets.append(offsets[-1] + len(ring))
-            model.add_swept_solids(
+            solid = model.add_swept_solids(
                 {
                     "profile_kinds": [3],
                     "profile_parameters": [[0.0, 0.0, 0.0, 0.0]],
@@ -149,10 +236,26 @@ def test_add_swept_solids_accepts_sub_mm_tile_features_and_rejects_degenerate_ri
                     "ring_offsets": offsets,
                     "profile_ring_offsets": [0, len(rings)],
                 }
-            )
+            ).created_ids.row_ids[0]
+            if check_strict:
+                model.add_products(
+                    {
+                        "type_names": ["IfcPlate"],
+                        "containers": [boot.storey],
+                        "body_context": boot.body_context,
+                        "placements": [[0.0, 0.0, 0.0]],
+                        "items": [int(solid)],
+                        "item_offsets": [0, 1],
+                    }
+                )
+                out_path = tmp_path / "tile.ifc"
+                model.save(out_path)
+                with slopifc.open(out_path) as reopened:
+                    geom = reopened.prepare_geometry(GeometryOptions(diagnostics="strict"))
+                    assert len(geom.instances) == 1
 
-    # Valid sub-millimetre features on 244 x 119 mm tile.
-    push([[(0.0, 0.0), (244.0, 118.1), (244.0, 119.0), (0.0, 119.0)]])
+    # Valid sub-millimetre features on 244 x 119 mm tile round-trip in strict mode.
+    push([[(0.0, 0.0), (244.0, 118.1), (244.0, 119.0), (0.0, 119.0)]], check_strict=True)
     push(
         [
             [
@@ -164,7 +267,8 @@ def test_add_swept_solids_accepts_sub_mm_tile_features_and_rejects_degenerate_ri
                 (114.0, 119.0),
                 (0.0, 119.0),
             ]
-        ]
+        ],
+        check_strict=True,
     )
 
     # Truly invalid rings must still be refused cleanly.
@@ -441,8 +545,155 @@ def test_two_fillings_in_one_opening_allow_all_wall_and_door_commands(
             info = model.execute_bim_query("recognize_hosted_door", door_id)
             assert info["width"] == 900
         elif command_name == "update_hosted_door":
+            # Moving the shared opening (offset/sill) moves all fillings together consistently.
+            model.execute_bim_command(
+                "update_hosted_door",
+                {"door_id": door_id, "offset_along_wall": 1400, "sill_height": 100},
+            )
+            info = model.execute_bim_query("recognize_hosted_door", door_id)
+            assert info["offset_along_wall"] == 1400
+            assert info["sill_height"] == 100
+            assert info["width"] == 900
+
+            # Resizing a shared opening refuses cleanly so sibling fillings cannot desync.
+            rev = model.get_revision()
+            with pytest.raises(slopifc.IfcEditError, match="AmbiguousHost"):
+                model.execute_bim_command("update_hosted_door", {"door_id": door_id, "width": 1000})
+            assert model.get_revision() == rev
+            assert model.execute_bim_query("recognize_hosted_door", door_id)["width"] == 900
+
+            # Once the second filling is removed, resizing succeeds again.
+            model.remove_product(plug)
             model.execute_bim_command("update_hosted_door", {"door_id": door_id, "width": 1000})
             assert model.execute_bim_query("recognize_hosted_door", door_id)["width"] == 1000
+
+
+@pytest.mark.parametrize("share_placement", [True, False])
+def test_two_framed_doors_in_one_opening_stay_consistent_across_moves_and_refuse_resize(
+    share_placement: bool,
+):
+    with slopifc.create("IFC4") as model:
+        storey = model.bootstrap(
+            "P",
+            length_prefix="MILLI",
+            spatial={"site": "S", "building": "B", "storey": "G"},
+        ).created_ids.bootstrap.storey
+        wall_id = model.execute_bim_command(
+            "create_straight_wall",
+            {
+                "storey_id": storey,
+                "start": [0, 0],
+                "end": [5000, 0],
+                "base_z": 0,
+                "thickness": 200,
+                "height": 3000,
+                "name": "Wall",
+            },
+        ).output["wall_id"]
+        d1 = model.execute_bim_command(
+            "place_hosted_door",
+            {
+                "wall_id": wall_id,
+                "offset_along_wall": 1000,
+                "width": 900,
+                "height": 2100,
+                "frame_width": 50,
+                "frame_depth": 100,
+                "name": "Door 1",
+            },
+        ).output
+        d_other = model.execute_bim_command(
+            "place_hosted_door",
+            {
+                "wall_id": wall_id,
+                "offset_along_wall": 3000,
+                "width": 900,
+                "height": 2100,
+                "frame_width": 50,
+                "frame_depth": 100,
+                "name": "Other Door",
+            },
+        ).output
+        d1_id = d1["window_id"]
+        opening_id = d1["opening_id"]
+        d1_place = model.by_id(d1_id).ObjectPlacement
+        opening_place = model.by_id(opening_id).ObjectPlacement
+        donor_rep = model.by_id(d_other["window_id"]).Representation
+
+        with model.transaction() as tx:
+            if share_placement:
+                d2_place = Ref(d1_place.id)
+            else:
+                pt = Ref(tx.create_typed("IfcCartesianPoint", Coordinates=[0.0, 0.0, 0.0]))
+                ax = Ref(tx.create_typed("IfcAxis2Placement3D", Location=pt))
+                d2_place = Ref(
+                    tx.create_typed(
+                        "IfcLocalPlacement",
+                        PlacementRelTo=Ref(opening_place.id),
+                        RelativePlacement=ax,
+                    )
+                )
+            d2_id = tx.create_typed(
+                "IfcDoor",
+                GlobalId=slopifc.generate_global_id(),
+                Name="Door 2",
+                ObjectPlacement=d2_place,
+                Representation=Ref(donor_rep.id),
+                OverallHeight=2100.0,
+                OverallWidth=900.0,
+            )
+            tx.create_typed(
+                "IfcRelFillsElement",
+                GlobalId=slopifc.generate_global_id(),
+                RelatingOpeningElement=Ref(opening_id),
+                RelatedBuildingElement=Ref(d2_id),
+            )
+            tx.create_typed(
+                "IfcRelContainedInSpatialStructure",
+                GlobalId=slopifc.generate_global_id(),
+                RelatedElements=[Ref(d2_id)],
+                RelatingStructure=Ref(storey),
+            )
+
+        # Position moves update both doors consistently.
+        model.execute_bim_command(
+            "update_hosted_door",
+            {"door_id": d1_id, "offset_along_wall": 1400, "sill_height": 100},
+        )
+        for did in (d1_id, d2_id):
+            info = model.execute_bim_query("recognize_hosted_door", did)
+            assert info["offset_along_wall"] == 1400
+            assert info["sill_height"] == 100
+            assert info["width"] == 900
+            assert info["height"] == 2100
+
+        # Moving via the second door also works cleanly.
+        model.execute_bim_command(
+            "update_hosted_door",
+            {"door_id": d2_id, "offset_along_wall": 1200, "sill_height": 0},
+        )
+        for did in (d1_id, d2_id):
+            info = model.execute_bim_query("recognize_hosted_door", did)
+            assert info["offset_along_wall"] == 1200
+            assert info["sill_height"] == 0
+
+        # Resizing either door on the shared opening refuses with AmbiguousHost.
+        rev = model.get_revision()
+        with pytest.raises(slopifc.IfcEditError, match="AmbiguousHost"):
+            model.execute_bim_command(
+                "update_hosted_door", {"door_id": d1_id, "width": 700, "height": 1900}
+            )
+        assert model.get_revision() == rev
+        for did in (d1_id, d2_id):
+            info = model.execute_bim_query("recognize_hosted_door", did)
+            assert info["width"] == 900
+            assert info["height"] == 2100
+
+        # Resizing the unrelated single-filling door on the same wall still works.
+        model.execute_bim_command(
+            "update_hosted_door", {"door_id": d_other["window_id"], "width": 1000}
+        )
+        assert model.execute_bim_query("recognize_hosted_door", d_other["window_id"])["width"] == 1000
 
 
 def test_single_door_filling_two_openings_still_fails_ambiguous_host():
