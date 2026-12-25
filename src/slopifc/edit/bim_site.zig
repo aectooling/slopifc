@@ -51,6 +51,55 @@ fn isOwnedByStorey(g: *const Graph, start_id: u64, storey: u64, owners: *const I
     return error.UnsupportedPlacement;
 }
 
+const HostMotion = enum { none, stationary, moving, conflict };
+
+fn portHostMotion(
+    g: *const Graph,
+    port_id: u64,
+    storey: u64,
+    owners: *const IdMap,
+    hosts: *const IdMap,
+    aggregates: *const IdMap,
+    located: *const IdMap,
+) !HostMotion {
+    var has_moving = false;
+    var has_stationary = false;
+    var candidates: [2]u64 = .{ 0, 0 };
+    var count: usize = 0;
+    if (hosts.get(port_id)) |h| {
+        if (h == 0) return error.AmbiguousParent;
+        candidates[count] = h;
+        count += 1;
+    }
+    if (aggregates.get(port_id)) |a| {
+        if (a == 0) return error.AmbiguousParent;
+        if (count == 0 or candidates[0] != a) {
+            candidates[count] = a;
+            count += 1;
+        }
+    }
+    for (candidates[0..count]) |start| {
+        var cur = start;
+        var depth: usize = 0;
+        while (depth < 64 and g.isA(cur, "IFCPORT")) : (depth += 1) {
+            const next = hosts.get(cur) orelse aggregates.get(cur) orelse break;
+            if (next == 0) return error.AmbiguousParent;
+            cur = next;
+        }
+        if (g.isA(cur, "IFCPORT") or g.isA(cur, "IFCBUILDINGSTOREY")) continue;
+        if (!try isOwnedByStorey(g, cur, storey, owners, hosts, aggregates)) continue;
+        if (located.contains(cur)) {
+            has_moving = true;
+        } else {
+            has_stationary = true;
+        }
+    }
+    if (has_moving and has_stationary) return .conflict;
+    if (has_moving) return .moving;
+    if (has_stationary) return .stationary;
+    return .none;
+}
+
 fn isPlacementAncestor(parent_of: *const IdMap, node: u64, candidate: u64) bool {
     if (candidate == 0) return true;
     var cur = node;
@@ -149,20 +198,30 @@ fn placementOwners(g: *const Graph, storey: u64, at: u64, building_placement: u6
         try out.branch_masks.put(g.a, root, (out.branch_masks.get(root) orelse 0) | (if (own) @as(u64, 1) else 2));
     }
 
-    // Ports owned by this storey whose placements lie outside the storey's
-    // placement subtree (e.g. world- or building-relative) must move with the
-    // storey rather than silently staying behind, or refuse if unsafe.
+    // Ports whose owning host moves with this storey, but whose own placements
+    // lie outside the storey's placement subtree (e.g. world- or building-relative),
+    // must move with their host rather than staying behind, or refuse if unsafe.
+    // Ports whose host is itself stationary outside the storey subtree stay put.
     if (external_ports.items.len != 0) {
+        var moving_ports: IdMap = .empty;
         var own_port_pls: IdMap = .empty;
         var own_ports: std.ArrayList(OutsideProduct) = .empty;
         for (external_ports.items) |ep| {
-            if (try isOwnedByStorey(g, ep.id, storey, &owners, &hosts, &aggregates)) {
-                try own_ports.append(g.a, ep);
-                if (!own_port_pls.contains(ep.pl)) try own_port_pls.put(g.a, ep.pl, ep.id);
+            switch (try portHostMotion(g, ep.id, storey, &owners, &hosts, &aggregates, &located)) {
+                .moving => {
+                    try moving_ports.put(g.a, ep.id, 1);
+                    try own_ports.append(g.a, ep);
+                    if (!own_port_pls.contains(ep.pl)) try own_port_pls.put(g.a, ep.pl, ep.id);
+                },
+                .conflict => {
+                    out.external_unsupported = true;
+                    break;
+                },
+                .stationary, .none => {},
             }
         }
         var seen_roots: IdMap = .empty;
-        for (own_ports.items) |ep| {
+        if (!out.external_unsupported) for (own_ports.items) |ep| {
             // If an ancestor placement is also being translated for this storey,
             // this port moves automatically with that ancestor.
             var has_moving_ancestor = false;
@@ -213,24 +272,24 @@ fn placementOwners(g: *const Graph, storey: u64, at: u64, building_placement: u6
                 out.external_unsupported = true;
                 break;
             }
-            var has_foreign_direct = false;
-            var has_foreign_desc = false;
-            var has_own_desc = false;
+            var has_stationary_direct = false;
+            var has_stationary_desc = false;
+            var has_moving_desc = false;
             for (outside.items) |op| {
                 const depth = sub.get(op.pl) orelse continue;
-                const op_own = try isOwnedByStorey(g, op.id, storey, &owners, &hosts, &aggregates);
+                const op_moves = moving_ports.contains(op.id);
                 if (depth == 0) {
-                    if (!op_own) has_foreign_direct = true;
+                    if (!op_moves) has_stationary_direct = true;
                 } else {
-                    if (op_own) has_own_desc = true else has_foreign_desc = true;
+                    if (op_moves) has_moving_desc = true else has_stationary_desc = true;
                 }
             }
-            if ((has_foreign_direct or has_foreign_desc) and has_own_desc) {
+            if ((has_stationary_direct or has_stationary_desc) and has_moving_desc) {
                 out.external_unsupported = true;
                 break;
             }
-            if (has_foreign_direct or has_foreign_desc) {
-                // Fork a private translated placement for each storey-owned port directly on ep.pl.
+            if (has_stationary_direct or has_stationary_desc) {
+                // Fork a private translated placement for each moving port directly on ep.pl.
                 for (own_ports.items) |direct_port| {
                     if (direct_port.pl == ep.pl) {
                         try out.external_moves.append(g.a, .{ .placement = ep.pl, .parent = p_parent, .owner_product = direct_port.id, .fork = true });
@@ -239,7 +298,7 @@ fn placementOwners(g: *const Graph, storey: u64, at: u64, building_placement: u6
             } else {
                 try out.external_moves.append(g.a, .{ .placement = ep.pl, .parent = p_parent, .owner_product = ep.id, .fork = false });
             }
-        }
+        };
     }
     return out;
 }
@@ -597,30 +656,50 @@ fn assemblyWithOptions(g: *const Graph, target: u64, options: CurtainRecognizeOp
     const last = groups[0].items[columns];
     const length = last.origin[0] + mullion.size[0] / 2;
 
-    // Pick the majority plate map (or thickness if all direct solids) as canonical
-    // so a custom spandrel pane does not hijack the wall's nominal panel_thickness.
+    // Pick the nominal panel_thickness by majority frequency across ALL panes
+    // (within near() tolerance), then pick the most frequent reusable map among
+    // panes matching that nominal thickness.
     var canonical_plate_map: u64 = 0;
     var canonical_plate_item: u64 = 0;
     var panel_thickness: f64 = 0;
     if (groups[2].items.len > 0) {
+        const plates = groups[2].items;
+        var best_thick_count: usize = 0;
+        var best_thick_idx: usize = 0;
+        for (plates, 0..) |ch, idx| {
+            var count: usize = 0;
+            for (plates) |other| {
+                if (c.near(ch.size[1], other.size[1])) count += 1;
+            }
+            if (count > best_thick_count) {
+                best_thick_count = count;
+                best_thick_idx = idx;
+            }
+        }
+        panel_thickness = plates[best_thick_idx].size[1];
+
         var map_counts: IdMap = .empty;
-        var best_count: u64 = 0;
-        var best_idx: usize = 0;
-        for (groups[2].items, 0..) |ch, idx| {
+        var best_map_count: u64 = 0;
+        var best_map_idx: ?usize = null;
+        for (plates, 0..) |ch, idx| {
+            if (!c.near(ch.size[1], panel_thickness)) continue;
             if (ch.map != 0) {
                 const entry = try map_counts.getOrPut(g.a, ch.map);
                 const next_count: u64 = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
                 entry.value_ptr.* = next_count;
-                if (next_count > best_count) {
-                    best_count = next_count;
-                    best_idx = idx;
+                if (next_count > best_map_count) {
+                    best_map_count = next_count;
+                    best_map_idx = idx;
                 }
             }
         }
-        const rep_plate = groups[2].items[best_idx];
-        canonical_plate_map = rep_plate.map;
-        canonical_plate_item = rep_plate.item;
-        panel_thickness = rep_plate.size[1];
+        if (best_map_idx) |idx| {
+            canonical_plate_map = plates[idx].map;
+            canonical_plate_item = plates[idx].item;
+        } else {
+            canonical_plate_map = 0;
+            canonical_plate_item = plates[best_thick_idx].item;
+        }
     }
 
     const b: Bay = .{ .columns = columns, .rows = rows, .length = length, .height = max_height, .mw = mullion.size[0], .md = mullion.size[1], .th = groups[1].items[0].size[2], .pt = panel_thickness };
@@ -824,7 +903,7 @@ fn writeCurtain(g: *const Graph, i: CurtainWallInput, old: ?Assembly, explicit_p
     const styles: [3][]const V = if (old) |a| .{
         a.styles[0],
         a.styles[1],
-        if (a.maps[2] != 0) a.styles[2] else if (canonical_plate_active > 0) try g.a.dupe(V, &.{try c.style(g, i.glass_rgba orelse .{ 0.55, 0.78, 0.9, 0.35 })}) else &.{},
+        if (a.maps[2] != 0 or a.styles[2].len != 0) a.styles[2] else if (canonical_plate_active > 0) try g.a.dupe(V, &.{try c.style(g, i.glass_rgba orelse .{ 0.55, 0.78, 0.9, 0.35 })}) else &.{},
     } else styles: {
         const frame_style = try c.style(g, i.frame_rgba orelse .{ 0.22, 0.24, 0.26, 1 });
         const glass = try c.style(g, i.glass_rgba orelse .{ 0.55, 0.78, 0.9, 0.35 });
@@ -928,6 +1007,8 @@ fn writeCurtain(g: *const Graph, i: CurtainWallInput, old: ?Assembly, explicit_p
                         if (private != 0) {
                             const original = (try g.refs(try g.link(private, 6), 2))[0];
                             if (old.?.refs.get(original).? == 1) {
+                                try g.set(original, 0, ref(context.body_context));
+                                try g.set(original, 2, str("MappedRepresentation"));
                                 try g.set(original, 3, ctx.list(&.{ref(item)}));
                                 break :shape ref(original);
                             }
@@ -953,6 +1034,8 @@ fn writeCurtain(g: *const Graph, i: CurtainWallInput, old: ?Assembly, explicit_p
                     if (private != 0) {
                         const original = (try g.refs(try g.link(private, 6), 2))[0];
                         if (old.?.refs.get(original).? == 1) {
+                            try g.set(original, 0, ref(context.body_context));
+                            try g.set(original, 2, str("MappedRepresentation"));
                             try g.set(original, 3, ctx.list(&.{ref(item)}));
                             break :shape ref(original);
                         }
@@ -1403,4 +1486,54 @@ test "curtain wall shrink/regrow cycles, empty regrow default thickness, spandre
         const rec = try recognizeCurtainWall(&g, cw.curtain_wall_id);
         try t.expect(rec.panel_thickness > 0);
     }
+}
+
+test "updateStorey leaves external port stationary when its host is independently placed, and refuses conflicting hosts" {
+    const t = std.testing;
+    const edit = deps.construct.edit;
+    const authoring = deps.authoring;
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+    const boot_rand = testSeedBytes(112, 401);
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{
+        .project_name = "StationaryHost",
+        .spatial = .{ .site = "S", .building = "B", .storey = "Ground" },
+    }, &boot_rand);
+    _ = try o.commit(base);
+
+    try o.begin();
+    const storey_pl = try g.link(boot.storey, 5);
+    const stationary_pan_pl = try c.local(&g, 0, .{ 1, 1, 3.0 }, null);
+    const stationary_pan = try c.createProduct(&g, "IFCSANITARYTERMINAL", c.gid(&testSeedBytes(16, 402), 0), boot.owner_history, "StationaryPan", stationary_pan_pl, 0, &.{ .omitted, .{ .enumeration = "TOILETPAN" } });
+    try c.group(&g, false, &testSeedBytes(16, 403), 0, boot.owner_history, boot.storey, stationary_pan);
+    const port_pl = try c.local(&g, 0, .{ 1, 1.2, 3.2 }, null);
+    const port = try c.createProduct(&g, "IFCDISTRIBUTIONPORT", c.gid(&testSeedBytes(16, 404), 0), boot.owner_history, "Outlet", port_pl, 0, &.{ .{ .enumeration = "SOURCE" }, .{ .enumeration = "PIPE" }, .{ .enumeration = "SEWAGE" } });
+    try c.relation(&g, "IFCRELNESTS", c.gid(&testSeedBytes(16, 405), 0), boot.owner_history, ref(stationary_pan), ctx.list(&.{ref(port)}));
+    _ = try o.commit(base);
+
+    // Moving storey to -1.0 must leave both stationary host (3.0) and its world-placed port (3.2) together.
+    try o.begin();
+    _ = try updateStorey(&g, .{ .storey_id = boot.storey, .elevation = -1.0 });
+    _ = try o.commit(base);
+    try t.expectApproxEqAbs(@as(f64, 3.0), (try g.relativePlacement(try g.link(stationary_pan, 5), 0)).origin[2], 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 3.2), (try g.relativePlacement(try g.link(port, 5), 0)).origin[2], 1e-9);
+
+    // Connecting the same port also to a moving storey-placed host creates a conflict -> UnsupportedPlacement.
+    try o.begin();
+    const moving_pan_pl = try c.local(&g, storey_pl, .{ 2, 1, 0 }, null);
+    const moving_pan = try c.createProduct(&g, "IFCSANITARYTERMINAL", c.gid(&testSeedBytes(16, 406), 0), boot.owner_history, "MovingPan", moving_pan_pl, 0, &.{ .omitted, .{ .enumeration = "TOILETPAN" } });
+    try c.group(&g, false, &testSeedBytes(16, 407), 0, boot.owner_history, boot.storey, moving_pan);
+    try c.relation(&g, "IFCRELCONNECTSPORTTOELEMENT", c.gid(&testSeedBytes(16, 408), 0), boot.owner_history, ref(port), ref(moving_pan));
+    _ = try o.commit(base);
+
+    try o.begin();
+    try t.expectError(error.UnsupportedPlacement, updateStorey(&g, .{ .storey_id = boot.storey, .elevation = 2.0 }));
 }

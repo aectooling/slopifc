@@ -964,3 +964,144 @@ def test_review_203_empty_curtain_wall_regrow_and_mixed_spandrel_thickness():
         assert spandrel_solid.Depth == pytest.approx((4.2 - 3 * 0.05) / 2)
         assert model.execute_bim_query("recognize_curtain_wall", cw2_id)["panel_thickness"] == pytest.approx(0.028)
         _validate_ifcopenshell(model.save_buffered().bytes)
+
+        # Explicit panel_thickness converts the direct SweptSolid spandrel to a MappedRepresentation cleanly.
+        do("update_curtain_wall", curtain_wall_id=cw2_id, panel_thickness=0.031)
+        spandrel_rep = model.by_id(spandrel_id).Representation.Representations[0]
+        assert spandrel_rep.RepresentationType == "MappedRepresentation"
+        assert spandrel_rep.Items[0].is_a("IfcMappedItem")
+        assert model.execute_bim_query("recognize_curtain_wall", cw2_id)["panel_thickness"] == pytest.approx(0.031)
+        _validate_ifcopenshell(model.save_buffered().bytes)
+
+
+# ------------------------------------------------------------------ Round-2 Review Regressions
+
+
+@pytest.mark.parametrize("host_parent", ["world", "building"])
+def test_review2_external_port_stays_with_independently_placed_host(host_parent: str):
+    """Round-2 P1: An external port on an independently placed (stationary) host does not detach on update_storey."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        at = model.bootstrap(
+            "P", spatial={"site": "S", "building": "B", "storey": "Ground"}
+        ).created_ids.bootstrap
+        with model.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+            guid = slopifc.generate_global_id
+            place = lambda parent, *p: new(
+                "IfcLocalPlacement",
+                parent,
+                new("IfcAxis2Placement3D", new("IfcCartesianPoint", list(p)), None, None),
+            )
+            building_pl = model.by_id(at.building).ObjectPlacement
+            pan_parent = None if host_parent == "world" else building_pl
+            pan_pl = place(pan_parent, 1.0, 1.0, 3.0)
+            pan = new("IfcSanitaryTerminal", guid(), None, "Pan", None, None, pan_pl, None, None, E("TOILETPAN"))
+            new("IfcRelContainedInSpatialStructure", guid(), None, None, None, [pan], Ref(at.storey))
+            port_pl = place(None, 1.0, 1.2, 3.2)
+            port = new(
+                "IfcDistributionPort",
+                guid(),
+                None,
+                "Outlet",
+                None,
+                None,
+                port_pl,
+                None,
+                E("SOURCE"),
+                E("PIPE"),
+                E("SEWAGE"),
+            )
+            new("IfcRelNests", guid(), None, None, None, pan, [port])
+
+        model.execute_bim_command("update_storey", {"storey_id": at.storey, "elevation": -1.0})
+        zs = {
+            e.Name: round(_world_z(e.ObjectPlacement), 6)
+            for kind in ("IfcSanitaryTerminal", "IfcDistributionPort")
+            for e in model.by_type(kind)
+        }
+        assert zs == {"Pan": 3.0, "Outlet": 3.2}
+        _validate_ifcopenshell(model.save_buffered().bytes)
+
+
+@pytest.mark.parametrize("mode", ["all_direct", "independent_maps", "mapped_spandrel_only"])
+def test_review2_nominal_panel_thickness_uses_majority_across_all_panes(mode: str):
+    """Round-2 P2: First pane 43 mm + seven 28 mm panes picks 28 mm as nominal thickness in all rep modes."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        storey = Ref(
+            model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap.storey
+        )
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+        cw = do(
+            "create_curtain_wall",
+            storey_id=storey,
+            start=(0, 0),
+            end=(6, 0),
+            base_z=0,
+            height=3.6,
+            columns=4,
+            rows=2,
+            mullion_width=0.05,
+            mullion_depth=0.15,
+            transom_height=0.05,
+            panel_thickness=0.028,
+            name="MixedThickness",
+        )
+        cw_id = cw["curtain_wall_id"]
+        plates = cw["plate_ids"]
+        body_ctx = Ref(model.by_type("IfcGeometricRepresentationSubContext")[0].id)
+        bay_w = (6.0 - 5 * 0.05) / 4
+        bay_h = (3.6 - 3 * 0.05) / 2
+
+        with model.transaction() as tx:
+            new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+
+            def make_direct(thickness: float) -> Ref:
+                pt2 = new("IfcCartesianPoint", [0.0, 0.0])
+                ax2 = new("IfcAxis2Placement2D", pt2, None)
+                prof = new("IfcRectangleProfileDef", E("AREA"), None, ax2, bay_w, thickness)
+                pt3 = new("IfcCartesianPoint", [0.0, 0.0, 0.0])
+                ax3 = new("IfcAxis2Placement3D", pt3, None, None)
+                zdir = new("IfcDirection", [0.0, 0.0, 1.0])
+                solid = new("IfcExtrudedAreaSolid", prof, ax3, zdir, bay_h)
+                rep = new("IfcShapeRepresentation", body_ctx, "Body", "SweptSolid", [solid])
+                return new("IfcProductDefinitionShape", None, None, [rep])
+
+            def make_mapped(thickness: float) -> Ref:
+                pt2 = new("IfcCartesianPoint", [0.0, 0.0])
+                ax2 = new("IfcAxis2Placement2D", pt2, None)
+                prof = new("IfcRectangleProfileDef", E("AREA"), None, ax2, bay_w, thickness)
+                pt3 = new("IfcCartesianPoint", [0.0, 0.0, 0.0])
+                ax3 = new("IfcAxis2Placement3D", pt3, None, None)
+                zdir = new("IfcDirection", [0.0, 0.0, 1.0])
+                solid = new("IfcExtrudedAreaSolid", prof, ax3, zdir, bay_h)
+                src = new("IfcShapeRepresentation", body_ctx, "Body", "SweptSolid", [solid])
+                mp = new("IfcRepresentationMap", ax3, src)
+                op = new("IfcCartesianTransformationOperator3D", None, None, pt3, None, None)
+                mi = new("IfcMappedItem", mp, op)
+                rep = new("IfcShapeRepresentation", body_ctx, "Body", "MappedRepresentation", [mi])
+                return new("IfcProductDefinitionShape", None, None, [rep])
+
+            edits = []
+            for idx, pid in enumerate(plates):
+                thickness = 0.043 if idx == 0 else 0.028
+                if mode == "all_direct":
+                    pds = make_direct(thickness)
+                elif mode == "independent_maps":
+                    pds = make_mapped(thickness)
+                else:  # mapped_spandrel_only
+                    pds = make_mapped(thickness) if idx == 0 else make_direct(thickness)
+                edits.append((pid, 6, pds))
+            tx.stage_attributes(edits)
+        model.purge_unreferenced()
+
+        rec = model.execute_bim_query("recognize_curtain_wall", cw_id)
+        assert rec["panel_thickness"] == pytest.approx(0.028)
+
+        grown = do("update_curtain_wall", curtain_wall_id=cw_id, rows=3)
+        assert len(grown["plate_ids"]) == 12
+        # New row-3 panes (indices 2, 5, 8, 11) must use nominal 28 mm, NOT 43 mm!
+        for idx in (2, 5, 8, 11):
+            item = model.by_id(grown["plate_ids"][idx]).Representation.Representations[0].Items[0]
+            solid = item.MappingSource.MappedRepresentation.Items[0]
+            assert solid.SweptArea.YDim == pytest.approx(0.028)
+        _validate_ifcopenshell(model.save_buffered().bytes)
