@@ -3799,3 +3799,205 @@ test "hollow pipe-vs-pipe round-2 regressions: narrowed sleeve unsubdivided edge
         try std.testing.checkAllAllocationFailures(std.testing.allocator, oomRun, .{ &[_]t.Mesh{ om1, om2 }, ident, shiftM(ident, 0, 0.05, 0) });
     }
 }
+
+test "hollow pipe-vs-pipe round-3 regressions: multi-waist sleeve, competing 2D candidates on stepped rib 0.3 rad, 90-deg elbow crossing (#300)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ident = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+    const across = t.Transform{ .cols = .{ .{ 0, 0, -1 }, .{ 0, 1, 0 }, .{ 1, 0, 0 } }, .offset = @splat(0) };
+    const rot = t.Transform{ .cols = .{ .{ 0.8, -0.6, 0 }, .{ 0.48, 0.64, -0.6 }, .{ 0.36, 0.48, 0.8 } }, .offset = @splat(0) };
+
+    const shiftM = struct {
+        fn run(m: t.Transform, x: f64, y: f64, z: f64) t.Transform {
+            var n = m;
+            n.offset = .{ x, y, z };
+            return n;
+        }
+    }.run;
+    const yrotM = struct {
+        fn run(r: f64) t.Transform {
+            const s = @sin(r);
+            const c = @cos(r);
+            return .{ .cols = .{ .{ c, 0, -s }, .{ 0, 1, 0 }, .{ s, 0, c } }, .offset = @splat(0) };
+        }
+    }.run;
+    const mulM = struct {
+        fn run(lhs: t.Transform, rhs: t.Transform) t.Transform {
+            var m = rhs;
+            for (rhs.cols, 0..) |v, i| m.cols[i] = lhs.apply(v) - lhs.offset;
+            m.offset = lhs.apply(rhs.offset);
+            return m;
+        }
+    }.run;
+    const runDepth = struct {
+        fn run(al: std.mem.Allocator, ms: []const t.Mesh, ma: t.Transform, mb: t.Transform, swap_ids: bool, tol: f64) !f64 {
+            var p = product(if (swap_ids) 2 else 1, 0);
+            var q = product(if (swap_ids) 1 else 2, 0);
+            p.matrix = ma;
+            q.matrix = mb;
+            q.geometry = @intFromBool(ms.len > 1);
+            p.origin = .{ 1e11, -2e11, 3e11 };
+            q.origin = p.origin;
+            var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = tol } };
+            const r = try engine.run(al, std.testing.allocator, .{ .meshes = ms, .products = &.{ p, q }, .excluded = .{} }, &ctrl);
+            return if (r.rows.len == 0) 0 else r.rows[0].penetration_depth_m;
+        }
+    }.run;
+
+    const small = try buildHollowCircleMesh(a, 32, 0.0302, 0.0029, 1.0, ident);
+
+    // 1. Round-3 Finding 1: Double-waist rectangular sleeve (waists at z = ±0.57 m) must detect
+    //    identical protrusion depth (~60.1 mm) for unsubdivided and subdivided pipes, unrotated/rotated, and ID-swapped.
+    {
+        const zc: f64 = 0.57;
+        var hb = MeshBuilder{ .a = a };
+        const zs = [_]f64{ -1, -zc - 0.12, -zc - 0.1, -zc + 0.1, -zc + 0.12, zc - 0.12, zc - 0.1, zc + 0.1, zc + 0.12, 1 };
+        for ([_]f64{ 0, 0.001 }) |d| {
+            for (zs, 0..) |z, k| {
+                const y: f64 = if (k == 2 or k == 3 or k == 6 or k == 7) 0.08 else 0.10;
+                const x = 0.16 - d;
+                try hb.vertex(.{ -x, -y + d, z });
+                try hb.vertex(.{ x, -y + d, z });
+                try hb.vertex(.{ x, y - d, z });
+                try hb.vertex(.{ -x, y - d, z });
+            }
+        }
+        for (0..4) |k| {
+            const i: u32 = @intCast(k);
+            const j = (i + 1) % 4;
+            for (0..9) |l| {
+                const b: u32 = @intCast(l * 4);
+                try hb.quad(i + b, j + b, j + b + 4, i + b + 4);
+                try hb.quad(i + b + 40, i + b + 44, j + b + 44, j + b + 40);
+            }
+            try hb.quad(i, i + 40, j + 40, j);
+            try hb.quad(i + 36, j + 36, j + 76, i + 76);
+        }
+        const host = hb.mesh();
+
+        var pipe_meshes: [2]t.Mesh = undefined;
+        for ([2]bool{ false, true }, 0..) |split, si| {
+            var pipe = MeshBuilder{ .a = a };
+            const plen: f64 = 0.9;
+            const zpipe = if (split) @as([]const f64, &.{ -plen, -zc, zc, plen }) else @as([]const f64, &.{ -plen, plen });
+            const first_in: u32 = @intCast(zpipe.len * 32);
+            for ([_]f64{ 0.0302, 0.0273 }) |r| {
+                for (zpipe) |z| {
+                    for (0..32) |k| {
+                        const ang = 2 * std.math.pi * @as(f64, @floatFromInt(k)) / 32;
+                        try pipe.vertex(.{ r * @cos(ang), r * @sin(ang), z });
+                    }
+                }
+            }
+            for (0..32) |k| {
+                const i: u32 = @intCast(k);
+                const j = (i + 1) % 32;
+                for (0..zpipe.len - 1) |l| {
+                    const b: u32 = @intCast(l * 32);
+                    try pipe.quad(i + b, j + b, j + b + 32, i + b + 32);
+                    try pipe.quad(i + b + first_in, i + b + first_in + 32, j + b + first_in + 32, j + b + first_in);
+                }
+                try pipe.quad(i, i + first_in, j + first_in, j);
+                const top = first_in - 32;
+                try pipe.quad(i + top, j + top, j + top + first_in, i + top + first_in);
+            }
+            pipe_meshes[si] = pipe.mesh();
+        }
+
+        const mb = shiftM(ident, 0, 0.055, 0);
+        for ([2]t.Transform{ ident, rot }) |rm| {
+            for ([2]bool{ false, true }) |sw| {
+                const d_split = try runDepth(a, &.{ host, pipe_meshes[1] }, rm, mulM(rm, mb), sw, 0.005);
+                const d_whole = try runDepth(a, &.{ host, pipe_meshes[0] }, rm, mulM(rm, mb), sw, 0.005);
+                try std.testing.expect(d_split > 0.058 and d_split < 0.061);
+                try std.testing.expectApproxEqAbs(d_split, d_whole, 1e-5);
+            }
+        }
+    }
+
+    // 2. Round-3 Finding 2: Stepped rib case 3 at 0.3 rad, y = 0.1385 m (5 mm tol) must verify
+    //    all competing 2D candidates so rigid rotation never drops depth from ~5.42 mm to 0.
+    {
+        var rb = MeshBuilder{ .a = a };
+        const zlist = [_]f64{ 0, 0.0005, 0.0006, 0.00172, 0.00178, 0.00192, 0.00198, 0.0028, 0.0029, 0.00485, 0.00495, 0.00512, 0.00522, 0.0073, 0.0074, 1 };
+        const nr = 2 * zlist.len - 1;
+        for (0..nr) |k| {
+            const i = if (k < zlist.len) zlist.len - 1 - k else k - (zlist.len - 1);
+            const z = if (k < zlist.len) -zlist[i] else zlist[i];
+            const top: f64 = if (i <= 1) 0.115 else if (i <= 7) 0.1143 else 0.1;
+            try rb.vertex(.{ -0.2, -0.1, z });
+            try rb.vertex(.{ 0.2, -0.1, z });
+            try rb.vertex(.{ 0.2, top, z });
+            try rb.vertex(.{ -0.2, top, z });
+        }
+        for ([_]f64{ -1, 1 }) |z| {
+            try rb.vertex(.{ -0.199, -0.099, z });
+            try rb.vertex(.{ 0.199, -0.099, z });
+            try rb.vertex(.{ 0.199, 0.099, z });
+            try rb.vertex(.{ -0.199, 0.099, z });
+        }
+        const inner_first: u32 = nr * 4;
+        for (0..4) |k| {
+            const i: u32 = @intCast(k);
+            const j = (i + 1) % 4;
+            for (0..nr - 1) |l| {
+                const off0: u32 = @intCast(l * 4);
+                try rb.quad(i + off0, j + off0, j + off0 + 4, i + off0 + 4);
+            }
+            try rb.quad(i + inner_first, i + inner_first + 4, j + inner_first + 4, j + inner_first);
+            try rb.quad(i, i + inner_first, j + inner_first, j);
+            try rb.quad(i + inner_first - 4, j + inner_first - 4, j + inner_first + 4, i + inner_first + 4);
+        }
+        const mb = shiftM(yrotM(0.3), 0, 0.1385, 0);
+        const ms = &[_]t.Mesh{ rb.mesh(), small };
+        const d0 = try runDepth(a, ms, ident, mb, false, 0.005);
+        try std.testing.expect(d0 > 0.005);
+        for ([2]bool{ false, true }) |sw| {
+            const dx = try runDepth(a, ms, rot, mulM(rot, mb), sw, 0.005);
+            try std.testing.expectApproxEqAbs(d0, dx, 1e-5);
+        }
+    }
+
+    // 3. Round-3 Finding 3: 90-degree hollow elbow crossed by a DN50 pipe measures full ~60 mm
+    //    outer-envelope depth identically across rigid rotations and ID swaps.
+    {
+        const sides: u32 = 32;
+        const steps: u32 = 16;
+        const base: u32 = sides * (steps + 1);
+        const theta = std.math.pi / 4.0;
+        var eb = MeshBuilder{ .a = a };
+        for ([_]f64{ 0.1, 0.095 }) |r| {
+            for (0..steps + 1) |k| {
+                const ang = theta * (@as(f64, @floatFromInt(k)) / 8.0 - 1.0);
+                for (0..sides) |i| {
+                    const phi = 2 * std.math.pi * @as(f64, @floatFromInt(i)) / sides;
+                    const rad = 0.5 - r * @cos(phi);
+                    try eb.vertex(.{ 0.5 - rad * @cos(ang), r * @sin(phi), rad * @sin(ang) });
+                }
+            }
+        }
+        for (0..steps) |k| {
+            for (0..sides) |i| {
+                const u: u32 = @intCast(k * sides + i);
+                const v: u32 = @intCast(k * sides + (i + 1) % sides);
+                try eb.quad(u, v, v + sides, u + sides);
+                try eb.quad(u + base, u + base + sides, v + base + sides, v + base);
+            }
+        }
+        for (0..sides) |i| {
+            const u: u32 = @intCast(i);
+            const v: u32 = @intCast((i + 1) % sides);
+            const e = sides * steps;
+            try eb.quad(u, u + base, v + base, v);
+            try eb.quad(u + e, v + e, v + base + e, u + base + e);
+        }
+        const elbow = eb.mesh();
+        for ([2][2]t.Transform{ .{ ident, across }, .{ rot, mulM(rot, across) } }) |pair_m| {
+            const d_ab = try runDepth(a, &.{ elbow, small }, pair_m[0], pair_m[1], false, 0.005);
+            const d_ba = try runDepth(a, &.{ elbow, small }, pair_m[0], pair_m[1], true, 0.005);
+            try std.testing.expect(d_ab >= 0.058 and d_ab <= 0.061);
+            try std.testing.expectApproxEqAbs(d_ab, d_ba, 1e-5);
+        }
+    }
+}

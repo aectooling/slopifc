@@ -1308,13 +1308,50 @@ noinline fn ray(s_in: Shape, p: V, c: *t.Control) !RayParity {
     return .{ .inside = st[0].count % 2 == 1, .exit = st[0].near, .grazed = true, .allowed_odd = false };
 }
 const CrossPair = struct { a: u32, b: u32 };
+const CrossCluster = struct {
+    sum: V = @splat(0),
+    weight: f64 = 0,
+    inline fn mean(self: CrossCluster) V {
+        return scale(self.sum, 1.0 / self.weight);
+    }
+};
 const CrossWitness = struct {
-    /// Length-weighted sum of confirmed crossing chord midpoints and bounding box
-    /// of all confirmed crossing segments for this specific `(a_comp, b_comp)` pair
-    /// (100% rotation-invariant and invariant to subdividing triangles along the chord).
+    const max_clusters: usize = 12;
+    /// Length-weighted sum of confirmed crossing chord midpoints, bounding box,
+    /// and up to 12 spatially separated crossing clusters for this specific
+    /// `(a_comp, b_comp)` pair (100% rotation-invariant and captures multi-waist
+    /// crossings independently instead of collapsing them into one aggregate box).
     sum: V = @splat(0),
     weight: f64 = 0,
     box: Box = .{},
+    clusters: [max_clusters]CrossCluster = @splat(.{}),
+    n_clusters: u8 = 0,
+    min_pair_sq: f64 = -1,
+    min_pair_i: u8 = 0,
+    min_pair_j: u8 = 0,
+
+    fn updateMinPair(self: *CrossWitness) void {
+        const n: usize = self.n_clusters;
+        var best_sq = t.inf;
+        var bi: u8 = 0;
+        var bj: u8 = 1;
+        for (0..n) |i| {
+            const ci = self.clusters[i].mean();
+            for (i + 1..n) |j| {
+                const diff = ci - self.clusters[j].mean();
+                const sq = dot(diff, diff);
+                if (sq < best_sq) {
+                    best_sq = sq;
+                    bi = @intCast(i);
+                    bj = @intCast(j);
+                }
+            }
+        }
+        self.min_pair_sq = best_sq;
+        self.min_pair_i = bi;
+        self.min_pair_j = bj;
+    }
+
     fn add(self: *CrossWitness, seg: [2]V) void {
         const m = scale(seg[0] + seg[1], 0.5);
         const d = seg[1] - seg[0];
@@ -1322,6 +1359,43 @@ const CrossWitness = struct {
         self.sum += scale(m, w);
         self.weight += w;
         self.box = self.box.join(Box.point(seg[0])).join(Box.point(seg[1]));
+
+        const n: usize = self.n_clusters;
+        const merge_eps_sq = (eps * 16) * (eps * 16);
+        var near_i: usize = 0;
+        var near_sq = t.inf;
+        for (0..n) |i| {
+            const diff = m - self.clusters[i].mean();
+            const sq = dot(diff, diff);
+            if (sq < near_sq) {
+                near_sq = sq;
+                near_i = i;
+            }
+        }
+        if (n < max_clusters) {
+            if (n > 0 and near_sq <= merge_eps_sq) {
+                self.clusters[near_i].sum += scale(m, w);
+                self.clusters[near_i].weight += w;
+            } else {
+                self.clusters[n] = .{ .sum = scale(m, w), .weight = w };
+                self.n_clusters += 1;
+                if (self.n_clusters == max_clusters) self.updateMinPair();
+            }
+            return;
+        }
+        if (self.min_pair_sq < 0) self.updateMinPair();
+        if (near_sq <= self.min_pair_sq) {
+            self.clusters[near_i].sum += scale(m, w);
+            self.clusters[near_i].weight += w;
+            if (near_i == self.min_pair_i or near_i == self.min_pair_j) self.updateMinPair();
+        } else {
+            const i: usize = self.min_pair_i;
+            const j: usize = self.min_pair_j;
+            self.clusters[i].sum += self.clusters[j].sum;
+            self.clusters[i].weight += self.clusters[j].weight;
+            self.clusters[j] = .{ .sum = scale(m, w), .weight = w };
+            self.updateMinPair();
+        }
     }
     fn mean(self: CrossWitness) ?V {
         return if (self.weight > 0) scale(self.sum, 1.0 / self.weight) else null;
@@ -3719,7 +3793,7 @@ const CachedSlice = struct {
 };
 
 const SliceCache = struct {
-    slots: [6]CachedSlice = @splat(.{}),
+    slots: [12]CachedSlice = @splat(.{}),
     used: usize = 0,
     next_evict: usize = 0,
     segs: std.ArrayList(SliceSeg2) = .empty,
@@ -3889,11 +3963,35 @@ noinline fn extendsOutsideActual3D(
     const step = coordStep(host_sec.orig);
     const outer_tol = @max(eps * 4, 64.0 * std.math.floatEps(f64) * @max(@reduce(.Max, @abs(host_sec.orig)), 1.0));
     const n_sec: usize = 32;
-    const n_bands: usize = 7; // 0..2 = low/mid/high slab, 3..6 = crossing planes
+    const max_cp: usize = 12;
+    const n_bands: usize = 3 + max_cp; // 0..2 = low/mid/high slab, 3..14 = distinct crossing planes
 
-    var cross_planes: [4]f64 = .{ 0.0, 0.0, 0.0, 0.0 };
+    var cross_planes: [max_cp]f64 = @splat(0.0);
     var n_cp: usize = 1;
     if (pair_witness.weight > 0) {
+        const tz_dedup = @max(step * 8.0, 0.004 * (host_sec.t_hi - host_sec.t_lo));
+        const addPlane = struct {
+            fn run(cand_in: f64, t_lo: f64, t_hi: f64, dedup: f64, planes: *[max_cp]f64, count: *usize) void {
+                const cand = @min(t_hi, @max(t_lo, cand_in));
+                for (planes[0..count.*]) |prev| {
+                    if (@abs(cand - prev) <= dedup) return;
+                }
+                if (count.* < max_cp) {
+                    planes[count.*] = cand;
+                    count.* += 1;
+                }
+            }
+        }.run;
+
+        // First add each spatially distinct crossing cluster (handles multi-waist sleeves
+        // whose waists sit at separated axial positions, e.g. z = ±0.57 m).
+        for (pair_witness.clusters[0..pair_witness.n_clusters]) |cl| {
+            if (cl.weight <= 0) continue;
+            const tz_c = dot(cl.mean() - host_sec.orig, host_sec.sweep);
+            addPlane(tz_c, host_sec.t_lo, host_sec.t_hi, tz_dedup, &cross_planes, &n_cp);
+        }
+
+        // Also include the aggregate witness box midpoint and ends as fallback planes.
         const sa: [3]f64 = host_sec.sweep;
         const po: [3]f64 = host_sec.orig;
         const blo: [3]f64 = pair_witness.box.lo;
@@ -3910,17 +4008,7 @@ noinline fn extendsOutsideActual3D(
         w_hi = @min(host_sec.t_hi, @max(host_sec.t_lo, w_hi));
         const w_mid = 0.5 * (w_lo + w_hi);
         for ([3]f64{ w_mid, w_lo, w_hi }) |cand| {
-            var dup = false;
-            for (cross_planes[0..n_cp]) |prev| {
-                if (@abs(cand - prev) <= step * 8.0) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup and n_cp < cross_planes.len) {
-                cross_planes[n_cp] = cand;
-                n_cp += 1;
-            }
+            addPlane(cand, host_sec.t_lo, host_sec.t_hi, tz_dedup, &cross_planes, &n_cp);
         }
     }
 
@@ -4206,10 +4294,12 @@ noinline fn extendsOutsideActual3D(
         }
     }
 
-    // 4. For tapered/narrowed hosts where the outer wall contracts away from `tz = 0`,
-    //    verify the extremal point in bands 0, 2, 4, 5, 6 directly against `host`'s cached
-    //    actual 3D slice at that band's `tz`.
-    for ([5]usize{ 0, 2, 4, 5, 6 }) |band| {
+    // 4. For tapered/narrowed hosts where the outer wall contracts away from `tz = 0`:
+    //    - Verify the extremal points in bands 0 and 2 directly against `host`'s cached slice.
+    //    - For every distinct off-center crossing plane (`cps[1..n_cp]`), all <= 32 buckets
+    //      in band `3 + ci` share the exact same `tz = cps[ci]`, so one cached slice checks
+    //      every angular sector (catching protrusions even when narrower than `host_sec` at `tz = 0`).
+    for ([2]usize{ 0, 2 }) |band| {
         if (band_top_d[band] >= 0 and @abs(band_top_tz[band]) > step) {
             if (try isOutsideHostActual(alloc, host_shell, host_comp_shape, host_comps, host_cid, host_box, host_sec, band_top_pt[band], band_top_tz[band], cap_inset, step, outer_tol, &cache, c)) {
                 return true;
@@ -4224,16 +4314,46 @@ noinline fn extendsOutsideActual3D(
             }
         }
     }
+    for (1..n_cp) |ci| {
+        if (@abs(cps[ci]) <= step * 8.0) continue;
+        const band = 3 + ci;
+        for (buckets[band]) |bk| {
+            if (!bk.valid) continue;
+            if (try isOutsideHostActual(alloc, host_shell, host_comp_shape, host_comps, host_cid, host_box, host_sec, bk.pt, bk.tz, cap_inset, step, outer_tol, &cache, c)) {
+                return true;
+            }
+        }
+    }
 
     // Allow exact superimposed identical outer pipes (every point lies on `host.outer`
     // and encloses `host.center2`), while excluding pipes strictly inside a sleeve.
     return !any_non_coincident and min_r >= host_sec.r_in_max - outer_tol;
 }
 
+/// Returns true iff `m` (already confirmed in air along `n_out`) is completely
+/// enclosed 360 degrees by `sh_comp` inside the local plane `span(n_out, e)`.
+fn enclosedInLocalPlane(sh_comp: Shape, m: V, n_out: V, e: V, ctrl: *t.Control) !bool {
+    const inv_s2: f64 = 0.7071067811865475;
+    const dirs = [6]V{
+        e,
+        -e,
+        scale(n_out + e, inv_s2),
+        scale(n_out - e, inv_s2),
+        scale(-n_out + e, inv_s2),
+        scale(-n_out - e, inv_s2),
+    };
+    for (dirs) |dir| {
+        const ex = try rayExit(sh_comp, m, dir, ctrl);
+        if (ex.grazed or !std.math.isFinite(ex.exit)) return false;
+    }
+    return true;
+}
+
 /// Classify whether closed-shell triangle `tr` of component `cid` lies on `cid`'s
 /// **outer** boundary (adjacent to exterior air) rather than an inner hollow-cavity
-/// wall. 100% rotation-invariant, handles tapered reducers (never escaping axially
-/// through open mouths), stepped external ribs/troughs, and end-caps.
+/// wall. Uses local-frame 360-degree enclosure around the triangle's outward normal
+/// so straight pipes, tapered reducers, stepped external ribs/troughs, end-caps,
+/// AND curved 90/180-degree elbows classify accurately under any rigid rotation.
 noinline fn isOuterTriangle(
     alloc: std.mem.Allocator,
     shell: Shape,
@@ -4260,42 +4380,108 @@ noinline fn isOuterTriangle(
             comp_id: u32,
             c_box: Box,
             h_sec: HollowSection,
+            face: Tri,
             q_air: V,
             n_out: V,
             st: f64,
             sl_cache: *SliceCache,
             ctrl: *t.Control,
         ) !bool {
+            // 1. Cast ray along outward face normal `+n_out`.
+            const ex_fwd = try rayExit(sh_comp, q_air, n_out, ctrl);
+            if (!ex_fwd.grazed and !std.math.isFinite(ex_fwd.exit)) {
+                // Escaped to infinity along `+n_out`. Usually exterior; guard only
+                // sloped tapered inner walls (e.g. short reducers where `+n_out`
+                // tilts axially and exits an open mouth) using the purely transverse
+                // projection confirmed by the cached 2D slice at `tz_q`.
+                const sw_dot = dot(n_out, h_sec.sweep);
+                if (@abs(sw_dot) > 0.02 and @abs(sw_dot) < 0.70) {
+                    const qq = q_air - h_sec.orig;
+                    const tz_q = dot(qq, h_sec.sweep);
+                    if (tz_q >= h_sec.t_lo - st and tz_q <= h_sec.t_hi + st) {
+                        const n_perp = n_out - scale(h_sec.sweep, sw_dot);
+                        const np_len2 = dot(n_perp, n_perp);
+                        if (np_len2 > 1e-12) {
+                            const d_t = scale(n_perp, 1.0 / @sqrt(np_len2));
+                            const ex_t = try rayExit(sh_comp, q_air, d_t, ctrl);
+                            if (!ex_t.grazed and std.math.isFinite(ex_t.exit) and ex_t.exit > st) {
+                                const m_t = q_air + scale(d_t, 0.5 * ex_t.exit);
+                                const pm = try ray(sh_comp, m_t, ctrl);
+                                if (!pm.inside and !pm.grazed) {
+                                    const e_t = unit(cross(h_sec.sweep, d_t));
+                                    if (dot(e_t, e_t) > 0.5 and try enclosedInLocalPlane(sh_comp, m_t, d_t, e_t, ctrl)) {
+                                        const cap_inset = @min(st * 4.0, 0.01 * (h_sec.t_hi - h_sec.t_lo));
+                                        const tz_in = @min(h_sec.t_hi - cap_inset, @max(h_sec.t_lo + cap_inset, tz_q));
+                                        const q_sl = q_air + scale(h_sec.sweep, tz_in - tz_q);
+                                        const fill_d = try evalSliceFillAtPoint(al, sh, sh_cp, comp_id, c_box, h_sec, q_sl, tz_in, sl_cache, ctrl);
+                                        if (fill_d > eps) return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+
+            // 2. `+n_out` hit component `cid` at finite distance `d_hit`: test whether
+            //    the midpoint `m` is enclosed 360 degrees in ANY local cross-section
+            //    plane `span(n_out, e)` perpendicular to the local pipe/elbow tangent.
+            if (!ex_fwd.grazed and std.math.isFinite(ex_fwd.exit) and ex_fwd.exit > st) {
+                const m = q_air + scale(n_out, 0.5 * ex_fwd.exit);
+                const pm = try ray(sh_comp, m, ctrl);
+                if (!pm.inside and !pm.grazed) {
+                    var cands: [15]V = undefined;
+                    var n_cands: usize = 0;
+                    const pushDir = struct {
+                        fn run(raw: V, normal_v: V, out: *[15]V, count: *usize) void {
+                            if (count.* >= out.len) return;
+                            const proj = raw - scale(normal_v, dot(raw, normal_v));
+                            const len2 = dot(proj, proj);
+                            if (len2 <= 1e-12) return;
+                            const u = scale(proj, 1.0 / @sqrt(len2));
+                            for (out[0..count.*]) |prev| {
+                                if (@abs(dot(u, prev)) > 1.0 - 1e-4) return;
+                            }
+                            out[count.*] = u;
+                            count.* += 1;
+                        }
+                    }.run;
+
+                    // Priority 1: component cross-section direction (exact for straight/tapered/non-convex ducts).
+                    pushDir(cross(n_out, h_sec.sweep), n_out, &cands, &n_cands);
+                    // Priority 2: triangle edge directions & their tangent perpendiculars (exact
+                    // 0-degree local cross-section plane on curved 90/180-deg elbows, even at open mouths!).
+                    inline for (0..3) |ei| {
+                        const ed = face[(ei + 1) % 3] - face[ei];
+                        pushDir(ed, n_out, &cands, &n_cands);
+                        pushDir(cross(n_out, ed), n_out, &cands, &n_cands);
+                    }
+                    // Priority 3: 8 evenly spaced local tangent directions (11.25-deg max error,
+                    // handles arbitrarily retriangulated curved elbows under any rigid rotation).
+                    const b1 = if (n_cands > 0) cands[0] else blk: {
+                        const na: [3]f64 = n_out;
+                        const ref_ax: V = if (@abs(na[0]) < 0.9) .{ 1, 0, 0 } else .{ 0, 1, 0 };
+                        break :blk unit(cross(n_out, ref_ax));
+                    };
+                    const b2 = unit(cross(n_out, b1));
+                    for (0..8) |k| {
+                        const ang = std.math.pi * @as(f64, @floatFromInt(k)) / 8.0;
+                        pushDir(scale(b1, @cos(ang)) + scale(b2, @sin(ang)), n_out, &cands, &n_cands);
+                    }
+
+                    for (cands[0..n_cands]) |e| {
+                        try ctrl.tick();
+                        if (try enclosedInLocalPlane(sh_comp, m, n_out, e, ctrl)) return false;
+                    }
+                    return true;
+                }
+            }
+
+            // 3. Rare grazing fallback: fall back to cached 2D slice classification.
             const qq = q_air - h_sec.orig;
             const tz_q = dot(qq, h_sec.sweep);
-            // Outside axial bounds (e.g. axial end-cap face) => guaranteed outer.
             if (tz_q < h_sec.t_lo - st or tz_q > h_sec.t_hi + st) return true;
-            // Purely transverse outward normal projection: stays at constant `tz_q`
-            // so tapered inner walls NEVER escape axially through open reducer mouths.
-            const n_perp = n_out - scale(h_sec.sweep, dot(n_out, h_sec.sweep));
-            const np_len2 = dot(n_perp, n_perp);
-            if (np_len2 > 1e-12) {
-                const d_t = scale(n_perp, 1.0 / @sqrt(np_len2));
-                const ex = try rayExit(sh_comp, q_air, d_t, ctrl);
-                if (!ex.grazed and !std.math.isFinite(ex.exit)) return true;
-            }
-            // Four purely transverse cardinal directions attached to `h_sec`'s frame:
-            // catches axial rib side walls, rib troughs, and concave exterior alcoves.
-            for ([4]V{ h_sec.u, -h_sec.u, h_sec.v, -h_sec.v }) |dir| {
-                const ex = try rayExit(sh_comp, q_air, dir, ctrl);
-                if (!ex.grazed and !std.math.isFinite(ex.exit)) return true;
-            }
-            // O(1) inscribed-circle fast-reject for inner-cavity walls at `tz = 0`.
-            const q2 = [2]f64{ dot(qq, h_sec.u), dot(qq, h_sec.v) };
-            if (@abs(tz_q) <= st * 8.0) {
-                const dx = q2[0] - h_sec.center2[0];
-                const dy = q2[1] - h_sec.center2[1];
-                if (h_sec.r_in_max > st and dx * dx + dy * dy < (h_sec.r_in_max - st) * (h_sec.r_in_max - st)) {
-                    return false;
-                }
-                return (try pointInLoop2DBudget(q2, h_sec.outer, ctrl)) == .outside;
-            }
-            // Exact 2D cached-slice fallback for deep re-entrant pockets / subdivided inner walls.
             const cap_inset = @min(st * 4.0, 0.01 * (h_sec.t_hi - h_sec.t_lo));
             const tz_in = @min(h_sec.t_hi - cap_inset, @max(h_sec.t_lo + cap_inset, tz_q));
             const q_sl = q_air + scale(h_sec.sweep, tz_in - tz_q);
@@ -4317,20 +4503,20 @@ noinline fn isOuterTriangle(
             const r_neg = try ray(shell_comp, c_neg, c);
             if (r_pos.grazed or r_neg.grazed) continue;
             if (!r_pos.inside and r_neg.inside) {
-                return classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, c_pos, n, pstep, cache, c);
+                return classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, tr, c_pos, n, pstep, cache, c);
             }
             if (!r_neg.inside and r_pos.inside) {
-                return classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, c_neg, -n, pstep, cache, c);
+                return classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, tr, c_neg, -n, pstep, cache, c);
             }
             if (r_pos.inside and r_neg.inside) return false;
             // Both sides air (e.g. wall thinner than pstep): outer if either side is exterior.
-            if (try classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, c_pos, n, pstep, cache, c)) return true;
-            return classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, c_neg, -n, pstep, cache, c);
+            if (try classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, tr, c_pos, n, pstep, cache, c)) return true;
+            return classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, tr, c_neg, -n, pstep, cache, c);
         }
     }
-    // Grazing fallback: check both sides directly via slice/transverse classification.
-    if (try classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, cent + scale(n, pstep * 2.0), n, pstep, cache, c)) return true;
-    return classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, cent - scale(n, pstep * 2.0), -n, pstep, cache, c);
+    // Grazing fallback: check both sides directly.
+    if (try classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, tr, cent + scale(n, pstep * 2.0), n, pstep, cache, c)) return true;
+    return classifyAirPoint(alloc, shell, shell_comp, shell_comps, cid, comp_world_box, sec, tr, cent - scale(n, pstep * 2.0), -n, pstep, cache, c);
 }
 
 /// Exact, 100% rotation-invariant 3D BVH sphere query computing
@@ -4722,8 +4908,9 @@ noinline fn measureHollowVsHollow(
     const char_len = @max(axis_gap, @min(comp_cap, @max(@sqrt(sec_a.outer_area), @sqrt(sec_b.outer_area))));
     const init_step = @min(comp_cap, @max(1e-4, 0.25 * char_len));
 
-    var best_val: f64 = -t.inf;
-    var best_p = ref;
+    const Cand = struct { val: f64, p: V };
+    var cands: [10]Cand = undefined;
+    var n_cands: usize = 0;
 
     for (run_seeds[0..n_run]) |seed| {
         var cur_p = seed;
@@ -4787,21 +4974,50 @@ noinline fn measureHollowVsHollow(
             gstep *= 0.88;
         }
 
-        if (loc_best_val > best_val) {
-            best_val = loc_best_val;
-            best_p = loc_best_p;
+        if (2.0 * loc_best_val > current_best + eps) {
+            var dup = false;
+            for (cands[0..n_cands]) |*prev| {
+                const diff = loc_best_p - prev.p;
+                if (dot(diff, diff) <= 1e-10) {
+                    if (loc_best_val > prev.val) {
+                        prev.val = loc_best_val;
+                        prev.p = loc_best_p;
+                    }
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup and n_cands < cands.len) {
+                cands[n_cands] = .{ .val = loc_best_val, .p = loc_best_p };
+                n_cands += 1;
+            }
         }
     }
 
-    if (2.0 * best_val <= current_best + eps) return 0;
+    if (n_cands == 0) return 0;
 
-    // Verify `best_p` against both actual 3D meshes before promoting depth.
-    const r_cand = @min(best_val, 0.5 * comp_cap);
-    const r_a = try verifyHollowWitness(alloc, a, a_comps, cid_a, ca, sec_a, best_p, r_cand, c);
-    if (2.0 * r_a <= current_best + eps) return 0;
-    const r_b = try verifyHollowWitness(alloc, b, b_comps, cid_b, cb, sec_b, best_p, @min(r_cand, r_a), c);
-    const verified_depth = @min(2.0 * @min(r_a, r_b), comp_cap);
-    return if (verified_depth > current_best + eps) verified_depth else 0;
+    // Sort competing 2D candidates by descending provisional depth so a distant
+    // tie-broken ridge point that fails 3D verification never discards a valid local witness.
+    for (1..n_cands) |i| {
+        const key = cands[i];
+        var j = i;
+        while (j > 0 and cands[j - 1].val < key.val) : (j -= 1) {
+            cands[j] = cands[j - 1];
+        }
+        cands[j] = key;
+    }
+
+    var verified_best = current_best;
+    for (cands[0..n_cands]) |cand| {
+        if (2.0 * cand.val <= verified_best + eps) break;
+        const r_cand = @min(cand.val, 0.5 * comp_cap);
+        const r_a = try verifyHollowWitness(alloc, a, a_comps, cid_a, ca, sec_a, cand.p, r_cand, c);
+        if (2.0 * r_a <= verified_best + eps) continue;
+        const r_b = try verifyHollowWitness(alloc, b, b_comps, cid_b, cb, sec_b, cand.p, @min(r_cand, r_a), c);
+        const d = @min(2.0 * @min(r_a, r_b), comp_cap);
+        if (d > verified_best + eps) verified_best = d;
+    }
+    return if (verified_best > current_best + eps) verified_best else 0;
 }
 
 /// Split triangle `tr` by a 3D plane `(plane_pt, plane_n)` into 1..3 child
@@ -6430,4 +6646,103 @@ test "canReachDepth does not clip straddling triangle at large plane offset" {
     const d: f64 = @floatCast(@min(exactPointTriDist128(pt, face), exactPointTriDist128(pt, f2)));
     try std.testing.expect(d >= r);
     try std.testing.expect(canReachDepth(tr, &cons, r));
+}
+
+test "90-degree hollow elbow outer classification ignores all cavity triangles and preserves exact outer distance (#300)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ident = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+    const rot = t.Transform{ .cols = .{ .{ 0.8, -0.6, 0 }, .{ 0.48, 0.64, -0.6 }, .{ 0.36, 0.48, 0.8 } }, .offset = @splat(0) };
+
+    const sides: u32 = 32;
+    const steps: u32 = 16;
+    const base: u32 = sides * (steps + 1);
+    const theta = std.math.pi / 4.0;
+    var verts: std.ArrayList(f32) = .empty;
+    var idxs: std.ArrayList(u32) = .empty;
+    var bnd = Box{};
+    for ([_]f64{ 0.1, 0.095 }) |r| {
+        for (0..steps + 1) |k| {
+            const ang = theta * (@as(f64, @floatFromInt(k)) / 8.0 - 1.0);
+            for (0..sides) |i| {
+                const phi = 2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(sides));
+                const rad = 0.5 - r * @cos(phi);
+                const pt: [3]f32 = .{
+                    @floatCast(0.5 - rad * @cos(ang)),
+                    @floatCast(r * @sin(phi)),
+                    @floatCast(rad * @sin(ang)),
+                };
+                try verts.appendSlice(a, &pt);
+                bnd = bnd.join(Box.point(.{ pt[0], pt[1], pt[2] }));
+            }
+        }
+    }
+    const pushQuad = struct {
+        fn run(al: std.mem.Allocator, list: *std.ArrayList(u32), v0: u32, v1: u32, v2: u32, v3: u32) !void {
+            try list.appendSlice(al, &.{ v0, v1, v2, v0, v2, v3 });
+        }
+    }.run;
+    for (0..steps) |k| {
+        for (0..sides) |i| {
+            const u: u32 = @intCast(k * sides + i);
+            const v: u32 = @intCast(k * sides + (i + 1) % sides);
+            try pushQuad(a, &idxs, u, v, v + sides, u + sides);
+            try pushQuad(a, &idxs, u + base, u + base + sides, v + base + sides, v + base);
+        }
+    }
+    for (0..sides) |i| {
+        const u: u32 = @intCast(i);
+        const v: u32 = @intCast((i + 1) % sides);
+        const e = sides * steps;
+        try pushQuad(a, &idxs, u, u + base, v + base, v);
+        try pushQuad(a, &idxs, u + e, v + e, v + base + e, u + base + e);
+    }
+    const m = t.Mesh{ .vertices = verts.items, .indices = idxs.items, .stride = 3, .bounds = bnd };
+    const tri_count = m.indices.len / 3;
+    const boxes = try a.alloc(Box, tri_count);
+    for (boxes, 0..) |*b, i| b.* = Box.triangle(m.triangle(@intCast(i)));
+
+    var ctrl = t.Control{ .req = .{} };
+    const cp = try buildComponents(a, a, m, &ctrl);
+    const tree = try Tree.build(a, boxes, &ctrl);
+
+    for ([2]t.Transform{ ident, rot }) |xf| {
+        var sh = Shape{ .mesh = m, .m = xf, .tree = tree, .comps = cp, .ray_dirs = shapeRayDirs(xf, cp.ray_basis), .ray_dirs_ready = true };
+        sh.bindRayTree();
+        const comp = cp.items[0];
+        const wb = xf.bounds(comp.bounds);
+        const fr = try computeComponentFrame(sh, cp, 0, comp, &ctrl);
+        const sec = (try extractHollowSection(a, sh, cp, 0, comp, fr, xf.apply(.{ 0, 0, 0.00123 }), &ctrl)).?;
+        defer sec.deinit(a);
+        var cache = SliceCache{};
+        defer cache.deinit(a);
+        var sc = sh;
+        sc.only_comp = 0;
+        sc.only_comp_box = wb;
+
+        // Every one of the 2,176 triangles (1,024 outer, 1,024 inner, 128 end-cap) must classify cleanly.
+        for (0..tri_count) |ti| {
+            const cls: usize = if (ti >= tri_count - 4 * sides) 2 else (ti % 4) / 2;
+            const outer = try isOuterTriangle(a, sh, sc, cp, 0, wb, sec, sh.tri(@intCast(ti)), &cache, &ctrl);
+            try std.testing.expectEqual(cls != 1, outer);
+        }
+
+        // Verify exact 3D outer-surface distance (~5.972 mm, NOT 1.000 mm) and 4 mm witness ball
+        // at a point 1 mm inside an inner-wall triangle near the angled mid-bend.
+        const sample_inner_ti: u32 = 8 * sides * 4 + 2; // middle ring, inner-wall triangle
+        const f = sh.tri(sample_inner_ti);
+        const pc = scale(f[0] + f[1] + f[2], 1.0 / 3.0) + scale(normal(f), 0.001);
+        var expected_outer = t.inf;
+        for (0..tri_count) |oi| {
+            if (oi < tri_count - 4 * sides and oi % 4 >= 2) continue;
+            const vec = closestPoint(pc, sh.tri(@intCast(oi))) - pc;
+            expected_outer = @min(expected_outer, @sqrt(dot(vec, vec)));
+        }
+        const got_outer = try outerSurfaceDistance3D(a, sh, sc, cp, 0, wb, sec, pc, 0.01, &cache, &ctrl);
+        try std.testing.expect(expected_outer > 0.0055);
+        try std.testing.expectApproxEqAbs(expected_outer, got_outer, 1e-7);
+        const verified_r = try verifyHollowWitness(a, sh, cp, 0, comp, sec, pc, 0.004, &ctrl);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.004), verified_r, 1e-7);
+    }
 }
