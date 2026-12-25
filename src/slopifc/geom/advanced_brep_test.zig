@@ -1449,3 +1449,206 @@ test "entirely collapsed B-spline edge on a far thin box is rejected as Malforme
         );
     }
 }
+
+test "curved IfcAdvancedFace in IfcShellBasedSurfaceModel and IfcFaceBasedSurfaceModel preserves dome curvature and rejects unsupported surfaces (#293)" {
+    const mapping = @import("mapping.zig");
+    const diag = @import("diagnostics.zig");
+    for ([_]f64{ 0.0, 1.0 }) |bow| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w = Writer{ .a = a };
+        // Declare metre units so surface model default curve quality resolves to 0.5 mm.
+        const si = try w.put("IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.)", .{});
+        const unit_assign = try w.put("IFCUNITASSIGNMENT((#{d}))", .{si});
+        _ = try w.put("IFCPROJECT('0000000000000000000293',$,'P',$,$,$,$,$,#{d})", .{unit_assign});
+
+        var net: [4][4]u64 = undefined;
+        var net_pts: [4][4]V = undefined;
+        for (0..4) |i| {
+            for (0..4) |j| {
+                const z: f64 = if ((i == 1 or i == 2) and (j == 1 or j == 2)) 40.0 / 9.0 else 0.0;
+                const y: f64 = 10.0 * @as(f64, @floatFromInt(j)) / 3.0 - (if (j == 0 and (i == 1 or i == 2)) bow else 0.0);
+                net_pts[i][j] = .{ 10.0 * @as(f64, @floatFromInt(i)) / 3.0, y, z };
+                net[i][j] = try w.point(net_pts[i][j]);
+            }
+        }
+        const corners = [4]u64{ net[0][0], net[3][0], net[3][3], net[0][3] };
+        const corner_pts = [4]V{ net_pts[0][0], net_pts[3][0], net_pts[3][3], net_pts[0][3] };
+        var verts: [4]u64 = undefined;
+        for (corners, &verts) |pt, *v| v.* = try w.put("IFCVERTEXPOINT(#{d})", .{pt});
+        const front_pts = [4]u64{ net[0][0], net[1][0], net[2][0], net[3][0] };
+        const front = try w.put("IFCBSPLINECURVEWITHKNOTS(3,{s},.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", .{try w.refs(&front_pts)});
+        const edges = [4]i64{
+            try w.edge(verts[0], verts[1], front, true),
+            try w.straight(verts[1], verts[2], corner_pts[1], corner_pts[2]),
+            try w.straight(verts[2], verts[3], corner_pts[2], corner_pts[3]),
+            try w.straight(verts[3], verts[0], corner_pts[3], corner_pts[0]),
+        };
+        var row_strs: [4][]const u8 = undefined;
+        for (0..4) |i| row_strs[i] = try w.refs(&net[i]);
+        const dome_surf = try w.put(
+            "IFCBSPLINESURFACEWITHKNOTS(3,3,({s},{s},{s},{s}),.UNSPECIFIED.,.F.,.F.,.F.,(4,4),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+            .{ row_strs[0], row_strs[1], row_strs[2], row_strs[3] },
+        );
+        const dome_face = try w.face(dome_surf, true, &.{&edges});
+        const rev_edges = [4]i64{ -edges[3], -edges[2], -edges[1], -edges[0] };
+        const base_face = try w.face(try w.plane(.{ 0, 0, -1 }, .{ 1, 0, 0 }, @splat(0)), false, &.{&rev_edges});
+
+        const open_shell = try w.put("IFCOPENSHELL((#{d}))", .{dome_face});
+        const sbsm = try w.put("IFCSHELLBASEDSURFACEMODEL((#{d}))", .{open_shell});
+        const cfs = try w.put("IFCCONNECTEDFACESET((#{d}))", .{dome_face});
+        const fbsm = try w.put("IFCFACEBASEDSURFACEMODEL((#{d}))", .{cfs});
+        const planar_shell = try w.put("IFCOPENSHELL((#{d}))", .{base_face});
+        const planar_sbsm = try w.put("IFCSHELLBASEDSURFACEMODEL((#{d}))", .{planar_shell});
+
+        // Unsupported curved surface (IfcRectangularTrimmedSurface) must fail closed with UnsupportedEntity.
+        const unsup_surf = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},0.,0.,1.,1.,.T.,.T.)", .{dome_surf});
+        const unsup_face = try w.face(unsup_surf, true, &.{&edges});
+        const unsup_shell = try w.put("IFCOPENSHELL((#{d}))", .{unsup_face});
+        const unsup_sbsm = try w.put("IFCSHELLBASEDSURFACEMODEL((#{d}))", .{unsup_shell});
+
+        var file = try w.parse();
+        defer file.deinit();
+
+        for ([_]u64{ sbsm, fbsm }) |model_id| {
+            var issues: diag.Issues = .{};
+            const faceted = (try mapping.collectFacetedReported(&file, a, file.byId(model_id).?, .identity(), &issues)).?;
+            try testing.expect(!issues.incomplete());
+            try testing.expect(faceted.tris.len > 1000);
+            var z_max: f64 = -std.math.inf(f64);
+            var y_min: f64 = std.math.inf(f64);
+            for (faceted.verts) |p| {
+                z_max = @max(z_max, p[2]);
+                y_min = @min(y_min, p[1]);
+            }
+            try testing.expectApproxEqAbs(@as(f64, 2.5), z_max, 0.01);
+            try testing.expectApproxEqAbs(if (bow > 0) @as(f64, -0.75) else @as(f64, 0.0), y_min, 0.01);
+        }
+
+        // Planar IfcAdvancedFace with straight or curved B-spline trim in a surface model.
+        {
+            var issues: diag.Issues = .{};
+            const faceted = (try mapping.collectFacetedReported(&file, a, file.byId(planar_sbsm).?, .identity(), &issues)).?;
+            try testing.expect(!issues.incomplete());
+            var z_max: f64 = -std.math.inf(f64);
+            var y_min: f64 = std.math.inf(f64);
+            for (faceted.verts) |p| {
+                z_max = @max(z_max, @abs(p[2]));
+                y_min = @min(y_min, p[1]);
+            }
+            try testing.expect(z_max <= 1e-9);
+            try testing.expectApproxEqAbs(if (bow > 0) @as(f64, -0.75) else @as(f64, 0.0), y_min, 0.01);
+            if (bow > 0) try testing.expect(faceted.tris.len > 10);
+        }
+
+        // Unsupported curved surface must never flatten to a 2-triangle polygon.
+        {
+            var issues: diag.Issues = .{};
+            try testing.expectError(
+                error.UnsupportedEntity,
+                mapping.collectFacetedReported(&file, a, file.byId(unsup_sbsm).?, .identity(), &issues),
+            );
+            try testing.expect(issues.has(.unsupported_item));
+        }
+    }
+}
+
+test "closed ruled 3x1 B-spline face matches 6-face volume and scales linearly (#313)" {
+    const buildLeaningOval = struct {
+        fn build(w: *Writer, one_face: bool) !u64 {
+            const size: f64 = 12.0;
+            var net: [6][2]f64 = undefined;
+            for (0..6) |i| {
+                const ang = pi * @as(f64, @floatFromInt(i)) / 3.0;
+                net[i] = .{ (size / 2.0) * @cos(ang), 0.3 * size * @sin(ang) };
+            }
+            const parts = [3][4]f64{
+                .{ 1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0, 0.0 },
+                .{ 0.0, 2.0 / 3.0, 1.0 / 3.0, 0.0 },
+                .{ 0.0, 1.0 / 3.0, 2.0 / 3.0, 0.0 },
+            };
+            var rows_pts: [2][19]V = undefined;
+            var rows_ids: [2][19]u64 = undefined;
+            for ([_][2]f64{ .{ -4.0, 0.0 }, .{ 4.0, 16.0 } }, 0..) |lz, r| {
+                for (0..6) |i| {
+                    for (parts, 0..) |row, p_idx| {
+                        var xy = [2]f64{ 0, 0 };
+                        for (row, 0..) |weight, k| {
+                            xy[0] += weight * net[(i + k) % 6][0];
+                            xy[1] += weight * net[(i + k) % 6][1];
+                        }
+                        const idx = i * 3 + p_idx;
+                        rows_pts[r][idx] = .{ xy[0] + lz[0], xy[1], lz[1] };
+                        rows_ids[r][idx] = try w.point(rows_pts[r][idx]);
+                    }
+                }
+                rows_pts[r][18] = rows_pts[r][0];
+                rows_ids[r][18] = rows_ids[r][0];
+            }
+            const step: usize = if (one_face) 18 else 3;
+            const count: usize = if (one_face) 1 else 6;
+            var ends: [2][6]u64 = undefined;
+            for (0..2) |r| for (0..count) |i| {
+                ends[r][i] = try w.put("IFCVERTEXPOINT(#{d})", .{rows_ids[r][i * step]});
+            };
+            var rings: [2][6]i64 = undefined;
+            for (0..2) |r| for (0..count) |i| {
+                const seg = rows_ids[r][i * step .. (i + 1) * step + 1];
+                const curve = if (one_face)
+                    try w.put("IFCBSPLINECURVEWITHKNOTS(3,{s},.UNSPECIFIED.,.T.,.F.,(4,3,3,3,3,3,4),(0.,1.,2.,3.,4.,5.,6.),.UNSPECIFIED.)", .{try w.refs(seg)})
+                else
+                    try w.put("IFCBSPLINECURVEWITHKNOTS(3,{s},.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", .{try w.refs(seg)});
+                rings[r][i] = try w.edge(ends[r][i], ends[r][(i + 1) % count], curve, true);
+            };
+            var up_edges: [6]i64 = undefined;
+            for (0..count) |i| {
+                const pl = try w.put("IFCPOLYLINE((#{d},#{d}))", .{ rows_ids[0][i * step], rows_ids[1][i * step] });
+                up_edges[i] = try w.edge(ends[0][i], ends[1][i], pl, true);
+            }
+            var faces: std.ArrayListUnmanaged(u64) = .empty;
+            for (0..count) |i| {
+                var net_buf: std.ArrayListUnmanaged(u8) = .empty;
+                for (0..step + 1) |k| {
+                    if (k != 0) try net_buf.append(w.a, ',');
+                    const pair = [2]u64{ rows_ids[0][i * step + k], rows_ids[1][i * step + k] };
+                    try net_buf.appendSlice(w.a, try w.refs(&pair));
+                }
+                const surf = if (one_face)
+                    try w.put("IFCBSPLINESURFACEWITHKNOTS(3,1,({s}),.UNSPECIFIED.,.T.,.F.,.F.,(4,3,3,3,3,3,4),(2,2),(0.,1.,2.,3.,4.,5.,6.),(0.,1.),.UNSPECIFIED.)", .{net_buf.items})
+                else
+                    try w.put("IFCBSPLINESURFACEWITHKNOTS(3,1,({s}),.UNSPECIFIED.,.F.,.F.,.F.,(4,4),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)", .{net_buf.items});
+                const loop = [4]i64{ rings[0][i], up_edges[(i + 1) % count], -rings[1][i], -up_edges[i] };
+                try faces.append(w.a, try w.face(surf, true, &.{&loop}));
+            }
+            var bot_loop: [6]i64 = undefined;
+            var top_loop: [6]i64 = undefined;
+            for (0..count) |i| {
+                bot_loop[i] = -rings[0][count - 1 - i];
+                top_loop[i] = rings[1][i];
+            }
+            try faces.append(w.a, try w.face(try w.plane(up, ahead, .{ 0, 0, 0 }), false, &.{bot_loop[0..count]}));
+            try faces.append(w.a, try w.face(try w.plane(up, ahead, .{ 0, 0, 16 }), true, &.{top_loop[0..count]}));
+            return w.brep(faces.items);
+        }
+    }.build;
+
+    const quality = Quality{ .chord_error = 5e-4, .max_angle = 0.35, .max_segments = 4096 };
+    var one_tris: usize = 0;
+    var six_tris: usize = 0;
+    for ([_]bool{ true, false }) |one_face| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w = Writer{ .a = a };
+        const id = try buildLeaningOval(&w, one_face);
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        const solid = (try brep.collect(&file, a, file.byId(id).?, .identity(), quality, &work)).?;
+        try closed_mesh.expect(a, solid, 750.7, .{ -9.0, -3.0, 0 }, .{ 9.0, 3.0, 16 }, 0.5);
+        if (one_face) one_tris = solid.tris.len else six_tris = solid.tris.len;
+    }
+    try testing.expectEqual(six_tris, one_tris);
+    try testing.expect(one_tris >= 1500);
+}

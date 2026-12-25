@@ -1282,3 +1282,177 @@ test "scaled mapped cable builds cleanly under legacy sampling (#277)" {
         }
     }
 }
+
+test "IfcPolygonalFaceSet reuses scratch per face, fits tight scratch budget, and preserves voids and colour maps (#308)" {
+    const mapping = @import("mapping.zig");
+    const prepared = @import("prepared_geometry.zig");
+    const prep_flags = flags | prepared.prepare_flag_coordinate_to_origin | prepared.prepare_flag_include_bounds | prepared.prepare_flag_include_normals;
+
+    // 1) Large 100x100 grid (20,000 triangle faces, 10,201 shared points) inside a tight
+    //    4 MiB scratch arena (old unindexed path duplicated 60,000 vertices + weld table).
+    {
+        const side: usize = 100;
+        const n = side + 1;
+        var buf: std.Io.Writer.Allocating = .init(a);
+        defer buf.deinit();
+        const w = &buf.writer;
+        try w.writeAll("ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;DATA;\n");
+        try w.writeAll("#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCAXIS2PLACEMENT3D(#1,$,$);#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);\n");
+        try w.writeAll(metres ++ "\n#20=IFCCARTESIANPOINTLIST3D((");
+        for (0..n) |i| for (0..n) |j| {
+            if (i != 0 or j != 0) try w.writeByte(',');
+            const x = @as(f64, @floatFromInt(i)) / 10.0;
+            const y = @as(f64, @floatFromInt(j)) / 10.0;
+            try w.print("({d:.4},{d:.4},{d:.4})", .{ x, y, @sin(x) });
+        };
+        try w.writeAll("));\n");
+        var next_id: usize = 30;
+        const first_face = next_id;
+        for (0..side) |i| for (0..side) |j| {
+            const p0 = i * n + j + 1;
+            const p1 = p0 + n;
+            const p2 = p1 + 1;
+            const p3 = p0 + 1;
+            try w.print("#{d}=IFCINDEXEDPOLYGONALFACE(({d},{d},{d}));\n", .{ next_id, p0, p1, p2 });
+            next_id += 1;
+            try w.print("#{d}=IFCINDEXEDPOLYGONALFACE(({d},{d},{d}));\n", .{ next_id, p0, p2, p3 });
+            next_id += 1;
+        };
+        const face_count = next_id - first_face;
+        const pfs_id = next_id;
+        try w.print("#{d}=IFCPOLYGONALFACESET(#20,.F.,(", .{pfs_id});
+        for (0..face_count) |k| {
+            if (k != 0) try w.writeByte(',');
+            try w.print("#{d}", .{first_face + k});
+        }
+        try w.writeAll("),$);\nENDSEC;END-ISO-10303-21;\n");
+
+        var file = try parser.parseBytes(a, buf.written(), "pfs308.ifc");
+        defer file.deinit();
+
+        // Measure peak scratch bytes used by collectFacetedWithReplay in an ArenaAllocator.
+        const TrackingAllocator = struct {
+            child: std.mem.Allocator,
+            total_allocated: usize = 0,
+            limit: usize,
+
+            fn allocator(self: *@This()) std.mem.Allocator {
+                return .{
+                    .ptr = self,
+                    .vtable = &.{
+                        .alloc = allocFn,
+                        .resize = resizeFn,
+                        .remap = remapFn,
+                        .free = freeFn,
+                    },
+                };
+            }
+            fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (self.total_allocated + len > self.limit) return null;
+                const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+                self.total_allocated += len;
+                return ptr;
+            }
+            fn resizeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (new_len > mem.len and self.total_allocated + (new_len - mem.len) > self.limit) return false;
+                if (!self.child.rawResize(mem, alignment, new_len, ret_addr)) return false;
+                if (new_len > mem.len) self.total_allocated += new_len - mem.len;
+                return true;
+            }
+            fn remapFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (new_len > mem.len and self.total_allocated + (new_len - mem.len) > self.limit) return null;
+                const ptr = self.child.rawRemap(mem, alignment, new_len, ret_addr) orelse return null;
+                if (new_len > mem.len) self.total_allocated += new_len - mem.len;
+                return ptr;
+            }
+            fn freeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.child.rawFree(mem, alignment, ret_addr);
+            }
+        };
+
+        var tracker = TrackingAllocator{ .child = a, .limit = 3 * 1024 * 1024 };
+        var arena = std.heap.ArenaAllocator.init(tracker.allocator());
+        defer arena.deinit();
+        const faceted = (try mapping.collectFacetedWithReplay(&file, arena.allocator(), file.byId(pfs_id).?, .identity(), null, false, null)).?;
+        try std.testing.expectEqual(@as(usize, n * n), faceted.verts.len);
+        try std.testing.expectEqual(@as(usize, 2 * side * side), faceted.tris.len);
+        try std.testing.expect(faceted.verts_are_welded);
+        try std.testing.expect(tracker.total_allocated < 3 * 1024 * 1024);
+    }
+
+    // 2) Voided polygonal faces + IfcIndexedColourMap still track per-face colour and preserve holes.
+    {
+        const src = step.document("IFC4", &.{
+            metres,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCLOCALPLACEMENT($,#2);",
+            "#20=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(4.,0.,0.),(4.,3.,0.),(0.,3.,0.),(1.,1.,0.),(3.,1.,0.),(3.,2.,0.),(1.,2.,0.),(5.,0.,0.),(7.,0.,0.),(7.,2.,0.),(5.,2.,0.)));",
+            "#21=IFCINDEXEDPOLYGONALFACEWITHVOIDS((1,2,3,4),((5,6,7,8)));",
+            "#22=IFCINDEXEDPOLYGONALFACE((9,10,11,12));",
+            "#23=IFCPOLYGONALFACESET(#20,.F.,(#21,#22),$);",
+            "#24=IFCCOLOURRGBLIST(((0.9,0.1,0.1),(0.1,0.9,0.1)));",
+            "#25=IFCINDEXEDCOLOURMAP(#23,$,#24,(1,2));",
+            "#26=IFCSHAPEREPRESENTATION(#3,'Body','Tessellation',(#23));",
+            "#27=IFCPRODUCTDEFINITIONSHAPE($,$,(#26));",
+            "#28=IFCCOVERING('0000000000000000000308',$,'voids-colour',$,$,#4,#27,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "pfs308-void-colour.ifc");
+        defer file.deinit();
+        var report: diag.Report = .{ .mode = .strict };
+        var res = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &report, null);
+        defer res.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), report.observed_count);
+        try std.testing.expectEqual(@as(usize, 2), res.render.instance_count);
+        try std.testing.expectEqual(@as(usize, 2), res.render.material_count);
+        var red_tris: u32 = 0;
+        var green_tris: u32 = 0;
+        for (0..res.render.instance_count) |i| {
+            const g = res.render_storage.instance_geometry_indices[i];
+            const m = res.render_storage.instance_material_indices[i];
+            const tris = res.render_storage.geometry_index_counts[g] / 3;
+            if (res.render_storage.material_rgba[4 * m] > 0.5) red_tris = tris else green_tris = tris;
+        }
+        try std.testing.expectEqual(@as(u32, 8), red_tris);
+        try std.testing.expectEqual(@as(u32, 2), green_tris);
+    }
+
+    // 3) Repeated voided polygonal faces reuse per-face scratch instead of retaining
+    //    per-face projection/bridging allocations in the product scratch arena.
+    {
+        const count: usize = 400;
+        var buf: std.Io.Writer.Allocating = .init(a);
+        defer buf.deinit();
+        const w = &buf.writer;
+        try w.writeAll("ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;DATA;\n");
+        try w.writeAll("#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCAXIS2PLACEMENT3D(#1,$,$);#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);\n");
+        try w.writeAll(metres ++ "\n#20=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(4.,0.,0.),(4.,3.,0.),(0.,3.,0.),(1.,1.,0.),(3.,1.,0.),(3.,2.,0.),(1.,2.,0.)));\n");
+        for (0..count) |k| {
+            try w.print("#{d}=IFCINDEXEDPOLYGONALFACEWITHVOIDS((1,2,3,4),((5,6,7,8)));\n", .{30 + k});
+        }
+        const pfs_id = 30 + count;
+        try w.print("#{d}=IFCPOLYGONALFACESET(#20,.F.,(", .{pfs_id});
+        for (0..count) |k| {
+            if (k != 0) try w.writeByte(',');
+            try w.print("#{d}", .{30 + k});
+        }
+        try w.writeAll("),$);\nENDSEC;END-ISO-10303-21;\n");
+
+        var file = try parser.parseBytes(a, buf.written(), "pfs308-void-reuse.ifc");
+        defer file.deinit();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const faceted = (try mapping.collectFacetedWithReplay(&file, arena.allocator(), file.byId(pfs_id).?, .identity(), null, false, null)).?;
+        try std.testing.expectEqual(@as(usize, 8), faceted.verts.len);
+        try std.testing.expectEqual(@as(usize, count * 8), faceted.tris.len);
+        try std.testing.expect(faceted.verts_are_welded);
+        // 400 voided faces share 8 welded vertices and reuse a single per-face scratch arena:
+        // total retained arena memory stays well under 512 KiB.
+        try std.testing.expect(arena.queryCapacity() < 512 * 1024);
+    }
+}

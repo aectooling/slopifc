@@ -64,6 +64,8 @@ pub const Context = struct {
     planar_precision: f64 = 0,
     /// A display repair: accept trims that only approximate their surface.
     approximate: bool = false,
+    /// Accept IfcFaceSurface alongside IfcAdvancedFace and allow open/shared edges.
+    surface_model: bool = false,
     corrections: ?*const Corrections = null,
     verts: std.ArrayListUnmanaged(V) = .empty,
     tris: std.ArrayListUnmanaged([3]u32) = .empty,
@@ -121,7 +123,7 @@ pub const Context = struct {
     fn edge(ctx: *Context, id: u64) Error!Edge {
         const slot = try ctx.edges.getOrPut(ctx.alloc, id);
         if (slot.found_existing) {
-            if (slot.value_ptr.paired) return malformed;
+            if (!ctx.surface_model and slot.value_ptr.paired) return malformed;
             slot.value_ptr.paired = true;
             return slot.value_ptr.*;
         }
@@ -396,7 +398,7 @@ pub const Context = struct {
     }
 
     fn face(ctx: *Context, f: Entity) Error!void {
-        if (!f.isType("IFCADVANCEDFACE")) return error.UnsupportedEntity;
+        if (!f.isType("IFCADVANCEDFACE") and !(ctx.surface_model and f.isType("IFCFACESURFACE"))) return error.UnsupportedEntity;
         const bounds = f.listAt(0) orelse return malformed;
         if (bounds.len == 0) return malformed;
         if (bounds.len > max_samples) return error.GeometryTooLarge;
@@ -692,6 +694,91 @@ fn collectShells(ctx: *Context, item: Entity, faces: []const entity.Argument, op
     try checkSides(ctx, open);
 }
 
+/// Tessellate `IfcAdvancedFace` / `IfcFaceSurface` faces collected from an
+/// `IfcShellBasedSurfaceModel` or `IfcFaceBasedSurfaceModel`. Shared edges
+/// reuse exact samples; unsupported surfaces or curves fail with
+/// `error.UnsupportedEntity` and are never flattened to chords.
+pub fn collectSurfaceFaces(
+    file: *const IfcFile,
+    alloc: A,
+    faces: []const u64,
+    transform: mapping.Mat4,
+    quality: ?curve_quality.Resolved,
+    work: *Work,
+    culprit: *?u64,
+    display: bool,
+) Error!tax.Faceted {
+    if (faces.len == 0) return malformed;
+    if (faces.len > max_samples) return error.GeometryTooLarge;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var ctx = Context{
+        .file = file,
+        .alloc = arena.allocator(),
+        .work = work,
+        .quality = quality,
+        .display = display,
+        .surface_model = true,
+    };
+    errdefer culprit.* = if (ctx.at != 0) ctx.at else null;
+    const n: u32 = @intCast(@min(faces.len, 128));
+    try ctx.edges.ensureTotalCapacity(ctx.alloc, 2 * n);
+    try ctx.vertices.ensureTotalCapacity(ctx.alloc, n + 2);
+    try ctx.verts.ensureTotalCapacity(ctx.alloc, n + 2);
+    try ctx.tris.ensureTotalCapacity(ctx.alloc, 2 * n);
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        collectSurfaceFaceIds(&ctx, faces) catch |err| {
+            if (!ctx.display or err != error.GeometryTooLarge or tries == 2 or !ctx.coarsen()) return err;
+            culprit.* = if (ctx.at != 0) ctx.at else faces[0];
+            continue;
+        };
+        break;
+    }
+    if (ctx.tris.items.len == 0) return malformed;
+    return try finishFaceted(&ctx, alloc, transform);
+}
+
+fn collectSurfaceFaceIds(ctx: *Context, faces: []const u64) Error!void {
+    const file = ctx.file;
+    for (faces) |face_id| {
+        const f = file.byId(face_id) orelse return malformed;
+        ctx.at = f.refIdAt(1) orelse f.id;
+        try ctx.face(f);
+        if (ctx.tris.items.len > max_samples or ctx.verts.items.len > max_samples) return error.GeometryTooLarge;
+    }
+    ctx.at = 0;
+}
+
+fn finishFaceted(ctx: *Context, alloc: A, transform: mapping.Mat4) Error!tax.Faceted {
+    // Compact away any unreferenced vertices (for example interior samples of
+    // dropped sphere seam edges) so exported bounds and vertex tables stay exact.
+    const unused = std.math.maxInt(u32);
+    const remap = try ctx.alloc.alloc(u32, ctx.verts.items.len);
+    @memset(remap, unused);
+    var used: u32 = 0;
+    for (ctx.tris.items) |tri| for (tri) |vi| if (remap[vi] == unused) {
+        remap[vi] = used;
+        used += 1;
+    };
+    const vertices = try alloc.alloc(V, used);
+    errdefer alloc.free(vertices);
+    if (used == ctx.verts.items.len) {
+        for (vertices, ctx.verts.items) |*out, p| {
+            out.* = transform.transformPoint(p);
+            for (out.*) |x| if (!std.math.isFinite(x)) return malformed;
+        }
+        return .{ .verts = vertices, .tris = try alloc.dupe([3]u32, ctx.tris.items), .verts_are_welded = true };
+    }
+    for (ctx.verts.items, remap) |p, dst| if (dst != unused) {
+        vertices[dst] = transform.transformPoint(p);
+        for (vertices[dst]) |x| if (!std.math.isFinite(x)) return malformed;
+    };
+    const tris = try alloc.alloc([3]u32, ctx.tris.items.len);
+    for (tris, ctx.tris.items) |*out, tri| out.* = .{ remap[tri[0]], remap[tri[1]], remap[tri[2]] };
+    return .{ .verts = vertices, .tris = tris, .verts_are_welded = true };
+}
+
 fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, work: *Work, retry: Retry) Error!?tax.Faceted {
     if (!mapping.isAdvancedBrep(item)) return null;
     const shell = file.refAt(item, 0) orelse return malformed;
@@ -721,32 +808,7 @@ fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
         };
         break;
     }
-    // Compact away any unreferenced vertices (for example interior samples of
-    // dropped sphere seam edges) so exported bounds and vertex tables stay exact.
-    const unused = std.math.maxInt(u32);
-    const remap = try ctx.alloc.alloc(u32, ctx.verts.items.len);
-    @memset(remap, unused);
-    var used: u32 = 0;
-    for (ctx.tris.items) |tri| for (tri) |vi| if (remap[vi] == unused) {
-        remap[vi] = used;
-        used += 1;
-    };
-    const vertices = try alloc.alloc(V, used);
-    errdefer alloc.free(vertices);
-    if (used == ctx.verts.items.len) {
-        for (vertices, ctx.verts.items) |*out, p| {
-            out.* = transform.transformPoint(p);
-            for (out.*) |x| if (!std.math.isFinite(x)) return malformed;
-        }
-        return .{ .verts = vertices, .tris = try alloc.dupe([3]u32, ctx.tris.items), .verts_are_welded = true };
-    }
-    for (ctx.verts.items, remap) |p, dst| if (dst != unused) {
-        vertices[dst] = transform.transformPoint(p);
-        for (vertices[dst]) |x| if (!std.math.isFinite(x)) return malformed;
-    };
-    const tris = try alloc.alloc([3]u32, ctx.tris.items.len);
-    for (tris, ctx.tris.items) |*out, tri| out.* = .{ remap[tri[0]], remap[tri[1]], remap[tri[2]] };
-    return .{ .verts = vertices, .tris = tris, .verts_are_welded = true };
+    return try finishFaceted(&ctx, alloc, transform);
 }
 
 test "shell surface shares linear edge-loop decoding with the advanced reader" {
