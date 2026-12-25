@@ -1498,3 +1498,169 @@ test "detectRoomBoundary ignores unrelated malformed containment relations (#230
     try t.expectEqual(@as(usize, 4), detected.wall_ids.len);
     try t.expect(detected.area > 15.0);
 }
+
+test "detectRoomBoundary matches Graph.parent on malformed candidate containment rows (#230)" {
+    const ctx = @import("authoring_context.zig");
+    const wall = @import("bim_wall.zig");
+    const site = @import("bim_site.zig");
+    const room = @import("bim_room.zig");
+    const records = @import("../parser/record_store.zig");
+
+    const schema_ifc4: Schema = .ifc4;
+    const lookup: records.TypeLookup = .{
+        .context = &schema_ifc4,
+        .entityIndex = struct {
+            fn f(c_: *const anyopaque, name: []const u8) ?u16 {
+                return @as(*const Schema, @ptrCast(@alignCast(c_))).entityIndex(name);
+            }
+        }.f,
+        .entityName = struct {
+            fn f(c_: *const anyopaque, id: u16) []const u8 {
+                return @as(*const Schema, @ptrCast(@alignCast(c_))).entityName(id);
+            }
+        }.f,
+        .entityCount = schema_ifc4.entityCount(),
+    };
+
+    const Case = struct {
+        suffix: []const u8,
+        after_err: anyerror,
+        before_err: ?anyerror,
+    };
+    const cases = [_]Case{
+        .{ .suffix = "(#{d}),$", .after_err = error.AmbiguousParent, .before_err = null },
+        .{ .suffix = "(#{d},$),$", .after_err = error.MalformedToken, .before_err = error.MalformedToken },
+        .{ .suffix = "(#{d})", .after_err = error.AmbiguousParent, .before_err = error.MissingAttribute },
+        .{ .suffix = "(#{d}),42", .after_err = error.AmbiguousParent, .before_err = error.InvalidReference },
+    };
+
+    for ([_]bool{ false, true }) |use_curtain_wall| {
+        var store = try authoring.emptyStore(t.allocator, .ifc4);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{ .project_name = "ParentParity", .spatial = spatial }, &seededBytes());
+        _ = try o.commit(base);
+
+        const wall_specs = [_][2][2]f64{
+            .{ .{ 0, 0 }, .{ 4, 0 } },
+            .{ .{ 4, 0 }, .{ 4, 5 } },
+            .{ .{ 4, 5 }, .{ 0, 5 } },
+            .{ .{ 0, 5 }, .{ 0, 0 } },
+        };
+        var target_id: u64 = 0;
+        for (wall_specs[0 .. if (use_curtain_wall) 3 else 4], 0..) |seg, idx| {
+            var rand: [32]u8 = undefined;
+            for (&rand, 0..) |*b, j| b.* = @truncate((idx + 1) * 71 + j);
+            try o.begin();
+            const wid = (try wall.createStraightWall(&g, .{
+                .storey_id = boot.storey,
+                .start = seg[0],
+                .end = seg[1],
+                .base_z = 0,
+                .thickness = 0.2,
+                .height = 2.8,
+                .name = "W",
+                .random_bytes = &rand,
+            })).wall_id;
+            _ = try o.commit(base);
+            if (!use_curtain_wall and idx == 0) target_id = wid;
+        }
+        if (use_curtain_wall) {
+            var cw_rand: [16 * 32]u8 = undefined;
+            for (&cw_rand, 0..) |*b, j| b.* = @truncate(150 + j * 17 + (j >> 4));
+            try o.begin();
+            target_id = (try site.createCurtainWall(&g, .{
+                .storey_id = boot.storey,
+                .start = .{ 0, 5 },
+                .end = .{ 0, 0 },
+                .base_z = 0,
+                .height = 2.8,
+                .columns = 2,
+                .rows = 1,
+                .mullion_width = 0.08,
+                .mullion_depth = 0.2,
+                .transom_height = 0.08,
+                .panel_thickness = 0.04,
+                .name = "CW",
+                .random_bytes = &cw_rand,
+            })).curtain_wall_id;
+            _ = try o.commit(base);
+        }
+
+        const saved = try writer.buffered(t.allocator, base, &o);
+        defer t.allocator.free(saved.bytes);
+        const end_marker = "ENDSEC;\nEND-ISO-10303-21;";
+        const data_marker = "DATA;\n";
+        const end_pos = std.mem.indexOf(u8, saved.bytes, end_marker) orelse return error.TestUnexpectedResult;
+        const data_pos = (std.mem.indexOf(u8, saved.bytes, data_marker) orelse return error.TestUnexpectedResult) + data_marker.len;
+
+        for (cases, 0..) |tc, ci| {
+            const tail = switch (ci) {
+                0 => try std.fmt.allocPrint(t.allocator, "(#{d}),$", .{target_id}),
+                1 => try std.fmt.allocPrint(t.allocator, "(#{d},$),$", .{target_id}),
+                2 => try std.fmt.allocPrint(t.allocator, "(#{d})", .{target_id}),
+                3 => try std.fmt.allocPrint(t.allocator, "(#{d}),42", .{target_id}),
+                else => unreachable,
+            };
+            defer t.allocator.free(tail);
+            _ = tc.suffix;
+            const extra_line = try std.fmt.allocPrint(
+                t.allocator,
+                "#9500=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000009500',$,$,$,{s});\n",
+                .{tail},
+            );
+            defer t.allocator.free(extra_line);
+
+            // Order A: extra malformed row AFTER the valid containment row.
+            {
+                const patched = try std.mem.concat(t.allocator, u8, &.{ saved.bytes[0..end_pos], extra_line, saved.bytes[end_pos..] });
+                defer t.allocator.free(patched);
+                var reopened = try records.RecordStore.initEditable(t.allocator, try t.allocator.dupe(u8, patched), lookup, null);
+                defer reopened.deinit();
+                var o2 = edit.EditOverlay.init(t.allocator, @intCast(reopened.count()));
+                defer o2.deinit();
+                const g2: ctx.Graph = .{ .o = &o2, .base = .{ .store = &reopened, .schema = .ifc4 }, .a = arena.allocator() };
+                try t.expectError(tc.after_err, g2.parent(target_id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5));
+                try t.expectError(tc.after_err, room.detectRoomBoundary(&g2, .{
+                    .storey_id = boot.storey,
+                    .point = .{ 2.0, 2.5 },
+                    .include_curtain_walls = use_curtain_wall,
+                }));
+            }
+
+            // Order B: extra malformed row BEFORE the valid containment row.
+            {
+                const patched = try std.mem.concat(t.allocator, u8, &.{ saved.bytes[0..data_pos], extra_line, saved.bytes[data_pos..] });
+                defer t.allocator.free(patched);
+                var reopened = try records.RecordStore.initEditable(t.allocator, try t.allocator.dupe(u8, patched), lookup, null);
+                defer reopened.deinit();
+                var o2 = edit.EditOverlay.init(t.allocator, @intCast(reopened.count()));
+                defer o2.deinit();
+                const g2: ctx.Graph = .{ .o = &o2, .base = .{ .store = &reopened, .schema = .ifc4 }, .a = arena.allocator() };
+                if (tc.before_err) |expected_err| {
+                    try t.expectError(expected_err, g2.parent(target_id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5));
+                    try t.expectError(expected_err, room.detectRoomBoundary(&g2, .{
+                        .storey_id = boot.storey,
+                        .point = .{ 2.0, 2.5 },
+                        .include_curtain_walls = use_curtain_wall,
+                    }));
+                } else {
+                    try t.expectEqual(boot.storey, try g2.parent(target_id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5));
+                    const ok = try room.detectRoomBoundary(&g2, .{
+                        .storey_id = boot.storey,
+                        .point = .{ 2.0, 2.5 },
+                        .include_curtain_walls = use_curtain_wall,
+                    });
+                    try t.expectEqual(@as(usize, 4), ok.wall_ids.len);
+                }
+            }
+        }
+    }
+}

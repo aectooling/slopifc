@@ -287,10 +287,16 @@ pub noinline fn detectRoomBoundary(g: *const Graph, i: RoomDetectInput) !Result 
     const eps = 0.001 / scale;
     if (!(tol >= 0 and tol <= 0.05 / scale)) return error.InvalidDimensions;
     // Scan containment relationships once to gather candidate walls/curtain walls
-    // on this storey AND preserve Graph.parent()'s AmbiguousParent validation
-    // when any candidate is contained in more than one spatial-structure relation,
-    // without touching unrelated malformed containment rows.
-    const Candidate = struct { rel: u64, ambiguous: bool };
+    // on this storey AND mirror Graph.parent()'s exact per-candidate validation
+    // order (strict attribute-4 ref-list checks, first-hit link resolution, and
+    // second-hit AmbiguousParent without touching attribute 5), while skipping
+    // unrelated rows with zero overhead and zero errors.
+    const ParentState = union(enum) {
+        none,
+        resolved: u64,
+        err: anyerror,
+    };
+    const Candidate = struct { parent: ParentState = .none, seen_rel: u64 = 0 };
     var candidates: std.AutoHashMapUnmanaged(u64, Candidate) = .empty;
     var ids: std.ArrayList(u64) = .empty;
     const containment_rels = try g.scanRows(0, 0, &.{"IFCRELCONTAINEDINSPATIALSTRUCTURE"});
@@ -300,35 +306,84 @@ pub noinline fn detectRoomBoundary(g: *const Graph, i: RoomDetectInput) !Result 
         if (try g.link(r, 5) == i.storey_id) {
             for (try g.refs(r, 4)) |id| if (g.isA(id, "IFCWALL") or i.include_curtain_walls and g.isA(id, "IFCCURTAINWALL")) {
                 const gop = try candidates.getOrPut(g.a, id);
-                if (gop.found_existing) {
-                    if (gop.value_ptr.rel != r) gop.value_ptr.ambiguous = true;
-                } else {
-                    gop.value_ptr.* = .{ .rel = r, .ambiguous = false };
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = .{};
                     try ids.append(g.a, id);
                 }
             };
         }
     }
     if (candidates.count() > 0) {
+        var matched_in_r: std.ArrayList(u64) = .empty;
         for (containment_rels) |r| {
+            const record = g.lookup(r) orelse continue;
+            const body = g.bytes(record);
+            var touches_candidate = false;
+            var pre = c.deps.ref_scan.Scanner.init(body);
+            while (pre.next()) |member| {
+                if (candidates.get(member)) |st| if (st.parent != .err) {
+                    touches_candidate = true;
+                    break;
+                };
+            }
+            if (!touches_candidate) continue;
+
             const attr4 = g.attr(r, 4) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                const record = g.lookup(r) orelse continue;
-                var raw_scan = c.deps.ref_scan.Scanner.init(g.bytes(record));
-                while (raw_scan.next()) |member| if (candidates.contains(member)) return err;
+                var raw = c.deps.ref_scan.Scanner.init(body);
+                while (raw.next()) |member| if (candidates.getPtr(member)) |st| {
+                    if (st.parent != .err) st.parent = .{ .err = err };
+                };
                 continue;
             };
-            var matched = false;
-            var parent_id: u64 = 0;
-            var scan = c.deps.ref_scan.Scanner.initFragment(attr4.text);
-            while (scan.next()) |member| if (candidates.getPtr(member)) |entry| {
-                if (entry.rel == r) continue;
-                if (!matched) {
-                    parent_id = try g.link(r, 5);
-                    matched = true;
-                }
-                if (parent_id != 0) entry.ambiguous = true;
+            var it = attr4.refs() catch |err| {
+                if (err == error.OutOfMemory) return err;
+                var raw = c.deps.ref_scan.Scanner.init(body);
+                while (raw.next()) |member| if (candidates.getPtr(member)) |st| {
+                    if (st.parent != .err) st.parent = .{ .err = err };
+                };
+                continue;
             };
+            matched_in_r.clearRetainingCapacity();
+            var list_err: ?anyerror = null;
+            while (it.next() catch |err| blk: {
+                if (err == error.OutOfMemory) return err;
+                list_err = err;
+                break :blk null;
+            }) |member| {
+                if (candidates.getPtr(member)) |st| if (st.parent != .err and st.seen_rel != r) {
+                    st.seen_rel = r;
+                    try matched_in_r.append(g.a, member);
+                };
+            }
+            if (list_err) |err| {
+                var raw = c.deps.ref_scan.Scanner.init(body);
+                while (raw.next()) |member| if (candidates.getPtr(member)) |st| {
+                    if (st.parent != .err) st.parent = .{ .err = err };
+                };
+                continue;
+            }
+            var link_loaded = false;
+            var link_result: anyerror!u64 = 0;
+            for (matched_in_r.items) |member| {
+                const st = candidates.getPtr(member).?;
+                switch (st.parent) {
+                    .err => {},
+                    .resolved => st.parent = .{ .err = error.AmbiguousParent },
+                    .none => {
+                        if (!link_loaded) {
+                            link_result = g.link(r, 5);
+                            link_loaded = true;
+                        }
+                        if (link_result) |parent_id| {
+                            if (parent_id != 0) st.parent = .{ .resolved = parent_id };
+                        } else |err| {
+                            if (err == error.OutOfMemory) return err;
+                            st.parent = .{ .err = err };
+                        }
+                    },
+                }
+            }
         }
     }
     std.sort.heap(u64, ids.items, {}, std.sort.asc(u64));
@@ -342,14 +397,18 @@ pub noinline fn detectRoomBoundary(g: *const Graph, i: RoomDetectInput) !Result 
     }
     var segs: std.ArrayList(Segment) = .empty;
     for (ids.items) |id| {
-        const is_ambiguous = candidates.get(id).?.ambiguous;
+        const storey_err: ?anyerror = switch (candidates.get(id).?.parent) {
+            .resolved => |p| if (p == i.storey_id) null else error.AmbiguousParent,
+            .none => error.MissingParent,
+            .err => |e| e,
+        };
         if (g.isA(id, "IFCWALL")) {
             if (wall.recognizeWallWithOptions(g, id, .{
                 .check_sharing = false,
                 .check_voids = false,
                 .known_storey = i.storey_id,
                 .known_storey_placement = context.placement,
-                .ambiguous_storey = is_ambiguous,
+                .storey_error = storey_err,
                 .shape_aspect_targets = &shape_aspect_targets,
             })) |w| {
                 if (tol >= w.thickness / 4) return error.InvalidDimensions;
@@ -358,7 +417,7 @@ pub noinline fn detectRoomBoundary(g: *const Graph, i: RoomDetectInput) !Result 
                 if (err != error.NonRectangularProfile and err != error.UnsupportedBody) return err;
                 const sweep = try c.readPolygonBodyChecked(g, id, true, &shape_aspect_targets);
                 if (sweep.loops.len != 1) return error.UnsupportedBody;
-                if (is_ambiguous) return error.AmbiguousParent;
+                if (storey_err) |e| return e;
                 const f = (try g.relativePlacement(try g.link(id, 5), context.placement)).compose(sweep.frame);
                 if (!c.near(f.axes[2][2], 1)) return error.NonVerticalExtrusion;
                 const pts = try g.a.alloc(XY, sweep.loops[0].len);
@@ -370,7 +429,7 @@ pub noinline fn detectRoomBoundary(g: *const Graph, i: RoomDetectInput) !Result 
                 .check_sharing = false,
                 .known_storey = i.storey_id,
                 .known_storey_placement = context.placement,
-                .ambiguous_storey = is_ambiguous,
+                .storey_error = storey_err,
                 .shape_aspect_targets = &shape_aspect_targets,
             });
             if (tol >= w.mullion_depth / 4) return error.InvalidDimensions;
