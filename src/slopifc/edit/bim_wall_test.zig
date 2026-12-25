@@ -859,3 +859,159 @@ test "issue #201: gable-clipped wall moved outside roof footprint and back re-cl
     _ = try o.commit(base);
     try t.expectEqual(@as(u32, 2), (try bim.recognizeWallDetails(&g, wall_id)).clip_count);
 }
+
+test "issue #177: removeProduct clones IfcTopologyRepresentation, styles, and layers across repeated deletes and index modes" {
+    for ([_]bool{ false, true }) |with_index| {
+        var store = try authoring.emptyStore(t.allocator, .ifc4);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        if (with_index) try o.prepareReferenceIndex(base, 4 * 1024 * 1024);
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+        const boot_rnd = seedBytes(0x2161);
+        const rnd = seedBytes(0x2162);
+
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{ .project_name = "P", .spatial = spatial }, boot_rnd[0..112]);
+        _ = try o.commit(base);
+
+        try o.begin();
+        const a = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 0, 0 }, .end = .{ 5, 0 }, .base_z = 0, .thickness = 0.3, .height = 3, .name = "A", .random_bytes = rnd[0..32] })).wall_id;
+        const b = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 5, 0 }, .end = .{ 5, 4 }, .base_z = 0, .thickness = 0.3, .height = 3, .name = "B", .random_bytes = rnd[32..64] })).wall_id;
+        const c = (try bim.createStraightWall(&g, .{ .storey_id = boot.storey, .start = .{ 5, 4 }, .end = .{ 0, 4 }, .base_z = 0, .thickness = 0.3, .height = 3, .name = "C", .random_bytes = rnd[64..96] })).wall_id;
+        _ = try bim.joinWalls(&g, .{ .wall_a_id = a, .wall_b_id = b, .random_bytes = rnd[96..112] });
+        _ = try bim.joinWalls(&g, .{ .wall_a_id = b, .wall_b_id = c, .random_bytes = rnd[112..128] });
+
+        // Attach an IfcTopologyRepresentation, an IfcStyledItem on B's solid, and an
+        // IfcPresentationLayerAssignment on B's Body rep + topology rep, then share B's PDS with `other`.
+        const b_pds = try g.link(b, 6);
+        const orig_reps = try g.refs(b_pds, 2);
+        var b_body: u64 = 0;
+        for (orig_reps) |rid| {
+            if (g.is(rid, "IFCSHAPEREPRESENTATION") and g.eq(rid, 1, .string, "Body")) b_body = rid;
+        }
+        try t.expect(b_body != 0);
+        const b_solid = (try g.refs(b_body, 3))[0];
+        const vpt = try g.create("IFCVERTEXPOINT", &.{ctx.ref(try g.create("IFCCARTESIANPOINT", &.{ctx.list(&.{ .{ .real64 = 0 }, .{ .real64 = 0 }, .{ .real64 = 0 } })}))});
+        const topo_rep = try g.create("IFCTOPOLOGYREPRESENTATION", &.{ ctx.ref(boot.body_context), ctx.str("Reference"), ctx.str("Vertex"), ctx.list(&.{ctx.ref(vpt)}) });
+        const next_reps = try arena.allocator().alloc(edit.values.Value, orig_reps.len + 1);
+        for (orig_reps, 0..) |rid, idx| next_reps[idx] = ctx.ref(rid);
+        next_reps[orig_reps.len] = ctx.ref(topo_rep);
+        try g.set(b_pds, 2, ctx.list(next_reps));
+
+        const col = try g.create("IFCCOLOURRGB", &.{ .omitted, .{ .real64 = 0.2 }, .{ .real64 = 0.3 }, .{ .real64 = 0.4 } });
+        const shading = try g.create("IFCSURFACESTYLESHADING", &.{ ctx.ref(col), .omitted });
+        const style = try g.create("IFCSURFACESTYLE", &.{ ctx.str("WallStyle"), .{ .enumeration = "BOTH" }, ctx.list(&.{ctx.ref(shading)}) });
+        const styled_item = try g.create("IFCSTYLEDITEM", &.{ ctx.ref(b_solid), ctx.list(&.{ctx.ref(style)}), ctx.str("WallStyled") });
+        const layer = try g.create("IFCPRESENTATIONLAYERASSIGNMENT", &.{ ctx.str("WallLayer"), .omitted, ctx.list(&.{ ctx.ref(b_body), ctx.ref(topo_rep) }), .omitted });
+
+        const storey_at = try g.link(boot.storey, 5);
+        const other_at = try g.create("IFCLOCALPLACEMENT", &.{ ctx.ref(storey_at), ctx.ref(try common.axis3(&g, .{ 10, 10, 0 }, .{ 1, 0, 0 })) });
+        const other_g = common.gid(&seedBytes(0x2163), 0);
+        const other = try g.create("IFCWALL", &.{ ctx.str(&other_g), .omitted, ctx.str("Other"), .omitted, .omitted, ctx.ref(other_at), ctx.ref(b_pds), .omitted, .{ .enumeration = "SOLIDWALL" } });
+        try common.relation(&g, "IFCRELCONTAINEDINSPATIALSTRUCTURE", common.gid(&seedBytes(0x2163), 1), 0, ctx.list(&.{ctx.ref(other)}), ctx.ref(boot.storey));
+        _ = try o.commit(base);
+
+        // 1. Delete A: B forks PDS, Body, Solid, Axis, and IfcTopologyRepresentation; styles and layers cloned/assigned.
+        var del_a = try common.deps.safe_delete.removeProduct(&o, base, a, .{}, t.allocator);
+        defer del_a.deinit(t.allocator);
+        try t.expectEqual(del_a.summary.?.touched_ids.len, del_a.removed_ids.len + del_a.updated_ids.len + del_a.created.len);
+
+        const new_b_pds = try g.link(b, 6);
+        try t.expect(new_b_pds != b_pds);
+        try t.expectEqual(b_pds, try g.link(other, 6));
+        const new_b_reps = try g.refs(new_b_pds, 2);
+        var new_b_body: u64 = 0;
+        var new_b_topo: u64 = 0;
+        for (new_b_reps) |rid| {
+            if (g.is(rid, "IFCSHAPEREPRESENTATION") and g.eq(rid, 1, .string, "Body")) new_b_body = rid;
+            if (g.is(rid, "IFCTOPOLOGYREPRESENTATION")) new_b_topo = rid;
+        }
+        try t.expect(new_b_body != 0 and new_b_body != b_body);
+        try t.expect(new_b_topo != 0 and new_b_topo != topo_rep);
+        const new_b_solid = (try g.refs(new_b_body, 3))[0];
+        try t.expect(new_b_solid != b_solid);
+        // Original IfcStyledItem still targets b_solid; cloned IfcStyledItem targets new_b_solid with same style.
+        try t.expectEqual(b_solid, try g.link(styled_item, 0));
+        const new_style_holders = try o.referenceHolders(base, new_b_solid, arena.allocator());
+        var found_cloned_style = false;
+        for (new_style_holders) |h| {
+            if (g.is(h, "IFCSTYLEDITEM") and h != styled_item) {
+                try t.expectEqual(new_b_solid, try g.link(h, 0));
+                try t.expectEqualSlices(u64, &.{style}, try g.refs(h, 1));
+                found_cloned_style = true;
+            }
+        }
+        try t.expect(found_cloned_style);
+        // Layer now includes both original and cloned Body + Topology representations.
+        const layer_items = try g.refs(layer, 2);
+        try t.expect(std.mem.indexOfScalar(u64, layer_items, b_body) != null);
+        try t.expect(std.mem.indexOfScalar(u64, layer_items, new_b_body) != null);
+        try t.expect(std.mem.indexOfScalar(u64, layer_items, topo_rep) != null);
+        try t.expect(std.mem.indexOfScalar(u64, layer_items, new_b_topo) != null);
+
+        // Verify B's start polyline points are squared while other's start stays mitered (x0 != x1).
+        const readWallXSpan = struct {
+            fn call(gr: *const ctx.Graph, wid: u64) ![4]f64 {
+                const pds = try gr.link(wid, 6);
+                var body: u64 = 0;
+                for (try gr.refs(pds, 2)) |rid| {
+                    if (gr.is(rid, "IFCSHAPEREPRESENTATION") and gr.eq(rid, 1, .string, "Body")) body = rid;
+                }
+                const solid = (try gr.refs(body, 3))[0];
+                const prof = try gr.link(solid, 0);
+                const poly = try gr.link(prof, 2);
+                const pts = try gr.refs(poly, 0);
+                const coords = try common.readPolyline2d(gr, poly, true);
+                _ = pts;
+                var lo_lo: f64 = std.math.inf(f64);
+                var lo_hi: f64 = -std.math.inf(f64);
+                var hi_lo: f64 = std.math.inf(f64);
+                var hi_hi: f64 = -std.math.inf(f64);
+                for (coords) |pt| {
+                    if (pt[0] < 2.0) {
+                        lo_lo = @min(lo_lo, pt[0]);
+                        lo_hi = @max(lo_hi, pt[0]);
+                    } else {
+                        hi_lo = @min(hi_lo, pt[0]);
+                        hi_hi = @max(hi_hi, pt[0]);
+                    }
+                }
+                return .{ lo_lo, lo_hi, hi_lo, hi_hi };
+            }
+        }.call;
+
+        const b_span_after_a = try readWallXSpan(&g, b);
+        try t.expectApproxEqAbs(@as(f64, 0.0), b_span_after_a[0], 1e-6);
+        try t.expectApproxEqAbs(@as(f64, 0.0), b_span_after_a[1], 1e-6);
+        try t.expectApproxEqAbs(@as(f64, 3.85), b_span_after_a[2], 1e-6);
+        try t.expectApproxEqAbs(@as(f64, 4.15), b_span_after_a[3], 1e-6);
+        const o_span_after_a = try readWallXSpan(&g, other);
+        try t.expectApproxEqAbs(@as(f64, -0.15), o_span_after_a[0], 1e-6);
+        try t.expectApproxEqAbs(@as(f64, 0.15), o_span_after_a[1], 1e-6);
+
+        // 2. Repeated deletion: delete C too -> B's end is squared in place; undo/redo cleanly restores everything.
+        var del_c = try common.deps.safe_delete.removeProduct(&o, base, c, .{}, t.allocator);
+        defer del_c.deinit(t.allocator);
+        const b_span_after_c = try readWallXSpan(&g, b);
+        try t.expectApproxEqAbs(@as(f64, 0.0), b_span_after_c[0], 1e-6);
+        try t.expectApproxEqAbs(@as(f64, 0.0), b_span_after_c[1], 1e-6);
+        try t.expectApproxEqAbs(@as(f64, 4.0), b_span_after_c[2], 1e-6);
+        try t.expectApproxEqAbs(@as(f64, 4.0), b_span_after_c[3], 1e-6);
+        const o_span_after_c = try readWallXSpan(&g, other);
+        try t.expectApproxEqAbs(@as(f64, -0.15), o_span_after_c[0], 1e-6);
+        try t.expectApproxEqAbs(@as(f64, 4.15), o_span_after_c[3], 1e-6);
+
+        _ = try o.undo();
+        try t.expectApproxEqAbs(@as(f64, 4.15), (try readWallXSpan(&g, b))[3], 1e-6);
+        _ = try o.undo();
+        try t.expectEqual(b_pds, try g.link(b, 6));
+        _ = try o.redo();
+        try t.expect(try g.link(b, 6) != b_pds);
+        _ = try o.redo();
+        try t.expectApproxEqAbs(@as(f64, 4.0), (try readWallXSpan(&g, b))[3], 1e-6);
+    }
+}

@@ -1210,3 +1210,124 @@ def test_round2_gable_wall_leaves_roof_and_returns_reclips(tmp_path):
                 )
                 assert float(vs[vs[:, 0] < 4.9, 2].max()) == pytest.approx(expect_under_z, abs=1e-4)
                 assert float(vs[:, 2].max()) == pytest.approx(8.0, abs=1e-4)
+
+
+def test_round3_remove_product_shared_topology_styled_and_layered(tmp_path):
+    """Round-3 #1, #2, #3: copy-on-write clones IfcTopologyRepresentation, IfcStyledItem, and layer assignments."""
+    settings = ifcopenshell.geom.settings()
+    settings.set("use-world-coords", True)
+
+    for mode in ("shared_topo_styled", "inner_styled"):
+        with slopifc.create("IFC4") as model:
+            at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+            do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+            w = lambda n, s, e: do("create_straight_wall", storey_id=Ref(at.storey), start=s, end=e, base_z=0, thickness=0.3, height=3.0, name=n)["wall_id"]
+            a, b, c = w("A", (0, 0), (5, 0)), w("B", (5, 0), (5, 4)), w("C", (5, 4), (0, 4))
+            do("join_walls", wall_a_id=a, wall_b_id=b)
+            do("join_walls", wall_a_id=b, wall_b_id=c)
+            in_path = tmp_path / f"r3_{mode}.ifc"
+            model.save(in_path)
+
+        f = ifcopenshell.open(str(in_path))
+        wb = f.by_id(int(b))
+        body = next(r for r in wb.Representation.Representations if r.RepresentationIdentifier == "Body")
+        item = body.Items[0]
+
+        topo = None
+        if mode == "shared_topo_styled":
+            vpt = f.createIfcVertexPoint(f.createIfcCartesianPoint((0.0, 0.0, 0.0)))
+            topo = f.createIfcTopologyRepresentation(body.ContextOfItems, "Reference", "Vertex", [vpt])
+            wb.Representation.Representations = wb.Representation.Representations + (topo,)
+
+        col = f.createIfcColourRgb(None, 0.2, 0.5, 0.8)
+        sh = f.createIfcSurfaceStyleShading(col, None)
+        st = f.createIfcSurfaceStyle("WallMat", "BOTH", [sh])
+        si = f.createIfcStyledItem(item, [st], "WallStyleName")
+        axis_rep = next(r for r in wb.Representation.Representations if r.RepresentationIdentifier == "Axis")
+        layer_items = [body, item, axis_rep] if mode == "shared_topo_styled" else [body, item]
+        layer = f.createIfcPresentationLayerAssignment("WallsLayer", None, layer_items, None)
+
+        pl = f.createIfcLocalPlacement(
+            wb.ObjectPlacement.PlacementRelTo,
+            f.createIfcAxis2Placement3D(f.createIfcCartesianPoint((10.0, 10.0, 0.0))),
+        )
+        if mode == "shared_topo_styled":
+            rep = wb.Representation
+        else:
+            other_body = f.createIfcShapeRepresentation(body.ContextOfItems, "Body", "SweptSolid", [item])
+            rep = f.createIfcProductDefinitionShape(None, None, [other_body])
+        other = f.create_entity("IfcWall", GlobalId=ifcopenshell.guid.new(), Name="Other", ObjectPlacement=pl, Representation=rep)
+        rel = f.by_type("IfcRelContainedInSpatialStructure")[0]
+        rel.RelatedElements = rel.RelatedElements + (other,)
+        f.write(str(in_path))
+
+        other_before = np.array(ifcopenshell.geom.create_shape(settings, f.by_id(other.id())).geometry.verts).reshape(-1, 3)
+
+        out1 = tmp_path / f"r3_after_a_{mode}.ifc"
+        out2 = tmp_path / f"r3_after_c_{mode}.ifc"
+        out_undo = tmp_path / f"r3_undo_{mode}.ifc"
+        out_redo = tmp_path / f"r3_redo_{mode}.ifc"
+        with slopifc.open_for_edit(in_path) as model:
+            model.remove_product(a)
+            if mode == "inner_styled":
+                assert model.execute_bim_query("recognize_wall_details", b)["start_skew"] == pytest.approx(0.0)
+                assert model.execute_bim_query("recognize_wall_details", b)["end_skew"] == pytest.approx(-0.15)
+            model.save(out1)
+
+            # Second deletion + undo/redo cycle verifies stability under repeated deletes.
+            model.remove_product(c)
+            if mode == "inner_styled":
+                assert model.execute_bim_query("recognize_wall_details", b)["end_skew"] == pytest.approx(0.0)
+            model.save(out2)
+
+            model.undo()
+            model.undo()
+            model.save(out_undo)
+            model.redo()
+            model.redo()
+            model.save(out_redo)
+
+        for out_p, expect_max_y in ((out1, 4.15), (out2, 4.0), (out_redo, 4.0)):
+            _validate_ifc(out_p)
+            g = ifcopenshell.open(str(out_p))
+            gb = g.by_id(int(b))
+            go = g.by_id(other.id())
+            vb = np.array(ifcopenshell.geom.create_shape(settings, gb).geometry.verts).reshape(-1, 3)
+            assert float(vb[:, 1].min()) == pytest.approx(0.0, abs=1e-6)
+            assert float(vb[:, 1].max()) == pytest.approx(expect_max_y, abs=1e-6)
+            gb_body = next(r for r in gb.Representation.Representations if r.RepresentationIdentifier == "Body")
+            go_body = next(r for r in go.Representation.Representations if r.RepresentationIdentifier == "Body")
+            gb_item = gb_body.Items[0]
+            go_item = go_body.Items[0]
+            assert gb_item.id() != go_item.id()
+
+            # Both walls keep IfcStyledItem pointing to the same IfcSurfaceStyle and Name.
+            b_styles = [s for s in g.by_type("IfcStyledItem") if s.Item and s.Item.id() == gb_item.id()]
+            o_styles = [s for s in g.by_type("IfcStyledItem") if s.Item and s.Item.id() == go_item.id()]
+            assert len(b_styles) == 1 and len(o_styles) == 1
+            assert b_styles[0].Name == "WallStyleName" and o_styles[0].Name == "WallStyleName"
+            assert b_styles[0].Styles[0].id() == st.id() and o_styles[0].Styles[0].id() == st.id()
+            assert o_styles[0].id() == si.id()
+
+            # Layer contains both walls' items (and both Body + Topology reps when shared PDS was cloned).
+            assigned_ids = {x.id() for x in g.by_id(layer.id()).AssignedItems}
+            assert gb_item.id() in assigned_ids and go_item.id() in assigned_ids
+            assert gb_body.id() in assigned_ids
+            if mode == "shared_topo_styled":
+                assert go_body.id() in assigned_ids
+                gb_axis = next(r for r in gb.Representation.Representations if r.RepresentationIdentifier == "Axis")
+                go_axis = next(r for r in go.Representation.Representations if r.RepresentationIdentifier == "Axis")
+                assert gb_axis.id() != go_axis.id()
+                assert gb_axis.id() in assigned_ids and go_axis.id() in assigned_ids
+                gb_topo = next(r for r in gb.Representation.Representations if r.is_a("IfcTopologyRepresentation"))
+                go_topo = next(r for r in go.Representation.Representations if r.is_a("IfcTopologyRepresentation"))
+                assert gb_topo.id() != go_topo.id()
+
+            other_after = np.array(ifcopenshell.geom.create_shape(settings, go).geometry.verts).reshape(-1, 3)
+            assert np.allclose(other_before, other_after)
+
+        _validate_ifc(out_undo)
+        gu = ifcopenshell.open(str(out_undo))
+        vbu = np.array(ifcopenshell.geom.create_shape(settings, gu.by_id(int(b))).geometry.verts).reshape(-1, 3)
+        assert float(vbu[:, 1].min()) == pytest.approx(-0.15, abs=1e-6)
+        assert float(vbu[:, 1].max()) == pytest.approx(4.15, abs=1e-6)
