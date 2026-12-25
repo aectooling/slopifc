@@ -108,6 +108,53 @@ fn PageHeap(comptime Memory: type) type {
             }
         }
 
+        /// Take `pages` from the high end of the highest fitting free run
+        /// (growing the tail only when no existing run fits). Optional
+        /// rebuildable index runs use this so permanent small-class metadata
+        /// pages pack at the low end and index eviction coalesces cleanly.
+        pub fn takePagesHigh(self: *Heap, pages: u32) ?u32 {
+            var retried = false;
+            while (true) {
+                var link = &self.free_runs;
+                var highest: ?*u32 = null;
+                while (link.* != 0) {
+                    const entry = self.run(link.*);
+                    if (entry.pages >= pages) highest = link;
+                    link = &entry.next;
+                }
+                const slot = highest orelse tail: {
+                    if (!self.growTail(pages)) {
+                        if (!retried) {
+                            retried = true;
+                            if (self.tryReclaim()) continue;
+                        }
+                        return null;
+                    }
+                    // `growTail` either extended the final run or appended one.
+                    var tail_link = &self.free_runs;
+                    while (tail_link.* != 0) {
+                        const entry = self.run(tail_link.*);
+                        if (entry.next == 0) break;
+                        tail_link = &entry.next;
+                    }
+                    break :tail tail_link;
+                };
+                return self.splitHigh(slot, pages);
+            }
+        }
+
+        /// Remove the last `pages` pages of the run at `link`.
+        fn splitHigh(self: *Heap, link: *u32, pages: u32) u32 {
+            const first = link.*;
+            const entry = self.run(first);
+            if (entry.pages == pages) {
+                link.* = entry.next;
+                return first;
+            }
+            entry.pages -= pages;
+            return first + entry.pages;
+        }
+
         /// Remove the first `pages` pages of the run at `link`.
         fn split(self: *Heap, link: *u32, pages: u32) void {
             const first = link.*;
@@ -171,28 +218,23 @@ fn PageHeap(comptime Memory: type) type {
         }
 
         /// Grow the block `first..first + old` in place to `new` pages.
+        /// Never triggers `oom_reclaim`: when an adjacent block prevents
+        /// in-place growth, returning `false` lets `Allocator.realloc` fall
+        /// back to `takePages`, which uses free runs or `memory.grow` first
+        /// and only reclaims caches on genuine memory exhaustion.
         fn extendPages(self: *Heap, first: u32, old: u32, new: u32) bool {
             const end = first + old;
             const more = new - old;
-            var retried = false;
-            while (true) {
-                var link = &self.free_runs;
+            var link = &self.free_runs;
+            while (link.* != 0 and link.* < end) link = &self.run(link.*).next;
+            const available = if (link.* == end) self.run(end).pages else 0;
+            if (available < more) {
+                if (end + available != self.memory.size() or !self.growTail(more)) return false;
+                link = &self.free_runs;
                 while (link.* != 0 and link.* < end) link = &self.run(link.*).next;
-                const available = if (link.* == end) self.run(end).pages else 0;
-                if (available < more) {
-                    if (end + available != self.memory.size() or !self.growTail(more)) {
-                        if (!retried) {
-                            retried = true;
-                            if (self.tryReclaim()) continue;
-                        }
-                        return false;
-                    }
-                    link = &self.free_runs;
-                    while (link.* != 0 and link.* < end) link = &self.run(link.*).next;
-                }
-                self.split(link, more);
-                return true;
             }
+            self.split(link, more);
+            return true;
         }
 
         pub fn allocator(self: *Heap) Allocator {
@@ -606,4 +648,47 @@ test "oom_reclaim frees optional pages in place before returning OutOfMemory" {
     // Without optional pages left, a second unfulfillable request returns OutOfMemory.
     try testing.expectError(error.OutOfMemory, a.alloc(u8, 3 * page_bytes));
     try testing.expectEqual(@as(usize, 2), State.calls);
+}
+
+test "resize blocked by an adjacent block does not invoke oom_reclaim when headroom exists" {
+    const State = struct {
+        var calls: usize = 0;
+        fn reclaim() bool {
+            calls += 1;
+            return false;
+        }
+    };
+
+    var h: TestHeap = .{ .memory = try .init(1, 32) };
+    defer h.memory.deinit();
+    State.calls = 0;
+    h.oom_reclaim = State.reclaim;
+    const a = h.allocator();
+
+    const first = try a.alloc(u8, page_bytes);
+    const neighbor = try a.alloc(u8, page_bytes);
+    defer a.free(neighbor);
+
+    // Resizing `first` in place is blocked by `neighbor`, so resize returns
+    // false and realloc moves to fresh tail pages without calling oom_reclaim.
+    try testing.expect(!a.resize(first, 2 * page_bytes));
+    try testing.expectEqual(@as(usize, 0), State.calls);
+    const grown = try a.realloc(first, 2 * page_bytes);
+    defer a.free(grown);
+    try testing.expectEqual(@as(usize, 0), State.calls);
+}
+
+test "takePagesHigh packs optional runs at the tail so eviction coalesces cleanly" {
+    var h: TestHeap = .{ .memory = try .init(1, 20) };
+    defer h.memory.deinit();
+    const high1 = h.takePagesHigh(1).?;
+    const high2 = h.takePagesHigh(1).?;
+    const low = h.takePages(3).?;
+    try testing.expect(low < high2 and high2 < high1);
+    h.releasePages(high1, 1);
+    h.releasePages(high2, 1);
+    try expectFreeList(&h);
+    // All remaining pages above `low` form one contiguous free run.
+    try testing.expectEqual(low + 3, h.free_runs);
+    try testing.expectEqual(@as(u32, h.memory.size() - (low + 3)), h.run(h.free_runs).pages);
 }

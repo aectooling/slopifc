@@ -67,14 +67,20 @@ pub fn writeStepWithType(value: Value, writer: *std.Io.Writer, table: validation
     try validate(value, 0);
     try step(value, writer, .{ .table = &table, .expected = expected });
 }
+fn initialStepCapacity(value: Value) usize {
+    return switch (value) {
+        .string => |s| std.math.add(usize, s.len, 2) catch 0,
+        else => 0,
+    };
+}
 pub fn stepAllocWithType(a: std.mem.Allocator, value: Value, table: validation.Table, expected: validation.Node) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(a);
+    var out = try std.Io.Writer.Allocating.initCapacity(a, initialStepCapacity(value));
     defer out.deinit();
     writeStepWithType(value, &out.writer, table, expected) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
     return out.toOwnedSlice();
 }
 pub fn stepAlloc(a: std.mem.Allocator, value: Value) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(a);
+    var out = try std.Io.Writer.Allocating.initCapacity(a, initialStepCapacity(value));
     defer out.deinit();
     writeStep(value, &out.writer) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
     return out.toOwnedSlice();

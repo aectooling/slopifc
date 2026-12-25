@@ -46,7 +46,7 @@ pub const Arena = struct {
         }
         const index = best orelse acquire: {
             if (vacant == null) try self.chunks.ensureUnusedCapacity(self.allocator, 1);
-            const bytes = if (wasm) (@import("memory.zig").grow(capacity) orelse return error.OutOfMemory)[0..capacity] else try self.allocator.alloc(u8, capacity);
+            const bytes = if (wasm) (@import("memory.zig").growHigh(capacity) orelse return error.OutOfMemory)[0..capacity] else try self.allocator.alloc(u8, capacity);
             if (vacant) |slot| {
                 self.chunks.items[slot] = .{ .bytes = bytes };
                 break :acquire slot;
@@ -243,6 +243,32 @@ pub const Arena = struct {
         if (!chunk.free or chunk.pins != 0 or !chunk.dedicated or chunk.index_pool or chunk.bytes.len <= bulk_chunk_bytes) return;
         @import("memory.zig").releasePages(chunk.bytes);
         chunk.* = .{ .bytes = &.{}, .free = true };
+    }
+    /// WASM: return all free, unpinned, non-planning body chunks to the shared
+    /// page heap without mutating `self.chunks` length, so aborted edits and
+    /// OOM recovery coalesce their freed pages with neighboring free runs.
+    pub fn reclaimFreeBodyPagesOnly(self: *Arena) bool {
+        if (!wasm) return false;
+        var reclaimed = false;
+        for (self.chunks.items) |*chunk| {
+            if (!chunk.reusable() or chunk.planning or chunk.index_pool or chunk.index_owned or chunk.bytes.len == 0) continue;
+            @import("memory.zig").releasePages(chunk.bytes);
+            chunk.* = .{ .bytes = &.{}, .free = true };
+            reclaimed = true;
+        }
+        return reclaimed;
+    }
+    /// Trim trailing vacant chunk slots and free empty chunk/active lists back
+    /// to the metadata allocator. Call only outside `reserveWriteMode` and
+    /// `PrivateMark` (e.g. after `overlay.abort()`).
+    pub fn compactEmptyLists(self: *Arena) void {
+        while (self.chunks.items.len != 0) {
+            const last = self.chunks.items[self.chunks.items.len - 1];
+            if (last.bytes.len != 0 or last.pins != 0) break;
+            self.chunks.items.len -= 1;
+        }
+        if (self.chunks.items.len == 0) self.chunks.clearAndFree(self.allocator);
+        if (self.active.items.len == 0) self.active.clearAndFree(self.allocator);
     }
     /// Native: after an aborted or refused builder batch, return every free,
     /// unpinned bulk-sized chunk (1 MiB and up, shared or dedicated) to the

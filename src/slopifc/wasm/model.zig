@@ -313,6 +313,7 @@ pub const Model = struct {
                 if (compact_chunks) o.reclaimReferenceIndexForRetry() else o.reclaimReferenceIndexInPlace();
                 reclaimed = true;
             }
+            if (o.arena.reclaimFreeBodyPagesOnly()) reclaimed = true;
         } else if (self.edit_abi) |state| {
             if (state.prepared_index) |*prepared| {
                 if (prepared.reclaimForOom()) reclaimed = true;
@@ -375,7 +376,19 @@ pub const Model = struct {
         if (summary.touched_ids.len != 0 or summary.created_range != null) self.invalidateEditedCaches();
     }
     pub fn abortTransaction(self: *Model) void {
-        if (self.overlay) |overlay| overlay.abort();
+        if (self.overlay) |overlay| {
+            overlay.abort();
+            self.reclaimAbortedScratch();
+        }
+    }
+    pub fn reclaimAbortedScratch(self: *Model) void {
+        if (self.overlay) |overlay| {
+            if (overlay.pending == null) {
+                _ = overlay.arena.reclaimFreeBodyPagesOnly();
+                overlay.arena.compactEmptyLists();
+                if (overlay.reference_index == null) _ = @import("../edit/memory.zig").reclaimUnusedPages();
+            }
+        }
     }
     pub fn undo(self: *Model) !edit.Summary {
         const summary = try (self.overlay orelse return error.NoUndo).undo();

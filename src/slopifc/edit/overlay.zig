@@ -615,6 +615,11 @@ pub const EditOverlay = struct {
             pending.ids.deinit(self.allocator);
             pending.deinitIndexes(self.allocator);
             self.pending = null;
+            if (memory.is_wasm) {
+                _ = self.arena.reclaimFreeBodyPagesOnly();
+                self.arena.compactEmptyLists();
+                if (self.reference_index == null) _ = memory.reclaimUnusedPages();
+            }
         }
     }
     /// Scan one already-indexed statement, never its trailing inter-record

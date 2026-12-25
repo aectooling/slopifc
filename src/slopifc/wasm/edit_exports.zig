@@ -219,7 +219,10 @@ fn createTyped(handle: u32, type_id: u32, version: u32, ptr: [*]const u8, len: u
             _ = overlay.createTypedAt(model.editBase(), id, name, decoded.attributes) catch |err| break :blk err;
             return ok;
         };
-        if (staged == error.OutOfMemory and attempt == 0 and retryEmptyStage(model, was_empty, composing_before, id_mark)) continue;
+        if (staged == error.OutOfMemory) {
+            model.reclaimAbortedScratch();
+            if (attempt == 0 and retryEmptyStage(model, was_empty, composing_before, id_mark)) continue;
+        }
         return typedFailure(model, staged);
     }
 }
@@ -249,7 +252,10 @@ pub export fn slopifc_wasm_edit_set_typed(handle: u32, express_id: u64, attribut
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
         overlay.setAttribute(model.editBase(), express_id, attribute, decoded.value) catch |err| {
-            if (err == error.OutOfMemory and attempt == 0 and retryEmptyStage(model, was_empty, composing_before, id_mark)) continue;
+            if (err == error.OutOfMemory) {
+                model.reclaimAbortedScratch();
+                if (attempt == 0 and retryEmptyStage(model, was_empty, composing_before, id_mark)) continue;
+            }
             return typedFailure(model, err);
         };
         return ok;
@@ -329,7 +335,10 @@ pub export fn slopifc_wasm_edit_abort(handle: u32) i32 {
         .status => |s| return s,
         .model => |m| m,
     };
-    _ = pending(model) catch |err| return failure(err);
+    _ = pending(model) catch |err| {
+        model.reclaimAbortedScratch();
+        return failure(err);
+    };
     model.abortTransaction();
     return ok;
 }
@@ -434,7 +443,10 @@ pub export fn slopifc_wasm_edit_commit(handle: u32, out_revision: *align(1) u64)
         .status => |s| return s,
         .model => |m| m,
     };
-    const summary = model.commitTransaction() catch |err| return typedFailure(model, err);
+    const summary = model.commitTransaction() catch |err| {
+        if (err == error.OutOfMemory) model.reclaimAbortedScratch();
+        return typedFailure(model, err);
+    };
     out_revision.* = summary.revision;
     return ok;
 }

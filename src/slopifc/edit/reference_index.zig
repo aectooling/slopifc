@@ -327,6 +327,10 @@ pub const Index = struct {
             }
         }
         if (probe_only) return null;
+        // Pre-commit cold edit-metadata headroom before taking high-end index
+        // runs so the index lands at the top of committed memory rather than
+        // splitting the tail free run before memory grows.
+        try mem.prepareForEdit(n);
         const run = try arena.indexRun(header_size);
         errdefer arena.releaseIndexRun(run);
         const all: []u32 = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(arena.chunks.items[run].bytes[0..header_size])));
@@ -414,7 +418,6 @@ pub const Index = struct {
         self.info.build_peak = retained + kinds.len;
         self.info.scanned_bodies = n + scanned_fill;
         self.highest = highest;
-        try mem.prepareForEdit(n);
         return self;
     }
     noinline fn countChunk(self: *Index, base: edit.Base, kinds: []const u8, has_edge: []u32, start: usize, end: usize, highest_out: *u64) void {
