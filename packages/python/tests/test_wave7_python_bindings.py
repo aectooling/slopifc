@@ -526,6 +526,11 @@ def test_typed_value_round_trips_across_ifc_types():
         ("LenF32Frac", TypedValue("IfcLengthMeasure", Real32(0.1))),
         ("LenF32Prec", TypedValue("IfcLengthMeasure", Real32(1.234567890123))),
         ("LenF32Neg", TypedValue("IfcLengthMeasure", Real32(-1.234567890123))),
+        ("LenF32PowNeg96", TypedValue("IfcLengthMeasure", Real32(2.0**-96))),
+        ("LenF32Pow87", TypedValue("IfcLengthMeasure", Real32(2.0**87))),
+        ("LenF32Pow90", TypedValue("IfcLengthMeasure", Real32(2.0**90))),
+        ("LenF32Max", TypedValue("IfcLengthMeasure", Real32(3.4028234663852886e38))),
+        ("LenF32Min", TypedValue("IfcLengthMeasure", Real32(-3.4028234663852886e38))),
         ("Label", TypedValue("IfcLabel", "Hello")),
         ("Flag", TypedValue("IfcBoolean", True)),
         ("LogTrue", TypedValue("IfcLogical", Logical(True))),
@@ -607,28 +612,73 @@ def test_enumeration_ref_real32_logical_equality_and_hash_invariants():
         assert hash(TypedValue("IfcInteger", np_mod.int64(big))) == hash(TypedValue("IFCINTEGER", big))
         assert TypedValue("IfcInteger", np_mod.int64(big)) != TypedValue("IFCINTEGER", big + 1)
 
-        # Fractional float32 precision boundary: canonicalized to float(np.float32(0.1)) so == is transitive and hash-consistent.
+        # Fractional float32: np.float32 serializes as STEP f32 (matching Real32),
+        # so 0.1 == np.float32(0.1) == Real32(0.1) != float(np.float32(0.1)) with full transitivity & hash consistency.
         a = TypedValue("IfcLengthMeasure", 0.1)
         b = TypedValue("IfcLengthMeasure", np_mod.float32(0.1))
         c = TypedValue("IfcLengthMeasure", float(np_mod.float32(0.1)))
-        assert b == c and c == b
-        assert hash(b) == hash(c)
-        assert a != b and b != a
+        d = TypedValue("IfcLengthMeasure", Real32(0.1))
+        assert a == b == d
+        assert b == a and d == a and d == b
+        assert hash(a) == hash(b) == hash(d)
         assert a != c and c != a
-        table = {a: "f64", b: "f32"}
+        assert b != c and c != b
+        assert d != c and c != d
+        table = {a: "f32_shortest", c: "f64_widened"}
         assert len(table) == 2
-        assert table[a] == "f64"
-        assert table[b] == "f32"
-        assert table[c] == "f32"
-        assert len({a, b, c}) == 2
+        assert table[a] == "f32_shortest"
+        assert table[b] == "f32_shortest"
+        assert table[d] == "f32_shortest"
+        assert table[c] == "f64_widened"
+        assert len({a, b, c, d}) == 2
 
-    # Real32 precision quantization matches STEP shortest f32 representation consistently.
+        # Save/reopen round-trip for bare np.float32(0.1) and np.float32(1.234567890123).
+        with slopifc.create("IFC4") as m_np:
+            with m_np.transaction() as tx:
+                p_01 = tx.create_typed("IfcPropertySingleValue", Name="NP01", NominalValue=b)
+                b_prec = TypedValue("IfcLengthMeasure", np_mod.float32(1.234567890123))
+                p_prec = tx.create_typed("IfcPropertySingleValue", Name="NPPrec", NominalValue=b_prec)
+            assert m_np.by_id(p_01).NominalValue == b == a
+            assert hash(m_np.by_id(p_01).NominalValue) == hash(b) == hash(a)
+            assert m_np.by_id(p_prec).NominalValue == b_prec
+            assert hash(m_np.by_id(p_prec).NominalValue) == hash(b_prec)
+            saved_np = m_np.save_buffered().bytes
+        with slopifc.open_bytes(saved_np) as f_np:
+            assert f_np.by_id(p_01).NominalValue == b == a
+            assert hash(f_np.by_id(p_01).NominalValue) == hash(b)
+            assert f_np.by_id(p_prec).NominalValue == b_prec
+            assert hash(f_np.by_id(p_prec).NominalValue) == hash(b_prec)
+
+    # Real32 precision quantization and extreme/overflow boundaries never raise OverflowError.
     r_prec = TypedValue("IfcLengthMeasure", Real32(1.234567890123))
     r_round = TypedValue("IFCLENGTHMEASURE", 1.2345679)
     assert r_prec == r_round and r_round == r_prec
     assert hash(r_prec) == hash(r_round)
     assert {r_prec: "hit"}[r_round] == "hit"
     assert r_prec != TypedValue("IFCLENGTHMEASURE", 1.234567890123)
+
+    for extreme in (3.4028234663852886e38, -3.4028234663852886e38, 10**400, -(10**400), 1e300, -1e300):
+        tv_ext = TypedValue("IfcLengthMeasure", Real32(extreme))
+        assert tv_ext == TypedValue("IFCLENGTHMEASURE", Real32(extreme))
+        assert hash(tv_ext) == hash(TypedValue("IFCLENGTHMEASURE", Real32(extreme)))
+    assert TypedValue("IfcLengthMeasure", Real32(10**400)) != TypedValue("IfcLengthMeasure", Real32(-(10**400)))
+
+    # NaN values have stable hashes and work as dict keys while preserving NaN != NaN.
+    nan_values = [
+        TypedValue("IfcLengthMeasure", float("nan")),
+        TypedValue("IfcLengthMeasure", Real32(float("nan"))),
+    ]
+    if np_mod is not None:
+        nan_values.extend([
+            TypedValue("IfcLengthMeasure", np_mod.float32("nan")),
+            TypedValue("IfcLengthMeasure", np_mod.float64("nan")),
+            TypedValue("IfcLengthMeasure", Real32(np_mod.float32("nan"))),
+        ])
+    for tv_nan in nan_values:
+        assert hash(tv_nan) == hash(tv_nan)
+        assert tv_nan != tv_nan
+        assert {tv_nan: 1}[tv_nan] == 1
+        assert tv_nan in {tv_nan: 1}
 
     with slopifc.create("IFC4") as model:
         with model.transaction() as tx:
@@ -651,3 +701,37 @@ def test_enumeration_ref_real32_logical_equality_and_hash_invariants():
     assert Logical(True) != Logical(False) != Logical.UNKNOWN
     assert Logical(True) != True and True != Logical(True)
     assert Logical.UNKNOWN != "unknown" and Logical.UNKNOWN != "UNKNOWN"
+
+
+def test_real32_all_powers_of_two_and_special_bits_round_trip():
+    """Every power of two (2^-149..2^127), max/min finite f32, and 0x15ae43fd round-trip equal."""
+    import struct
+
+    values = [2.0**k for k in range(-149, 128)] + [-(2.0**k) for k in range(-149, 128)]
+    for bits in (
+        0x7F7FFFFF, 0xFF7FFFFF,  # +-max finite f32
+        0x00000001, 0x80000001,  # +-min subnormal f32
+        0x00800000, 0x80800000,  # +-min normal f32
+        0x15AE43FD, 0x95AE43FD,  # +-single f32 double-rounding magnitude
+    ):
+        values.append(struct.unpack("<f", struct.pack("<I", bits))[0])
+    values.extend([0.0, -0.0, 55069212.0])
+
+    with slopifc.create("IFC4") as model:
+        entries = []
+        with model.transaction() as tx:
+            for idx, val in enumerate(values):
+                tv = TypedValue("IfcLengthMeasure", Real32(val))
+                eid = tx.create_typed("IfcPropertySingleValue", Name=f"p{idx}", NominalValue=tv)
+                entries.append((eid, tv))
+        for eid, tv in entries:
+            live = model.by_id(eid).NominalValue
+            assert live == tv and tv == live
+            assert hash(live) == hash(tv)
+        saved = model.save_buffered().bytes
+
+    with slopifc.open_bytes(saved) as reopened:
+        for eid, tv in entries:
+            read_back = reopened.by_id(eid).NominalValue
+            assert read_back == tv and tv == read_back
+            assert hash(read_back) == hash(tv)
