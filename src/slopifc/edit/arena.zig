@@ -39,12 +39,18 @@ pub const Arena = struct {
     pub fn indexRun(self: *Arena, size: usize) !u32 {
         const capacity = std.mem.alignForward(usize, @max(size, 1), page_bytes);
         var best: ?u32 = null;
+        var vacant: ?u32 = null;
         for (self.chunks.items, 0..) |chunk, i| {
+            if (chunk.bytes.len == 0 and chunk.pins == 0) vacant = @intCast(i);
             if (chunk.reusable() and chunk.bytes.len == capacity and (best == null or chunk.bytes.len < self.chunks.items[best.?].bytes.len)) best = @intCast(i);
         }
         const index = best orelse acquire: {
-            try self.chunks.ensureUnusedCapacity(self.allocator, 1);
+            if (vacant == null) try self.chunks.ensureUnusedCapacity(self.allocator, 1);
             const bytes = if (wasm) (@import("memory.zig").grow(capacity) orelse return error.OutOfMemory)[0..capacity] else try self.allocator.alloc(u8, capacity);
+            if (vacant) |slot| {
+                self.chunks.items[slot] = .{ .bytes = bytes };
+                break :acquire slot;
+            }
             self.chunks.appendAssumeCapacity(.{ .bytes = bytes });
             break :acquire @as(u32, @intCast(self.chunks.items.len - 1));
         };
@@ -62,14 +68,29 @@ pub const Arena = struct {
         chunk.free = true;
         chunk.used = 0;
     }
+    /// True if any released index-pool chunk still holds allocated pages.
+    pub fn hasFreeIndexRuns(self: *const Arena) bool {
+        for (self.chunks.items) |chunk| {
+            if (chunk.reusable() and chunk.index_pool and !chunk.index_owned and chunk.bytes.len != 0) return true;
+        }
+        return false;
+    }
     /// Free all released index-pool runs so a failed or reclaimed lazy
     /// reference index retains zero bytes against the owner's memory cap.
+    /// Trims trailing vacant slots and frees the list when empty so repeated
+    /// lazy-index failures do not accumulate chunk metadata.
     pub fn reclaimFreeIndexRuns(self: *Arena) void {
         for (self.chunks.items) |*chunk| {
             if (!chunk.reusable() or !chunk.index_pool or chunk.index_owned or chunk.bytes.len == 0) continue;
             if (wasm) @import("memory.zig").releasePages(chunk.bytes) else self.allocator.free(chunk.bytes);
             chunk.* = .{ .bytes = &.{}, .free = true };
         }
+        while (self.chunks.items.len != 0) {
+            const last = self.chunks.items[self.chunks.items.len - 1];
+            if (last.bytes.len != 0 or last.pins != 0) break;
+            self.chunks.items.len -= 1;
+        }
+        if (self.chunks.items.len == 0) self.chunks.clearAndFree(self.allocator);
     }
     pub fn indexRunCost(self: *const Arena, size: usize) u64 {
         const capacity = std.mem.alignForward(usize, @max(size, 1), page_bytes);

@@ -931,15 +931,20 @@ pub fn propertyFailure(model: *Model, err: anyerror, context: HelperFailure) i32
 }
 fn helperRequest(model: *Model, operation: u32, decoded: values.Value, entropy_required: *usize, context: *HelperFailure, output: ?[]align(1) properties.ValueRoute) !u64 {
     try ensureState(model);
-    const had_index = model.overlay != null and model.overlay.?.reference_index != null;
+    const id_mark: edit.EditOverlay.IdCursor = if (model.overlay) |o| o.idCursor() else .{ .next = 0, .first = null, .exhausted = false };
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
         return helperRequestImpl(model, operation, decoded, entropy_required, context, output) catch |err| {
-            if (err == error.OutOfMemory and attempt == 0 and !had_index and model.overlay != null and model.overlay.?.reference_index != null) {
-                model.overlay.?.reclaimReferenceIndexForRetry();
-                context.* = .{};
-                entropy_required.* = 0;
-                continue;
+            if (err == error.OutOfMemory and attempt == 0) {
+                if (model.overlay) |o| {
+                    if (o.reference_index != null or o.arena.hasFreeIndexRuns()) {
+                        o.reclaimReferenceIndexForRetry();
+                        o.restoreIdCursor(id_mark);
+                        context.* = .{};
+                        entropy_required.* = 0;
+                        continue;
+                    }
+                }
             }
             return err;
         };

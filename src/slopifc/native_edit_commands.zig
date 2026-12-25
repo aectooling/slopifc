@@ -115,6 +115,7 @@ fn run(model: *Owner, commands: []const Command, settings: helpers.Settings, scr
     try model.checkRevision(settings.expected);
     try Cancellation.check(settings.cancellation);
     if (model.overlay.pending != null) return error.TransactionActive;
+    const retry_mark = model.retryMark();
     // Prepare before staging, so every command shares one synchronized index.
     try helpers.prepareIndex(model, settings.cancellation);
     const old = model.cursor();
@@ -122,6 +123,26 @@ fn run(model: *Owner, commands: []const Command, settings: helpers.Settings, scr
     errdefer result.release();
     const extra = try helpers.Extra.create();
     result.helper = extra;
+    const saved_context = context.*;
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        runAttempt(model, commands, settings, scratch, result, extra, old, index, context) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and model.recoverFromOom(retry_mark)) {
+                index.* = null;
+                context.* = saved_context;
+                a.free(extra.routes);
+                extra.routes = &.{};
+                extra.view.property_set_id = 0;
+                continue;
+            }
+            return err;
+        };
+        break;
+    }
+    return result;
+}
+
+fn runAttempt(model: *Owner, commands: []const Command, settings: helpers.Settings, scratch: std.mem.Allocator, result: *Result, extra: *helpers.Extra, old: session.Cursor, index: *?usize, context: *Context) !void {
     var routes: std.ArrayList(properties.ValueRoute) = .empty;
     defer routes.deinit(a);
     var set_id: u64 = 0;
@@ -164,7 +185,6 @@ fn run(model: *Owner, commands: []const Command, settings: helpers.Settings, scr
     // Final deferred checks and publication run once, outside staging.
     model.staging = false;
     try helpers.publish(model, result, old, settings.cancellation);
-    return result;
 }
 
 fn stage(model: *Owner, command: Command, scratch: std.mem.Allocator, context: *Context) !*Result {

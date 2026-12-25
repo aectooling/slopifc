@@ -657,12 +657,64 @@ pub const Owner = struct {
         return &self.property_index.?;
     }
 
+    /// Drop the cached property-table index, returning its bytes to the budget.
+    pub fn invalidatePropertyIndex(self: *Owner) void {
+        if (self.property_index) |*idx| idx.deinit();
+        self.property_index = null;
+    }
+
+    /// True if any optional, rebuildable owner-budgeted cache currently holds
+    /// memory that can be evicted so an OutOfMemory mutation can retry.
+    pub fn hasReclaimableCaches(self: *const Owner) bool {
+        return self.property_index != null or
+            self.prepared_semantics != null or
+            self.overlay.reference_index != null or
+            self.overlay.arena.hasFreeIndexRuns();
+    }
+
+    /// Evict all optional, rebuildable owner-budgeted caches before retrying
+    /// an OutOfMemory mutation on the unindexed scan path.
+    pub fn reclaimCachesForRetry(self: *Owner) bool {
+        if (!self.hasReclaimableCaches()) return false;
+        self.invalidatePropertyIndex();
+        if (self.prepared_semantics) |*prepared| prepared.deinit();
+        self.prepared_semantics = null;
+        if (self.overlay.reference_index != null) {
+            self.overlay.reclaimReferenceIndexForRetry();
+        } else {
+            self.overlay.arena.reclaimFreeIndexRuns();
+        }
+        return true;
+    }
+
+    pub const RetryMark = struct {
+        ids: edit.EditOverlay.IdCursor,
+        refused_capacity: bool,
+    };
+
+    pub fn retryMark(self: *const Owner) RetryMark {
+        return .{
+            .ids = self.overlay.idCursor(),
+            .refused_capacity = self.budget.refused_capacity,
+        };
+    }
+
+    /// After a speculative mutation rolled back on OutOfMemory, evict all
+    /// optional caches and restore the ID cursor and refusal flag so a single
+    /// fallback retry succeeds without burning Express IDs.
+    pub fn recoverFromOom(self: *Owner, mark: RetryMark) bool {
+        if (self.staging or self.overlay.pending != null) return false;
+        if (!self.reclaimCachesForRetry()) return false;
+        self.overlay.restoreIdCursor(mark.ids);
+        self.budget.refused_capacity = mark.refused_capacity;
+        return true;
+    }
+
     fn invalidateReads(self: *Owner) void {
         self.dirty_cache = null;
         if (self.prepared_semantics) |*prepared| prepared.deinit();
         self.prepared_semantics = null;
-        if (self.property_index) |*idx| idx.deinit();
-        self.property_index = null;
+        self.invalidatePropertyIndex();
     }
 
     /// The current stamp, read under the owner lock so it never pairs a

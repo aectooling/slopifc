@@ -125,10 +125,11 @@ pub const Graph = struct {
             if (plain) return found;
         }
         var iter = try value.refs();
+        var found = false;
         while (try iter.next()) |entry| {
-            if (entry == target) return true;
+            if (entry == target) found = true;
         }
-        return false;
+        return found;
     }
     /// Scan reference tokens only in live rows of a permitted holder type.
     pub noinline fn holders(g: *const Graph, target: u64, names: []const []const u8) ![]u64 {

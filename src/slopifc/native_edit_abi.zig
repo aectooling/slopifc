@@ -1052,6 +1052,23 @@ fn commit(model: *Owner, attrs: []const Attribute, options: Options, context: *C
     const result = try Result.create(2, attrs.len);
     errdefer result.release();
     const old = model.cursor();
+    const retry_mark = model.retryMark();
+    const saved_context = context.*;
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        commitAttempt(model, attrs, options, result, old, context) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and model.recoverFromOom(retry_mark)) {
+                context.* = saved_context;
+                continue;
+            }
+            return err;
+        };
+        break;
+    }
+    return result;
+}
+
+fn commitAttempt(model: *Owner, attrs: []const Attribute, options: Options, result: *Result, old: session.Cursor, context: *Context) !void {
     try model.overlay.begin();
     errdefer model.overlay.abort();
     for (attrs, 0..) |attr, i| {
@@ -1081,7 +1098,6 @@ fn commit(model: *Owner, attrs: []const Attribute, options: Options, context: *C
         return err;
     };
     model.mutation(result, summary, old);
-    return result;
 }
 pub export fn slopifc_native_edit_commit(owner: ?*Owner, attrs: ?[*]const Attribute, count: u64, input: ?*const Options, out: ?*?*Result, err_out: ?*?*Error) Status {
     reset(err_out);
@@ -1118,10 +1134,25 @@ fn history(model: *Owner, operation: History, options: Options) !*Result {
     // As for the preflight. A failed clear keeps a shared head, and a
     // successful one advances the stamp, so `mutation` drops the head.
     if (operation == .clear) model.pins.invalidateUnshared();
-    const summary = switch (operation) {
-        .undo => try o.undo(),
-        .redo => try o.redo(),
-        .clear => try o.nativeClearHistory(model.budget.headroom()),
+    const retry_mark = model.retryMark();
+    var attempt: u8 = 0;
+    const summary = while (true) : (attempt += 1) {
+        break (switch (operation) {
+            .undo => o.undo(),
+            .redo => o.redo(),
+            .clear => o.nativeClearHistory(model.budget.headroom()),
+        }) catch |err| {
+            if (attempt == 0) {
+                if (err == error.OutOfMemory and model.recoverFromOom(retry_mark)) continue;
+                if (operation == .clear and err == error.ClearHistoryHeadroom and (model.property_index != null or model.prepared_semantics != null)) {
+                    model.invalidatePropertyIndex();
+                    if (model.prepared_semantics) |*prepared| prepared.deinit();
+                    model.prepared_semantics = null;
+                    continue;
+                }
+            }
+            return err;
+        };
     };
     model.mutation(result, summary, old);
     return result;

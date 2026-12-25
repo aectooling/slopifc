@@ -248,13 +248,30 @@ pub const EditOverlay = struct {
         get: *const fn (*const anyopaque) u64,
     };
 
+    pub const IdCursor = struct {
+        next: u64,
+        first: ?u64,
+        exhausted: bool,
+    };
+    /// Snapshot the Express ID allocator cursor so an internal OOM retry after
+    /// cache eviction does not burn Express IDs from a rolled-back attempt.
+    pub fn idCursor(self: *const EditOverlay) IdCursor {
+        return .{ .next = self.next_id, .first = self.first_new_id, .exhausted = self.ids_exhausted };
+    }
+    pub fn restoreIdCursor(self: *EditOverlay, cursor: IdCursor) void {
+        std.debug.assert(self.pending == null);
+        self.next_id = cursor.next;
+        self.first_new_id = cursor.first;
+        self.ids_exhausted = cursor.exhausted;
+    }
+
     /// A cache allocation failure must not prevent an otherwise affordable edit.
     /// Explicit release remains sticky; OOM deferral can be retried after clear.
     pub fn ensureReferenceIndexForHelper(self: *EditOverlay, base: Base) !void {
         return self.ensureReferenceIndexForHelperCancellable(base, null);
     }
     /// Native lazy preparation: the same fallback, polling the caller's token.
-    /// Cancellation propagates and leaves no index published.
+    /// Cancellation propagates and leaves no index or unpublished pages retained.
     pub fn ensureReferenceIndexForHelperCancellable(self: *EditOverlay, base: Base, cancellation: ?reference.Index.Cancellation) !void {
         if (self.reference_index != null or self.reference_scan_mode) return;
         self.prepareReferenceIndexImpl(base, std.math.maxInt(u64), cancellation) catch |err| {
@@ -291,6 +308,16 @@ pub const EditOverlay = struct {
     }
     fn prepareReferenceIndexImpl(self: *EditOverlay, base: Base, cap: u64, cancellation: ?reference.Index.Cancellation) !void {
         if (self.reference_index != null) return;
+        // Reclaim any partial/unpublished index pages and dirty-set scratch on
+        // any preparation failure (OutOfMemory, Cancelled, etc.).
+        errdefer {
+            self.reference_dirty.deinit(self.allocator);
+            self.reference_dirty = .empty;
+            self.reference_dirty_rows.deinit(self.allocator);
+            self.reference_dirty_rows = .empty;
+            self.reference_dirty_removed = 0;
+            self.arena.reclaimFreeIndexRuns();
+        }
         const effective_cap = if (self.shared_reference_headroom) |h| @min(cap, h.get(h.ctx)) else cap;
         var index = if (self.shared_reference) |shared|
             try reference.Index.borrow(self.allocator, &self.arena, try shared.segment(base, effective_cap, cancellation), effective_cap)

@@ -261,6 +261,21 @@ fn bootstrapOptions(allocator: std.mem.Allocator, request: *const Bootstrap) !au
 
 fn bootstrap(model: *Owner, request: *const Bootstrap, options: Options, context: *Context) !*Result {
     try admit(model, options);
+    const retry_mark = model.retryMark();
+    const saved_context = context.*;
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        return bootstrapAttempt(model, request, options, context) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and model.recoverFromOom(retry_mark)) {
+                context.* = saved_context;
+                continue;
+            }
+            return err;
+        };
+    }
+}
+
+fn bootstrapAttempt(model: *Owner, request: *const Bootstrap, options: Options, context: *Context) !*Result {
     var scratch = std.heap.ArenaAllocator.init(model.budget.allocator());
     defer scratch.deinit();
     const parsed = try bootstrapOptions(scratch.allocator(), request);
@@ -270,11 +285,9 @@ fn bootstrap(model: *Owner, request: *const Bootstrap, options: Options, context
     const random = try entropy(buffer[0..required], parsed.stable_ids or request.flags & bootstrap_random_bytes != 0, request.random_bytes);
     const old = model.cursor();
     try model.overlay.begin();
+    errdefer model.overlay.abort();
     const ids = try authoring.bootstrap(&model.overlay, model.base(), parsed, random);
-    const result = Result.create(2, model.overlay.pending.?.ids.items.len) catch |err| {
-        model.overlay.abort();
-        return err;
-    };
+    const result = try Result.create(2, model.overlay.pending.?.ids.items.len);
     errdefer result.release();
     _ = try publish(model, result, old, options);
     result.created = .{ .bootstrap = ids };
@@ -303,6 +316,17 @@ pub export fn slopifc_native_edit_bootstrap(owner: ?*Owner, request: ?*const Boo
 
 fn stampHeader(model: *Owner, request: *const HeaderStamp, options: Options) !*Result {
     try admit(model, options);
+    const retry_mark = model.retryMark();
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        return stampHeaderAttempt(model, request, options) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and model.recoverFromOom(retry_mark)) continue;
+            return err;
+        };
+    }
+}
+
+fn stampHeaderAttempt(model: *Owner, request: *const HeaderStamp, options: Options) !*Result {
     var scratch = std.heap.ArenaAllocator.init(model.budget.allocator());
     defer scratch.deinit();
     const parsed = try stamp(scratch.allocator(), request, HeaderFields.read(request));
@@ -310,6 +334,7 @@ fn stampHeader(model: *Owner, request: *const HeaderStamp, options: Options) !*R
     errdefer result.release();
     const old = model.cursor();
     try model.overlay.begin();
+    errdefer model.overlay.abort();
     try header.stage(&model.overlay, model.base(), parsed);
     _ = try publish(model, result, old, options);
     return result;
@@ -358,6 +383,7 @@ pub export fn slopifc_native_edit_begin_transaction(owner: ?*Owner, input: ?*con
     const context: Context = .{ .expected = abi.expected(options), .current = model.overlay.revision };
     admit(model, options) catch |err| return abi.fail(err_out, err, context);
     const token = std.math.add(u64, model.transaction_counter, 1) catch return abi.fail(err_out, error.RevisionOverflow, context);
+    if (model.budget.cap != 0) model.invalidatePropertyIndex();
     model.overlay.begin() catch |err| return abi.fail(err_out, err, context);
     model.transaction_counter = token;
     model.transaction = token;
@@ -916,22 +942,23 @@ fn build(comptime builder: Builder, model: *Owner, request: *const Request(build
     // from the global allocator but count against the cap during the call.
     const placed = builder == .products or builder == .products_v2 or builder == .storeys;
     const output_bytes = rows * @sizeOf(u64) * @as(u64, if (placed) 2 else 1);
-    try model.budget.charge(output_bytes);
+    const retry_mark = model.retryMark();
+    model.budget.charge(output_bytes) catch |err| {
+        if (err == error.OutOfMemory and token == null and model.recoverFromOom(retry_mark)) {
+            try model.budget.charge(output_bytes);
+        } else return err;
+    };
     defer model.budget.discharge(output_bytes);
     const result = try Result.create(2, 0);
     errdefer result.release();
     result.created_ids = try a.alloc(u64, @intCast(rows));
     if (placed) result.placement_ids = try a.alloc(u64, @intCast(rows));
     const old = model.cursor();
-    const had_index = model.overlay.reference_index != null;
-    const prev_refused = model.budget.refused_capacity;
     const saved_context = context.*;
     var attempt: u8 = 0;
     const range, const done = while (true) : (attempt += 1) {
         break stageAndPublishBuilder(builder, model, request, result, old, token, options, context) catch |err| {
-            if (builder == .byog and err == error.OutOfMemory and attempt == 0 and token == null and !had_index and model.overlay.reference_index != null) {
-                model.overlay.reclaimReferenceIndexForRetry();
-                model.budget.refused_capacity = prev_refused;
+            if (err == error.OutOfMemory and attempt == 0 and token == null and model.recoverFromOom(retry_mark)) {
                 context.* = saved_context;
                 continue;
             }
@@ -1128,6 +1155,21 @@ fn bimRequest(model: *Owner, bytes: Bytes, options: Options, command: bool, cont
         try model.checkRevision(abi.expected(options));
         try Cancellation.check(options.cancellation);
     }
+    const retry_mark = model.retryMark();
+    const saved_context = context.*;
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        return bimRequestAttempt(model, bytes, options, command, context) catch |err| {
+            if (command and err == error.OutOfMemory and attempt == 0 and model.recoverFromOom(retry_mark)) {
+                context.* = saved_context;
+                continue;
+            }
+            return err;
+        };
+    }
+}
+
+fn bimRequestAttempt(model: *Owner, bytes: Bytes, options: Options, command: bool, context: *Context) !*Result {
     const old = model.cursor();
     var arena = std.heap.ArenaAllocator.init(model.budget.allocator());
     defer arena.deinit();

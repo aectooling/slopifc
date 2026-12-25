@@ -1005,3 +1005,39 @@ test "ReplaceProductGeometry scratch scales linearly under shared spatial contai
     const per_large = large_bytes / 2047;
     try t.expect(per_large <= per_small * 2);
 }
+
+test "Graph.hasRef and Graph.parent reject malformed trailing list members" {
+    const ctx = @import("authoring_context.zig");
+    const records = @import("../parser/record_store.zig");
+    const schema_ifc4: Schema = .ifc4;
+    const fixture = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,$,$);",
+        "#10=IFCWALL('0000000000000000000010',$,'W',$,$,$,$,$,$);",
+        "#13=IFCBUILDINGSTOREY('0000000000000000000013',$,'S',$,$,$,$,$,.ELEMENT.,0.);",
+        "#14=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000014',$,$,$,(#10,$),#13);",
+    });
+    const lookup: records.TypeLookup = .{
+        .context = &schema_ifc4,
+        .entityIndex = struct {
+            fn f(c: *const anyopaque, name: []const u8) ?u16 {
+                return @as(*const Schema, @ptrCast(@alignCast(c))).entityIndex(name);
+            }
+        }.f,
+        .entityName = struct {
+            fn f(c: *const anyopaque, id: u16) []const u8 {
+                return @as(*const Schema, @ptrCast(@alignCast(c))).entityName(id);
+            }
+        }.f,
+        .entityCount = schema_ifc4.entityCount(),
+    };
+    var store = try records.RecordStore.initEditable(t.allocator, try t.allocator.dupe(u8, fixture), lookup, null);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, @intCast(store.count()));
+    defer o.deinit();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = scratch.allocator() };
+    try t.expectError(error.MalformedToken, g.hasRef(14, 4, 10));
+    try t.expectError(error.MalformedToken, g.parent(10, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5));
+}
