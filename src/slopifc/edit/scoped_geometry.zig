@@ -512,6 +512,7 @@ const FullRows = struct {
         }
         const row = try self.rows.next() orelse return null;
         var live = liveRow(self.borrow, self.source_backed, row);
+        if (live.base_row) |base| live.base_row = self.leading_row + base;
         if (!live.source_backed and self.skip_omitted and omitFromFull(schema, row.type_id, live.record)) {
             live.source_backed = true;
             live.record = "";

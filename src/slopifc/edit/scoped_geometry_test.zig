@@ -619,3 +619,119 @@ test "edited, appended, deleted and restored omitted rows stay visible in window
         try expectSameDetails(&oracle_report, &report);
     }
 }
+
+test "window mode adds leading_row to untouched base row after deleted slot (#299)" {
+    // Downward bump allocator places patched overlay bodies at strictly lower
+    // addresses than the base store, deterministically forcing leading_row > 0.
+    const ReverseBump = struct {
+        buf: []u8,
+        cursor: usize,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const base_addr = @intFromPtr(self.buf.ptr);
+            const cur_addr = base_addr + self.cursor;
+            if (cur_addr < len) return null;
+            const raw_addr = cur_addr - len;
+            const aligned_addr = raw_addr & ~(alignment.toByteUnits() - 1);
+            if (aligned_addr < base_addr) return null;
+            self.cursor = aligned_addr - base_addr;
+            return @ptrFromInt(aligned_addr);
+        }
+        fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+            return false;
+        }
+        fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+            return null;
+        }
+        fn free(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
+    };
+
+    const backing = try a.alloc(u8, 512 * 1024);
+    defer a.free(backing);
+    var bump: ReverseBump = .{ .buf = backing, .cursor = backing.len };
+    const rev_alloc = bump.allocator();
+
+    const rows = [_][]const u8{
+        "#10=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#11=IFCDIRECTION((0.,0.,1.));",
+        "#12=IFCDIRECTION((1.,0.,0.));",
+        "#13=IFCAXIS2PLACEMENT3D(#10,#11,#12);",
+        "#14=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+        "#15=IFCUNITASSIGNMENT((#14));",
+        "#16=IFCPROJECT('0YvctVUKr0kugbFTf53O9L',$,'P',$,$,$,$,$,#15);",
+        "#20=IFCCARTESIANPOINT((10.,20.,30.));",
+        "#21=IFCAXIS2PLACEMENT3D(#20,#11,#12);",
+        "#22=IFCLOCALPLACEMENT($,#21);",
+        "#501=IFCSTRUCTURALLOADSINGLEFORCE('F',0.,0.,-10.,$,$,$);",
+        "#1=IFCPROPERTYSINGLEVALUE('Prop1',$,IFCLABEL('One'),$);",
+        "#2=IFCPROPERTYSINGLEVALUE('Prop2',$,IFCLABEL('Two'),$);",
+        "#3=IFCSTRUCTURALPOINTACTION('0000000000000000000003',$,'Act',$,$,#22,$,#501,.GLOBAL_COORDS.,.F.);",
+    };
+
+    const model = try pin_test.Model.open(rev_alloc, document("IFC4", &rows), 77);
+    const o = &model.overlay;
+    try o.begin();
+    try model.replace(1, "#1=IFCPROPERTYSINGLEVALUE('Prop1Edited',$,IFCLABEL('Updated'),$);");
+    try o.delete(model.base(), model.rowOf(2));
+    _ = try o.commit(model.base());
+
+    const snapshot = try model.acquire();
+    defer snapshot.releaseLocked();
+    var borrow = try pin.Borrow.begin(snapshot);
+    defer borrow.end();
+    const saved = try pin_test.saveSnapshot(a, snapshot);
+    defer a.free(saved);
+    const oracle = try Oracle.open(saved);
+    defer oracle.close();
+
+    const analytic = @import("../analytic/queries.zig");
+    var oracle_ctx = try analytic.Context.initFile(a, &oracle.file);
+    defer oracle_ctx.deinit();
+    var oracle_batch = try oracle_ctx.query(a, &.{ 1, 2, 3 }, .{});
+    defer oracle_batch.deinit();
+    const oracle_json = try oracle_batch.json(a);
+    defer a.free(oracle_json);
+
+    var saw_window_leading = false;
+    for (modes) |mode| {
+        var stats: scoped.Stats = .{};
+        var proj: scoped.Projection = undefined;
+        try proj.init(a, &borrow, .{ .scope = .full, .topology = mode }, &stats);
+        defer proj.deinit();
+        if (mode == .window) {
+            try t.expect(proj.window != null);
+            try t.expect(proj.window.?.leading_row > 0);
+            saw_window_leading = true;
+        }
+        const prev = proj.bind();
+        defer proj.unbind(prev);
+
+        for ([_]u64{ 1, 2, 3 }) |id| {
+            const exp = oracle.file.byId(id);
+            const got = proj.file.byId(id);
+            if (exp) |e| {
+                const g = got orelse return error.TestUnexpectedResult;
+                try t.expectEqualStrings(e.type_name, g.type_name);
+                try t.expectEqualStrings(std.mem.trimEnd(u8, e.source, " \t\r\n"), std.mem.trimEnd(u8, g.source, " \t\r\n"));
+                try t.expectEqual(oracle.file.productPlacementAttr(e), proj.file.productPlacementAttr(g));
+            } else {
+                try t.expect(got == null);
+            }
+        }
+        try t.expectEqual(@import("../parser/ifc_file.zig").ProductPlacementAttr{ .ref_ = 22 }, proj.file.productPlacementAttr(proj.file.byId(3).?));
+
+        var ctx = try analytic.Context.initFile(a, &proj.file);
+        defer ctx.deinit();
+        var batch = try ctx.query(a, &.{ 1, 2, 3 }, .{});
+        defer batch.deinit();
+        const got_json = try batch.json(a);
+        defer a.free(got_json);
+        try t.expectEqualStrings(oracle_json, got_json);
+        try t.expectEqualSlices(f64, &.{ 10, 20, 30 }, &batch.products[2].records[0].frame.?.origin);
+    }
+    try t.expect(saw_window_leading);
+}
