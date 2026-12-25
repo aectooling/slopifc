@@ -68,12 +68,19 @@ pub const Expansion = struct {
     holder: u64,
     reason: enum { descendants, spatial_ancestry, aggregate_parent, opening_host, host_opening, fill_opening, required_owner },
 };
+pub const Omission = struct {
+    entity: u64,
+    kept_entity: u64,
+    type_name: []const u8,
+    reason: enum { excluded_endpoint, unsupported_relationship },
+};
 pub const Summary = struct {
     input_rows: u32,
     output_rows: u32 = 0,
     rewritten_rows: u32 = 0,
     output_bytes: u64 = 0,
     expanded_products: u32 = 0,
+    omitted_relationships: u32 = 0,
     ignored_ids: u32 = 0,
     conflicts: u32 = 0,
 };
@@ -89,6 +96,7 @@ pub const Plan = struct {
     summary: Summary,
     conflict: ?Conflict = null,
     expansions: std.ArrayList(Expansion) = .empty,
+    omissions: std.ArrayList(Omission) = .empty,
     allocator: Allocator,
     keep: Mask = .{},
     unchanged_base: Mask = .{},
@@ -101,6 +109,7 @@ pub const Plan = struct {
         while (patches.next()) |bytes| self.allocator.free(bytes.*);
         self.patches.deinit(self.allocator);
         self.expansions.deinit(self.allocator);
+        self.omissions.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -112,6 +121,12 @@ pub const Plan = struct {
 
     pub fn expansionPage(self: *const Plan, offset: u32, limit: u32) []const Expansion {
         const items = self.expansions.items;
+        const start = @min(items.len, offset);
+        return items[start..][0..@min(items.len - start, limit)];
+    }
+
+    pub fn omissionPage(self: *const Plan, offset: u32, limit: u32) []const Omission {
+        const items = self.omissions.items;
         const start = @min(items.len, offset);
         return items[start..][0..@min(items.len - start, limit)];
     }
@@ -188,7 +203,7 @@ pub const Planner = struct {
 
     fn clearMode(self: *Planner) void {
         switch (self.mode) {
-            .extract => |*state| state.branches.deinit(self.work.a),
+            .extract => |*state| state.deinit(self.work.a),
             .strip => |*state| state.deinit(self.work.a),
             .graph => |*state| state.deinit(self.work.a),
             else => {},
@@ -334,6 +349,29 @@ const Role = enum {
     template,
     material,
     classification,
+    document,
+    library,
+    approval,
+    constraint,
+    group,
+    coordinate_op,
+    connects_ports,
+    connects_realizing,
+    connects_elements,
+    space_boundary,
+    services_buildings,
+    referenced_spatial,
+    assigns_product,
+    structural_member,
+    structural_activity,
+    structural_element,
+    covers_elements,
+    covers_spaces,
+    flow_control,
+    defines_by_object,
+    positions,
+    interferes,
+    declares,
     styled,
     layer,
     colour,
@@ -343,7 +381,17 @@ const Role = enum {
     material_properties,
     profile_properties,
 };
-const RoleSpec = struct { name: []const u8, a: []const u8, b: []const u8 = "", members: bool = false };
+const RoleSpec = struct {
+    name: []const u8,
+    a: []const u8,
+    a_alt: []const u8 = "",
+    b: []const u8 = "",
+    c: []const u8 = "",
+    opt_a: []const u8 = "",
+    opt_b: []const u8 = "",
+    members: bool = false,
+    induced: bool = false,
+};
 const roles = std.enums.EnumArray(Role, RoleSpec).init(.{
     .aggregate = .{ .name = "IFCRELAGGREGATES", .a = "RelatingObject", .b = "RelatedObjects", .members = true },
     .nest = .{ .name = "IFCRELNESTS", .a = "RelatingObject", .b = "RelatedObjects", .members = true },
@@ -358,6 +406,29 @@ const roles = std.enums.EnumArray(Role, RoleSpec).init(.{
     .template = .{ .name = "IFCRELDEFINESBYTEMPLATE", .a = "RelatingTemplate", .b = "RelatedPropertySets", .members = true },
     .material = .{ .name = "IFCRELASSOCIATESMATERIAL", .a = "RelatingMaterial", .b = "RelatedObjects", .members = true },
     .classification = .{ .name = "IFCRELASSOCIATESCLASSIFICATION", .a = "RelatingClassification", .b = "RelatedObjects", .members = true },
+    .document = .{ .name = "IFCRELASSOCIATESDOCUMENT", .a = "RelatingDocument", .b = "RelatedObjects", .members = true },
+    .library = .{ .name = "IFCRELASSOCIATESLIBRARY", .a = "RelatingLibrary", .b = "RelatedObjects", .members = true },
+    .approval = .{ .name = "IFCRELASSOCIATESAPPROVAL", .a = "RelatingApproval", .b = "RelatedObjects", .members = true },
+    .constraint = .{ .name = "IFCRELASSOCIATESCONSTRAINT", .a = "RelatingConstraint", .b = "RelatedObjects", .members = true },
+    .group = .{ .name = "IFCRELASSIGNSTOGROUP", .a = "RelatingGroup", .b = "RelatedObjects", .members = true },
+    .coordinate_op = .{ .name = "IFCCOORDINATEOPERATION", .a = "SourceCRS" },
+    .connects_ports = .{ .name = "IFCRELCONNECTSPORTS", .a = "RelatingPort", .b = "RelatedPort", .opt_a = "RealizingElement", .induced = true },
+    .connects_realizing = .{ .name = "IFCRELCONNECTSWITHREALIZINGELEMENTS", .a = "RelatingElement", .b = "RelatedElement", .c = "RealizingElements", .induced = true },
+    .connects_elements = .{ .name = "IFCRELCONNECTSELEMENTS", .a = "RelatingElement", .b = "RelatedElement", .induced = true },
+    .space_boundary = .{ .name = "IFCRELSPACEBOUNDARY", .a = "RelatingSpace", .b = "RelatedBuildingElement", .opt_a = "ParentBoundary", .opt_b = "CorrespondingBoundary", .induced = true },
+    .services_buildings = .{ .name = "IFCRELSERVICESBUILDINGS", .a = "RelatingSystem", .b = "RelatedBuildings", .members = true, .induced = true },
+    .referenced_spatial = .{ .name = "IFCRELREFERENCEDINSPATIALSTRUCTURE", .a = "RelatingStructure", .b = "RelatedElements", .members = true, .induced = true },
+    .assigns_product = .{ .name = "IFCRELASSIGNSTOPRODUCT", .a = "RelatingProduct", .b = "RelatedObjects", .members = true, .induced = true },
+    .structural_member = .{ .name = "IFCRELCONNECTSSTRUCTURALMEMBER", .a = "RelatingStructuralMember", .b = "RelatedStructuralConnection", .induced = true },
+    .structural_activity = .{ .name = "IFCRELCONNECTSSTRUCTURALACTIVITY", .a = "RelatingElement", .b = "RelatedStructuralActivity", .induced = true },
+    .structural_element = .{ .name = "IFCRELCONNECTSSTRUCTURALELEMENT", .a = "RelatingElement", .b = "RelatedStructuralMember", .induced = true },
+    .covers_elements = .{ .name = "IFCRELCOVERSBLDGELEMENTS", .a = "RelatingBuildingElement", .b = "RelatedCoverings", .members = true, .induced = true },
+    .covers_spaces = .{ .name = "IFCRELCOVERSSPACES", .a = "RelatingSpace", .a_alt = "RelatedSpace", .b = "RelatedCoverings", .members = true, .induced = true },
+    .flow_control = .{ .name = "IFCRELFLOWCONTROLELEMENTS", .a = "RelatingFlowElement", .b = "RelatedControlElements", .members = true, .induced = true },
+    .defines_by_object = .{ .name = "IFCRELDEFINESBYOBJECT", .a = "RelatingObject", .b = "RelatedObjects", .members = true, .induced = true },
+    .positions = .{ .name = "IFCRELPOSITIONS", .a = "RelatingPositioningElement", .b = "RelatedProducts", .members = true, .induced = true },
+    .interferes = .{ .name = "IFCRELINTERFERESELEMENTS", .a = "RelatingElement", .b = "RelatedElement", .opt_a = "InterferenceSpace", .induced = true },
+    .declares = .{ .name = "IFCRELDECLARES", .a = "RelatingContext", .b = "RelatedDefinitions", .members = true, .induced = true },
     .styled = .{ .name = "IFCSTYLEDITEM", .a = "Item" },
     .layer = .{ .name = "IFCPRESENTATIONLAYERASSIGNMENT", .a = "", .b = "AssignedItems", .members = true },
     .colour = .{ .name = "IFCINDEXEDCOLOURMAP", .a = "MappedTo" },
@@ -368,7 +439,19 @@ const roles = std.enums.EnumArray(Role, RoleSpec).init(.{
     .profile_properties = .{ .name = "IFCPROFILEPROPERTIES", .a = "ProfileDefinition" },
 });
 
-const BoundRole = struct { kind: Role, a: ?u16, b: ?u16 };
+const no_col = std.math.maxInt(u16);
+const BoundRole = struct {
+    kind: Role,
+    a: u16 = no_col,
+    b: u16 = no_col,
+    c: u16 = no_col,
+    opt_a: u16 = no_col,
+    opt_b: u16 = no_col,
+
+    fn col(value: u16) ?u16 {
+        return if (value == no_col) null else value;
+    }
+};
 const RepresentationOwner = enum { product_representation, map, aspect };
 const BoundRepresentationOwner = struct { kind: RepresentationOwner, column: u16 };
 const Rules = struct {
@@ -378,6 +461,9 @@ const Rules = struct {
     spatial_structure: ?u16,
     project: ?u16,
     root: ?u16,
+    group: ?u16,
+    port: ?u16,
+    relationship: ?u16,
     placement: ?u16,
     context: ?u16,
     unit: ?u16,
@@ -401,6 +487,9 @@ const Rules = struct {
             .spatial_structure = schema.entityIndex("IFCSPATIALSTRUCTUREELEMENT"),
             .project = schema.entityIndex("IFCPROJECT"),
             .root = schema.entityIndex("IFCROOT"),
+            .group = schema.entityIndex("IFCGROUP"),
+            .port = schema.entityIndex("IFCPORT"),
+            .relationship = schema.entityIndex("IFCRELATIONSHIP"),
             .placement = schema.entityIndex("IFCOBJECTPLACEMENT"),
             .context = schema.entityIndex("IFCREPRESENTATIONCONTEXT"),
             .unit = schema.entityIndex("IFCUNITASSIGNMENT"),
@@ -435,7 +524,16 @@ const Rules = struct {
                 const rule = roles.get(kind);
                 const base = schema.entityIndex(rule.name) orelse continue;
                 if (schema.isA(entity, base)) {
-                    result.table[i] = .{ .kind = kind, .a = schema.attrIndex(entity, rule.a), .b = schema.attrIndex(entity, rule.b) };
+                    const a_col = (if (rule.a.len != 0) schema.attrIndex(entity, rule.a) else null) orelse
+                        (if (rule.a_alt.len != 0) schema.attrIndex(entity, rule.a_alt) else null);
+                    result.table[i] = .{
+                        .kind = kind,
+                        .a = a_col orelse no_col,
+                        .b = (if (rule.b.len != 0) schema.attrIndex(entity, rule.b) else null) orelse no_col,
+                        .c = (if (rule.c.len != 0) schema.attrIndex(entity, rule.c) else null) orelse no_col,
+                        .opt_a = (if (rule.opt_a.len != 0) schema.attrIndex(entity, rule.opt_a) else null) orelse no_col,
+                        .opt_b = (if (rule.opt_b.len != 0) schema.attrIndex(entity, rule.opt_b) else null) orelse no_col,
+                    };
                     break;
                 }
             }
@@ -517,12 +615,30 @@ const ExtractWork = struct {
     request: Request.Extract,
     rows: pin.Rows,
     branches: Queue = .{},
+    induced: std.ArrayList(u32) = .empty,
+    induced_index: usize = 0,
+    induced_done: bool = false,
     selected: usize = 0,
-    phase: enum { products, spatial, index, branches, closure, trim } = .products,
+    phase: enum { products, spatial, index, branches, closure, induced, trim, omissions } = .products,
 
     fn init(work: *Work, request: Request.Extract) !ExtractWork {
         work.branch = try Mask.initEmpty(work.a, work.view.slotBound());
         return .{ .request = request, .rows = work.view.rows() };
+    }
+
+    fn deinit(self: *ExtractWork, a: Allocator) void {
+        self.branches.deinit(a);
+        self.induced.deinit(a);
+    }
+
+    fn finishClosure(self: *ExtractWork, work: *Work) void {
+        work.inverse.deinit(work.a);
+        work.branch.deinit(work.a);
+        work.branch = .{};
+        self.induced.deinit(work.a);
+        self.induced = .empty;
+        self.rows = work.view.rows();
+        self.phase = .trim;
     }
 
     fn advance(self: *ExtractWork, work: *Work, quota: usize) !bool {
@@ -535,13 +651,17 @@ const ExtractWork = struct {
                     self.selected += 1;
                     try work.poll(16);
                     const row = work.lookup(id);
-                    if (row == null or !work.is(row.?, if (spatial) work.rules.spatial else work.rules.product)) {
+                    const valid = if (row) |found|
+                        if (spatial) work.is(found, work.rules.spatial) else (work.is(found, work.rules.product) or work.is(found, work.rules.group))
+                    else
+                        false;
+                    if (!valid) {
                         work.plan.summary.ignored_ids += 1;
                         continue;
                     }
                     const chosen = row.?;
                     try work.include(chosen, null);
-                    if (spatial and !work.branch.isSet(chosen.slot)) {
+                    if ((spatial or work.is(chosen, work.rules.group)) and !work.branch.isSet(chosen.slot)) {
                         work.branch.set(chosen.slot);
                         try self.branches.push(work.a, chosen.slot);
                     }
@@ -556,7 +676,7 @@ const ExtractWork = struct {
                 }
             },
             .index => {
-                if (try scanRow(work, &self.rows, quota)) |row| try work.indexExtract(row) else self.phase = .branches;
+                if (try scanRow(work, &self.rows, quota)) |row| try work.indexExtract(row, &self.induced) else self.phase = .branches;
             },
             .branches => {
                 if (self.branches.pop(work.a)) |slot| {
@@ -568,19 +688,45 @@ const ExtractWork = struct {
                 if (work.queue.pop(work.a)) |slot| {
                     try work.poll(16);
                     try work.expandClosure(slot);
+                } else if (!self.induced_done) {
+                    self.induced_done = true;
+                    self.induced_index = 0;
+                    self.phase = .induced;
                 } else {
-                    work.inverse.deinit(work.a);
-                    work.branch.deinit(work.a);
-                    work.branch = .{};
-                    self.rows = work.view.rows();
-                    self.phase = .trim;
+                    self.finishClosure(work);
+                }
+            },
+            .induced => {
+                if (self.induced_index < self.induced.items.len) {
+                    const slot = self.induced.items[self.induced_index];
+                    self.induced_index += 1;
+                    try work.poll(16);
+                    if (work.plan.keep.isSet(slot)) continue;
+                    const row = work.view.rowAt(slot).?;
+                    const role = work.rules.get(row).?;
+                    if (try work.shouldKeepInduced(row, role)) try work.include(row, null);
+                } else if (work.queue.head != null) {
+                    self.phase = .closure;
+                } else {
+                    self.finishClosure(work);
                 }
             },
             .trim => {
-                const row = (try scanRow(work, &self.rows, quota)) orelse return true;
+                const row = (try scanRow(work, &self.rows, quota)) orelse {
+                    self.rows = work.view.rows();
+                    self.phase = .omissions;
+                    continue;
+                };
                 if (!work.plan.keep.isSet(row.slot)) continue;
                 const role = work.rules.get(row) orelse continue;
                 if (Work.trimColumn(role)) |col| try work.trim(row, col, work.plan.keep);
+                if (work.plan.keep.isSet(row.slot)) try work.trimOptionalRefs(row, role);
+            },
+            .omissions => {
+                const row = (try scanRow(work, &self.rows, quota)) orelse return true;
+                if (work.plan.keep.isSet(row.slot)) continue;
+                if (!work.is(row, work.rules.relationship)) continue;
+                try work.recordOmission(row);
             },
         };
         return false;
@@ -644,7 +790,7 @@ const StripWork = struct {
                 };
                 if (work.rules.get(row)) |role| {
                     if (self.request.properties and role.kind == .properties) {
-                        _ = try work.seed(row, role.a.?, &self.candidates);
+                        _ = try work.seed(row, BoundRole.col(role.a).?, &self.candidates);
                         self.candidates.set(row.slot);
                         self.forced.set(row.slot);
                         continue;
@@ -694,7 +840,7 @@ const StripWork = struct {
                 try self.conditional.append(work.a, slot);
                 self.conditional_mask.set(slot);
                 try work.candidate(row, &self.candidates, true);
-                if (role.kind == .template) _ = try work.seed(row, role.a.?, &self.candidates);
+                if (role.kind == .template) _ = try work.seed(row, BoundRole.col(role.a).?, &self.candidates);
             },
             .roots => {
                 const row = (try scanRow(work, &self.rows, quota)) orelse {
@@ -752,7 +898,7 @@ const StripWork = struct {
     fn touches(self: *const StripWork, work: *Work, row: Row, role: BoundRole, mask: Mask) !bool {
         const col = Work.conditionalColumn(role, self.request).?;
         return try work.touches(row, col, mask, true) or
-            (role.kind == .aspect and work.ref(row, col) == null and try work.touches(row, role.b.?, mask, true));
+            (role.kind == .aspect and work.ref(row, col) == null and try work.touches(row, BoundRole.col(role.b).?, mask, true));
     }
 };
 
@@ -893,15 +1039,19 @@ const Work = struct {
         };
     }
 
-    fn indexExtract(self: *Work, row: Row) !void {
+    fn indexExtract(self: *Work, row: Row, induced: *std.ArrayList(u32)) !void {
         if (self.is(row, self.rules.project)) try self.include(row, null);
         const role = self.rules.get(row) orelse return;
+        if (roles.get(role.kind).induced) {
+            try induced.append(self.a, row.slot);
+            return;
+        }
         for ([_]?u16{
             switch (role.kind) {
-                .aggregate, .nest, .containment, .voids, .projects, .adheres, .port, .styled, .colour, .texture, .aspect, .material_rep, .material_properties, .profile_properties => role.a,
+                .aggregate, .nest, .containment, .group, .coordinate_op, .voids, .projects, .adheres, .port, .styled, .colour, .texture, .aspect, .material_rep, .material_properties, .profile_properties => BoundRole.col(role.a),
                 else => null,
             },
-            role.b,
+            BoundRole.col(role.b),
         }) |col| {
             var refs = Scanner.initFragment(self.attr(row, col));
             while (refs.next()) |id| {
@@ -913,6 +1063,7 @@ const Work = struct {
 
     fn expandBranch(self: *Work, slot: u32, branches: *Queue) !void {
         const parent = self.view.rowAt(slot).?;
+        const is_group = self.is(parent, self.rules.group);
         var index = self.inverse.heads[slot];
         while (index != none) {
             try self.poll(16);
@@ -920,14 +1071,20 @@ const Work = struct {
             index = link.next;
             const holder = self.view.rowAt(link.holder).?;
             const role = self.rules.get(holder).?;
-            if (role.kind != .aggregate and role.kind != .nest and role.kind != .containment) continue;
-            if (self.ref(holder, role.a) != parent.id) continue;
-            var refs = Scanner.initFragment(self.attr(holder, role.b));
+            if (is_group) {
+                if (role.kind != .group) continue;
+            } else {
+                if (role.kind != .aggregate and role.kind != .nest and role.kind != .containment) continue;
+            }
+            if (self.ref(holder, BoundRole.col(role.a)) != parent.id) continue;
+            if (is_group) try self.include(holder, null);
+            const b_col = BoundRole.col(role.b) orelse continue;
+            var refs = Scanner.initFragment(self.attr(holder, b_col));
             while (refs.next()) |id| {
                 try self.poll(16);
-                const child = self.lookup(id) orelse return self.fail(.{ .kind = .missing_reference, .entity = id, .holder = holder.id, .role = self.roleName(holder, role.b.?) });
+                const child = self.lookup(id) orelse return self.fail(.{ .kind = .missing_reference, .entity = id, .holder = holder.id, .role = self.roleName(holder, b_col) });
                 try self.include(child, .{ .entity = child.id, .holder = holder.id, .reason = .descendants });
-                if (!self.branch.isSet(child.slot)) {
+                if ((!is_group or self.is(child, self.rules.group)) and !self.branch.isSet(child.slot)) {
                     self.branch.set(child.slot);
                     try branches.push(self.a, child.slot);
                 }
@@ -946,15 +1103,125 @@ const Work = struct {
             const holder = self.view.rowAt(link.holder).?;
             const role = self.rules.get(holder).?;
             switch (role.kind) {
-                .aggregate, .nest, .containment => if (self.ref(holder, role.a) == row.id) continue,
+                .aggregate, .containment, .group => if (self.ref(holder, BoundRole.col(role.a)) == row.id) continue,
+                .nest => if (self.ref(holder, BoundRole.col(role.a)) == row.id) {
+                    if (BoundRole.col(role.b)) |b_col| {
+                        var has_port = false;
+                        var refs = Scanner.initFragment(self.attr(holder, b_col));
+                        while (refs.next()) |id| {
+                            try self.poll(16);
+                            const child = self.lookup(id) orelse return self.fail(.{ .kind = .missing_reference, .entity = id, .holder = holder.id, .role = self.roleName(holder, b_col) });
+                            if (self.is(child, self.rules.port)) {
+                                try self.include(child, .{ .entity = child.id, .holder = holder.id, .reason = .required_owner });
+                                has_port = true;
+                            }
+                        }
+                        if (has_port) try self.include(holder, null);
+                    }
+                    continue;
+                },
                 else => {},
             }
             try self.include(holder, null);
         }
     }
 
+    fn hasKeptRef(self: *Work, row: Row, col: ?u16) !?u64 {
+        var refs = Scanner.initFragment(self.attr(row, col));
+        while (refs.next()) |id| {
+            try self.poll(16);
+            if (self.lookup(id)) |target| if (self.plan.keep.isSet(target.slot)) return id;
+        }
+        return null;
+    }
+
+    fn shouldKeepInduced(self: *Work, row: Row, role: BoundRole) !bool {
+        const a_col = BoundRole.col(role.a) orelse return false;
+        const a_id = self.ref(row, a_col) orelse return false;
+        const a_row = self.lookup(a_id) orelse return false;
+        if (!self.plan.keep.isSet(a_row.slot)) return false;
+
+        if (BoundRole.col(role.b)) |b_col| {
+            if (roles.get(role.kind).members) {
+                if ((try self.hasKeptRef(row, b_col)) == null) return false;
+            } else {
+                const raw = self.attr(row, b_col);
+                const val = lazy.scan(raw) orelse return false;
+                if (val.kind == .omitted and self.view.schema().attributeOptionalAt(row.type_id, b_col)) {
+                    // Optional secondary endpoint (e.g. IFC2X3 virtual IfcRelSpaceBoundary).
+                } else {
+                    if (val.kind != .ref) return false;
+                    const b_row = self.lookup(val.ref) orelse return false;
+                    if (!self.plan.keep.isSet(b_row.slot)) return false;
+                }
+            }
+        }
+        if (BoundRole.col(role.c)) |c_col| {
+            if ((try self.hasKeptRef(row, c_col)) == null) return false;
+        }
+        return true;
+    }
+
     fn trimColumn(role: BoundRole) ?u16 {
-        return if (roles.get(role.kind).members and role.kind != .adheres and role.kind != .aspect) role.b else null;
+        if (BoundRole.col(role.c)) |col| return col;
+        return if (roles.get(role.kind).members and role.kind != .adheres and role.kind != .aspect) BoundRole.col(role.b) else null;
+    }
+
+    fn trimOptionalRefs(self: *Work, row: Row, role: BoundRole) !void {
+        for ([_]?u16{ BoundRole.col(role.opt_a), BoundRole.col(role.opt_b) }) |maybe_col| {
+            const col = maybe_col orelse continue;
+            const id = self.ref(row, col) orelse continue;
+            if (self.lookup(id)) |target| {
+                if (!self.plan.keep.isSet(target.slot)) try self.splice(row, col, "$");
+            }
+        }
+    }
+
+    fn recordOmission(self: *Work, row: Row) !void {
+        const role = self.rules.get(row);
+        if (role == null) {
+            // Skip IfcRoot attributes (0..3: GlobalId, OwnerHistory, Name, Description)
+            // so shared OwnerHistory never flags unrelated dropped relationships.
+            var attrs = self.view.attributes(row);
+            var col: u16 = 0;
+            while (attrs.next()) |raw| : (col += 1) {
+                if (col < 4) continue;
+                var scan = Scanner.initFragment(raw);
+                while (scan.next()) |id| {
+                    try self.poll(16);
+                    if (self.lookup(id)) |target| if (self.plan.keep.isSet(target.slot)) {
+                        self.plan.summary.omitted_relationships += 1;
+                        try self.plan.omissions.append(self.a, .{
+                            .entity = row.id,
+                            .kept_entity = id,
+                            .type_name = self.view.schema().entityName(row.type_id),
+                            .reason = .unsupported_relationship,
+                        });
+                        return;
+                    };
+                }
+            }
+            return;
+        }
+        const bound = role.?;
+        const kept_id: ?u64 = switch (bound.kind) {
+            .aggregate, .nest, .containment, .typing, .properties, .template, .material, .classification, .document, .library, .approval, .constraint, .group, .voids, .projects, .adheres, .port => null,
+            .fills, .services_buildings => try self.hasKeptRef(row, BoundRole.col(bound.a)),
+            .referenced_spatial, .declares => try self.hasKeptRef(row, BoundRole.col(bound.b)),
+            .connects_ports, .connects_realizing, .connects_elements, .space_boundary, .assigns_product, .structural_member, .structural_activity, .structural_element, .covers_elements, .covers_spaces, .flow_control, .defines_by_object, .positions, .interferes => (try self.hasKeptRef(row, BoundRole.col(bound.a))) orelse
+                (try self.hasKeptRef(row, BoundRole.col(bound.b))) orelse
+                (try self.hasKeptRef(row, BoundRole.col(bound.c))),
+            else => null,
+        };
+        if (kept_id) |id| {
+            self.plan.summary.omitted_relationships += 1;
+            try self.plan.omissions.append(self.a, .{
+                .entity = row.id,
+                .kept_entity = id,
+                .type_name = self.view.schema().entityName(row.type_id),
+                .reason = .excluded_endpoint,
+            });
+        }
     }
 
     fn followForward(self: *Work, row: Row) !void {
@@ -966,10 +1233,14 @@ const Work = struct {
             while (scan.next()) |id| try self.follow(row, id, null);
             return;
         }
+        const bound = role.?;
+        const trim_col = trimColumn(bound);
+        const opt_a = BoundRole.col(bound.opt_a);
+        const opt_b = BoundRole.col(bound.opt_b);
         var attrs = self.view.attributes(row);
         var col: u16 = 0;
         while (attrs.next()) |raw| : (col += 1) {
-            if (trimColumn(role.?) == col) continue;
+            if (trim_col == col or opt_a == col or opt_b == col) continue;
             var scan = Scanner.initFragment(raw);
             while (scan.next()) |id| try self.follow(row, id, role);
         }
@@ -986,7 +1257,7 @@ const Work = struct {
                 .containment => .spatial_ancestry,
                 .aggregate, .nest => .aggregate_parent,
                 .fills => .fill_opening,
-                .voids => if (self.ref(holder, edge.a) == id) .opening_host else .host_opening,
+                .voids => if (self.ref(holder, BoundRole.col(edge.a)) == id) .opening_host else .host_opening,
                 .projects, .adheres, .port => .required_owner,
                 else => return self.fail(.{ .kind = .unsupported_edge, .entity = id, .holder = holder.id }),
             } else .required_owner,
@@ -1060,28 +1331,33 @@ const Work = struct {
         const role = self.rules.get(row).?;
         switch (role.kind) {
             .layer, .template => {
-                if (!try self.touches(row, role.b.?, self.plan.keep, true))
-                    return self.requiredHolder(row, role.b.?);
-                try self.trim(row, role.b.?, self.plan.keep);
+                const col = BoundRole.col(role.b).?;
+                if (!try self.touches(row, col, self.plan.keep, true))
+                    return self.requiredHolder(row, col);
+                try self.trim(row, col, self.plan.keep);
             },
             .aspect => {
                 if (schema == .ifc2x3)
                     return self.requiredShape(row, role);
-                if (self.ref(row, role.a)) |id| if (self.lookup(id)) |parent| {
-                    if (!self.plan.keep.isSet(parent.slot)) try self.splice(row, role.a.?, "$");
+                const col = BoundRole.col(role.a).?;
+                if (self.ref(row, col)) |id| if (self.lookup(id)) |parent| {
+                    if (!self.plan.keep.isSet(parent.slot)) try self.splice(row, col, "$");
                 };
             },
-            .styled, .colour, .texture => if (!try self.touches(row, role.a.?, self.plan.keep, true))
-                return self.requiredHolder(row, role.a.?),
+            .styled, .colour, .texture => {
+                const col = BoundRole.col(role.a).?;
+                if (!try self.touches(row, col, self.plan.keep, true))
+                    return self.requiredHolder(row, col);
+            },
             else => unreachable,
         }
     }
 
     fn conditionalColumn(role: BoundRole, request: Request.Strip) ?u16 {
         return switch (role.kind) {
-            .layer => if (request.geometry) role.b else null,
-            .aspect, .styled, .colour, .texture => if (request.geometry) role.a else null,
-            .template => if (request.properties) role.b else null,
+            .layer => if (request.geometry) BoundRole.col(role.b) else null,
+            .aspect, .styled, .colour, .texture => if (request.geometry) BoundRole.col(role.a) else null,
+            .template => if (request.properties) BoundRole.col(role.b) else null,
             else => null,
         };
     }
@@ -1127,7 +1403,7 @@ const Work = struct {
             var attrs = self.view.attributes(row);
             var col: u32 = 0;
             while (attrs.next()) |raw| : (col += 1) {
-                if (col == role.?.b.?) continue;
+                if (col == BoundRole.col(role.?.b).?) continue;
                 var refs = Scanner.initFragment(raw);
                 while (refs.next()) |id| try self.collectEdge(id, candidates, geometry);
             }
@@ -1188,7 +1464,7 @@ const Work = struct {
     }
 
     fn requiredShape(self: *Work, row: Row, role: BoundRole) error{TransformConflict} {
-        const shape = self.ref(row, role.a) orelse row.id;
+        const shape = self.ref(row, BoundRole.col(role.a)) orelse row.id;
         const holder = self.shape_holders.get(row.slot) orelse
             if (self.lookup(shape)) |target| self.shape_holders.get(target.slot) else null;
         return self.fail(.{
@@ -1354,18 +1630,30 @@ const Work = struct {
 
     fn checkRole(self: *Work, graph: *Graph, row: Row, role: BoundRole) !void {
         const bytes = self.record(row);
-        const a = if (role.a) |col| try self.checkEndpoint(row, bytes, col) else null;
-        const col = role.b orelse return;
+        const a = if (BoundRole.col(role.a)) |col| try self.checkEndpoint(row, bytes, col) else null;
+        if (BoundRole.col(role.b)) |col| {
+            if (!roles.get(role.kind).members) {
+                const b = try self.checkEndpoint(row, bytes, col);
+                if (role.kind == .fills) {
+                    const fill = b orelse return self.invalid(row, col, null);
+                    try graph.unique(self, &graph.fills, fill, a.?, row, "FillsVoids");
+                    try self.checkFillPlacement(row, a.?, fill);
+                }
+            } else {
+                try self.checkMemberList(graph, row, bytes, col, role.kind, a);
+            }
+        }
+        if (BoundRole.col(role.c)) |col| {
+            try self.checkMemberList(graph, row, bytes, col, role.kind, a);
+        }
+        for ([_]?u16{ BoundRole.col(role.opt_a), BoundRole.col(role.opt_b) }) |maybe_col| {
+            if (maybe_col) |col| _ = try self.checkEndpoint(row, bytes, col);
+        }
+    }
+
+    fn checkMemberList(self: *Work, graph: *Graph, row: Row, bytes: []const u8, col: u16, kind: Role, a: ?Row) !void {
         const raw = edit.EditOverlay.attr(bytes, col) orelse return self.invalid(row, col, null);
         const value = lazy.scan(raw) orelse return self.invalid(row, col, null);
-        if (!roles.get(role.kind).members) {
-            const b = (try self.checkEndpoint(row, bytes, col)) orelse return self.invalid(row, col, null);
-            if (role.kind == .fills) {
-                try graph.unique(self, &graph.fills, b, a.?, row, "FillsVoids");
-                try self.checkFillPlacement(row, a.?, b);
-            }
-            return;
-        }
         if (value.kind != .list) return self.invalid(row, col, null);
         const desc = self.node(row, col);
         const child = self.view.schema().validationTable().node(desc.target);
@@ -1375,7 +1663,7 @@ const Work = struct {
             try self.poll(16);
             const target = self.lookup(id) orelse return self.invalid(row, col, id);
             if (!safe.admits(self.view.schema(), child, target.type_id)) return self.invalid(row, col, id);
-            switch (role.kind) {
+            switch (kind) {
                 .aggregate => {
                     if (self.view.schema() == .ifc2x3 and graph.nests.contains(target.slot)) return self.competingParent(target, row);
                     try graph.unique(self, &graph.parents, target, a.?, row, "Decomposes");

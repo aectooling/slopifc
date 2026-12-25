@@ -44,6 +44,13 @@ export interface IfcTransformExpansion {
   readonly reason: 'descendants' | 'spatial_ancestry' | 'aggregate_parent' | 'opening_host' | 'host_opening' | 'fill_opening' | 'required_owner'
 }
 
+export interface IfcTransformOmission {
+  readonly entity: bigint
+  readonly keptEntity: bigint
+  readonly typeName: string
+  readonly reason: 'excluded_endpoint' | 'unsupported_relationship'
+}
+
 export interface IfcTransformMapping {
   readonly donor: bigint
   /** Zero for pruned donor rows, which have no output ID. */
@@ -69,6 +76,7 @@ export interface IfcTransformPlan extends AsyncDisposable {
   readonly rewrittenRows: number
   readonly outputBytes: number
   readonly expandedProducts: number
+  readonly omittedRelationships: number
   readonly ignoredIDs: number
   readonly scratchPeakBytes: number
   readonly pinnedBytes: number
@@ -78,9 +86,14 @@ export interface IfcTransformPlan extends AsyncDisposable {
   readonly expansions: readonly IfcTransformExpansion[]
   /** True when a conflicted plan has further expansions beyond the available preview. */
   readonly expansionsTruncated: boolean
+  /** First 64 omitted relationships attached to retained entities, in source order. */
+  readonly omissions: readonly IfcTransformOmission[]
+  /** True when a conflicted plan has further omissions beyond the available preview. */
+  readonly omissionsTruncated: boolean
   readonly mappingCount: number
   readonly guidChangeCount: number
   readExpansions(offset?: number, limit?: number): Promise<readonly IfcTransformExpansion[]>
+  readOmissions(offset?: number, limit?: number): Promise<readonly IfcTransformOmission[]>
   readMappings(offset?: number, limit?: number): Promise<readonly IfcTransformMapping[]>
   readGuidChanges(offset?: number, limit?: number): Promise<readonly IfcTransformGuidChange[]>
   release(): Promise<void>
@@ -127,6 +140,7 @@ export class IfcTransformError extends IfcInvalidStateError {
 }
 
 type ExpansionWire = Omit<IfcTransformExpansion, 'entity' | 'holder'> & { entity: ExpressID | string; holder: ExpressID | string }
+type OmissionWire = { entity: ExpressID | string; kept_entity: ExpressID | string; type_name: string; reason: IfcTransformOmission['reason'] }
 type MappingWire = {
   donor: ExpressID | string
   target: ExpressID | string
@@ -141,12 +155,14 @@ type DonorWire = { stamp: StampWire; schema: number; bom: boolean; rows: number;
 type PlanWire = {
   stamp: StampWire
   donor_stamp?: StampWire
-  summary: { input_rows: number; output_rows: number; rewritten_rows: number; output_bytes: number; expanded_products: number; ignored_ids: number }
+  summary: { input_rows: number; output_rows: number; rewritten_rows: number; output_bytes: number; expanded_products: number; omitted_relationships?: number; ignored_ids: number }
   conflict: (Omit<IfcTransformConflict, 'entity' | 'holder' | 'blockingHolder'> & {
     entity: ExpressID | string; holder: ExpressID | string | null; blocking_holder: ExpressID | string | null
   }) | null
   expansions: ExpansionWire[]
   expansions_truncated?: boolean
+  omissions?: OmissionWire[]
+  omissions_truncated?: boolean
   conflict_side?: IfcTransformConflict['side'] | null
   conflict_holder_side?: IfcTransformConflict['holderSide'] | null
   mapping_count?: number
@@ -156,13 +172,13 @@ type PlanWire = {
 }
 type ResultWire = { emitted_bytes: number; digest: string; digest_algorithm: IfcTransformResult['digestAlgorithm']; scratch_peak: number; pin_bytes?: number }
 
-const CONTROL = { start: 1, next: 2, accept: 3, finish: 4, cancel: 5, release: 6, expansions: 7, mappings: 8, guidChanges: 9 } as const
+const CONTROL = { start: 1, next: 2, accept: 3, finish: 4, cancel: 5, release: 6, expansions: 7, mappings: 8, guidChanges: 9, omissions: 10 } as const
 const RELAY = { donor_open: 1, donor_next: 2, donor_check: 3, donor_close: 4, target_open: 5, target_add: 6, target_plan: 7, single_open: 8, single_step: 9 } as const
 
 export type TransformCall =
   | { op: 'plan'; view: number; input: Uint8Array }
   | { op: 'start'; view: number; id: number; chunkBytes: number }
-  | { op: 'expansions' | 'mappings' | 'guidChanges'; id: number; offset: number; limit: number }
+  | { op: 'expansions' | 'omissions' | 'mappings' | 'guidChanges'; id: number; offset: number; limit: number }
   | { op: 'relay'; action: keyof typeof RELAY; id?: number; view?: number; input?: Uint8Array; batch?: boolean }
   | { op: 'next' | 'accept' | 'finish' | 'cancel' | 'release'; id: number }
 export type TransformReply =
@@ -170,6 +186,7 @@ export type TransformReply =
   | { op: 'next'; chunk?: Uint8Array }
   | { op: 'finish'; report: ResultWire }
   | { op: 'expansions'; items: ExpansionWire[] }
+  | { op: 'omissions'; items: OmissionWire[] }
   | { op: 'mappings'; items: MappingWire[] }
   | { op: 'guidChanges'; items: GuidChangeWire[] }
   | { op: 'relay'; id: number; bytes: Uint8Array }
@@ -190,6 +207,7 @@ export function dispatchTransform(model: object, call: TransformCall): Transform
     case 'next': return bytes.length === 0 ? { op: 'next' } : { op: 'next', chunk: bytes }
     case 'finish': return { op: 'finish', report: JSON.parse(new TextDecoder().decode(bytes)) as ResultWire }
     case 'expansions': return { op: 'expansions', items: JSON.parse(new TextDecoder().decode(bytes)) as ExpansionWire[] }
+    case 'omissions': return { op: 'omissions', items: JSON.parse(new TextDecoder().decode(bytes)) as OmissionWire[] }
     case 'mappings': return { op: 'mappings', items: JSON.parse(new TextDecoder().decode(bytes)) as MappingWire[] }
     case 'guidChanges': return { op: 'guidChanges', items: JSON.parse(new TextDecoder().decode(bytes)) as GuidChangeWire[] }
     default: return { op: call.op }
@@ -395,6 +413,12 @@ function expansionPage(items: ExpansionWire[]): readonly IfcTransformExpansion[]
   return Object.freeze(items.map(item => Object.freeze({ ...item, entity: BigInt(item.entity), holder: BigInt(item.holder) })))
 }
 
+function omissionPage(items: OmissionWire[]): readonly IfcTransformOmission[] {
+  return Object.freeze(items.map(item => Object.freeze({
+    entity: BigInt(item.entity), keptEntity: BigInt(item.kept_entity), typeName: item.type_name, reason: item.reason,
+  })))
+}
+
 export function transformMethods(invoke: Invoke, resolveView?: ViewResolver): IfcTransformMethods {
   const endpoint = { invoke, resolveView }
   let plans: WeakMap<IfcTransformPlan, { id: number; view: IfcSessionReadView | undefined; donor: DonorEndpoint | undefined; active: boolean }> | undefined
@@ -425,12 +449,17 @@ export function transformMethods(invoke: Invoke, resolveView?: ViewResolver): If
       }
       const conflict = report.conflict
       const expansions = expansionPage(id === 0 ? report.expansions.slice(0, 64) : report.expansions)
+      const omissionsWire = report.omissions ?? []
+      const omissions = omissionPage(id === 0 ? omissionsWire.slice(0, 64) : omissionsWire)
+      const omittedRelationships = report.summary.omitted_relationships ?? omissions.length
       const plan: IfcTransformPlan = Object.freeze({
         input: stamp(report.stamp), policy,
         ...(report.donor_stamp === undefined ? {} : { donor: stamp(report.donor_stamp) }),
         inputRows: report.summary.input_rows, outputRows: report.summary.output_rows,
         rewrittenRows: report.summary.rewritten_rows, outputBytes: report.summary.output_bytes,
-        expandedProducts: report.summary.expanded_products, ignoredIDs: report.summary.ignored_ids,
+        expandedProducts: report.summary.expanded_products,
+        omittedRelationships,
+        ignoredIDs: report.summary.ignored_ids,
         scratchPeakBytes: report.scratch_peak,
         pinnedBytes: report.pin_bytes ?? 0,
         conflict: conflict === null ? null : Object.freeze({
@@ -442,6 +471,8 @@ export function transformMethods(invoke: Invoke, resolveView?: ViewResolver): If
         }),
         expansions,
         expansionsTruncated: report.expansions_truncated ?? (id === 0 && report.summary.expanded_products > expansions.length),
+        omissions,
+        omissionsTruncated: report.omissions_truncated ?? (id === 0 && omittedRelationships > omissions.length),
         mappingCount: report.mapping_count ?? 0,
         guidChangeCount: report.guid_change_count ?? 0,
         async readExpansions(offset = 0, limit = 64) {
@@ -450,6 +481,13 @@ export function transformMethods(invoke: Invoke, resolveView?: ViewResolver): If
           const reply = await invoke({ op: 'expansions', id, offset, limit }).catch(error => { throw failure(error, false) })
           if (reply.op !== 'expansions') throw new IfcInvalidStateError('unexpected transform expansion page')
           return expansionPage(reply.items)
+        },
+        async readOmissions(offset = 0, limit = 64) {
+          checkPage(offset, limit)
+          if (id === 0) return Object.freeze(omissions.slice(offset, offset + limit))
+          const reply = await invoke({ op: 'omissions', id, offset, limit }).catch(error => { throw failure(error, false) })
+          if (reply.op !== 'omissions') throw new IfcInvalidStateError('unexpected transform omission page')
+          return omissionPage(reply.items)
         },
         async readMappings(offset = 0, limit = 64) {
           checkPage(offset, limit)

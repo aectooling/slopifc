@@ -269,11 +269,14 @@ fn stepSingle(registry: *Registry, stored: *Stored, quota: usize) !Response {
     stored.planning = null;
     const plan = &stored.plan.?;
     const preview = plan.expansionPage(0, 64);
+    const omission_preview = plan.omissionPage(0, 64);
     stored.report = try std.json.Stringify.valueAlloc(stored.memory.interface(), .{
         .stamp = plan.stamp,
         .summary = plan.summary,
         .expansions = preview,
         .expansions_truncated = plan.conflict != null and preview.len < plan.expansions.items.len,
+        .omissions = omission_preview,
+        .omissions_truncated = plan.conflict != null and omission_preview.len < plan.omissions.items.len,
         .conflict = plan.conflict,
         .scratch_peak = stored.memory.peak,
         .pin_bytes = pin_bytes,
@@ -320,7 +323,7 @@ fn start(model: *models.Model, registry: *Registry, stored: *Stored, view_id: u3
     stored.job = job;
 }
 
-const Operation = enum(u32) { start = 1, next, accept, finish, cancel, release, expansions, mappings, guid_changes };
+const Operation = enum(u32) { start = 1, next, accept, finish, cancel, release, expansions, mappings, guid_changes, omissions };
 pub export fn slopifc_wasm_edit_transform_control(handle: u32, id: u32, operation: u32, view_id: u32, bytes: u32, out: *align(1) Response) i32 {
     if (mem.validateOutput(Response, out, "invalid transform response")) |status| return status;
     const op = std.enums.fromInt(Operation, operation) orelse return failure(error.InvalidArgument);
@@ -378,13 +381,14 @@ fn control(model: *models.Model, registry: *Registry, index: usize, op: Operatio
             item.clearStage(registry.owner);
         },
         .release => registry.plans.swapRemove(index).dispose(registry.owner),
-        .expansions, .mappings, .guid_changes => {
+        .expansions, .mappings, .guid_changes, .omissions => {
             if (bytes == 0 or bytes > 256) return error.InvalidArgument;
             a.free(item.report);
             item.report = &.{};
             const json_options: std.json.Stringify.Options = .{ .emit_nonportable_numbers_as_strings = true };
             item.report = switch (op) {
                 .expansions => try std.json.Stringify.valueAlloc(a, if (item.plan) |*plan| plan.expansionPage(view_id, bytes) else &.{}, json_options),
+                .omissions => try std.json.Stringify.valueAlloc(a, if (item.plan) |*plan| plan.omissionPage(view_id, bytes) else &.{}, json_options),
                 .mappings => try std.json.Stringify.valueAlloc(a, if (item.merge_plan) |*plan| plan.mappingPage(view_id, bytes) else &.{}, json_options),
                 .guid_changes => guid: {
                     const list = if (item.merge_plan) |*plan| plan.guid_changes.items else &.{};
@@ -638,6 +642,7 @@ fn finishPlan(item: *Stored, registry: *Registry) !Response {
         .mapping_count = plan.mappings.items.len,
         .guid_change_count = plan.guid_changes.items.len,
         .expansions = @as([]const transform.Expansion, &.{}),
+        .omissions = @as([]const transform.Omission, &.{}),
         .scratch_peak = item.memory.peak + relay_buffers,
         .pin_bytes = stage.pin_bytes,
     }, .{ .emit_nonportable_numbers_as_strings = true });

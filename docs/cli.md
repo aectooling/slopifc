@@ -275,7 +275,53 @@ zigcconvert strip input.ifc --geometry --properties --output stripped.ifc
 zigcconvert merge target.ifc donor.ifc --output federation.ifc
 ```
 
-Repeat `--product` and `--spatial-branch` to select multiple IDs. For `strip`,
+Repeat `--product` and `--spatial-branch` to select multiple IDs. `--product`
+accepts `IfcProduct` IDs as well as `IfcGroup` IDs (including `IfcSystem`,
+`IfcDistributionSystem`, `IfcDistributionCircuit`, `IfcBuiltSystem` and
+`IfcZone`, expanding grouped members recursively).
+
+### What `extract` preserves, trims, and omits
+
+- **Preserved with every extract:** `IfcProject`, required spatial ancestry,
+  project units, retained representation contexts, and every
+  `IfcCoordinateOperation` (`IfcMapConversion`, `IfcMapConversionScaled`,
+  `IfcRigidOperation`) attached to a retained context along with its
+  `TargetCRS` (such as `IfcProjectedCRS`).
+- **Expanded with retained products:** host openings and features
+  (`IfcRelVoidsElement`, `IfcRelProjectsElement`, `IfcRelAdheresToElement`),
+  openings filled by retained fills (`IfcRelFillsElement`), and ports attached
+  to retained elements (`IfcRelNests` for `IfcPort`/`IfcDistributionPort` in
+  IFC4/4X3 and `IfcRelConnectsPortToElement` in IFC2X3).
+- **Retained and trimmed to kept members:** spatial/decomposition relations
+  (`IfcRelAggregates`, `IfcRelNests`, `IfcRelContainedInSpatialStructure`),
+  types (`IfcRelDefinesByType`), property sets and templates
+  (`IfcRelDefinesByProperties`, `IfcRelDefinesByTemplate`), materials,
+  classifications, documents, libraries, approvals, constraints
+  (`IfcRelAssociates*`), and groups/systems/circuits/zones
+  (`IfcRelAssignsToGroup`, `IfcRelAssignsToGroupByFactor`).
+- **Retained when required endpoints are kept:** connectivity, boundary,
+  referencing, and structural relationships (`IfcRelConnectsPorts`,
+  `IfcRelConnectsElements`, `IfcRelConnectsPathElements`,
+  `IfcRelConnectsWithRealizingElements`, `IfcRelSpaceBoundary` 1st/2nd level,
+  `IfcRelServicesBuildings`, `IfcRelReferencedInSpatialStructure`,
+  `IfcRelAssignsToProduct`, `IfcRelConnectsStructuralMember`,
+  `IfcRelConnectsWithEccentricity`, `IfcRelConnectsStructuralActivity`,
+  `IfcRelConnectsStructuralElement`, `IfcRelCoversBldgElements`,
+  `IfcRelCoversSpaces`, `IfcRelFlowControlElements`, `IfcRelDefinesByObject`,
+  `IfcRelPositions`, `IfcRelInterferesElements`, `IfcRelDeclares`). Member
+  lists are trimmed to retained entities and excluded optional references
+  (such as `IfcRelConnectsPorts.RealizingElement` or boundary
+  `ParentBoundary`/`CorrespondingBoundary`) are cleared to `$` so the output
+  has no dangling references.
+- **Omitted and reported:** any relationship attached to a retained entity that
+  is dropped — either because a required peer endpoint was excluded
+  (`excluded_endpoint`) or because the relationship type is not preserved by
+  `extract` (`unsupported_relationship`, such as `IfcRelAssignsToActor`,
+  `IfcRelAssignsToProcess`, or `IfcRelSequence`) — is reported in the plan's
+  `omissions` array and `summary.omitted_relationships` count (printed by
+  `--dry-run` and exposed on the native/WASM transform plan).
+
+For `strip`,
 select either profile or both. Merge requires compatible schema, encoding,
 units and coordinate contexts. It keeps the target header and project and
 joins compatible shared spatial anchors. Project unit assignments must agree,
