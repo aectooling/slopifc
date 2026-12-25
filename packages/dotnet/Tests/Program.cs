@@ -2,6 +2,7 @@ using SlopIfc;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 // End-to-end smoke paths through the managed binding. Core behaviour is tested in Zig.
 var checks = 0;
@@ -862,6 +863,36 @@ foreach (var specialName in new[] { "Ladder", "Ship's ladder", "'Ain Ghazal", @"
     using var m = IfcModel.Open(Encoding.UTF8.GetBytes(voidIfc));
     Check(IfcClashDetector.Detect(m).Clashes.Count == 0, "PROVISIONFORVOID excluded by default");
     Check(IfcClashDetector.Detect(m, options: new() { IgnoreNonPhysical = false }).Clashes.Count == 3, "PROVISIONFORVOID included when IgnoreNonPhysical=false");
+}
+
+// #185: >32,767-char path returns a typed exception instead of crashing the process.
+Throws<IfcEditException>(() => IfcEditModel.Open(new string('x', 56_000)).Dispose());
+Throws<IfcException>(() => IfcModel.Open(new string('x', 56_000)).Dispose());
+
+// #189 & #191: recognize_slab/_roof/_space/_wall_details return named JSON objects; unjoin/unclip accept wall_id.
+using (var m = IfcEditModel.Create(IfcEditSchema.Ifc4,
+    new IfcBootstrapOptions("Wave3") { Spatial = new("S", "B", "G") }, out var ids))
+{
+    var wallId = m.CreateStraightWall(ids.Storey, (0, 0), (5, 0), 0.25, 3, "W").Id("wall_id");
+    var slabId = m.CreateSlab(ids.Storey, [(0, 0), (5, 0), (5, 4)], 0.25, "S").Id();
+    var roofId = m.CreateRoof(ids.Storey, [(0, 0), (5, 0), (5, 4)], 2.5, 0.25, "R", pitchRadians: 0.3).Id();
+    var spaceId = m.CreateSpace(ids.Storey, [(0, 0), (5, 0), (5, 4)], 2.5, "Room", longName: "Hall").Id();
+
+    var recSlab = m.ExecuteBimCommand(JsonSerializer.Serialize(new { query = "recognize_slab", input = slabId })).Output;
+    Check(recSlab.ValueKind == JsonValueKind.Object && recSlab.GetProperty("slab_id").GetUInt64() == slabId
+        && Math.Abs(recSlab.GetProperty("thickness").GetDouble() - 0.25) < 1e-9, $"recognized slab: {recSlab}");
+    var recRoof = m.ExecuteBimCommand(JsonSerializer.Serialize(new { query = "recognize_roof", input = roofId })).Output;
+    Check(recRoof.ValueKind == JsonValueKind.Object && recRoof.GetProperty("roof_id").GetUInt64() == roofId
+        && Math.Abs(recRoof.GetProperty("pitch_radians").GetDouble() - 0.3) < 1e-9, $"recognized roof: {recRoof}");
+    var recSpace = m.ExecuteBimCommand(JsonSerializer.Serialize(new { query = "recognize_space", input = spaceId })).Output;
+    Check(recSpace.ValueKind == JsonValueKind.Object && recSpace.GetProperty("space_id").GetUInt64() == spaceId
+        && recSpace.GetProperty("long_name").GetString() == "Hall", $"recognized space: {recSpace}");
+    var recDetails = m.ExecuteBimCommand(JsonSerializer.Serialize(new { query = "recognize_wall_details", input = wallId })).Output;
+    Check(recDetails.ValueKind == JsonValueKind.Object && recDetails.GetProperty("wall_id").GetUInt64() == wallId
+        && recDetails.GetProperty("clip_count").GetUInt32() == 0, $"recognized wall details: {recDetails}");
+
+    m.ExecuteBimCommand(JsonSerializer.Serialize(new { command = "unjoin_wall", input = new { wall_id = wallId } }));
+    m.ExecuteBimCommand(JsonSerializer.Serialize(new { command = "unclip_wall", input = new { wall_id = wallId } }));
 }
 
 Throws<IfcException>(() => IfcModel.Open(Encoding.UTF8.GetBytes("not IFC")).Dispose());

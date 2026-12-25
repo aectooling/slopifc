@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import difflib
 import hashlib
 import json
 import os
@@ -53,6 +54,10 @@ __all__ = [
     "BrepSurfaceKind",
     "BrepCurveKind",
     "AnalyticBrepColumns",
+    "PlacementFrameColumns",
+    "SweptSolidColumns",
+    "ProductColumns",
+    "MappedItemColumns",
     "InvalidTopologyError",
     "InvalidBrepGeometryError",
     "BrepEncodingUnavailableError",
@@ -421,6 +426,19 @@ def _field(mapping: Mapping, *names, default=None):
         if name in mapping:
             return mapping[name]
     return default
+
+
+def _check_columns(mapping: Mapping, allowed: frozenset[str], context: str) -> None:
+    if not isinstance(mapping, Mapping):
+        raise TypeError(f"{context} must be a mapping")
+    for key in mapping:
+        if key not in allowed:
+            hint = ""
+            if isinstance(key, str):
+                matches = difflib.get_close_matches(key, sorted(allowed), n=1, cutoff=0.6)
+                if matches:
+                    hint = f" (did you mean {matches[0]!r}?)"
+            raise _invalid(f"unknown column {key!r} in {context}{hint}")
 
 
 def _scope(value) -> int:
@@ -1620,10 +1638,17 @@ class _Builders:
         return self._build("slopifc_native_edit_triangle_meshes", columns, expected_revision, cancellation)
 
     @_staging_operation
-    def add_swept_solids(self, columns: Mapping, *, expected_revision=None,
+    def add_swept_solids(self, columns: SweptSolidColumns | Mapping[str, Any], *, expected_revision=None,
                          cancellation: Optional[CancellationToken] = None) -> MutationResult | CreatedIds:
-        """Append extruded or revolved solids, one per row (TS ``addSweptSolids`` columns)."""
+        """Append extruded or revolved solids, one per row (TS ``addSweptSolids`` columns).
+
+        Accepted columns (snake_case or TS camelCase): ``profile_kinds``,
+        ``profile_parameters``, ``placements``, ``kinds`` (or ``sweep_kinds``),
+        ``directions``, ``depths_or_angles``, and optional ``axis_origins``,
+        ``ring_points``, ``ring_offsets``, ``profile_ring_offsets``.
+        """
         _require("swept")
+        _check_columns(columns, _SWEPT_SOLID_COLUMNS, "add_swept_solids")
         keep = _Keep(self._builder_model)
         c = abi.init(abi.SweptSolidColumns())
         c.profile_kinds = _span(keep, _field(columns, "profile_kinds", "profileKinds"), "u1", 1, "profileKinds")
@@ -1651,6 +1676,7 @@ class _Builders:
         Boolean values are accepted for flag columns.
         """
         _require("breps")
+        _check_columns(columns, _ANALYTIC_BREP_COLUMNS, "add_analytic_breps")
         try:
             if isinstance(encoding, str):
                 encoding = {"auto": BrepEncoding.AUTO, "advanced": BrepEncoding.ADVANCED,
@@ -1671,9 +1697,16 @@ class _Builders:
         return self._build("slopifc_native_edit_analytic_breps", c, expected_revision, cancellation)
 
     @_staging_operation
-    def add_products(self, columns: Mapping, *, expected_revision=None,
+    def add_products(self, columns: ProductColumns | Mapping[str, Any], *, expected_revision=None,
                      cancellation: Optional[CancellationToken] = None) -> MutationResult | CreatedIds:
         """Append placed products with Body representations (TS ``addProducts`` columns).
+
+        Accepted columns (snake_case or TS camelCase): ``items``, ``item_offsets``,
+        ``placements``, ``containers``, ``body_context``, ``kinds`` and/or
+        ``type_names``, and optional ``owner_history``, ``names``, ``random_bytes``,
+        ``global_ids``, ``tags``, ``object_types``, ``predefined_types``,
+        ``long_names``, ``overall_heights``, ``overall_widths``,
+        ``extra_representations``.
 
         Supply ``kinds``, ``type_names`` or both. A non-None type name overrides
         the kind for that row. The optional ``tags``, ``object_types``,
@@ -1684,6 +1717,7 @@ class _Builders:
         pair in first appearance order. Each opening needs its own void relationship.
         """
         _require("products")
+        _check_columns(columns, _PRODUCT_COLUMNS, "add_products")
         keep = _Keep(self._builder_model)
         c = abi.init(abi.ProductColumns())
         c.items = _id_span(keep, columns["items"], "items")
@@ -1735,10 +1769,16 @@ class _Builders:
         return self._build("slopifc_native_edit_products", c, expected_revision, cancellation)
 
     @_staging_operation
-    def add_mapped_items(self, columns: Mapping, *, expected_revision=None,
+    def add_mapped_items(self, columns: MappedItemColumns | Mapping[str, Any], *, expected_revision=None,
                          cancellation: Optional[CancellationToken] = None) -> MutationResult | CreatedIds:
-        """One representation map plus one mapped item per transform (TS ``addMappedItems``)."""
+        """One representation map plus one mapped item per transform (TS ``addMappedItems``).
+
+        Accepted columns (snake_case or TS camelCase): ``body_context``,
+        ``items`` or ``representation_map``, ``transforms``, and optional
+        ``scales``, ``mirrored`` (requires explicit ``transforms["axes"]``).
+        """
         _require("mapped")
+        _check_columns(columns, _MAPPED_ITEM_COLUMNS, "add_mapped_items")
         keep = _Keep(self._builder_model)
         c = abi.init(abi.MappedItemColumns())
         c.body_context = keep.id(_field(columns, "body_context", "bodyContext"))
@@ -1751,6 +1791,14 @@ class _Builders:
         c.transforms = _frames(keep, columns["transforms"], "transforms")
         c.scales = _span(keep, columns.get("scales"), "f8", 1, "scales", required=False)
         c.mirrored = _span(keep, columns.get("mirrored"), "u1", 1, "mirrored", required=False)
+        if c.mirrored.count != 0 and c.transforms.axes.count == 0:
+            raise IfcEditError(
+                "invalid_columns",
+                'InvalidMappedItemColumns: column "mirrored" requires explicit transforms.axes',
+                {"column": "mirrored"},
+                status=72,
+                reason="InvalidMappedItemColumns",
+            )
         return self._build("slopifc_native_edit_mapped_items", c, expected_revision, cancellation)
 
 
@@ -2073,6 +2121,64 @@ class BrepCurveKind(IntEnum):
     BSPLINE = 4
 
 
+class PlacementFrameColumns(TypedDict, total=False):
+    """Frame columns accepted for ``placements`` and ``transforms``."""
+
+    positions: Sequence[float] | Sequence[Sequence[float]]
+    axes: Sequence[float] | Sequence[Sequence[float]]
+    ref_directions: Sequence[float] | Sequence[Sequence[float]]
+
+
+class SweptSolidColumns(TypedDict, total=False):
+    """Column dictionary accepted by :meth:`EditableFile.add_swept_solids`."""
+
+    profile_kinds: Sequence[int]
+    profile_parameters: Sequence[float] | Sequence[Sequence[float]]
+    placements: PlacementFrameColumns | Sequence[float] | Sequence[Sequence[float]]
+    kinds: Sequence[int]
+    sweep_kinds: Sequence[int]
+    directions: Sequence[float] | Sequence[Sequence[float]]
+    axis_origins: Sequence[float] | Sequence[Sequence[float]]
+    depths_or_angles: Sequence[float]
+    ring_points: Sequence[float] | Sequence[Sequence[float]]
+    ring_offsets: Sequence[int]
+    profile_ring_offsets: Sequence[int]
+
+
+class ProductColumns(TypedDict, total=False):
+    """Column dictionary accepted by :meth:`EditableFile.add_products`."""
+
+    items: Sequence[Any]
+    item_offsets: Sequence[int]
+    placements: PlacementFrameColumns | Sequence[float] | Sequence[Sequence[float]]
+    containers: Sequence[Any]
+    body_context: Any
+    owner_history: Any
+    kinds: Sequence[int]
+    type_names: Sequence[Optional[str]]
+    names: Sequence[Optional[str]]
+    tags: Sequence[Optional[str]]
+    object_types: Sequence[Optional[str]]
+    predefined_types: Sequence[Any]
+    long_names: Sequence[Optional[str]]
+    overall_heights: Sequence[Optional[float]]
+    overall_widths: Sequence[Optional[float]]
+    extra_representations: Sequence[Optional[Sequence[Any]]]
+    random_bytes: bytes | bytearray | memoryview
+    global_ids: Sequence[str]
+
+
+class MappedItemColumns(TypedDict, total=False):
+    """Column dictionary accepted by :meth:`EditableFile.add_mapped_items`."""
+
+    body_context: Any
+    items: Sequence[Any]
+    representation_map: Any
+    transforms: PlacementFrameColumns | Sequence[float] | Sequence[Sequence[float]]
+    scales: Sequence[float]
+    mirrored: Sequence[int]
+
+
 class _OptionalBrepColumns(TypedDict, total=False):
     item_encodings: Sequence[int]
     surface_int_offsets: Sequence[int]
@@ -2210,6 +2316,45 @@ def _id_span(keep: _Keep, data, name: str) -> abi.Span:
 _PRODUCT_FIELDS = ("type_names", "tags", "object_types", "predefined_types", "long_names",
                    "overall_heights", "overall_widths", "extra_representations")
 
+_FRAME_COLUMNS = frozenset({"positions", "axes", "ref_directions", "refDirections"})
+_SWEPT_SOLID_COLUMNS = frozenset({
+    "profile_kinds", "profileKinds",
+    "profile_parameters", "profileParameters",
+    "placements",
+    "kinds", "sweep_kinds",
+    "directions",
+    "axis_origins", "axisOrigins",
+    "depths_or_angles", "depthsOrAngles",
+    "ring_points", "ringPoints",
+    "ring_offsets", "ringOffsets",
+    "profile_ring_offsets", "profileRingOffsets",
+})
+_PRODUCT_COLUMNS = frozenset({
+    "items",
+    "body_context", "bodyContext",
+    "owner_history", "ownerHistory",
+    "kinds",
+    "placements",
+    "containers",
+    "item_offsets", "itemOffsets",
+    "names",
+    "random_bytes", "randomBytes",
+    "global_ids", "globalIds",
+    *_PRODUCT_FIELDS,
+    *(_camel(key) for key in _PRODUCT_FIELDS),
+})
+_MAPPED_ITEM_COLUMNS = frozenset({
+    "body_context", "bodyContext",
+    "representation_map", "representationMap",
+    "items",
+    "transforms",
+    "scales",
+    "mirrored",
+})
+_ANALYTIC_BREP_COLUMNS = frozenset(
+    {name for name, _, _, _ in abi.BREP_COLUMNS} | {_camel(name) for name, _, _, _ in abi.BREP_COLUMNS}
+)
+
 
 def _resolve_product_kinds(keep, kinds, type_names):
     # Preserve the caller's column, including any pinned NumPy array.
@@ -2264,7 +2409,9 @@ def _frames(keep: _Keep, frames, name: str, required=True) -> abi.Frames:
         if required:
             raise _invalid(f"{name} is required")
         return abi.Frames()
-    if not isinstance(frames, Mapping):
+    if isinstance(frames, Mapping):
+        _check_columns(frames, _FRAME_COLUMNS, name)
+    else:
         frames = {"positions": frames}
     return abi.Frames(
         _span(keep, _field(frames, "positions"), "f8", 3, f"{name}.positions"),
@@ -2765,20 +2912,25 @@ class EditableFile(_Builders):
             output = result.json()
             return BimResult(output, _mutation(result)) if verb == "command" else output
 
-    def execute_bim_command(self, name: str, inputs: Mapping, *, expected_revision=None,
+    def execute_bim_command(self, name: str, inputs: Mapping | int | Entity | Ref, *, expected_revision=None,
                             cancellation: Optional[CancellationToken] = None) -> BimResult:
         """Run a native BIM v1 command in one undoable revision.
 
         Supply snake_case input fields, e.g. ``create_straight_wall`` takes
         ``storey_id``, ``start``, ``end``, ``base_z``, ``thickness``, ``height`` and
-        ``name``. Omit ``random_bytes`` for OS entropy or supply deterministic bytes.
+        ``name``. Commands that take a single wall ID (``unjoin_wall``,
+        ``unclip_wall``) accept either ``{"wall_id": id}`` or the wall ID
+        directly. Omit ``random_bytes`` for OS entropy or supply deterministic bytes.
         """
-        if not isinstance(inputs, Mapping):
-            raise TypeError("BIM command inputs must be a mapping")
-        data = dict(inputs)
-        entropy = data.get("random_bytes")
-        if isinstance(entropy, (bytes, bytearray, memoryview)):
-            data["random_bytes"] = base64.b64encode(entropy).decode("ascii")
+        if isinstance(inputs, Mapping):
+            data = dict(inputs)
+            entropy = data.get("random_bytes")
+            if isinstance(entropy, (bytes, bytearray, memoryview)):
+                data["random_bytes"] = base64.b64encode(entropy).decode("ascii")
+        elif isinstance(inputs, (Entity, Ref)) or (isinstance(inputs, Integral) and not isinstance(inputs, bool)):
+            data = _id(self, inputs)
+        else:
+            raise TypeError("BIM command inputs must be a mapping or an entity ID")
         return self._bim("command", name, data, expected_revision, cancellation)
 
     def execute_bim_query(self, name: str, inputs, *, expected_revision=None,
@@ -3691,7 +3843,10 @@ def _open(name: str, data: bytes, memory_cap_bytes, cancellation) -> EditableFil
 def open_for_edit(path, *, memory_cap_bytes: Optional[int] = None,
                   cancellation: Optional[CancellationToken] = None) -> EditableFile:
     """Open an IFC file as an edit session (the native library reads the path)."""
-    return _open("slopifc_native_edit_open_path", _path_bytes(path), memory_cap_bytes, cancellation)
+    raw = os.fspath(path)
+    if isinstance(raw, bytes) and raw.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"ISO-10303-21"):
+        raise _invalid("path looks like IFC file content (starts with ISO-10303-21); use open_for_edit_bytes() instead")
+    return _open("slopifc_native_edit_open_path", _path_bytes(raw), memory_cap_bytes, cancellation)
 
 
 def open_for_edit_bytes(data, *, memory_cap_bytes: Optional[int] = None,

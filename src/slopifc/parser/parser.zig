@@ -4,6 +4,7 @@
 //!   defer file.deinit();
 
 const std = @import("std");
+const builtin = @import("builtin");
 pub const Tokenizer = @import("step_tokenizer.zig");
 pub const EntityInstance = @import("entity_instance.zig");
 pub const IfcFile_ = @import("ifc_file.zig");
@@ -125,6 +126,10 @@ fn ownSourceName(file: *IfcFile, name: []const u8) Error!void {
 
 /// The whole file, owned by the caller.
 pub fn readSource(io: std.Io, allocator: std.mem.Allocator, path: []const u8) Error![]u8 {
+    if (builtin.os.tag == .windows) {
+        const wide_len = std.unicode.calcUtf16LeLen(path) catch return Error.IoError;
+        if (wide_len > std.os.windows.PATH_MAX_WIDE) return Error.IoError;
+    }
     return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited) catch |e| {
         return switch (e) {
             error.FileNotFound => Error.FileNotFound,

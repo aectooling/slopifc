@@ -617,7 +617,16 @@ fn removeConnections(g: *const Graph, id: u64) !void {
         try g.o.?.delete(g.base, try deps.properties.rowFor(g.o.?, g.base, r));
     };
 }
-pub noinline fn recognizeWallDetails(g: *const Graph, id: u64) !struct { u64, f64, f64, f64, f64, u32, []const u64 } {
+pub const WallDetails = struct {
+    wall_id: u64,
+    start_skew: f64,
+    end_skew: f64,
+    safe_start_x: f64,
+    safe_end_x: f64,
+    clip_count: u32,
+    connected_wall_ids: []const u64,
+};
+pub noinline fn recognizeWallDetails(g: *const Graph, id: u64) !WallDetails {
     const w = try recognizeWall(g, id);
     var ids: std.ArrayList(u64) = .empty;
     for (try g.related(id, connection)) |r| {
@@ -626,7 +635,15 @@ pub noinline fn recognizeWallDetails(g: *const Graph, id: u64) !struct { u64, f6
         if (a == id or b == id) try ids.append(g.a, if (a == id) b else a);
     }
     std.sort.heap(u64, ids.items, {}, std.sort.asc(u64));
-    return .{ id, w.ends.skew[0], w.ends.skew[1], @abs(w.ends.skew[0]), w.length - @abs(w.ends.skew[1]), w.ends.count, ids.items };
+    return .{
+        .wall_id = id,
+        .start_skew = w.ends.skew[0],
+        .end_skew = w.ends.skew[1],
+        .safe_start_x = @abs(w.ends.skew[0]),
+        .safe_end_x = w.length - @abs(w.ends.skew[1]),
+        .clip_count = w.ends.count,
+        .connected_wall_ids = ids.items,
+    };
 }
 pub noinline fn unjoinWall(g: *const Graph, id: u64) !common.SingleId {
     errdefer g.o.?.abort();
@@ -776,14 +793,14 @@ pub noinline fn clipWallToRoof(g: *const Graph, i: WallRoofClipInput) !common.Si
         ends.count = 2;
     } else {
         const roof = try shell.recognizeRoof(g, i.roof_id);
-        f = try g.relativePlacement(try g.link(roof[1], 5), wat);
-        plan = roof[6];
-        const u = roof[5];
+        f = try g.relativePlacement(try g.link(roof.storey_id, 5), wat);
+        plan = roof.outline;
+        const u = roof.slope_direction;
         var low = plan[0];
         for (plan) |pt| if (common.dot(pt, u) < common.dot(low, u)) {
             low = pt;
         };
-        ends.clips[0] = .{ .origin = .{ low[0], low[1], roof[2] }, .normal = .{ -u[0] * @sin(roof[4]), -u[1] * @sin(roof[4]), @cos(roof[4]) } };
+        ends.clips[0] = .{ .origin = .{ low[0], low[1], roof.eave_z }, .normal = .{ -u[0] * @sin(roof.pitch_radians), -u[1] * @sin(roof.pitch_radians), @cos(roof.pitch_radians) } };
         ends.count = 1;
     }
     for (0..3) |k| f.origin[k] -= w.body_start[k];

@@ -157,3 +157,68 @@ it('refuses resizing a door with a non-parametric frame', async () => {
     expect(() => model.edit.updateHostedDoor({ doorId, width: 1000 })).toThrowError(expect.objectContaining({ code: 'unsupported_door_frame' }))
   } finally { model.close() }
 })
+
+it('does not rerun large BIM commands or skip entity numbers when answer exceeds 1,024 bytes (#206)', async () => {
+  const rt = await runtime
+  for (const [columns, rows] of [[1, 1], [7, 6], [7, 7], [12, 12]] as const) {
+    const model = await rt.createModel({ schema: 'IFC4' })
+    try {
+      const storeyId = model.edit.bootstrap({
+        projectName: 'P',
+        lengthPrefix: 'milli',
+        spatial: { site: 'S', building: 'B', storey: 'G' },
+      }).spatial!.storey
+      const numbers = () => [...new TextDecoder().decode(model.edit.save()).matchAll(/^#(\d+)=/gm)].map(m => Number(m[1]))
+      const last = Math.max(...numbers())
+      const { memberIds, plateIds } = model.edit.createCurtainWall({
+        storeyId,
+        name: 'C',
+        start: [0, 0],
+        end: [4000, 0],
+        baseZ: 0,
+        height: 3000,
+        columns,
+        rows,
+        mullionWidth: 50,
+        mullionDepth: 100,
+        transomHeight: 50,
+        panelThickness: 20,
+      })
+      const made = numbers().filter(n => n > last)
+      expect(memberIds.length).toBe((columns + 1) + columns * (rows + 1))
+      expect(plateIds.length).toBe(columns * rows)
+      expect(Math.min(...made) - last - 1).toBe(0)
+      expect(Math.max(...made) - last).toBe(made.length)
+    } finally {
+      model.close()
+    }
+  }
+})
+
+it('previewProductDelete and removeProducts accept more than 500 products in one call (#243)', async () => {
+  const rt = await runtime
+  const model = await rt.createModel({ schema: 'IFC4' })
+  try {
+    model.edit.bootstrap({ projectName: 'P' })
+    const count = 505
+    const ids = model.edit.transaction(tx =>
+      Array.from({ length: count }, () =>
+        tx.createTyped('IfcFurniture', { GlobalId: { kind: 'string', value: model.edit.generateGlobalId() } }),
+      ),
+    )
+    const plan = model.edit.previewProductDelete(ids)
+    expect(plan.products).toHaveLength(count)
+    expect(plan.removed.count).toBe(count)
+
+    const revBefore = model.edit.getRevision()
+    const revAfter = model.edit.removeProducts(ids)
+    expect(revAfter).toBe(revBefore + 1n)
+    expect([...model.getEntities().byType('IFCFURNITURE')]).toHaveLength(0)
+
+    // Removing all 505 products was one undoable revision
+    model.edit.undo()
+    expect([...model.getEntities().byType('IFCFURNITURE')]).toHaveLength(count)
+  } finally {
+    model.close()
+  }
+})

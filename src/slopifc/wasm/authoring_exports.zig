@@ -232,15 +232,16 @@ pub export fn slopifc_wasm_edit_remove_products(handle: u32, ptr: [*]const u8, l
     @import("mesh_exports.zig").requireEditable(model) catch |err| return editing.failure(err);
     var input = values.decode(mem.abi_allocator, ptr[0..len]) catch |err| return editing.failure(err);
     defer input.deinit();
-    if (input.value != .list or input.value.list.len > 500) return editing.failure(error.MalformedValue);
-    var ids: [500]u64 = undefined;
-    for (input.value.list, ids[0..input.value.list.len]) |item, *id| id.* = ref(item) catch |err| return editing.failure(err);
+    if (input.value != .list) return editing.failure(error.MalformedValue);
+    const ids = mem.abi_allocator.alloc(u64, input.value.list.len) catch |err| return editing.failure(err);
+    defer mem.abi_allocator.free(ids);
+    for (input.value.list, ids) |item, *id| id.* = ref(item) catch |err| return editing.failure(err);
     if (model.overlay == null) {
         const status = editing.slopifc_wasm_edit_begin(handle);
         if (status != types.ok) return status;
         model.abortTransaction();
     }
-    const result = safe.removeProducts(model.overlay.?, model.editBase(), ids[0..input.value.list.len], .{
+    const result = safe.removeProducts(model.overlay.?, model.editBase(), ids, .{
         .dry_run = preview == 1,
         .report_retained = preview == 1,
         .before_commit = .{ .context = model, .run = preflightDelete },
@@ -415,4 +416,59 @@ pub export fn slopifc_wasm_edit_bim_query(handle: u32, version: u32, ptr: [*]con
 }
 pub export fn slopifc_wasm_edit_bim_command(handle: u32, version: u32, ptr: [*]const u8, len: u32, out: [*]u8, capacity: u32, needed: *align(1) u32) i32 {
     return bim(handle, version, ptr, len, out, capacity, needed, true);
+}
+/// Runs a BIM query or command once and stores the variable-length result on the
+/// model's edit state so the caller never has to retry a mutating command when
+/// the answer exceeds a fixed scratch buffer. Borrowed until the next BIM call
+/// or model disposal.
+pub export fn slopifc_wasm_edit_bim_exec(handle: u32, version: u32, ptr: [*]const u8, len: u32, command: u32, out: *align(1) types.Span) i32 {
+    @import("../edit/memory.zig").last_request = 0;
+    if (version != 1) return mem.fail(.abi_version, "unsupported BIM version", .{});
+    if (command > 1 or len == 0) return editing.failure(error.MalformedValue);
+    if (mem.validateOutput(types.Span, out, "invalid BIM output")) |s| return s;
+    if (!mem.validSlice(u8, ptr, len)) return editing.failure(error.MalformedValue);
+    const model = switch (models.requireModel(handle, &.{ .open, .editing })) {
+        .model => |m| m,
+        .status => |s| return s,
+    };
+    if (model.overlay) |o| if (o.pending != null) return editing.failure(error.TransactionActive);
+    const is_command = command == 1;
+    const edit = @import("../edit/overlay.zig");
+
+    if (model.edit_abi == null) {
+        const state = mem.abi_allocator.create(@import("edit_state.zig").EditState) catch return editing.failure(error.OutOfMemory);
+        state.* = .{};
+        model.edit_abi = state;
+    }
+    var arena = std.heap.ArenaAllocator.init(mem.abi_allocator);
+    defer arena.deinit();
+    if (is_command) {
+        const status = editing.slopifc_wasm_edit_begin(handle);
+        if (status != types.ok) return status;
+    }
+    const prepared: ?*const edit.reference.Index = if (model.edit_abi) |state| blk: {
+        if (state.prepared_index) |*p| if (p.index) |*idx| break :blk idx;
+        break :blk null;
+    } else null;
+    const bytes = @import("../edit/bim_request.zig").run(&.{ .base = model.editBase(), .o = model.overlay, .prepared = prepared, .a = arena.allocator() }, ptr[0..len], is_command) catch |err| {
+        if (is_command) model.abortTransaction();
+        if (err == error.InsufficientEntropy) return editing.insufficientEntropy(@intCast(model.overlay.?.last_builder_failure.?.required_bytes), .{});
+        return editing.typedFailure(model, err);
+    };
+    const owned = mem.abi_allocator.dupe(u8, bytes) catch {
+        if (is_command) model.abortTransaction();
+        return editing.failure(error.OutOfMemory);
+    };
+    if (is_command) {
+        var revision: u64 = 0;
+        const status = editing.slopifc_wasm_edit_commit(handle, &revision);
+        if (status != types.ok) {
+            mem.abi_allocator.free(owned);
+            return status;
+        }
+    }
+    if (model.edit_abi.?.bim_bytes) |old| mem.abi_allocator.free(old);
+    model.edit_abi.?.bim_bytes = owned;
+    out.* = types.Span.of(owned);
+    return types.ok;
 }

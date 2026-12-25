@@ -71,23 +71,84 @@ fn inspect(g: *const Graph, id: u64, k: Kind) !Product {
     }
     return .{ .id = id, .storey = storey, .geometry = .{ .outline = sweep.loops[0], .voids = sweep.loops[1..], .z = z, .depth = sweep.depth, .pitch = pitch, .ascent = if (h > 1e-9) .{ -n[0] / h, -n[1] / h } else .{ 1, 0 } }, .item = sweep.item, .shared_rep = try c.shared(g, id, 6, &.{}), .shared_at = try c.shared(g, id, 5, &.{}) };
 }
-pub fn recognizeSlab(g: *const Graph, id: u64) !struct { u64, u64, f64, f64, Ring, []const Ring, bool, bool } {
+pub const RecognizedSlab = struct {
+    slab_id: u64,
+    storey_id: u64,
+    base_z: f64,
+    thickness: f64,
+    outline: Ring,
+    voids: []const Ring,
+    shared_representation: bool,
+    shared_placement: bool,
+};
+pub const RecognizedSpace = struct {
+    space_id: u64,
+    storey_id: u64,
+    name: ?[]const u8,
+    long_name: ?[]const u8,
+    base_z: f64,
+    height: f64,
+    outline: Ring,
+    shared_representation: bool,
+    shared_placement: bool,
+};
+pub const RecognizedRoof = struct {
+    roof_id: u64,
+    storey_id: u64,
+    eave_z: f64,
+    thickness: f64,
+    pitch_radians: f64,
+    slope_direction: XY,
+    outline: Ring,
+    shared_representation: bool,
+    shared_placement: bool,
+};
+pub fn recognizeSlab(g: *const Graph, id: u64) !RecognizedSlab {
     @branchHint(.cold);
     const p = try inspect(g, id, .slab);
     const s = p.geometry;
-    return .{ id, p.storey, s.z, s.depth, s.outline, s.voids, p.shared_rep, p.shared_at };
+    return .{
+        .slab_id = id,
+        .storey_id = p.storey,
+        .base_z = s.z,
+        .thickness = s.depth,
+        .outline = s.outline,
+        .voids = s.voids,
+        .shared_representation = p.shared_rep,
+        .shared_placement = p.shared_at,
+    };
 }
-pub fn recognizeSpace(g: *const Graph, id: u64) !struct { u64, u64, ?[]const u8, ?[]const u8, f64, f64, Ring, bool, bool } {
+pub fn recognizeSpace(g: *const Graph, id: u64) !RecognizedSpace {
     @branchHint(.cold);
     const p = try inspect(g, id, .space);
     const s = p.geometry;
-    return .{ id, p.storey, try c.readLabel(g, id, 2), try c.readLabel(g, id, 7), s.z, s.depth, s.outline, p.shared_rep, p.shared_at };
+    return .{
+        .space_id = id,
+        .storey_id = p.storey,
+        .name = try c.readLabel(g, id, 2),
+        .long_name = try c.readLabel(g, id, 7),
+        .base_z = s.z,
+        .height = s.depth,
+        .outline = s.outline,
+        .shared_representation = p.shared_rep,
+        .shared_placement = p.shared_at,
+    };
 }
-pub fn recognizeRoof(g: *const Graph, id: u64) !struct { u64, u64, f64, f64, f64, XY, Ring, bool, bool } {
+pub fn recognizeRoof(g: *const Graph, id: u64) !RecognizedRoof {
     @branchHint(.cold);
     const p = try inspect(g, id, .roof);
     const s = p.geometry;
-    return .{ id, p.storey, s.z, s.depth, s.pitch, s.ascent, s.outline, p.shared_rep, p.shared_at };
+    return .{
+        .roof_id = id,
+        .storey_id = p.storey,
+        .eave_z = s.z,
+        .thickness = s.depth,
+        .pitch_radians = s.pitch,
+        .slope_direction = s.ascent,
+        .outline = s.outline,
+        .shared_representation = p.shared_rep,
+        .shared_placement = p.shared_at,
+    };
 }
 fn writeGeometry(g: *const Graph, context: ctx.Context, p: ?Product, s: Geometry, styles: []const V) !struct { at: u64, rep: u64 } {
     @branchHint(.cold);

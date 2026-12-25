@@ -1130,6 +1130,12 @@ pub fn copySource(owner: *Owner, source: []const u8, token: ?*Cancellation) ![]u
 }
 
 pub fn readSource(owner: *Owner, path: []const u8, token: ?*Cancellation) ![]u8 {
+    // Zig 0.17's Windows openFile writes UTF-16 into a fixed PATH_MAX_WIDE
+    // stack buffer without checking length first, so guard before calling it.
+    if (builtin.os.tag == .windows) {
+        const wide_len = std.unicode.calcUtf16LeLen(path) catch return error.BadPathName;
+        if (wide_len > std.os.windows.PATH_MAX_WIDE) return error.NameTooLong;
+    }
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     const stat = try file.stat(io);
