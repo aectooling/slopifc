@@ -100,10 +100,16 @@ pub const Summary = struct {
     geometry_affecting_changed: bool,
     created_range: ?bulk.IdRange = null,
 };
+pub const InternDelta = struct {
+    key: intern.Key,
+    before: ?intern.Entry,
+    after: ?intern.Entry,
+};
 pub const Transaction = struct {
     parent: ?usize,
     changes: std.ArrayList(Change),
     ids: std.ArrayList(u64),
+    intern_deltas: []InternDelta = &.{},
     relationships: bool,
     geometry: bool,
     visibility: bool = false,
@@ -457,6 +463,7 @@ pub const EditOverlay = struct {
         for (self.history.items) |*transaction| {
             transaction.changes.deinit(self.allocator);
             transaction.ids.deinit(self.allocator);
+            self.allocator.free(transaction.intern_deltas);
         }
         self.history.deinit(self.allocator);
         self.timeline.deinit(self.allocator);
@@ -1130,10 +1137,6 @@ pub const EditOverlay = struct {
         });
         self.bulk_rows += batch.ids.count;
         self.setBulkLive(batch_index, true);
-        for (batch.intern_keys, 0..) |key, i| self.authoring_interns.putAssumeCapacity(key, .{
-            .id = batch.ids.first + i,
-            .row = batch.first_row + @as(u32, @intCast(i)),
-        });
         // A later ordinary record may share the allocator, but never a bulk
         // body chunk. Clear can then reclaim an entire inactive batch.
         const last_chunk = batch.chunks.getLast().index;
@@ -1150,11 +1153,28 @@ pub const EditOverlay = struct {
         });
         pending.deinitIndexes(self.allocator);
         self.pending = null;
+        self.discardRedoInternMetadata();
         self.timeline.items.len = self.cursor;
         self.timeline.appendAssumeCapacity(index);
         self.cursor += 1;
         self.revision = revision;
         return self.summary(index);
+    }
+    fn discardRedoInternMetadata(self: *EditOverlay) void {
+        for (self.timeline.items[self.cursor..]) |tx_index| {
+            const tx = &self.history.items[tx_index];
+            if (tx.intern_deltas.len != 0) {
+                self.allocator.free(tx.intern_deltas);
+                tx.intern_deltas = &.{};
+            }
+            if (tx.bulk_index) |batch_index| {
+                const batch = &self.bulk_batches.items[batch_index];
+                if (!batch.live and batch.intern_keys.len != 0) {
+                    self.allocator.free(batch.intern_keys);
+                    batch.intern_keys = &.{};
+                }
+            }
+        }
     }
     fn setBulkLive(self: *EditOverlay, index: usize, live: bool) void {
         const batch = &self.bulk_batches.items[index];
@@ -1162,6 +1182,18 @@ pub const EditOverlay = struct {
         if (self.reference_index) |*ref_index| ref_index.discardBulk(index);
         batch.live = live;
         if (live) {
+            for (batch.intern_keys, 0..) |key, i| {
+                const row = batch.first_row + @as(u32, @intCast(i));
+                if (!self.authoring_interns.contains(key) and
+                    self.authoring_interns.count() < intern.max_entries and
+                    !self.bulk_overrides.contains(row))
+                {
+                    self.authoring_interns.putAssumeCapacity(key, .{
+                        .id = batch.ids.first + i,
+                        .row = row,
+                    });
+                }
+            }
             self.live_count += batch.ids.count;
             self.live_changes += batch.ids.count;
         } else {
@@ -1174,8 +1206,6 @@ pub const EditOverlay = struct {
                 self.authoring_intern_rows.deinit(self.allocator);
                 self.authoring_intern_rows = .empty;
             } else if (batch.intern_keys.len != 0) self.authoring_interns.rehash(intern.KeyContext{});
-            self.allocator.free(batch.intern_keys);
-            batch.intern_keys = &.{};
             self.live_count -= batch.ids.count;
             self.live_changes -= batch.ids.count;
         }
@@ -1228,6 +1258,101 @@ pub const EditOverlay = struct {
         const base_count = self.authoring_interns.count();
         const pending = if (self.pending) |*p| p else return base_count;
         return base_count - pending.shadowed_interns + pending.staged_interns.count();
+    }
+    const InternDirection = enum { forward, backward };
+    /// Collect all reversible intern-cache transitions for the pending commit:
+    /// committed intern rows evicted by pending changes (optionally replaced by
+    /// a newly staged entry for the same key) plus brand-new staged interns.
+    fn buildInternDeltas(self: *const EditOverlay, pending: *const Pending) ![]InternDelta {
+        if (pending.shadowed_interns == 0 and pending.staged_interns.count() == 0) return &.{};
+        const max_deltas = pending.shadowed_interns + pending.staged_interns.count();
+        var deltas = try self.allocator.alloc(InternDelta, max_deltas);
+        errdefer self.allocator.free(deltas);
+        var len: usize = 0;
+
+        var evicted_count: usize = 0;
+        if (pending.shadowed_interns != 0) {
+            var rows = pending.latest.keyIterator();
+            while (rows.next()) |row| {
+                if (self.committedInternKey(row.*)) |key| {
+                    const before = self.authoring_interns.get(key).?;
+                    const after = pending.staged_interns.get(key);
+                    deltas[len] = .{ .key = key, .before = before, .after = after };
+                    len += 1;
+                    evicted_count += 1;
+                }
+            }
+        }
+        std.debug.assert(evicted_count == pending.shadowed_interns);
+
+        var projected_count = self.authoring_interns.count() - evicted_count;
+        for (deltas[0..len]) |d| {
+            if (d.after != null) projected_count += 1;
+        }
+        var staged = pending.staged_interns.iterator();
+        while (staged.next()) |kv| {
+            if (self.authoring_interns.contains(kv.key_ptr.*)) continue;
+            if (projected_count >= intern.max_entries) break;
+            deltas[len] = .{ .key = kv.key_ptr.*, .before = null, .after = kv.value_ptr.* };
+            len += 1;
+            projected_count += 1;
+        }
+
+        if (len == 0) {
+            self.allocator.free(deltas);
+            return &.{};
+        }
+        if (len < deltas.len) {
+            if (self.allocator.resize(deltas, len)) {
+                deltas = deltas[0..len];
+            } else {
+                const exact = try self.allocator.dupe(InternDelta, deltas[0..len]);
+                self.allocator.free(deltas);
+                deltas = exact;
+            }
+        }
+        return deltas;
+    }
+    fn reserveInternDeltas(self: *EditOverlay, deltas: []const InternDelta, direction: InternDirection) !void {
+        var added_interns: usize = 0;
+        var added_rows: usize = 0;
+        for (deltas) |d| {
+            const target = if (direction == .forward) d.after else d.before;
+            if (target) |entry| {
+                added_interns += 1;
+                if (self.bulkAt(entry.row) == null) added_rows += 1;
+            }
+        }
+        if (added_interns != 0)
+            try self.authoring_interns.ensureUnusedCapacity(self.allocator, @intCast(added_interns));
+        if (added_rows != 0)
+            try self.authoring_intern_rows.ensureUnusedCapacity(self.allocator, @intCast(added_rows));
+    }
+    fn applyInternDeltas(self: *EditOverlay, deltas: []const InternDelta, direction: InternDirection) void {
+        if (deltas.len == 0) return;
+        for (deltas) |d| {
+            const old = if (direction == .forward) d.before else d.after;
+            if (old) |entry| {
+                self.evictIntern(d.key, entry.row);
+                _ = self.authoring_intern_rows.remove(entry.row);
+            }
+        }
+        for (deltas) |d| {
+            const target = if (direction == .forward) d.after else d.before;
+            if (target) |entry| {
+                std.debug.assert(self.authoring_interns.count() < intern.max_entries or self.authoring_interns.contains(d.key));
+                self.authoring_interns.putAssumeCapacity(d.key, entry);
+                if (self.bulkAt(entry.row) == null) {
+                    self.authoring_intern_rows.putAssumeCapacity(entry.row, d.key);
+                }
+            }
+        }
+        if (self.authoring_interns.count() == 0) {
+            self.authoring_interns.deinit(self.allocator);
+            self.authoring_interns = .empty;
+            self.authoring_intern_rows.deinit(self.allocator);
+            self.authoring_intern_rows = .empty;
+        }
     }
     fn membership(row: u32, type_id: u16) u64 {
         return (@as(u64, row) << 16) | type_id;
@@ -1317,11 +1442,9 @@ pub const EditOverlay = struct {
                 tail = .{ .first = created.id, .last = created.id, .slot_base = created.row };
             }
         }
-        const promote_staged_interns = pending.staged_interns.count() != 0;
-        if (promote_staged_interns) {
-            try self.authoring_interns.ensureUnusedCapacity(self.allocator, pending.staged_interns.count());
-            try self.authoring_intern_rows.ensureUnusedCapacity(self.allocator, pending.staged_interns.count());
-        }
+        const intern_deltas = try self.buildInternDeltas(pending);
+        errdefer self.allocator.free(intern_deltas);
+        try self.reserveInternDeltas(intern_deltas, .forward);
         try self.id_ranges.ensureUnusedCapacity(self.allocator, new_ranges);
         try self.history.ensureUnusedCapacity(self.allocator, 1);
         try self.timeline.ensureTotalCapacity(self.allocator, self.cursor + 1);
@@ -1355,21 +1478,14 @@ pub const EditOverlay = struct {
                 if (!result.found_existing) self.per_type_appended.getPtr(type_id).?.appendAssumeCapacity(change.row);
             }
         }
-        if (promote_staged_interns) {
-            var staged_interns = pending.staged_interns.iterator();
-            while (staged_interns.next()) |kv| {
-                if (!self.authoring_interns.contains(kv.key_ptr.*) and self.authoring_interns.count() < intern.max_entries) {
-                    self.authoring_interns.putAssumeCapacity(kv.key_ptr.*, kv.value_ptr.*);
-                    self.authoring_intern_rows.putAssumeCapacity(kv.value_ptr.row, kv.key_ptr.*);
-                }
-            }
-        }
+        self.applyInternDeltas(intern_deltas, .forward);
         const index = self.history.items.len;
         const header_change: ?HeaderChange = if (pending.header) |next| .{ .previous = self.header, .next = next } else null;
         if (header_change) |change| self.header = change.next;
-        self.history.appendAssumeCapacity(.{ .parent = self.head(), .changes = pending.changes, .ids = pending.ids, .relationships = relationships, .geometry = geometry, .visibility = self.visibility_revision == revision, .header = header_change });
+        self.history.appendAssumeCapacity(.{ .parent = self.head(), .changes = pending.changes, .ids = pending.ids, .intern_deltas = intern_deltas, .relationships = relationships, .geometry = geometry, .visibility = self.visibility_revision == revision, .header = header_change });
         pending.deinitIndexes(self.allocator);
         self.pending = null;
+        self.discardRedoInternMetadata();
         self.timeline.items.len = self.cursor;
         self.timeline.appendAssumeCapacity(index);
         self.cursor += 1;
@@ -1452,6 +1568,7 @@ pub const EditOverlay = struct {
         const revision = std.math.add(u64, self.revision, 1) catch return error.RevisionOverflow;
         const index = self.timeline.items[self.cursor - 1];
         const changes = self.history.items[index].changes.items;
+        const intern_deltas = self.history.items[index].intern_deltas;
         // A staged reference query can clear the dirty set before an abort
         // adds unrelated rows. Reserve for history rows before publishing.
         if (self.reference_index != null) self.reserveUnusedReferenceDirty(changes.len) catch |err| {
@@ -1460,6 +1577,7 @@ pub const EditOverlay = struct {
                 _ = memory.reclaimUnusedPages();
             } else return err;
         };
+        try self.reserveInternDeltas(intern_deltas, .backward);
         const delta = self.prepareDeleteDelta(changes, .backward);
         // Nothing below can fail, so bulk visibility changes only after the reservation.
         self.publishDeleteDelta(delta, changes, .backward);
@@ -1471,6 +1589,7 @@ pub const EditOverlay = struct {
             self.markReferenceDirty(changes[i].row);
             self.publish(changes[i].row, changes[i].previous);
         }
+        self.applyInternDeltas(intern_deltas, .backward);
         if (self.history.items[index].header) |change| self.header = change.previous;
         self.cursor -= 1;
         self.revision = revision;
@@ -1482,12 +1601,19 @@ pub const EditOverlay = struct {
         const revision = std.math.add(u64, self.revision, 1) catch return error.RevisionOverflow;
         const index = self.timeline.items[self.cursor];
         const changes = self.history.items[index].changes.items;
+        const intern_deltas = self.history.items[index].intern_deltas;
         if (self.reference_index != null) self.reserveUnusedReferenceDirty(changes.len) catch |err| {
             if (err == error.OutOfMemory and memory.is_wasm and !memory.referenceIndexBorrowed()) {
                 self.reclaimReferenceIndexInPlace();
                 _ = memory.reclaimUnusedPages();
             } else return err;
         };
+        if (self.history.items[index].bulk_index) |batch_index| {
+            const batch = &self.bulk_batches.items[batch_index];
+            if (batch.intern_keys.len != 0)
+                try self.authoring_interns.ensureUnusedCapacity(self.allocator, @intCast(batch.intern_keys.len));
+        }
+        try self.reserveInternDeltas(intern_deltas, .forward);
         const delta = self.prepareDeleteDelta(changes, .forward);
         self.publishDeleteDelta(delta, changes, .forward);
         if (self.history.items[index].bulk_index) |batch| self.setBulkLive(batch, true);
@@ -1496,6 +1622,7 @@ pub const EditOverlay = struct {
             self.markReferenceDirty(change.row);
             self.publish(change.row, change.next);
         }
+        self.applyInternDeltas(intern_deltas, .forward);
         if (self.history.items[index].header) |change| self.header = change.next;
         self.cursor += 1;
         self.revision = revision;
@@ -1856,6 +1983,7 @@ pub const EditOverlay = struct {
         for (self.history.items) |*transaction| {
             transaction.changes.deinit(self.allocator);
             transaction.ids.deinit(self.allocator);
+            self.allocator.free(transaction.intern_deltas);
         }
         self.history.deinit(self.allocator);
         self.history = .empty;
@@ -1881,7 +2009,7 @@ pub const EditOverlay = struct {
     }
     fn historyBytesImpl(self: *const EditOverlay, comptime native: bool) usize {
         var total = self.history.capacity * @sizeOf(Transaction) + self.timeline.capacity * @sizeOf(usize);
-        for (self.history.items) |transaction| total += transaction.changes.capacity * @sizeOf(Change) + transaction.ids.capacity * @sizeOf(u64);
+        for (self.history.items) |transaction| total += transaction.changes.capacity * @sizeOf(Change) + transaction.ids.capacity * @sizeOf(u64) + transaction.intern_deltas.len * @sizeOf(InternDelta);
         // During a transaction exclude its uncommitted tail from history.
         if (self.pending) |pending| {
             for (self.arena.active.items[0..pending.mark.count], 0..) |index, position| total += if (position + 1 == pending.mark.count) pending.mark.used else self.arena.chunks.items[index].used;

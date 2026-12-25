@@ -168,6 +168,9 @@ test "unrelated attribute edits before or after batches preserve intern dedup an
         try t.expectEqualSlices(u64, separate.solid_ids, after.solid_ids);
         try t.expectEqualStrings(separate.bytes, before.bytes);
         try t.expectEqualStrings(separate.bytes, after.bytes);
+        // `never` differs from `before`/`after` solely by the unset project description attribute.
+        try t.expect(std.mem.indexOf(u8, before.bytes, "'a description'") != null);
+        try t.expect(std.mem.indexOf(u8, never.bytes, "'a description'") == null);
     }
 }
 
@@ -467,7 +470,21 @@ test "composed transaction with unrelated edits and intern mutation is allocatio
 
             _ = try o.commit(base);
 
+            // Verify undo + redo also survive arbitrary allocation failures cleanly.
+            _ = try o.undo();
+            try t.expectEqual(old_dir.id, o.authoring_interns.get(dir_key).?.id);
+            try t.expectEqual(old_pt.id, o.authoring_interns.get(pt_key).?.id);
+
+            _ = try o.redo();
             try t.expect(o.authoring_interns.get(dir_key).?.id != old_dir.id);
+            try t.expectEqual(old_pt.id, o.authoring_interns.get(pt_key).?.id);
+
+            // Bulk batch undo + redo under OOM.
+            _ = try o.undo();
+            _ = try o.undo();
+            try t.expectEqual(@as(usize, 0), o.authoring_interns.count());
+            _ = try o.redo();
+            try t.expectEqual(old_dir.id, o.authoring_interns.get(dir_key).?.id);
             try t.expectEqual(old_pt.id, o.authoring_interns.get(pt_key).?.id);
         }
     }.run;
@@ -475,7 +492,7 @@ test "composed transaction with unrelated edits and intern mutation is allocatio
     try t.checkAllAllocationFailures(t.allocator, scenario, .{});
 }
 
-test "max_entries boundary allows replacing a shadowed committed intern in one transaction" {
+test "max_entries boundary preserves 4096 count and reusable key across 3 undo/redo cycles" {
     var store = try authoring.emptyStore(t.allocator, .ifc4);
     defer store.deinit();
     const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
@@ -552,6 +569,247 @@ test "max_entries boundary allows replacing a shadowed committed intern in one t
     const g: ctx.Graph = .{ .o = &o, .base = base, .a = scratch.allocator() };
     try t.expectEqual(new_dir.id, try g.link(out1[0], 2));
     try t.expectEqual(new_dir.id, try g.link(out2[0], 2));
+
+    // Across 3 undo/redo cycles, cache stays at 4096 and restores exact original / replacement keys!
+    for (0..3) |_| {
+        _ = try o.undo();
+        try t.expectEqual(@as(usize, intern.max_entries), o.authoring_interns.count());
+        try t.expectEqual(old_dir, o.authoring_interns.get(dir_key).?);
+
+        _ = try o.redo();
+        try t.expectEqual(@as(usize, intern.max_entries), o.authoring_interns.count());
+        try t.expectEqual(new_dir, o.authoring_interns.get(dir_key).?);
+    }
+
+    // Undo back to original and confirm next batch reuses original `old_dir`.
+    _ = try o.undo();
+    var out3: [1]u64 = undefined;
+    try o.begin();
+    try authoring.addSweptSolids(&o, base, one_params.columns(), &out3, &metrics, null);
+    _ = try o.commit(base);
+    try t.expectEqual(old_dir.id, try g.link(out3[0], 2));
+}
+
+test "undo after mutating and recreating committed direction restores original for reuse" {
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+
+    try o.begin();
+    _ = try authoring.bootstrap(&o, base, .{ .project_name = "UndoReuse" }, seededBytes()[0..16]);
+    _ = try o.commit(base);
+
+    const swept_data = simpleSwept(1);
+    var metrics: c.Metrics = .{};
+    var id1: [1]u64 = undefined;
+    try o.begin();
+    try authoring.addSweptSolids(&o, base, swept_data.columns(), &id1, &metrics, null);
+    _ = try o.commit(base);
+
+    const dir_key = c.Key.reals(.direction, &.{ 0, 0, 1 });
+    const orig_dir = o.authoring_interns.get(dir_key).?;
+
+    // Mutate committed direction and recreate it in the same transaction, then commit.
+    var id2: [1]u64 = undefined;
+    try o.begin();
+    o.composeBuilders();
+    try o.setAttribute(base, orig_dir.id, 0, .{ .list = &.{ .{ .real64 = 1 }, .{ .real64 = 0 }, .{ .real64 = 0 } } });
+    try authoring.addSweptSolids(&o, base, swept_data.columns(), &id2, &metrics, null);
+    _ = try o.finishStagedBuilder(base);
+    _ = try o.commit(base);
+
+    const replaced_dir = o.authoring_interns.get(dir_key).?;
+    try t.expect(replaced_dir.id != orig_dir.id);
+
+    // Undo restores orig_dir in both model and intern cache!
+    _ = try o.undo();
+    try t.expectEqual(orig_dir, o.authoring_interns.get(dir_key).?);
+
+    // Next identical batch reuses orig_dir instead of allocating a new direction!
+    var id3: [1]u64 = undefined;
+    try o.begin();
+    try authoring.addSweptSolids(&o, base, swept_data.columns(), &id3, &metrics, null);
+    _ = try o.commit(base);
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = scratch.allocator() };
+    try t.expectEqual(orig_dir.id, try g.link(id3[0], 2));
+}
+
+test "mutating two successive staged directions restores all 3 unaffected cached entries on redo" {
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+
+    try o.begin();
+    _ = try authoring.bootstrap(&o, base, .{ .project_name = "TwoStaged" }, seededBytes()[0..16]);
+    _ = try o.commit(base);
+
+    const swept_data = simpleSwept(1);
+    var metrics: c.Metrics = .{};
+    var id1: [1]u64 = undefined;
+    var id2: [1]u64 = undefined;
+
+    try o.begin();
+    o.composeBuilders();
+    try authoring.addSweptSolids(&o, base, swept_data.columns(), &id1, &metrics, null);
+    _ = try o.finishStagedBuilder(base);
+    const dir_key = c.Key.reals(.direction, &.{ 0, 0, 1 });
+    const dir1 = o.lookupIntern(base, dir_key).?;
+    // Mutate first staged direction.
+    try o.setAttribute(base, dir1.id, 0, .{ .list = &.{ .{ .real64 = 1 }, .{ .real64 = 0 }, .{ .real64 = 0 } } });
+
+    // Second batch reuses rect, point3, axis3, and creates a new staged direction dir2.
+    try authoring.addSweptSolids(&o, base, swept_data.columns(), &id2, &metrics, null);
+    _ = try o.finishStagedBuilder(base);
+    const dir2 = o.lookupIntern(base, dir_key).?;
+    try t.expect(dir2.id != dir1.id);
+    // Mutate second staged direction too.
+    try o.setAttribute(base, dir2.id, 0, .{ .list = &.{ .{ .real64 = 0 }, .{ .real64 = 1 }, .{ .real64 = 0 } } });
+
+    _ = try o.commit(base);
+
+    // 3 unaffected entries remain cached: rectangle, point3, axis3; neither mutated direction is cached.
+    try t.expectEqual(@as(usize, 3), o.authoring_interns.count());
+    try t.expectEqual(@as(usize, 3), o.authoring_intern_rows.count());
+    try t.expect(o.authoring_interns.get(dir_key) == null);
+
+    const pt_key = c.Key.reals(.point3, &.{ 0, 0, 0 });
+    const pt_entry = o.authoring_interns.get(pt_key).?;
+    const axis_key = c.Key.refs(.axis3, .{ pt_entry.id, 0, 0 });
+    const axis_entry = o.authoring_interns.get(axis_key).?;
+    const rect_key = c.Key.reals(.rectangle, &.{ 2.0, 1.0 });
+    const rect_entry = o.authoring_interns.get(rect_key).?;
+
+    // Undo clears all 3; redo restores all 3!
+    _ = try o.undo();
+    try t.expectEqual(@as(usize, 0), o.authoring_interns.count());
+    try t.expectEqual(@as(usize, 0), o.authoring_intern_rows.count());
+
+    _ = try o.redo();
+    try t.expectEqual(@as(usize, 3), o.authoring_interns.count());
+    try t.expectEqual(@as(usize, 3), o.authoring_intern_rows.count());
+    try t.expectEqual(pt_entry, o.authoring_interns.get(pt_key).?);
+    try t.expectEqual(axis_entry, o.authoring_interns.get(axis_key).?);
+    try t.expectEqual(rect_entry, o.authoring_interns.get(rect_key).?);
+    try t.expect(o.authoring_interns.get(dir_key) == null);
+
+    // Next batch after redo reuses all 3 unaffected entries and creates a fresh direction!
+    var id3: [1]u64 = undefined;
+    try o.begin();
+    try authoring.addSweptSolids(&o, base, swept_data.columns(), &id3, &metrics, null);
+    _ = try o.commit(base);
+
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = scratch.allocator() };
+    try t.expectEqual(rect_entry.id, try g.link(id3[0], 0));
+    try t.expectEqual(axis_entry.id, try g.link(id3[0], 1));
+    try t.expectEqual(pt_entry.id, try g.link(axis_entry.id, 0));
+    const dir3 = try g.link(id3[0], 2);
+    try t.expect(dir3 != dir1.id and dir3 != dir2.id);
+    try t.expectEqual([3]f64{ 0, 0, 1 }, try g.vector(dir3, "IFCDIRECTION"));
+}
+
+test "bulk batch undo and redo restore full 4096-entry and multi-batch intern caches" {
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+
+    try o.begin();
+    _ = try authoring.bootstrap(&o, base, .{ .project_name = "BulkRedo" }, seededBytes()[0..16]);
+    _ = try o.commit(base);
+
+    // 1. Full 4096-entry bulk batch: undo drops to 0, redo restores all 4096!
+    const n = 2047;
+    const kinds = try t.allocator.alloc(@import("swept_solids.zig").ProfileKind, n);
+    defer t.allocator.free(kinds);
+    @memset(kinds, .rectangle);
+    const params = try t.allocator.alloc([4]f64, n);
+    defer t.allocator.free(params);
+    @memset(params, .{ 1.0, 1.0, 0, 0 });
+    const positions = try t.allocator.alloc([3]f64, n);
+    defer t.allocator.free(positions);
+    for (positions, 0..) |*p, i| p.* = .{ @floatFromInt(i), 0, 0 };
+    const sweep_kinds = try t.allocator.alloc(@import("swept_solids.zig").SweepKind, n);
+    defer t.allocator.free(sweep_kinds);
+    @memset(sweep_kinds, .extrusion);
+    const dirs = try t.allocator.alloc([3]f64, n);
+    defer t.allocator.free(dirs);
+    @memset(dirs, .{ 0, 0, 1 });
+    const depths = try t.allocator.alloc(f64, n);
+    defer t.allocator.free(depths);
+    @memset(depths, 1.0);
+    const ids = try t.allocator.alloc(u64, n);
+    defer t.allocator.free(ids);
+
+    var metrics: c.Metrics = .{};
+    try o.begin();
+    try authoring.addSweptSolids(&o, base, .{
+        .profile_kinds = kinds,
+        .profile_parameters = params,
+        .placements = .{ .positions = positions },
+        .kinds = sweep_kinds,
+        .directions = dirs,
+        .depths_or_angles = depths,
+    }, ids, &metrics, null);
+    _ = try o.commit(base);
+    try t.expectEqual(@as(usize, intern.max_entries), o.authoring_interns.count());
+    const pt0_key = c.Key.reals(.point3, &.{ 0, 0, 0 });
+    const pt0 = o.authoring_interns.get(pt0_key).?;
+
+    _ = try o.undo();
+    try t.expectEqual(@as(usize, 0), o.authoring_interns.count());
+    _ = try o.redo();
+    try t.expectEqual(@as(usize, intern.max_entries), o.authoring_interns.count());
+    try t.expectEqual(pt0, o.authoring_interns.get(pt0_key).?);
+
+    // 2. Multi-batch bulk undo + redo: second batch's unique point is restored and reused after redo!
+    var store2 = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store2.deinit();
+    const base2: edit.Base = .{ .store = &store2, .schema = .ifc4 };
+    var o2 = edit.EditOverlay.init(t.allocator, 0);
+    defer o2.deinit();
+    try o2.begin();
+    _ = try authoring.bootstrap(&o2, base2, .{ .project_name = "MultiBulk" }, seededBytes()[0..16]);
+    _ = try o2.commit(base2);
+
+    var b1 = simpleSwept(1);
+    var b2 = simpleSwept(1);
+    b2.positions[0] = .{ 42, 0, 0 };
+    var bid1: [1]u64 = undefined;
+    var bid2: [1]u64 = undefined;
+
+    try o2.begin();
+    try authoring.addSweptSolids(&o2, base2, b1.columns(), &bid1, &metrics, null);
+    _ = try o2.commit(base2);
+    try o2.begin();
+    try authoring.addSweptSolids(&o2, base2, b2.columns(), &bid2, &metrics, null);
+    _ = try o2.commit(base2);
+
+    const pt42_key = c.Key.reals(.point3, &.{ 42, 0, 0 });
+    const pt42 = o2.authoring_interns.get(pt42_key).?;
+
+    _ = try o2.undo();
+    try t.expect(o2.authoring_interns.get(pt42_key) == null);
+    _ = try o2.redo();
+    try t.expectEqual(pt42, o2.authoring_interns.get(pt42_key).?);
+
+    // Follow-up batch at (42, 0, 0) reuses `pt42` without duplicating it!
+    var bid3: [1]u64 = undefined;
+    try o2.begin();
+    try authoring.addSweptSolids(&o2, base2, b2.columns(), &bid3, &metrics, null);
+    _ = try o2.commit(base2);
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const g: ctx.Graph = .{ .o = &o2, .base = base2, .a = scratch.allocator() };
+    try t.expectEqual(pt42.id, try g.link(try g.link(bid3[0], 1), 0));
 }
 
 test "unrelated edits with many cached interns stay O(1) and preserve mapped_items + products dedup" {
@@ -602,6 +860,9 @@ test "unrelated edits with many cached interns stay O(1) and preserve mapped_ite
 
     const before_dirs = countType(&o, base, "IFCDIRECTION");
     const before_pts = countType(&o, base, "IFCCARTESIANPOINT");
+    // Confirm the intern cache is populated (250 points + 250 axis3 + 1 circle + 1 direction = 502)
+    // BEFORE running unrelated edits so mutation overhead is measured against a populated cache.
+    try t.expectEqual(@as(usize, seed_n * 2 + 2), o.authoring_interns.count());
 
     // In one transaction, apply 200 unrelated attribute edits interleaved with
     // swept_solids + mapped_items calls reusing cached directions/points.

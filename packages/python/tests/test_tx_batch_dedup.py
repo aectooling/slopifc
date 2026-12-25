@@ -63,7 +63,7 @@ def test_unrelated_attribute_edit_preserves_batch_dedup_and_ids(batches: int):
     np = pytest.importorskip("numpy")
 
     sep_dirs, sep_pts, sep_ids, sep_bytes = _repro_counts(np, "separate", batches)
-    never_dirs, never_pts, never_ids, _ = _repro_counts(np, "never", batches)
+    never_dirs, never_pts, never_ids, never_bytes = _repro_counts(np, "never", batches)
     before_dirs, before_pts, before_ids, before_bytes = _repro_counts(np, "before", batches)
     after_dirs, after_pts, after_ids, after_bytes = _repro_counts(np, "after", batches)
 
@@ -78,6 +78,10 @@ def test_unrelated_attribute_edit_preserves_batch_dedup_and_ids(batches: int):
     assert after_ids == sep_ids
     assert before_bytes == sep_bytes
     assert after_bytes == sep_bytes
+    # `never` differs from `before`/`after` solely by the unset project description attribute.
+    assert b"'a description'" in before_bytes
+    assert b"'a description'" not in never_bytes
+    assert before_bytes.replace(b"'a description'", b"$", 1) == never_bytes
 
 
 def test_mutating_cached_direction_or_point_mid_transaction_does_not_reuse_mutated():
@@ -199,3 +203,76 @@ def test_aborted_transaction_keeps_committed_dedup_intact():
 
         assert model.by_id(solid2).ExtrudedDirection.id == dir1
         assert model.by_id(solid2).Position.Location.id == pt1
+
+
+def test_undo_after_mutating_and_recreating_direction_reuses_original():
+    """Mutating a committed direction, recreating it, committing, then undoing restores original reuse."""
+    np = pytest.importorskip("numpy")
+
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        model.bootstrap("P", random_bytes=bytes(16))
+        cols = _swept_columns(np, 1, with_axes=False)
+
+        solid1, = model.add_swept_solids(cols).created_ids.row_ids
+        dir1 = model.by_id(solid1).ExtrudedDirection.id
+
+        with model.transaction() as tx:
+            tx.stage_attributes([(dir1, 0, [1.0, 0.0, 0.0])])
+            solid2, = tx.add_swept_solids(cols).row_ids
+
+        dir2 = model.by_id(solid2).ExtrudedDirection.id
+        assert dir2 != dir1
+
+        model.undo()
+        solid3, = model.add_swept_solids(cols).created_ids.row_ids
+        assert model.by_id(solid3).ExtrudedDirection.id == dir1
+
+
+def test_undo_redo_of_bulk_and_staged_batches_restores_intern_reuse():
+    """Bulk undo+redo and staged-mutation redo preserve unaffected intern cache entries."""
+    np = pytest.importorskip("numpy")
+
+    # 1. Multi-batch bulk undo + redo reuses restored point without duplicating it.
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        model.bootstrap("P", random_bytes=bytes(16))
+        cols1 = _swept_columns(np, 1, position=(0.0, 0.0, 0.0), with_axes=False)
+        cols2 = _swept_columns(np, 1, position=(42.0, 0.0, 0.0), with_axes=False)
+
+        model.add_swept_solids(cols1)
+        solid2, = model.add_swept_solids(cols2).created_ids.row_ids
+        pt42 = model.by_id(solid2).Position.Location.id
+
+        model.undo()
+        model.redo()
+        solid3, = model.add_swept_solids(cols2).created_ids.row_ids
+        assert model.by_id(solid3).Position.Location.id == pt42
+
+    # 2. Mutating two successive staged directions leaves 3 unaffected entries restored on redo.
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        model.bootstrap("P", random_bytes=bytes(16))
+        cols = _swept_columns(np, 1, with_axes=False)
+
+        with model.transaction() as tx:
+            r1 = tx.add_swept_solids(cols)
+            # Prefix order for rectangle + point3 + axis3 + direction: direction is first_id + 3.
+            dir_a = r1.first_id + 3
+            tx.stage_attributes([(dir_a, 0, [1.0, 0.0, 0.0])])
+            r2 = tx.add_swept_solids(cols)
+            dir_b = r2.first_id
+            tx.stage_attributes([(dir_b, 0, [0.0, 1.0, 0.0])])
+
+        solid1 = r1.row_ids[0]
+        rect1 = model.by_id(solid1).SweptArea.id
+        axis1 = model.by_id(solid1).Position.id
+        pt1 = model.by_id(solid1).Position.Location.id
+
+        model.undo()
+        model.redo()
+
+        solid_after, = model.add_swept_solids(cols).created_ids.row_ids
+        assert model.by_id(solid_after).SweptArea.id == rect1
+        assert model.by_id(solid_after).Position.id == axis1
+        assert model.by_id(solid_after).Position.Location.id == pt1
+        dir_after = model.by_id(solid_after).ExtrudedDirection.id
+        assert dir_after not in (dir_a, dir_b)
+        assert list(model.by_id(dir_after).DirectionRatios) == [0.0, 0.0, 1.0]
