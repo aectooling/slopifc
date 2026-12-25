@@ -4795,15 +4795,25 @@ fn hasInvalidMappedTransform(file: *const IfcFile, alloc: std.mem.Allocator, pro
     return (try mappedTransformIssues(file, alloc, product, analytical)).bits != 0;
 }
 
-/// Openings that carry no cutting geometry:
+fn isRepresentationEntity(file: *const IfcFile, rep: EntityInstance) bool {
+    if (rep.isType("IFCSHAPEREPRESENTATION")) return true;
+    const schema = file.header.schemaName() orelse return false;
+    const isA = @import("../serializers/common.zig").schemaIsAFor(schema) orelse return false;
+    return isA(rep.type_name, "IFCREPRESENTATION");
+}
+
+/// Openings (`IfcFeatureElementSubtraction` subtypes) that carry no cutting
+/// geometry:
 /// - `Representation` omitted (`$`), e.g. quantity-only `IfcOpeningElement` or
 ///   `IfcEarthworksCut`,
 /// - an `IfcProductDefinitionShape` whose `Representations` list is empty `()`,
 /// - per IFC4/4X3, a `Reference` shape representation with no `Body` (which
 ///   documents an opening already cut into the voided host's `Body`).
-/// Dangling references, wrong entity types, and malformed attributes return
-/// `false` so callers still record `opening_fallback`.
+/// Non-subtraction targets, dangling references, wrong entity types, and
+/// malformed representation members return `false` so callers still record
+/// `opening_fallback`.
 fn isNonCuttingOpening(file: *const IfcFile, opening: EntityInstance) bool {
+    if (!scope_mod.isFeatureSubtraction(file, opening.type_name)) return false;
     const rep_value = opening.valueAt(6) orelse return false;
     if (rep_value == .omitted) return true;
     const pds_id = rep_value.asRef() orelse return false;
@@ -4814,7 +4824,9 @@ fn isNonCuttingOpening(file: *const IfcFile, opening: EntityInstance) bool {
     var has_body = false;
     var has_reference = false;
     for (reps) |arg| {
-        const rep = file.byId(arg.value.asRef() orelse continue) orelse continue;
+        const rep_id = arg.value.asRef() orelse return false;
+        const rep = file.byId(rep_id) orelse return false;
+        if (!isRepresentationEntity(file, rep)) return false;
         if (!rep.isType("IFCSHAPEREPRESENTATION")) continue;
         const name = rep.stringAt(1) orelse continue;
         if (std.ascii.eqlIgnoreCase(name, "Body")) {

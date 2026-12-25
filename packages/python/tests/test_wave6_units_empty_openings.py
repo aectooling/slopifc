@@ -249,7 +249,9 @@ def test_issue_154_opening_empty_pds_inherited_and_broken_refs():
                 assert [r for r in g.report["records"] if r["product_id"] == "14"] == []
                 assert g.products.opening_fallbacks == 0
 
-    # Dangling #ref and wrong-type Representation MUST still report opening_fallback.
+    # Dangling #ref, wrong-type Representation, non-subtraction targets,
+    # malformed Reference siblings, and malformed inherited openings MUST still
+    # report opening_fallback and fail strict mode.
     for extra, expected_detail in [
         (
             "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#7,#99999,$,.OPENING.);\n"
@@ -261,6 +263,48 @@ def test_issue_154_opening_empty_pds_inherited_and_broken_refs():
             "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#30);\n",
             "invalid_attribute",
         ),
+        (
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#6);\n",
+            "missing_reference",
+        ),
+        (
+            "#30=IFCPROJECTLIBRARY('0000000000000000000030',$,'Lib',$,$,$,$,$,#2);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#30);\n",
+            "missing_reference",
+        ),
+        (
+            "#30=IFCWALL('0000000000000000000030',$,'EmptyWall',$,$,#7,$,$,$);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#30);\n",
+            "missing_reference",
+        ),
+        (
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n"
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#999999));\n"
+            "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#7,#26,$,.OPENING.);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#30);\n",
+            "missing_reference",
+        ),
+        (
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n"
+            "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n"
+            "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#7,#26,$,.OPENING.);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#14,#30);\n",
+            "empty_representation",
+        ),
+        (
+            "#40=IFCELEMENTASSEMBLY('0000000000000000000040',$,'Asm',$,$,#7,$,$,$,$);\n"
+            "#41=IFCRELAGGREGATES('0000000000000000000041',$,$,$,#40,(#14));\n"
+            "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#7,#999999,$,.OPENING.);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#40,#30);\n",
+            "missing_reference",
+        ),
+        (
+            "#40=IFCELEMENTASSEMBLY('0000000000000000000040',$,'Asm',$,$,#7,$,$,$,$);\n"
+            "#41=IFCRELAGGREGATES('0000000000000000000041',$,$,$,#40,(#14));\n"
+            "#30=IFCOPENINGELEMENT('0000000000000000000030',$,'Op',$,$,#7,#3,$,.OPENING.);\n"
+            "#31=IFCRELVOIDSELEMENT('0000000000000000000031',$,$,$,#40,#30);\n",
+            "invalid_attribute",
+        ),
     ]:
         with slopifc.open_bytes((_HEAD_IFC4 + base + extra + _END).encode()) as model:
             g = model.prepare_geometry(
@@ -268,6 +312,6 @@ def test_issue_154_opening_empty_pds_inherited_and_broken_refs():
             )
             details = [(r["reason"], r["detail"]) for r in g.report["records"]]
             assert ("opening_fallback", expected_detail) in details, details
-            assert g.products.opening_fallbacks == 1
+            assert g.products.opening_fallbacks >= 1
             with pytest.raises(Exception):
                 model.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))

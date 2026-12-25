@@ -1274,7 +1274,7 @@ const Cutting = struct {
                 break;
             }
             if (!reaches) {
-                if (i < direct and observed.incomplete()) {
+                if ((i < direct or items.len == 0) and observed.incomplete()) {
                     if (i < met.len) met[i] = true;
                     if (self.issues) |dst| dst.merge(observed);
                     self.incomplete = true;
@@ -1695,7 +1695,9 @@ const Cutting = struct {
                 };
             }
             // It is reported when no item of the product loses anything.
-            if (!reaches and (i >= direct or !observed.incomplete())) continue;
+            // An inherited opening with no readable items cannot prove it misses
+            // this part, so its representation failure is still reported.
+            if (!reaches and ((i >= direct and items.len != 0) or !observed.incomplete())) continue;
             if (i < met.len) met[i] = true;
             if (observed.incomplete()) {
                 // A shell that is only inside out is cut nevertheless.

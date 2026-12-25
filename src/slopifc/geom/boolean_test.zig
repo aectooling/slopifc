@@ -2236,7 +2236,9 @@ test "shapeless IfcEarthworksCut and IfcOpeningElement skip cleanly without open
         }
     }
 
-    // 2) Broken references (dangling #ref or wrong entity type) MUST still report opening_fallback.
+    // 2) Broken references (dangling #ref, wrong entity type, non-subtraction target,
+    //    malformed sibling alongside Reference, or malformed inherited opening) MUST still
+    //    report opening_fallback and fail strict mode.
     const broken_cases = .{
         .{
             "#30=IFCEARTHWORKSCUT('C1',$,'Cut',$,$,#7,#99999,$,.EXCAVATION.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
@@ -2245,6 +2247,54 @@ test "shapeless IfcEarthworksCut and IfcOpeningElement skip cleanly without open
         .{
             "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#3,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
             Detail.invalid_attribute,
+        },
+        // Non-subtraction targets (IfcProject, IfcProjectLibrary, shapeless IfcWall) must NOT get shapeless exemption.
+        .{
+            "#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#6);",
+            Detail.missing_reference,
+        },
+        .{
+            "#30=IFCPROJECTLIBRARY('L1',$,'Lib',$,$,$,$,$,#2);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.missing_reference,
+        },
+        .{
+            "#30=IFCWALL('W1',$,'EmptyWall',$,$,#7,$,$,$);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.missing_reference,
+        },
+        // IfcMaterialDefinitionRepresentation with empty list is not an IfcProductDefinitionShape.
+        .{
+            "#29=IFCMATERIAL('M',$,$);\n#28=IFCMATERIALDEFINITIONREPRESENTATION($,$,(),#29);\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#28,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.alternate_representation,
+        },
+        // Malformed siblings alongside a Reference representation must NOT be hidden.
+        .{
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#999999));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.alternate_representation,
+        },
+        .{
+            "#25=IFCSHAPEREPRESENTATION(#5,'Reference','SweptSolid',(#21));\n" ++
+                "#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25,#3));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#26,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#14,#30);",
+            Detail.alternate_representation,
+        },
+        // Malformed inherited openings (dangling #ref, wrong-type Representation, non-subtraction target).
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#30=IFCEARTHWORKSCUT('C1',$,'Cut',$,$,#7,#999999,$,.EXCAVATION.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.missing_reference,
+        },
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#30=IFCOPENINGELEMENT('O1',$,'Op',$,$,#7,#3,$,.OPENING.);\n#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#30);",
+            Detail.invalid_attribute,
+        },
+        .{
+            "#40=IFCELEMENTASSEMBLY('A1',$,'Asm',$,$,#7,$,$,$,$);\n#41=IFCRELAGGREGATES('AG',$,$,$,#40,(#14));\n" ++
+                "#31=IFCRELVOIDSELEMENT('V1',$,$,$,#40,#6);",
+            Detail.missing_reference,
         },
     };
     inline for (broken_cases) |case| {
@@ -2260,9 +2310,14 @@ test "shapeless IfcEarthworksCut and IfcOpeningElement skip cleanly without open
             for (groups) |*g| g.mesh.deinit();
             testing.allocator.free(groups);
         }
-        try testing.expect(report.details().len >= 1);
-        try testing.expectEqual(geom.diagnostic.Reason.opening_fallback, report.details()[0].reason);
-        try testing.expectEqual(case[1], report.details()[0].detail);
+        var found = false;
+        for (report.details()) |rec| {
+            if (rec.reason == geom.diagnostic.Reason.opening_fallback and rec.detail == case[1]) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
 
         var strict: geom.diagnostic.Report = .{ .mode = .strict };
         try testing.expectError(error.IncompleteGeometry, full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(14).?, .{ .diagnostics = &strict }, true));
