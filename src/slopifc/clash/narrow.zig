@@ -163,7 +163,7 @@ inline fn chordFast(a: Tri, na: V, a_box: Box, b: Tri, nb: V, b_box: Box) ?[2]V 
     const bc = cutDists(b, db, d) orelse return null;
     const lo_u = @max(ac.u0, bc.u0);
     const hi_u = @min(ac.u1, bc.u1);
-    if (hi_u - lo_u <= eps) return null;
+    if (hi_u < lo_u) return null;
     const lo = if (ac.u0 > bc.u0) ac.p0 else bc.p0;
     const hi = if (ac.u1 < bc.u1) ac.p1 else bc.p1;
     return .{ lo, hi };
@@ -182,7 +182,7 @@ pub noinline fn chord(a: Tri, b: Tri, surface: bool) ?[2]V {
     const bc = cut(b, a[0], na, d, tolerance) orelse return null;
     const lo = if (dot(ac[0] - bc[0], d) > 0) ac[0] else bc[0];
     const hi = if (dot(ac[1] - bc[1], d) < 0) ac[1] else bc[1];
-    return if (if (surface) dot(hi - lo, d) > eps else dot(hi - lo, d) >= 0) .{ lo, hi } else null;
+    return if (dot(hi - lo, d) >= 0) .{ lo, hi } else null;
 }
 // A zero-area triangle can still be a segment piercing the interior of a
 // face. Its endpoints and the three face edges alone do not witness that hit.
@@ -272,6 +272,13 @@ pub const Components = struct {
     /// the neighbor triangle across local edge `e` iff the dihedral angle is
     /// strictly convex, else `std.math.maxInt(u32)`.
     tri_convex_nbr: []const [3]u32 = &.{},
+    /// For the same single outward-oriented closed manifold, maps local triangle
+    /// corner `[ti][c]` to a compact convex-vertex index in `0..vert_tri_off.len-1`
+    /// iff every edge incident to that vertex is convex or coplanar (zero reflex
+    /// edges) and degree <= 16; else `std.math.maxInt(u32)`.
+    tri_convex_vert: []const [3]u32 = &.{},
+    vert_tri_off: []const u32 = &.{},
+    vert_tris: []const u32 = &.{},
 
     pub inline fn triClosed(self: Components, ti: u32) bool {
         if (self.tri_closed_bits.len != 0)
@@ -860,6 +867,12 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
     }
     var tri_convex_nbr: [][3]u32 = &.{};
     errdefer if (tri_convex_nbr.len != 0) cache_alloc.free(tri_convex_nbr);
+    var tri_convex_vert: [][3]u32 = &.{};
+    errdefer if (tri_convex_vert.len != 0) cache_alloc.free(tri_convex_vert);
+    var vert_tri_off: []u32 = &.{};
+    errdefer if (vert_tri_off.len != 0) cache_alloc.free(vert_tri_off);
+    var vert_tris: []u32 = &.{};
+    errdefer if (vert_tris.len != 0) cache_alloc.free(vert_tris);
     if (closed_count == 1) {
         var single_cid: ?u32 = null;
         for (0..comp_count) |cid| {
@@ -871,30 +884,108 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
         if (single_cid) |cid| {
             tri_convex_nbr = try cache_alloc.alloc([3]u32, tri_count);
             @memset(tri_convex_nbr, .{ none_tri, none_tri, none_tri });
-            var em_it = edge_map.valueIterator();
-            while (em_it.next()) |info| {
-                if (info.count != 2 or info.first_fwd == info.second_fwd) continue;
+            const vert_is_convex = try scratch.alloc(bool, verts.items.len);
+            defer scratch.free(vert_is_convex);
+            @memset(vert_is_convex, true);
+            const vert_tri_deg = try scratch.alloc(u32, verts.items.len);
+            defer scratch.free(vert_tri_deg);
+            @memset(vert_tri_deg, 0);
+
+            var em_it = edge_map.iterator();
+            while (em_it.next()) |entry| {
+                const key = entry.key_ptr.*;
+                const u: u32 = @intCast(key >> 32);
+                const v: u32 = @truncate(key);
+                const info = entry.value_ptr.*;
+                if (info.count != 2 or info.first_fwd == info.second_fwd) {
+                    vert_is_convex[u] = false;
+                    vert_is_convex[v] = false;
+                    continue;
+                }
                 const t0 = info.first_tri;
                 const t1 = info.second_tri;
-                if (tri_comp_scratch[t0] != cid or tri_comp_scratch[t1] != cid) continue;
+                if (tri_comp_scratch[t0] != cid or tri_comp_scratch[t1] != cid) {
+                    vert_is_convex[u] = false;
+                    vert_is_convex[v] = false;
+                    continue;
+                }
                 const ids0 = tri_vids[t0];
                 const ids1 = tri_vids[t1];
                 const tr0 = Tri{ verts.items[ids0[0]], verts.items[ids0[1]], verts.items[ids0[2]] };
                 const tr1 = Tri{ verts.items[ids1[0]], verts.items[ids1[1]], verts.items[ids1[2]] };
                 const cr0 = cross(tr0[1] - tr0[0], tr0[2] - tr0[0]);
                 const l0_sq = dot(cr0, cr0);
-                if (l0_sq <= 0) continue;
-                const opp1 = tr1[(info.second_edge + 2) % 3];
-                const d0 = dot(opp1 - tr0[0], cr0);
-                if (!(d0 < 0 and d0 * d0 > (eps * eps) * l0_sq)) continue;
                 const cr1 = cross(tr1[1] - tr1[0], tr1[2] - tr1[0]);
                 const l1_sq = dot(cr1, cr1);
-                if (l1_sq <= 0) continue;
+                if (l0_sq <= 0 or l1_sq <= 0) {
+                    vert_is_convex[u] = false;
+                    vert_is_convex[v] = false;
+                    continue;
+                }
+                const opp1 = tr1[(info.second_edge + 2) % 3];
+                const d0 = dot(opp1 - tr0[0], cr0);
                 const opp0 = tr0[(info.first_edge + 2) % 3];
                 const d1 = dot(opp0 - tr1[0], cr1);
-                if (d1 < 0 and d1 * d1 > (eps * eps) * l1_sq) {
+                const reflex = (d0 > 0 and d0 * d0 > (eps * eps) * l0_sq) or
+                    (d1 > 0 and d1 * d1 > (eps * eps) * l1_sq);
+                if (reflex) {
+                    vert_is_convex[u] = false;
+                    vert_is_convex[v] = false;
+                } else if ((d0 < 0 and d0 * d0 > (eps * eps) * l0_sq) and
+                    (d1 < 0 and d1 * d1 > (eps * eps) * l1_sq))
+                {
                     tri_convex_nbr[t0][info.first_edge] = t1;
                     tri_convex_nbr[t1][info.second_edge] = t0;
+                }
+            }
+
+            // Count incident triangles per vertex in `cid` and build compact
+            // star CSR for strictly non-reflex vertices (degree 3..16).
+            for (0..tri_count) |ti| {
+                if (!tri_valid[ti] or tri_comp_scratch[ti] != cid) continue;
+                inline for (tri_vids[ti]) |vid| vert_tri_deg[vid] += 1;
+            }
+            const vid_to_cv = try scratch.alloc(u32, verts.items.len);
+            defer scratch.free(vid_to_cv);
+            @memset(vid_to_cv, none_tri);
+            var n_cv: u32 = 0;
+            var total_star: usize = 0;
+            for (0..verts.items.len) |vid| {
+                const deg = vert_tri_deg[vid];
+                if (vert_is_convex[vid] and deg >= 3 and deg <= 16) {
+                    vid_to_cv[vid] = n_cv;
+                    n_cv += 1;
+                    total_star += deg;
+                }
+            }
+            if (n_cv > 0) {
+                tri_convex_vert = try cache_alloc.alloc([3]u32, tri_count);
+                @memset(tri_convex_vert, .{ none_tri, none_tri, none_tri });
+                vert_tri_off = try cache_alloc.alloc(u32, n_cv + 1);
+                vert_tris = try cache_alloc.alloc(u32, total_star);
+                var off_cur: u32 = 0;
+                for (0..verts.items.len) |vid| {
+                    const cv = vid_to_cv[vid];
+                    if (cv != none_tri) {
+                        vert_tri_off[cv] = off_cur;
+                        off_cur += vert_tri_deg[vid];
+                    }
+                }
+                vert_tri_off[n_cv] = off_cur;
+                const cv_cur = try scratch.alloc(u32, n_cv);
+                defer scratch.free(cv_cur);
+                @memcpy(cv_cur, vert_tri_off[0..n_cv]);
+                for (0..tri_count) |ti| {
+                    if (!tri_valid[ti] or tri_comp_scratch[ti] != cid) continue;
+                    const ids = tri_vids[ti];
+                    inline for (0..3) |ci| {
+                        const cv = vid_to_cv[ids[ci]];
+                        if (cv != none_tri) {
+                            tri_convex_vert[ti][ci] = cv;
+                            vert_tris[cv_cur[cv]] = @intCast(ti);
+                            cv_cur[cv] += 1;
+                        }
+                    }
                 }
             }
         }
@@ -1115,6 +1206,9 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
         .tri_closed_bits = tri_closed_bits,
         .tri_cancelled_bits = tri_cancelled_bits,
         .tri_convex_nbr = tri_convex_nbr,
+        .tri_convex_vert = tri_convex_vert,
+        .vert_tri_off = vert_tri_off,
+        .vert_tris = vert_tris,
     };
 }
 fn shapeRayDirs(m: t.Transform, basis: [3]V) [3]V {
@@ -2194,7 +2288,12 @@ noinline fn hasOppositeTwin(s: Shape, ti: u32, c: *t.Control) !bool {
         }
     }.check;
     if (s.tree) |tr| {
-        const tbox = Box.triangle(s.mesh.triangle(ti));
+        const tri_loc = s.mesh.triangle(ti);
+        // Any exact opposite twin shares the exact same 3 f32 vertices, so in a
+        // spatial-split BVH (`has_dups`), at least one clipped fragment of the
+        // twin must contain `tri_loc[0]`. Single-point containment prunes cleanly
+        // in O(log N) even for spanning triangles.
+        const query_box = if (tr.has_dups) Box.point(tri_loc[0]) else Box.triangle(tri_loc);
         var stack: [65]u32 = undefined;
         stack[0] = 0;
         var sp: usize = 1;
@@ -2203,7 +2302,7 @@ noinline fn hasOppositeTwin(s: Shape, ti: u32, c: *t.Control) !bool {
             const id = stack[sp];
             try c.tick();
             const node = tr.nodes[id];
-            if (if (tr.has_dups) node.box().distance(tbox) > 0 else !node.box().contains(tbox)) continue;
+            if (!node.box().contains(query_box)) continue;
             if (node.count == 0) {
                 stack[sp] = node.first;
                 stack[sp + 1] = node.first + 1;
@@ -2407,9 +2506,52 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
     const rel_pure_trans = if (bvh_a_from_b) |m| isIdentityLinear(m) else false;
     const rel_off: V = if (bvh_a_from_b) |m| m.offset else @splat(0);
     const init_closest_sq = hit.closest.sq;
+    const both_oriented_single = a_comps.tri_convex_nbr.len != 0 and b_comps.tri_convex_nbr.len != 0;
     const localConvexEdgeReject = struct {
-        inline fn run(s: Shape, comps: Components, ti: u32, tr: Tri, m_pt: V, p_pt: V, pure: bool, off: V) bool {
-            if (comps.tri_convex_nbr.len == 0) return false;
+        inline fn separatesOther(face: Tri, other_tri: Tri, other_norm: V, p_pt: V) bool {
+            const cr = cross(face[1] - face[0], face[2] - face[0]);
+            const l_sq = dot(cr, cr);
+            if (l_sq <= 0) return false;
+            const inv_l = 1.0 / @sqrt(l_sq);
+            const n_f = scale(cr, inv_l);
+            // `p_pt` must lie outside or grazing `face` (never strictly inside `A`).
+            if (dot(p_pt - face[0], n_f) < -eps * 0.25) return false;
+            // `other_tri` must lie in the closed exterior (+n_f) half-space of `face`,
+            // and if coplanar with `face`, must face the opposite way (external contact).
+            const d0 = dot(other_tri[0] - face[0], n_f);
+            const d1 = dot(other_tri[1] - face[0], n_f);
+            const d2 = dot(other_tri[2] - face[0], n_f);
+            if (d0 < -eps or d1 < -eps or d2 < -eps) return false;
+            const dmax = @max(d0, @max(d1, d2));
+            return dmax > eps or dot(other_norm, n_f) < -0.5;
+        }
+        inline fn run(s: Shape, comps: Components, ti: u32, tr: Tri, other_tri: Tri, other_norm: V, m_pt: V, p_pt: V, pure: bool, off: V) bool {
+            const margin_sq = (eps * 64) * (eps * 64);
+            // 1. If `m_pt` is at a strictly non-reflex (locally convex) vertex of `tr`,
+            //    check whether any face in that vertex's 1-ring star separates `other_tri`
+            //    onto the exterior half-space while keeping `p_pt` outside/grazing `s`.
+            if (comps.tri_convex_vert.len != 0) {
+                const cvs = comps.tri_convex_vert[ti];
+                inline for (0..3) |ci| {
+                    const local_c: usize = if (s.flipped and ci != 0) (3 - ci) else ci;
+                    const cv = cvs[local_c];
+                    if (cv != std.math.maxInt(u32)) {
+                        const dv = m_pt - tr[ci];
+                        if (dot(dv, dv) <= margin_sq) {
+                            const off0 = comps.vert_tri_off[cv];
+                            const off1 = comps.vert_tri_off[cv + 1];
+                            for (comps.vert_tris[off0..off1]) |inc_ti| {
+                                if (inc_ti == ti) continue;
+                                const inc_tr = fastTri(s, inc_ti, pure, off);
+                                if (separatesOther(inc_tr, other_tri, other_norm, p_pt)) return true;
+                            }
+                        }
+                    }
+                }
+            }
+            // 2. If `m_pt` lies strictly inside a convex edge of `tr`, check whether
+            //    the adjacent convex face separates `other_tri` onto its exterior half-space
+            //    while keeping `p_pt` outside/grazing `s`.
             const nbrs = comps.tri_convex_nbr[ti];
             inline for (0..3) |e| {
                 const local_e = if (s.flipped) (2 - e) else e;
@@ -2421,7 +2563,6 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                     const len2 = dot(edge_v, edge_v);
                     if (len2 > (eps * 128) * (eps * 128)) {
                         const t_proj = dot(m_pt - va, edge_v) / len2;
-                        const margin_sq = (eps * 64) * (eps * 64);
                         if (t_proj > 0 and t_proj < 1.0 and
                             t_proj * t_proj * len2 > margin_sq and
                             (1.0 - t_proj) * (1.0 - t_proj) * len2 > margin_sq)
@@ -2430,9 +2571,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                             const diff = m_pt - q;
                             if (dot(diff, diff) <= (eps * 4) * (eps * 4)) {
                                 const adj_tri = fastTri(s, nbr, pure, off);
-                                const cr = cross(adj_tri[1] - adj_tri[0], adj_tri[2] - adj_tri[0]);
-                                const d = dot(p_pt - adj_tri[0], cr);
-                                if (d > 0 and d * d > (eps * 2) * (eps * 2) * dot(cr, cr)) return true;
+                                if (separatesOther(adj_tri, other_tri, other_norm, p_pt)) return true;
                             }
                         }
                     }
@@ -2597,29 +2736,55 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                         // Confirm a point strictly inside both solids (never grazed)
                         // before measuring the inward chord.
                         const p = m + scale(d, eps * 8);
-                        if (localConvexEdgeReject(a, a_comps, pa_idx, ta, m, p, a_mesh_pure, a_m_off)) continue;
-                        if (localConvexEdgeReject(b, b_comps, pb_idx, tb, m, p, b_mesh_pure, b_m_off)) continue;
+                        if (both_oriented_single) {
+                            if (localConvexEdgeReject(a, a_comps, pa_idx, ta, tb, tb_norm, m, p, a_mesh_pure, a_m_off)) continue;
+                            if (localConvexEdgeReject(b, b_comps, pb_idx, tb, ta, ta_norm, m, p, b_mesh_pure, b_m_off)) continue;
+                        }
                         if (any_tree_splits) {
                             const pair_key = (@as(u64, pa_idx) << 32) | pb_idx;
                             const sgop = try seen_chords.getOrPut(alloc, pair_key);
                             if (sgop.found_existing) continue;
                         }
-                        a_crossed[ca_comp] = true;
-                        b_crossed[cb_comp] = true;
-                        const cp_gop = try cross_pairs.getOrPut(alloc, .{ .a = ca_comp, .b = cb_comp });
-                        if (!cp_gop.found_existing) cp_gop.value_ptr.* = .{};
-                        if (c.req.flags & 32 == 0) {
-                            if (b_comps.closed_count > 1) {
-                                try recordContainingShells(alloc, b, m, cb_comp, ca_comp, false, &cross_pairs, c);
-                            }
-                            if (a_comps.closed_count > 1) {
-                                try recordContainingShells(alloc, a, m, ca_comp, cb_comp, true, &cross_pairs, c);
+                        // If both solids are outward-oriented single manifolds and one
+                        // triangle lies strictly on the exterior (+normal) half-space of
+                        // the other, confirm `p` is actually inside both solids before
+                        // flagging `a_crossed`/`b_crossed` (prevents reflex-corner flush
+                        // touches from triggering full-mesh vertex scans while never
+                        // suppressing interior tangencies or genuine overlap witnesses).
+                        const exterior_touch = if (both_oriented_single) blk: {
+                            const a0 = dot(ta[0] - tb[0], tb_norm);
+                            const a1 = dot(ta[1] - tb[0], tb_norm);
+                            const a2 = dot(ta[2] - tb[0], tb_norm);
+                            if (@min(a0, @min(a1, a2)) >= -eps and @max(a0, @max(a1, a2)) > eps) break :blk true;
+                            const b0 = dot(tb[0] - ta[0], ta_norm);
+                            const b1 = dot(tb[1] - ta[0], ta_norm);
+                            const b2 = dot(tb[2] - ta[0], ta_norm);
+                            break :blk @min(b0, @min(b1, b2)) >= -eps and @max(b0, @max(b1, b2)) > eps;
+                        } else false;
+                        if (!exterior_touch) {
+                            a_crossed[ca_comp] = true;
+                            b_crossed[cb_comp] = true;
+                            const cp_gop = try cross_pairs.getOrPut(alloc, .{ .a = ca_comp, .b = cb_comp });
+                            if (!cp_gop.found_existing) cp_gop.value_ptr.* = .{};
+                            if (c.req.flags & 32 == 0) {
+                                if (b_comps.closed_count > 1) {
+                                    try recordContainingShells(alloc, b, m, cb_comp, ca_comp, false, &cross_pairs, c);
+                                }
+                                if (a_comps.closed_count > 1) {
+                                    try recordContainingShells(alloc, a, m, ca_comp, cb_comp, true, &cross_pairs, c);
+                                }
                             }
                         }
                         const pa = try ray(a, p, c);
                         if (!pa.inside or pa.grazed) continue;
                         const pb = try ray(b, p, c);
                         if (!pb.inside or pb.grazed) continue;
+                        if (exterior_touch) {
+                            a_crossed[ca_comp] = true;
+                            b_crossed[cb_comp] = true;
+                            const cp_gop = try cross_pairs.getOrPut(alloc, .{ .a = ca_comp, .b = cb_comp });
+                            if (!cp_gop.found_existing) cp_gop.value_ptr.* = .{};
+                        }
                         const ea = try rayExit(a, p, d, c);
                         if (!std.math.isFinite(ea.exit) or ea.grazed) continue;
                         const eb = try rayExit(b, p, d, c);

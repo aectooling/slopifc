@@ -906,5 +906,72 @@ ${pipe(10, 'A', a[0], a[1], '$')}${pipe(20, 'B', b[0], b[1], '#33')}ENDSEC;END-I
     const overlap = await runCombs(16, -1, 1)
     expect(overlap.rows).toHaveLength(1)
     expect(overlap.rows[0]!.penetration_depth_m).toBeCloseTo(0.001, 4)
+
+    // Point-length chord witness regression: [-1, 1]^3 cube vs 20-segment hollow pipe
+    // (radius 1 m, wall 0.1 m, half-length 1 m) at (1.9998, 0, 0) in combined hard+clearance
+    // mode must report a 0.192582 mm hard clash at 0.18 mm tolerance (not clearance).
+    const model = await runtime.createModel({ schema: 'IFC4' })
+    try {
+      const { bodyContext, spatial } = model.edit.bootstrap({
+        projectName: 'P',
+        spatial: { site: 'S', building: 'B', storey: 'G' },
+      })
+      const sides = 20
+      const pipePos: number[] = []
+      const pipeIdx: number[] = []
+      for (const [z, r] of [[-1, 1], [1, 1], [-1, 0.9], [1, 0.9]] as const) {
+        for (let k = 0; k < sides; k++) {
+          const ang = (2 * Math.PI * k) / sides
+          pipePos.push(r * Math.cos(ang), r * Math.sin(ang), z)
+        }
+      }
+      const quad = (a: number, b: number, c: number, d: number) => pipeIdx.push(a, b, c, a, c, d)
+      for (let k = 0; k < sides; k++) {
+        const j = (k + 1) % sides
+        quad(k, j, j + sides, k + sides)
+        quad(k + 2 * sides, k + 3 * sides, j + 3 * sides, j + 2 * sides)
+        quad(k, k + 2 * sides, j + 2 * sides, j)
+        quad(k + sides, j + sides, j + 3 * sides, k + 3 * sides)
+      }
+      const cubePos = [
+        -1, -1, -1, 1, -1, -1, 1, 1, -1, -1, 1, -1,
+        -1, -1, 1, 1, -1, 1, 1, 1, 1, -1, 1, 1,
+      ]
+      const cubeIdx = [
+        0, 3, 2, 0, 2, 1, 4, 5, 6, 4, 6, 7,
+        0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5,
+        2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7,
+      ]
+      const { meshIDs } = model.edit.addTriangleMeshes({
+        positions: Float64Array.from([...cubePos, ...pipePos]),
+        indices: Uint32Array.from([...cubeIdx, ...pipeIdx]),
+        offsets: Uint32Array.of(0, 0, cubePos.length / 3, cubeIdx.length / 3),
+        closed: Uint8Array.of(1, 1),
+      })
+      model.edit.addProducts({
+        typeNames: ['IfcMember', 'IfcPipeSegment'],
+        placements: { positions: Float64Array.of(0, 0, 0, 1.9998, 0, 0) },
+        containers: new BigUint64Array(2).fill(spatial!.storey),
+        bodyContext,
+        items: meshIDs,
+        itemOffsets: BigUint64Array.of(0n, 1n, 2n),
+      })
+      const session = await runtime.openSession(model.edit.save(), { worker: false })
+      try {
+        await session.prepareSnapshot()
+        const { rows } = await session.detectClashes({
+          mode: 'both',
+          hardToleranceM: 0.00018,
+          clearanceM: 0.01,
+        })
+        expect(rows).toHaveLength(1)
+        expect(rows[0]!.kind).toBe('hard')
+        expect(rows[0]!.penetration_depth_m).toBeCloseTo(0.000192582, 6)
+      } finally {
+        session.dispose()
+      }
+    } finally {
+      model.close()
+    }
   })
 })
