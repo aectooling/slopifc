@@ -1817,3 +1817,96 @@ test "standalone B-spline and rectangular trimmed surfaces (#295)" {
     try testing.expect(coarsened.tris.len < exact_dome.tris.len);
     try testing.expectApproxEqAbs(@as(f64, 1.6875), meshArea.maxZ(coarsened), 1e-2);
 }
+
+test "standalone B-spline orientation and strict max_segments caps (Round-1 #6 and #7)" {
+    const trimmed = @import("trimmed_surface.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w = Writer{ .a = a };
+
+    // #6A: Regular degree-(1,1) planar trapezoid [(0,0,0),(1,0,0)] / [(0,0.01,0),(1,1,0)].
+    const t00 = try w.point(.{ 0, 0, 0 });
+    const t01 = try w.point(.{ 1, 0, 0 });
+    const t10 = try w.point(.{ 0, 0.01, 0 });
+    const t11 = try w.point(.{ 1, 1, 0 });
+    const trap = try w.put(
+        "IFCBSPLINESURFACEWITHKNOTS(1,1,((#{d},#{d}),(#{d},#{d})),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+        .{ t00, t01, t10, t11 },
+    );
+
+    // #6B: Curved 100:1 skewed biquadratic patch (non-planar) — zero reversed triangles.
+    var c_rows: [3][3]u64 = undefined;
+    for (0..3) |i| {
+        const u: f64 = @as(f64, @floatFromInt(i)) * 0.5;
+        for (0..3) |j| {
+            const v: f64 = @as(f64, @floatFromInt(j)) * 0.5;
+            const z: f64 = if (i == 1 and j == 1) 0.25 else 0.0;
+            c_rows[i][j] = try w.point(.{ v, u * (0.01 + 0.99 * v), z });
+        }
+    }
+    const curved_trap = try w.put(
+        "IFCBSPLINESURFACEWITHKNOTS(2,2,((#{d},#{d},#{d}),(#{d},#{d},#{d}),(#{d},#{d},#{d})),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+        .{ c_rows[0][0], c_rows[0][1], c_rows[0][2], c_rows[1][0], c_rows[1][1], c_rows[1][2], c_rows[2][0], c_rows[2][1], c_rows[2][2] },
+    );
+
+    // #7A: Radius-2 full cylinder needing 141 segments at 0.5 mm chord error.
+    const origin_frame = try w.put("IFCAXIS2PLACEMENT3D(#{d},$,$)", .{t00});
+    const cyl = try w.put("IFCCYLINDRICALSURFACE(#{d},2.)", .{origin_frame});
+    const full_cyl = try w.put("IFCRECTANGULARTRIMMEDSURFACE(#{d},0.,0.,{d:.15},2.,.T.,.T.)", .{ cyl, std.math.tau });
+
+    // #7B: Rational quarter-cylinder B-spline (radius 2, height 2).
+    const r00 = try w.point(.{ 2, 0, 0 });
+    const r01 = try w.point(.{ 2, 0, 2 });
+    const r10 = try w.point(.{ 2, 2, 0 });
+    const r11 = try w.point(.{ 2, 2, 2 });
+    const r20 = try w.point(.{ 0, 2, 0 });
+    const r21 = try w.point(.{ 0, 2, 2 });
+    const w_mid = @sqrt(0.5);
+    const q_cyl_bspline = try w.put(
+        "IFCRATIONALBSPLINESURFACEWITHKNOTS(2,1,((#{d},#{d}),(#{d},#{d}),(#{d},#{d})),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.,((1.,1.),({d:.15},{d:.15}),(1.,1.)))",
+        .{ r00, r01, r10, r11, r20, r21, w_mid, w_mid },
+    );
+
+    var file = try w.parse();
+    defer file.deinit();
+
+    const q_default = Quality{ .chord_error = 5e-4, .max_angle = 0.35, .max_segments = 4096 };
+    var work: Work = .{};
+    var culprit: ?u64 = null;
+
+    // #6A: Planar trapezoid emits exactly 2 triangles, area 0.505, every normal strictly -Z.
+    const trap_mesh = try trimmed.collectStandalone(&file, a, file.byId(trap).?, .identity(), q_default, &work, &culprit, false);
+    try testing.expectEqual(@as(usize, 2), trap_mesh.tris.len);
+    var trap_area: f64 = 0;
+    for (trap_mesh.tris) |t| {
+        const n = vec.cross(vec.sub(trap_mesh.verts[t[1]], trap_mesh.verts[t[0]]), vec.sub(trap_mesh.verts[t[2]], trap_mesh.verts[t[0]]));
+        try testing.expect(n[2] < 0);
+        trap_area += 0.5 * vec.length(n);
+    }
+    try testing.expectApproxEqAbs(@as(f64, 0.505), trap_area, 1e-12);
+
+    // #6B: Curved 100:1 skewed patch has zero reversed triangles (every tri normal has nz < 0).
+    const ctrap_mesh = try trimmed.collectStandalone(&file, a, file.byId(curved_trap).?, .identity(), q_default, &work, &culprit, false);
+    try testing.expect(ctrap_mesh.tris.len >= 4);
+    for (ctrap_mesh.tris) |t| {
+        const n = vec.cross(vec.sub(ctrap_mesh.verts[t[1]], ctrap_mesh.verts[t[0]]), vec.sub(ctrap_mesh.verts[t[2]], ctrap_mesh.verts[t[0]]));
+        try testing.expect(n[2] < 0);
+    }
+
+    // #7A: Radius-2 full cylinder with max_segments = 100 fails in BOTH strict and display modes (never coarsens to 71).
+    const q_cap100 = Quality{ .chord_error = 5e-4, .max_angle = 0.35, .max_segments = 100 };
+    for ([_]bool{ false, true }) |disp| {
+        work = .{};
+        culprit = null;
+        try testing.expectError(error.GeometryTooLarge, trimmed.collectStandalone(&file, a, file.byId(full_cyl).?, .identity(), q_cap100, &work, &culprit, disp));
+    }
+
+    // #7B: Rational quarter-cylinder B-spline with max_segments = 3 fails in BOTH strict and display modes.
+    const q_cap3 = Quality{ .chord_error = 5e-4, .max_angle = 0.35, .max_segments = 3 };
+    for ([_]bool{ false, true }) |disp| {
+        work = .{};
+        culprit = null;
+        try testing.expectError(error.GeometryTooLarge, trimmed.collectStandalone(&file, a, file.byId(q_cyl_bspline).?, .identity(), q_cap3, &work, &culprit, disp));
+    }
+}

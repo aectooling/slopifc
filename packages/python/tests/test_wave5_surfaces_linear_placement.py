@@ -643,3 +643,352 @@ def test_linear_placement_degree5_3d_spline_indexed_arcs_and_offsets_283(tmp_pat
             assert box.id not in row
             recs = [r for r in g.report["records"] if int(r["product_id"]) == box.id]
             assert any(r["reason"] == "unsupported_placement" for r in recs)
+
+
+def test_round1_review_regressions_all_10(tmp_path):
+    """End-to-end regressions covering all 10 findings from Round-1 review."""
+    # --- Findings #6 and #7: B-spline winding & strict max_segments caps ---
+    surf_model = slopifc.create("IFC4X3_ADD2")
+    body = Ref(surf_model.bootstrap("P").created_ids.bootstrap.body_context)
+    with surf_model.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        pt = lambda p: new("IfcCartesianPoint", [float(v) for v in p])
+
+        # #6: Regular degree-(1,1) planar trapezoid [(0,0,0),(1,0,0)] / [(0,0.01,0),(1,1,0)].
+        trapezoid = new(
+            "IfcBSplineSurfaceWithKnots",
+            1,
+            1,
+            [[pt((0, 0, 0)), pt((1, 0, 0))], [pt((0, 0.01, 0)), pt((1, 1, 0))]],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            False,
+            [2, 2],
+            [2, 2],
+            [0.0, 1.0],
+            [0.0, 1.0],
+            E("UNSPECIFIED"),
+        )
+        # #7A: Radius-2 full cylinder requiring 141 segments at 0.5 mm chord error.
+        origin_ax = new("IfcAxis2Placement3D", pt((0, 0, 0)), None, None)
+        full_cyl = new(
+            "IfcRectangularTrimmedSurface",
+            new("IfcCylindricalSurface", origin_ax, 2.0),
+            0.0,
+            0.0,
+            2.0 * math.pi,
+            2.0,
+            True,
+            True,
+        )
+        # #7B: Rational quarter-cylinder B-spline (radius 2, height 2).
+        w_mid = math.sqrt(0.5)
+        q_cyl_bspline = new(
+            "IfcRationalBSplineSurfaceWithKnots",
+            2,
+            1,
+            [
+                [pt((2, 0, 0)), pt((2, 0, 2))],
+                [pt((2, 2, 0)), pt((2, 2, 2))],
+                [pt((0, 2, 0)), pt((0, 2, 2))],
+            ],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            False,
+            [3, 3],
+            [2, 2],
+            [0.0, 1.0],
+            [0.0, 1.0],
+            E("UNSPECIFIED"),
+            [[1.0, 1.0], [w_mid, w_mid], [1.0, 1.0]],
+        )
+        for i, (name, item) in enumerate(
+            [("trap", trapezoid), ("full_cyl", full_cyl), ("q_cyl_bspline", q_cyl_bspline)]
+        ):
+            shape = new(
+                "IfcProductDefinitionShape",
+                None,
+                None,
+                [new("IfcShapeRepresentation", body, "Body", "Surface3D", [item])],
+            )
+            new(
+                "IfcPlate",
+                slopifc.generate_global_id(bytes([40 + i] * 16)),
+                None,
+                name,
+                None,
+                None,
+                None,
+                shape,
+                None,
+                None,
+            )
+
+    surf_path = tmp_path / "round1_surfaces.ifc"
+    surf_model.save(str(surf_path))
+    surf_model.close()
+
+    with slopifc.open(str(surf_path)) as f:
+        by_name = {p.Name: p for p in f.by_type("IfcPlate")}
+
+        # #6: Strict preparation succeeds, emits 2 triangles with exact -Z geometric normal.
+        g_trap = f.prepare_geometry(
+            GeometryOptions(express_ids=[by_name["trap"].id], diagnostics="strict")
+        )
+        mesh = g_trap.instance_mesh(0)
+        verts = np.asarray(mesh.vertices, float)
+        tris = np.asarray(mesh.triangles, int)
+        assert len(tris) == 2
+        e1 = verts[tris[:, 1]] - verts[tris[:, 0]]
+        e2 = verts[tris[:, 2]] - verts[tris[:, 0]]
+        tri_n = np.cross(e1, e2)
+        assert np.all(tri_n[:, 2] < 0.0)
+        assert float(0.5 * np.linalg.norm(tri_n, axis=1).sum()) == pytest.approx(0.505, abs=1e-6)
+
+        # #7A & #7B: Explicit max_segments cap rejects strict mode and excludes product in best-effort mode.
+        for name, max_segs in (("full_cyl", 100), ("q_cyl_bspline", 3)):
+            pid = by_name[name].id
+            cap_q = CurveQuality(
+                chord_error_metres=0.0005, max_angle_radians=0.35, max_segments=max_segs
+            )
+            with pytest.raises(Exception):
+                f.prepare_geometry(
+                    GeometryOptions(express_ids=[pid], curve_quality=cap_q, diagnostics="strict")
+                )
+            g_be = f.prepare_geometry(
+                GeometryOptions(
+                    express_ids=[pid],
+                    curve_quality=cap_q,
+                    diagnostics="best_effort",
+                    diagnostic_capacity=20,
+                )
+            )
+            assert len(g_be.instances.entity_indices) == 0
+            assert any(r["reason"] == "resource_limit" for r in g_be.report["records"])
+
+    # --- Findings #1, #2, #3, #4, #5, #8, #9, #10: Linear placement regressions ---
+    lp_model = slopifc.create("IFC4X3_ADD2")
+    ids = lp_model.bootstrap(
+        "P", spatial={"site": "S", "building": "B", "storey": "G"}
+    ).created_ids.bootstrap
+    with lp_model.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        pt = lambda p: new("IfcCartesianPoint", [float(v) for v in p])
+        box_shape = new(
+            "IfcProductDefinitionShape",
+            None,
+            None,
+            [
+                new(
+                    "IfcShapeRepresentation",
+                    Ref(ids.body_context),
+                    "Body",
+                    "CSG",
+                    [
+                        new(
+                            "IfcBlock",
+                            new("IfcAxis2Placement3D", pt((-0.1, -0.1, -0.1)), None, None),
+                            0.2,
+                            0.2,
+                            0.2,
+                        )
+                    ],
+                )
+            ],
+        )
+
+        # #1: Nearly vertical B-spline (0,0,0) -> (1e-10, 0, 10).
+        vert_spline = new(
+            "IfcBSplineCurveWithKnots",
+            1,
+            [pt((0, 0, 0)), pt((1e-10, 0, 10))],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            [2, 2],
+            [0.0, 1.0],
+            E("UNSPECIFIED"),
+        )
+        # #2: Knot discontinuity quadratic spline.
+        kink_spline = new(
+            "IfcBSplineCurveWithKnots",
+            2,
+            [pt((0, 0, 0)), pt((5, 0, 0)), pt((10, 0, 0)), pt((10, 5, 0)), pt((10, 10, 0))],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            [3, 2, 3],
+            [0.0, 1.0, 2.0],
+            E("UNSPECIFIED"),
+        )
+        # #3A/B: Straight 10 m basis with ramp and piecewise offsets.
+        line10 = new(
+            "IfcBSplineCurveWithKnots",
+            1,
+            [pt((0, 0, 0)), pt((10, 0, 0))],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            [2, 2],
+            [0.0, 1.0],
+            E("UNSPECIFIED"),
+        )
+        ramp_off = new(
+            "IfcOffsetCurveByDistances",
+            line10,
+            [
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 0.0), 0.0, 0.0, 0.0, line10),
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), 10.0, 0.0, 0.0, line10),
+            ],
+            None,
+        )
+        pw_off = new(
+            "IfcOffsetCurveByDistances",
+            line10,
+            [
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 0.0), 0.0, 0.0, 0.0, line10),
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), 5.0, 0.0, 0.0, line10),
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), 0.0, 0.0, 0.0, line10),
+            ],
+            None,
+        )
+        # #4A: Sharp rational weight [1, 100000, 1].
+        spike_rat = new(
+            "IfcRationalBSplineCurveWithKnots",
+            2,
+            [pt((0, 0, 0)), pt((5, 0, 0)), pt((10, 0, 0))],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            [3, 3],
+            [0.0, 1.0],
+            E("UNSPECIFIED"),
+            [1.0, 100000.0, 1.0],
+        )
+        # #4B: Tiny knot domain [0, 1e-16].
+        tiny_dom = new(
+            "IfcBSplineCurveWithKnots",
+            2,
+            [pt((0, 0, 0)), pt((2, 0, 0)), pt((10, 0, 0))],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            [3, 3],
+            [0.0, 1e-16],
+            E("UNSPECIFIED"),
+        )
+        # #5: Near-collinear indexed arc (0,0),(500,1e-9),(1000,0).
+        nc_arc = new(
+            "IfcIndexedPolyCurve",
+            new("IfcCartesianPointList2D", [(0.0, 0.0), (500.0, 1e-9), (1000.0, 0.0)], None),
+            [T("IfcArcIndex", ([1, 2, 3],))],
+            False,
+        )
+        # #8: Large 4000-point indexed polycurve.
+        big_ipc = new(
+            "IfcIndexedPolyCurve",
+            new("IfcCartesianPointList2D", [(float(i), 0.0) for i in range(4000)], None),
+            None,
+            False,
+        )
+        # #9: Invalid trailing index (1, 2, 99) against 2-point list.
+        bad_trail = new(
+            "IfcIndexedPolyCurve",
+            new("IfcCartesianPointList2D", [(0.0, 0.0), (10.0, 0.0)], None),
+            [T("IfcLineIndex", ([1, 2, 99],))],
+            False,
+        )
+        # #10: Parameter-valued offset entry on B-spline.
+        param_off = new(
+            "IfcOffsetCurveByDistances",
+            line10,
+            [new("IfcPointByDistanceExpression", T("IfcParameterValue", 0.0), 3.0, 1.0, 0.0, line10)],
+            None,
+        )
+
+        good_cases = [
+            ("vert", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), None, None, None, vert_spline)),
+            ("kink_len", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), 2.0, None, None, kink_spline)),
+            ("kink_par", new("IfcPointByDistanceExpression", T("IfcParameterValue", 1.0), 2.0, None, None, kink_spline)),
+            ("ramp_end", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), 1.0, None, None, ramp_off)),
+            ("pw_bp", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), 1.0, None, None, pw_off)),
+            ("spike_5", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), None, None, None, spike_rat)),
+            ("spike_10", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), None, None, None, spike_rat)),
+            ("tiny_1", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 1.0), None, None, None, tiny_dom)),
+            ("nc_0", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 0.0), None, None, None, nc_arc)),
+            ("nc_500", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 500.0), None, None, None, nc_arc)),
+            ("big_ipc", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 3500.25), None, None, None, big_ipc)),
+            ("param_off", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 4.0), None, None, None, param_off)),
+        ]
+        bad_cases = [
+            ("bad_trail", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 2.0), None, None, None, bad_trail)),
+        ]
+        boxes = []
+        for name, expr in good_cases + bad_cases:
+            boxes.append(
+                new(
+                    "IfcBuildingElementProxy",
+                    slopifc.generate_global_id(),
+                    None,
+                    name,
+                    None,
+                    None,
+                    new("IfcLinearPlacement", None, new("IfcAxis2PlacementLinear", expr, None, None), None),
+                    box_shape,
+                    None,
+                    None,
+                )
+            )
+        new(
+            "IfcRelContainedInSpatialStructure",
+            slopifc.generate_global_id(),
+            None,
+            None,
+            None,
+            boxes,
+            Ref(ids.storey),
+        )
+
+    lp_path = tmp_path / "round1_linear.ifc"
+    lp_model.save(str(lp_path))
+    lp_model.close()
+
+    with slopifc.open(str(lp_path)) as f:
+        by_name = {b.Name: b for b in f.by_type("IfcBuildingElementProxy")}
+        good_ids = [by_name[name].id for name, _ in good_cases]
+        g = f.prepare_geometry(GeometryOptions(express_ids=good_ids, diagnostics="strict"))
+        row = {int(g.entities.express_ids[int(r)]): i for i, r in enumerate(g.instances.entity_indices)}
+
+        def center_of(name: str) -> np.ndarray:
+            v = np.asarray(g.instance_mesh(row[by_name[name].id]).vertices, float)
+            return (v.min(0) + v.max(0)) / 2
+
+        inv_sqrt2 = 1.0 / math.sqrt(2.0)
+        np.testing.assert_allclose(center_of("vert"), [0.0, 0.0, 5.0], atol=1e-5)
+        np.testing.assert_allclose(center_of("kink_len"), [10.0, 2.0, 0.0], atol=1e-5)
+        np.testing.assert_allclose(center_of("kink_par"), [10.0, 2.0, 0.0], atol=1e-5)
+        np.testing.assert_allclose(
+            center_of("ramp_end"), [10.0 - inv_sqrt2, 10.0 + inv_sqrt2, 0.0], atol=1e-4
+        )
+        np.testing.assert_allclose(
+            center_of("pw_bp"), [5.0 - inv_sqrt2, 5.0 + inv_sqrt2, 0.0], atol=1e-4
+        )
+        np.testing.assert_allclose(center_of("spike_5"), [5.0, 0.0, 0.0], atol=1e-4)
+        np.testing.assert_allclose(center_of("spike_10"), [10.0, 0.0, 0.0], atol=1e-4)
+        np.testing.assert_allclose(center_of("tiny_1"), [1.0, 0.0, 0.0], atol=1e-5)
+        np.testing.assert_allclose(center_of("nc_0"), [0.0, 0.0, 0.0], atol=1e-5)
+        np.testing.assert_allclose(center_of("nc_500"), [500.0, 0.0, 0.0], atol=1e-5)
+        np.testing.assert_allclose(center_of("big_ipc"), [3500.25, 0.0, 0.0], atol=1e-3)
+        np.testing.assert_allclose(center_of("param_off"), [4.0, 3.0, 1.0], atol=1e-5)
+
+        # #9: Invalid trailing index rejected in strict mode and records unsupported_placement in best-effort.
+        bad_id = by_name["bad_trail"].id
+        with pytest.raises(Exception):
+            f.prepare_geometry(GeometryOptions(express_ids=[bad_id], diagnostics="strict"))
+        g_bad = f.prepare_geometry(
+            GeometryOptions(express_ids=[bad_id], diagnostics="best_effort", diagnostic_capacity=10)
+        )
+        assert len(g_bad.instances.entity_indices) == 0
+        assert any(r["reason"] == "unsupported_placement" for r in g_bad.report["records"])

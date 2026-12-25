@@ -3965,7 +3965,7 @@ fn mapBodyItemMeshWithBooleans(
         };
         var work = Work{ .cancellation = cancellation };
         var reduced_surface: ?u64 = null;
-        const faces = @import("trimmed_surface.zig").collectStandalone(file, alloc, item, accum, local_quality, &work, &reduced_surface, true) catch |err| {
+        const faces = @import("trimmed_surface.zig").collectStandalone(file, alloc, item, accum, local_quality, &work, &reduced_surface, issues != null) catch |err| {
             const culprit = reduced_surface orelse item.id;
             if (err == error.GeometryTooLarge) diagnostics.noteDetail(issues, .resource_limit, .resource_limit, culprit);
             try errors.propagateResource(err);
