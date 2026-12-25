@@ -1580,3 +1580,226 @@ test "hollow thin-walled ducts passing through solid beams report obstruction de
         try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ p_duct, p_open }, .meshes = &.{ rect_duct, open_m }, .excluded = .{} }, &c0)).rows.len);
     }
 }
+
+fn buildExtrudedRectsMesh(a: std.mem.Allocator, outline: []const [2]f64, cap_quads: []const [4]u32, hz: f64, m: t.Transform) !t.Mesh {
+    var b = MeshBuilder{ .a = a };
+    const n: u32 = @intCast(outline.len);
+    for ([_]f64{ -hz, hz }) |z| {
+        for (outline) |pt| try b.vertex(m.apply(.{ pt[0], pt[1], z }));
+    }
+    // Side walls (CCW outline -> outward normals)
+    for (0..outline.len) |k| {
+        const i: u32 = @intCast(k);
+        const j = (i + 1) % n;
+        try b.quad(i, j, j + n, i + n);
+    }
+    // Bottom cap (-Z, reversed winding) and top cap (+Z, CCW winding)
+    for (cap_quads) |q| {
+        try b.quad(q[0], q[3], q[2], q[1]);
+        try b.quad(q[0] + n, q[1] + n, q[2] + n, q[3] + n);
+    }
+    return b.mesh();
+}
+
+test "hollow-duct regression checks: U-channel + plate, slotted C-channel, retriangulated duct, 320 cylinders, square duct 45deg" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id_m = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+
+    // Reproducer 1: Watertight U-channel + disconnected 500x1x4000 mm plate at (0, -1.5, 0)
+    // must NOT manufacture a hollow cavity (depth stays 1 mm, 0 clashes at 5 mm tol under flags 1 & 33 and both orders).
+    {
+        // U-channel open at -Y: left wall, top wall, right wall (1 mm thick)
+        const u_outline = [_][2]f64{
+            .{ -0.25, -0.125 },  // 0
+            .{ -0.249, -0.125 }, // 1
+            .{ -0.249, 0.124 },  // 2
+            .{ 0.249, 0.124 },   // 3
+            .{ 0.249, -0.125 },  // 4
+            .{ 0.25, -0.125 },   // 5
+            .{ 0.25, 0.125 },    // 6
+            .{ -0.25, 0.125 },   // 7
+        };
+        const u_caps = [_][4]u32{
+            .{ 0, 1, 2, 7 }, // left leg + top-left corner
+            .{ 2, 3, 6, 7 }, // top web
+            .{ 4, 5, 6, 3 }, // right leg + top-right corner
+        };
+        const u_chan = try buildExtrudedRectsMesh(a, &u_outline, &u_caps, 2.0, id_m);
+        const plate = try buildBoxOrDuctMesh(a, 0.25, 0.0005, 2.0, 0.0, .{ .cols = id_m.cols, .offset = .{ 0, -1.5, 0 } });
+        const u_plus_plate = try mergeMeshes(a, u_chan, plate);
+        // Test both a beam that only crosses the U-channel and a wide beam reaching past the plate.
+        for ([_]f64{ 0.5, 2.0 }) |beam_hy| {
+            const beam_u = try buildBoxOrDuctMesh(a, 1.0, beam_hy, 0.16, 0.0, id_m);
+            var p0 = product(1, 0);
+            p0.geometry = 0;
+            var p1 = product(2, 0);
+            p1.geometry = 1;
+            for ([_]u32{ 1, 33 }) |flags| {
+                for ([2][2]t.Product{ .{ p0, p1 }, .{ p1, p0 } }) |pair| {
+                    var c0 = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = 0.0 } };
+                    const r0 = try engine.run(a, std.testing.allocator, .{ .products = &pair, .meshes = &.{ u_plus_plate, beam_u }, .excluded = .{} }, &c0);
+                    try std.testing.expectEqual(@as(usize, 1), r0.rows.len);
+                    try std.testing.expectApproxEqAbs(@as(f64, 0.001), r0.rows[0].penetration_depth_m, 1e-4);
+
+                    var c5 = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = 0.005 } };
+                    const r5 = try engine.run(a, std.testing.allocator, .{ .products = &pair, .meshes = &.{ u_plus_plate, beam_u }, .excluded = .{} }, &c5);
+                    try std.testing.expectEqual(@as(usize, 0), r5.rows.len);
+                }
+            }
+        }
+    }
+
+    // Reproducer 2: Watertight C-channel with 90 mm full-length slot (x in [0.11, 0.20]) in upper wall
+    // must NOT promote 1 mm -> 248 mm (0 clashes at 5 mm tol).
+    {
+        const c_outline = [_][2]f64{
+            .{ 0.20, 0.125 },   // 0
+            .{ 0.20, 0.124 },   // 1
+            .{ 0.249, 0.124 },  // 2
+            .{ 0.249, -0.124 }, // 3
+            .{ -0.249, -0.124 }, // 4
+            .{ -0.249, 0.124 }, // 5
+            .{ 0.11, 0.124 },   // 6
+            .{ 0.11, 0.125 },   // 7
+            .{ -0.25, 0.125 },  // 8
+            .{ -0.25, -0.125 }, // 9
+            .{ 0.25, -0.125 },  // 10
+            .{ 0.25, 0.125 },   // 11
+        };
+        const c_caps = [_][4]u32{
+            .{ 0, 1, 2, 11 }, // upper-right lip
+            .{ 2, 3, 10, 11 }, // right wall
+            .{ 3, 4, 9, 10 }, // bottom wall
+            .{ 4, 5, 8, 9 }, // left wall
+            .{ 5, 6, 7, 8 }, // upper-left wall
+        };
+        const c_chan = try buildExtrudedRectsMesh(a, &c_outline, &c_caps, 2.0, id_m);
+        const beam = try buildBoxOrDuctMesh(a, 1.0, 0.5, 0.16, 0.0, id_m);
+        var p0 = product(1, 0);
+        p0.geometry = 0;
+        var p1 = product(2, 0);
+        p1.geometry = 1;
+        var c0 = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.0 } };
+        const r0 = try engine.run(a, std.testing.allocator, .{ .products = &.{ p0, p1 }, .meshes = &.{ c_chan, beam }, .excluded = .{} }, &c0);
+        try std.testing.expectEqual(@as(usize, 1), r0.rows.len);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.001), r0.rows[0].penetration_depth_m, 1e-4);
+
+        var c5 = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005 } };
+        try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ p0, p1 }, .meshes = &.{ c_chan, beam }, .excluded = .{} }, &c5)).rows.len);
+    }
+
+    // Reproducer 3: Retriangulated centered rectangular duct (splitting triangle (0,1,5) at (0.23, -0.125, -1.7))
+    // must still detect 248 mm clash at 5 mm tol under flags 1 & 33 and both orders.
+    {
+        const base_duct = try buildBoxOrDuctMesh(a, 0.25, 0.125, 2.0, 0.001, id_m);
+        var verts: std.ArrayList(f32) = .empty;
+        try verts.appendSlice(a, base_duct.vertices);
+        const v_new: u32 = @intCast(verts.items.len / 3);
+        try verts.appendSlice(a, &.{ 0.23, -0.125, -1.7 });
+        var idxs: std.ArrayList(u32) = .empty;
+        var replaced = false;
+        var ti: usize = 0;
+        while (ti < base_duct.indices.len) : (ti += 3) {
+            const t0 = base_duct.indices[ti + 0];
+            const t1 = base_duct.indices[ti + 1];
+            const t2 = base_duct.indices[ti + 2];
+            if (!replaced and t0 == 0 and t1 == 1 and t2 == 5) {
+                try idxs.appendSlice(a, &.{ t0, t1, v_new, t1, t2, v_new, t2, t0, v_new });
+                replaced = true;
+            } else {
+                try idxs.appendSlice(a, &.{ t0, t1, t2 });
+            }
+        }
+        try std.testing.expect(replaced);
+        const retri_duct = t.Mesh{ .vertices = verts.items, .indices = idxs.items, .stride = 3, .bounds = base_duct.bounds };
+        const beam = try buildBoxOrDuctMesh(a, 1.0, 0.5, 0.16, 0.0, id_m);
+        var p0 = product(1, 0);
+        p0.geometry = 0;
+        var p1 = product(2, 0);
+        p1.geometry = 1;
+        for ([_]u32{ 1, 33 }) |flags| {
+            for ([2][2]t.Product{ .{ p0, p1 }, .{ p1, p0 } }) |pair| {
+                var c5 = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = 0.005 } };
+                const r5 = try engine.run(a, std.testing.allocator, .{ .products = &pair, .meshes = &.{ retri_duct, beam }, .excluded = .{} }, &c5);
+                try std.testing.expectEqual(@as(usize, 1), r5.rows.len);
+                try std.testing.expectApproxEqAbs(@as(f64, 0.248), r5.rows[0].penetration_depth_m, 1e-4);
+            }
+        }
+    }
+
+    // Reproducer 4: 320 crossed 64-segment cylinders vs centered box (201, 0.5, 0.16)
+    // with flags 33 and 5 mm tol must succeed well within default 50M budget (work <= 45_000_000).
+    {
+        const n_cyl: usize = 320;
+        const unit_cyl = try buildPipeMesh(a, 64, 0.1, 2.0, id_m);
+        const v_per = unit_cyl.vertices.len / 3;
+        const i_per = unit_cyl.indices.len;
+        const all_v = try a.alloc(f32, n_cyl * v_per * 3);
+        const all_i = try a.alloc(u32, n_cyl * i_per);
+        var bounds = t.Box{};
+        for (0..n_cyl) |k| {
+            const x_off: f32 = -199.375 + 1.25 * @as(f32, @floatFromInt(k));
+            for (0..v_per) |vi| {
+                const vx = unit_cyl.vertices[vi * 3 + 0] + x_off;
+                const vy = unit_cyl.vertices[vi * 3 + 1];
+                const vz = unit_cyl.vertices[vi * 3 + 2];
+                all_v[(k * v_per + vi) * 3 + 0] = vx;
+                all_v[(k * v_per + vi) * 3 + 1] = vy;
+                all_v[(k * v_per + vi) * 3 + 2] = vz;
+                bounds = bounds.join(t.Box.point(.{ vx, vy, vz }));
+            }
+            const base_v: u32 = @intCast(k * v_per);
+            for (0..i_per) |ii| all_i[k * i_per + ii] = base_v + unit_cyl.indices[ii];
+        }
+        const cyls_m = t.Mesh{ .vertices = all_v, .indices = all_i, .stride = 3, .bounds = bounds };
+        const long_box = try buildBoxOrDuctMesh(a, 201.0, 0.5, 0.16, 0.0, id_m);
+        var p0 = product(1, 0);
+        p0.geometry = 0;
+        var p1 = product(2, 0);
+        p1.geometry = 1;
+        var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005 } };
+        const res = try engine.run(a, std.testing.allocator, .{ .products = &.{ p0, p1 }, .meshes = &.{ cyls_m, long_box }, .excluded = .{} }, &ctrl);
+        try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+        try std.testing.expect(res.work <= 45_000_000);
+    }
+
+    // Reproducer 5: 250x250 mm square duct (1 mm walls) through 320 mm beam must report ~248 mm
+    // consistently for axis-aligned, placement-rotated 45°, AND baked-rotated 45°
+    // (all 0 clashes at 280 mm tol, all 1 clash at 240 mm tol).
+    {
+        const c45 = @cos(std.math.pi / 4.0);
+        const s45 = @sin(std.math.pi / 4.0);
+        const rot45 = t.Transform{ .cols = .{ .{ c45, s45, 0 }, .{ -s45, c45, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+        const sq_local = try buildBoxOrDuctMesh(a, 0.125, 0.125, 2.0, 0.001, id_m);
+        const sq_baked = try buildBoxOrDuctMesh(a, 0.125, 0.125, 2.0, 0.001, rot45);
+        const bm_local = try buildBoxOrDuctMesh(a, 1.0, 0.5, 0.16, 0.0, id_m);
+        const bm_baked = try buildBoxOrDuctMesh(a, 1.0, 0.5, 0.16, 0.0, rot45);
+
+        const configs = [_]struct { dm: t.Mesh, bm: t.Mesh, xform: t.Transform }{
+            .{ .dm = sq_local, .bm = bm_local, .xform = id_m },
+            .{ .dm = sq_local, .bm = bm_local, .xform = rot45 },
+            .{ .dm = sq_baked, .bm = bm_baked, .xform = id_m },
+        };
+        for (configs) |cfg| {
+            var p0 = product(1, 0);
+            p0.geometry = 0;
+            p0.matrix = cfg.xform;
+            var p1 = product(2, 0);
+            p1.geometry = 1;
+            p1.matrix = cfg.xform;
+
+            var c5 = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005 } };
+            const r5 = try engine.run(a, std.testing.allocator, .{ .products = &.{ p0, p1 }, .meshes = &.{ cfg.dm, cfg.bm }, .excluded = .{} }, &c5);
+            try std.testing.expectEqual(@as(usize, 1), r5.rows.len);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.248), r5.rows[0].penetration_depth_m, 1e-4);
+
+            var c240 = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.240 } };
+            try std.testing.expectEqual(@as(usize, 1), (try engine.run(a, std.testing.allocator, .{ .products = &.{ p0, p1 }, .meshes = &.{ cfg.dm, cfg.bm }, .excluded = .{} }, &c240)).rows.len);
+
+            var c280 = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.280 } };
+            try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ p0, p1 }, .meshes = &.{ cfg.dm, cfg.bm }, .excluded = .{} }, &c280)).rows.len);
+        }
+    }
+}
