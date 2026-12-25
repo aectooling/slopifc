@@ -321,9 +321,15 @@ subclasses are read through their internal slots.
   ignored. The builder writes the outline counter-clockwise and voids
   clockwise, each from its least vertex, so equivalent rings intern to one
   profile. Rings must be simple, with at least three vertices and nonzero
-  area; voids lie strictly inside the outline and apart from it and each
-  other, by at least the larger of 1 mm and 1e-4 times the outline's largest
-  absolute coordinate. A
+  area; consecutive vertices are at least `floor` apart, and nonadjacent
+  edges, voids, and the outline are separated by strictly greater than
+  `floor`, where `floor = max(0.01 mm, 2e-5 * extent, 16 * eps_f64 * maxAbs)`
+  (with `0.01 mm` converted to project length units and bounded below by
+  `1e-10`), evaluated in the profile's locally rebased frame. Large offsets
+  baked directly into polyline coordinates (rather than placed via
+  `IfcLocalPlacement`) remain subject to binary32 coordinate precision
+  against `IfcGeometricRepresentationContext.Precision` under strict
+  geometry preparation, the same as `createTyped`. A
   profile has at most 100,000 points, or 1,414 with voids, and coordinates
   within the binary32 range. Only extrusions take voids. A voided slab:
 

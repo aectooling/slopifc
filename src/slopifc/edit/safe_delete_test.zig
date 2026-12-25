@@ -269,3 +269,153 @@ test "removeRelationshipMember rejects multi-child IFCPROPERTYSETDEFINITIONSET w
     try t.expect(std.mem.indexOf(u8, rel_body, "#31") != null);
     try t.expect(std.mem.indexOf(u8, rel_body, "#32") != null);
 }
+
+fn countLiveType(o: *edit.EditOverlay, base: edit.Base, name: []const u8) usize {
+    const type_id = base.schema.entityIndex(name).?;
+    var count: usize = 0;
+    for (0..o.slotHighWater()) |i| {
+        const state = o.state(base, @intCast(i));
+        if (state == .record and base.schema.isA(state.record.type_id, type_id)) count += 1;
+    }
+    return count;
+}
+
+test "removing a hole before its door cleans up orphaned ancestor placements (#247)" {
+    // Slab (#10, P0=#3) <- Opening (#11, P1=#6 -> #3) <- Door (#12, P2=#9 -> #6)
+    const chain = fixture.document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCLOCALPLACEMENT($,#2);",
+        "#4=IFCCARTESIANPOINT((1.,0.,0.));",
+        "#5=IFCAXIS2PLACEMENT3D(#4,$,$);",
+        "#6=IFCLOCALPLACEMENT(#3,#5);",
+        "#7=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#8=IFCAXIS2PLACEMENT3D(#7,$,$);",
+        "#9=IFCLOCALPLACEMENT(#6,#8);",
+        "#10=IFCSLAB('0000000000000000000010',$,'Slab',$,$,#3,$,$,.FLOOR.);",
+        "#11=IFCOPENINGELEMENT('0000000000000000000011',$,'Hole',$,$,#6,$,$,.OPENING.);",
+        "#12=IFCDOOR('0000000000000000000012',$,'Door',$,$,#9,$,$,2100.,900.,$,$,$);",
+        "#20=IFCRELVOIDSELEMENT('0000000000000000000020',$,$,$,#10,#11);",
+        "#21=IFCRELFILLSELEMENT('0000000000000000000021',$,$,$,#11,#12);",
+    });
+    var store = try fixtureStore(chain);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = schema };
+
+    for ([_]bool{ false, true }) |indexed| {
+        for ([_][2]u64{ .{ 12, 11 }, .{ 11, 12 } }) |order| {
+            var o = edit.EditOverlay.init(a, @intCast(store.count()));
+            defer o.deinit();
+            if (indexed) try o.prepareReferenceIndex(base, std.math.maxInt(u64)) else o.releaseReferenceIndex();
+
+            const first = try safe.removeProduct(&o, base, order[0], .{}, a);
+            defer first.deinit(a);
+            if (order[0] == 11) {
+                // Hole removed first: P1 (#6) is still needed by Door's P2 (#9).
+                _ = try props.record(&o, base, 6);
+                try t.expectEqual(@as(usize, 3), countLiveType(&o, base, "IFCLOCALPLACEMENT"));
+            }
+
+            const dry = try safe.removeProduct(&o, base, order[1], .{ .dry_run = true }, a);
+            defer dry.deinit(a);
+            const second = try safe.removeProduct(&o, base, order[1], .{}, a);
+            defer second.deinit(a);
+            try t.expectEqualSlices(u64, dry.removed_ids, second.removed_ids);
+
+            // Both removal orders leave only the slab's placement (#3), axis (#2), and point (#1).
+            try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCLOCALPLACEMENT"));
+            try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCAXIS2PLACEMENT3D"));
+            try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCCARTESIANPOINT"));
+            for ([_]u64{ 1, 2, 3, 10 }) |id| _ = try props.record(&o, base, id);
+            for ([_]u64{ 4, 5, 6, 7, 8, 9, 11, 12 }) |id| try t.expectError(error.UnknownEntity, props.record(&o, base, id));
+        }
+    }
+
+    // Multi-level chain: Slab (#10, P0=#3) <- Hole (#11, P1=#6) <- Door (#12, P2=#9) <- SubPart (#13, P3=#16)
+    const deep = fixture.document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCLOCALPLACEMENT($,#2);",
+        "#4=IFCCARTESIANPOINT((1.,0.,0.));",
+        "#5=IFCAXIS2PLACEMENT3D(#4,$,$);",
+        "#6=IFCLOCALPLACEMENT(#3,#5);",
+        "#7=IFCCARTESIANPOINT((2.,0.,0.));",
+        "#8=IFCAXIS2PLACEMENT3D(#7,$,$);",
+        "#9=IFCLOCALPLACEMENT(#6,#8);",
+        "#14=IFCCARTESIANPOINT((3.,0.,0.));",
+        "#15=IFCAXIS2PLACEMENT3D(#14,$,$);",
+        "#16=IFCLOCALPLACEMENT(#9,#15);",
+        "#10=IFCSLAB('0000000000000000000010',$,'Slab',$,$,#3,$,$,.FLOOR.);",
+        "#11=IFCOPENINGELEMENT('0000000000000000000011',$,'Hole',$,$,#6,$,$,.OPENING.);",
+        "#12=IFCDOOR('0000000000000000000012',$,'Door',$,$,#9,$,$,2100.,900.,$,$,$);",
+        "#13=IFCBUILDINGELEMENTPROXY('0000000000000000000013',$,'Handle',$,$,#16,$,$,$);",
+        "#20=IFCRELVOIDSELEMENT('0000000000000000000020',$,$,$,#10,#11);",
+        "#21=IFCRELFILLSELEMENT('0000000000000000000021',$,$,$,#11,#12);",
+    });
+    var deep_store = try fixtureStore(deep);
+    defer deep_store.deinit();
+    const deep_base: edit.Base = .{ .store = &deep_store, .schema = schema };
+    for ([_]bool{ false, true }) |indexed| {
+        var o = edit.EditOverlay.init(a, @intCast(deep_store.count()));
+        defer o.deinit();
+        if (indexed) try o.prepareReferenceIndex(deep_base, std.math.maxInt(u64)) else o.releaseReferenceIndex();
+        for ([_]u64{ 11, 12, 13 }) |id| {
+            const res = try safe.removeProduct(&o, deep_base, id, .{}, a);
+            defer res.deinit(a);
+        }
+        try t.expectEqual(@as(usize, 1), countLiveType(&o, deep_base, "IFCLOCALPLACEMENT"));
+        try t.expectEqual(@as(usize, 1), countLiveType(&o, deep_base, "IFCAXIS2PLACEMENT3D"));
+        try t.expectEqual(@as(usize, 1), countLiveType(&o, deep_base, "IFCCARTESIANPOINT"));
+        _ = try props.record(&o, deep_base, 3);
+    }
+
+    // Negative control: shared placement P1 (#6) used by two doors (#12 and #13).
+    // Removing Hole (#11) then Door1 (#12) must keep P1 (#6) for Door2 (#13);
+    // removing Door2 (#13) then cleans up P1 (#6) while keeping Slab's P0 (#3).
+    const shared_parent = fixture.document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCLOCALPLACEMENT($,#2);",
+        "#4=IFCCARTESIANPOINT((1.,0.,0.));",
+        "#5=IFCAXIS2PLACEMENT3D(#4,$,$);",
+        "#6=IFCLOCALPLACEMENT(#3,#5);",
+        "#7=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#8=IFCAXIS2PLACEMENT3D(#7,$,$);",
+        "#9=IFCLOCALPLACEMENT(#6,#8);",
+        "#14=IFCCARTESIANPOINT((0.5,0.,0.));",
+        "#15=IFCAXIS2PLACEMENT3D(#14,$,$);",
+        "#16=IFCLOCALPLACEMENT(#6,#15);",
+        "#10=IFCSLAB('0000000000000000000010',$,'Slab',$,$,#3,$,$,.FLOOR.);",
+        "#11=IFCOPENINGELEMENT('0000000000000000000011',$,'Hole',$,$,#6,$,$,.OPENING.);",
+        "#12=IFCDOOR('0000000000000000000012',$,'Door1',$,$,#9,$,$,2100.,900.,$,$,$);",
+        "#13=IFCDOOR('0000000000000000000013',$,'Door2',$,$,#16,$,$,2100.,900.,$,$,$);",
+        "#20=IFCRELVOIDSELEMENT('0000000000000000000020',$,$,$,#10,#11);",
+        "#21=IFCRELFILLSELEMENT('0000000000000000000021',$,$,$,#11,#12);",
+        "#22=IFCRELFILLSELEMENT('0000000000000000000022',$,$,$,#11,#13);",
+    });
+    var shared_store = try fixtureStore(shared_parent);
+    defer shared_store.deinit();
+    const shared_base: edit.Base = .{ .store = &shared_store, .schema = schema };
+    var o = edit.EditOverlay.init(a, @intCast(shared_store.count()));
+    defer o.deinit();
+    try o.prepareReferenceIndex(shared_base, std.math.maxInt(u64));
+    {
+        const r1 = try safe.removeProduct(&o, shared_base, 11, .{}, a);
+        defer r1.deinit(a);
+        const r2 = try safe.removeProduct(&o, shared_base, 12, .{}, a);
+        defer r2.deinit(a);
+        // P1 (#6) MUST survive while Door2 (#13) references it through P3 (#16).
+        _ = try props.record(&o, shared_base, 6);
+        _ = try props.record(&o, shared_base, 16);
+        try t.expectEqual(@as(usize, 3), countLiveType(&o, shared_base, "IFCLOCALPLACEMENT"));
+    }
+    {
+        const r3 = try safe.removeProduct(&o, shared_base, 13, .{}, a);
+        defer r3.deinit(a);
+        // Now P3 (#16) and P1 (#6) are both gone; only Slab's P0 (#3) remains.
+        try t.expectEqual(@as(usize, 1), countLiveType(&o, shared_base, "IFCLOCALPLACEMENT"));
+        try t.expectEqual(@as(usize, 1), countLiveType(&o, shared_base, "IFCAXIS2PLACEMENT3D"));
+        try t.expectEqual(@as(usize, 1), countLiveType(&o, shared_base, "IFCCARTESIANPOINT"));
+        _ = try props.record(&o, shared_base, 3);
+    }
+}
