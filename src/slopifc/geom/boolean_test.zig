@@ -1155,3 +1155,15 @@ test "thin hollow circular plate with 240 notched openings matches boolean chain
         try testing.expectApproxEqAbs(chain_res.volume, open_res.volume, 1e-6);
     }
 }
+
+test "review292 IFC rounded opening" {
+    var m = try Model.init(std.testing.allocator);
+    defer m.text.deinit();
+    try m.declare(1e-6);
+    const body = try m.boolean(.join, try m.box(.{ 0, 0, 999 }, .{ 1, 1, 1000.00002 }), try m.box(.{ 2, 0, 999 }, .{ 3, 1, 1000.00002 }));
+    const opening = try m.rod(.{ 1.5, 0.5, 1000 }, .{ 1.5, 0.5, 4000 }, 1.5);
+    const wall = try m.wall(body, &.{opening});
+    const result = try m.prepare(wall, .best_effort);
+    try testing.expectEqual(Detail.opening_no_intersection, result.detail);
+    try std.testing.expectError(error.IncompleteGeometry, m.prepare(wall, .strict));
+}

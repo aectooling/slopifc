@@ -803,10 +803,17 @@ const Far = struct {
     }
 
     /// `ids` are the points of the corners nearby.
-    fn join(self: *Far, a: A, ids: []const u32) Error!void {
+    fn join(self: *Far, a: A, ids: []const u32, pts: []const V) Error!void {
         for (self.near, ids) |corner, id| self.points[corner] = id;
         for (self.faces) |face| {
             const t = self.solid.tris[face];
+            for (t) |corner| {
+                const id = self.points[corner];
+                if (id == none) continue;
+                const orig = self.solid.verts[corner];
+                const welded = pts[id];
+                if (welded[0] != orig[0] or welded[1] != orig[1] or welded[2] != orig[2]) return error.BooleanOperationFailed;
+            }
             for (0..3) |k| {
                 const from = self.points[t[k]];
                 const to = self.points[t[(k + 1) % 3]];
@@ -838,12 +845,23 @@ fn cutNearby(a: A, budget: *Budget, tolerance: Tolerance, solid: Solid, cutters:
     var parts: std.ArrayList(Part) = .empty;
     var part: Part = .{ .side = 0, .first = 0, .last = 0, .box = .{} };
     for (solid.tris, 0..) |t, i| {
-        const box: Box = .of(&.{ solid.verts[t[0]], solid.verts[t[1]], solid.verts[t[2]] });
+        const p0 = solid.verts[t[0]];
+        const p1 = solid.verts[t[1]];
+        const p2 = solid.verts[t[2]];
+        const box: Box = .of(&.{ p0, p1, p2 });
         if (try reach.touches(budget, box)) {
             try near.append(tmp, t);
             if (2 * near.items.len > solid.tris.len) return error.BooleanOperationFailed;
             continue;
         }
+        // Any untouched face that collapses or flips when narrowed to f32 must
+        // go through full evaluation so storage precision checks stay exact.
+        const s0 = V{ @as(f32, @floatCast(p0[0])), @as(f32, @floatCast(p0[1])), @as(f32, @floatCast(p0[2])) };
+        const s1 = V{ @as(f32, @floatCast(p1[0])), @as(f32, @floatCast(p1[1])), @as(f32, @floatCast(p1[2])) };
+        const s2 = V{ @as(f32, @floatCast(p2[0])), @as(f32, @floatCast(p2[1])), @as(f32, @floatCast(p2[2])) };
+        const n64 = vec.cross(vec.sub(p1, p0), vec.sub(p2, p0));
+        const n32 = vec.cross(vec.sub(s1, s0), vec.sub(s2, s0));
+        if (magnitude(n32) == 0 or vec.dot(n64, n32) <= 0) return error.BooleanOperationFailed;
         far[count] = @intCast(i);
         count += 1;
         part.box.merge(box);
@@ -926,6 +944,15 @@ fn narrowed(a: A, solid: Solid) Error!Solid {
     return .{ .verts = verts, .tris = solid.tris };
 }
 
+/// Maximum distance any corner of a rounded solid can move during `focus()`.
+fn maxDrift(budget: *Budget, solid: Solid) Error!f64 {
+    const frame = solid.rounded orelse return 0;
+    try budget.charge(solid.verts.len);
+    var furthest: f64 = 0;
+    for (solid.verts) |p| furthest = greater(furthest, Drift.init(frame, p).length());
+    return furthest;
+}
+
 /// Whether the cutter takes more than a film from the solid. Their boxes may
 /// overlap without that. One that cannot be cut may do so.
 pub fn removes(a: A, budget: *Budget, solid: Solid, cutter: Solid) Error!bool {
@@ -936,7 +963,10 @@ pub fn removes(a: A, budget: *Budget, solid: Solid, cutter: Solid) Error!bool {
     var middle: V = undefined;
     for (&middle, 0..) |*x, i| x.* = (greater(box.lo[i], other.lo[i]) + lesser(box.hi[i], other.hi[i])) / 2;
     const depth = 4 * toleranceOf(budget, &.{&.{solid}}).at(middle);
-    if (contains(cutter, middle, depth) and contains(solid, middle, depth)) return true;
+    // Require strict clearance past any coordinate movement `focus()` could
+    // apply to f32-rounded operands before declaring a definite intersection.
+    const clearance = depth + try maxDrift(budget, solid) + try maxDrift(budget, cutter);
+    if (contains(cutter, middle, clearance) and contains(solid, middle, clearance)) return true;
     // A thin or bent solid is elsewhere. Look right behind its faces.
     try budget.charge(solid.tris.len);
     var tries: usize = 32;
@@ -944,11 +974,11 @@ pub fn removes(a: A, budget: *Budget, solid: Solid, cutter: Solid) Error!bool {
         const corners = [3]V{ solid.verts[t[0]], solid.verts[t[1]], solid.verts[t[2]] };
         if (other.apart(.of(&corners), 0)) continue;
         const normal = vec.normalize(vec.cross(vec.sub(corners[1], corners[0]), vec.sub(corners[2], corners[0]))) orelse continue;
-        const p = vec.sub(middleWithin(corners, other) orelse continue, vec.scale(normal, 2 * depth));
+        const p = vec.sub(middleWithin(corners, other) orelse continue, vec.scale(normal, depth + clearance));
         try budget.charge(cutter.tris.len);
-        if (contains(cutter, p, depth)) {
+        if (contains(cutter, p, clearance)) {
             try budget.charge(solid.tris.len);
-            if (contains(solid, p, depth)) return true;
+            if (contains(solid, p, clearance)) return true;
         }
         tries -= 1;
         if (tries == 0) break;
@@ -1142,7 +1172,9 @@ const PlaneIndex = struct {
     center: V,
     /// No point is further from the center.
     reach: f64,
-    /// No point has a larger tolerance.
+    /// Worst-case f64 cancellation in `Plane.distance(q)` against a distant plane origin.
+    roundoff: f64,
+    /// No point has a larger tolerance (including `f64` cancellation slack).
     slack: f64,
 
     /// Sizes of the cells for normals. A triangle asks the finest level where it
@@ -1155,9 +1187,17 @@ const PlaneIndex = struct {
     fn init(a: A, tolerance: Tolerance, points: []const V, faces: usize) Error!PlaneIndex {
         const box: Box = .of(points);
         const center = vec.scale(vec.add(box.lo, box.hi), 0.5);
+        const extent = greater(magnitude(box.lo), magnitude(box.hi));
+        const roundoff = 0x1p-48 * extent;
         const buckets = try a.alloc(u32, std.math.ceilPowerOfTwo(usize, 2 * faces) catch return error.GeometryTooLarge);
         @memset(buckets, none);
-        return .{ .buckets = buckets, .center = center, .reach = vec.distance(center, box.hi), .slack = greater(tolerance.at(box.lo), tolerance.at(box.hi)) };
+        return .{
+            .buckets = buckets,
+            .center = center,
+            .reach = vec.distance(center, box.hi),
+            .roundoff = roundoff,
+            .slack = greater(tolerance.at(box.lo), tolerance.at(box.hi)) + 2 * roundoff,
+        };
     }
 
     fn deinit(self: *PlaneIndex, a: A) void {
@@ -1203,14 +1243,16 @@ const PlaneIndex = struct {
             slack = greater(slack, tolerance.at(corners[k]));
         }
         // Along a plane that holds all corners, heights above it differ by two
-        // tolerances at most. So over its smallest width, `area / side`, the
-        // triangle cannot lean further than this. The rest is for rounding.
-        const lean = 2.5 * slack * side / area;
+        // tolerances (plus any f64 cancellation against a remote plane origin)
+        // at most. So over its smallest width, `area / side`, the triangle
+        // cannot lean further than this. The rest is for rounding.
+        const eff_slack = slack + self.roundoff;
+        const lean = 2.5 * eff_slack * side / area;
         const level = for (levels, 0..) |size, i| {
             if (2 * lean <= size) break i;
         } else return null;
         const height = vec.dot(vec.sub(corners[0], self.center), normal);
-        const drop = 1.01 * slack + lean * self.reach;
+        const drop = 1.01 * (eff_slack + self.roundoff) + lean * self.reach;
         var lo: [4]i32 = undefined;
         var hi: [4]i32 = undefined;
         for (0..3) |k| {
@@ -1390,7 +1432,7 @@ const Arrangement = struct {
         };
         for (left) |s| {
             const ids = try self.admit(s, 0);
-            if (self.far) |far| try far.join(self.a, ids);
+            if (self.far) |far| try far.join(self.a, ids, self.points.items);
         }
         for (right) |s| _ = try self.admit(s, 1);
         try self.assignPlanes();
@@ -1489,6 +1531,7 @@ const Arrangement = struct {
     fn assignPlanes(self: *Arrangement) Error!void {
         const Ranked = struct {
             flat: bool,
+            indexed: bool,
             area: f64,
             face: u32,
             normal: V,
@@ -1509,11 +1552,13 @@ const Arrangement = struct {
             for (0..3) |k| flat = flat or self.tolerance.between(corners[k], corners[(k + 1) % 3], corners[(k + 2) % 3], 1);
             // Faces that are only a line within the tolerance still hold their
             // neighbours together. They join a plane of those where possible.
+            const geometric = vec.normalize(n);
             try ranked.append(self.budget.scratch, .{
                 .flat = flat,
+                .indexed = !flat and geometric != null,
                 .area = vec.length(n),
                 .face = @intCast(i),
-                .normal = vec.normalize(n) orelse vec.normalize(vec.cross(u, .{ 1, 0, 0 })) orelse vec.normalize(vec.cross(u, .{ 0, 1, 0 })) orelse continue,
+                .normal = geometric orelse vec.normalize(vec.cross(u, .{ 1, 0, 0 })) orelse vec.normalize(vec.cross(u, .{ 0, 1, 0 })) orelse continue,
             });
         }
         std.mem.sort(Ranked, ranked.items, {}, Ranked.larger);
@@ -1525,7 +1570,7 @@ const Arrangement = struct {
                 if (index == null) index = try .init(self.budget.scratch, self.tolerance, pts, self.faces.items.len);
                 const x = &index.?;
                 for (self.planes.items[x.links.items.len / PlaneIndex.per_plane ..]) |*plane| try x.add(self.budget.scratch, plane);
-                if (!r.flat) if (try x.find(self.budget, self.tolerance, self.planes.items, .{ pts[f.ids[0]], pts[f.ids[1]], pts[f.ids[2]] }, r.normal, r.area)) |found| {
+                if (r.indexed) if (try x.find(self.budget, self.tolerance, self.planes.items, .{ pts[f.ids[0]], pts[f.ids[1]], pts[f.ids[2]] }, r.normal, r.area)) |found| {
                     f.plane = found;
                     if (found == none) {
                         f.plane = @intCast(self.planes.items.len);
@@ -3416,4 +3461,200 @@ test "a thin round plate tells by its faces which notches reach it" {
         }
         try testing.expect(try removes(a, &budget, plate, notch));
     }
+}
+
+test "review292 plane lookup" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget: Budget = .{ .scratch = a };
+    var state: Arrangement = .{ .a = a, .passing = .init(a), .budget = &budget, .tolerance = .init(1e-9, 40), .op = .join, .purpose = .result };
+    state.cell = 64e-9;
+    for (0..40) |i| {
+        const x: f64 = @floatFromInt(i);
+        _ = try state.admit(.{ .verts = &.{ .{ x, 0, 0 }, .{ x, 1, 0 }, .{ x, 0, 1 } }, .tris = &.{.{ 0, 1, 2 }} }, 0);
+    }
+    _ = try state.admit(.{ .verts = &.{ .{ 0, 0, 0 }, .{ 0, 5e-6, 0 }, .{ 0, 0, 5e-6 } }, .tris = &.{.{ 0, 1, 2 }} }, 0);
+    try state.assignPlanes();
+    const f = state.faces.items[40];
+    for (f.ids) |id| try testing.expect(state.tolerance.on(state.points.items[id], &state.planes.items[0]));
+
+    try testing.expectEqual(@as(u32, 0), f.plane);
+}
+
+fn reviewDegens(s: Solid) usize {
+    var n: usize = 0;
+    for (s.tris) |t| {
+        if (magnitude(vec.cross(vec.sub(s.verts[t[1]], s.verts[t[0]]), vec.sub(s.verts[t[2]], s.verts[t[0]]))) == 0) n += 1;
+    }
+    return n;
+}
+
+test "review292 far precision" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const net = try testGround(a, 20);
+    for (@constCast(net.verts)) |*p| {
+        p[0] = 1e6 + if (p[0] == 1) @as(f64, 0.01) else p[0];
+        if (p[2] != -5) p[2] = 0;
+    }
+    var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-6 };
+    const host = try close(a, &budget, net, .exact);
+    const pit = try testBox(a, .{ 1000010.25, 10.25, -2 }, .{ 1000010.75, 10.75, 1 });
+    const rest = (try subtract(a, &budget, host, &.{pit})).?;
+    const accepted = try storable(a, &budget, rest);
+    const full = (try settle(a, &budget, toleranceOf(&budget, &.{&.{host}}), &.{host}, &.{pit}, .subtract, .cut, .outlined)).?;
+
+    try testing.expectEqual(0, reviewDegens(try narrowed(a, full)));
+    if (accepted) try testing.expectEqual(0, reviewDegens(try narrowed(a, rest)));
+}
+
+test "review292 seam anchoring" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var net = try testGround(a, 20);
+    for (@constCast(net.verts)) |*p| {
+        if (p[0] == 11) p[0] = 10.0000008;
+        if (p[2] != -5) p[2] = 0;
+    }
+    const sc = 11 * 21 + 11;
+    net.verts = try std.mem.concat(a, V, &.{ net.verts, &.{net.verts[sc]} });
+    for (@constCast(net.tris)) |*t| if (t[0] == sc and t[1] == sc + 22) {
+        t[0] = @intCast(net.verts.len - 1);
+        break;
+    };
+    var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-6 };
+    const host = try close(a, &budget, net, .exact);
+    const pit = try testBox(a, .{ 9.5, 10.25, -2 }, .{ 10.5, 10.75, 1 });
+    const rest = (try subtract(a, &budget, host, &.{pit})).?;
+
+    const full = (try settle(a, &budget, toleranceOf(&budget, &.{&.{host}}), &.{host}, &.{pit}, .subtract, .cut, .outlined)).?;
+
+    try testing.expectEqual(0, try reviewBadEdges(a, host));
+    try testing.expectEqual(0, try reviewBadEdges(a, full));
+    try testing.expectEqual(0, try reviewBadEdges(a, try narrowed(a, rest)));
+}
+
+test "review292 boxes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var boxes: [9]Solid = undefined;
+    for (&boxes, 0..) |*s, i| {
+        const x: f64 = @floatFromInt(2 * i);
+        s.* = try testBox(a, @splat(x), @splat(x + 1));
+    }
+    var host = boxes[0];
+    host.verts = try std.mem.concat(a, V, &.{ host.verts, &.{ .{ 0, 5e-6, 0 }, .{ 0, 0, 5e-6 } } });
+    host.tris = try std.mem.concat(a, Tri, &.{ host.tris[1..4], host.tris[5..8], host.tris[9..], &.{ .{ 0, 8, 1 }, .{ 8, 2, 1 }, .{ 0, 1, 9 }, .{ 9, 1, 4 }, .{ 0, 9, 8 }, .{ 9, 4, 2 }, .{ 9, 2, 8 } } });
+    boxes[0] = host;
+    var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-9 };
+    for (&boxes) |*b| b.* = try close(a, &budget, b.*, .exact);
+    const result = try evaluate(a, &budget, &boxes, &.{}, .join);
+
+    try expectSolid(a, result, 9, 1e-9);
+}
+
+fn reviewBadEdges(a: A, solid: Solid) !usize {
+    var edges: std.AutoHashMapUnmanaged([2][3]u64, i32) = .empty;
+    for (solid.tris) |t| for (0..3) |k| {
+        var e: [2][3]u64 = .{ @bitCast(solid.verts[t[k]]), @bitCast(solid.verts[t[(k + 1) % 3]]) };
+        const fwd = std.mem.order(u64, &e[0], &e[1]) == .lt;
+        if (!fwd) std.mem.swap([3]u64, &e[0], &e[1]);
+        const item = try edges.getOrPutValue(a, e, 0);
+        item.value_ptr.* += if (fwd) 1 else -1;
+    };
+    var it = edges.valueIterator();
+    var count: usize = 0;
+    while (it.next()) |n| {
+        if (n.* != 0) count += 1;
+    }
+    return count;
+}
+
+test "review292 remote plane" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget: Budget = .{ .scratch = a };
+    var state: Arrangement = .{ .a = a, .passing = .init(a), .budget = &budget, .tolerance = .init(1e-9, 1e9), .op = .join, .purpose = .result };
+    state.cell = 64e-5;
+    _ = try state.admit(.{ .verts = &.{ .{ 1e9, 1e9, 0 }, .{ 1e9, 1e9, 2 }, .{ 1e9 + 2, 1e9 + 2, 0 } }, .tris = &.{.{ 0, 1, 2 }} }, 0);
+    for (1..40) |i| {
+        const x: f64 = @floatFromInt(i);
+        _ = try state.admit(.{ .verts = &.{ .{ x, 0, 0 }, .{ x, 1, 0 }, .{ x, 0, 1 } }, .tris = &.{.{ 0, 1, 2 }} }, 0);
+    }
+    _ = try state.admit(.{ .verts = &.{ .{ 0, 0, 0 }, .{ 0.01, 0.01000004, 0 }, .{ 0, 0, 0.01 } }, .tris = &.{.{ 0, 1, 2 }} }, 0);
+    try state.assignPlanes();
+    const f = state.faces.items[40];
+    for (f.ids) |id| try testing.expect(state.tolerance.on(state.points.items[id], &state.planes.items[0]));
+
+    try testing.expectEqual(@as(u32, 0), f.plane);
+}
+
+test "review292 rounded opening" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-6 };
+    const host = try evaluate(a, &budget, &.{ try testBox(a, .{ 0, 0, 999 }, .{ 1, 1, 1000.00002 }), try testBox(a, .{ 2, 0, 999 }, .{ 3, 1, 1000.00002 }) }, &.{}, .join);
+    var cutter = try testBox(a, .{ 0.25, 0.25, 1000 }, .{ 2.75, 0.75, 1001 });
+    cutter.rounded = .{};
+    const overlap = try removes(a, &budget, host, cutter);
+    const rest = try subtract(a, &budget, host, &.{cutter});
+
+    try testing.expectEqual(rest != null, overlap);
+}
+
+test "review292 cavities and overlap" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-6 };
+    const net = try testGround(a, 20);
+    const inner = try testBox(a, .{ 3, 3, -4 }, .{ 7, 7, -1 });
+    const outer = try testBox(a, .{ 2, 2, -4.5 }, .{ 8, 8, -0.5 });
+    const hollow = (try subtract(a, &budget, outer, &.{inner})).?;
+    const cuts = [_]Solid{ hollow, try testBox(a, .{ 12, 12, -2 }, .{ 14, 14, 2 }), try testBox(a, .{ 13, 13, -2 }, .{ 15, 15, 2 }) };
+    try testing.expect(try removes(a, &budget, net, hollow));
+    const result = (try cutNearby(a, &budget, toleranceOf(&budget, &.{&.{net}}), net, &cuts, .cut)).?;
+    const full = (try settle(a, &budget, toleranceOf(&budget, &.{&.{net}}), &.{net}, &cuts, .subtract, .cut, .outlined)).?;
+    try expectSolid(a, result, testVolume(full), 1e-8);
+    try testing.expect(!try removes(a, &budget, result, try testBox(a, .{ 2.1, 2.1, -3 }, .{ 2.9, 2.9, -2 })));
+    try testing.expect(try removes(a, &budget, result, try testBox(a, .{ 4, 4, -3 }, .{ 6, 6, -2 })));
+}
+
+test "review292 far inversion" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const net = try testGround(a, 20);
+    const v = @constCast(net.verts);
+    for (v) |*p| {
+        if (p[0] == 11 and p[1] <= 11) p[0] = 10.000008;
+        if (p[2] != -5) p[2] = 0;
+    }
+    v[12 * 21 + 12] = .{ 11.499998, 12.5, 0 };
+    v[12 * 21 + 13] = .{ 11.75, 13, 0 };
+    var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-5 };
+    const host = try close(a, &budget, net, .exact);
+    const pit = try testBox(a, .{ 9.5, 10.25, -2 }, .{ 10.5, 10.75, 1 });
+    const rest = (try subtract(a, &budget, host, &.{pit})).?;
+
+    const full = (try settle(a, &budget, toleranceOf(&budget, &.{&.{host}}), &.{host}, &.{pit}, .subtract, .cut, .outlined)).?;
+    var flipped: [4]usize = @splat(0);
+    for ([_]Solid{ host, rest, try narrowed(a, rest), full }, &flipped) |s, *n| {
+        for (s.tris) |t| {
+            const p = s.verts[t[0]];
+            const q = s.verts[t[1]];
+            const r = s.verts[t[2]];
+            if (p[2] == 0 and q[2] == 0 and r[2] == 0 and vec.cross(vec.sub(q, p), vec.sub(r, p))[2] <= 0) {
+                n.* += 1;
+            }
+        }
+    }
+
+    try testing.expectEqual([4]usize{ 0, 0, 0, 0 }, flipped);
 }
