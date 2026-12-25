@@ -1251,3 +1251,185 @@ def test_round2_review_regressions_all_5(tmp_path):
             )
             assert len(g_bad.instances.entity_indices) == 0, name
             assert any(r["reason"] == "unsupported_placement" for r in g_bad.report["records"]), name
+
+
+def test_round3_review_regressions_translated_bsplines_and_collapsed_ramps(tmp_path):
+    """End-to-end regressions for Round-3 findings: translated B-splines (1e4..1e8 m)
+    and collapsed longitudinal ramps on ordinary & rational quadratics."""
+    model = slopifc.create("IFC4X3_ADD2")
+    ids = model.bootstrap(
+        "P", spatial={"site": "S", "building": "B", "storey": "G"}
+    ).created_ids.bootstrap
+    with model.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        pt = lambda p: new("IfcCartesianPoint", [float(v) for v in p])
+        box_shape = new(
+            "IfcProductDefinitionShape",
+            None,
+            None,
+            [
+                new(
+                    "IfcShapeRepresentation",
+                    Ref(ids.body_context),
+                    "Body",
+                    "CSG",
+                    [
+                        new(
+                            "IfcBlock",
+                            new("IfcAxis2Placement3D", pt((-0.1, -0.1, -0.1)), None, None),
+                            0.2,
+                            0.2,
+                            0.2,
+                        )
+                    ],
+                )
+            ],
+        )
+
+        # #1: Translated quadratics at 1e4, 1e6, 1e8 m (ordinary and rational).
+        t4_ord = new(
+            "IfcBSplineCurveWithKnots",
+            2,
+            [pt((1e4, 0, 0)), pt((1e4 + 2, 0, 0)), pt((1e4 + 10, 0, 0))],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            [3, 3],
+            [0.0, 1.0],
+            E("UNSPECIFIED"),
+        )
+        t6_ord = new(
+            "IfcBSplineCurveWithKnots",
+            2,
+            [pt((1e6, 0, 0)), pt((1e6 + 2, 0, 0)), pt((1e6 + 10, 0, 0))],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            [3, 3],
+            [0.0, 1.0],
+            E("UNSPECIFIED"),
+        )
+        t8_rat = new(
+            "IfcRationalBSplineCurveWithKnots",
+            2,
+            [pt((1e8, 0, 0)), pt((1e8 + 2, 0, 0)), pt((1e8 + 10, 0, 0))],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            [3, 3],
+            [0.0, 1.0],
+            E("UNSPECIFIED"),
+            [1.0, 50.0, 1.0],
+        )
+
+        # #2: Collapsed longitudinal ramps on ordinary & rational [1, 50, 1] quadratics.
+        ord_q = new(
+            "IfcBSplineCurveWithKnots",
+            2,
+            [pt((0, 0, 0)), pt((2, 0, 0)), pt((10, 0, 0))],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            [3, 3],
+            [0.0, 1.0],
+            E("UNSPECIFIED"),
+        )
+        rat_q = new(
+            "IfcRationalBSplineCurveWithKnots",
+            2,
+            [pt((0, 0, 0)), pt((2, 0, 0)), pt((10, 0, 0))],
+            E("UNSPECIFIED"),
+            False,
+            False,
+            [3, 3],
+            [0.0, 1.0],
+            E("UNSPECIFIED"),
+            [1.0, 50.0, 1.0],
+        )
+        col_ord = new(
+            "IfcOffsetCurveByDistances",
+            ord_q,
+            [
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 0.0), 0.0, 0.0, 0.0, ord_q),
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), 0.0, 0.0, -10.0, ord_q),
+            ],
+            None,
+        )
+        col_rat = new(
+            "IfcOffsetCurveByDistances",
+            rat_q,
+            [
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 0.0), 0.0, 0.0, 0.0, rat_q),
+                new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), 0.0, 0.0, -10.0, rat_q),
+            ],
+            None,
+        )
+
+        good_cases = [
+            ("t4_1", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 1.0), None, None, None, t4_ord)),
+            ("t4_5", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), None, None, None, t4_ord)),
+            ("t6_5", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), None, None, None, t6_ord)),
+            ("t8_5", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), None, None, None, t8_rat)),
+        ]
+        bad_cases = [
+            ("col_ord_0", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 0.0), None, None, None, col_ord)),
+            ("col_ord_5", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), None, None, None, col_ord)),
+            ("col_ord_10", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), None, None, None, col_ord)),
+            ("col_rat_0", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 0.0), None, None, None, col_rat)),
+            ("col_rat_5", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 5.0), None, None, None, col_rat)),
+            ("col_rat_10", new("IfcPointByDistanceExpression", T("IfcLengthMeasure", 10.0), None, None, None, col_rat)),
+        ]
+        boxes = []
+        for name, expr in good_cases + bad_cases:
+            boxes.append(
+                new(
+                    "IfcBuildingElementProxy",
+                    slopifc.generate_global_id(),
+                    None,
+                    name,
+                    None,
+                    None,
+                    new("IfcLinearPlacement", None, new("IfcAxis2PlacementLinear", expr, None, None), None),
+                    box_shape,
+                    None,
+                    None,
+                )
+            )
+        new(
+            "IfcRelContainedInSpatialStructure",
+            slopifc.generate_global_id(),
+            None,
+            None,
+            None,
+            boxes,
+            Ref(ids.storey),
+        )
+
+    path = tmp_path / "round3_linear.ifc"
+    model.save(str(path))
+    model.close()
+
+    with slopifc.open(str(path)) as f:
+        by_name = {b.Name: b for b in f.by_type("IfcBuildingElementProxy")}
+        for name, expected_x in (
+            ("t4_1", 10001.0),
+            ("t4_5", 10005.0),
+            ("t6_5", 1000005.0),
+            ("t8_5", 100000005.0),
+        ):
+            g = f.prepare_geometry(
+                GeometryOptions(express_ids=[by_name[name].id], diagnostics="strict")
+            )
+            v = np.asarray(g.instance_mesh(0).vertices, float)
+            center = (v.min(0) + v.max(0)) / 2
+            np.testing.assert_allclose(center, [expected_x, 0.0, 0.0], atol=1e-4, err_msg=name)
+
+        for name, _ in bad_cases:
+            bad_id = by_name[name].id
+            with pytest.raises(Exception):
+                f.prepare_geometry(GeometryOptions(express_ids=[bad_id], diagnostics="strict"))
+            g_bad = f.prepare_geometry(
+                GeometryOptions(express_ids=[bad_id], diagnostics="best_effort", diagnostic_capacity=10)
+            )
+            assert len(g_bad.instances.entity_indices) == 0, name
+            assert any(r["reason"] == "unsupported_placement" for r in g_bad.report["records"]), name
