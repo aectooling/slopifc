@@ -893,7 +893,7 @@ const VertexTree = struct {
             const idx = stack[top];
             const node = self.nodes[idx];
             try budget.charge(1);
-            if (!node.box.overlaps(near)) continue;
+            if (node.box.apart(near, 0)) continue;
             if (node.count > 0) {
                 try budget.charge(node.count);
                 for (self.order[node.first .. node.first + node.count]) |id| {
@@ -3906,4 +3906,49 @@ test "extra292 IFC floor loses thickness without flipped triangles" {
     const host = try m.wall(shape, &.{pit});
     try testing.expectError(error.IncompleteGeometry, m.prepare(host, .strict));
     try testing.expectEqual(geom.diagnostic.Detail.precision_loss, (try m.prepare(host, .best_effort)).detail.?);
+}
+
+test "probe292 flat leaves" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const net = try testGround(a, 31);
+    for (@constCast(net.verts)) |*p| {
+        const low = p[2] == -5;
+        const thin = p[0] >= 8 and p[0] <= 11 and p[1] >= 8 and p[1] <= 11;
+        for (p[0..2]) |*v| {
+            if (v.* >= 8 and v.* <= 11) v.* = 8 + (v.* - 8) * 0.001;
+        }
+        p[2] = if (low) 1000000 else if (thin) 1000000.01 else 1000001;
+    }
+    // Keep the opposite corner outside the sloped transition plane.
+    for ([_]usize{ 7, 11 }) |k| {
+        const i = 4 * (31 * k + k);
+        const t = @constCast(net.tris);
+        const p = t[i][0];
+        t[i] = .{ p, p + 32, p + 1 };
+        t[i + 1] = .{ p + 1, p + 32, p + 33 };
+    }
+    var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-6 };
+    const host = try close(a, &budget, net, .exact);
+    const pit = try testBox(a, .{ 20.25, 20.25, 1000000.5 }, .{ 20.75, 20.75, 1000002 });
+    var full_budget = budget;
+    const rest = (try subtract(a, &budget, host, &.{pit})).?;
+    const accepted = try storable(a, &budget, rest);
+    const full = (try settle(a, &full_budget, toleranceOf(&full_budget, &.{&.{host}}), &.{host}, &.{pit}, .subtract, .cut, .outlined)).?;
+    try testing.expectEqual(0, reviewDegens(try narrowed(a, rest)));
+    try testing.expect(!try storable(a, &full_budget, full));
+    try testing.expect(!accepted);
+}
+
+test "probe292 flat vertex row" {
+    const solid: Solid = .{ .verts = &.{ .{ 0, 0, 1000000 }, .{ 1, 0, 1000000 }, .{ 0, 1, 1000000 }, .{ 0.1, 0.1, 1000000.01 } }, .tris = &.{.{ 0, 1, 2 }} };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var budget: Budget = .{ .scratch = testing.allocator, .precision = 1e-6 };
+    const tolerance = toleranceOf(&budget, &.{&.{solid}});
+    const box: Box = .of(solid.verts[0..3]);
+    const plane: Plane = .{ .origin = solid.verts[0], .normal = .{ 0, 0, 1 }, .box = box };
+    const tree = try VertexTree.init(arena.allocator(), &budget, solid.verts[3..]);
+    try testing.expect(try tree.blursAny(&budget, tolerance, &plane, tolerance.grow(box, 0x1p-23)));
 }

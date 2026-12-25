@@ -3298,18 +3298,28 @@ fn failedLoopDetail(points: []const V3, projected: []const V2, source: ?*const F
 fn noteFailedRings(issues: ?*diagnostics.Issues, source: ?*const FailureSource, pts3: []const V3, pts2: []const V2, outer_len: usize, hole_lens: []const usize) void {
     _ = pts2;
     if (issues == null) return;
-    if (hole_lens.len > 256) {
+    if (hole_lens.len > 65536) {
         diagnostics.noteDetail(issues, .dropped_topology, .classification_limit, 0);
         return;
     }
-    var holes: [256][]const V3 = undefined;
+    var stack_holes: [256][]const V3 = undefined;
+    const alloc = @import("preparation_context.zig").targetAllocator();
+    const heap_holes = if (hole_lens.len > stack_holes.len)
+        (alloc.alloc([]const V3, hole_lens.len) catch {
+            diagnostics.noteDetail(issues, .dropped_topology, .classification_limit, 0);
+            return;
+        })
+    else
+        null;
+    defer if (heap_holes) |h| alloc.free(h);
+    const holes = heap_holes orelse stack_holes[0..hole_lens.len];
     var offset = outer_len;
     for (hole_lens, 0..) |len, h| {
         holes[h] = pts3[offset..][0..len];
         offset += len;
     }
     var budget: failure_classifier.Budget = .{};
-    const result = failure_classifier.configuration(pts3[0..outer_len], holes[0..hole_lens.len], failureTolerances(source), &budget);
+    const result = failure_classifier.configuration(pts3[0..outer_len], holes, failureTolerances(source), &budget);
     var id: u64 = 0;
     if (source) |src| if (src.rings.len != 0) {
         const index = if (result.ring == 0) src.outer_index else if (result.ring == src.outer_index) 0 else result.ring;
