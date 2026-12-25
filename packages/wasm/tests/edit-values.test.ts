@@ -365,11 +365,17 @@ const tightFixture = new TextEncoder().encode([
   '',
 ].join('\n'))
 
+function wasmPageDelta(wasmBinary: Uint8Array): number {
+  const { minimumPages } = planMemoryLayout(readModuleMemoryInfo(new WebAssembly.Module(wasmBinary)), undefined, undefined)
+  return minimumPages - 28
+}
+
 it('reclaims prepared and released reference indexes so affordable WASM edits succeed at 58 pages', async () => {
   const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const delta = wasmPageDelta(wasmBinary)
   const randomBytes = Uint8Array.from({ length: 32 }, (_, i) => i + 1)
   for (const mode of ['fresh', 'prepared', 'prepared-and-released'] as const) {
-    const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 58 })
+    const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 58 + delta })
     const model = await runtime.open(tightFixture)
     try {
       if (mode === 'prepared' || mode === 'prepared-and-released') model.edit.prepareReferenceIndex()
@@ -390,7 +396,8 @@ it('reclaims prepared and released reference indexes so affordable WASM edits su
 
 it('preserves explicit scanMode across tight-memory edits, undo, redo, and clearHistory at 60 pages', async () => {
   const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
-  const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 60 })
+  const delta = wasmPageDelta(wasmBinary)
+  const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 60 + delta })
   const model = await runtime.open(tightFixture)
   try {
     model.edit.prepareReferenceIndex()
@@ -425,7 +432,8 @@ it('preserves explicit scanMode across tight-memory edits, undo, redo, and clear
 
 it('reclaims prepared reference index during affordable WASM typed commit at 60 and 61 pages', async () => {
   const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
-  for (const maximumMemoryPages of [60, 61]) {
+  const delta = wasmPageDelta(wasmBinary)
+  for (const maximumMemoryPages of [60 + delta, 61 + delta]) {
     const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages })
     const model = await runtime.open(tightFixture)
     try {
@@ -452,7 +460,8 @@ it('reclaims unpublished index pages when eager prepareReferenceIndex fails unde
     expect(model.edit.getReferenceIndexInfo().present).toBe(false)
 
     // Repeat with an uncapped prepare that fails mid-build under a tight 50-page limit.
-    const tightRuntime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 50 })
+    const delta = wasmPageDelta(wasmBinary)
+    const tightRuntime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 50 + delta })
     const tightModel = await tightRuntime.open(tightFixture)
     try {
       const before = tightModel.getMemoryStats().wasmPagesCurrent
@@ -473,8 +482,9 @@ it('reclaims unpublished index pages when eager prepareReferenceIndex fails unde
 
 it('reclaims prepared reference index during multi-attribute typed commits across tight WASM caps', async () => {
   const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const delta = wasmPageDelta(wasmBinary)
   const longDesc = 'A'.repeat(120_000)
-  for (const maximumMemoryPages of [60, 61, 66, 67, 68, 69]) {
+  for (const maximumMemoryPages of [60, 61, 66, 67, 68, 69].map(p => p + delta)) {
     for (const mode of ['fresh', 'prepared', 'prepared-and-released'] as const) {
       const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages })
       const model = await runtime.open(tightFixture)
@@ -497,6 +507,7 @@ it('reclaims prepared reference index during multi-attribute typed commits acros
 
 it('reclaims prepared reference index in slopifc_wasm_edit_bim_exec without leaking Express IDs at 53 pages', async () => {
   const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const delta = wasmPageDelta(wasmBinary)
   const bootstrap = readFileSync(new URL('../../../src/slopifc/testing/bootstrap-ifc4.ifc.txt', import.meta.url))
   const wallInput = {
     storeyId: 17,
@@ -509,7 +520,7 @@ it('reclaims prepared reference index in slopifc_wasm_edit_bim_exec without leak
     randomBytes: Uint8Array.from({ length: 64 }, (_, i) => i + 1),
   }
   for (const mode of ['fresh', 'prepared', 'prepared-and-released'] as const) {
-    const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 53 })
+    const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 53 + delta })
     const model = await runtime.open(bootstrap)
     try {
       if (mode === 'prepared' || mode === 'prepared-and-released') model.edit.prepareReferenceIndex()
@@ -570,9 +581,10 @@ it('reclaims prepared reference index for composed builders inside edit.transact
     ['600 swept solids', tx => tx.addSweptSolids(makeSweptSolids(600)).solidIDs.length],
   ]
 
+  const delta = wasmPageDelta(wasmBinary)
   for (const [, run] of cases) {
     for (const mode of ['fresh', 'prepared', 'prepared-and-released'] as const) {
-      const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 53 })
+      const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 53 + delta })
       const model = await runtime.open(bootstrap)
       try {
         if (mode === 'prepared' || mode === 'prepared-and-released') model.edit.prepareReferenceIndex()
@@ -588,7 +600,7 @@ it('reclaims prepared reference index for composed builders inside edit.transact
 
   // Prior staged edits in the same transaction must be preserved when a
   // subsequent composed builder triggers OOM eviction of the prepared index.
-  const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 53 })
+  const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 53 + delta })
   const model = await runtime.open(bootstrap)
   try {
     model.edit.prepareReferenceIndex()
@@ -637,7 +649,8 @@ it('keeps checkOccurrenceNames sound across multi-product allocation pressure an
   // Sweep tight page limits where the reference index fits on prepare (56..60)
   // and checkOccurrenceNames hits allocation pressure mid-loop (56..58),
   // evicting cleanly and falling back to the exact scan without trapping.
-  for (const maximumMemoryPages of [56, 57, 58, 59, 60]) {
+  const delta = wasmPageDelta(wasmBinary)
+  for (const maximumMemoryPages of [56, 57, 58, 59, 60].map(p => p + delta)) {
     const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages })
     const model = await runtime.open(doc)
     try {
@@ -704,10 +717,11 @@ it('retains prepared reference index across consecutive large description resize
 
 it('reclaims and coalesces aborted staging pages for 150k/180k/200k multi-attribute commits under tight caps', async () => {
   const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const delta = wasmPageDelta(wasmBinary)
   const cases: readonly [number, readonly number[], readonly number[]][] = [
-    [150_000, [56, 57, 61, 62, 63, 64], [56, 57]],
-    [180_000, [56, 57, 62, 63, 64, 65, 66, 67, 68], [56, 57]],
-    [200_000, [59, 60, 63, 64, 65, 66, 67, 68, 69], [59, 60]],
+    [150_000, [56, 57, 61, 62, 63, 64].map(p => p + delta), [56 + delta, 57 + delta]],
+    [180_000, [56, 57, 62, 63, 64, 65, 66, 67, 68].map(p => p + delta), [56 + delta, 57 + delta]],
+    [200_000, [59, 60, 63, 64, 65, 66, 67, 68, 69].map(p => p + delta), [59 + delta, 60 + delta]],
   ]
   for (const [len, pagesList, evictionPages] of cases) {
     const longDesc = 'A'.repeat(len)
@@ -745,7 +759,8 @@ it('reclaims and coalesces aborted staging pages for 150k/180k/200k multi-attrib
 it('uninstalls oom_reclaim on slopifc_wasm_close and handles OOM pressure and reopen on the same WASM instance', async () => {
   const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
   const module = await compileSlopIfcModule({ wasmBinary })
-  const raw = await instantiateSlopIfc(module, planMemoryLayout(readModuleMemoryInfo(module), undefined, 59))
+  const delta = wasmPageDelta(wasmBinary)
+  const raw = await instantiateSlopIfc(module, planMemoryLayout(readModuleMemoryInfo(module), undefined, 59 + delta))
 
   // Open first model, prepare index (installs oom_reclaim), then close it.
   const first = raw.open(tightFixture)

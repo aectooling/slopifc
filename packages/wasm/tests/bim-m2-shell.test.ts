@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
-import { createSlopIfc, IfcAbiError } from '../src/index.js'
+import { createSlopIfc, IfcAbiError, IfcProfileKind, IfcSweepKind } from '../src/index.js'
 import { createWasmConversionBridge, createWasmRawApi } from '../src/abi/raw-api.js'
 import { SLOPIFC_WASM_ABI_VERSION } from '../src/abi/constants.js'
 
@@ -276,4 +276,245 @@ it('legacy BIM fallback never retries mutating commands but still retries read-o
   const queryResult = raw.editBim(1, false, dummyInput)
   expect(queryCalls).toBe(2)
   expect(queryResult).toEqual([42n])
+})
+
+it('addSweptSolids accepts thin walls, far offsets, and short tile edges while rejecting touching voids (#244)', async () => {
+  const rt = await runtime
+  for (const [size, wall, milli] of [
+    [0.1, 0.001, true],
+    [0.1, 0.0006, false],
+    [0.02, 0.0005, true],
+    [10, 0.001, true],
+  ] as const) {
+    const model = await rt.createModel({ schema: 'IFC4' })
+    const k = milli ? 1000 : 1
+    const sq = (a: number, b: number) => [a, a, b, a, b, b, a, b].map(v => v * k)
+    try {
+      model.edit.bootstrap({ projectName: 'P', ...(milli ? { lengthPrefix: 'milli' as const } : {}) })
+      const res = model.edit.addSweptSolids({
+        profileKinds: Uint8Array.of(IfcProfileKind.polyline),
+        profileParameters: new Float64Array(4),
+        placements: { positions: new Float64Array(3) },
+        kinds: Uint8Array.of(IfcSweepKind.extrusion),
+        directions: Float64Array.of(0, 0, 1),
+        depthsOrAngles: Float64Array.of(k),
+        ringPoints: Float64Array.from([...sq(0, size), ...sq(wall, size - wall)]),
+        ringOffsets: BigUint64Array.of(0n, 4n, 8n),
+        profileRingOffsets: BigUint64Array.of(0n, 2n),
+      })
+      expect(res.solidIDs).toHaveLength(1)
+    } finally {
+      model.close()
+    }
+  }
+
+  // Far-offset frame (150 m) and short corner cut (0.5 mm) + negative touching-void control
+  const model = await rt.createModel({ schema: 'IFC4' })
+  try {
+    model.edit.bootstrap({ projectName: 'P' })
+    const at = 150
+    const wall = 0.005
+    const sq = (a: number, b: number) => [a, a, b, a, b, b, a, b]
+    expect(
+      model.edit.addSweptSolids({
+        profileKinds: Uint8Array.of(IfcProfileKind.polyline, IfcProfileKind.polyline),
+        profileParameters: new Float64Array(8),
+        placements: { positions: new Float64Array(6) },
+        kinds: Uint8Array.of(IfcSweepKind.extrusion, IfcSweepKind.extrusion),
+        directions: Float64Array.of(0, 0, 1, 0, 0, 1),
+        depthsOrAngles: Float64Array.of(0.01, 0.01),
+        ringPoints: Float64Array.from([
+          ...sq(at, at + 1),
+          ...sq(at + wall, at + 1 - wall),
+          at, 0, at + 1, 0, at + 1, 1, at + 0.0005, 1, at, 1 - 0.0005,
+        ]),
+        ringOffsets: BigUint64Array.of(0n, 4n, 8n, 13n),
+        profileRingOffsets: BigUint64Array.of(0n, 2n, 3n),
+      }).solidIDs,
+    ).toHaveLength(2)
+
+    expect(() =>
+      model.edit.addSweptSolids({
+        profileKinds: Uint8Array.of(IfcProfileKind.polyline),
+        profileParameters: new Float64Array(4),
+        placements: { positions: new Float64Array(3) },
+        kinds: Uint8Array.of(IfcSweepKind.extrusion),
+        directions: Float64Array.of(0, 0, 1),
+        depthsOrAngles: Float64Array.of(1),
+        ringPoints: Float64Array.from([...sq(0, 1), 0, 0.2, 0.8, 0.2, 0.8, 0.8, 0, 0.8]),
+        ringOffsets: BigUint64Array.of(0n, 4n, 8n),
+        profileRingOffsets: BigUint64Array.of(0n, 2n),
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'invalid_profile' }))
+  } finally {
+    model.close()
+  }
+})
+
+it('removing a hole before its door leaves zero orphaned placements (#247)', async () => {
+  const rt = await runtime
+  for (const order of [['door', 'hole'], ['hole', 'door']] as const) {
+    const model = await rt.createModel({ schema: 'IFC4' })
+    try {
+      model.edit.bootstrap({ projectName: 'P' })
+      const text = (value: string) => ({ kind: 'string', value }) as const
+      const ref = (expressID: bigint) => ({ kind: 'ref', expressID }) as const
+      const none = { kind: 'omitted' } as const
+      const list = (values: readonly number[]) => ({ kind: 'list', values: values.map(v => ({ kind: 'real64' as const, value: v })) }) as const
+      const ids = model.edit.transaction(tx => {
+        const makeProduct = (ifc: string, parent?: bigint) => {
+          const pt = tx.createTyped('IfcCartesianPoint', { Coordinates: list([0, 0, 0]) })
+          const ax = tx.createTyped('IfcAxis2Placement3D', { Location: ref(pt) })
+          const place = tx.createTyped('IfcLocalPlacement', {
+            PlacementRelTo: parent !== undefined ? ref(parent) : none,
+            RelativePlacement: ref(ax),
+          })
+          const prod = tx.createTyped(ifc, {
+            GlobalId: text(model.edit.generateGlobalId()),
+            ObjectPlacement: ref(place),
+          })
+          return { prod, place }
+        }
+        const slab = makeProduct('IfcSlab')
+        const hole = makeProduct('IfcOpeningElement', slab.place)
+        const door = makeProduct('IfcDoor', hole.place)
+        tx.createTyped('IfcRelVoidsElement', {
+          GlobalId: text(model.edit.generateGlobalId()),
+          RelatingBuildingElement: ref(slab.prod),
+          RelatedOpeningElement: ref(hole.prod),
+        })
+        tx.createTyped('IfcRelFillsElement', {
+          GlobalId: text(model.edit.generateGlobalId()),
+          RelatingOpeningElement: ref(hole.prod),
+          RelatedBuildingElement: ref(door.prod),
+        })
+        return { slab: slab.prod, hole: hole.prod, door: door.prod }
+      })
+      for (const name of order) model.edit.removeProducts([ids[name]])
+      expect([...model.getEntities().byType('IFCLOCALPLACEMENT')]).toHaveLength(1)
+    } finally {
+      model.close()
+    }
+  }
+})
+
+it('two fillings in one opening allow all wall and door commands while rejecting one door in two openings (#241)', async () => {
+  const rt = await runtime
+  const text = (value: string) => ({ kind: 'string', value }) as const
+  const ref = (expressID: bigint) => ({ kind: 'ref', expressID }) as const
+  const none = { kind: 'omitted' } as const
+
+  async function build() {
+    const model = await rt.createModel({ schema: 'IFC4' })
+    const edit = model.edit
+    const storeyId = edit.bootstrap({
+      projectName: 'P',
+      lengthPrefix: 'milli',
+      spatial: { site: 'S', building: 'B', storey: 'G' },
+    }).spatial!.storey
+    const { wallId } = edit.createWall({
+      storeyId,
+      start: [0, 0],
+      end: [5000, 0],
+      baseZ: 0,
+      thickness: 200,
+      height: 3000,
+      name: 'Wall',
+    })
+    const door = edit.placeHostedDoor({
+      wallId,
+      offsetAlongWall: 1000,
+      width: 900,
+      height: 2100,
+      frameWidth: 50,
+      frameDepth: 100,
+      name: 'Door',
+    })
+    const place = model.getEntities().get(door.doorId)!.get('ObjectPlacement')
+    edit.transaction(tx => {
+      const plug = tx.createTyped('IfcWall', {
+        GlobalId: text(edit.generateGlobalId()),
+        Name: text('Closed'),
+        ObjectPlacement: place.kind === 'ref' ? ref(place.expressID) : none,
+      })
+      tx.createTyped('IfcRelFillsElement', {
+        GlobalId: text(edit.generateGlobalId()),
+        RelatingOpeningElement: ref(door.openingId),
+        RelatedBuildingElement: ref(plug),
+      })
+    })
+    return { model, edit, storeyId, ...door }
+  }
+
+  const actions: Array<(b: Awaited<ReturnType<typeof build>>) => unknown> = [
+    b => expect(b.edit.recognizeWall(b.wallId).openingIds).toEqual([b.openingId]),
+    b => b.edit.updateWall({ wallId: b.wallId, height: 3100 }),
+    b => b.edit.updateWall({ wallId: b.wallId, thickness: 250 }),
+    b => b.edit.updateWall({ wallId: b.wallId, start: [0, 100], end: [5000, 100] }),
+    b =>
+      b.edit.joinWalls({
+        wallAId: b.edit.createWall({
+          storeyId: b.storeyId,
+          start: [5000, 0],
+          end: [5000, 4000],
+          baseZ: 0,
+          thickness: 200,
+          height: 3000,
+          name: 'Other',
+        }).wallId,
+        wallBId: b.wallId,
+      }),
+    b =>
+      b.edit.placeHostedDoor({
+        wallId: b.wallId,
+        offsetAlongWall: 3000,
+        width: 900,
+        height: 2100,
+        frameWidth: 50,
+        frameDepth: 100,
+        name: 'Door 2',
+      }),
+    b => expect(b.edit.recognizeHostedDoor(b.doorId).width).toBe(900),
+    b => {
+      b.edit.updateHostedDoor({ doorId: b.doorId, width: 1000 })
+      expect(b.edit.recognizeHostedDoor(b.doorId).width).toBe(1000)
+    },
+  ]
+  for (const run of actions) {
+    const built = await build()
+    try {
+      run(built)
+    } finally {
+      built.model.close()
+    }
+  }
+
+  // Negative control: one door filling TWO openings simultaneously must still throw ambiguous_host.
+  const neg = await build()
+  try {
+    const door2 = neg.edit.placeHostedDoor({
+      wallId: neg.wallId,
+      offsetAlongWall: 3000,
+      width: 900,
+      height: 2100,
+      frameWidth: 50,
+      frameDepth: 100,
+      name: 'Door 2',
+    })
+    neg.edit.transaction(tx => {
+      tx.createTyped('IfcRelFillsElement', {
+        GlobalId: text(neg.edit.generateGlobalId()),
+        RelatingOpeningElement: ref(door2.openingId),
+        RelatedBuildingElement: ref(neg.doorId),
+      })
+    })
+    expect(() => neg.edit.recognizeHostedDoor(neg.doorId)).toThrowError(
+      expect.objectContaining({ code: 'ambiguous_host' }),
+    )
+    expect(() => neg.edit.updateHostedDoor({ doorId: neg.doorId, width: 1000 })).toThrowError(
+      expect.objectContaining({ code: 'ambiguous_host' }),
+    )
+  } finally {
+    neg.model.close()
+  }
 })

@@ -430,19 +430,27 @@ pub const WindowUpdate = struct { window_id: u64, offset_along_wall: ?f64 = null
 fn moveOpening(g: *const Graph, opening: u64, parent: u64, origin: Vec3) !void {
     @branchHint(.cold);
     const old = try g.link(opening, 5);
-    const fill = try inverse(g, opening, "IFCRELFILLSELEMENT", 4, 5);
-    if (fill != 0) {
+    const fills = try common.openingFillings(g, opening);
+    for (fills) |fill| {
         const win_at = try g.link(fill, 5);
+        if (win_at == old) continue;
         if (!g.is(win_at, "IFCLOCALPLACEMENT") or try g.link(win_at, 0) != old) return error.UnsupportedPlacement;
     }
     if (try g.link(old, 0) == parent) {
         const frame = try g.axis(try g.link(old, 1));
         if (near(frame.origin[0], origin[0]) and near(frame.origin[1], origin[1]) and near(frame.origin[2], origin[2])) return;
     }
-    const at = try changePlacement(g, opening, parent, try axis3(g, origin, null), try shared(g, opening, 5, &.{fill}));
-    if (fill != 0 and at != old) {
-        const win_at = try g.link(fill, 5);
-        _ = try changePlacement(g, fill, at, try g.link(win_at, 1), try shared(g, fill, 5, &.{}));
+    const at = try changePlacement(g, opening, parent, try axis3(g, origin, null), try shared(g, opening, 5, fills));
+    if (at != old) {
+        for (fills) |fill| {
+            const win_at = try g.link(fill, 5);
+            if (win_at == old) {
+                try g.set(fill, 5, ref(at));
+                continue;
+            }
+            if (try g.link(win_at, 0) == at) continue;
+            _ = try changePlacement(g, fill, at, try g.link(win_at, 1), try common.sharedExcept(g, fill, 5, &.{}, fills));
+        }
     }
 }
 pub fn updateWall(g: *const Graph, i: WallUpdate) !Ids {
