@@ -141,7 +141,6 @@ pub const Plan = struct {
     o: *edit.EditOverlay,
     base: edit.Base,
     first: u64,
-    reuse_published: bool,
     keys: std.ArrayHashMapUnmanaged(Key, void, intern.KeyArrayContext, true) = .empty,
     /// Per key, the range of `lists` holding a list key's references.
     spans: std.ArrayList(Span) = .empty,
@@ -156,13 +155,7 @@ pub const Plan = struct {
         if (!base.schemaBound()) return error.AuthoringRequiresSchema;
         var poller: Poller = .of(o);
         try poller.check();
-        // Intern keys can depend transitively on points, curves and placements.
-        // A small compound with rewrites builds a fresh prefix from its inputs.
-        // Each creation has exactly one change and one created row. Any
-        // extra change is a rewrite or deletion, including edits to new rows.
-        const pending = &o.pending.?;
-        const reuse = pending.changes.items.len == pending.created.items.len;
-        return .{ .o = o, .base = base, .first = try o.nextAvailableId(base), .poller = poller, .reuse_published = reuse };
+        return .{ .o = o, .base = base, .first = try o.nextAvailableId(base), .poller = poller };
     }
 
     pub fn deinit(self: *Plan) void {
@@ -172,16 +165,7 @@ pub const Plan = struct {
     }
 
     fn lookupIntern(self: *const Plan, key: Key) ?intern.Entry {
-        if (!self.reuse_published) return null;
-        if (self.o.authoring_interns.get(key)) |entry| {
-            if (self.o.stagedState(self.base, entry.row).live()) return entry;
-        }
-        if (self.o.pending) |*pending| {
-            if (pending.staged_interns.get(key)) |entry| {
-                if (self.o.stagedState(self.base, entry.row).live()) return entry;
-            }
-        }
-        return null;
+        return self.o.lookupIntern(self.base, key);
     }
 
     pub fn add(self: *Plan, key: Key) !u64 {
@@ -260,7 +244,7 @@ pub const Plan = struct {
         const count = std.math.cast(u32, rows + self.keys.count()) orelse return error.SlotOverflow;
         if (@as(u64, count) * @sizeOf(u32) > std.math.maxInt(usize)) return memory.unknownOutOfMemory();
         metrics.upper_bound = @as(u64, count) * fixed_bound + extra + self.list_bound;
-        const used_interns = self.o.authoring_interns.count() + self.o.pending.?.staged_interns.count();
+        const used_interns = self.o.effectiveInternCount();
         const cached = @min(self.keys.count(), intern.max_entries -| used_interns);
         if (memory.is_wasm) memory.setBulkBound(metrics.upper_bound + @as(u64, count) * @sizeOf(u32) +
             @as(u64, cached) * @sizeOf(Key) + storage.page_bytes);

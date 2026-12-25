@@ -398,7 +398,6 @@ test "composed builders check the cumulative save length before publication" {
 }
 
 test "compound builder GUID checks follow creation, rewrite, deletion and abort in both modes" {
-    const c = @import("construct.zig");
     const products = @import("products.zig");
     var store = try authoring.emptyStore(t.allocator, .ifc4);
     defer store.deinit();
@@ -415,14 +414,8 @@ test "compound builder GUID checks follow creation, rewrite, deletion and abort 
         var buf: [128]u8 = undefined;
         const wall = "#{d}=IFCWALL('{s}',$,$,$,$,$,$,$,$);";
         const row = try o.create(base, try std.fmt.bufPrint(&buf, wall, .{ id, products.guid(&first, 0) }));
-        var fresh = try c.Plan.init(&o, base);
-        defer fresh.deinit();
-        try t.expect(fresh.reuse_published);
         try t.expectError(error.DuplicateGlobalId, products.checkGuids(&o, base, &first, 1, 1));
         try o.replace(base, row, try std.fmt.bufPrint(&buf, wall, .{ id, products.guid(&second, 0) }));
-        var rewritten = try c.Plan.init(&o, base);
-        defer rewritten.deinit();
-        try t.expect(!rewritten.reuse_published);
         try products.checkGuids(&o, base, &first, 1, 1);
         try t.expectError(error.DuplicateGlobalId, products.checkGuids(&o, base, &second, 1, 1));
         try o.delete(base, row);

@@ -778,6 +778,10 @@ fn tessellateCompatibleHostVoidsMeasured(
     }
     try holes.appendSlice(alloc, existing_holes);
     for (openings.items, missed) |opening, *miss| {
+        if (isReferenceOnlyOpening(file, opening)) {
+            miss.* = false;
+            continue;
+        }
         const sweep = (mapping_mod.mapOpeningExtrude(file, alloc, opening, &observed, quality) catch |err| {
             try errors.propagateResource(err);
             return null;
@@ -1078,7 +1082,7 @@ fn minimumMeshAltitude(mesh: Mesh) ?f64 {
 
 /// These producers measure every f64 vertex as their indexed triangles are cast.
 pub fn ordinaryFacetedItem(item: EntityInstance) bool {
-    if (@import("sectioned_solid.zig").supports(item) or @import("swept_surface.zig").supports(item)) return true;
+    if (@import("sectioned_solid.zig").supports(item) or @import("swept_surface.zig").supports(item) or @import("trimmed_surface.zig").supportsStandalone(item)) return true;
     if (item.isType("IFCFACETEDBREPWITHVOIDS") or item.isType("IFCADVANCEDBREPWITHVOIDS")) return true;
     return switch (item.type_name.len) {
         "IFCFACETEDBREP".len => mapping_mod.isFacetedBrep(item),
@@ -3400,6 +3404,7 @@ fn localSweep(mesh_alloc: std.mem.Allocator, scratch: std.mem.Allocator, file: *
         var related: std.ArrayListUnmanaged(EntityInstance) = .empty;
         _ = try void_graph_mod.openingsForHostIndexed(a, openings, h.id, &related);
         for (related.items) |opening| {
+            if (isReferenceOnlyOpening(file, opening)) continue;
             const world = (try mapping_mod.mapOpeningExtrude(file, a, opening, &observed, quality)) orelse return null;
             if (observed.incomplete()) return null;
             const ex = try transformExtrude(a, world, placement.invertOrthonormal());
@@ -3503,7 +3508,7 @@ fn anchoredMesh(
 /// A solid's Position belongs to the product frame. Its profile and axis
 /// belong to the solid frame, so walking the first profile point instead can
 /// miss the entire translation. For a difference, follow the host operand.
-fn distantSolidOrigin(file: *const IfcFile, root: EntityInstance, strict_unit_scale: ?f64) ?taxonomy_mod.Point3 {
+fn distantSolidOrigin(file: *const IfcFile, root: EntityInstance, strict_unit_scale: ?f64, allow_faceted: bool) ?taxonomy_mod.Point3 {
     const tolerance = @import("render_tolerance.zig");
     var solid = root;
     if (solid.isType("IFCCSGSOLID")) solid = file.refAt(solid, 0) orelse return null;
@@ -3515,10 +3520,15 @@ fn distantSolidOrigin(file: *const IfcFile, root: EntityInstance, strict_unit_sc
     }
     const swept = solid.isType("IFCEXTRUDEDAREASOLID") or solid.isType("IFCREVOLVEDAREASOLID") or
         mapping_mod.sameType(solid.type_name, "IFCEXTRUDEDAREASOLIDTAPERED");
-    if (!swept and primitives.kind(solid) == null) return null;
-    const position = file.refAt(solid, if (swept) 1 else 0) orelse return null;
-    const location = file.refAt(position, 0) orelse return null;
-    const point = (file.cartesianPointAt(location.id) orelse return null).c;
+    const faceted = !swept and primitives.kind(solid) == null and allow_faceted and ordinaryFacetedItem(solid);
+    const point: taxonomy_mod.Point3 = if (swept or primitives.kind(solid) != null) blk: {
+        const position = file.refAt(solid, if (swept) 1 else 0) orelse return null;
+        const location = file.refAt(position, 0) orelse return null;
+        break :blk (file.cartesianPointAt(location.id) orelse return null).c;
+    } else if (faceted) blk: {
+        break :blk sourcePoint(file, solid) orelse return null;
+    } else return null;
+    if (!std.math.isFinite(point[0]) or !std.math.isFinite(point[1]) or !std.math.isFinite(point[2])) return null;
     const magnitude = @max(@abs(point[0]), @abs(point[1]), @abs(point[2]));
     if (!std.math.isFinite(magnitude) or magnitude == 0) return null;
     const scale = strict_unit_scale orelse return null;
@@ -3536,6 +3546,188 @@ fn sourcePoint(file: *const IfcFile, item: EntityInstance) ?taxonomy_mod.Point3 
     return (mapping_mod.strictAxisPlacementTransform(file, position.id) orelse return null).transformPoint(point);
 }
 
+fn pointAtIndex3D(file: *const IfcFile, list_id: u64, zero_based: usize) ?taxonomy_mod.Point3 {
+    const point: taxonomy_mod.Point3 = if (file.cursorById(list_id)) |cursor| blk: {
+        var points = cursor.cartesianPointList3DCoordinates() orelse return null;
+        var idx: usize = 0;
+        while (points.next()) |pt| : (idx += 1) {
+            if (idx == zero_based) break :blk pt;
+        }
+        return null;
+    } else blk: {
+        const list = file.byId(list_id) orelse return null;
+        if (!list.isType("IFCCARTESIANPOINTLIST3D")) return null;
+        const rows = list.listAt(0) orelse return null;
+        if (zero_based >= rows.len) return null;
+        const coords = switch (rows[zero_based].value) {
+            .list => |l| l,
+            else => return null,
+        };
+        if (coords.len != 3) return null;
+        break :blk .{
+            coords[0].value.asReal() orelse return null,
+            coords[1].value.asReal() orelse return null,
+            coords[2].value.asReal() orelse return null,
+        };
+    };
+    if (!std.math.isFinite(point[0]) or !std.math.isFinite(point[1]) or !std.math.isFinite(point[2])) return null;
+    return point;
+}
+
+fn resolveLazyPnIndex(pn_attr: ?@import("../parser/lazy_value.zig").Value, one_based: u32) ?usize {
+    if (one_based == 0) return null;
+    const pn = pn_attr orelse return one_based - 1;
+    if (pn.kind == .omitted) return one_based - 1;
+    if (pn.kind != .list) return null;
+    const entry = pn.child(one_based - 1) orelse return null;
+    if (entry.kind != .integer or entry.integer <= 0) return null;
+    return std.math.cast(usize, entry.integer - 1);
+}
+
+fn argInt(v: entity_mod.ArgumentValue) ?i64 {
+    return switch (v) {
+        .integer => |i| i,
+        else => null,
+    };
+}
+
+fn resolveDecodedPnIndex(pn_list: ?[]const entity_mod.Argument, one_based: i64) ?usize {
+    if (one_based <= 0) return null;
+    const idx = std.math.cast(usize, one_based - 1) orelse return null;
+    const pn = pn_list orelse return idx;
+    if (idx >= pn.len) return null;
+    const mapped = argInt(pn[idx].value) orelse return null;
+    if (mapped <= 0) return null;
+    return std.math.cast(usize, mapped - 1);
+}
+
+fn firstTriangulatedFaceSetPoint(file: *const IfcFile, e: EntityInstance) ?taxonomy_mod.Point3 {
+    const is_tin = e.isType("IFCTRIANGULATEDIRREGULARNETWORK");
+    if (file.cursorById(e.id)) |cursor| {
+        const cpl_id = cursor.refAt(0) orelse return null;
+        const pn_attr = cursor.attribute(4);
+        const flags_attr = if (is_tin) cursor.attribute(5) else null;
+        if (cursor.triangulatedFaceCoordIndices()) |coord_init| {
+            var coord_indices = coord_init;
+            var face_i: u32 = 0;
+            while (coord_indices.next()) |tri| : (face_i += 1) {
+                if (flags_attr) |fa| if (fa.kind == .list) {
+                    if (fa.child(face_i)) |fv| if (fv.kind == .integer and fv.integer < 0) continue;
+                };
+                for (tri) |one_based| {
+                    const target = resolveLazyPnIndex(pn_attr, one_based) orelse continue;
+                    if (pointAtIndex3D(file, cpl_id, target)) |pt| return pt;
+                }
+            }
+            return null;
+        }
+        const coord_attr = cursor.attribute(3) orelse return null;
+        if (coord_attr.kind != .list) return null;
+        var face_i: u32 = 0;
+        while (coord_attr.child(face_i)) |tri_attr| : (face_i += 1) {
+            if (flags_attr) |fa| if (fa.kind == .list) {
+                if (fa.child(face_i)) |fv| if (fv.kind == .integer and fv.integer < 0) continue;
+            };
+            if (tri_attr.kind != .list) continue;
+            var vi: u32 = 0;
+            while (tri_attr.child(vi)) |entry| : (vi += 1) {
+                if (entry.kind != .integer or entry.integer <= 0) continue;
+                const one_based = std.math.cast(u32, entry.integer) orelse continue;
+                const target = resolveLazyPnIndex(pn_attr, one_based) orelse continue;
+                if (pointAtIndex3D(file, cpl_id, target)) |pt| return pt;
+            }
+        }
+        return null;
+    }
+    const cpl_id = e.refIdAt(0) orelse return null;
+    const coord_index = e.listAt(3) orelse return null;
+    const pn_list = e.listAt(4);
+    const flags_list = if (is_tin) e.listAt(5) else null;
+    for (coord_index, 0..) |tri_arg, face_i| {
+        if (flags_list) |fl| if (face_i < fl.len) {
+            if (argInt(fl[face_i].value)) |fv| if (fv < 0) continue;
+        };
+        const idxs = switch (tri_arg.value) {
+            .list => |l| l,
+            else => continue,
+        };
+        for (idxs) |arg| {
+            const one_based = argInt(arg.value) orelse continue;
+            const target = resolveDecodedPnIndex(pn_list, one_based) orelse continue;
+            if (pointAtIndex3D(file, cpl_id, target)) |pt| return pt;
+        }
+    }
+    return null;
+}
+
+fn firstPolygonalFacePoint(
+    file: *const IfcFile,
+    cpl_id: u64,
+    face_id: u64,
+    pn_lazy: ?@import("../parser/lazy_value.zig").Value,
+    pn_decoded: ?[]const entity_mod.Argument,
+) ?taxonomy_mod.Point3 {
+    // Handle both cursor-backed and decoded IfcIndexedPolygonalFace /
+    // IfcIndexedPolygonalFaceWithVoids children regardless of whether the
+    // parent IfcPolygonalFaceSet is cursor-backed or decoded.
+    if (file.cursorById(face_id)) |face_cursor| {
+        if (face_cursor.indexedPolygonalFaceCoordIndices()) |idx_init| {
+            var idx_it = idx_init;
+            while (idx_it.next()) |one_based| {
+                const target = if (pn_lazy != null)
+                    resolveLazyPnIndex(pn_lazy, one_based)
+                else
+                    resolveDecodedPnIndex(pn_decoded, @intCast(one_based));
+                if (pointAtIndex3D(file, cpl_id, target orelse continue)) |pt| return pt;
+            }
+            return null;
+        }
+        const coord_attr = face_cursor.attribute(0) orelse return null;
+        if (coord_attr.kind != .list) return null;
+        var ci: u32 = 0;
+        while (coord_attr.child(ci)) |entry| : (ci += 1) {
+            if (entry.kind != .integer or entry.integer <= 0) continue;
+            const target = if (pn_lazy != null) blk: {
+                const one_based = std.math.cast(u32, entry.integer) orelse continue;
+                break :blk resolveLazyPnIndex(pn_lazy, one_based);
+            } else resolveDecodedPnIndex(pn_decoded, entry.integer);
+            if (pointAtIndex3D(file, cpl_id, target orelse continue)) |pt| return pt;
+        }
+        return null;
+    }
+    const face = file.byId(face_id) orelse return null;
+    const coord_idx = face.listAt(0) orelse return null;
+    for (coord_idx) |arg| {
+        const one_based_i = argInt(arg.value) orelse continue;
+        const target = if (pn_lazy != null) blk: {
+            const one_based = std.math.cast(u32, one_based_i) orelse continue;
+            break :blk resolveLazyPnIndex(pn_lazy, one_based);
+        } else resolveDecodedPnIndex(pn_decoded, one_based_i);
+        if (pointAtIndex3D(file, cpl_id, target orelse continue)) |pt| return pt;
+    }
+    return null;
+}
+
+fn firstPolygonalFaceSetPoint(file: *const IfcFile, e: EntityInstance) ?taxonomy_mod.Point3 {
+    if (file.cursorById(e.id)) |cursor| {
+        const cpl_id = cursor.refAt(0) orelse return null;
+        const pn_attr = cursor.attribute(3);
+        var faces = cursor.refListAt(2) catch return null;
+        while (faces.next() catch null) |face_id| {
+            if (firstPolygonalFacePoint(file, cpl_id, face_id, pn_attr, null)) |pt| return pt;
+        }
+        return null;
+    }
+    const cpl_id = e.refIdAt(0) orelse return null;
+    const faces = e.listAt(2) orelse return null;
+    const pn_list = e.listAt(3);
+    for (faces) |face_arg| {
+        const face_id = face_arg.value.asRef() orelse continue;
+        if (firstPolygonalFacePoint(file, cpl_id, face_id, null, pn_list)) |pt| return pt;
+    }
+    return null;
+}
+
 /// Depth first, so that a shell leads to a corner of its first face.
 /// Alignment gradient/cant curves store station-elevation or roll offsets in
 /// attribute 0 (`Segments`) and world/map XY in attribute 2 (`BaseCurve`), so
@@ -3544,9 +3736,26 @@ fn firstPoint(file: *const IfcFile, e: EntityInstance, budget: *usize) ?taxonomy
     if (budget.* == 0) return null;
     budget.* -= 1;
     if (e.isType("IFCCARTESIANPOINT")) return (file.cartesianPointAt(e.id) orelse return null).c;
-    if (e.isType("IFCCARTESIANPOINTLIST3D")) {
-        var points = (file.cursorById(e.id) orelse return null).cartesianPointList3DCoordinates() orelse return null;
-        return points.next();
+    if (isTriangulatedFaceSet(e.type_name)) return firstTriangulatedFaceSetPoint(file, e);
+    if (e.isType("IFCPOLYGONALFACESET")) return firstPolygonalFaceSetPoint(file, e);
+    if (e.isType("IFCCARTESIANPOINTLIST3D")) return pointAtIndex3D(file, e.id, 0);
+    if (file.faceBoundRefsAt(e.id)) |bounds| {
+        for (bounds) |bid| {
+            if (file.byId(bid)) |child| {
+                if (firstPoint(file, child, budget)) |point| return point;
+            }
+        }
+        return null;
+    }
+    if (file.faceBoundLoopRefAt(e.id)) |loop_id| {
+        if (file.byId(loop_id)) |child| return firstPoint(file, child, budget);
+        return null;
+    }
+    if (file.polyLoopAt(e.id)) |pts| {
+        for (pts) |pid| {
+            if (file.cartesianPointAt(pid)) |pt| return pt.c;
+        }
+        return null;
     }
     if (e.isType("IFCGRADIENTCURVE") or e.isType("IFCSEGMENTEDREFERENCECURVE")) {
         if (file.refAt(e, 2)) |base| {
@@ -3560,6 +3769,27 @@ fn firstPoint(file: *const IfcFile, e: EntityInstance, budget: *usize) ?taxonomy
                 }
                 return point;
             }
+        }
+    }
+    if (e.args.len == 0) {
+        if (file.cursorById(e.id)) |cursor| {
+            const count = cursor.attrCount();
+            for (0..count) |i| {
+                const idx: u16 = std.math.cast(u16, i) orelse break;
+                if (cursor.refAt(idx)) |ref_id| {
+                    if (file.byId(ref_id)) |child| {
+                        if (firstPoint(file, child, budget)) |point| return point;
+                    }
+                } else if (cursor.refListAt(idx) catch null) |refs_init| {
+                    var refs = refs_init;
+                    while (refs.next() catch null) |ref_id| {
+                        if (file.byId(ref_id)) |child| {
+                            if (firstPoint(file, child, budget)) |point| return point;
+                        }
+                    }
+                }
+            }
+            return null;
         }
     }
     for (0..e.args.len) |i| {
@@ -3949,6 +4179,46 @@ fn mapBodyItemMeshWithBooleans(
         return mesh;
     }
 
+    const bounded_surface = @import("trimmed_surface.zig").supportsStandalone(item);
+    if (bounded_surface) {
+        const base_quality: ?curve_quality.Resolved = quality orelse (curve_quality.Resolved.init(file, .{
+            .chord_error_metres = 0.0005,
+            .max_angle_radians = 0.35,
+            .max_segments = 4096,
+        }) catch |err| switch (err) {
+            error.GeometryTooLarge => return error.GeometryTooLarge,
+            error.InvalidOptions => return null,
+        });
+        const local_quality = transformedQuality(base_quality, placement, accum, issues) catch |err| {
+            try errors.propagateResource(err);
+            return null;
+        };
+        var work = Work{ .cancellation = cancellation };
+        var reduced_surface: ?u64 = null;
+        const faces = @import("trimmed_surface.zig").collectStandalone(file, alloc, item, accum, local_quality, &work, &reduced_surface, issues != null) catch |err| {
+            const culprit = reduced_surface orelse item.id;
+            if (err == error.GeometryTooLarge) diagnostics.noteDetail(issues, .resource_limit, .resource_limit, culprit);
+            try errors.propagateResource(err);
+            if (err == error.UnsupportedEntity) {
+                diagnostics.noteDetail(issues, .unsupported_item, .unsupported_type, culprit);
+                return null;
+            }
+            diagnostics.noteDetail(issues, .invalid_geometry, .invalid_attribute, item.id);
+            return error.IncompleteGeometry;
+        };
+        defer alloc.free(faces.verts);
+        defer alloc.free(faces.tris);
+        if (reduced_surface) |id| diagnostics.noteDetail(issues, .resource_limit, .resource_limit, id);
+        var mesh = (try buildMeshFromIndexedFaceted(mesh_alloc, faces, error_out)) orelse return null;
+        if (affine.reflected) reverseMeshOrientation(&mesh);
+        if (!nondegenerateMeshTriangles(mesh)) {
+            mesh.deinit();
+            diagnostics.noteDetail(issues, .invalid_geometry, .precision_loss, item.id);
+            return error.IncompleteGeometry;
+        }
+        return mesh;
+    }
+
     const sectioned = @import("sectioned_solid.zig").supports(item);
     const surface = @import("swept_surface.zig").supports(item);
     if (sectioned or surface or swept_area_solid.supports(item)) {
@@ -4053,6 +4323,9 @@ pub const PolyContext = struct {
     pub const errors_mod = errors;
     pub const MeshType = Mesh;
     pub const tapered = @import("tapered_extrude.zig");
+    pub const swept_disk = @import("swept_disk.zig");
+    pub const is_reference_opening = isReferenceOnlyOpening;
+    pub const source_point = sourcePoint;
     pub const limit = @import("../limited_allocator.zig");
 };
 const poly = @import("poly_csg.zig");
@@ -4522,6 +4795,29 @@ fn hasInvalidMappedTransform(file: *const IfcFile, alloc: std.mem.Allocator, pro
     return (try mappedTransformIssues(file, alloc, product, analytical)).bits != 0;
 }
 
+/// Per IFC4/4X3 IfcOpeningElement, a Reference shape representation documents
+/// an opening already cut into the voided host's Body and is not subtracted.
+/// Only skip when the opening has a Reference representation and no Body.
+fn isReferenceOnlyOpening(file: *const IfcFile, opening: EntityInstance) bool {
+    const pds = file.refAt(opening, 6) orelse return false;
+    const reps = pds.listAt(2) orelse return false;
+    var has_body = false;
+    var has_reference = false;
+    for (reps) |arg| {
+        const rep = file.byId(arg.value.asRef() orelse continue) orelse continue;
+        if (!rep.isType("IFCSHAPEREPRESENTATION")) continue;
+        const name = rep.stringAt(1) orelse continue;
+        if (std.ascii.eqlIgnoreCase(name, "Body")) {
+            has_body = true;
+            break;
+        }
+        if (std.ascii.eqlIgnoreCase(name, "Reference")) {
+            has_reference = true;
+        }
+    }
+    return has_reference and !has_body;
+}
+
 /// Opening mapping has its own representation and placement. Check those
 /// before cutting the host, so a fallback transform cannot cut the wrong area.
 /// A host gets a private view of its openings, which follows what they do.
@@ -4539,6 +4835,20 @@ fn validatedOpeningIndex(
     defer openings.deinit(alloc);
     var direct_count = try void_graph_mod.openingsForHostIndexed(alloc, index, host.id, &openings);
     var kept: usize = 0;
+    {
+        const direct = direct_count;
+        for (openings.items, 0..) |opening, i| {
+            if (isReferenceOnlyOpening(file, opening)) {
+                if (i < direct) direct_count -= 1;
+                continue;
+            }
+            openings.items[kept] = opening;
+            kept += 1;
+        }
+        openings.shrinkRetainingCapacity(kept);
+        kept = 0;
+        if (openings.items.len == 0) return filtered;
+    }
     if (file.damage) |damage| {
         // One that cannot be read cuts nothing. The host stays, and says so.
         const direct = direct_count;
@@ -4557,6 +4867,7 @@ fn validatedOpeningIndex(
         openings.shrinkRetainingCapacity(kept);
         kept = 0;
     }
+    const direct_after_damage = direct_count;
     for (openings.items, 0..) |opening, i| {
         var issues = try mappedTransformIssues(file, alloc, opening, false);
         _ = mapping_mod.productPlacementReported(file, opening, &issues);
@@ -4564,7 +4875,7 @@ fn validatedOpeningIndex(
             issues.addDetail(.opening_fallback, .invalid_placement, opening.id);
             // The relationship belongs to an ancestor. Its broken placement
             // cannot establish a cut on this part or invalidate the part.
-            if (i >= direct_count) {
+            if (i >= direct_after_damage) {
                 if (observer) |observed| observed.record(opening.id, issues);
                 continue;
             }
@@ -4951,10 +5262,6 @@ fn walkElementGroupedCore(
                 if (observer) |observed| observed.item(bi.item.id, .failed, sweep_issues);
                 continue;
             }
-            if (subtract_voids and openings_index.contains(inst.id)) {
-                @memset(progress.met, true);
-                sweep_issues.addDetail(.opening_fallback, .unsupported_opening, firstOpeningId(openings_index, inst.id));
-            }
             const sweep_quality = transformedQuality(context.curve_quality, placement, bi.transform, &sweep_issues) catch |err| {
                 try errors.propagateResource(err);
                 if (observer) |observed| observed.item(bi.item.id, .failed, sweep_issues);
@@ -4967,28 +5274,48 @@ fn walkElementGroupedCore(
                 }
                 return err;
             };
-            if (observer) |observed| observed.item(bi.item.id, if (built != null) (if (sweep_issues.incomplete()) .partial else .complete) else if (sweep_issues.has(.unsupported_item)) .unsupported else .failed, sweep_issues);
             if (built) |value| {
-                var owned = value.mesh;
-                errdefer owned.deinit();
+                var owned: ?Mesh = value.mesh;
+                errdefer if (owned) |*m| m.deinit();
                 var remaining = mapping_mod.Mat4.identity();
                 remaining.m[3] = value.anchor[0];
                 remaining.m[7] = value.anchor[1];
                 remaining.m[11] = value.anchor[2];
                 if (retain_linear) remaining = mapping_mod.Mat4.mul(bi.transform, remaining);
-                try measurements.?.values.append(measurements.?.allocator, .{ .source = value.error_bound });
-                try groups.append(alloc, .{
-                    .mesh = owned,
-                    .source_issues = sweep_issues,
-                    .representation_map_id = if (retain_linear) bi.representation_map_id else null,
-                    .source_ordinal = body_ordinal,
-                    .mapped_style_id = bi.mapped_style_id,
-                    .item_id = bi.item.id,
-                    .diagnostic_location = .{ .item_id = if (bi.first_item_id == 0) bi.item.id else bi.first_item_id, .source_id = bi.representation_map_id orelse bi.item.id },
-                    .map_transform = remaining,
-                    .map_transform_baked = false,
-                    .placement_transform = placement,
-                });
+                var bound: ?absolute.Bound = value.error_bound;
+                var cut_any = false;
+                if (subtract_voids and openings_index.contains(inst.id)) {
+                    const item_to_local = if (retain_linear)
+                        translationBy(vec.scale(value.anchor, -1))
+                    else
+                        mapping_mod.Mat4.mul(translationBy(vec.scale(value.anchor, -1)), bi.transform);
+                    const local_to_world = mapping_mod.Mat4.mul(placement, remaining);
+                    const sub = try poly.subtractOpenings(mesh_alloc, openings_index, file, inst, bi.item, item_to_local, &owned, local_to_world, if (observer != null) &sweep_issues else null, context.curve_quality, &bound);
+                    cut_any = sub.cut_any;
+                    if (sub.incomplete and observer == null) return error.IncompleteGeometry;
+                }
+                if (observer) |observed| {
+                    const outcome: diagnostics.Outcome = if (owned == null or owned.?.nt == 0 or owned.?.nv == 0) .empty else if (sweep_issues.incomplete()) .partial else .complete;
+                    observed.item(bi.item.id, outcome, sweep_issues);
+                }
+                if (owned) |m| {
+                    try measurements.?.values.append(measurements.?.allocator, .{ .source = bound orelse value.error_bound });
+                    try groups.append(alloc, .{
+                        .mesh = m,
+                        .faceted = progress.faceted != null,
+                        .source_issues = sweep_issues,
+                        .representation_map_id = if (retain_linear and !cut_any) bi.representation_map_id else null,
+                        .source_ordinal = body_ordinal,
+                        .mapped_style_id = bi.mapped_style_id,
+                        .item_id = bi.item.id,
+                        .diagnostic_location = .{ .item_id = if (bi.first_item_id == 0) bi.item.id else bi.first_item_id, .source_id = bi.representation_map_id orelse bi.item.id },
+                        .map_transform = remaining,
+                        .map_transform_baked = false,
+                        .placement_transform = placement,
+                    });
+                }
+            } else {
+                if (observer) |observed| observed.item(bi.item.id, if (sweep_issues.has(.unsupported_item)) .unsupported else .failed, sweep_issues);
             }
             continue;
         }
@@ -5032,10 +5359,12 @@ fn walkElementGroupedCore(
         var anchor: ?taxonomy_mod.Point3 = null;
         var master_auto_origin: ?taxonomy_mod.Point3 = null;
         var master_meta: mesh_cache_mod.MasterMeta = .{};
+        const anchorable = ordinary_faceted and measurements != null and !bake_product_placement and !want_analytic and
+            if (ordinaryProductPrecision(alloc, file, inst, bi.item, analytical)) |_| true else |err| if (err == error.OutOfMemory) return error.OutOfMemory else false;
         // Use the source position as a common origin for rigid occurrences.
         // The occurrence carries its transformed origin in f64.
         const solid_origin = if (measurements != null and !bake_product_placement and !want_analytic and !placement_issues.incomplete())
-            distantSolidOrigin(file, bi.item, context.strict_unit_scale)
+            distantSolidOrigin(file, bi.item, context.strict_unit_scale, anchorable and (!opts.internal_text_output or (subtract_voids and openings_index.contains(inst.id))))
         else
             null;
         if (markers != null and !bake_product_placement and !want_analytic and bi.via_map and
@@ -5058,8 +5387,6 @@ fn walkElementGroupedCore(
                 }
             }
         }
-        const anchorable = ordinary_faceted and measurements != null and !bake_product_placement and !want_analytic and
-            if (ordinaryProductPrecision(alloc, file, inst, bi.item, analytical)) |_| true else |err| if (err == error.OutOfMemory) return error.OutOfMemory else false;
         // No ordinary/cache mesh is built first, and no pending mesh is cached.
         // The witness covers a narrow set of sources. Failing to bind one says
         // nothing about validity, so the item then takes the ordinary route.

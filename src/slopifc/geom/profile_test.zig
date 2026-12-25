@@ -865,3 +865,66 @@ test "thin circular hollow duct retains valid rings at coarse curve quality (#11
         try std.testing.expectEqual(@as(usize, 1), result.render.instance_count);
     }
 }
+
+test "curtain wave outline with two almost-flat corners prepares cleanly while 3-decimal self-crossing is rejected (#323)" {
+    const wave =
+        \\#20=IFCCARTESIANPOINT((0.05521843,-0.02861594));
+        \\#21=IFCCARTESIANPOINT((0.24473626,-0.01872597));
+        \\#22=IFCCARTESIANPOINT((0.43288963,0.03138089));
+        \\#23=IFCCARTESIANPOINT((0.45251863,0.01810403));
+        \\#24=IFCCARTESIANPOINT((0.45947561,-0.00026982));
+        \\#25=IFCCARTESIANPOINT((0.46646374,-0.01872597));
+        \\#26=IFCCARTESIANPOINT((0.90704703,-0.03620755));
+        \\#27=IFCCARTESIANPOINT((1.10227839,0.03523884));
+        \\#28=IFCCARTESIANPOINT((1.1428824,-0.03620755));
+        \\#29=IFCCARTESIANPOINT((1.22657702,-0.03241055));
+        \\#30=IFCCARTESIANPOINT((1.37288331,0.02034225));
+        \\#31=IFCCARTESIANPOINT((1.37984283,-0.00024404));
+        \\#32=IFCCARTESIANPOINT((1.38682842,-0.02090735));
+        \\#33=IFCCARTESIANPOINT((1.39389416,-0.03620755));
+        \\#34=IFCCARTESIANPOINT((1.36723526,0.03620755));
+        \\#35=IFCCARTESIANPOINT((1.1010471,0.03620755));
+        \\#36=IFCCARTESIANPOINT((0.43170645,0.03241055));
+        \\#37=IFCPOLYLINE((#20,#21,#22,#23,#24,#25,#26,#27,#28,#29,#30,#31,#32,#33,#34,#35,#36,#20));
+        \\#38=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#37);
+        \\#39=IFCEXTRUDEDAREASOLID(#38,$,#1,2.8);
+    ;
+    {
+        var report: diag.Report = .{ .mode = .strict };
+        const triangles = try prepare(product("IFC4", wave, "#39"), &report);
+        defer a.free(triangles);
+        try std.testing.expectEqual(@as(usize, 1), report.counts.emitted_items);
+        try std.testing.expectEqual(@as(usize, 0), report.observed_count);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.14645858603831613), trianglesVolume(triangles), 1e-6);
+    }
+    const crossed =
+        \\#20=IFCCARTESIANPOINT((0.055,-0.029));
+        \\#21=IFCCARTESIANPOINT((0.245,-0.019));
+        \\#22=IFCCARTESIANPOINT((0.433,0.031));
+        \\#23=IFCCARTESIANPOINT((0.453,0.018));
+        \\#24=IFCCARTESIANPOINT((0.459,0.));
+        \\#25=IFCCARTESIANPOINT((0.466,-0.019));
+        \\#26=IFCCARTESIANPOINT((0.907,-0.036));
+        \\#27=IFCCARTESIANPOINT((1.102,0.035));
+        \\#28=IFCCARTESIANPOINT((1.143,-0.036));
+        \\#29=IFCCARTESIANPOINT((1.227,-0.032));
+        \\#30=IFCCARTESIANPOINT((1.373,0.02));
+        \\#31=IFCCARTESIANPOINT((1.38,0.));
+        \\#32=IFCCARTESIANPOINT((1.387,-0.021));
+        \\#33=IFCCARTESIANPOINT((1.394,-0.036));
+        \\#34=IFCCARTESIANPOINT((1.367,0.036));
+        \\#35=IFCCARTESIANPOINT((1.101,0.036));
+        \\#36=IFCCARTESIANPOINT((0.432,0.032));
+        \\#37=IFCPOLYLINE((#20,#21,#22,#23,#24,#25,#26,#27,#28,#29,#30,#31,#32,#33,#34,#35,#36,#20));
+        \\#38=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#37);
+        \\#39=IFCEXTRUDEDAREASOLID(#38,$,#1,2.8);
+    ;
+    {
+        var records: [8]diag.Record = undefined;
+        var report: diag.Report = .{ .mode = .strict, .records = &records };
+        try std.testing.expectError(error.IncompleteGeometry, prepare(product("IFC4", crossed, "#39"), &report));
+        try std.testing.expect(for (report.records[0..report.stored_count]) |record| {
+            if (record.reason == .invalid_geometry and record.detail == .self_intersecting_loop) break true;
+        } else false);
+    }
+}
