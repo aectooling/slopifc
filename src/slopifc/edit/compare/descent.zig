@@ -567,21 +567,56 @@ pub const Descent = struct {
             // members visited in canonical order; ties leave that unproved.
             if (self.labels != null) {
                 if (tie) return .{ .verdict = .unresolved, .reason = .topology_unresolved };
+                var matched_outcome: Outcome = .{};
                 for (matched.items) |pair| {
                     const a = lazy.scan(pair.l) orelse continue;
                     const b = lazy.scan(pair.r) orelse continue;
                     const outcome = try self.value(a, b, length, false);
-                    if (outcome.verdict == .changed) return outcome;
+                    if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
+                    if (outcome.verdict == .changed) {
+                        if (self.tolerance > 0) {
+                            self.labels.?.rollback(label_mark);
+                            var all_l: std.ArrayList(Member) = .empty;
+                            defer all_l.deinit(self.scratch);
+                            var all_r: std.ArrayList(Member) = .empty;
+                            defer all_r.deinit(self.scratch);
+                            try collectMembers(self.scratch, lv.inner, total, &all_l);
+                            try collectMembers(self.scratch, rv.inner, total, &all_r);
+                            const witness = try self.tryTopologySourceWitness(all_l.items, all_r.items, lv, rv, length);
+                            if (witness.verdict == .equal or witness.verdict == .within) {
+                                keep_labels = true;
+                                return witness;
+                            }
+                            if (witness.verdict == .unresolved and witness.reason == .tolerance_unresolved) return witness;
+                        }
+                        return outcome;
+                    }
+                    matched_outcome.merge(outcome);
                 }
+                // Unique canonical exact-digest pairing (`!tie`, `lcount == 0`)
+                // is non-speculative: keep labels assigned before any deep
+                // depth cutoff so sibling faces can still detect topology edits,
+                // while propagating `matched_outcome` (including `.unresolved`).
+                keep_labels = true;
+                return matched_outcome;
             }
             keep_labels = true;
             return .{};
         }
+        var matched_outcome: Outcome = .{};
         if (self.labels != null) for (matched.items) |pair| {
             const a = lazy.scan(pair.l) orelse continue;
             const b = lazy.scan(pair.r) orelse continue;
             const outcome = try self.value(a, b, length, false);
-            if (outcome.verdict == .changed) return if (tie) .{ .verdict = .unresolved, .reason = .topology_unresolved } else outcome;
+            if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
+            if (outcome.verdict == .changed) {
+                if (self.tolerance > 0) {
+                    self.labels.?.rollback(label_mark);
+                    return self.recheckFullSet(lv, rv, total, ls.items, rs.items, length, tie, &keep_labels);
+                }
+                return if (tie) .{ .verdict = .unresolved, .reason = .topology_unresolved } else outcome;
+            }
+            matched_outcome.merge(outcome);
         };
         if (lcount != rcount) return self.changed(lv.text, rv.text);
         const cancelled_any = lcount < total;
@@ -597,8 +632,10 @@ pub const Descent = struct {
             wasm_sort.sortUnstable(Member, rs.items, {}, byPosition);
             const outcome = try self.matchLeftovers(ls.items, rs.items, lv, rv, length, tie);
             if (outcome.verdict == .equal or outcome.verdict == .within) {
-                keep_labels = true;
-                return outcome;
+                var final = outcome;
+                final.merge(matched_outcome);
+                if (final.verdict == .equal or final.verdict == .within) keep_labels = true;
+                return final;
             }
             if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
             // Exact-pair cancellation is only transitive when tolerance is 0.
@@ -607,82 +644,129 @@ pub const Descent = struct {
             // are never missed.
             if (cancelled_any and self.tolerance > 0) {
                 if (self.labels) |labels| labels.rollback(label_mark);
-                return self.recheckFullSet(lv, rv, total, ls.items, rs.items, length, tie);
+                return self.recheckFullSet(lv, rv, total, ls.items, rs.items, length, tie, &keep_labels);
             }
-            return outcome;
+            var final = outcome;
+            final.merge(matched_outcome);
+            return final;
         }
         if (lcount == 1) {
             const a = lazy.scan(ls.items[0].text) orelse return self.changed(lv.text, rv.text);
             const b = lazy.scan(rs.items[0].text) orelse return self.changed(lv.text, rv.text);
             const outcome = try self.value(a, b, length, false);
             if (outcome.verdict == .equal or outcome.verdict == .within) {
-                keep_labels = true;
-                return outcome;
+                var final = outcome;
+                final.merge(matched_outcome);
+                if (final.verdict == .equal or final.verdict == .within) keep_labels = true;
+                return final;
             }
             if (self.labels) |labels| labels.rollback(label_mark);
             if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
             if (outcome.verdict == .changed and self.labels != null and tie) return .{ .verdict = .unresolved, .reason = .topology_unresolved };
             if (cancelled_any and self.tolerance > 0) {
-                const full = try self.recheckFullSet(lv, rv, total, ls.items, rs.items, length, tie);
+                const full = try self.recheckFullSet(lv, rv, total, ls.items, rs.items, length, tie, &keep_labels);
                 if (full.verdict != .changed) return full;
                 // Full set confirmed changed: preserve the detailed leaf witness
                 // when the single leftover itself produced `.changed`.
                 if (outcome.verdict == .changed) return outcome;
                 return full;
             }
-            return outcome;
+            var final = outcome;
+            final.merge(matched_outcome);
+            return final;
         }
         return .{ .verdict = .unresolved, .reason = if (self.labels != null) .topology_unresolved else .ambiguous };
+    }
+
+    fn collectMembers(a: std.mem.Allocator, inner: []const u8, total: usize, out: *std.ArrayList(Member)) !void {
+        try out.ensureTotalCapacity(a, total);
+        var position: u32 = 0;
+        var it = lazy.ElementIterator.init(inner);
+        while (it.next()) |text| : (position += 1) out.appendAssumeCapacity(.{ .key = undefined, .text = text, .position = position });
+    }
+
+    /// Try pairing `all_l` and `all_r` in source order inside the active
+    /// topology scope. Keeps the assigned labels only if every pair proves
+    /// equal or within tolerance.
+    fn tryTopologySourceWitness(self: *Descent, all_l: []const Member, all_r: []const Member, lv: lazy.Value, rv: lazy.Value, length: bool) anyerror!Outcome {
+        const labels = self.labels.?;
+        const mark = labels.mark();
+        var keep = false;
+        defer if (!keep) labels.rollback(mark);
+        var witness: Outcome = .{};
+        for (all_l, all_r) |x, y| {
+            const a = lazy.scan(x.text) orelse return self.changed(lv.text, rv.text);
+            const b = lazy.scan(y.text) orelse return self.changed(lv.text, rv.text);
+            const outcome = try self.value(a, b, length, false);
+            if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
+            if (outcome.verdict != .equal and outcome.verdict != .within) return outcome;
+            witness.merge(outcome);
+        }
+        keep = true;
+        return witness;
     }
 
     /// Recheck the full multiset (including previously cancelled exact pairs)
     /// when active numeric tolerance may admit a bijection across cancelled
     /// members (e.g. `[1.000000, 1.000008]` vs `[1.000008, 1.000016]`).
-    fn recheckFullSet(self: *Descent, lv: lazy.Value, rv: lazy.Value, total: usize, ls: []const Member, rs: []const Member, length: bool, tie: bool) anyerror!Outcome {
+    fn recheckFullSet(self: *Descent, lv: lazy.Value, rv: lazy.Value, total: usize, ls: []const Member, rs: []const Member, length: bool, tie: bool, keep_labels: *bool) anyerror!Outcome {
         var all_l: std.ArrayList(Member) = .empty;
         defer all_l.deinit(self.scratch);
-        try all_l.ensureTotalCapacity(self.scratch, total);
-        var position: u32 = 0;
-        var li = lazy.ElementIterator.init(lv.inner);
-        while (li.next()) |text| : (position += 1) all_l.appendAssumeCapacity(.{ .key = undefined, .text = text, .position = position });
+        try collectMembers(self.scratch, lv.inner, total, &all_l);
 
         var all_r: std.ArrayList(Member) = .empty;
         defer all_r.deinit(self.scratch);
-        try all_r.ensureTotalCapacity(self.scratch, total);
-        position = 0;
-        var ri = lazy.ElementIterator.init(rv.inner);
-        while (ri.next()) |text| : (position += 1) all_r.appendAssumeCapacity(.{ .key = undefined, .text = text, .position = position });
+        try collectMembers(self.scratch, rv.inner, total, &all_r);
 
         if (self.labels != null) {
+            // First try the full source-order bijection with active topology
+            // labels: if all members pair within tolerance with consistent
+            // sharing, the multisets are proved within tolerance.
+            const witness = try self.tryTopologySourceWitness(all_l.items, all_r.items, lv, rv, length);
+            if (witness.verdict == .equal or witness.verdict == .within) {
+                keep_labels.* = true;
+                return witness;
+            }
+            if (witness.verdict == .unresolved and witness.reason == .tolerance_unresolved) return witness;
             if (tie) return .{ .verdict = .unresolved, .reason = .topology_unresolved };
+
+            // Otherwise test order-independent standalone disproof across all
+            // leftovers against the full opposite set.
+            var first_unresolved: ?Outcome = if (witness.verdict == .unresolved) witness else null;
             const saved = self.labels;
             self.labels = null;
             defer self.labels = saved;
-            const fa = lazy.scan(ls[0].text) orelse return self.changed(lv.text, rv.text);
-            var left_possible = false;
-            for (all_r.items) |y| {
-                const b = lazy.scan(y.text) orelse return self.changed(lv.text, rv.text);
-                const outcome = try self.value(fa, b, length, false);
-                if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
-                if (outcome.verdict != .changed) {
-                    left_possible = true;
-                    break;
+            for (ls) |x| {
+                const fa = lazy.scan(x.text) orelse return self.changed(lv.text, rv.text);
+                var left_possible = false;
+                for (all_r.items) |y| {
+                    const b = lazy.scan(y.text) orelse return self.changed(lv.text, rv.text);
+                    const outcome = try self.value(fa, b, length, false);
+                    if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
+                    if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
+                    if (outcome.verdict != .changed) {
+                        left_possible = true;
+                        break;
+                    }
                 }
+                if (!left_possible) return self.changed(lv.text, rv.text);
             }
-            if (!left_possible) return self.changed(lv.text, rv.text);
-            const fb = lazy.scan(rs[0].text) orelse return self.changed(lv.text, rv.text);
-            var right_possible = false;
-            for (all_l.items) |x| {
-                const a = lazy.scan(x.text) orelse return self.changed(lv.text, rv.text);
-                const outcome = try self.value(a, fb, length, false);
-                if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
-                if (outcome.verdict != .changed) {
-                    right_possible = true;
-                    break;
+            for (rs) |y| {
+                const fb = lazy.scan(y.text) orelse return self.changed(lv.text, rv.text);
+                var right_possible = false;
+                for (all_l.items) |x| {
+                    const a = lazy.scan(x.text) orelse return self.changed(lv.text, rv.text);
+                    const outcome = try self.value(a, fb, length, false);
+                    if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
+                    if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
+                    if (outcome.verdict != .changed) {
+                        right_possible = true;
+                        break;
+                    }
                 }
+                if (!right_possible) return self.changed(lv.text, rv.text);
             }
-            if (!right_possible) return self.changed(lv.text, rv.text);
-            return .{ .verdict = .unresolved, .reason = .topology_unresolved };
+            return first_unresolved orelse Outcome{ .verdict = .unresolved, .reason = .topology_unresolved };
         }
 
         const grid: ?[]Edge = if (total <= max_bipartite) try self.scratch.alloc(Edge, total * total) else null;
@@ -690,18 +774,27 @@ pub const Descent = struct {
         if (grid) |g| @memset(g, .unknown);
         var first_unresolved: ?Outcome = null;
 
-        // O(n) full-set disproof on the first leftover from each side.
-        const l0_pos: usize = ls[0].position;
-        const r0_pos: usize = rs[0].position;
-        {
-            const fa = lazy.scan(all_l.items[l0_pos].text) orelse return self.changed(lv.text, rv.text);
+        // Order-independent full-set disproof across every leftover on both sides.
+        for (ls) |x| {
+            const row: usize = x.position;
+            const fa = lazy.scan(all_l.items[row].text) orelse return self.changed(lv.text, rv.text);
             var left_possible = false;
             for (all_r.items, 0..) |y, col| {
+                if (grid) |g| {
+                    const cached = g[row * total + col];
+                    if (cached != .unknown) {
+                        if (cached != .changed) {
+                            left_possible = true;
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 const b = lazy.scan(y.text) orelse return self.changed(lv.text, rv.text);
                 const outcome = try self.value(fa, b, length, false);
                 if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
                 if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
-                if (grid) |g| g[l0_pos * total + col] = edgeOf(outcome);
+                if (grid) |g| g[row * total + col] = edgeOf(outcome);
                 if (outcome.verdict != .changed) {
                     left_possible = true;
                     break;
@@ -709,12 +802,13 @@ pub const Descent = struct {
             }
             if (!left_possible) return self.changed(lv.text, rv.text);
         }
-        {
-            const fb = lazy.scan(all_r.items[r0_pos].text) orelse return self.changed(lv.text, rv.text);
+        for (rs) |y| {
+            const col: usize = y.position;
+            const fb = lazy.scan(all_r.items[col].text) orelse return self.changed(lv.text, rv.text);
             var right_possible = false;
             for (all_l.items, 0..) |x, row| {
                 if (grid) |g| {
-                    const cached = g[row * total + r0_pos];
+                    const cached = g[row * total + col];
                     if (cached != .unknown) {
                         if (cached != .changed) {
                             right_possible = true;
@@ -727,7 +821,7 @@ pub const Descent = struct {
                 const outcome = try self.value(a, fb, length, false);
                 if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
                 if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
-                if (grid) |g| g[row * total + r0_pos] = edgeOf(outcome);
+                if (grid) |g| g[row * total + col] = edgeOf(outcome);
                 if (outcome.verdict != .changed) {
                     right_possible = true;
                     break;
@@ -861,8 +955,57 @@ pub const Descent = struct {
             if (!right_possible) return self.changed(lv.text, rv.text);
         }
 
-        // Phase 3: exact bipartite matching over bounded leftover sets.
-        const g = grid orelse return first_unresolved orelse Outcome{ .verdict = .unresolved, .reason = .ambiguous };
+        // Phase 3: exact bipartite matching over bounded leftover sets, or
+        // order-independent zero-partner disproof when k > max_bipartite.
+        const g = grid orelse {
+            for (ls, 0..) |x, row| {
+                if (row < fi or (row == fi and fail_outcome.verdict == .changed)) continue;
+                const a = lazy.scan(x.text) orelse return self.changed(lv.text, rv.text);
+                var row_possible = false;
+                for (rs, 0..) |y, col| {
+                    if (row == fi and col == fi) {
+                        if (fail_outcome.verdict != .changed) {
+                            row_possible = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    const b = lazy.scan(y.text) orelse return self.changed(lv.text, rv.text);
+                    const outcome = try self.value(a, b, length, false);
+                    if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
+                    if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
+                    if (outcome.verdict != .changed) {
+                        row_possible = true;
+                        break;
+                    }
+                }
+                if (!row_possible) return self.changed(lv.text, rv.text);
+            }
+            for (rs, 0..) |y, col| {
+                if (col < fi or (col == fi and fail_outcome.verdict == .changed)) continue;
+                const b = lazy.scan(y.text) orelse return self.changed(lv.text, rv.text);
+                var col_possible = false;
+                for (ls, 0..) |x, row| {
+                    if (row == fi and col == fi) {
+                        if (fail_outcome.verdict != .changed) {
+                            col_possible = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    const a = lazy.scan(x.text) orelse return self.changed(lv.text, rv.text);
+                    const outcome = try self.value(a, b, length, false);
+                    if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
+                    if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
+                    if (outcome.verdict != .changed) {
+                        col_possible = true;
+                        break;
+                    }
+                }
+                if (!col_possible) return self.changed(lv.text, rv.text);
+            }
+            return first_unresolved orelse Outcome{ .verdict = .unresolved, .reason = .ambiguous };
+        };
         return self.solveBipartite(ls, rs, lv, rv, length, g, first_unresolved);
     }
 
@@ -1655,5 +1798,222 @@ test "compare (#143 review): failed topology source-order witness rolls back ten
         const product = res.products.items[0];
         try t.expectEqual(types.ProductStatus.changed, product.status);
         try t.expectEqual(@as(u32, 1), product.counts[@backingInt(types.Category.representation)]);
+    }
+}
+
+test "compare (#143 round-2 review): exact topology cancellation under tolerance and depth-limit propagation" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    const SurfaceOpts = struct {
+        x2: []const u8 = "1.000006",
+        x3: []const u8 = "1.000007",
+        x4: []const u8 = "1.000009",
+        z915: []const u8 = "3.000000",
+        faces: []const u8 = "#44,#49,#54,#59",
+        items: []const u8 = "#901,#910",
+        redirect_v31: bool = false,
+    };
+
+    const buildSurface = struct {
+        fn make(alloc: std.mem.Allocator, o: SurfaceOpts) ![]u8 {
+            const v_f2: []const u8 = if (o.redirect_v31) "#35" else "#31";
+            const extra_v: []const u8 = if (o.redirect_v31) "#35=IFCVERTEXPOINT(#21);\n" else "";
+            return std.fmt.allocPrint(alloc,
+                \\ISO-10303-21;
+                \\HEADER;
+                \\FILE_DESCRIPTION((''),'2;1');
+                \\FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');
+                \\FILE_SCHEMA(('IFC4'));
+                \\ENDSEC;
+                \\DATA;
+                \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+                \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+                \\#3=IFCUNITASSIGNMENT((#5));
+                \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+                \\#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+                \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+                \\#7=IFCLOCALPLACEMENT($,#4);
+                \\#8=IFCDIRECTION((0.,0.,1.));
+                \\#9=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.5,0.3);
+                \\#20=IFCCARTESIANPOINT((1.000000,0.,0.));
+                \\#30=IFCVERTEXPOINT(#20);
+                \\#21=IFCCARTESIANPOINT((1.000003,0.,0.));
+                \\#31=IFCVERTEXPOINT(#21);
+                \\#22=IFCCARTESIANPOINT(({s},0.,0.));
+                \\#32=IFCVERTEXPOINT(#22);
+                \\#23=IFCCARTESIANPOINT(({s},0.,0.));
+                \\#33=IFCVERTEXPOINT(#23);
+                \\#24=IFCCARTESIANPOINT(({s},0.,0.));
+                \\#34=IFCVERTEXPOINT(#24);
+                \\{s}#40=IFCEDGE(#30,#31);
+                \\#41=IFCORIENTEDEDGE(*,*,#40,.T.);
+                \\#42=IFCEDGELOOP((#41,#101,#103));
+                \\#43=IFCFACEBOUND(#42,.T.);
+                \\#44=IFCFACE((#43));
+                \\#45=IFCEDGE({s},#32);
+                \\#46=IFCORIENTEDEDGE(*,*,#45,.T.);
+                \\#47=IFCEDGELOOP((#46,#105,#107));
+                \\#48=IFCFACEBOUND(#47,.T.);
+                \\#49=IFCFACE((#48));
+                \\#50=IFCEDGE(#32,#33);
+                \\#51=IFCORIENTEDEDGE(*,*,#50,.T.);
+                \\#52=IFCEDGELOOP((#51,#109,#111));
+                \\#53=IFCFACEBOUND(#52,.T.);
+                \\#54=IFCFACE((#53));
+                \\#55=IFCEDGE(#33,#34);
+                \\#56=IFCORIENTEDEDGE(*,*,#55,.T.);
+                \\#57=IFCEDGELOOP((#56,#113,#115));
+                \\#58=IFCFACEBOUND(#57,.T.);
+                \\#59=IFCFACE((#58));
+                \\#900=IFCCONNECTEDFACESET(({s}));
+                \\#60=IFCCARTESIANPOINT((0.,1.,0.));
+                \\#61=IFCVERTEXPOINT(#60);
+                \\#100=IFCEDGE(#31,#61);
+                \\#101=IFCORIENTEDEDGE(*,*,#100,.T.);
+                \\#102=IFCEDGE(#61,#30);
+                \\#103=IFCORIENTEDEDGE(*,*,#102,.T.);
+                \\#104=IFCEDGE(#32,#61);
+                \\#105=IFCORIENTEDEDGE(*,*,#104,.T.);
+                \\#106=IFCEDGE(#61,{s});
+                \\#107=IFCORIENTEDEDGE(*,*,#106,.T.);
+                \\#108=IFCEDGE(#33,#61);
+                \\#109=IFCORIENTEDEDGE(*,*,#108,.T.);
+                \\#110=IFCEDGE(#61,#32);
+                \\#111=IFCORIENTEDEDGE(*,*,#110,.T.);
+                \\#112=IFCEDGE(#34,#61);
+                \\#113=IFCORIENTEDEDGE(*,*,#112,.T.);
+                \\#114=IFCEDGE(#61,#33);
+                \\#115=IFCORIENTEDEDGE(*,*,#114,.T.);
+                \\#901=IFCFACEBASEDSURFACEMODEL((#900));
+                \\#910=IFCFACEBASEDSURFACEMODEL((#911));
+                \\#911=IFCCONNECTEDFACESET((#912));
+                \\#912=IFCFACE((#913));
+                \\#913=IFCFACEOUTERBOUND(#914,.T.);
+                \\#914=IFCPOLYLOOP((#915,#916,#917));
+                \\#915=IFCCARTESIANPOINT((0.,0.,{s}));
+                \\#916=IFCCARTESIANPOINT((1.,0.,3.));
+                \\#917=IFCCARTESIANPOINT((0.,1.,3.));
+                \\#1000=IFCSHAPEREPRESENTATION(#2,'Body','SurfaceModel',({s}));
+                \\#1001=IFCPRODUCTDEFINITIONSHAPE($,$,(#1000));
+                \\#1002=IFCDUCTFITTING('0000000000000000000002',$,'P0',$,$,#7,#1001,$,$);
+                \\ENDSEC;
+                \\END-ISO-10303-21;
+                \\
+            , .{ o.x2, o.x3, o.x4, extra_v, v_f2, o.faces, v_f2, o.z915, o.items });
+        }
+    }.make;
+
+    const from_src = try buildSurface(a, .{});
+    defer a.free(from_src);
+
+    // 1. Exact topology cancellation under tolerance (from.ifc vs to.ifc):
+    //    all coordinate deltas <= 4 um with preserved sharing -> unchanged (within).
+    {
+        const to_src = try buildSurface(a, .{ .x2 = "1.000008", .x3 = "1.000003", .x4 = "1.000006", .z915 = "3.000001" });
+        defer a.free(to_src);
+        const res = try MultiItemTest.comparePair(a, from_src, to_src, .{});
+        defer res.destroy();
+        try t.expectEqual(MultiItemTest.result_mod.Status.complete, res.status);
+        try t.expectEqual(@as(usize, 0), res.products.items.len);
+    }
+
+    // Reversed face order variant of to.ifc: must stay conservatively unresolved, never false changed.
+    {
+        const to_rev = try buildSurface(a, .{ .x2 = "1.000008", .x3 = "1.000003", .x4 = "1.000006", .z915 = "3.000001", .faces = "#59,#54,#49,#44" });
+        defer a.free(to_rev);
+        const res = try MultiItemTest.comparePair(a, from_src, to_rev, .{});
+        defer res.destroy();
+        try t.expectEqual(@as(usize, 1), res.products.items.len);
+        try t.expectEqual(types.ProductStatus.unresolved, res.products.items[0].status);
+        try t.expect(res.products.items[0].reasons.contains(.topology_unresolved));
+    }
+
+    // 2. Depth exhaustion on redirected shared vertex (from.ifc vs redirected.ifc):
+    //    depth=8 must report partial/unresolved (never silently unchanged), while
+    //    depth=9 and default depth=192 report complete/changed.
+    {
+        const redirected = try buildSurface(a, .{ .z915 = "3.000001", .items = "#910,#901", .redirect_v31 = true });
+        defer a.free(redirected);
+
+        const at_8 = try MultiItemTest.comparePair(a, from_src, redirected, .{ .limits = .{ .depth = 8 } });
+        defer at_8.destroy();
+        try t.expectEqual(MultiItemTest.result_mod.Status.partial, at_8.status);
+        try t.expectEqual(@as(usize, 1), at_8.products.items.len);
+        try t.expectEqual(types.ProductStatus.unresolved, at_8.products.items[0].status);
+        try t.expect(at_8.products.items[0].reasons.contains(.over_budget));
+
+        for ([_]u32{ 9, 192 }) |depth| {
+            const res = try MultiItemTest.comparePair(a, from_src, redirected, .{ .limits = .{ .depth = depth } });
+            defer res.destroy();
+            try t.expectEqual(MultiItemTest.result_mod.Status.complete, res.status);
+            try t.expectEqual(@as(usize, 1), res.products.items.len);
+            try t.expectEqual(types.ProductStatus.changed, res.products.items[0].status);
+            try t.expectEqual(@as(u32, 1), res.products.items[0].counts[@backingInt(types.Category.representation)]);
+        }
+    }
+}
+
+test "compare (#143 round-2 review): large-set classification (n > 64) is independent of source order" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    for ([_]usize{ 65, 70 }) |n| {
+        const from_buf = try a.alloc([16]u8, n);
+        defer a.free(from_buf);
+        const to_buf = try a.alloc([16]u8, n);
+        defer a.free(to_buf);
+        const from_slices = try a.alloc([]const u8, n);
+        defer a.free(from_slices);
+        const to_slices = try a.alloc([]const u8, n);
+        defer a.free(to_slices);
+
+        // Both orderings of the two changed members (#20/#21 vs #21/#20):
+        // one within tolerance (1 -> 1.000001) and one genuinely changed (2 -> 299).
+        for ([_]bool{ false, true }) |swapped| {
+            for (0..n) |idx| {
+                from_slices[idx] = try std.fmt.bufPrint(&from_buf[idx], "{d}.000000", .{idx + 1});
+                to_slices[idx] = try std.fmt.bufPrint(&to_buf[idx], "{d}.000000", .{idx + 1});
+            }
+            if (!swapped) {
+                to_slices[0] = "1.000001";
+                to_slices[1] = "299.000000";
+            } else {
+                from_slices[0] = "2.000000";
+                from_slices[1] = "1.000000";
+                to_slices[0] = "299.000000";
+                to_slices[1] = "1.000001";
+            }
+            const left = try MultiItemTest.buildBoxes(a, from_slices, null);
+            defer a.free(left);
+            const right = try MultiItemTest.buildBoxes(a, to_slices, null);
+            defer a.free(right);
+            const res = try MultiItemTest.comparePair(a, left, right, .{});
+            defer res.destroy();
+            try t.expectEqual(MultiItemTest.result_mod.Status.complete, res.status);
+            try t.expectEqual(@as(usize, 1), res.products.items.len);
+            try t.expectEqual(types.ProductStatus.changed, res.products.items[0].status);
+            try t.expectEqual(@as(u32, 1), res.products.items[0].counts[@backingInt(types.Category.representation)]);
+        }
+
+        // Also test n > 64 with zero cancelled items: first two swapped within
+        // tolerance and index 2 changed to 299 -> still proved changed.
+        for (0..n) |idx| {
+            from_slices[idx] = try std.fmt.bufPrint(&from_buf[idx], "{d}.000000", .{idx + 1});
+            to_slices[idx] = try std.fmt.bufPrint(&to_buf[idx], "{d}.000001", .{idx + 1});
+        }
+        to_slices[0] = "2.000001";
+        to_slices[1] = "1.000001";
+        to_slices[2] = "299.000000";
+        const left = try MultiItemTest.buildBoxes(a, from_slices, null);
+        defer a.free(left);
+        const right = try MultiItemTest.buildBoxes(a, to_slices, null);
+        defer a.free(right);
+        const res = try MultiItemTest.comparePair(a, left, right, .{});
+        defer res.destroy();
+        try t.expectEqual(MultiItemTest.result_mod.Status.complete, res.status);
+        try t.expectEqual(@as(usize, 1), res.products.items.len);
+        try t.expectEqual(types.ProductStatus.changed, res.products.items[0].status);
+        try t.expectEqual(@as(u32, 1), res.products.items[0].counts[@backingInt(types.Category.representation)]);
     }
 }
