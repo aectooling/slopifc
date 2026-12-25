@@ -30,9 +30,9 @@ END-ISO-10303-21;
 """
 
 
-@pytest.mark.parametrize("schema", ["IFC4", "IFC4X3_ADD2", "IFC4X3", "IFC4X2", "IFC4X1", "IFC2X2"])
-def test_issue_157_project_building_space_attributes_on_unknown_schemas(schema):
-    """Exact reproduction from #157: project, building, and space attributes match IFC4."""
+@pytest.mark.parametrize("schema", ["IFC4", "IFC4X3_ADD2", "IFC4X3", "IFC4X2", "IFC4X1"])
+def test_issue_157_project_building_space_attributes_on_ifc4_family_schemas(schema):
+    """Exact reproduction from #157 on IFC4-family releases (known and unknown)."""
     with slopifc.open_bytes((_ISSUE_157_HEAD % schema + _ISSUE_157_DATA).encode()) as file:
         project = file.by_id(1)
         building = file.by_id(2)
@@ -67,10 +67,94 @@ def test_issue_157_project_building_space_attributes_on_unknown_schemas(schema):
         assert space.PredefinedType == "INTERNAL"
         assert space.ElevationWithFlooring == 0.15
         with pytest.raises(AttributeError):
+            _ = space.InteriorOrExteriorSpace
+        with pytest.raises(AttributeError):
             _ = space.Elevation
 
 
-_ALL_13_FALLBACK_TYPES = [
+@pytest.mark.parametrize("schema", ["IFC2X3", "IFC2X2", "IFC2X2_FINAL"])
+def test_issue_157_project_building_space_attributes_on_ifc2x_family_schemas(schema):
+    """IFC2X2 / IFC2X2_FINAL preserve IFC2X space InteriorOrExteriorSpace and ElevationWithFlooring."""
+    with slopifc.open_bytes((_ISSUE_157_HEAD % schema + _ISSUE_157_DATA).encode()) as file:
+        project = file.by_id(1)
+        building = file.by_id(2)
+        space = file.by_id(3)
+
+        assert project.ObjectType == "the object type"
+        assert project.LongName == "the long name"
+        assert project.Phase == "the phase"
+        assert project.UnitsInContext == file.by_id(9)
+
+        assert building.ElevationOfRefHeight == 11.5
+        assert building.ElevationOfTerrain == 12.3
+        assert building.BuildingAddress is None
+        with pytest.raises(AttributeError):
+            _ = building.Elevation
+
+        assert space.CompositionType == "ELEMENT"
+        assert space.InteriorOrExteriorSpace == "INTERNAL"
+        assert space.ElevationWithFlooring == 0.15
+        with pytest.raises(AttributeError):
+            _ = space.PredefinedType
+        with pytest.raises(AttributeError):
+            _ = space.Elevation
+
+
+def test_issue_157_custom_unknown_schema_only_exposes_unambiguous_attributes():
+    """Completely unknown schemas expose unambiguous names and fall back to _N for schema-dependent slots."""
+    data = (
+        _ISSUE_157_HEAD % "CUSTOM_SCHEMA"
+        + _ISSUE_157_DATA.replace(
+            "ENDSEC;",
+            "#4=IFCWALL('0000000000000000000004',$,'W',$,$,$,$,'T1',.STANDARD.);\n"
+            "#5=IFCDOOR('0000000000000000000005',$,'D',$,$,$,$,'T2',2.1,0.9,.DOOR.,.SINGLE_SWING_LEFT.,$);\n"
+            "ENDSEC;",
+            1,
+        )
+    ).encode()
+    with slopifc.open_bytes(data) as file:
+        project = file.by_id(1)
+        building = file.by_id(2)
+        space = file.by_id(3)
+        wall = file.by_id(4)
+        door = file.by_id(5)
+
+        # Unambiguous across IFC2X and IFC4.
+        assert project.ObjectType == "the object type"
+        assert project.LongName == "the long name"
+        assert project.Phase == "the phase"
+        assert project.UnitsInContext == file.by_id(9)
+
+        assert building.ElevationOfRefHeight == 11.5
+        assert building.ElevationOfTerrain == 12.3
+        assert building.BuildingAddress is None
+
+        # IFCSPACE slot 9 differs between IFC2X and IFC4 -> positional _9; slot 10 agrees -> ElevationWithFlooring.
+        assert space.LongName == "the long name"
+        assert space.ElevationWithFlooring == 0.15
+        assert space[9] == "INTERNAL"
+        assert space.get_info(include_identifier=False)["_9"] == "INTERNAL"
+        with pytest.raises(AttributeError):
+            _ = space.InteriorOrExteriorSpace
+        with pytest.raises(AttributeError):
+            _ = space.PredefinedType
+
+        # Trailing IFC4-only slots fall back to _N on unknown schemas.
+        assert wall.Tag == "T1"
+        assert wall.get_info(include_identifier=False)["_8"] == "STANDARD"
+        with pytest.raises(AttributeError):
+            _ = wall.PredefinedType
+
+        assert door.OverallHeight == 2.1
+        assert door.OverallWidth == 0.9
+        door_info = door.get_info(include_identifier=False)
+        assert door_info["_10"] == "DOOR"
+        assert door_info["_11"] == "SINGLE_SWING_LEFT"
+        with pytest.raises(AttributeError):
+            _ = door.PredefinedType
+
+
+_ALL_13_IFC4_FALLBACK_TYPES = [
     ("IFCWALL", [
         "GlobalId", "OwnerHistory", "Name", "Description",
         "ObjectType", "ObjectPlacement", "Representation", "Tag",
@@ -140,12 +224,76 @@ _ALL_13_FALLBACK_TYPES = [
     ]),
 ]
 
+_ALL_13_IFC2X_FALLBACK_TYPES = [
+    ("IFCWALL", [
+        "GlobalId", "OwnerHistory", "Name", "Description",
+        "ObjectType", "ObjectPlacement", "Representation", "Tag",
+    ]),
+    ("IFCWALLSTANDARDCASE", [
+        "GlobalId", "OwnerHistory", "Name", "Description",
+        "ObjectType", "ObjectPlacement", "Representation", "Tag",
+    ]),
+    ("IFCCURTAINWALL", [
+        "GlobalId", "OwnerHistory", "Name", "Description",
+        "ObjectType", "ObjectPlacement", "Representation", "Tag",
+    ]),
+    ("IFCSLAB", [
+        "GlobalId", "OwnerHistory", "Name", "Description",
+        "ObjectType", "ObjectPlacement", "Representation", "Tag",
+        "PredefinedType",
+    ]),
+    ("IFCDOOR", [
+        "GlobalId", "OwnerHistory", "Name", "Description",
+        "ObjectType", "ObjectPlacement", "Representation", "Tag",
+        "OverallHeight", "OverallWidth",
+    ]),
+    ("IFCWINDOW", [
+        "GlobalId", "OwnerHistory", "Name", "Description",
+        "ObjectType", "ObjectPlacement", "Representation", "Tag",
+        "OverallHeight", "OverallWidth",
+    ]),
+    ("IFCSPACE", [
+        "GlobalId", "OwnerHistory", "Name", "Description",
+        "ObjectType", "ObjectPlacement", "Representation", "LongName",
+        "CompositionType", "InteriorOrExteriorSpace", "ElevationWithFlooring",
+    ]),
+    ("IFCPROJECT", [
+        "GlobalId", "OwnerHistory", "Name", "Description",
+        "ObjectType", "LongName", "Phase", "RepresentationContexts",
+        "UnitsInContext",
+    ]),
+    ("IFCSITE", [
+        "GlobalId", "OwnerHistory", "Name", "Description",
+        "ObjectType", "ObjectPlacement", "Representation", "LongName",
+        "CompositionType", "RefLatitude", "RefLongitude", "RefElevation",
+        "LandTitleNumber", "SiteAddress",
+    ]),
+    ("IFCBUILDING", [
+        "GlobalId", "OwnerHistory", "Name", "Description",
+        "ObjectType", "ObjectPlacement", "Representation", "LongName",
+        "CompositionType", "ElevationOfRefHeight", "ElevationOfTerrain",
+        "BuildingAddress",
+    ]),
+    ("IFCBUILDINGSTOREY", [
+        "GlobalId", "OwnerHistory", "Name", "Description",
+        "ObjectType", "ObjectPlacement", "Representation", "LongName",
+        "CompositionType", "Elevation",
+    ]),
+    ("IFCRELCONTAINEDINSPATIALSTRUCTURE", [
+        "GlobalId", "OwnerHistory", "Name", "Description",
+        "RelatedElements", "RelatingStructure",
+    ]),
+    ("IFCRELAGGREGATES", [
+        "GlobalId", "OwnerHistory", "Name", "Description",
+        "RelatingObject", "RelatedObjects",
+    ]),
+]
 
-@pytest.mark.parametrize("unknown_schema", ["IFC4X3", "IFC4X2", "IFC4X1", "IFC2X2"])
-@pytest.mark.parametrize("type_name,expected_attrs", _ALL_13_FALLBACK_TYPES)
-def test_all_13_fallback_types_match_ifc4_and_ifc4x3_add2(unknown_schema, type_name, expected_attrs):
-    """Every attribute of all 13 fallback types matches official IFC4 and IFC4X3_ADD2 schemas."""
-    # Give each attribute position a distinct string sentinel so any off-by-one is caught immediately.
+
+@pytest.mark.parametrize("unknown_schema", ["IFC4X3", "IFC4X2", "IFC4X1"])
+@pytest.mark.parametrize("type_name,expected_attrs", _ALL_13_IFC4_FALLBACK_TYPES)
+def test_all_13_ifc4_fallback_types_match_ifc4_and_ifc4x3_add2(unknown_schema, type_name, expected_attrs):
+    """Every attribute of all 13 fallback types on IFC4-family releases matches IFC4 and IFC4X3_ADD2."""
     args = ",".join(f"'slot_{i}'" for i in range(len(expected_attrs)))
     body = f"#1={type_name}({args});\nENDSEC;\nEND-ISO-10303-21;\n"
 
@@ -170,6 +318,35 @@ def test_all_13_fallback_types_match_ifc4_and_ifc4x3_add2(unknown_schema, type_n
             expected_val = f"slot_{idx}"
             assert getattr(e_unk, attr_name) == expected_val
             assert e_unk[idx] == expected_val
+
+
+@pytest.mark.parametrize("unknown_schema", ["IFC2X2", "IFC2X2_FINAL"])
+@pytest.mark.parametrize("type_name,expected_attrs", _ALL_13_IFC2X_FALLBACK_TYPES)
+def test_all_13_ifc2x_fallback_types_match_ifc2x3(unknown_schema, type_name, expected_attrs):
+    """Every attribute of all 13 fallback types on IFC2X-family releases matches IFC2X3, with surplus slots as _N."""
+    # Add one surplus slot to verify IFC4-only trailing attributes do not leak onto IFC2X2 records.
+    args = ",".join(f"'slot_{i}'" for i in range(len(expected_attrs) + 1))
+    body = f"#1={type_name}({args});\nENDSEC;\nEND-ISO-10303-21;\n"
+
+    with (
+        slopifc.open_bytes((_ISSUE_157_HEAD % "IFC2X3" + body).encode()) as ifc2x3,
+        slopifc.open_bytes((_ISSUE_157_HEAD % unknown_schema + body).encode()) as unknown,
+    ):
+        e_2x3 = ifc2x3.by_id(1)
+        e_unk = unknown.by_id(1)
+
+        info_2x3 = e_2x3.get_info(include_identifier=False)
+        info_unk = e_unk.get_info(include_identifier=False)
+
+        expected_keys = expected_attrs + [f"_{len(expected_attrs)}"]
+        assert list(info_2x3.keys()) == expected_keys
+        assert info_unk == info_2x3
+
+        for idx, attr_name in enumerate(expected_attrs):
+            expected_val = f"slot_{idx}"
+            assert getattr(e_unk, attr_name) == expected_val
+            assert e_unk[idx] == expected_val
+        assert info_unk[f"_{len(expected_attrs)}"] == f"slot_{len(expected_attrs)}"
 
 
 def test_unknown_schema_short_surplus_and_non_fallback_records():
@@ -239,6 +416,8 @@ def test_typed_value_normalization_case_insensitivity_and_hash_invariants():
         TypedValue("IfcLengthMeasure", (5.0,)),
         TypedValue("ifclengthmeasure", 5),
         TypedValue("ifclengthmeasure", (5,)),
+        TypedValue("IfcLengthMeasure", Real32(5.0)),
+        TypedValue("IFCLENGTHMEASURE", (Real32(5.0),)),
     ]
     for left in variants:
         assert isinstance(left.values, tuple)
@@ -263,15 +442,22 @@ def test_typed_value_normalization_case_insensitivity_and_hash_invariants():
     assert label_scalar == label_tuple
     assert hash(label_scalar) == hash(label_tuple)
 
-    # Lists are single aggregate values, wrapped as a 1-tuple.
+    # Lists and nested tuples compare equal structurally as single aggregate arguments; lists stay unhashable.
     list_scalar = TypedValue("IfcLineIndex", [1, 2])
     list_tuple = TypedValue("IFCLINEINDEX", ([1, 2],))
+    tuple_arg = TypedValue("IFCLINEINDEX", ((1, 2),))
     assert list_scalar.values == ([1, 2],)
-    assert list_scalar == list_tuple
+    assert list_scalar == list_tuple == tuple_arg
+    assert tuple_arg == list_scalar
+    assert isinstance(hash(tuple_arg), int)
     with pytest.raises(TypeError):
         hash(list_scalar)
     with pytest.raises(TypeError):
         hash(list_tuple)
+
+    # Nested list-vs-tuple aggregates also compare equal, while multi-arg (1, 2) stays distinct from 1-arg [1, 2].
+    assert TypedValue("IfcTest", [[[1, 2], [3, 4]]]) == TypedValue("IFCTEST", ((((1, 2), (3, 4)),),))
+    assert TypedValue("IFCLINEINDEX", [1, 2]) != TypedValue("IFCLINEINDEX", (1, 2))
 
     # Empty and multi-element tuples remain unchanged.
     empty = TypedValue("IFCREAL", ())
@@ -281,6 +467,24 @@ def test_typed_value_normalization_case_insensitivity_and_hash_invariants():
     assert pair.values == (1.0, 2.0)
     assert empty != single != pair != empty
     assert len({empty, single, pair}) == 3
+
+    # Logical wrappers match their read-back Python values (True, False, "UNKNOWN") and hashes.
+    for logical, read_back in (
+        (Logical(True), True),
+        (Logical(False), False),
+        (Logical.UNKNOWN, "UNKNOWN"),
+    ):
+        a = TypedValue("IfcLogical", logical)
+        b = TypedValue("IFCLOGICAL", (read_back,))
+        assert a == b and b == a
+        assert hash(a) == hash(b)
+
+    # Booleans and integers/reals remain distinct inside TypedValue.
+    assert TypedValue("IfcInteger", 1) != TypedValue("IfcInteger", True)
+    assert TypedValue("IfcInteger", 0) != TypedValue("IfcInteger", False)
+    assert TypedValue("IfcLengthMeasure", 1.0) != TypedValue("IfcLengthMeasure", True)
+    assert TypedValue("IfcLogical", Logical(True)) != TypedValue("IfcLogical", 1)
+    assert TypedValue("IfcBoolean", True) != TypedValue("IfcBoolean", 1)
 
     # Nested TypedValue and BinaryValue equality & hashing.
     nested_a = TypedValue("IfcOuter", TypedValue("IfcLabel", "inner"))
@@ -312,14 +516,20 @@ def test_typed_value_normalization_case_insensitivity_and_hash_invariants():
 
 
 def test_typed_value_round_trips_across_ifc_types():
-    """Mixed-case scalar, int-for-real, string, boolean, binary, and aggregate TypedValues round-trip equal."""
+    """Mixed-case scalar, int-for-real, Real32, Logical, string, boolean, binary, and aggregate TypedValues round-trip equal."""
     written = [
         ("Len", TypedValue("IfcLengthMeasure", 2.5)),
         ("LenInt", TypedValue("IfcLengthMeasure", 5)),
+        ("LenF32", TypedValue("IfcLengthMeasure", Real32(5.0))),
+        ("LenF32Frac", TypedValue("IfcLengthMeasure", Real32(0.1))),
         ("Label", TypedValue("IfcLabel", "Hello")),
         ("Flag", TypedValue("IfcBoolean", True)),
+        ("LogTrue", TypedValue("IfcLogical", Logical(True))),
+        ("LogFalse", TypedValue("IfcLogical", Logical(False))),
+        ("LogUnk", TypedValue("IfcLogical", Logical.UNKNOWN)),
         ("Bin", TypedValue("IfcBinary", BinaryValue(b"\xa0", 4))),
-        ("Angle", TypedValue("IfcCompoundPlaneAngleMeasure", [30, 15, 0])),
+        ("AngleList", TypedValue("IfcCompoundPlaneAngleMeasure", [30, 15, 0])),
+        ("AngleTuple", TypedValue("IfcCompoundPlaneAngleMeasure", ((1, 2, 3),))),
     ]
     with slopifc.create("IFC4") as model:
         ids = []
@@ -333,7 +543,7 @@ def test_typed_value_round_trips_across_ifc_types():
             assert original == attr_val
             assert table_val == original
             assert original == table_val
-            if not isinstance(original.values[0], list):
+            if not isinstance(attr_val.values[0], list):
                 assert hash(attr_val) == hash(original) == hash(table_val)
         saved = model.save_buffered().bytes
 
@@ -342,7 +552,8 @@ def test_typed_value_round_trips_across_ifc_types():
         for eid, (_, original), table_val in zip(ids, written, table_vals):
             attr_val = reopened.by_id(eid).NominalValue
             assert attr_val == original == table_val
-            if not isinstance(original.values[0], list):
+            assert original == attr_val
+            if not isinstance(attr_val.values[0], list):
                 assert hash(attr_val) == hash(original) == hash(table_val)
 
 
@@ -378,6 +589,15 @@ def test_enumeration_ref_real32_logical_equality_and_hash_invariants():
         assert r_np == r1
         assert hash(r_np) == hash(r1)
         assert encode_value(r_np) == encode_value(r1)
+
+        # NumPy scalars inside TypedValue preserve bool/numeric separation and hash consistency.
+        assert TypedValue("IfcBoolean", np_mod.bool_(True)) == TypedValue("IFCBOOLEAN", True)
+        assert hash(TypedValue("IfcBoolean", np_mod.bool_(True))) == hash(TypedValue("IFCBOOLEAN", True))
+        assert TypedValue("IfcBoolean", np_mod.bool_(True)) != TypedValue("IfcBoolean", 1)
+        assert TypedValue("IfcLengthMeasure", np_mod.float32(5.0)) == TypedValue("IFCLENGTHMEASURE", 5.0)
+        assert hash(TypedValue("IfcLengthMeasure", np_mod.float32(5.0))) == hash(TypedValue("IFCLENGTHMEASURE", 5.0))
+        assert TypedValue("IfcInteger", np_mod.int64(7)) == TypedValue("IFCINTEGER", 7)
+        assert hash(TypedValue("IfcInteger", np_mod.int64(7))) == hash(TypedValue("IFCINTEGER", 7))
 
     with slopifc.create("IFC4") as model:
         with model.transaction() as tx:

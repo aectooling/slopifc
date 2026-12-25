@@ -19,7 +19,7 @@ const NativeFile = native_file.NativeFile;
 const IfcFile = @import("parser/ifc_file.zig").IfcFile;
 const parse_error = @import("parser/error.zig");
 const record_store = @import("parser/record_store.zig");
-const fallbackAttrName = @import("schema/attribute_names.zig").attrName;
+const fallbackAttrNameForSchema = @import("schema/attribute_names.zig").attrNameForSchema;
 const Schema = @import("schema/metadata.zig").Schema;
 
 const c_allocator = std.heap.c_allocator;
@@ -379,10 +379,10 @@ fn entityAttrNameWithAllocator(allocator: std.mem.Allocator, file: ?*NativeFile,
     const index = std.math.cast(u16, idx) orelse return cDup(allocator, "");
     if (index >= f.attributeCount(row) catch 0) return cDup(allocator, "");
     var scratch: [24]u8 = undefined;
-    // The fallback table has IFC4 names. It is for schemas without tables, not for
+    // The fallback table is for schemas without generated tables, not for
     // surplus arguments of a type this schema knows.
     const name = attributeName(f, row, index) orelse if (f.schemaType(row) == null)
-        fallbackAttrName(f.typeName(row), index, &scratch)
+        fallbackAttrNameForSchema(f.store.schema(), f.typeName(row), index, &scratch)
     else
         std.fmt.bufPrint(&scratch, "_{d}", .{index}) catch unreachable;
     return cDup(allocator, name);
@@ -913,6 +913,33 @@ test "c_abi: surplus arguments are named by position, not after another schema" 
         const name = entityAttrNameWithAllocator(std.testing.allocator, file, 1, expected[0]).?;
         defer std.testing.allocator.free(std.mem.span(name));
         try std.testing.expectEqualStrings(expected[1], std.mem.span(name));
+    }
+}
+
+test "c_abi: unknown-schema fallback attribute names respect schema family" {
+    const doc = @import("testing/step_fixture.zig").document;
+    const entities = .{
+        "#1=IFCSPACE('s',$,'Room',$,$,$,$,$,.ELEMENT.,.INTERNAL.,0.15);",
+        "#2=IFCWALL('w',$,'Wall',$,$,$,$,'T1',.STANDARD.);",
+    };
+    const cases = .{
+        .{ "IFC2X2", 1, 9, "InteriorOrExteriorSpace" },
+        .{ "IFC2X2", 1, 10, "ElevationWithFlooring" },
+        .{ "IFC2X2", 2, 8, "_8" },
+        .{ "IFC2X2_FINAL", 1, 9, "InteriorOrExteriorSpace" },
+        .{ "IFC4X3", 1, 9, "PredefinedType" },
+        .{ "IFC4X3", 1, 10, "ElevationWithFlooring" },
+        .{ "IFC4X3", 2, 8, "PredefinedType" },
+        .{ "CUSTOM_SCHEMA", 1, 9, "_9" },
+        .{ "CUSTOM_SCHEMA", 1, 10, "ElevationWithFlooring" },
+        .{ "CUSTOM_SCHEMA", 2, 8, "_8" },
+    };
+    inline for (cases) |c| {
+        const file = try NativeFile.openBytes(std.testing.allocator, doc(c[0], &entities));
+        defer file.close();
+        const name = entityAttrNameWithAllocator(std.testing.allocator, file, c[1], c[2]).?;
+        defer std.testing.allocator.free(std.mem.span(name));
+        try std.testing.expectEqualStrings(c[3], std.mem.span(name));
     }
 }
 

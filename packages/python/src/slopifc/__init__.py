@@ -14,7 +14,7 @@ import platform
 import stat
 from array import array
 from dataclasses import dataclass
-from numbers import Integral
+from numbers import Integral, Real
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Iterator, List, Mapping, Optional, Union
 
@@ -299,6 +299,54 @@ _BINARY = 9
 _LOGICAL = {"T": True, "F": False, "U": "UNKNOWN"}
 
 
+_TYPED_TAG_BOOL = 0
+_TYPED_TAG_NUM = 1
+_TYPED_TAG_SEQ = 2
+_TYPED_TAG_OTHER = 3
+
+
+def _typed_value_key(value, *, for_hash: bool):
+    """Canonical comparison/hash key for an item inside ``TypedValue.values``.
+
+    Separates booleans from integers/reals, aligns ``Real32`` and ``Logical``
+    wrappers with their read-back Python values, and compares ``list`` and
+    ``tuple`` aggregates structurally while keeping lists unhashable.
+    """
+    t = type(value)
+    if t is bool:
+        return (_TYPED_TAG_BOOL, value)
+    if t is int or t is float:
+        return (_TYPED_TAG_NUM, value)
+    if t is str or value is None:
+        return (_TYPED_TAG_OTHER, value)
+    if t is tuple:
+        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=for_hash) for item in value))
+    if t is list:
+        if for_hash:
+            raise TypeError("unhashable type: 'list'")
+        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=False) for item in value))
+    if isinstance(value, Logical):
+        if value.value == "unknown":
+            return (_TYPED_TAG_OTHER, "UNKNOWN")
+        return (_TYPED_TAG_BOOL, value.value)
+    if isinstance(value, Real32):
+        raw = value.value
+        return (_TYPED_TAG_NUM, float(raw) if isinstance(raw, bool) else raw)
+    if _NUMPY is not None and isinstance(value, _NUMPY.bool_):
+        return (_TYPED_TAG_BOOL, bool(value))
+    if isinstance(value, bool):
+        return (_TYPED_TAG_BOOL, bool(value))
+    if isinstance(value, (Integral, Real)):
+        return (_TYPED_TAG_NUM, value)
+    if isinstance(value, tuple):
+        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=for_hash) for item in value))
+    if isinstance(value, list):
+        if for_hash:
+            raise TypeError("unhashable type: 'list'")
+        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=False) for item in value))
+    return (_TYPED_TAG_OTHER, value)
+
+
 @dataclass(frozen=True, eq=False)
 class TypedValue:
     """An EXPRESS typed wrapper such as ``IFCLENGTHMEASURE(2.5)``."""
@@ -315,11 +363,17 @@ class TypedValue:
             return NotImplemented
         left = self.type_name.upper() if isinstance(self.type_name, str) else self.type_name
         right = other.type_name.upper() if isinstance(other.type_name, str) else other.type_name
-        return left == right and self.values == other.values
+        if left != right or len(self.values) != len(other.values):
+            return False
+        return (
+            tuple(_typed_value_key(item, for_hash=False) for item in self.values)
+            == tuple(_typed_value_key(item, for_hash=False) for item in other.values)
+        )
 
     def __hash__(self) -> int:
         name = self.type_name.upper() if isinstance(self.type_name, str) else self.type_name
-        return hash(("TypedValue", name, self.values))
+        key = tuple(_typed_value_key(item, for_hash=True) for item in self.values)
+        return hash(("TypedValue", name, key))
 
 
 @dataclass(frozen=True)
