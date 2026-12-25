@@ -527,7 +527,7 @@ pub fn checkExtrudeHoleSeparation(alloc: std.mem.Allocator, outer: []const taxon
             n: taxonomy_mod.Vec3,
             cmp: *usize,
         ) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!void {
-            if (ring_a.len * ring_b.len <= 256) {
+            if ((ring_a.len *| ring_b.len) <= 256) {
                 for (ring_a, 0..) |a0, ai| {
                     const a1 = ring_a[(ai + 1) % ring_a.len];
                     for (ring_b, 0..) |b0, bi| {

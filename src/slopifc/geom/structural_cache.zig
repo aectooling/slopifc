@@ -418,14 +418,24 @@ pub fn tryExtractExtruded(file: *const IfcFile, solid: EntityInstance, key_buf: 
 fn extractExtrudedImpl(file: *const IfcFile, solid: EntityInstance, key_buf: []u8) error{Invalid}!ExtractedExtruded {
     if (!solid.isType("IFCEXTRUDEDAREASOLID") or solid.args.len != 4) return error.Invalid;
 
-    // 1. Factor out rigid 3D Position (arg 1).
+    // 1. Factor out rigid 3D Position (arg 1), requiring exact agreement between
+    // strict placement validation and ordinary `placement3Basis` semantics so
+    // near-zero Axis/RefDirection vectors (e.g. 1e-13 or 1e-11) fall through to
+    // ordinary extrusion instead of rotating the cached geometry differently.
     var position = mapping.Mat4.identity();
     const pos_val = solid.valueAt(1) orelse return error.Invalid;
     if (pos_val != .omitted) {
         const pos_id = pos_val.asRef() orelse return error.Invalid;
         const pos_ent = file.byId(pos_id) orelse return error.Invalid;
         if (!pos_ent.isType("IFCAXIS2PLACEMENT3D")) return error.Invalid;
-        position = mapping.strictAxisPlacementTransform(file, pos_id) orelse return error.Invalid;
+        const strict_pos = mapping.strictAxisPlacementTransform(file, pos_id) orelse return error.Invalid;
+        const ordinary_basis = mapping.placement3Basis(file, pos_ent) orelse return error.Invalid;
+        const ordinary_pos = mapping.Mat4.fromBasis(ordinary_basis);
+        for (strict_pos.m, ordinary_pos.m) |s_val, o_val| {
+            if (!std.math.isFinite(s_val) or !std.math.isFinite(o_val) or @abs(s_val - o_val) > 1e-12)
+                return error.Invalid;
+        }
+        position = ordinary_pos;
         if (!position.isRigid()) return error.Invalid;
     }
 
@@ -945,4 +955,78 @@ test "structural instancing: near-zero 2D RefDirection (0, 1e-11) does not alias
     try std.testing.expect(r0 != r1);
     try std.testing.expectEqualSlices(f32, s_off.geometry_bounds, s_on.geometry_bounds);
     try std.testing.expectEqualSlices(f32, s_off.instance_matrices, s_on.instance_matrices);
+}
+
+test "structural instancing: near-zero 3D Position RefDirection (1e-13 strict, 1e-11 best-effort) matches non-instanced geometry" {
+    const a = std.testing.allocator;
+    const native = @import("../native_geometry.zig");
+    const prepared = @import("prepared_geometry.zig");
+    const flags = prepared.prepare_flag_scope_building |
+        prepared.prepare_flag_coordinate_to_origin |
+        prepared.prepare_flag_include_bounds |
+        prepared.prepare_flag_include_normals;
+
+    const Case = struct {
+        ref_dir: []const u8,
+        mode: diagnostics.Mode,
+    };
+    for ([_]Case{
+        .{ .ref_dir = "0.,1.E-13,0.", .mode = .strict },
+        .{ .ref_dir = "0.,1.E-11,0.", .mode = .best_effort },
+    }) |tc| {
+        const src = try std.fmt.allocPrint(a,
+            \\ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+            \\#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+            \\#2=IFCUNITASSIGNMENT((#1));
+            \\#3=IFCCARTESIANPOINT((0.,0.,0.));
+            \\#4=IFCDIRECTION((0.,0.,1.));
+            \\#5=IFCDIRECTION((1.,0.,0.));
+            \\#6=IFCAXIS2PLACEMENT3D(#3,#4,#5);
+            \\#7=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#6,$);
+            \\#8=IFCPROJECT('0000000000000000000001',$,'Test',$,$,$,$,(#7),#2);
+            \\#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,2.);
+            \\#11=IFCDIRECTION(({s}));
+            \\#12=IFCAXIS2PLACEMENT3D(#3,#4,#11);
+            \\#13=IFCEXTRUDEDAREASOLID(#10,#12,#4,3.);
+            \\#14=IFCSHAPEREPRESENTATION(#7,'Body','SweptSolid',(#13));
+            \\#15=IFCPRODUCTDEFINITIONSHAPE($,$,(#14));
+            \\#16=IFCLOCALPLACEMENT($,#6);
+            \\#17=IFCCOLUMN('col-3d-deg',$,'Col',$,$,#16,#15,$,$);
+            \\ENDSEC;END-ISO-10303-21;
+        , .{tc.ref_dir});
+        defer a.free(src);
+
+        var file = IfcFile.init(a, "refdir3d.ifc");
+        defer file.deinit();
+        try file.loadFromBytes(src);
+
+        var kbuf: [256]u8 = undefined;
+        try std.testing.expect(tryExtractExtruded(&file, file.byId(13).?, &kbuf) == null);
+
+        var rep_off: diagnostics.Report = .{ .mode = tc.mode };
+        var off = try native.prepare(a, &file, flags, .{
+            .report = &rep_off,
+            .execution = .{ .workers = 1, .instancing = false },
+        });
+        defer off.render_storage.deinit(a);
+
+        var rep_on: diagnostics.Report = .{ .mode = tc.mode };
+        var on = try native.prepare(a, &file, flags, .{
+            .report = &rep_on,
+            .execution = .{ .workers = 2, .instancing = true },
+        });
+        defer on.render_storage.deinit(a);
+
+        try std.testing.expectEqual(off.products.emitted, on.products.emitted);
+        try std.testing.expectEqual(@as(u32, 1), on.render.instance_count);
+        // Must remain 4x2 (not rotated 90 degrees to 2x4) and match non-instanced vertices & bounds.
+        const s_off = &off.render_storage;
+        const s_on = &on.render_storage;
+        try std.testing.expectEqualSlices(f32, s_off.geometry_bounds, s_on.geometry_bounds);
+        try std.testing.expectEqualSlices(f32, s_off.instance_matrices, s_on.instance_matrices);
+        try std.testing.expectEqualSlices(f32, s_off.model_bounds[0..], s_on.model_bounds[0..]);
+        // X extent = 4.0, Y extent = 2.0 (ordinary placement3Basis keeps X along +X).
+        try std.testing.expectApproxEqAbs(@as(f32, 4.0), s_on.model_bounds[3] - s_on.model_bounds[0], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 2.0), s_on.model_bounds[4] - s_on.model_bounds[1], 1e-4);
+    }
 }

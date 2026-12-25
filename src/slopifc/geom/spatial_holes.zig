@@ -117,7 +117,7 @@ pub const Bvh2D = struct {
 
     pub fn build(alloc: std.mem.Allocator, items: []Item) error{OutOfMemory}!Bvh2D {
         if (items.len == 0) return .{};
-        const max_nodes = items.len * 2;
+        const max_nodes = std.math.mul(usize, items.len, 2) catch return error.OutOfMemory;
         var nodes: std.ArrayListUnmanaged(Node) = try .initCapacity(alloc, max_nodes);
         errdefer nodes.deinit(alloc);
 
@@ -385,9 +385,13 @@ fn innerCircle(tol: f64, outer: []const Point, clockwise: bool) ?struct { center
     return if (std.math.isFinite(radius2) and radius2 > 0) .{ .center = center, .radius2 = radius2 } else null;
 }
 
+inline fn smallPairCount(a_len: usize, b_len: usize, comptime limit: usize) bool {
+    return (a_len *| b_len) <= limit;
+}
+
 /// Check if two loops share any intersecting/touching edges.
 fn loopsEdgesTouch(alloc: std.mem.Allocator, tol: f64, a: []const Point, b: []const Point) error{OutOfMemory}!bool {
-    if (a.len * b.len <= 1024) {
+    if (smallPairCount(a.len, b.len, 1024)) {
         for (a, 0..) |p0, ai| {
             const p1 = a[(ai + 1) % a.len];
             for (b, 0..) |q0, bi| {
@@ -1757,4 +1761,13 @@ test "spatial holes: 500 aligned holes in a single horizontal row stay O(H log H
     planar.cancellation = &token;
     defer planar.cancellation = null;
     try std.testing.expectError(error.OutOfMemory, triangulateSpatial(1e-10, a, pts.items, 4, &hole_lens));
+}
+
+test "spatial holes: smallPairCount threshold is overflow-safe on 32-bit usize" {
+    try std.testing.expect(smallPairCount(32, 32, 1024));
+    try std.testing.expect(!smallPairCount(33, 32, 1024));
+    // 65536 * 65536 == 2^32 would wrap/trap on wasm32 without saturating mul.
+    try std.testing.expect(!smallPairCount(65536, 65536, 1024));
+    try std.testing.expect(!smallPairCount(65536, 65536, 256));
+    try std.testing.expect(!smallPairCount(std.math.maxInt(u32), 2, 1024));
 }
