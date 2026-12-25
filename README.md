@@ -54,6 +54,15 @@ including nested clipping/CSG, revolves, hollow pipes and supported reference
 sweeps. Every result must pass the native mesh witness; conversion falls back
 to planar regions, then the retained mesh, with an aligned status and reason.
 
+Submodel `extract` transforms (CLI, native ABI, and WASM) retain spatial
+ancestry, georeferencing (`IfcMapConversion` / `IfcCoordinateOperation` and
+`TargetCRS`), attached ports, groups/systems/circuits/zones, documents,
+classifications, and connectivity/boundary/structural links whose required
+endpoints stay in the extract; dropped relationships attached to retained
+entities are reported in the plan's `omissions` list. See
+[`docs/cli.md#ifc-transforms`](./docs/cli.md#ifc-transforms) for the exact
+preserve/trim/omit contract.
+
 ## Quick start
 
 ```bash

@@ -234,6 +234,530 @@ pub fn subtract(a: A, budget: *Budget, solid: Solid, cutters: []const Solid) Err
     return result;
 }
 
+fn triMinAltitude(p0: V, p1: V, p2: V) f64 {
+    const e01 = vec.sub(p1, p0);
+    const e02 = vec.sub(p2, p0);
+    const e12 = vec.sub(p2, p1);
+    const area2 = vec.length(vec.cross(e01, e02));
+    const max_edge = greater(vec.length(e01), greater(vec.length(e02), vec.length(e12)));
+    return if (max_edge > 0) area2 / max_edge else 0;
+}
+
+/// Clips a closed, outward-oriented polyhedron directly against the plane
+/// `{ p : dot(p - origin, normal) <= 0 }`, keeping the material behind `normal`
+/// and capping the planar cross-section with outward normal `normal`.
+/// Returns `error.BooleanOperationFailed` when the cut requires the general
+/// planar arrangement (f32-rounded operands, sub-tolerance grazing edges, or
+/// non-manifold cap boundaries).
+pub fn clipHalfSpace(a: A, budget: *Budget, solid: Solid, origin: V, normal: V) Error!Solid {
+    if (solid.tris.len == 0) return .{ .verts = &.{}, .tris = &.{}, .noise = solid.noise };
+    if (solid.rounded != null) return error.BooleanOperationFailed;
+    for (origin) |x| if (!std.math.isFinite(x)) return error.BooleanOperationFailed;
+    for (normal) |x| if (!std.math.isFinite(x)) return error.BooleanOperationFailed;
+    const unit_normal = vec.normalize(normal) orelse return error.BooleanOperationFailed;
+
+    const tolerance = toleranceOf(budget, &.{&.{solid}});
+    var scratch_arena = std.heap.ArenaAllocator.init(budget.scratch);
+    defer scratch_arena.deinit();
+    const tmp = scratch_arena.allocator();
+
+    try budget.charge(solid.verts.len + solid.tris.len);
+
+    // Canonicalize exact duplicate vertices so opposite edges meet on one index.
+    const canon: ?[]u32 = if (solid.verts_are_welded) null else blk: {
+        var ids: std.AutoHashMapUnmanaged([3]u64, u32) = .empty;
+        try ids.ensureTotalCapacity(tmp, @intCast(solid.verts.len));
+        const map = try tmp.alloc(u32, solid.verts.len);
+        for (solid.verts, map, 0..) |p, *id, i| {
+            id.* = (try ids.getOrPutValue(tmp, @bitCast(V{ p[0] + 0.0, p[1] + 0.0, p[2] + 0.0 }), @intCast(i))).value_ptr.*;
+        }
+        break :blk map;
+    };
+
+    const dist = try tmp.alloc(f64, solid.verts.len);
+    const side = try tmp.alloc(i8, solid.verts.len);
+    var has_kept = false;
+    var has_clipped = false;
+    for (solid.verts, dist, side, 0..) |p, *d, *s, i| {
+        if (canon) |c| if (c[i] != i) {
+            d.* = dist[c[i]];
+            s.* = side[c[i]];
+            continue;
+        };
+        const height = vec.dot(vec.sub(p, origin), unit_normal);
+        const tol = tolerance.at(p);
+        d.* = height;
+        if (height < -tol) {
+            s.* = -1;
+            has_kept = true;
+        } else if (height > tol) {
+            s.* = 1;
+            has_clipped = true;
+        } else {
+            s.* = 0;
+        }
+    }
+    if (!has_clipped) return solid;
+    if (!has_kept) return .{ .verts = &.{}, .tris = &.{}, .noise = solid.noise };
+
+    const vert_map = try tmp.alloc(u32, solid.verts.len);
+    @memset(vert_map, none);
+    // Keep large growing buffers on `budget.scratch` so resizing releases old
+    // backing arrays against the 64 MiB item memory limit (e.g. 54 m spheres).
+    const scratch = budget.scratch;
+    var out_verts: std.ArrayList(V) = .empty;
+    defer out_verts.deinit(scratch);
+    var is_cut_vert: std.ArrayList(bool) = .empty;
+    defer is_cut_vert.deinit(scratch);
+    var vert_side: std.ArrayList(i8) = .empty;
+    defer vert_side.deinit(scratch);
+    var edge_cut: std.AutoHashMapUnmanaged([2]u32, u32) = .empty;
+    defer edge_cut.deinit(scratch);
+    var kept_tris: std.ArrayList(Tri) = .empty;
+    defer kept_tris.deinit(scratch);
+    var cap_edges: std.ArrayList(Edge) = .empty;
+    defer cap_edges.deinit(scratch);
+
+    const Helper = struct {
+        scratch: A,
+        src_verts: []const V,
+        dist: []const f64,
+        side: []const i8,
+        vert_map: []u32,
+        out_verts: *std.ArrayList(V),
+        is_cut_vert: *std.ArrayList(bool),
+        vert_side: *std.ArrayList(i8),
+        edge_cut: *std.AutoHashMapUnmanaged([2]u32, u32),
+
+        fn getVert(self: *@This(), idx: u32) Error!u32 {
+            const slot = &self.vert_map[idx];
+            if (slot.* != none) return slot.*;
+            const out_id: u32 = @intCast(self.out_verts.items.len);
+            try self.out_verts.append(self.scratch, self.src_verts[idx]);
+            try self.is_cut_vert.append(self.scratch, false);
+            try self.vert_side.append(self.scratch, self.side[idx]);
+            slot.* = out_id;
+            return out_id;
+        }
+
+        fn getCut(self: *@This(), u: u32, w: u32) Error!u32 {
+            const lo = @min(u, w);
+            const hi = @max(u, w);
+            const entry = try self.edge_cut.getOrPut(self.scratch, .{ lo, hi });
+            if (entry.found_existing) return entry.value_ptr.*;
+            const d_lo = self.dist[lo];
+            const d_hi = self.dist[hi];
+            const t = d_lo / (d_lo - d_hi);
+            const p_lo = self.src_verts[lo];
+            const p_hi = self.src_verts[hi];
+            const q = vec.add(p_lo, vec.scale(vec.sub(p_hi, p_lo), t));
+            const out_id: u32 = @intCast(self.out_verts.items.len);
+            try self.out_verts.append(self.scratch, q);
+            try self.is_cut_vert.append(self.scratch, true);
+            try self.vert_side.append(self.scratch, 0);
+            entry.value_ptr.* = out_id;
+            return out_id;
+        }
+    };
+
+    var helper: Helper = .{
+        .scratch = scratch,
+        .src_verts = solid.verts,
+        .dist = dist,
+        .side = side,
+        .vert_map = vert_map,
+        .out_verts = &out_verts,
+        .is_cut_vert = &is_cut_vert,
+        .vert_side = &vert_side,
+        .edge_cut = &edge_cut,
+    };
+
+    for (solid.tris) |raw| {
+        const c = if (canon) |map| Tri{ map[raw[0]], map[raw[1]], map[raw[2]] } else raw;
+        if (c[0] == c[1] or c[1] == c[2] or c[2] == c[0]) continue;
+        const s = [3]i8{ side[c[0]], side[c[1]], side[c[2]] };
+        const neg: u8 = @as(u8, @intFromBool(s[0] < 0)) + @intFromBool(s[1] < 0) + @intFromBool(s[2] < 0);
+        const pos: u8 = @as(u8, @intFromBool(s[0] > 0)) + @intFromBool(s[1] > 0) + @intFromBool(s[2] > 0);
+        if (neg == 0) continue;
+        if (pos == 0) {
+            const v0 = try helper.getVert(c[0]);
+            const v1 = try helper.getVert(c[1]);
+            const v2 = try helper.getVert(c[2]);
+            try kept_tris.append(scratch, .{ v0, v1, v2 });
+            const vs = [3]u32{ v0, v1, v2 };
+            for (0..3) |k| {
+                const next_k = (k + 1) % 3;
+                if (s[k] == 0 and s[next_k] == 0) {
+                    try cap_edges.append(scratch, .{ .face = 0, .from = vs[next_k], .to = vs[k] });
+                }
+            }
+            continue;
+        }
+        // Straddling triangle: rotate cyclically to preserve orientation.
+        const rot: usize = if (neg == 1 and pos == 2)
+            (if (s[0] < 0) 0 else if (s[1] < 0) 1 else 2)
+        else if (neg == 2 and pos == 1)
+            (if (s[2] > 0) 0 else if (s[0] > 0) 1 else 2)
+        else
+            (if (s[0] < 0) 0 else if (s[1] < 0) 1 else 2);
+        const rc = [3]u32{ c[rot], c[(rot + 1) % 3], c[(rot + 2) % 3] };
+        const rs = [3]i8{ s[rot], s[(rot + 1) % 3], s[(rot + 2) % 3] };
+
+        if (neg == 1 and pos == 2) {
+            // rs = {-1, +1, +1}
+            const va = try helper.getVert(rc[0]);
+            const mab = try helper.getCut(rc[0], rc[1]);
+            const mac = try helper.getCut(rc[0], rc[2]);
+            try kept_tris.append(scratch, .{ va, mab, mac });
+            try cap_edges.append(scratch, .{ .face = 0, .from = mac, .to = mab });
+        } else if (neg == 2 and pos == 1) {
+            // rs = {-1, -1, +1}
+            const va = try helper.getVert(rc[0]);
+            const vb = try helper.getVert(rc[1]);
+            const mac = try helper.getCut(rc[0], rc[2]);
+            const mbc = try helper.getCut(rc[1], rc[2]);
+            const pa = out_verts.items[va];
+            const pb = out_verts.items[vb];
+            const pmac = out_verts.items[mac];
+            const pmbc = out_verts.items[mbc];
+            const alt1 = lesser(triMinAltitude(pa, pb, pmbc), triMinAltitude(pa, pmbc, pmac));
+            const alt2 = lesser(triMinAltitude(pa, pb, pmac), triMinAltitude(pb, pmbc, pmac));
+            if (alt1 >= alt2) {
+                try kept_tris.append(scratch, .{ va, vb, mbc });
+                try kept_tris.append(scratch, .{ va, mbc, mac });
+            } else {
+                try kept_tris.append(scratch, .{ va, vb, mac });
+                try kept_tris.append(scratch, .{ vb, mbc, mac });
+            }
+            try cap_edges.append(scratch, .{ .face = 0, .from = mac, .to = mbc });
+        } else if (rs[1] == 0) {
+            // rs = {-1, 0, +1}
+            const va = try helper.getVert(rc[0]);
+            const vb = try helper.getVert(rc[1]);
+            const mac = try helper.getCut(rc[0], rc[2]);
+            try kept_tris.append(scratch, .{ va, vb, mac });
+            try cap_edges.append(scratch, .{ .face = 0, .from = mac, .to = vb });
+        } else {
+            // rs = {-1, +1, 0}
+            const va = try helper.getVert(rc[0]);
+            const mab = try helper.getCut(rc[0], rc[1]);
+            const vc = try helper.getVert(rc[2]);
+            try kept_tris.append(scratch, .{ va, mab, vc });
+            try cap_edges.append(scratch, .{ .face = 0, .from = vc, .to = mab });
+        }
+    }
+
+    // Cancel opposite cap edges so only true boundary segments remain.
+    var cap_count: usize = 0;
+    if (cap_edges.items.len > 0) {
+        try budget.chargePairs(cap_edges.items.len, 1 + @as(usize, std.math.log2_int(usize, cap_edges.items.len)));
+        std.mem.sortUnstable(Edge, cap_edges.items, {}, Edge.undirected);
+        var i: usize = 0;
+        while (i < cap_edges.items.len) {
+            const lo = @min(cap_edges.items[i].from, cap_edges.items[i].to);
+            const hi = @max(cap_edges.items[i].from, cap_edges.items[i].to);
+            var balance: i32 = 0;
+            while (i < cap_edges.items.len and @min(cap_edges.items[i].from, cap_edges.items[i].to) == lo and @max(cap_edges.items[i].from, cap_edges.items[i].to) == hi) : (i += 1) {
+                balance += if (cap_edges.items[i].from == lo) 1 else -1;
+            }
+            if (balance == 0) continue;
+            if (balance != 1 and balance != -1) return error.BooleanOperationFailed;
+            cap_edges.items[cap_count] = .{ .face = 0, .from = if (balance > 0) lo else hi, .to = if (balance > 0) hi else lo };
+            cap_count += 1;
+        }
+        cap_edges.items.len = cap_count;
+    }
+
+    // Collapse newly created cut vertices that sit strictly on a straight
+    // coplanar edge (e.g. a diagonal splitting a flat quad face).
+    if (cap_count >= 3) {
+        const nv = out_verts.items.len;
+        const in_deg = try tmp.alloc(u32, nv);
+        const out_deg = try tmp.alloc(u32, nv);
+        const in_edge = try tmp.alloc(u32, nv);
+        const out_edge = try tmp.alloc(u32, nv);
+        @memset(in_deg, 0);
+        @memset(out_deg, 0);
+        @memset(in_edge, none);
+        @memset(out_edge, none);
+        for (cap_edges.items, 0..) |e, ei| {
+            out_deg[e.from] += 1;
+            in_deg[e.to] += 1;
+            out_edge[e.from] = @intCast(ei);
+            in_edge[e.to] = @intCast(ei);
+        }
+        for (in_deg, out_deg) |id, od| if (id != od) return error.BooleanOperationFailed;
+
+        var candidates: std.ArrayList(u32) = .empty;
+        const eligible = try tmp.alloc(bool, nv);
+        @memset(eligible, false);
+        for (0..nv) |vi| {
+            if (!is_cut_vert.items[vi] or in_deg[vi] != 1 or out_deg[vi] != 1) continue;
+            const prev_v = cap_edges.items[in_edge[vi]].from;
+            const next_v = cap_edges.items[out_edge[vi]].to;
+            if (prev_v == next_v or prev_v == vi or next_v == vi) continue;
+            if (tolerance.between(out_verts.items[vi], out_verts.items[prev_v], out_verts.items[next_v], 0.5)) {
+                eligible[vi] = true;
+                try candidates.append(tmp, @intCast(vi));
+            }
+        }
+
+        if (candidates.items.len > 0) {
+            const tri_lists = try tmp.alloc(std.ArrayList(u32), nv);
+            @memset(tri_lists, .empty);
+            for (kept_tris.items, 0..) |t, ti| {
+                for (t) |vi| if (eligible[vi]) {
+                    try tri_lists[vi].append(tmp, @intCast(ti));
+                };
+            }
+            var any_dead = false;
+            for (candidates.items) |m| {
+                if (in_deg[m] != 1 or out_deg[m] != 1) continue;
+                const ei_in = in_edge[m];
+                const ei_out = out_edge[m];
+                if (ei_in == none or ei_out == none) continue;
+                const p_prev = cap_edges.items[ei_in].from;
+                const p_next = cap_edges.items[ei_out].to;
+                if (p_prev == p_next or p_prev == m or p_next == m) continue;
+                if (!tolerance.between(out_verts.items[m], out_verts.items[p_prev], out_verts.items[p_next], 0.5)) continue;
+
+                // Gather live incident triangles on the kept side.
+                var live: [8]u32 = undefined;
+                var live_count: usize = 0;
+                var too_many = false;
+                for (tri_lists[m].items) |ti| {
+                    const t = kept_tris.items[ti];
+                    if (t[0] == none) continue;
+                    if (t[0] != m and t[1] != m and t[2] != m) continue;
+                    if (live_count == live.len) {
+                        too_many = true;
+                        break;
+                    }
+                    live[live_count] = ti;
+                    live_count += 1;
+                }
+                if (too_many or live_count < 2) continue;
+
+                // Verify all incident kept triangles are coplanar with the same normal.
+                const t0 = kept_tris.items[live[0]];
+                const a0 = out_verts.items[t0[0]];
+                const n0 = vec.normalize(vec.cross(vec.sub(out_verts.items[t0[1]], a0), vec.sub(out_verts.items[t0[2]], a0))) orelse continue;
+                var coplanar = true;
+                for (live[0..live_count]) |ti| {
+                    const t = kept_tris.items[ti];
+                    const p0 = out_verts.items[t[0]];
+                    const p1 = out_verts.items[t[1]];
+                    const p2 = out_verts.items[t[2]];
+                    const n = vec.cross(vec.sub(p1, p0), vec.sub(p2, p0));
+                    const len = vec.length(n);
+                    if (!(len > 0) or vec.dot(n, n0) <= (1.0 - 1e-10) * len) {
+                        coplanar = false;
+                        break;
+                    }
+                    for ([3]V{ p0, p1, p2 }) |pt| {
+                        if (@abs(vec.dot(vec.sub(pt, a0), n0)) > tolerance.at(pt)) {
+                            coplanar = false;
+                            break;
+                        }
+                    }
+                    if (!coplanar) break;
+                }
+                if (!coplanar) continue;
+
+                const chosen: ?u32 = for ([2]u32{ p_prev, p_next }) |dst| {
+                    const dst_p = out_verts.items[dst];
+                    if (@abs(vec.dot(vec.sub(dst_p, a0), n0)) > tolerance.at(dst_p)) continue;
+                    var deleted: usize = 0;
+                    var ok = true;
+                    for (live[0..live_count]) |ti| {
+                        const t = kept_tris.items[ti];
+                        if (t[0] == dst or t[1] == dst or t[2] == dst) {
+                            deleted += 1;
+                            continue;
+                        }
+                        const nt = Tri{
+                            if (t[0] == m) dst else t[0],
+                            if (t[1] == m) dst else t[1],
+                            if (t[2] == m) dst else t[2],
+                        };
+                        const q0 = out_verts.items[nt[0]];
+                        const q1 = out_verts.items[nt[1]];
+                        const q2 = out_verts.items[nt[2]];
+                        const nn = vec.cross(vec.sub(q1, q0), vec.sub(q2, q0));
+                        if (!(vec.dot(nn, n0) > 0)) {
+                            ok = false;
+                            break;
+                        }
+                        // Do not turn a stored-valid triangle into a degenerate or flipped one.
+                        const op0 = out_verts.items[t[0]];
+                        const op1 = out_verts.items[t[1]];
+                        const op2 = out_verts.items[t[2]];
+                        const os0 = V{ @as(f32, @floatCast(op0[0])), @as(f32, @floatCast(op0[1])), @as(f32, @floatCast(op0[2])) };
+                        const os1 = V{ @as(f32, @floatCast(op1[0])), @as(f32, @floatCast(op1[1])), @as(f32, @floatCast(op1[2])) };
+                        const os2 = V{ @as(f32, @floatCast(op2[0])), @as(f32, @floatCast(op2[1])), @as(f32, @floatCast(op2[2])) };
+                        const old_n32 = vec.cross(vec.sub(os1, os0), vec.sub(os2, os0));
+                        if (vec.dot(old_n32, n0) > 0) {
+                            const ns0 = V{ @as(f32, @floatCast(q0[0])), @as(f32, @floatCast(q0[1])), @as(f32, @floatCast(q0[2])) };
+                            const ns1 = V{ @as(f32, @floatCast(q1[0])), @as(f32, @floatCast(q1[1])), @as(f32, @floatCast(q1[2])) };
+                            const ns2 = V{ @as(f32, @floatCast(q2[0])), @as(f32, @floatCast(q2[1])), @as(f32, @floatCast(q2[2])) };
+                            const new_n32 = vec.cross(vec.sub(ns1, ns0), vec.sub(ns2, ns0));
+                            if (!(vec.dot(new_n32, n0) > 0)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (ok and deleted > 0) break dst;
+                } else null;
+
+                if (chosen) |dst| {
+                    for (live[0..live_count]) |ti| {
+                        const t = &kept_tris.items[ti];
+                        if (t[0] == dst or t[1] == dst or t[2] == dst) {
+                            t.* = .{ none, none, none };
+                            any_dead = true;
+                        } else {
+                            for (t) |*v_idx| if (v_idx.* == m) {
+                                v_idx.* = dst;
+                            };
+                            if (eligible[dst]) try tri_lists[dst].append(tmp, ti);
+                        }
+                    }
+                    cap_edges.items[ei_in] = .{ .face = 0, .from = none, .to = none };
+                    cap_edges.items[ei_out].from = p_prev;
+                    if (out_deg[p_prev] == 1) out_edge[p_prev] = ei_out;
+                    in_deg[m] = 0;
+                    out_deg[m] = 0;
+                }
+            }
+            if (any_dead) {
+                var kept_n: usize = 0;
+                for (kept_tris.items) |t| if (t[0] != none) {
+                    kept_tris.items[kept_n] = t;
+                    kept_n += 1;
+                };
+                kept_tris.items.len = kept_n;
+            }
+        }
+
+        // Compact live cap edges.
+        var live_cap: usize = 0;
+        for (cap_edges.items) |e| if (e.from != none) {
+            cap_edges.items[live_cap] = e;
+            live_cap += 1;
+        };
+        cap_edges.items.len = live_cap;
+        cap_count = live_cap;
+    }
+
+    // Triangulate the planar cap cross-section (supports arbitrary non-convex
+    // polygons, holes, and multiple disconnected components).
+    var cap_box: Box = .{};
+    if (cap_count > 0) {
+        if (cap_count < 3) return error.BooleanOperationFailed;
+        const cap_remap = try tmp.alloc(u32, out_verts.items.len);
+        @memset(cap_remap, none);
+        var cap_orig: std.ArrayList(u32) = .empty;
+        var cap_exact: std.ArrayList(V) = .empty;
+        var cap_stored: std.ArrayList(V) = .empty;
+        const local_edges = try tmp.alloc(Edge, cap_count);
+        for (cap_edges.items, local_edges) |e, *le| {
+            if (e.from == e.to) return error.BooleanOperationFailed;
+            const p_from = out_verts.items[e.from];
+            const p_to = out_verts.items[e.to];
+            if (vec.distance(p_from, p_to) <= greater(tolerance.at(p_from), tolerance.at(p_to))) return error.BooleanOperationFailed;
+            var ends: [2]u32 = .{ e.from, e.to };
+            for (&ends) |*end| {
+                const slot = &cap_remap[end.*];
+                if (slot.* == none) {
+                    slot.* = @intCast(cap_orig.items.len);
+                    try cap_orig.append(tmp, end.*);
+                    const p = out_verts.items[end.*];
+                    cap_box.add(p);
+                    try cap_exact.append(tmp, p);
+                    try cap_stored.append(tmp, .{ @as(f32, @floatCast(p[0])), @as(f32, @floatCast(p[1])), @as(f32, @floatCast(p[2])) });
+                }
+                end.* = slot.*;
+            }
+            le.* = .{ .face = 0, .from = ends[0], .to = ends[1] };
+        }
+        std.mem.sortUnstable(Edge, local_edges, {}, Edge.undirected);
+        const cut_plane: Plane = .{ .normal = unit_normal, .origin = origin, .box = cap_box };
+        const k = cut_plane.axis();
+        const u: usize = (k + 1) % 3;
+        const w: usize = (k + 2) % 3;
+        const axes: [2]usize = if (unit_normal[k] > 0) .{ u, w } else .{ w, u };
+        var cap_arena = std.heap.ArenaAllocator.init(budget.scratch);
+        defer cap_arena.deinit();
+        const cap_tris = triangulate(cap_arena.allocator(), budget, cap_stored.items, axes, local_edges) catch |err| exact: {
+            if (err != error.BooleanOperationFailed) return err;
+            break :exact try triangulate(cap_arena.allocator(), budget, cap_exact.items, axes, local_edges);
+        };
+        try kept_tris.ensureUnusedCapacity(scratch, cap_tris.len);
+        for (cap_tris) |ct| {
+            const g = Tri{ cap_orig.items[ct[0]], cap_orig.items[ct[1]], cap_orig.items[ct[2]] };
+            const p0 = out_verts.items[g[0]];
+            const p1 = out_verts.items[g[1]];
+            const p2 = out_verts.items[g[2]];
+            if (!(vec.dot(vec.cross(vec.sub(p1, p0), vec.sub(p2, p0)), unit_normal) > 0)) return error.BooleanOperationFailed;
+            kept_tris.appendAssumeCapacity(g);
+        }
+    }
+
+    if (kept_tris.items.len == 0) return .{ .verts = &.{}, .tris = &.{}, .noise = solid.noise };
+
+    // If any clipped or cap triangle degenerates or flips under f32 storage
+    // (for example, grazing an existing vertex on a flat face), defer to the
+    // full planar arrangement so the whole face is re-triangulated cleanly in
+    // f32 (or genuine precision loss is reported identically).
+    for (kept_tris.items) |t| {
+        const p0 = out_verts.items[t[0]];
+        const p1 = out_verts.items[t[1]];
+        const p2 = out_verts.items[t[2]];
+        const s0 = V{ @as(f32, @floatCast(p0[0])), @as(f32, @floatCast(p0[1])), @as(f32, @floatCast(p0[2])) };
+        const s1 = V{ @as(f32, @floatCast(p1[0])), @as(f32, @floatCast(p1[1])), @as(f32, @floatCast(p1[2])) };
+        const s2 = V{ @as(f32, @floatCast(p2[0])), @as(f32, @floatCast(p2[1])), @as(f32, @floatCast(p2[2])) };
+        const n64 = vec.cross(vec.sub(p1, p0), vec.sub(p2, p0));
+        const n32 = vec.cross(vec.sub(s1, s0), vec.sub(s2, s0));
+        if (magnitude(n32) == 0 or vec.dot(n64, n32) <= 0) return error.BooleanOperationFailed;
+    }
+
+    // Check if any strictly-kept vertex near the cut face blurs onto it in f32
+    // (mirroring Arrangement.share's bounded Plane.blurs check).
+    if (cap_count > 0 and !budget.narrow) {
+        const cut_plane: Plane = .{ .normal = unit_normal, .origin = origin, .box = cap_box };
+        const near = tolerance.grow(cap_box, 0x1p-23);
+        for (out_verts.items, vert_side.items) |p, vs| {
+            if (vs >= 0) continue;
+            if (p[0] < near.lo[0] or p[0] > near.hi[0] or p[1] < near.lo[1] or p[1] > near.hi[1] or p[2] < near.lo[2] or p[2] > near.hi[2]) continue;
+            if (cut_plane.blurs(p)) {
+                budget.narrow = true;
+                break;
+            }
+        }
+    }
+
+    // Compact output vertices into caller's arena.
+    const compact = try tmp.alloc(u32, out_verts.items.len);
+    @memset(compact, none);
+    var used_verts: usize = 0;
+    for (kept_tris.items) |t| for (t) |vi| if (compact[vi] == none) {
+        compact[vi] = @intCast(used_verts);
+        used_verts += 1;
+    };
+    const final_verts = try a.alloc(V, used_verts);
+    const final_tris = try a.alloc(Tri, kept_tris.items.len);
+    for (out_verts.items, compact) |p, idx| if (idx != none) {
+        final_verts[idx] = p;
+    };
+    for (kept_tris.items, final_tris) |t, *ft| {
+        ft.* = .{ compact[t[0]], compact[t[1]], compact[t[2]] };
+    }
+    const result: Solid = .{ .verts = final_verts, .tris = final_tris, .verts_are_welded = true, .noise = solid.noise };
+    if (!(volume6(result) > 0)) return error.BooleanOperationFailed;
+    return result;
+}
+
 /// Operands have already passed close(). Eight corners alone do not
 /// establish a box: every triangle must lie on a bounding plane too.
 fn exactBox(s: Solid) ?Box {
@@ -1022,7 +1546,11 @@ pub fn close(a: A, budget: *Budget, solid: Solid, faces: Faces) Error!Solid {
     const tolerance = toleranceOf(budget, &.{&.{solid}});
     const joined = try inspect(budget, tolerance, solid);
     if (joined and try convex(budget, tolerance, solid)) return solid;
-    const closed = try settle(a, budget, tolerance, &.{solid}, &.{}, .join, if (joined) .contact else .check, faces) orelse return solid;
+    // Outlined inputs (e.g. concave lofted extrusions or face-void fallbacks)
+    // may carry overlapping reversed coplanar triangles that `.contact` does
+    // not inspect; always reconstruct them via `.check`.
+    const purpose: Purpose = if (joined and faces != .outlined) .contact else .check;
+    const closed = try settle(a, budget, tolerance, &.{solid}, &.{}, .join, purpose, faces) orelse return solid;
     return if (closed.tris.len > 0) closed else error.BooleanOperationFailed;
 }
 
@@ -1864,11 +2392,27 @@ const Arrangement = struct {
             try used.append(self.a, @intCast(i));
         }
         const order = used.items;
-        std.mem.sort(u32, order, boxes, struct {
-            fn before(all: []Box, x: u32, y: u32) bool {
-                return if (all[x].lo[0] != all[y].lo[0]) all[x].lo[0] < all[y].lo[0] else x < y;
+        var extent: Box = .{};
+        var widths: V = @splat(0);
+        for (order) |i| {
+            extent.merge(boxes[i]);
+            widths = vec.add(widths, vec.sub(boxes[i].hi, boxes[i].lo));
+        }
+        const span = vec.sub(extent.hi, extent.lo);
+        var axis: usize = 0;
+        for (1..3) |k| {
+            if (span[k] > 0 and (span[axis] <= 0 or widths[k] * span[axis] < widths[axis] * span[k])) axis = k;
+        }
+        const SortCtx = struct {
+            all: []Box,
+            axis: usize,
+            fn before(ctx: @This(), x: u32, y: u32) bool {
+                const xl = ctx.all[x].lo[ctx.axis];
+                const yl = ctx.all[y].lo[ctx.axis];
+                return if (xl != yl) xl < yl else x < y;
             }
-        }.before);
+        };
+        std.mem.sort(u32, order, SortCtx{ .all = boxes, .axis = axis }, SortCtx.before);
         var tracer: Tracer = try .init(self);
         defer tracer.found.deinit(self.budget.scratch);
         tracer.record = self.purpose != .contact or self.contact;
@@ -1876,7 +2420,7 @@ const Arrangement = struct {
             for (order, 0..) |p, i| {
                 for (order[i + 1 ..]) |q| {
                     try self.budget.charge(1);
-                    if (boxes[q].lo[0] > boxes[p].hi[0]) break;
+                    if (boxes[q].lo[axis] > boxes[p].hi[axis]) break;
                     if (boxes[p].overlaps(boxes[q])) try tracer.trace(@min(p, q), @max(p, q));
                     if (!tracer.record and self.contact) break;
                 }

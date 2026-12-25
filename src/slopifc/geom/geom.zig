@@ -2314,8 +2314,58 @@ fn sourceTriangulatedFeature(file: *const IfcFile, alloc: std.mem.Allocator, ite
     return feature;
 }
 
+fn sourceCsgPrimitiveFeature(file: *const IfcFile, item: EntityInstance, shape: primitives.Kind, transform: mapping_mod.Mat4, quality: ?curve_quality.Resolved) ?f64 {
+    const pos = additionalPosition(file, item, false) orelse return null;
+    const combined = mapping_mod.Mat4.mul(transform, pos);
+    _ = AffineFrame.init(combined) orelse return null;
+    const min_scale: f64 = if (combined.isRigid()) 1.0 else blk: {
+        const x_axis = combined.transformVec(.{ 1, 0, 0 });
+        const y_axis = combined.transformVec(.{ 0, 1, 0 });
+        const z_axis = combined.transformVec(.{ 0, 0, 1 });
+        const max_axis = @max(vec.length(x_axis), @max(vec.length(y_axis), vec.length(z_axis)));
+        const det = @abs(vec.dot(x_axis, vec.cross(y_axis, z_axis)));
+        if (!std.math.isFinite(max_axis) or !std.math.isFinite(det) or max_axis == 0 or det == 0) return null;
+        break :blk det / (3.0 * max_axis * max_axis);
+    };
+    const rectangular = shape == .block or shape == .pyramid;
+    const x = primitives.dimension(item, 1) catch return null;
+    const y = if (shape == .sphere) x else (primitives.dimension(item, 2) catch return null);
+    const height = if (rectangular) (primitives.dimension(item, 3) catch return null) else x;
+    const radius = y;
+    const local_quality = transformedQuality(quality, mapping_mod.Mat4.identity(), combined, null) catch return null;
+    const local_feature: f64 = switch (shape) {
+        .block, .pyramid => @min(x, @min(y, height)),
+        .cylinder, .cone => blk: {
+            const n = mapping_mod.qualitySampleCount(local_quality, radius, 2 * std.math.pi, 12) catch return null;
+            if (n < 3) return null;
+            const chord = 2.0 * radius * @sin(std.math.pi / @as(f64, @floatFromInt(n)));
+            break :blk @min(height, chord);
+        },
+        .sphere => blk: {
+            const n = mapping_mod.qualitySampleCount(local_quality, radius, 2 * std.math.pi, 16) catch return null;
+            if (n < 3) return null;
+            const rings = @max(n / 2 + (n & 1), 8) - 1;
+            const d_lat = std.math.pi / @as(f64, @floatFromInt(rings + 1));
+            const meridional = 2.0 * radius * @sin(d_lat * 0.5);
+            const polar_ring = 2.0 * (radius * @sin(d_lat)) * @sin(std.math.pi / @as(f64, @floatFromInt(n)));
+            break :blk @min(meridional, polar_ring);
+        },
+    };
+    const feature = local_feature * min_scale;
+    return if (std.math.isFinite(feature) and feature > 0) feature else null;
+}
+
 fn sourceGeometryFeature(file: *const IfcFile, alloc: std.mem.Allocator, item: EntityInstance, transform: mapping_mod.Mat4, quality: ?curve_quality.Resolved, exact_points: bool) Error!?f64 {
     if (item.isType("IFCEXTRUDEDAREASOLID")) return sourceExtrudeFeature(file, alloc, item, transform, quality);
+    if (primitives.kind(item)) |shape| return sourceCsgPrimitiveFeature(file, item, shape, transform, quality);
+    if (item.isType("IFCCSGSOLID")) {
+        const root = file.refAt(item, 0) orelse return null;
+        if (primitives.kind(root)) |shape| return sourceCsgPrimitiveFeature(file, root, shape, transform, quality);
+        if (root.isType("IFCBOOLEANRESULT") or root.isType("IFCBOOLEANCLIPPINGRESULT")) {
+            return sourceGeometryFeature(file, alloc, root, transform, quality, exact_points);
+        }
+        return null;
+    }
     if (item.isType("IFCREVOLVEDAREASOLID")) {
         var issues: diagnostics.Issues = .{};
         const mapped = (mapping_mod.mapRevolvedAreaSolidWithQuality(file, alloc, item, &issues, quality) catch |err| {
@@ -3044,6 +3094,7 @@ fn mapBodyItemMesh(
     via_map: bool,
     master_origin: ?taxonomy_mod.Point3,
     master_anchor_out: ?*?taxonomy_mod.Point3,
+    master_meta_out: ?*mesh_cache_mod.MasterMeta,
     preserve_map_transform: *bool,
     defer_map_translation: *bool,
     allow_deferred_translation: bool,
@@ -3055,6 +3106,7 @@ fn mapBodyItemMesh(
     const render_output = allow_deferred_translation and analytic_out == null;
     if (error_out) |out| out.* = null;
     if (master_anchor_out) |out| out.* = null;
+    if (master_meta_out) |out| out.* = .{};
     // Cache bypassed when `analytic_out` is set (STEP B-Rep arc detection).
     if (analytic_out == null and mapCacheEligible(openings_index, via_map, accum, host, subtract_voids) and qualityCacheEligible(context, placement, accum)) {
         const output_transform = if (preserve_map_transform.*)
@@ -3083,25 +3135,32 @@ fn mapBodyItemMesh(
         const key = mesh_cache_mod.Masters.Key{ .id = item.id, .anchored = master_origin != null };
         var master = cached.mesh;
         var used_origin = cached.origin;
+        var master_meta = cached.master_meta;
         if (preserve_map_transform.* and !cached.resolved and master == null) {
             if (masters) |own| if (own.held.getPtr(key)) |held| if (held.measured or error_out == null) {
                 if (error_out) |out| out.* = held.error_bound;
                 if (master_anchor_out) |out| out.* = held.origin;
+                if (master_meta_out) |out| out.* = .{ .id = held.master_id, .flags = held.master_flags };
                 found = held.issues;
                 return held.borrow();
             };
             master = try buildCacheMaster(file, master_alloc, if (masters) |own| own.scratch() else alloc, item, quality, observed, error_out, master_origin, &used_origin);
             // As the cache returns it: whether it still admits meshes
             // depends on timing, and must not show in the normals.
-            if (master) |*built| _ = mesh_cache_mod.canonicalizeIdentityMaster(built);
+            if (master) |*built| if (mesh_cache_mod.canonicalizeIdentityMaster(built)) {
+                master_meta.flags = mesh_cache_mod.computeMasterFlags(built.*);
+            };
         }
         if (master) |mesh| {
-            if (preserve_map_transform.*) if (master_anchor_out) |out| {
-                out.* = used_origin;
-            };
+            if (preserve_map_transform.*) {
+                if (master_anchor_out) |out| out.* = used_origin;
+                if (master_meta_out) |out| out.* = master_meta;
+            }
             const own = masters orelse return mesh;
             if (!preserve_map_transform.*) return try own.use(mesh);
-            return try own.hold(key, .{ .mesh = mesh, .measured = error_out != null, .error_bound = if (error_out) |out| out.* else null, .origin = used_origin, .issues = found });
+            const held = try own.hold(key, .{ .mesh = mesh, .measured = error_out != null, .error_bound = if (error_out) |out| out.* else null, .origin = used_origin, .issues = found, .master_id = master_meta.id, .master_flags = master_meta.flags });
+            if (master_meta_out) |out| out.* = held.meta;
+            return held.mesh;
         }
     }
     preserve_map_transform.* = false;
@@ -4327,6 +4386,9 @@ pub const ItemMesh = struct {
     analytic_extrude: ?AnalyticExtrude = null,
     /// Non-null when this unmapped solid reused a content-addressed canonical master.
     structural_master: ?*const structural_cache_mod.Master = null,
+    /// Non-zero when `mesh` borrows an immutable MapMeshCache master entry
+    /// whose buffers stay pinned for the entire PreparationContext lifetime.
+    immutable_master_id: usize = 0,
     pub fn diagnosticLocation(self: ItemMesh) diagnostics.Location {
         return if (self.diagnostic_location.item_id != 0) self.diagnostic_location else .{ .item_id = self.item_id, .source_id = self.item_id };
     }
@@ -4959,6 +5021,7 @@ fn walkElementGroupedCore(
         // Store them about a local anchor, which stays in the f64 transform.
         var anchor: ?taxonomy_mod.Point3 = null;
         var master_auto_origin: ?taxonomy_mod.Point3 = null;
+        var master_meta: mesh_cache_mod.MasterMeta = .{};
         // Use the source position as a common origin for rigid occurrences.
         // The occurrence carries its transformed origin in f64.
         const solid_origin = if (measurements != null and !bake_product_placement and !want_analytic and !placement_issues.incomplete())
@@ -5007,7 +5070,7 @@ fn walkElementGroupedCore(
             if (origin != null and master_origin == null) preserve_map_transform = false;
             const storage = if (origin) |at| mapping_mod.Mat4.mul(translationBy(vec.scale(at, -1)), item_transform) else item_transform;
             const frame = if (origin) |at| mapping_mod.Mat4.mul(item_placement, translationBy(at)) else item_placement;
-            const direct = mapBodyItemMesh(context, openings_index, file, alloc, mesh_alloc, if (builtin.single_threaded) null else opts.internal_masters, bi.item, storage, host, subtract_voids, frame, bi.via_map and (origin == null or master_origin != null), master_origin, &master_auto_origin, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or boolean or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null);
+            const direct = mapBodyItemMesh(context, openings_index, file, alloc, mesh_alloc, if (builtin.single_threaded) null else opts.internal_masters, bi.item, storage, host, subtract_voids, frame, bi.via_map and (origin == null or master_origin != null), master_origin, &master_auto_origin, &master_meta, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or boolean or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null);
             // Features thinner than the binary32 grid at the authored distance
             // are gone from a direct build. Go back to the f64 source. A brep
             // reports that as an error, and null for invalid topology.
@@ -5274,7 +5337,8 @@ fn walkElementGroupedCore(
                         continue;
                     };
                 }
-                const structurally_valid = valid: {
+                const use_cached_flags = master_meta.flags.checked and !bake_product_placement and retained_local and mesh.borrowed and !mesh.oblique;
+                const structurally_valid = if (use_cached_flags) master_meta.flags.export_valid else valid: {
                     mesh.validateForExport() catch break :valid false;
                     if (mesh.oblique) {
                         const sound = @import("slab_source.zig").boundsStoredPrism(alloc, mesh.verts, mesh.tris) catch |err| {
@@ -5304,9 +5368,9 @@ fn walkElementGroupedCore(
                 const require_triangles = (ordinary_faceted and measurements == null and !bake_product_placement) or
                     (!precision_faceted and !measured_extrude and (bake_product_placement or !preserve_map_transform));
                 const valid = structurally_valid and world_accurate and
-                    (!require_triangles or nondegenerateMeshTriangles(mesh.*)) and
-                    (!ordinary_faceted or meshHasPositiveSupport(mesh.*)) and
-                    (!(ordinary_faceted or require_triangles) or !closedSolidItem(file, bi.item) or closedMeshHasVolume(mesh.*));
+                    (!require_triangles or (if (use_cached_flags) master_meta.flags.nondegenerate else nondegenerateMeshTriangles(mesh.*))) and
+                    (!ordinary_faceted or (if (use_cached_flags) master_meta.flags.positive_support else meshHasPositiveSupport(mesh.*))) and
+                    (!(ordinary_faceted or require_triangles) or !closedSolidItem(file, bi.item) or (if (use_cached_flags) master_meta.flags.closed_volume else closedMeshHasVolume(mesh.*)));
 
                 if (!valid) {
                     mesh.deinit();
@@ -5520,6 +5584,7 @@ fn walkElementGroupedCore(
                 .map_transform_baked = anchor == null and (bake_product_placement or (!preserve_map_transform and !defer_map_translation)),
                 .placement_transform = placement,
                 .analytic_extrude = analytic_slot,
+                .immutable_master_id = if (preserve_map_transform and !defer_map_translation and anchor == null and mm.borrowed and mapped_source == null and !axis_voided_retry) master_meta.id else 0,
             }) catch {
                 mm.deinit();
                 if (analytic_slot) |ae| mesh_alloc.free(ae.edges);
@@ -7934,4 +7999,99 @@ test "cached resource failures preserve culprit sub-id after an unreported looku
     try std.testing.expectEqual(diagnostics.Reason.resource_limit, rec.reason);
     try std.testing.expectEqual(diagnostics.Detail.resource_limit, rec.detail);
     try std.testing.expectEqual(@as(u64, 7), rec.sub_id);
+}
+
+test "mapped CSG primitives and IfcCsgSolid certify a shared master mesh" {
+    const a = std.testing.allocator;
+    const solid_defs = [_][]const u8{
+        "#11=IFCSPHERE(#4,0.055);",
+        "#11=IFCRIGHTCIRCULARCYLINDER(#4,0.12,0.055);",
+        "#11=IFCRIGHTCIRCULARCONE(#4,0.12,0.055);",
+        "#11=IFCBLOCK(#4,0.055,0.055,0.12);",
+        "#11=IFCRECTANGULARPYRAMID(#4,0.055,0.055,0.12);",
+        "#10=IFCSPHERE(#4,0.055);#11=IFCCSGSOLID(#10);",
+    };
+    const angles = [_]f64{ 0.8, 0.35, 0.1 };
+    for (solid_defs) |solid_def| {
+        const source = try std.fmt.allocPrint(a,
+            \\ISO-10303-21;
+            \\HEADER;
+            \\FILE_DESCRIPTION((''),'2;1');
+            \\FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');
+            \\FILE_SCHEMA(('IFC4'));
+            \\ENDSEC;
+            \\DATA;
+            \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+            \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+            \\#3=IFCUNITASSIGNMENT((#5));
+            \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+            \\#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+            \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+            \\{s}
+            \\#12=IFCSHAPEREPRESENTATION(#2,'Body','SolidModel',(#11));
+            \\#13=IFCREPRESENTATIONMAP(#4,#12);
+            \\#14=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#6,$,$);
+            \\#15=IFCMAPPEDITEM(#13,#14);
+            \\#16=IFCSHAPEREPRESENTATION(#2,'Body','MappedRepresentation',(#15));
+            \\#17=IFCPRODUCTDEFINITIONSHAPE($,$,(#16));
+            \\#20=IFCCARTESIANPOINT((1.,0.,0.));
+            \\#21=IFCAXIS2PLACEMENT3D(#20,$,$);
+            \\#22=IFCLOCALPLACEMENT($,#21);
+            \\#23=IFCMECHANICALFASTENER('0000000000000000000023',$,'A',$,$,#22,#17,$,$,$,.BOLT.);
+            \\#24=IFCCARTESIANPOINT((2.,0.,0.));
+            \\#25=IFCAXIS2PLACEMENT3D(#24,$,$);
+            \\#26=IFCLOCALPLACEMENT($,#25);
+            \\#27=IFCMECHANICALFASTENER('0000000000000000000027',$,'B',$,$,#26,#17,$,$,$,.BOLT.);
+            \\#28=IFCCARTESIANPOINT((3.,0.,0.));
+            \\#29=IFCAXIS2PLACEMENT3D(#28,$,$);
+            \\#30=IFCLOCALPLACEMENT($,#29);
+            \\#31=IFCMECHANICALFASTENER('0000000000000000000031',$,'C',$,$,#30,#17,$,$,$,.BOLT.);
+            \\ENDSEC;
+            \\END-ISO-10303-21;
+        , .{solid_def});
+        defer a.free(source);
+        var file = try parser.parseBytes(a, source, "csg-prim-map.ifc");
+        defer file.deinit();
+        for (angles) |angle| {
+            var context = try PreparationContext.initWithQuality(a, &file, mesh_cache_mod.defaultBudgetBytes, .{ .chord_error_metres = 0.01, .max_angle_radians = angle });
+            defer context.deinit();
+            context.map_meshes.disabled.store(false, .release);
+            context.map_meshes.borrow_identity_masters = true;
+            for ([_]u64{ 23, 27, 31 }) |pid| {
+                const groups = (try walkElementGroupedForRender(&context, &file, a, a, file.byId(pid).?, .{})).?;
+                defer {
+                    for (groups) |*g| g.mesh.deinit();
+                    a.free(groups);
+                }
+                try std.testing.expectEqual(@as(usize, 1), groups.len);
+                try std.testing.expectEqual(@as(?u64, 13), groups[0].representation_map_id);
+                try std.testing.expect(!groups[0].map_transform_baked);
+                try std.testing.expect(groups[0].mesh.nt > 0);
+            }
+            try std.testing.expectEqual(@as(usize, 1), context.map_meshes.misses);
+            try std.testing.expectEqual(@as(usize, 2), context.map_meshes.hits);
+        }
+    }
+
+    // Negative controls: degenerate dimension and precision-collapsed far offset decline certification.
+    const bad_source = step_fixture.document("IFC4", &.{
+        test_model_context,
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCSPHERE(#2,0.);",
+        "#4=IFCBLOCK(#2,-1.,1.,1.);",
+        "#5=IFCCARTESIANPOINT((1.E12,0.,0.));",
+        "#6=IFCAXIS2PLACEMENT3D(#5,$,$);",
+        "#7=IFCSPHERE(#6,0.055);",
+    });
+    var bad_file = try parser.parseBytes(a, bad_source, "csg-prim-bad.ifc");
+    defer bad_file.deinit();
+    try std.testing.expectEqual(@as(?f64, null), try sourceGeometryFeature(&bad_file, a, bad_file.byId(3).?, mapping_mod.Mat4.identity(), null, false));
+    try std.testing.expectEqual(@as(?f64, null), try sourceGeometryFeature(&bad_file, a, bad_file.byId(4).?, mapping_mod.Mat4.identity(), null, false));
+    // Extreme offset (1e12) fails f64 rounding bound in cacheMasterFeature.
+    const openings: void_graph_mod.OpeningsIndex = .empty;
+    var used_origin: ?taxonomy_mod.Point3 = null;
+    const far_master = try buildCacheMaster(&bad_file, a, a, bad_file.byId(7).?, null, null, null, null, &used_origin);
+    _ = openings;
+    try std.testing.expect(far_master == null);
 }
