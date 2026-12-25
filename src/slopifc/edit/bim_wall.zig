@@ -249,12 +249,22 @@ pub const Wall = struct {
         return pts;
     }
 };
+pub const WallRecognizeOptions = struct {
+    check_sharing: bool = true,
+    check_voids: bool = true,
+    known_storey: ?u64 = null,
+    known_storey_placement: ?u64 = null,
+    check_aspects: bool = true,
+};
 pub fn recognizeWall(g: *const Graph, id: u64) !Wall {
+    return recognizeWallWithOptions(g, id, .{});
+}
+pub fn recognizeWallWithOptions(g: *const Graph, id: u64, options: WallRecognizeOptions) !Wall {
     @branchHint(.cold);
     try g.requireSchema();
     const entry = g.lookup(id) orelse return error.NotAWall;
     if (!g.base.schema.isA(entry.type_id, g.base.schema.entityIndex("IFCWALL").?)) return error.NotAWall;
-    const items = try bodyItems(g, id, true);
+    const items = try common.bodyItemsChecked(g, id, true, options.check_aspects);
     if (items.len != 1) return error.UnsupportedBody;
     var item = items[0];
     var detail: WallEnds = .{};
@@ -277,8 +287,9 @@ pub fn recognizeWall(g: *const Graph, id: u64) !Wall {
     std.mem.reverse(Plane, detail.clips[0..detail.count]);
     const b = try common.readRect(g, item, true);
     detail.skew = b.skew;
-    const storey = try g.parent(id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5);
-    const f = try g.relativePlacement(try g.link(id, 5), try g.link(storey, 5));
+    const storey = options.known_storey orelse try g.parent(id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5);
+    const storey_placement = options.known_storey_placement orelse try g.link(storey, 5);
+    const f = try g.relativePlacement(try g.link(id, 5), storey_placement);
     if (!near(f.axes[2][0], 0) or !near(f.axes[2][1], 0) or !near(f.axes[2][2], 1)) return error.UnsupportedPlacement;
     const start: Vec3 = .{ b.center[0] - b.w / 2, b.center[1], b.center[2] };
     for (detail.clips[0..detail.count]) |*p| for (0..3) |j| {
@@ -286,10 +297,29 @@ pub fn recognizeWall(g: *const Graph, id: u64) !Wall {
     };
     const s = f.compose(.{ .origin = start }).origin;
     var openings: std.ArrayList(u64) = .empty;
-    for (try g.related(id, "IFCRELVOIDSELEMENT")) |r| if (try g.link(r, 4) == id) {
-        try openings.append(g.a, try g.link(r, 5));
+    if (options.check_voids) {
+        for (try g.related(id, "IFCRELVOIDSELEMENT")) |r| if (try g.link(r, 4) == id) {
+            try openings.append(g.a, try g.link(r, 5));
+        };
+    }
+    return .{
+        .length = b.w,
+        .thickness = b.d,
+        .height = b.h,
+        .start_local = s[0..2].*,
+        .end_local = .{ s[0] + f.axes[0][0] * b.w, s[1] + f.axes[0][1] * b.w },
+        .base_z = s[2],
+        .storey_id = storey,
+        .local_origin = f.origin,
+        .x_dir = f.axes[0],
+        .opening_ids = openings.items,
+        .shared_representation = if (options.check_sharing) try shared(g, id, 6, &.{}) else false,
+        .shared_placement = if (options.check_sharing) try shared(g, id, 5, openings.items) else false,
+        .body_start = start,
+        .solid_id = b.item,
+        .top_item_id = items[0],
+        .ends = detail,
     };
-    return .{ .length = b.w, .thickness = b.d, .height = b.h, .start_local = s[0..2].*, .end_local = .{ s[0] + f.axes[0][0] * b.w, s[1] + f.axes[0][1] * b.w }, .base_z = s[2], .storey_id = storey, .local_origin = f.origin, .x_dir = f.axes[0], .opening_ids = openings.items, .shared_representation = try shared(g, id, 6, &.{}), .shared_placement = try shared(g, id, 5, openings.items), .body_start = start, .solid_id = b.item, .top_item_id = items[0], .ends = detail };
 }
 
 const Bounds = struct { offset: f64, sill: f64, w: f64, h: f64 };

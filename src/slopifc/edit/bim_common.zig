@@ -254,10 +254,13 @@ pub noinline fn readRect(g: *const Graph, item: u64, allow_skew: bool) !Rect {
     return .{ .center = f.origin, .w = w, .d = d, .h = h, .item = item };
 }
 pub fn bodyItems(g: *const Graph, id: u64, allow_axis: bool) ![]u64 {
+    return bodyItemsChecked(g, id, allow_axis, true);
+}
+pub fn bodyItemsChecked(g: *const Graph, id: u64, allow_axis: bool, check_aspects: bool) ![]u64 {
     @branchHint(.cold);
     const rep = try g.link(id, 6);
     if (rep == 0) return error.MissingBody;
-    if ((try g.related(rep, "IFCSHAPEASPECT")).len != 0) return error.UnsupportedBody;
+    if (check_aspects and (try g.related(rep, "IFCSHAPEASPECT")).len != 0) return error.UnsupportedBody;
     var axis_seen = false;
     var found: u64 = 0;
     for (try g.refs(rep, 2)) |shape_id| if (g.eq(shape_id, 1, .string, "Body")) {
@@ -403,8 +406,11 @@ pub fn readExtrudedPolygon(g: *const Graph, id: u64) !Sweep {
     return readPolygonBody(g, id, false);
 }
 pub noinline fn readPolygonBody(g: *const Graph, id: u64, allow_axis: bool) !Sweep {
+    return readPolygonBodyChecked(g, id, allow_axis, true);
+}
+pub noinline fn readPolygonBodyChecked(g: *const Graph, id: u64, allow_axis: bool, check_aspects: bool) !Sweep {
     @branchHint(.cold);
-    const items = try bodyItems(g, id, allow_axis);
+    const items = try bodyItemsChecked(g, id, allow_axis, check_aspects);
     if (items.len != 1 or !g.is(items[0], "IFCEXTRUDEDAREASOLID")) return error.UnsupportedBody;
     const item = items[0];
     const p = try g.link(item, 0);

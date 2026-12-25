@@ -153,6 +153,23 @@ pub export fn slopifc_wasm_entity_index_for_guid(
     return ok;
 }
 
+pub export fn slopifc_wasm_entity_is_live(
+    handle: u32,
+    entity_index: u32,
+    out: *align(1) u32,
+) i32 {
+    if (validateOutput(u32, out, "out is not 4-byte aligned")) |status| return status;
+    const model = switch (requireRawModel(handle, readable)) {
+        .status => |s| return s,
+        .model => |m| m,
+    };
+    out.* = @intFromBool(if (model.overlay != null)
+        entity_index < model.slotHighWater() and model.isLive(entity_index)
+    else
+        entity_index < model.file.count());
+    return ok;
+}
+
 pub export fn slopifc_wasm_entity_express_id(
     handle: u32,
     entity_index: u32,

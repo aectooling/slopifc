@@ -749,7 +749,9 @@ export function createIfcModel(
     isLiveSlot(entityIndex: number) {
       if (entityIndex < 0 || entityIndex >= slotHighWater) return false
       if (!hasEdited && state !== 'editing') return true
-      try { requireRaw().entityExpressID(handle, entityIndex); return true }
+      const activeRaw = requireRaw()
+      if (activeRaw.isLiveSlot !== undefined) return activeRaw.isLiveSlot(handle, entityIndex)
+      try { activeRaw.entityExpressID(handle, entityIndex); return true }
       catch (error) { if (error instanceof IfcIntegerRangeError) return false; throw error }
     },
     expressIDAt(entityIndex: number) {

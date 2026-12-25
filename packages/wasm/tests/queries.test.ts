@@ -410,4 +410,66 @@ describe('entity queries', () => {
       } finally { model.close() }
     }
   })
+
+  it('keeps entities.at(k) fast for deleted slots and supports live iteration (#318)', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const model = await runtime.createModel({ schema: 'IFC4', timestamp: '2026-01-01T00:00:00Z' })
+    try {
+      model.edit.bootstrap({ projectName: 'P' })
+      const ids: bigint[] = []
+      model.edit.transaction(tx => {
+        for (let k = 0; k < 6_000; k++) {
+          ids.push(tx.createTyped('IfcCartesianPoint', [{ kind: 'list', values: [{ kind: 'real64', value: k }, { kind: 'real64', value: 0 }] }]))
+        }
+      })
+      const toDelete = ids.filter((_, k) => k % 3 !== 0)
+      model.edit.deleteEntities(toDelete)
+      const entities = model.getEntities()
+      const slotCount = model.getEntitySlotCount()
+      let liveCount = 0
+      let emptyCount = 0
+      const t0 = performance.now()
+      for (let k = 0; k < slotCount; k++) {
+        if (entities.at(k) !== undefined) liveCount++
+        else emptyCount++
+      }
+      const totalMs = performance.now() - t0
+      expect(liveCount).toBe(model.getEntityCount())
+      expect(emptyCount).toBe(toDelete.length)
+      // Previously 4,000 deleted slots took ~72 ms (18 us/slot); without throwing Errors it is < ~10 ms even in CI.
+      expect(totalMs).toBeLessThan(25)
+
+      // Direct iteration and expressIDs() skip deleted slots cleanly.
+      const iterated = Array.from(entities, e => e.getExpressID())
+      expect(iterated).toHaveLength(liveCount)
+      const allIds = entities.expressIDs()
+      expect(Array.from(allIds, BigInt)).toEqual(iterated)
+    } finally { model.close() }
+  })
+
+  it('setProperty scales linearly when many products share one property set (#184)', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const { edit, close, getEntities } = await runtime.createModel({ schema: 'IFC4', timestamp: '2026-01-01T00:00:00Z' })
+    try {
+      edit.bootstrap({ projectName: 'P' })
+      const text = (value: string) => ({ kind: 'string' as const, value })
+      const refs = (ids: bigint[]) => ({ kind: 'list' as const, values: ids.map(expressID => ({ kind: 'ref' as const, expressID })) })
+      const id = () => text(edit.generateGlobalId())
+      const n = 2_000
+      const { walls, rating } = edit.transaction(tx => {
+        const walls = Array.from({ length: n }, () => tx.createTyped('IfcWall', { GlobalId: id() }))
+        const rating = tx.createTyped('IfcPropertySingleValue', { Name: text('FireRating'), NominalValue: { kind: 'typed', name: 'IfcLabel', value: text('EI 30') } })
+        const set = tx.createTyped('IfcPropertySet', { GlobalId: id(), Name: text('Pset_WallCommon'), HasProperties: refs([rating]) })
+        tx.createTyped('IfcRelDefinesByProperties', { GlobalId: id(), RelatedObjects: refs(walls), RelatingPropertyDefinition: { kind: 'ref', expressID: set } })
+        return { walls, rating }
+      })
+      const t0 = performance.now()
+      const res = edit.setProperty({ products: walls }, 'Pset_WallCommon', 'FireRating', 'EI 60')
+      const elapsedMs = performance.now() - t0
+      expect(res.products).toHaveLength(n)
+      expect(getEntities().get(rating)!.get('NominalValue')).toMatchObject({ kind: 'typed', typeName: 'IFCLABEL', values: [{ kind: 'string', value: 'EI 60' }] })
+      // Previously 2,000 shared walls took ~260 ms (and 8,000 took ~3,960 ms); O(N) should finish well under 150 ms.
+      expect(elapsedMs).toBeLessThan(150)
+    } finally { close() }
+  })
 })

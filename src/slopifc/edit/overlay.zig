@@ -148,6 +148,9 @@ const Pending = struct {
     test_output_limit: if (@import("builtin").is_test) u32 else void = if (@import("builtin").is_test) std.math.maxInt(u32) else {},
     /// Longest escaped string token written by a bulk builder in this transaction.
     bulk_text_bytes: usize = 0,
+    /// Interned primitives staged by composed builders in this transaction so
+    /// subsequent builders in the same transaction reuse them cleanly.
+    staged_interns: intern.Cache = .empty,
 
     fn deinitIndexes(self: *Pending, allocator: std.mem.Allocator) void {
         self.checked.deinit(allocator);
@@ -157,6 +160,7 @@ const Pending = struct {
         self.latest.deinit(allocator);
         self.created.deinit(allocator);
         self.created_by_id.deinit(allocator);
+        self.staged_interns.deinit(allocator);
     }
 };
 
@@ -176,6 +180,9 @@ pub const EditOverlay = struct {
     bulk_batches: std.ArrayList(bulk.Batch) = .empty,
     bulk_rows: u32 = 0,
     authoring_interns: intern.Cache = .empty,
+    /// Reverse index for non-bulk interned rows (from composed transactions)
+    /// so subsequent edits, deletes, or undo evict stale cache entries.
+    authoring_intern_rows: @import("map.zig").Map(u32, intern.Key) = .empty,
     /// A hint only. BIM commands verify the live graph before sharing a style.
     body_styles: std.AutoHashMapUnmanaged([5]u64, u64) = .empty,
     bulk_overrides: @import("map.zig").Map(u32, State) = .empty,
@@ -441,6 +448,7 @@ pub const EditOverlay = struct {
         for (self.bulk_batches.items) |*batch| batch.release(self.allocator);
         self.bulk_batches.deinit(self.allocator);
         self.authoring_interns.deinit(self.allocator);
+        self.authoring_intern_rows.deinit(self.allocator);
         self.body_styles.deinit(self.allocator);
         self.bulk_overrides.deinit(self.allocator);
         self.id_ranges.deinit(self.allocator);
@@ -1032,6 +1040,8 @@ pub const EditOverlay = struct {
         errdefer self.abort();
         try pending.created.ensureUnusedCapacity(self.allocator, batch.ids.count);
         try pending.created_by_id.ensureUnusedCapacity(self.allocator, batch.ids.count);
+        if (batch.intern_keys.len != 0)
+            try pending.staged_interns.ensureUnusedCapacity(self.allocator, @intCast(batch.intern_keys.len));
         for (0..batch.ids.count) |index| {
             const offset: u32 = @intCast(index);
             const row = batch.first_row + offset;
@@ -1041,6 +1051,18 @@ pub const EditOverlay = struct {
             try self.markConstructedValid(row);
             pending.created.appendAssumeCapacity(.{ .id = id, .row = row });
             pending.created_by_id.putAssumeCapacity(id, row);
+        }
+        if (pending.changes.items.len == pending.created.items.len) {
+            for (batch.intern_keys, 0..) |key, i| {
+                if (!self.authoring_interns.contains(key) and !pending.staged_interns.contains(key) and
+                    self.authoring_interns.count() + pending.staged_interns.count() < intern.max_entries)
+                {
+                    pending.staged_interns.putAssumeCapacity(key, .{
+                        .id = batch.ids.first + i,
+                        .row = batch.first_row + @as(u32, @intCast(i)),
+                    });
+                }
+            }
         }
     }
     fn commitBulk(self: *EditOverlay) !Summary {
@@ -1115,6 +1137,8 @@ pub const EditOverlay = struct {
             if (self.authoring_interns.count() == 0) {
                 self.authoring_interns.deinit(self.allocator);
                 self.authoring_interns = .empty;
+                self.authoring_intern_rows.deinit(self.allocator);
+                self.authoring_intern_rows = .empty;
             } else if (batch.intern_keys.len != 0) self.authoring_interns.rehash(std.hash_map.AutoContext(intern.Key){});
             self.allocator.free(batch.intern_keys);
             batch.intern_keys = &.{};
@@ -1215,6 +1239,12 @@ pub const EditOverlay = struct {
                 tail = .{ .first = created.id, .last = created.id, .slot_base = created.row };
             }
         }
+        const promote_staged_interns = pending.staged_interns.count() != 0 and
+            pending.changes.items.len == pending.created.items.len;
+        if (promote_staged_interns) {
+            try self.authoring_interns.ensureUnusedCapacity(self.allocator, pending.staged_interns.count());
+            try self.authoring_intern_rows.ensureUnusedCapacity(self.allocator, pending.staged_interns.count());
+        }
         try self.id_ranges.ensureUnusedCapacity(self.allocator, new_ranges);
         try self.history.ensureUnusedCapacity(self.allocator, 1);
         try self.timeline.ensureTotalCapacity(self.allocator, self.cursor + 1);
@@ -1246,6 +1276,15 @@ pub const EditOverlay = struct {
                 const type_id = change.next.record.type_id;
                 const result = self.type_memberships.getOrPutAssumeCapacity(membership(change.row, type_id));
                 if (!result.found_existing) self.per_type_appended.getPtr(type_id).?.appendAssumeCapacity(change.row);
+            }
+        }
+        if (promote_staged_interns) {
+            var staged_interns = pending.staged_interns.iterator();
+            while (staged_interns.next()) |kv| {
+                if (!self.authoring_interns.contains(kv.key_ptr.*) and self.authoring_interns.count() < intern.max_entries) {
+                    self.authoring_interns.putAssumeCapacity(kv.key_ptr.*, kv.value_ptr.*);
+                    self.authoring_intern_rows.putAssumeCapacity(kv.value_ptr.row, kv.key_ptr.*);
+                }
             }
         }
         const index = self.history.items.len;
@@ -1287,6 +1326,7 @@ pub const EditOverlay = struct {
         } else {
             if (!was_live and next.live()) self.live_changes += 1;
             if (was_live and !next.live()) self.live_changes -= 1;
+            if (self.authoring_intern_rows.fetchRemove(row)) |kv| self.evictIntern(kv.value, row);
             const batch = self.bulkBefore(row);
             if (batch) |b| {
                 const offset = row - b.first_row;

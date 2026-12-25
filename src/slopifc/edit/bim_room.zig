@@ -293,15 +293,24 @@ pub noinline fn detectRoomBoundary(g: *const Graph, i: RoomDetectInput) !Result 
         };
     };
     std.sort.heap(u64, ids.items, {}, std.sort.asc(u64));
+    // Check once whether the model contains any IfcShapeAspect rows so
+    // per-wall recognition avoids rescanning the entire model for each wall.
+    const has_shape_aspects = (try g.scanRows(0, 0, &.{"IFCSHAPEASPECT"})).len != 0;
     var segs: std.ArrayList(Segment) = .empty;
     for (ids.items) |id| {
         if (g.isA(id, "IFCWALL")) {
-            if (wall.recognizeWall(g, id)) |w| {
+            if (wall.recognizeWallWithOptions(g, id, .{
+                .check_sharing = false,
+                .check_voids = false,
+                .known_storey = i.storey_id,
+                .known_storey_placement = context.placement,
+                .check_aspects = has_shape_aspects,
+            })) |w| {
                 if (tol >= w.thickness / 4) return error.InvalidDimensions;
                 try append(g.a, &segs, &w.corners(), id, w.height, i.point, eps, true);
             } else |err| {
                 if (err != error.NonRectangularProfile and err != error.UnsupportedBody) return err;
-                const sweep = try c.readPolygonBody(g, id, true);
+                const sweep = try c.readPolygonBodyChecked(g, id, true, has_shape_aspects);
                 if (sweep.loops.len != 1) return error.UnsupportedBody;
                 const f = (try g.relativePlacement(try g.link(id, 5), context.placement)).compose(sweep.frame);
                 if (!c.near(f.axes[2][2], 1)) return error.NonVerticalExtrusion;
@@ -310,7 +319,12 @@ pub noinline fn detectRoomBoundary(g: *const Graph, i: RoomDetectInput) !Result 
                 try append(g.a, &segs, pts, id, sweep.depth, i.point, eps, true);
             }
         } else {
-            const w = try site.recognizeCurtainWall(g, id);
+            const w = try site.recognizeCurtainWallWithOptions(g, id, .{
+                .check_sharing = false,
+                .known_storey = i.storey_id,
+                .known_storey_placement = context.placement,
+                .check_aspects = has_shape_aspects,
+            });
             if (tol >= w.mullion_depth / 4) return error.InvalidDimensions;
             const d = c.sub(w.end_local, w.start_local);
             const v: XY = .{ -d[1] / w.length, d[0] / w.length };

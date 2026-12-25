@@ -45,6 +45,15 @@ test "edit ABI raw publication, sparse slots, summaries, undo/redo and abort" {
     try t.expectEqualStrings("created", (try helpers.valueAt(h, 2, &.{0})).text.bytes());
     var id: u64 = 0;
     try t.expectEqual(@backingInt(types.Status.range), r.slopifc_wasm_entity_express_id(h, 1, &id));
+    var live: u32 = 99;
+    try t.expectEqual(0, r.slopifc_wasm_entity_is_live(h, 0, &live));
+    try t.expectEqual(@as(u32, 1), live);
+    try t.expectEqual(0, r.slopifc_wasm_entity_is_live(h, 1, &live));
+    try t.expectEqual(@as(u32, 0), live);
+    try t.expectEqual(0, r.slopifc_wasm_entity_is_live(h, 2, &live));
+    try t.expectEqual(@as(u32, 1), live);
+    try t.expectEqual(0, r.slopifc_wasm_entity_is_live(h, 3, &live));
+    try t.expectEqual(@as(u32, 0), live);
     var summary: types.EditSummary = .{};
     try t.expectEqual(0, e.slopifc_wasm_edit_summary(h, null, 0, &summary));
     try t.expectEqual(@as(u32, 3), summary.touched_count);

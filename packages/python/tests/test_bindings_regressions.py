@@ -361,3 +361,221 @@ def test_column_builders_reject_unknown_columns():
         assert model.by_id(created_door).Name == "Door 1"
         created_map = model.add_mapped_items(mapped | {"transforms": frame, "mirrored": [1]}).created_ids.row_ids[0]
         assert list(model.by_id(created_map).MappingTarget.Axis2.DirectionRatios) == [0.0, -1.0, 0.0]
+
+
+def test_bootstrap_created_ids_first_id_and_record_count():
+    """#317: bootstrap populates first_id and record_count so first_id + record_count is the next free ID."""
+    with slopifc.create("IFC4X3_ADD2", timestamp="2026-01-01T00:00:00Z") as model:
+        made = model.bootstrap("Case", random_bytes=bytes(16)).created_ids
+        assert made.first_id == 1
+        assert made.record_count == 11
+        assert made.bootstrap.project == 11
+        mesh = model.add_triangle_meshes(
+            [[0.0, 0, 0], [1, 0, 0], [0, 1, 0]], [[0, 1, 2]], [0, 3], [0, 1], [False]
+        ).created_ids
+        assert mesh.first_id == made.first_id + made.record_count == 12
+        assert mesh.record_count == 2
+
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        made = model.bootstrap(
+            "Full",
+            spatial={"site": "S", "building": "B", "storey": "0"},
+            owner={"person": "A", "organization": "O", "application": "App",
+                   "application_identifier": "APP", "application_version": "1", "timestamp": 1},
+        ).created_ids
+        assert made.first_id == 1
+        assert made.record_count == len(model)
+        assert made.record_count == 25
+
+    # Empty model with burned IDs starts bootstrap at the next free Express ID.
+    with slopifc.create("IFC4X3_ADD2", timestamp="2026-01-01T00:00:00Z") as model:
+        with model.transaction() as tx:
+            burned = tx.create_typed("IfcCartesianPoint", [(0.0, 0.0, 0.0)])
+        model.delete([burned])
+        made = model.bootstrap("Offset", random_bytes=bytes(16)).created_ids
+        assert made.first_id == burned + 1
+        assert made.record_count == 11
+        assert made.bootstrap.project == burned + 11
+
+
+def test_delete_opened_file_leaves_no_stray_space_lines():
+    """#312: deleting entities from an opened file leaves zero '\\n ' lines and survives re-open + re-save."""
+    with slopifc.create("IFC4X3_ADD2", timestamp="2026-01-01T00:00:00Z") as model:
+        model.bootstrap("P")
+        with model.transaction() as tx:
+            ids = tx.create_typed_many([("IfcCartesianPoint", ((float(k), 0.0, 0.0),)) for k in range(1000)])
+        raw_lf = bytes(model.save_buffered().bytes)
+
+    for raw in (raw_lf, raw_lf.replace(b"\n", b"\r\n")):
+        with slopifc.open_for_edit_bytes(raw) as opened:
+            opened.delete([*ids])
+            data = bytes(opened.save_buffered().bytes)
+        assert b"\n " not in data
+        assert b"\r\n " not in data
+        with slopifc.open_for_edit_bytes(data) as again:
+            assert len(again) == 11
+            resaved = bytes(again.save_buffered().bytes)
+        assert resaved == data
+        assert b"\n " not in resaved
+
+
+def test_transaction_batches_share_points_and_directions_identically():
+    """#311: multiple builder batches inside one transaction share primitives identically to model calls."""
+    np = pytest.importorskip("numpy")
+    from slopifc import IfcProfileKind, IfcSweepKind, IfcProductKind
+
+    def swept_batch(target, n):
+        return target.add_swept_solids({
+            "profile_kinds": np.full(n, IfcProfileKind.CIRCLE, np.uint8),
+            "profile_parameters": np.array([(1.0, 0, 0, 0)] * n),
+            "placements": {
+                "positions": np.zeros((n, 3)),
+                "axes": np.tile([0.0, 1, 0], (n, 1)),
+                "ref_directions": np.tile([1.0, 0, 0], (n, 1)),
+            },
+            "kinds": np.full(n, IfcSweepKind.EXTRUSION, np.uint8),
+            "directions": np.tile([0.0, 0, 1], (n, 1)),
+            "depths_or_angles": np.ones(n),
+            "ring_points": np.zeros((0, 2)),
+            "ring_offsets": np.zeros(1, np.uint64),
+            "profile_ring_offsets": np.zeros(n + 1, np.uint64),
+        })
+
+    # Pure swept_solids calls share exact 3 directions (2 and 20 calls).
+    for calls in (2, 20):
+        swept_out = {}
+        for inside in (False, True):
+            with slopifc.create("IFC4X3_ADD2", timestamp="2026-01-01T00:00:00Z") as model:
+                model.bootstrap("P", random_bytes=bytes(16))
+                first_dirs = len(model.by_type("IfcDirection"))
+                if inside:
+                    with model.transaction() as tx:
+                        for _ in range(calls):
+                            swept_batch(tx, 3)
+                else:
+                    for _ in range(calls):
+                        swept_batch(model, 3)
+                swept_out[inside] = (
+                    len(model.by_type("IfcDirection")) - first_dirs,
+                    bytes(model.save_buffered().bytes),
+                )
+        assert swept_out[True][0] == swept_out[False][0] == 3
+        assert swept_out[True][1] == swept_out[False][1]
+
+    # Combined swept_solids + mapped_items + products produce identical counts and bytes.
+    for calls in (2, 5):
+        outputs = {}
+        for inside in (False, True):
+            with slopifc.create("IFC4X3_ADD2", timestamp="2026-01-01T00:00:00Z") as model:
+                boot = model.bootstrap(
+                    "P", spatial={"site": "S", "building": "B", "storey": "0"}, random_bytes=bytes(range(112))
+                ).created_ids.bootstrap
+                first_dirs = len(model.by_type("IfcDirection"))
+                first_pts = len(model.by_type("IfcCartesianPoint"))
+                if inside:
+                    with model.transaction() as tx:
+                        for c in range(calls):
+                            solids = swept_batch(tx, 3).row_ids
+                            mapped = tx.add_mapped_items({
+                                "body_context": boot.body_context,
+                                "items": [solids[0]],
+                                "transforms": {
+                                    "positions": np.zeros((1, 3)),
+                                    "axes": np.array([[0.0, 1.0, 0.0]]),
+                                    "ref_directions": np.array([[1.0, 0.0, 0.0]]),
+                                },
+                            }).row_ids
+                            tx.add_products({
+                                "kinds": [IfcProductKind.WALL],
+                                "placements": {
+                                    "positions": np.zeros((1, 3)),
+                                    "axes": np.array([[0.0, 1.0, 0.0]]),
+                                    "ref_directions": np.array([[1.0, 0.0, 0.0]]),
+                                },
+                                "containers": [boot.storey],
+                                "body_context": boot.body_context,
+                                "items": list(mapped),
+                                "item_offsets": [0, 1],
+                                "random_bytes": (c * 2 + 1000).to_bytes(16, "big") + (c * 2 + 1001).to_bytes(16, "big"),
+                            })
+                else:
+                    for c in range(calls):
+                        solids = swept_batch(model, 3).created_ids.row_ids
+                        mapped = model.add_mapped_items({
+                            "body_context": boot.body_context,
+                            "items": [solids[0]],
+                            "transforms": {
+                                "positions": np.zeros((1, 3)),
+                                "axes": np.array([[0.0, 1.0, 0.0]]),
+                                "ref_directions": np.array([[1.0, 0.0, 0.0]]),
+                            },
+                        }).created_ids.row_ids
+                        model.add_products({
+                            "kinds": [IfcProductKind.WALL],
+                            "placements": {
+                                "positions": np.zeros((1, 3)),
+                                "axes": np.array([[0.0, 1.0, 0.0]]),
+                                "ref_directions": np.array([[1.0, 0.0, 0.0]]),
+                            },
+                            "containers": [boot.storey],
+                            "body_context": boot.body_context,
+                            "items": list(mapped),
+                            "item_offsets": [0, 1],
+                            "random_bytes": (c * 2 + 1000).to_bytes(16, "big") + (c * 2 + 1001).to_bytes(16, "big"),
+                        })
+                outputs[inside] = (
+                    len(model.by_type("IfcDirection")) - first_dirs,
+                    len(model.by_type("IfcCartesianPoint")) - first_pts,
+                    bytes(model.save_buffered().bytes),
+                )
+        assert outputs[True][0] == outputs[False][0]
+        assert outputs[True][1] == outputs[False][1]
+        assert outputs[True][2] == outputs[False][2]
+
+    # Rollback must not leak staged intern cache entries.
+    with slopifc.create("IFC4X3_ADD2", timestamp="2026-01-01T00:00:00Z") as model:
+        model.bootstrap("P", random_bytes=bytes(16))
+        with pytest.raises(RuntimeError, match="boom"):
+            with model.transaction() as tx:
+                swept_batch(tx, 3)
+                raise RuntimeError("boom")
+        assert len(model.by_type("IfcDirection")) == 0
+        swept_batch(model, 3)
+        assert len(model.by_type("IfcDirection")) == 3
+
+
+def test_detect_room_boundary_opened_file_matches_created_and_scales_cleanly(tmp_path):
+    """#230: detect_room_boundary on an opened file with unrelated products/holes stays fast and exact."""
+    import time
+
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "0"}).created_ids.bootstrap
+        do = lambda command, **inputs: model.execute_bim_command(command, inputs).output
+        wall = lambda storey, a, b: do(
+            "create_straight_wall", storey_id=storey, name="W", start=a, end=b, base_z=0, thickness=0.1, height=2.8
+        )["wall_id"]
+        rooms = 30
+        for y in (0, 5):
+            wall(at.storey, (0, y), (3.6 * rooms, y))
+        for k in range(rooms + 1):
+            wall(at.storey, (3.6 * k, 0), (3.6 * k, 5))
+        far = Ref(wall(do("create_storey", building_id=at.building, name="1", elevation=3.0)["id"], (0, 0), (9, 0)))
+        with model.transaction() as tx:
+            for i in range(2000):
+                product = Ref(tx.create_typed("IfcOpeningElement", [f"{i:022d}"] + [None] * 8))
+                tx.create_typed("IfcRelVoidsElement", [f"1{i:021d}", None, None, None, far, product])
+
+        created = model.execute_bim_query("detect_room_boundary", {"storey_id": at.storey, "point": (1.8, 2.5)})
+        path = tmp_path / "rooms.ifc"
+        model.save(path)
+
+    with slopifc.open_for_edit(path) as again:
+        t0 = time.perf_counter()
+        opened = again.execute_bim_query("detect_room_boundary", {"storey_id": at.storey, "point": (1.8, 2.5)})
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert opened["wall_ids"] == created["wall_ids"]
+        assert math.isclose(opened["area"], created["area"], rel_tol=1e-9)
+        assert elapsed_ms < 50.0
+        again.prepare_reference_index()
+        indexed = again.execute_bim_query("detect_room_boundary", {"storey_id": at.storey, "point": (1.8, 2.5)})
+        assert indexed["wall_ids"] == created["wall_ids"]

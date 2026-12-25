@@ -287,10 +287,17 @@ fn bootstrapAttempt(model: *Owner, request: *const Bootstrap, options: Options, 
     try model.overlay.begin();
     errdefer model.overlay.abort();
     const ids = try authoring.bootstrap(&model.overlay, model.base(), parsed, random);
+    const created = model.overlay.pending.?.created.items;
+    const first_id: u64 = if (created.len == 0) 0 else created[0].id;
+    const record_count: u64 = created.len;
     const result = try Result.create(2, model.overlay.pending.?.ids.items.len);
     errdefer result.release();
     _ = try publish(model, result, old, options);
-    result.created = .{ .bootstrap = ids };
+    result.created = .{
+        .first_id = first_id,
+        .record_count = record_count,
+        .bootstrap = ids,
+    };
     return result;
 }
 

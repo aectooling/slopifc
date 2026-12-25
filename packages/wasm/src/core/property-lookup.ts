@@ -19,7 +19,12 @@ export function createPropertyNameLookup(entities: IfcEntityStore, products: rea
   owners?: (id: bigint, kind: 'product' | 'assigned-type') => bigint[]) {
   const requested = new Set(products.map(editEntityId))
   const direct = new Map<bigint, bigint[]>(), inherited = new Map<bigint, bigint[]>()
-  const append = (map: Map<bigint, bigint[]>, id: bigint, sets: bigint[]) => map.set(id, [...(map.get(id) ?? []), ...sets])
+  const append = (map: Map<bigint, bigint[]>, id: bigint, sets: readonly bigint[]) => {
+    if (!sets.length) return
+    const existing = map.get(id)
+    if (existing) existing.push(...sets)
+    else map.set(id, [...sets])
+  }
   for (const id of requested) if (!entities.get(id)) throw new IfcInvalidArgumentError(`edit: UnknownEntity; entity #${id}`)
   const types = new Map<bigint, bigint[]>()
   const typeSets = (id: bigint) => {
@@ -28,25 +33,37 @@ export function createPropertyNameLookup(entities: IfcEntityStore, products: rea
   }
   const typeObjects = entities.byType('IfcTypeObject', { includeSubtypes: true })
   for (const id of requested) if (typeObjects.has(id)) append(direct, id, typeSets(id))
-  if (owners) for (const id of requested) {
-    for (const relationId of owners(id, 'product')) {
+  const relationSets = new Map<bigint, bigint[]>()
+  const setsOfRelation = (relationId: bigint) => {
+    let sets = relationSets.get(relationId)
+    if (sets === undefined) {
       const relation = entities.get(relationId)
       // Product owners are already filtered by schema, including relationship subtypes.
-      if (relation && relation.getAttributeCount() >= 6) append(direct, id, refs(relation.get('RelatingPropertyDefinition')))
+      sets = relation && relation.getAttributeCount() >= 6 ? refs(relation.get('RelatingPropertyDefinition')) : []
+      relationSets.set(relationId, sets)
     }
+    return sets
+  }
+  const propRels = entities.byType('IfcRelDefinesByProperties', { includeSubtypes: true })
+  const typeRels = entities.byType('IfcRelDefinesByType', { includeSubtypes: true })
+  const useScan = !owners || (requested.size > 1 && requested.size >= propRels.getCount() + typeRels.getCount())
+  if (!useScan && owners) for (const id of requested) {
+    for (const relationId of owners(id, 'product')) append(direct, id, setsOfRelation(relationId))
     for (const type of owners(id, 'assigned-type')) append(inherited, id, typeSets(type))
   }
-  else for (const relation of entities.byType('IfcRelDefinesByProperties', { includeSubtypes: true })) {
-    if (relation.getAttributeCount() < 6) continue
-    const selected = refs(relation.get('RelatedObjects')).filter(id => requested.has(id))
-    if (selected.length) { const sets = refs(relation.get('RelatingPropertyDefinition')); for (const id of selected) append(direct, id, sets) }
-  }
-  if (!owners) for (const relation of entities.byType('IfcRelDefinesByType')) {
-    if (relation.getAttributeCount() < 6) continue
-    const selected = refs(relation.get('RelatedObjects')).filter(id => requested.has(id))
-    if (!selected.length) continue
-    const sets = refs(relation.get('RelatingType')).flatMap(typeSets)
-    for (const id of selected) append(inherited, id, sets)
+  else {
+    for (const relation of propRels) {
+      if (relation.getAttributeCount() < 6) continue
+      const selected = refs(relation.get('RelatedObjects')).filter(id => requested.has(id))
+      if (selected.length) { const sets = refs(relation.get('RelatingPropertyDefinition')); for (const id of selected) append(direct, id, sets) }
+    }
+    for (const relation of typeRels) {
+      if (relation.getAttributeCount() < 6) continue
+      const selected = refs(relation.get('RelatedObjects')).filter(id => requested.has(id))
+      if (!selected.length) continue
+      const sets = refs(relation.get('RelatingType')).flatMap(typeSets)
+      for (const id of selected) append(inherited, id, sets)
+    }
   }
   const cached = new Map<bigint, { name: string | undefined; properties: Map<string, bigint[]> }>()
   function definition(id: bigint) {

@@ -73,6 +73,7 @@ type WasmAbiExports = BaseWasmAbiExports & {
     out: number, ids: number, count: number, mode: number, capacity: number, report: number,
   ): number
   slopifc_wasm_report_free?(ptr: number, len: number): number
+  slopifc_wasm_entity_is_live?(handle: number, entityIndex: number, out: number): number
 }
 
 export type {
@@ -2918,6 +2919,18 @@ export function createWasmRawApi(
       if (guid.length === 0) throw new IfcInvalidArgumentError('guid must not be empty')
       check(requiredExport('slopifc_wasm_edit_entity_index_for_global_id')(handle, input.ptr, input.len, scratchPtr))
       return optionalIndex()
+    },
+    isLiveSlot(handle: number, entityIndex: number) {
+      if (exports.slopifc_wasm_entity_is_live !== undefined) {
+        const status = exports.slopifc_wasm_entity_is_live(handle, entityIndex, scratchPtr)
+        if (status === STATUS_OK) return dataView().getUint32(scratchPtr, true) !== 0
+        check(status)
+      }
+      const status = exports.slopifc_wasm_entity_express_id(handle, entityIndex, scratchPtr)
+      if (status === STATUS_OK) return true
+      if (status === -7) return false
+      check(status)
+      return false
     },
     entityExpressID(handle: number, entityIndex: number) {
       check(

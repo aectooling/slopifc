@@ -135,3 +135,98 @@ test "writer randomized replace delete create undo redo differential reparses" {
         }
     }
 }
+
+test "writer deleting base records leaves zero stray space lines across LF, CRLF, comments and reopen (#312)" {
+    for ([_][]const u8{ "\n", "\r\n" }) |nl| {
+        var doc: std.ArrayList(u8) = .empty;
+        defer doc.deinit(t.allocator);
+        try doc.appendSlice(t.allocator, "ISO-10303-21;");
+        try doc.appendSlice(t.allocator, nl);
+        try doc.appendSlice(t.allocator, "HEADER;");
+        try doc.appendSlice(t.allocator, nl);
+        try doc.appendSlice(t.allocator, "FILE_DESCRIPTION((''),'2;1');");
+        try doc.appendSlice(t.allocator, nl);
+        try doc.appendSlice(t.allocator, "FILE_NAME('t','2026',('a'),('a'),'a','a','');");
+        try doc.appendSlice(t.allocator, nl);
+        try doc.appendSlice(t.allocator, "FILE_SCHEMA(('IFC4'));");
+        try doc.appendSlice(t.allocator, nl);
+        try doc.appendSlice(t.allocator, "ENDSEC;");
+        try doc.appendSlice(t.allocator, nl);
+        try doc.appendSlice(t.allocator, "DATA;");
+        try doc.appendSlice(t.allocator, nl);
+        // First record (will be deleted), indented record (deleted), surviving record,
+        // comment, 1000 middle records (deleted), surviving record, last record (deleted).
+        try doc.appendSlice(t.allocator, "#1=IFCCARTESIANPOINT((0.,0.,0.));");
+        try doc.appendSlice(t.allocator, nl);
+        try doc.appendSlice(t.allocator, "  #2=IFCCARTESIANPOINT((1.,0.,0.));  ");
+        try doc.appendSlice(t.allocator, nl);
+        try doc.appendSlice(t.allocator, "#3=IFCCARTESIANPOINT((2.,0.,0.));");
+        try doc.appendSlice(t.allocator, nl);
+        try doc.appendSlice(t.allocator, "/* preserved comment */");
+        try doc.appendSlice(t.allocator, nl);
+        for (0..1000) |k| {
+            var line_buf: [64]u8 = undefined;
+            const line = try std.fmt.bufPrint(&line_buf, "#{d}=IFCCARTESIANPOINT(({d}.,0.,0.));", .{ k + 4, k + 3 });
+            try doc.appendSlice(t.allocator, line);
+            try doc.appendSlice(t.allocator, nl);
+        }
+        try doc.appendSlice(t.allocator, "#1004=IFCCARTESIANPOINT((1003.,0.,0.));");
+        try doc.appendSlice(t.allocator, nl);
+        try doc.appendSlice(t.allocator, "#1005=IFCCARTESIANPOINT((1004.,0.,0.));");
+        try doc.appendSlice(t.allocator, nl);
+        try doc.appendSlice(t.allocator, "ENDSEC;");
+        try doc.appendSlice(t.allocator, nl);
+        try doc.appendSlice(t.allocator, "END-ISO-10303-21;");
+        try doc.appendSlice(t.allocator, nl);
+
+        var store = try open(doc.items);
+        defer store.deinit();
+        const base = baseOf(&store);
+        var overlay = edit.EditOverlay.init(t.allocator, @intCast(store.count()));
+        defer overlay.deinit();
+
+        try overlay.begin();
+        try overlay.delete(base, 0); // #1 (first)
+        try overlay.delete(base, 1); // #2 (indented)
+        for (3..1003) |row| try overlay.delete(base, @intCast(row)); // #4..#1003 (1000 middle)
+        try overlay.delete(base, 1004); // #1005 (last)
+        _ = try overlay.commit(base);
+
+        const saved = try writer.buffered(t.allocator, base, &overlay);
+        defer t.allocator.free(saved.bytes);
+        try t.expect(std.mem.indexOf(u8, saved.bytes, "\n ") == null);
+        try t.expect(std.mem.indexOf(u8, saved.bytes, "/* preserved comment */") != null);
+
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(t.allocator);
+        inline for (.{
+            "ISO-10303-21;",
+            "HEADER;",
+            "FILE_DESCRIPTION((''),'2;1');",
+            "FILE_NAME('t','2026',('a'),('a'),'a','a','');",
+            "FILE_SCHEMA(('IFC4'));",
+            "ENDSEC;",
+            "DATA;",
+            "#3=IFCCARTESIANPOINT((2.,0.,0.));",
+            "/* preserved comment */",
+            "#1004=IFCCARTESIANPOINT((1003.,0.,0.));",
+            "ENDSEC;",
+            "END-ISO-10303-21;",
+        }) |line| {
+            try expected.appendSlice(t.allocator, line);
+            try expected.appendSlice(t.allocator, nl);
+        }
+        try t.expectEqualStrings(expected.items, saved.bytes);
+
+        // Re-opening and re-saving preserves exact bytes with zero stray lines.
+        var reopened = try open(saved.bytes);
+        defer reopened.deinit();
+        try t.expectEqual(@as(usize, 2), reopened.count());
+        var overlay2 = edit.EditOverlay.init(t.allocator, @intCast(reopened.count()));
+        defer overlay2.deinit();
+        const resaved = try writer.buffered(t.allocator, baseOf(&reopened), &overlay2);
+        defer t.allocator.free(resaved.bytes);
+        try t.expectEqualStrings(expected.items, resaved.bytes);
+        try t.expect(std.mem.indexOf(u8, resaved.bytes, "\n ") == null);
+    }
+}

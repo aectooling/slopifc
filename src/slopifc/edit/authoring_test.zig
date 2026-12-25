@@ -1041,3 +1041,226 @@ test "Graph.hasRef and Graph.parent reject malformed trailing list members" {
     try t.expectError(error.MalformedToken, g.hasRef(14, 4, 10));
     try t.expectError(error.MalformedToken, g.parent(10, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5));
 }
+
+test "composed builder batches in one transaction share points and directions identically to model batches (#311)" {
+    const c = @import("construct.zig");
+    const products = @import("products.zig");
+    const mapped = @import("mapped_items.zig");
+    const run = struct {
+        fn exec(in_transaction: bool) !struct { bytes: []u8, direction_count: usize, point_count: usize } {
+            var store = try authoring.emptyStore(t.allocator, .ifc4x3_add2);
+            defer store.deinit();
+            const base: edit.Base = .{ .store = &store, .schema = .ifc4x3_add2 };
+            var o = edit.EditOverlay.init(t.allocator, 0);
+            defer o.deinit();
+            try o.begin();
+            const boot = try authoring.bootstrap(&o, base, .{ .project_name = "P", .spatial = spatial }, &seededBytes());
+            _ = try o.commit(base);
+
+            const n = 3;
+            const swept_mod = @import("swept_solids.zig");
+            const profile_kinds = [n]swept_mod.ProfileKind{ .circle, .circle, .circle };
+            const profile_params = [n][4]f64{ .{ 1.0, 0, 0, 0 }, .{ 1.0, 0, 0, 0 }, .{ 1.0, 0, 0, 0 } };
+            const positions = [n][3]f64{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
+            const axes = [n][3]f64{ .{ 0, 1, 0 }, .{ 0, 1, 0 }, .{ 0, 1, 0 } };
+            const ref_dirs = [n][3]f64{ .{ 1, 0, 0 }, .{ 1, 0, 0 }, .{ 1, 0, 0 } };
+            const sweep_kinds = [n]swept_mod.SweepKind{ .extrusion, .extrusion, .extrusion };
+            const directions = [n][3]f64{ .{ 0, 0, 1 }, .{ 0, 0, 1 }, .{ 0, 0, 1 } };
+            const depths = [n]f64{ 1.0, 1.0, 1.0 };
+            const swept_in: authoring.SweptSolidColumns = .{
+                .profile_kinds = &profile_kinds,
+                .profile_parameters = &profile_params,
+                .placements = .{ .positions = &positions, .axes = &axes, .ref_directions = &ref_dirs },
+                .kinds = &sweep_kinds,
+                .directions = &directions,
+                .depths_or_angles = &depths,
+            };
+            var metrics: c.Metrics = .{};
+            var solid_ids: [n]u64 = undefined;
+            var mapped_ids: [n]u64 = undefined;
+            var product_ids: [n]u64 = undefined;
+            var product_rand: [(n + 1) * 16]u8 = undefined;
+
+            if (in_transaction) {
+                try o.begin();
+                o.composeBuilders();
+            }
+            for (0..5) |call_idx| {
+                if (!in_transaction) try o.begin();
+                try authoring.addSweptSolids(&o, base, swept_in, &solid_ids, &metrics, null);
+                if (in_transaction) _ = try o.finishStagedBuilder(base) else _ = try o.commit(base);
+
+                if (!in_transaction) try o.begin();
+                _ = try mapped.addMappedItems(&o, base, .{
+                    .body_context = boot.body_context,
+                    .items = solid_ids[0..1],
+                    .transforms = .{ .positions = &positions, .axes = &axes, .ref_directions = &ref_dirs },
+                }, &mapped_ids, &metrics, null);
+                if (in_transaction) _ = try o.finishStagedBuilder(base) else _ = try o.commit(base);
+
+                for (&product_rand, 0..) |*byte, bi| byte.* = @truncate(call_idx * 97 + bi + 1);
+                if (!in_transaction) try o.begin();
+                try products.addProducts(&o, base, .{
+                    .kinds = &.{ .wall, .wall, .wall },
+                    .placements = .{ .positions = &positions, .axes = &axes, .ref_directions = &ref_dirs },
+                    .containers = &.{ boot.storey, boot.storey, boot.storey },
+                    .body_context = boot.body_context,
+                    .items = &mapped_ids,
+                    .item_offsets = &.{ 0, 1, 2, 3 },
+                    .random_bytes = &product_rand,
+                }, &product_ids, &metrics, null);
+                if (in_transaction) _ = try o.finishStagedBuilder(base) else _ = try o.commit(base);
+            }
+            if (in_transaction) _ = try o.commit(base);
+
+            const saved = try writer.buffered(t.allocator, base, &o);
+            const dir_type = base.schema.entityIndex("IFCDIRECTION").?;
+            const pt_type = base.schema.entityIndex("IFCCARTESIANPOINT").?;
+            var dir_count: usize = 0;
+            var pt_count: usize = 0;
+            for (0..o.slotHighWater()) |slot| {
+                const st = o.state(base, @intCast(slot));
+                if (st == .record) {
+                    if (st.record.type_id == dir_type) dir_count += 1;
+                    if (st.record.type_id == pt_type) pt_count += 1;
+                }
+            }
+            return .{ .bytes = saved.bytes, .direction_count = dir_count, .point_count = pt_count };
+        }
+    }.exec;
+
+    const on_model = try run(false);
+    defer t.allocator.free(on_model.bytes);
+    const in_tx = try run(true);
+    defer t.allocator.free(in_tx.bytes);
+
+    try t.expectEqual(on_model.direction_count, in_tx.direction_count);
+    try t.expectEqual(on_model.point_count, in_tx.point_count);
+    try t.expectEqualStrings(on_model.bytes, in_tx.bytes);
+
+    // Verify rollback of a composed transaction does not leak staged interns,
+    // and undo of a committed composed transaction evicts its promoted interns.
+    var store = try authoring.emptyStore(t.allocator, .ifc4x3_add2);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4x3_add2 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    try o.begin();
+    _ = try authoring.bootstrap(&o, base, .{ .project_name = "P", .spatial = spatial }, &seededBytes());
+    _ = try o.commit(base);
+    const swept_one: authoring.SweptSolidColumns = .{
+        .profile_kinds = &.{.circle},
+        .profile_parameters = &.{.{ 1.0, 0, 0, 0 }},
+        .placements = .{ .positions = &.{.{ 0, 0, 0 }}, .axes = &.{.{ 0, 1, 0 }}, .ref_directions = &.{.{ 1, 0, 0 }} },
+        .kinds = &.{.extrusion},
+        .directions = &.{.{ 0, 0, 1 }},
+        .depths_or_angles = &.{1.0},
+    };
+    var one_id: [1]u64 = undefined;
+    var metrics: c.Metrics = .{};
+    try o.begin();
+    o.composeBuilders();
+    try authoring.addSweptSolids(&o, base, swept_one, &one_id, &metrics, null);
+    _ = try o.finishStagedBuilder(base);
+    try t.expect(o.pending.?.staged_interns.count() > 0);
+    o.abort();
+    try t.expectEqual(@as(usize, 0), o.authoring_interns.count());
+    try t.expectEqual(@as(usize, 0), o.authoring_intern_rows.count());
+
+    try o.begin();
+    o.composeBuilders();
+    try authoring.addSweptSolids(&o, base, swept_one, &one_id, &metrics, null);
+    _ = try o.finishStagedBuilder(base);
+    _ = try o.commit(base);
+    try t.expect(o.authoring_interns.count() > 0);
+    try t.expectEqual(o.authoring_interns.count(), o.authoring_intern_rows.count());
+    _ = try o.undo();
+    try t.expectEqual(@as(usize, 0), o.authoring_interns.count());
+    try t.expectEqual(@as(usize, 0), o.authoring_intern_rows.count());
+}
+
+test "detectRoomBoundary matches between created and reopened model with extra products and holes (#230)" {
+    const ctx = @import("authoring_context.zig");
+    const wall = @import("bim_wall.zig");
+    const room = @import("bim_room.zig");
+    const records = @import("../parser/record_store.zig");
+
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "Rooms", .spatial = spatial }, &seededBytes());
+    _ = try o.commit(base);
+
+    const wall_specs = [_][2][2]f64{
+        .{ .{ 0, 0 }, .{ 4, 0 } },
+        .{ .{ 4, 0 }, .{ 4, 5 } },
+        .{ .{ 4, 5 }, .{ 0, 5 } },
+        .{ .{ 0, 5 }, .{ 0, 0 } },
+    };
+    var wall_ids: [4]u64 = undefined;
+    for (wall_specs, 0..) |seg, idx| {
+        var rand: [32]u8 = undefined;
+        for (&rand, 0..) |*b, j| b.* = @truncate((idx + 1) * 31 + j);
+        try o.begin();
+        wall_ids[idx] = (try wall.createStraightWall(&g, .{
+            .storey_id = boot.storey,
+            .start = seg[0],
+            .end = seg[1],
+            .base_z = 0,
+            .thickness = 0.2,
+            .height = 2.8,
+            .name = "W",
+            .random_bytes = &rand,
+        })).wall_id;
+        _ = try o.commit(base);
+    }
+
+    // Add unrelated openings and IfcRelVoidsElement records.
+    try o.begin();
+    for (0..64) |k| {
+        var guid_buf: [22]u8 = undefined;
+        _ = try std.fmt.bufPrint(&guid_buf, "{d:0>22}", .{k + 1});
+        const opening = try o.createTyped(base, "IFCOPENINGELEMENT", &.{ .{ .string = &guid_buf }, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted });
+        var rel_guid: [22]u8 = undefined;
+        _ = try std.fmt.bufPrint(&rel_guid, "1{d:0>21}", .{k + 1});
+        _ = try o.createTyped(base, "IFCRELVOIDSELEMENT", &.{ .{ .string = &rel_guid }, .omitted, .omitted, .omitted, .{ .ref = wall_ids[0] }, .{ .ref = opening } });
+    }
+    _ = try o.commit(base);
+
+    const created_room = try room.detectRoomBoundary(&g, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 } });
+    const saved = try writer.buffered(t.allocator, base, &o);
+    defer t.allocator.free(saved.bytes);
+
+    const schema_ifc4: Schema = .ifc4;
+    const lookup: records.TypeLookup = .{
+        .context = &schema_ifc4,
+        .entityIndex = struct {
+            fn f(c_: *const anyopaque, name: []const u8) ?u16 {
+                return @as(*const Schema, @ptrCast(@alignCast(c_))).entityIndex(name);
+            }
+        }.f,
+        .entityName = struct {
+            fn f(c_: *const anyopaque, id: u16) []const u8 {
+                return @as(*const Schema, @ptrCast(@alignCast(c_))).entityName(id);
+            }
+        }.f,
+        .entityCount = schema_ifc4.entityCount(),
+    };
+    var reopened = try records.RecordStore.initEditable(t.allocator, try t.allocator.dupe(u8, saved.bytes), lookup, null);
+    defer reopened.deinit();
+    var o2 = edit.EditOverlay.init(t.allocator, @intCast(reopened.count()));
+    defer o2.deinit();
+    const g2: ctx.Graph = .{ .o = &o2, .base = .{ .store = &reopened, .schema = .ifc4 }, .a = arena.allocator() };
+    const reopened_room = try room.detectRoomBoundary(&g2, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 } });
+
+    try t.expectApproxEqAbs(created_room.area, reopened_room.area, 1e-9);
+    try t.expectEqualSlices(u64, created_room.wall_ids, reopened_room.wall_ids);
+    try t.expectApproxEqAbs(created_room.recommended_height, reopened_room.recommended_height, 1e-9);
+}

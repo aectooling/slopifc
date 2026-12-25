@@ -273,8 +273,9 @@ pub const ReadResult = struct {
 };
 
 /// IDs from one create, bootstrap or columnar builder call. `first_id` and
-/// `record_count` describe a builder's contiguous batch (zero otherwise).
-/// `row_ids` holds one ID per input row, in input order.
+/// `record_count` describe the contiguous batch written by a bootstrap or
+/// builder call (zero otherwise). `row_ids` holds one ID per input row, in
+/// input order.
 pub const CreatedView = extern struct {
     abi_version: u32 = 1,
     descriptor_size: u32 = @sizeOf(CreatedView),

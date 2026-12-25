@@ -437,6 +437,63 @@ const ActiveGuids = struct {
         return null;
     }
 };
+const Rel6Parts = struct {
+    prefix: []const u8,
+    attr5: []const u8,
+};
+
+/// Fast O(1) extraction of attributes 0..3 and attribute 5 for a canonical
+/// 6-attribute relationship record whose attribute 4 is a parenthesized list,
+/// avoiding an O(|RelatedObjects|) scan of attribute 4.
+fn fastRel6(text: []const u8) ?Rel6Parts {
+    if (text.len < 64) return null;
+    var iter = cold_host.parser_record_store.AttrIterator.init(text);
+    _ = iter.next() orelse return null; // 0: GlobalId
+    _ = iter.next() orelse return null; // 1: OwnerHistory
+    _ = iter.next() orelse return null; // 2: Name
+    const a3 = iter.next() orelse return null; // 3: Description
+    const a3_end = @intFromPtr(a3.ptr) - @intFromPtr(text.ptr) + a3.len;
+    var pos = a3_end;
+    while (pos < text.len and (text[pos] == ' ' or text[pos] == '\t' or text[pos] == '\r' or text[pos] == '\n')) pos += 1;
+    if (pos >= text.len or text[pos] != ',') return null;
+    pos += 1;
+    const prefix_end = pos;
+    while (pos < text.len and (text[pos] == ' ' or text[pos] == '\t' or text[pos] == '\r' or text[pos] == '\n')) pos += 1;
+    if (pos >= text.len or text[pos] != '(') return null;
+    const attr4_open = pos;
+
+    var end = text.len;
+    while (end > 0 and (text[end - 1] == ' ' or text[end - 1] == '\t' or text[end - 1] == '\r' or text[end - 1] == '\n')) end -= 1;
+    if (end == 0 or text[end - 1] != ';') return null;
+    end -= 1;
+    while (end > 0 and (text[end - 1] == ' ' or text[end - 1] == '\t' or text[end - 1] == '\r' or text[end - 1] == '\n')) end -= 1;
+    if (end == 0 or text[end - 1] != ')') return null;
+    const close_paren = end - 1;
+
+    var i = close_paren;
+    var depth: usize = 0;
+    while (i > attr4_open) {
+        i -= 1;
+        switch (text[i]) {
+            '0'...'9', '#', '$', '*', ' ', '\t', '\r', '\n' => {},
+            ')' => depth += 1,
+            '(' => {
+                if (depth == 0) return null;
+                depth -= 1;
+            },
+            ',' => if (depth == 0) {
+                var before_comma = i;
+                while (before_comma > attr4_open and (text[before_comma - 1] == ' ' or text[before_comma - 1] == '\t' or text[before_comma - 1] == '\r' or text[before_comma - 1] == '\n')) before_comma -= 1;
+                if (before_comma <= attr4_open or text[before_comma - 1] != ')') return null;
+                const open = std.mem.indexOfScalar(u8, text[0..prefix_end], '(') orelse return null;
+                return .{ .prefix = text[open + 1 .. prefix_end], .attr5 = text[i + 1 .. close_paren] };
+            },
+            else => return null,
+        }
+    }
+    return null;
+}
+
 pub fn referenceOwners(o: *edit.EditOverlay, base: edit.Base, id: u64, kind: u32, a: std.mem.Allocator) ![]const u64 {
     try o.ensureReferenceIndexForHelper(base);
     var result: IDs = .empty;
@@ -448,19 +505,47 @@ pub fn referenceOwners(o: *edit.EditOverlay, base: edit.Base, id: u64, kind: u32
         3 => reference.holderTypes(base, &.{"IFCRELDEFINESBYPROPERTIES"}),
         else => return error.InvalidPropertyRequest,
     };
+    const rel_props_type = base.schema.entityIndex("IFCRELDEFINESBYPROPERTIES");
+    const rel_type_type = base.schema.entityIndex("IFCRELDEFINESBYTYPE");
     for (try o.referenceHoldersOfTypes(base, id, permitted, a)) |holder| {
-        const text = try record(o, base, holder);
+        const entry = o.stagedState(base, try rowFor(o, base, holder)).record;
+        const text = o.bytes(base, entry);
         switch (kind) {
-            0, 3 => {
+            0 => {
+                if (containsReference(edit.EditOverlay.attr(text, 4) orelse continue, id)) try result.append(a, holder);
+            },
+            3 => {
+                if (rel_props_type != null and entry.type_id == rel_props_type.?) {
+                    if (fastRel6(text)) |parts| {
+                        if (!containsReference(parts.prefix, id) and !containsReference(parts.attr5, id)) {
+                            try result.append(a, holder);
+                            continue;
+                        }
+                    }
+                }
                 if (containsReference(edit.EditOverlay.attr(text, 4) orelse continue, id)) try result.append(a, holder);
             },
             1 => {
+                if (rel_props_type != null and entry.type_id == rel_props_type.?) {
+                    if (fastRel6(text)) |parts| {
+                        if (containsReference(parts.attr5, id)) try result.append(a, holder);
+                        continue;
+                    }
+                }
                 if (containsReference(edit.EditOverlay.attr(text, 5) orelse continue, id)) try result.append(a, holder);
             },
             2 => {
                 if (containsReference(edit.EditOverlay.attr(text, 5) orelse continue, id)) try result.appendSlice(a, try references(a, edit.EditOverlay.attr(text, 4).?));
             },
             4 => {
+                if (rel_type_type != null and entry.type_id == rel_type_type.?) {
+                    if (fastRel6(text)) |parts| {
+                        if (!containsReference(parts.prefix, id) and !containsReference(parts.attr5, id)) {
+                            try result.appendSlice(a, try references(a, parts.attr5));
+                            continue;
+                        }
+                    }
+                }
                 if (containsReference(edit.EditOverlay.attr(text, 4) orelse continue, id)) try result.appendSlice(a, try references(a, edit.EditOverlay.attr(text, 5) orelse continue));
             },
             else => unreachable,

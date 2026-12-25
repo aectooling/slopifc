@@ -44,7 +44,7 @@ export interface IfcEntitySelection extends Iterable<IfcEntity> {
   expressIDs(): Uint32Array | BigUint64Array
 }
 
-export interface IfcEntityStore {
+export interface IfcEntityStore extends Iterable<IfcEntity> {
   /** Look up by IFC Express ID. Numbers must be non-negative safe integers. */
   get(expressID: bigint | number): IfcEntity | undefined
   /** Look up by dense entity index — the render-data join key. */
@@ -59,4 +59,10 @@ export interface IfcEntityStore {
     type: string,
     options?: { includeSubtypes?: boolean },
   ): IfcEntitySelection
+  /**
+   * Express IDs of every live entity, in slot order, as a fresh caller-owned
+   * array: a `Uint32Array` when every ID fits in 32 bits, and a `BigUint64Array`
+   * only when an ID exceeds `0xffffffff`.
+   */
+  expressIDs(): Uint32Array | BigUint64Array
 }

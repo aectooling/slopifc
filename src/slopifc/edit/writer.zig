@@ -251,7 +251,50 @@ const Cursor = struct {
     touched_index: usize = 0,
     range_index: usize = 0,
     range_offset: u64 = 0,
+    last_byte: ?u8 = null,
+    deleted_gap: bool = false,
+    queued: []const u8 = "",
 
+    fn isWhitespace(byte: u8) bool {
+        return byte == ' ' or byte == '\t' or byte == '\r' or byte == '\n';
+    }
+    fn isHorizontalSpace(byte: u8) bool {
+        return byte == ' ' or byte == '\t';
+    }
+    fn isLineEnd(byte: u8) bool {
+        return byte == '\n' or byte == '\r';
+    }
+    fn needsSeparator(prev: ?u8, after: u8) bool {
+        const a = prev orelse return false;
+        if (isWhitespace(a) or isWhitespace(after)) return false;
+        if (a == ';') return false;
+        return true;
+    }
+    /// If `after` begins with optional horizontal spaces followed by one line
+    /// terminator (LF, CRLF or CR), return its byte length; otherwise null.
+    fn trailingLineEnd(after: []const u8) ?usize {
+        var i: usize = 0;
+        while (i < after.len and isHorizontalSpace(after[i])) i += 1;
+        if (i >= after.len) return null;
+        if (after[i] == '\r') {
+            return if (i + 1 < after.len and after[i + 1] == '\n') i + 2 else i + 1;
+        }
+        if (after[i] == '\n') return i + 1;
+        return null;
+    }
+    fn emit(self: *Cursor, span: []const u8) []const u8 {
+        std.debug.assert(span.len != 0);
+        if (self.deleted_gap) {
+            self.deleted_gap = false;
+            if (needsSeparator(self.last_byte, span[0])) {
+                self.queued = span;
+                self.last_byte = ' ';
+                return " ";
+            }
+        }
+        self.last_byte = span[span.len - 1];
+        return span;
+    }
     fn advance(self: *Cursor, range_length: u64, count: u32) void {
         self.range_offset += count;
         if (self.range_offset == range_length) {
@@ -291,6 +334,12 @@ const Cursor = struct {
         return null;
     }
     fn next(self: *Cursor, layout: *const Layout) !?[]const u8 {
+        if (self.queued.len != 0) {
+            const span = self.queued;
+            self.queued = "";
+            self.last_byte = span[span.len - 1];
+            return span;
+        }
         const owned = layout.base.store.owned;
         while (true) switch (self.phase) {
             .header_prefix => {
@@ -298,7 +347,7 @@ const Cursor = struct {
                 if (layout.overlay) |overlay| {
                     if (overlay.header) |patch| {
                         self.phase = .header_body;
-                        if (patch.start != 0) return owned[0..patch.start];
+                        if (patch.start != 0) return self.emit(owned[0..patch.start]);
                     }
                 }
             },
@@ -307,58 +356,100 @@ const Cursor = struct {
                 const patch = overlay.header.?;
                 self.source_offset = patch.end;
                 self.phase = .base_run;
-                return overlay.bytes(layout.base, patch.body);
+                const body = overlay.bytes(layout.base, patch.body);
+                if (body.len != 0) return self.emit(body);
             },
             .base_run => {
                 if (self.touched_index < layout.rows.len) {
                     const row = layout.rows[self.touched_index];
                     const start = layout.prefix + layout.base.store.recordStart(row);
                     self.phase = .touched;
-                    if (start != self.source_offset) return owned[self.source_offset..start];
+                    if (start != self.source_offset) {
+                        var run = owned[self.source_offset..start];
+                        // If the upcoming base record is deleted and owns its
+                        // line, drop its leading line indentation so nothing
+                        // remains for that line.
+                        if (layout.overlay.?.state(layout.base, row) != .record) {
+                            const base_end = try statementEnd(layout.base.store.recordAt(row).?);
+                            const rec_end = start + base_end;
+                            const boundary = if (row + 1 < layout.base.store.count())
+                                layout.prefix + layout.base.store.recordStart(row + 1)
+                            else
+                                layout.append_at;
+                            if (trailingLineEnd(owned[rec_end..boundary]) != null) {
+                                var trimmed = run.len;
+                                while (trimmed > 0 and isHorizontalSpace(run[trimmed - 1])) trimmed -= 1;
+                                const starts_line = if (trimmed > 0)
+                                    isLineEnd(run[trimmed - 1])
+                                else
+                                    (self.last_byte == null or isLineEnd(self.last_byte.?));
+                                if (starts_line) run = run[0..trimmed];
+                            }
+                        }
+                        if (run.len != 0) return self.emit(run);
+                    }
                 } else {
                     self.phase = if (layout.has_appends) .append_leading else .done;
-                    if (self.source_offset != layout.append_at) return owned[self.source_offset..layout.append_at];
+                    if (self.source_offset != layout.append_at) return self.emit(owned[self.source_offset..layout.append_at]);
                 }
             },
             .touched => {
                 const row = layout.rows[self.touched_index];
                 const state = layout.overlay.?.state(layout.base, row);
+                const start = layout.prefix + layout.base.store.recordStart(row);
                 const base_end = try statementEnd(layout.base.store.recordAt(row).?);
-                self.source_offset = layout.prefix + layout.base.store.recordStart(row) + base_end;
+                const rec_end = start + base_end;
                 self.touched_index += 1;
                 self.phase = .base_run;
                 if (state == .record) {
+                    self.source_offset = rec_end;
                     const replacement = layout.overlay.?.bytes(layout.base, state.record);
                     // Typed edits can retain the base record's trailing trivia.
                     // The source cursor emits that trivia exactly once.
-                    return replacement[0..try statementEnd(replacement)];
+                    return self.emit(replacement[0..try statementEnd(replacement)]);
                 }
-                // Always separate the joined source bytes. The parser tolerates
-                // stray inter-record bytes; joining them could create /* or ENDSEC.
-                return " ";
+                // Deleted base record: if it occupied its own line, skip its
+                // trailing horizontal whitespace and line break so zero bytes
+                // remain. Otherwise defer separation to `emit` only when the
+                // joined boundary bytes could merge tokens (e.g. /* or ENDSEC).
+                const boundary = if (row + 1 < layout.base.store.count())
+                    layout.prefix + layout.base.store.recordStart(row + 1)
+                else
+                    layout.append_at;
+                if (self.last_byte == null or isLineEnd(self.last_byte.?)) {
+                    if (trailingLineEnd(owned[rec_end..boundary])) |line_end| {
+                        self.source_offset = rec_end + line_end;
+                        self.deleted_gap = true;
+                        continue;
+                    }
+                }
+                self.source_offset = rec_end;
+                self.deleted_gap = true;
             },
             .append_leading => {
                 self.phase = .appended;
-                if (layout.leading_newline) return layout.newline;
+                if (self.last_byte == null or self.last_byte.? != '\n') return self.emit(layout.newline);
             },
             .appended => {
-                if (self.bulkSpan(layout)) |span| return span;
+                if (self.bulkSpan(layout)) |span| {
+                    if (span.len != 0) return self.emit(span);
+                }
                 if (self.nextAppended(layout)) |entry| {
                     self.phase = .append_newline;
                     const appended = layout.overlay.?.bytes(layout.base, entry);
                     // Helper clones can carry the original record's trivia;
                     // it stays with that original, never with the clone.
-                    return appended[0..try statementEnd(appended)];
+                    return self.emit(appended[0..try statementEnd(appended)]);
                 }
                 self.phase = .trailing;
             },
             .append_newline => {
                 self.phase = .appended;
-                return layout.newline;
+                return self.emit(layout.newline);
             },
             .trailing => {
                 self.phase = .done;
-                if (layout.append_at != owned.len) return owned[layout.append_at..];
+                if (layout.append_at != owned.len) return self.emit(owned[layout.append_at..]);
             },
             .done => return null,
         };
