@@ -439,3 +439,554 @@ test "compare review: fast path equals the full path over random edit scripts" {
         }
     }
 }
+
+test "compare (#296): zero-hashing census and O(affected) delta parity on scaled models and structural edge cases" {
+    // 1. 500 walls: 1 name edit, 1 added pset, 1 placement change, 1 geometry change,
+    //    1 added wall, 1 deleted wall, undo/redo, and save parity.
+    const scaled = try ct.Fixture.source(a, .{ .walls = 500 });
+    defer a.free(scaled);
+    const model = try Model.open(a, scaled, 301);
+    defer model.deinit();
+    const base = try model.acquire();
+    defer base.releaseLocked();
+
+    // Name edit on wall 1: fast path hashes only wall 1, exact parity with full.
+    try edit(model, &.{"#110=IFCWALL('0Cmp000000000000000110',#2,'Renamed Wall 1',$,$,#111,#112,$,$);"});
+    const renamed = try model.acquire();
+    defer renamed.releaseLocked();
+    {
+        const fast = try expectParity(base, renamed, .{});
+        defer fast.destroy();
+        try t.expect(fast.execution.fast_path);
+        try t.expect(fast.execution.hashed_base_rows <= 2);
+        try t.expectEqual(@as(usize, 1), fast.products.items.len);
+    }
+
+    // Add a new property set attached to wall 2 only (all appended rows).
+    {
+        try model.overlay.begin();
+        const o = &model.overlay;
+        const pval_id = try o.reserveIds(model.base(), 3);
+        const pset_id = pval_id + 1;
+        const rel_id = pval_id + 2;
+        var buf: [256]u8 = undefined;
+        _ = try o.create(model.base(), try std.fmt.bufPrint(&buf, "#{d}=IFCPROPERTYSINGLEVALUE('Acoustic',$,IFCLABEL('Rw50'),$);", .{pval_id}));
+        _ = try o.create(model.base(), try std.fmt.bufPrint(&buf, "#{d}=IFCPROPERTYSET('0Cmp000000000000900001',#2,'Pset_Acoustic',$,(#{d}));", .{ pset_id, pval_id }));
+        _ = try o.create(model.base(), try std.fmt.bufPrint(&buf, "#{d}=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000900002',#2,$,$,(#120),#{d});", .{ rel_id, pset_id }));
+        _ = try o.commit(model.base());
+    }
+    const with_pset = try model.acquire();
+    defer with_pset.releaseLocked();
+    {
+        const fast = try expectParity(renamed, with_pset, .{});
+        defer fast.destroy();
+        try t.expect(fast.execution.fast_path);
+        try t.expect(fast.execution.hashed_base_rows <= 60);
+        try t.expectEqual(@as(usize, 1), fast.products.items.len);
+        try t.expectEqual(@as(u64, 120), fast.products.items[0].to.?.id);
+    }
+
+    // Placement change, geometry change, and delete + undo/redo parity.
+    try edit(model, &.{"#114=IFCCARTESIANPOINT((9.,0.,0.));"});
+    const moved = try model.acquire();
+    defer moved.releaseLocked();
+    {
+        const fast = try expectParity(with_pset, moved, .{});
+        defer fast.destroy();
+    }
+    try edit(model, &.{"#117=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,6.,0.3);"});
+    const reshaped = try model.acquire();
+    defer reshaped.releaseLocked();
+    {
+        const fast = try expectParity(moved, reshaped, .{});
+        defer fast.destroy();
+    }
+    // Update containment, delete unreferenced wall 4 (#140), and add a new wall; verify parity + undo/redo.
+    {
+        try model.overlay.begin();
+        const o = &model.overlay;
+        try model.replace(50, "#50=IFCRELCONTAINEDINSPATIALSTRUCTURE('0Cmp000000000000000050',#2,$,$,(#110,#120),#40);");
+        _ = try o.delete(model.base(), 140);
+        const new_wall_id = try o.reserveIds(model.base(), 1);
+        var buf: [256]u8 = undefined;
+        _ = try o.create(model.base(), try std.fmt.bufPrint(&buf, "#{d}=IFCWALL('0Cmp000000000000900099',#2,'Added Wall',$,$,#111,#112,$,$);", .{new_wall_id}));
+        _ = try o.commit(model.base());
+    }
+    const deleted = try model.acquire();
+    defer deleted.releaseLocked();
+    {
+        const fast = try expectParity(reshaped, deleted, .{});
+        defer fast.destroy();
+        try t.expectEqual(@as(u64, 1), fast.counts.removed);
+        try t.expectEqual(@as(u64, 1), fast.counts.added);
+    }
+    _ = try model.overlay.undo();
+    const undone = try model.acquire();
+    defer undone.releaseLocked();
+    {
+        const fast = try expectParity(reshaped, undone, .{});
+        defer fast.destroy();
+        try t.expectEqual(@as(usize, 0), fast.entryCount());
+    }
+    _ = try model.overlay.redo();
+    const redone = try model.acquire();
+    defer redone.releaseLocked();
+    {
+        const fast = try expectParity(base, redone, .{});
+        defer fast.destroy();
+        const saved = try model.save();
+        defer a.free(saved);
+        const reopened = try ct.compareSources(scaled, saved, .{});
+        defer reopened.destroy();
+        const x = try ct.content(a, fast, 10);
+        defer a.free(x);
+        const y = try ct.content(a, reopened, 10);
+        defer a.free(y);
+        try t.expectEqualStrings(y, x);
+    }
+
+    // 2. Structural edge cases: top-down anonymous ordering (target > slot),
+    //    cyclic IfcLocalPlacement, and unsupported IfcGridPlacement.
+    const edge_rows =
+        \\#900=IFCWALL('0Cmp000000000000000900',#2,'TopDown',$,$,#901,#902,$,$);
+        \\#901=IFCLOCALPLACEMENT(#901,#903);
+        \\#902=IFCPRODUCTDEFINITIONSHAPE($,$,(#904));
+        \\#903=IFCAXIS2PLACEMENT3D(#905,$,$);
+        \\#904=IFCSHAPEREPRESENTATION(#20,'Body','SweptSolid',(#906));
+        \\#905=IFCCARTESIANPOINT((1.,2.,3.));
+        \\#906=IFCEXTRUDEDAREASOLID(#907,#903,#23,2.);
+        \\#907=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);
+        \\#910=IFCGRIDPLACEMENT(#903,$);
+        \\#911=IFCWALL('0Cmp000000000000000911',#2,'GridWall',$,$,#910,$,$,$);
+        \\
+    ;
+    const edge_src = try ct.Fixture.source(a, .{ .extra_records = edge_rows });
+    defer a.free(edge_src);
+    const edge_model = try Model.open(a, edge_src, 302);
+    defer edge_model.deinit();
+    const edge_base = try edge_model.acquire();
+    defer edge_base.releaseLocked();
+    try edit(edge_model, &.{"#110=IFCWALL('0Cmp000000000000000110',#2,'Edited',$,$,#111,#112,$,$);"});
+    const edge_head = try edge_model.acquire();
+    defer edge_head.releaseLocked();
+    const edge_fast = try expectParity(edge_base, edge_head, .{});
+    defer edge_fast.destroy();
+    try t.expect(edge_fast.execution.fast_path);
+}
+
+test "compare (#239): tolerance limits name the exhausted limit in coverage.reason" {
+    const defaults: compare.types.Limits = .{};
+    try t.expect(defaults.effectiveToleranceVisits(0) >= 4_194_304);
+    try t.expect(defaults.effectiveTolerancePayloadBytes(0) >= 128 << 20);
+    // Omitted (0) limits scale with paired root count; explicit values matching the
+    // default numeric floor are preserved verbatim and never inflated.
+    try t.expectEqual(@as(u64, 300_000 * 32), defaults.effectiveToleranceVisits(300_000));
+    try t.expectEqual(@as(u64, 300_000 * 512), defaults.effectiveTolerancePayloadBytes(300_000));
+    const explicit_direct: compare.types.Limits = .{
+        .tolerance_visits = compare.types.default_tolerance_visits,
+        .tolerance_payload_bytes = compare.types.default_tolerance_payload_bytes,
+    };
+    try t.expectEqual(compare.types.default_tolerance_visits, explicit_direct.effectiveToleranceVisits(300_000));
+    try t.expectEqual(compare.types.default_tolerance_payload_bytes, explicit_direct.effectiveTolerancePayloadBytes(300_000));
+    const wire = @import("compare/wire.zig");
+    const explicit_wire = wire.limits(.{
+        .tolerance_visits = compare.types.default_tolerance_visits,
+        .tolerance_payload_bytes = compare.types.default_tolerance_payload_bytes,
+    });
+    try t.expectEqual(compare.types.default_tolerance_visits, explicit_wire.effectiveToleranceVisits(300_000));
+    try t.expectEqual(compare.types.default_tolerance_payload_bytes, explicit_wire.effectiveTolerancePayloadBytes(300_000));
+    const omitted_wire = wire.limits(.{});
+    try t.expectEqual(@as(u64, 300_000 * 32), omitted_wire.effectiveToleranceVisits(300_000));
+    try t.expectEqual(@as(u64, 300_000 * 512), omitted_wire.effectiveTolerancePayloadBytes(300_000));
+
+    const before = try ct.Fixture.source(a, .{ .walls = 20 });
+    defer a.free(before);
+    const model = try Model.open(a, before, 303);
+    defer model.deinit();
+    const base = try model.acquire();
+    defer base.releaseLocked();
+
+    // Change the profile width of every wall so all 20 trigger representation descent.
+    try model.overlay.begin();
+    var buf: [128]u8 = undefined;
+    for (1..21) |k| {
+        const prof_id: u64 = 100 + 10 * @as(u64, @intCast(k)) + 7;
+        const stmt = try std.fmt.bufPrint(&buf, "#{d}=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,5.5,0.3);", .{prof_id});
+        try model.replace(prof_id, stmt);
+    }
+    _ = try model.overlay.commit(model.base());
+    const after = try model.acquire();
+    defer after.releaseLocked();
+
+    // Exhaust tolerance_visits first.
+    const by_visits = try expectParity(base, after, .{ .limits = .{ .tolerance_visits = 20, .tolerance_payload_bytes = 10_000_000 } });
+    defer by_visits.destroy();
+    try t.expectEqual(compare.result.Status.partial, by_visits.status);
+    try t.expect(by_visits.execution.tolerance_exhausted);
+    const rep_v = by_visits.coverage[@backingInt(compare.types.Category.representation)];
+    try t.expectEqual(compare.types.CoverageState.partial, rep_v.state);
+    try t.expectEqualStrings("tolerance_visits", rep_v.reason);
+
+    // Exhaust tolerance_payload_bytes first.
+    const by_bytes = try expectParity(base, after, .{ .limits = .{ .tolerance_visits = 10_000_000, .tolerance_payload_bytes = 400 } });
+    defer by_bytes.destroy();
+    try t.expectEqual(compare.result.Status.partial, by_bytes.status);
+    try t.expect(by_bytes.execution.tolerance_exhausted);
+    const rep_b = by_bytes.coverage[@backingInt(compare.types.Category.representation)];
+    try t.expectEqual(compare.types.CoverageState.partial, rep_b.state);
+    try t.expectEqualStrings("tolerance_payload_bytes", rep_b.reason);
+}
+
+test "compare review: buildCensus cancellation and allocation failure safety (no double free or leak)" {
+    const control_mod = @import("compare/control.zig");
+    const sources = [_][]const u8{
+        // Ordinary fixture (exercises Census.buildFast).
+        try ct.Fixture.source(a, .{ .material = "Concrete" }),
+        // Anonymous cycle fixture (exercises Census.indexFromAudit fallback).
+        try ct.Fixture.source(a, .{
+            .extra_records = "#950=IFCSHAPEREPRESENTATION(#20,'Body','SweptSolid',(#951));\n#951=IFCMAPPEDITEM(#952,#951);\n#952=IFCREPRESENTATIONMAP(#21,#950);\n",
+        }),
+    };
+    defer for (sources) |s| a.free(s);
+
+    const ProbeCtx = struct {
+        token: std.atomic.Value(u32) = .init(0),
+        target: control_mod.Phase,
+
+        fn observe(ctx: *anyopaque, phase: control_mod.Phase, _: usize, after: bool) void {
+            if (after) return;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (phase == self.target) self.token.store(1, .release);
+        }
+    };
+
+    const CheckAlloc = struct {
+        fn run(alloc: std.mem.Allocator, borrow: *const pin.Borrow, table: *const compare.evidence.TypeTable) !void {
+            var census = try compare.engine.buildCensus(alloc, borrow, table, .{}, null);
+            census.deinit(alloc);
+        }
+    };
+
+    for (sources, 0..) |src, idx| {
+        const model = try Model.open(a, src, 400 + idx);
+        defer model.deinit();
+        const snap = try model.acquire();
+        defer snap.releaseLocked();
+        var borrow = try pin.Borrow.begin(snap);
+        defer borrow.end();
+        var table = try compare.evidence.TypeTable.init(a, borrow.schema());
+        defer table.deinit(a);
+
+        // 1. Cancellation on the very first `.walk` (and `.traversal`) check must not double-free or leak.
+        for ([_]control_mod.Phase{ .walk, .traversal }) |phase| {
+            var probe_ctx: ProbeCtx = .{ .target = phase };
+            const ctrl: control_mod.Control = .{
+                .cancellation = &probe_ctx.token,
+                .probe = .{ .context = &probe_ctx, .observe = ProbeCtx.observe },
+            };
+            try t.expectError(error.Cancelled, compare.engine.buildCensus(a, &borrow, &table, ctrl, null));
+        }
+
+        // 2. Exhaustive OOM injection across every allocation in buildCensus (both fast and audit fallback).
+        try t.checkAllAllocationFailures(a, CheckAlloc.run, .{ &borrow, &table });
+    }
+}
+
+test "compare review: sparse product selection is linear when many touched walls share one containment" {
+    const control_mod = @import("compare/control.zig");
+    const CountProbe = struct {
+        checks: usize = 0,
+        fn observe(ctx: *anyopaque, phase: control_mod.Phase, _: usize, after: bool) void {
+            if (!after and phase == .traversal) {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.checks += 1;
+            }
+        }
+    };
+
+    var counts: [2]usize = undefined;
+    for ([_]u32{ 1000, 4000 }, 0..) |n, idx| {
+        const contained = try a.alloc(u32, n);
+        defer a.free(contained);
+        for (contained, 0..) |*slot, i| slot.* = @intCast(i + 1);
+        const src = try ct.Fixture.source(a, .{ .walls = n, .contained_walls = contained });
+        defer a.free(src);
+        const model = try Model.open(a, src, 410 + idx);
+        defer model.deinit();
+        const base = try model.acquire();
+        defer base.releaseLocked();
+
+        // Build census once before editing.
+        var base_borrow = try pin.Borrow.begin(base);
+        var table = try compare.evidence.TypeTable.init(a, base_borrow.schema());
+        defer table.deinit(a);
+        var census = try compare.engine.buildCensus(a, &base_borrow, &table, .{}, null);
+        defer census.deinit(a);
+        base_borrow.end();
+
+        try model.overlay.begin();
+        var buf: [256]u8 = undefined;
+        var g: [22]u8 = undefined;
+        for (1..n + 1) |k| {
+            const b: u64 = 100 + 10 * @as(u64, @intCast(k));
+            const stmt = try std.fmt.bufPrint(&buf, "#{d}=IFCWALL('{s}',#2,'Edited {d}',$,$,#{d},#{d},$,$);", .{ b, ct.Fixture.guid(&g, @intCast(b)), k, b + 1, b + 2 });
+            try model.replace(b, stmt);
+        }
+        _ = try model.overlay.commit(model.base());
+        const head = try model.acquire();
+        defer head.releaseLocked();
+
+        var pair = try ct.Pair.initSnapshots(base, head);
+        defer pair.deinit();
+        var probe: CountProbe = .{};
+        const Cache = struct {
+            c: *const compare.engine.Census,
+            fn get(ctx: *anyopaque, _: *const pin.Borrow, _: *const compare.evidence.TypeTable, _: control_mod.Control, _: ?compare.engine.AbortEndpoints) !*const compare.engine.Census {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                return self.c;
+            }
+        };
+        var cache: Cache = .{ .c = &census };
+        const res = try compare.compare(
+            a,
+            .{ .borrow = &pair.borrows[0], .census = .{ .context = &cache, .get = Cache.get } },
+            .{ .borrow = &pair.borrows[1] },
+            .{ .control = .{ .probe = .{ .context = &probe, .observe = CountProbe.observe } } },
+        );
+        defer res.destroy();
+        try t.expect(res.execution.fast_path);
+        try t.expectEqual(@as(usize, n), res.products.items.len);
+        counts[idx] = probe.checks;
+    }
+    // Scaling 4x walls (500 -> 2000) must stay linear (< 6x traversal checks; quadratic would be ~16x).
+    try t.expect(counts[1] < counts[0] * 6);
+}
+
+test "compare review: over_budget entry detail names depth_limit and multi-category coverage shares limit reason" {
+    // Reproducer A: profile width change with depth = 1 -> over_budget entry detail names depth_limit.
+    {
+        const before = try ct.Fixture.source(a, .{ .walls = 1, .contained_walls = &.{1}, .xdim = "4." });
+        defer a.free(before);
+        const after = try ct.Fixture.source(a, .{ .walls = 1, .contained_walls = &.{1}, .xdim = "6." });
+        defer a.free(after);
+        const res = try ct.compareSources(before, after, .{ .limits = .{ .depth = 1 } });
+        defer res.destroy();
+        try t.expectEqual(compare.result.Status.partial, res.status);
+        const rep = res.coverage[@backingInt(compare.types.Category.representation)];
+        try t.expectEqual(compare.types.CoverageState.partial, rep.state);
+        try t.expectEqualStrings("depth_limit", rep.reason);
+        var found_detail = false;
+        for (res.allEntries()) |entry| {
+            if (entry.section == .unresolved and entry.kind == .over_budget) {
+                try t.expect(std.mem.indexOf(u8, entry.detail, "depth_limit") != null);
+                found_detail = true;
+            }
+        }
+        try t.expect(found_detail);
+    }
+
+    // Reproducer B: material name change with tolerance_visits = 1 -> both attributes and relationships
+    // coverage are partial AND both report reason "tolerance_visits".
+    {
+        const before = try ct.Fixture.source(a, .{ .walls = 1, .contained_walls = &.{1}, .material = "one" });
+        defer a.free(before);
+        const after = try ct.Fixture.source(a, .{ .walls = 1, .contained_walls = &.{1}, .material = "two" });
+        defer a.free(after);
+        const res = try ct.compareSources(before, after, .{ .limits = .{ .tolerance_visits = 1 } });
+        defer res.destroy();
+        try t.expectEqual(compare.result.Status.partial, res.status);
+        const attr_cov = res.coverage[@backingInt(compare.types.Category.attributes)];
+        const rel_cov = res.coverage[@backingInt(compare.types.Category.relationships)];
+        try t.expectEqual(compare.types.CoverageState.partial, attr_cov.state);
+        try t.expectEqual(compare.types.CoverageState.partial, rel_cov.state);
+        try t.expectEqualStrings("tolerance_visits", attr_cov.reason);
+        try t.expectEqualStrings("tolerance_visits", rel_cov.reason);
+    }
+}
+
+test "compare review: commented STEP placement attributes produce zero unresolved census roots" {
+    const plain = try ct.Fixture.source(a, .{});
+    defer a.free(plain);
+    const commented = try replaceOnce(a, plain, "#21=IFCAXIS2PLACEMENT3D(#22,$,$);", "#21=IFCAXIS2PLACEMENT3D(#22,/*ok*/$,$);");
+    defer a.free(commented);
+
+    const model = try Model.open(a, commented, 420);
+    defer model.deinit();
+    const base = try model.acquire();
+    defer base.releaseLocked();
+    {
+        var borrow = try pin.Borrow.begin(base);
+        defer borrow.end();
+        var table = try compare.evidence.TypeTable.init(a, borrow.schema());
+        defer table.deinit(a);
+        var census = try compare.engine.buildCensus(a, &borrow, &table, .{}, null);
+        defer census.deinit(a);
+        try t.expectEqual(@as(usize, 0), census.unresolved.len);
+    }
+
+    try edit(model, &.{"#110=IFCWALL('0Cmp000000000000000110',#2,'CommentedOK',$,$,#111,#112,$,$);"});
+    const head = try model.acquire();
+    defer head.releaseLocked();
+    const fast = try expectParity(base, head, .{});
+    defer fast.destroy();
+    try t.expect(fast.execution.fast_path);
+    try t.expectEqual(compare.result.Status.complete, fast.status);
+    try t.expectEqual(@as(usize, 1), fast.products.items.len);
+}
+
+test "compare review: duplicate-heavy GUID indexing is O(N) on buildFast and indexFromAudit with exact rank order and OOM/cancel safety" {
+    const census_mod = @import("compare/census.zig");
+    const control_mod = @import("compare/control.zig");
+    const dup_guid: [22]u8 = "0000000000000000000000".*;
+
+    const buildDupSource = struct {
+        fn make(alloc: std.mem.Allocator, dup_count: usize, with_cycle: bool) ![]u8 {
+            var extra: std.Io.Writer.Allocating = .init(alloc);
+            defer extra.deinit();
+            const w = &extra.writer;
+            for (0..dup_count) |i| {
+                try w.print("#{d}=IFCWALL('{s}',#2,'Dup {d}',$,$,#111,#112,$,$);\n", .{ 1000 + i, dup_guid, i });
+            }
+            if (with_cycle) {
+                try w.writeAll("#950=IFCSHAPEREPRESENTATION(#20,'Body','SweptSolid',(#951));\n#951=IFCMAPPEDITEM(#952,#951);\n#952=IFCREPRESENTATIONMAP(#21,#950);\n");
+            }
+            return ct.Fixture.source(alloc, .{ .extra_records = extra.written() });
+        }
+    }.make;
+
+    // 1. Scaling & exact rank order on 4,096 walls sharing the placeholder GUID.
+    const dup_count: usize = 4096;
+    const big_src = try buildDupSource(a, dup_count, false);
+    defer a.free(big_src);
+    const big_model = try Model.open(a, big_src, 430);
+    defer big_model.deinit();
+    const big_base = try big_model.acquire();
+    defer big_base.releaseLocked();
+
+    {
+        var borrow = try pin.Borrow.begin(big_base);
+        defer borrow.end();
+        var table = try compare.evidence.TypeTable.init(a, borrow.schema());
+        defer table.deinit(a);
+
+        // Direct buildFast path.
+        var fast_census: compare.engine.Census = .{};
+        defer fast_census.deinit(a);
+        _ = try fast_census.buildFast(a, &borrow, &table, .{});
+        try t.expect(fast_census.guid_insert_probes <= fast_census.roots.len * 4);
+
+        var expected_ranks: std.ArrayList(u32) = .empty;
+        defer expected_ranks.deinit(a);
+        for (fast_census.roots, 0..) |root, rank| {
+            if (root.valid and std.mem.eql(u8, &root.guid, &dup_guid)) {
+                try expected_ranks.append(a, @intCast(rank));
+            }
+        }
+        try t.expectEqual(dup_count, expected_ranks.items.len);
+
+        var fast_occupied: usize = 0;
+        for (fast_census.guid_table) |head| {
+            if (head != census_mod.empty_rank) fast_occupied += 1;
+        }
+        // Only one bucket per distinct valid GUID (base fixture roots + 1 shared placeholder GUID).
+        try t.expectEqual(fast_census.roots.len - dup_count + 1, fast_occupied);
+
+        var fast_matches: std.ArrayList(u32) = .empty;
+        defer fast_matches.deinit(a);
+        try fast_census.appendRootsWithGuid(dup_guid, a, &fast_matches);
+        try t.expectEqualSlices(u32, expected_ranks.items, fast_matches.items);
+
+        // Unique GUID and absent GUID lookups still work cleanly.
+        var unique_matches: std.ArrayList(u32) = .empty;
+        defer unique_matches.deinit(a);
+        var proj_guid: [22]u8 = undefined;
+        _ = ct.Fixture.guid(&proj_guid, 1);
+        try fast_census.appendRootsWithGuid(proj_guid, a, &unique_matches);
+        try t.expectEqual(@as(usize, 1), unique_matches.items.len);
+        unique_matches.clearRetainingCapacity();
+        try fast_census.appendRootsWithGuid("0Cmp999999999999999999".*, a, &unique_matches);
+        try t.expectEqual(@as(usize, 0), unique_matches.items.len);
+
+        // Direct indexFromAudit path over the exact same roots.
+        var audit_census: compare.engine.Census = .{};
+        defer audit_census.deinit(a);
+        audit_census.roots = try a.dupe(@import("compare/identity.zig").Root, fast_census.roots);
+        try audit_census.indexFromAudit(a, &borrow, &table, .{});
+        try t.expect(audit_census.guid_insert_probes <= audit_census.roots.len * 4);
+
+        var audit_occupied: usize = 0;
+        for (audit_census.guid_table) |head| {
+            if (head != census_mod.empty_rank) audit_occupied += 1;
+        }
+        try t.expectEqual(fast_occupied, audit_occupied);
+        try t.expectEqualSlices(u32, fast_census.irregular, audit_census.irregular);
+
+        var audit_matches: std.ArrayList(u32) = .empty;
+        defer audit_matches.deinit(a);
+        try audit_census.appendRootsWithGuid(dup_guid, a, &audit_matches);
+        try t.expectEqualSlices(u32, expected_ranks.items, audit_matches.items);
+
+        // End-to-end buildCensus (exercises buildFast -> full audit -> indexFromAudit).
+        var built = try compare.engine.buildCensus(a, &borrow, &table, .{}, null);
+        defer built.deinit(a);
+        try t.expect(built.guid_insert_probes <= built.roots.len * 4);
+        var built_matches: std.ArrayList(u32) = .empty;
+        defer built_matches.deinit(a);
+        try built.appendRootsWithGuid(dup_guid, a, &built_matches);
+        try t.expectEqualSlices(u32, expected_ranks.items, built_matches.items);
+    }
+
+    // Fast-path vs full compare parity on a duplicate-heavy model after an edit.
+    try edit(big_model, &.{"#110=IFCWALL('0Cmp000000000000000110',#2,'RenamedWithDups',$,$,#111,#112,$,$);"});
+    const big_head = try big_model.acquire();
+    defer big_head.releaseLocked();
+    const parity = try expectParity(big_base, big_head, .{});
+    defer parity.destroy();
+    try t.expect(parity.execution.fast_path);
+
+    // 2. OOM injection & cancellation safety on duplicate-heavy fixtures (both buildFast and indexFromAudit).
+    const ProbeCtx = struct {
+        token: std.atomic.Value(u32) = .init(0),
+        target: control_mod.Phase,
+
+        fn observe(ctx: *anyopaque, phase: control_mod.Phase, _: usize, after: bool) void {
+            if (after) return;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (phase == self.target) self.token.store(1, .release);
+        }
+    };
+    const CheckAlloc = struct {
+        fn run(alloc: std.mem.Allocator, borrow: *const pin.Borrow, table: *const compare.evidence.TypeTable) !void {
+            var census = try compare.engine.buildCensus(alloc, borrow, table, .{}, null);
+            census.deinit(alloc);
+        }
+    };
+
+    const oom_sources = [_][]const u8{
+        try buildDupSource(a, 16, false),
+        try buildDupSource(a, 16, true),
+    };
+    defer for (oom_sources) |s| a.free(s);
+
+    for (oom_sources, 0..) |src, idx| {
+        const model = try Model.open(a, src, 435 + idx);
+        defer model.deinit();
+        const snap = try model.acquire();
+        defer snap.releaseLocked();
+        var borrow = try pin.Borrow.begin(snap);
+        defer borrow.end();
+        var table = try compare.evidence.TypeTable.init(a, borrow.schema());
+        defer table.deinit(a);
+
+        for ([_]control_mod.Phase{ .walk, .traversal }) |phase| {
+            var probe_ctx: ProbeCtx = .{ .target = phase };
+            const ctrl: control_mod.Control = .{
+                .cancellation = &probe_ctx.token,
+                .probe = .{ .context = &probe_ctx, .observe = ProbeCtx.observe },
+            };
+            try t.expectError(error.Cancelled, compare.engine.buildCensus(a, &borrow, &table, ctrl, null));
+        }
+
+        try t.checkAllAllocationFailures(a, CheckAlloc.run, .{ &borrow, &table });
+    }
+}

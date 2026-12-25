@@ -64,20 +64,29 @@ export type IfcCompareKind = typeof KINDS[number]
 const STATUSES = ['added', 'removed', 'changed', 'unresolved'] as const
 export type IfcCompareProductStatus = typeof STATUSES[number]
 
-/** C1a `types.Limits`; omitted fields keep the engine default. */
+/** C1a `types.Limits`; omitted or 0 fields keep the engine default. */
 export interface IfcCompareLimits {
-  /** Node, edge and leaf visits; 0 or absent is unbounded. */
+  /** Node, edge and leaf visits across evidence hashing and descent. Default: 0 (unbounded). */
   readonly work?: number
+  /** Owner-local shared subgraph digest memo entries per side. Default: 1,048,576. */
   readonly memoEntries?: number
+  /** Maximum retained unresolved entries; further issues are counted only. Default: 10,000. */
   readonly issues?: number
+  /** Paired node, edge or leaf visits for tolerance and mismatch descent. Default: 4,194,304 (scales at 32 per paired root). */
   readonly toleranceVisits?: number
+  /** Typed tolerance-path payload bytes charged during descent. Default: 128 MiB (scales at 512 bytes per paired root). */
   readonly tolerancePayloadBytes?: number
+  /** Recursion depth bound for anonymous subgraphs; deeper scopes are over_budget. Default: 192. */
   readonly depth?: number
+  /** Default rows per page (up to 500). Default: 50. */
   readonly pageRows?: number
+  /** Maximum bytes retained in each STEP value preview. Default: 4,096. */
   readonly previewBytes?: number
-  /** Root descriptors per side before `capacity_exceeded`; 0 is unbounded. */
+  /** Root descriptors per side before `capacity_exceeded`. Default: 0 (unbounded). */
   readonly roots?: number
+  /** Same-base fast path: marked rows before overflowing to the full comparison. Default: 1,048,576. */
   readonly walkRows?: number
+  /** Same-base fast path: upward walk passes before overflowing to the full comparison. Default: 16. */
   readonly walkPasses?: number
 }
 

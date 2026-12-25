@@ -286,6 +286,7 @@ try
                 comparison.Summary.GetProperty("endpoints").GetProperty("to").GetProperty("revision").GetString() == "1" &&
                 comparison.Summary.GetProperty("endpoints").GetProperty("from").GetProperty("source_digest").GetString() == Convert.ToHexString(sourceDigest).ToLowerInvariant() &&
                 comparison.Summary.GetProperty("counts").GetProperty("products").GetProperty("removed").GetInt64() == 0, "attached base compares against its edits on the same-base fast path");
+        SlopIfc.Tests.CompareChecks.Run(Check);
     }
 }
 finally
