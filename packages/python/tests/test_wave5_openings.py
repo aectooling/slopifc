@@ -1003,3 +1003,57 @@ def test_issue_188_closed_host_distant_opening_under_low_max_segments(tmp_path, 
             assert details == []
         else:
             assert details == [("opening_fallback", "opening_no_intersection")]
+
+
+def test_issue_235_thin_plate_small_hole_and_complete_removal(tmp_path):
+    """classifyRemoval must never misclassify a thin-plate through-opening or complete removal as a film."""
+    def _build_and_run(precision: float, cut_size: float, tag: str):
+        step = f"""ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION((''),'2;1');
+FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#2=IFCUNITASSIGNMENT((#1));
+#3=IFCCARTESIANPOINT((0.,0.,0.));
+#4=IFCAXIS2PLACEMENT3D(#3,$,$);
+#5=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,{precision:.9f},#4,$);
+#6=IFCPROJECT('P',$,'ThinPlate',$,$,$,$,(#5),#2);
+#7=IFCLOCALPLACEMENT($,#4);
+#8=IFCCARTESIANPOINTLIST3D(((500.,500.,0.),(501.,500.,0.),(501.,501.,0.),(500.,501.,0.),(500.,500.,0.0005),(501.,500.,0.0005),(501.,501.,0.0005),(500.,501.,0.0005)));
+#9=IFCTRIANGULATEDFACESET(#8,$,.T.,((4,3,2),(4,2,1),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)),$);
+#10=IFCSHAPEREPRESENTATION(#5,'Body','Tessellation',(#9));
+#11=IFCPRODUCTDEFINITIONSHAPE($,$,(#10));
+#12=IFCPLATE('000000000000000000235M',$,'Thin plate',$,$,#7,#11,$,$);
+#20=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,{cut_size:.8f},{cut_size:.8f});
+#21=IFCCARTESIANPOINT((500.5,500.5,-0.1));
+#22=IFCAXIS2PLACEMENT3D(#21,$,$);
+#23=IFCDIRECTION((0.,0.,1.));
+#24=IFCEXTRUDEDAREASOLID(#20,#22,#23,0.2);
+#25=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#24));
+#26=IFCPRODUCTDEFINITIONSHAPE($,$,(#25));
+#27=IFCOPENINGELEMENT('000000000000000000235N',$,'Opening',$,$,#7,#26,$,.OPENING.);
+#28=IFCRELVOIDSELEMENT('000000000000000000235O',$,$,$,#12,#27);
+ENDSEC;
+END-ISO-10303-21;
+"""
+        path = tmp_path / f"thin_plate_{tag}.ifc"
+        path.write_text(step, encoding="utf-8")
+        with slopifc.open(path) as file:
+            g = file.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict", diagnostic_capacity=16))
+            assert g.report["records"] == []
+            if len(g.instances.entity_indices) == 0:
+                return 0, None
+            return len(g.instances.entity_indices), g.instance_mesh(0)
+
+    # 0.5 mm square through-opening in a 0.5 mm plate (0.1 mm precision) -> 32 tris, open vertical ray.
+    n_hole, mesh_hole = _build_and_run(0.0001, 0.0005, "hole")
+    assert n_hole == 1 and mesh_hole is not None
+    assert len(mesh_hole.triangles) == 32
+    assert _vertical_ray_hits(mesh_hole, 500.5, 500.5) == []
+
+    # 3.0 m opening completely removing the 0.5 mm plate (0.25 mm precision) -> empty (0 instances).
+    n_empty, _ = _build_and_run(0.00025, 3.0, "complete")
+    assert n_empty == 0

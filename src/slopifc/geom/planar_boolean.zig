@@ -85,9 +85,12 @@ pub const Budget = struct {
     /// Whether some faces came so close that storing them as f32 could join
     /// them or make them change places.
     narrow: bool = false,
-    /// Set by `subtract` when the arranged subtraction removed only a
-    /// sub-tolerance film (characteristic thickness <= 2 * tolerance).
-    last_cut_film: bool = false,
+    /// Arranged `left \cap right` divergence-theorem metrics from the latest `.cut`
+    /// subtraction so `classifyRemoval` can distinguish sub-tolerance coplanar
+    /// re-cut jitter from genuine cuts and complete removals.
+    last_cut_removed_vol3: f64 = 0,
+    last_cut_removed_area: f64 = 0,
+    last_cut_tolerance: f64 = 0,
 
     pub const max_work = 400_000_000;
 
@@ -1672,10 +1675,35 @@ pub fn classifyRemoval(a: A, budget: *Budget, solid: Solid, cutter: Solid) Error
         tries -= 1;
         if (tries == 0) break;
     }
-    budget.last_cut_film = false;
+    budget.last_cut_removed_vol3 = 0;
+    budget.last_cut_removed_area = 0;
+    budget.last_cut_tolerance = 0;
     const rest = subtract(a, budget, solid, &.{cutter}) catch |err| return if (err == error.BooleanOperationFailed) .cut else err;
-    if (rest == null) return .none;
-    return if (budget.last_cut_film) .film else .cut;
+    const cut_solid = rest orelse return .none;
+    // Complete removal is never a sub-tolerance film.
+    if (cut_solid.tris.len == 0) return .cut;
+    const orig_vol = volume6(solid) / 6.0;
+    const kept_vol = volume6(cut_solid) / 6.0;
+    if (!(orig_vol > 0) or !(kept_vol > 0)) return .cut;
+    var host_area: f64 = 0;
+    for (solid.tris) |t| {
+        const p0 = solid.verts[t[0]];
+        const p1 = solid.verts[t[1]];
+        const p2 = solid.verts[t[2]];
+        host_area += 0.5 * vec.length(vec.cross(vec.sub(p1, p0), vec.sub(p2, p0)));
+    }
+    if (!(host_area > 0)) return .cut;
+    const box_min_span = lesser(box.hi[0] - box.lo[0], lesser(box.hi[1] - box.lo[1], box.hi[2] - box.lo[2]));
+    // Use min of AABB span and rotation-invariant mean thickness (2V/A) so thin
+    // plates stay protected even when rotated off-axis.
+    const host_thickness = lesser(box_min_span, 2.0 * orig_vol / host_area);
+    const removed_vol = greater(budget.last_cut_removed_vol3 / 3.0, 0);
+    const removed_area = budget.last_cut_removed_area;
+    const film_limit = lesser(2.0 * budget.last_cut_tolerance, 0.01 * host_thickness);
+    if (removed_area > 0 and removed_vol < 1e-3 * orig_vol and 2.0 * removed_vol <= film_limit * removed_area) {
+        return .film;
+    }
+    return .cut;
 }
 
 /// Whether the cutter takes more than a film from the solid. Their boxes may
@@ -2157,8 +2185,9 @@ const Arrangement = struct {
         if (!try self.consistent()) return error.BooleanOperationFailed;
         if (self.purpose == .cut and !self.changed) return null;
         if (self.op == .subtract and self.purpose == .cut) {
-            const vol3 = greater(self.removed_vol3, 0);
-            self.budget.last_cut_film = self.removed_area > 0 and (2.0 / 3.0) * vol3 <= 2.0 * self.tolerance.everywhere * self.removed_area;
+            self.budget.last_cut_removed_vol3 = self.removed_vol3;
+            self.budget.last_cut_removed_area = self.removed_area;
+            self.budget.last_cut_tolerance = self.tolerance.everywhere;
         }
         // The final sort is complete. Reuse its budget for triangulation.
         self.spare.deinit(self.budget.scratch);

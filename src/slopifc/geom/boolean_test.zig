@@ -2086,3 +2086,57 @@ test "opening curve limits preserve closed host for distant rod (#188)" {
         }
     }
 }
+
+test "thin 0.5 mm plate cuts small square opening and complete removal cleanly at 500 m (#235)" {
+    const full = @import("geom.zig");
+    // Case 1: 0.5 mm square through-opening in a 0.5 mm thick plate with 0.1 mm precision -> carved (32 tris).
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(0.0001);
+        const pts = try m.add("IFCCARTESIANPOINTLIST3D(((500.,500.,0.),(501.,500.,0.),(501.,501.,0.),(500.,501.,0.),(500.,500.,0.0005),(501.,500.,0.0005),(501.,501.,0.0005),(500.,501.,0.0005)))", .{});
+        const plate = try m.add("IFCTRIANGULATEDFACESET(#{d},$,.T.,((4,3,2),(4,2,1),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)),$)", .{pts});
+        const cutter = try m.box(.{ 500.49975, 500.49975, -0.1 }, .{ 500.50025, 500.50025, 0.1 });
+        const host = try m.wall(plate, &.{cutter});
+        var file = try m.parse();
+        defer file.deinit();
+        var ctx = try full.PreparationContext.init(testing.allocator, &file);
+        defer ctx.deinit();
+        var report: geom.diagnostic.Report = .{ .mode = .strict };
+        const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+        defer {
+            for (groups) |*g| g.mesh.deinit();
+            testing.allocator.free(groups);
+        }
+        try testing.expectEqual(@as(usize, 0), report.observed_count);
+        try testing.expectEqual(@as(usize, 1), groups.len);
+        try testing.expectEqual(@as(u32, 32), groups[0].mesh.nt);
+    }
+    // Case 2: 3 m opening completely removing a 0.5 mm thick plate with 0.25 mm precision -> empty.
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(0.00025);
+        const pts = try m.add("IFCCARTESIANPOINTLIST3D(((500.,500.,0.),(501.,500.,0.),(501.,501.,0.),(500.,501.,0.),(500.,500.,0.0005),(501.,500.,0.0005),(501.,501.,0.0005),(500.,501.,0.0005)))", .{});
+        const plate = try m.add("IFCTRIANGULATEDFACESET(#{d},$,.T.,((4,3,2),(4,2,1),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)),$)", .{pts});
+        const cutter = try m.box(.{ 499.0, 499.0, -0.1 }, .{ 502.0, 502.0, 0.1 });
+        const host = try m.wall(plate, &.{cutter});
+        var file = try m.parse();
+        defer file.deinit();
+        var ctx = try full.PreparationContext.init(testing.allocator, &file);
+        defer ctx.deinit();
+        var report: geom.diagnostic.Report = .{ .mode = .strict };
+        const groups = try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true);
+        defer if (groups) |gs| {
+            for (gs) |*g| g.mesh.deinit();
+            testing.allocator.free(gs);
+        };
+        try testing.expectEqual(@as(usize, 0), report.observed_count);
+        const total_tris: u32 = if (groups) |gs| blk: {
+            var n: u32 = 0;
+            for (gs) |g| n += g.mesh.nt;
+            break :blk n;
+        } else 0;
+        try testing.expectEqual(@as(u32, 0), total_tris);
+    }
+}
