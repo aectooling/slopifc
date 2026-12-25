@@ -2725,4 +2725,121 @@ test "review regressions: component-local cancellation, large-offset cap, OOM sa
             }
         }
     }
+
+    // 8. Separated clearance must be 100% cache-invariant when an attached doubled opposite-winding
+    //    triangle extends past a closed shell: cold cache ({p,q}), warm-after ({p,q,r}), and
+    //    warm-before ({r,p,q}) must all agree at flags 2 & 34 across limits 0.125 and 1.125.
+    {
+        const v = vertices ++ [_]f32{ 2, 0.25, 0.5, 2, 0.75, 0.5 };
+        const idx = indices ++ [_]u32{ 1, 8, 9, 1, 9, 8 };
+        const m = t.Mesh{ .vertices = &v, .indices = &idx, .stride = 3, .bounds = .{ .lo = @splat(0), .hi = .{ 2, 1, 1 } } };
+        var c_cp = t.Control{ .req = .{} };
+        const cp = try narrow.buildComponents(a, std.testing.allocator, m, &c_cp);
+        try std.testing.expect(cp.all_closed and cp.triCancelled(12) and cp.triCancelled(13));
+        var q = product(2, 2.0625);
+        q.geometry = 1;
+        var r = product(3, -1);
+        r.geometry = 1;
+        for ([_]u32{ 2, 34 }) |flags| {
+            for ([_]f64{ 0.125, 1.125 }) |limit| {
+                for ([_][]const t.Product{ &.{ p, q }, &.{ p, q, r }, &.{ r, p, q } }) |ps| {
+                    var ctrl = t.Control{ .req = .{ .flags = flags, .clearance_m = limit } };
+                    const res = try engine.run(a, std.testing.allocator, .{ .products = ps, .meshes = &.{ m, mesh }, .excluded = .{} }, &ctrl);
+                    var found_pq: ?f64 = null;
+                    for (res.rows) |row| {
+                        if (row.a.express_id == 1 and row.b.express_id == 2) found_pq = row.clearance_distance_m;
+                    }
+                    if (limit < 1.0) {
+                        try std.testing.expectEqual(@as(?f64, null), found_pq);
+                    } else {
+                        try std.testing.expect(found_pq != null);
+                        try std.testing.expectApproxEqAbs(@as(f64, 1.0625), found_pq.?, 1e-6);
+                    }
+                }
+            }
+        }
+    }
+
+    // 9. Stepped non-convex solid with single-triangle and folded open components whose vertices,
+    //    centroids, and closestPoint(ob_center) all sit within 5e-10 m of the step face must
+    //    preserve containment=true across tol = 0.001, 0.10, and 0.25.
+    {
+        var b = MeshBuilder{ .a = a };
+        for ([_]f64{ 0, 1 }) |y| {
+            try b.vertex(.{ 0, y, 0 });
+            try b.vertex(.{ 0.25, y, 0 });
+            try b.vertex(.{ 0.25, y, 0.125 });
+            try b.vertex(.{ 1, y, 0.125 });
+            try b.vertex(.{ 1, y, 1 });
+            try b.vertex(.{ 0, y, 1 });
+        }
+        try b.quad(0, 1, 2, 5);
+        try b.quad(2, 3, 4, 5);
+        try b.quad(6, 11, 8, 7);
+        try b.quad(8, 11, 10, 9);
+        for (0..6) |k| {
+            const i: u32 = @intCast(k);
+            const j = (i + 1) % 6;
+            try b.quad(i, i + 6, j + 6, j);
+        }
+        const stepped = b.mesh();
+        var cc = t.Control{ .req = .{} };
+        const cp = try narrow.buildComponents(a, std.testing.allocator, stepped, &cc);
+        try std.testing.expect(cp.all_closed and cp.closed_count == 1);
+
+        // Single-triangle open component on z=0.125 + interior triangle at z=0.5625.
+        {
+            var sheet = MeshBuilder{ .a = a };
+            try sheet.vertex(.{ 0, 0.5, 0.125 });
+            try sheet.vertex(.{ 0.875, 0.25, 0.125 });
+            try sheet.vertex(.{ 0.875, 0.75, 0.125 });
+            try sheet.tri(0, 1, 2);
+            try sheet.vertex(.{ 0.375, 0.375, 0.5625 });
+            try sheet.vertex(.{ 0.625, 0.375, 0.5625 });
+            try sheet.vertex(.{ 0.5, 0.625, 0.5625 });
+            try sheet.tri(3, 4, 5);
+            const sm = sheet.mesh();
+            var q = product(2, 0);
+            q.geometry = 1;
+            for ([_]f64{ 5e-10, 2e-9 }) |d| {
+                q.matrix.offset = .{ d, 0, d };
+                for ([_]f64{ 0.001, 0.10, 0.25 }) |tol| {
+                    var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = tol } };
+                    const res = try engine.run(a, std.testing.allocator, .{ .products = &.{ p, q }, .meshes = &.{ stepped, sm }, .excluded = .{} }, &ctrl);
+                    try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+                    try std.testing.expect(res.rows[0].containment);
+                    try std.testing.expectApproxEqAbs(@as(f64, 0.4375), res.rows[0].penetration_depth_m, 1e-4);
+                }
+            }
+        }
+
+        // Folded 2-triangle open component + interior triangle at z=0.5625.
+        {
+            var sheet = MeshBuilder{ .a = a };
+            try sheet.vertex(.{ 0, 0.5, 0.125 });
+            try sheet.vertex(.{ 1, 0.25, 0.125 });
+            try sheet.vertex(.{ 1, 0.75, 0.125 });
+            try sheet.tri(0, 1, 2);
+            try sheet.vertex(.{ 0.375, 0.375, 0.5625 });
+            try sheet.vertex(.{ 0.625, 0.375, 0.5625 });
+            try sheet.vertex(.{ 0.5, 0.625, 0.5625 });
+            try sheet.tri(3, 4, 5);
+            try sheet.vertex(.{ 1, 0.5, 0.875 });
+            try sheet.tri(2, 1, 6);
+            const sm = sheet.mesh();
+            var q = product(2, 0);
+            q.geometry = 1;
+            for ([_]f64{ 5e-10, 2e-9 }) |d| {
+                q.matrix.offset = .{ d, 0, d };
+                q.matrix.cols[0][0] = 1 - 2 * d;
+                for ([_]f64{ 0.001, 0.10, 0.25 }) |tol| {
+                    var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = tol } };
+                    const res = try engine.run(a, std.testing.allocator, .{ .products = &.{ p, q }, .meshes = &.{ stepped, sm }, .excluded = .{} }, &ctrl);
+                    try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+                    try std.testing.expect(res.rows[0].containment);
+                    try std.testing.expectApproxEqAbs(@as(f64, 0.4375), res.rows[0].penetration_depth_m, 1e-4);
+                }
+            }
+        }
+    }
 }
