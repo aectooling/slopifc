@@ -21,8 +21,8 @@ export function emitPlanSvg(plan: PlanCutResult, options: PlanSheetOptions = {})
     const [weight, fill] = pens[element.layer]
     const identity = { 'data-express-id': element.expressID, 'data-global-id': element.globalId, 'data-ifc-class': element.ifcClass }
     const children: XmlElement[] = []
-    if (element.polygons.length) {
-      const d = element.polygons.flatMap(p => [p.outer, ...p.holes]).map(ring =>
+    for (const polygon of element.polygons) {
+      const d = [polygon.outer, ...polygon.holes].map(ring =>
         'M ' + ring.map(p => map(p).join(' ')).join(' L ') + ' Z').join(' ')
       children.push(node('path', { d, fill, 'fill-rule': 'evenodd', ...identity }))
     }

@@ -145,26 +145,31 @@ export function chainSegments(input: PlanSegment[], boundaryOnly = false): PlanC
   for (const junctions of [true, false]) neighbors.forEach((adj, i) => {
     if ((adj.length !== 2) === junctions) for (const j of adj) if (graph[i]!.has(j)) walk(i, j)
   })
-  const interiorPoint = (ring: PlanPoint[]): PlanPoint => {
-    const ys = [...new Set(ring.map(p => p[1]))].sort((a, b) => a - b)
-    if (ys.length < 2) return ring[0]!
-    const y = (ys[0]! + ys[1]!) * 0.5
-    const xs: number[] = []
-    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-      const a = ring[i]!, b = ring[j]!
-      if ((a[1] > y) !== (b[1] > y)) xs.push(a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]))
-    }
-    if (xs.length < 2) return ring[0]!
-    xs.sort((a, b) => a - b)
-    return [(xs[0]! + xs[1]!) * 0.5, y]
+  return { polygons: nestRings(rings), segments: segments.sort(compareEdges) }
+}
+
+function interiorPoint(ring: PlanPoint[]): PlanPoint {
+  const ys = [...new Set(ring.map(p => p[1]))].sort((a, b) => a - b)
+  if (ys.length < 2) return ring[0]!
+  const y = (ys[0]! + ys[1]!) * 0.5
+  const xs: number[] = []
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const a = ring[i]!, b = ring[j]!
+    if ((a[1] > y) !== (b[1] > y)) xs.push(a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]))
   }
-  rings.sort((a, b) => Math.abs(signedArea(b)) - Math.abs(signedArea(a)))
+  if (xs.length < 2) return ring[0]!
+  xs.sort((a, b) => a - b)
+  return [(xs[0]! + xs[1]!) * 0.5, y]
+}
+
+function nestRings(rings: readonly PlanPoint[][]): PlanPolygon[] {
+  const sorted = [...rings].sort((a, b) => Math.abs(signedArea(b)) - Math.abs(signedArea(a)))
   const polygons: PlanPolygon[] = []
   const owners: (PlanPolygon | undefined)[] = []
-  for (const [i, ring] of rings.entries()) {
+  for (const [i, ring] of sorted.entries()) {
     const sample = interiorPoint(ring)
     let parent = i - 1
-    while (parent >= 0 && !contains(rings[parent]!, sample)) parent--
+    while (parent >= 0 && !contains(sorted[parent]!, sample)) parent--
     const owner = owners[parent]
     if (owner) owner.holes.push(canonicalRing(ring, false))
     else {
@@ -173,7 +178,41 @@ export function chainSegments(input: PlanSegment[], boundaryOnly = false): PlanC
     }
   }
   for (const polygon of polygons) polygon.holes.sort(ringOrder)
-  return { polygons: polygons.sort((a, b) => ringOrder(a.outer, b.outer)), segments: segments.sort(compareEdges) }
+  return polygons.sort((a, b) => ringOrder(a.outer, b.outer))
+}
+
+/**
+ * Combine polygons assembled from individual closed instances with polygons
+ * stitched from loose edges across open-shell instances. Only polygons that
+ * spatially interact with a stitched ring are re-nested so open-shell holes
+ * attach to their outer ring while separate closed/overlapping solids stay
+ * independent.
+ */
+export function mergeStitchedPolygons(existing: readonly PlanPolygon[], stitched: readonly PlanPolygon[]): PlanPolygon[] {
+  if (!stitched.length) return [...existing].sort((a, b) => ringOrder(a.outer, b.outer))
+  if (!existing.length) return [...stitched].sort((a, b) => ringOrder(a.outer, b.outer))
+  const stitchedRings: PlanPoint[][] = []
+  for (const p of stitched) {
+    stitchedRings.push(p.outer)
+    for (const h of p.holes) stitchedRings.push(h)
+  }
+  const stitchedSamples = stitchedRings.map(interiorPoint)
+  const kept: PlanPolygon[] = []
+  const nestPool: PlanPoint[][] = [...stitchedRings]
+  for (const p of existing) {
+    const pSample = interiorPoint(p.outer)
+    const interacts =
+      stitchedSamples.some(sample => contains(p.outer, sample)) ||
+      stitchedRings.some(ring => contains(ring, pSample))
+    if (interacts) {
+      nestPool.push(p.outer)
+      for (const h of p.holes) nestPool.push(h)
+    } else {
+      kept.push(p)
+    }
+  }
+  for (const p of nestRings(nestPool)) kept.push(p)
+  return kept.sort((a, b) => ringOrder(a.outer, b.outer))
 }
 
 export function ringEdges(ring: PlanPoint[]): PlanSegment[] {
@@ -226,8 +265,8 @@ export function cropContours(contours: PlanContours, box: PlanBounds): PlanConto
       edges = kept
     }
     const clipped = chainSegments(edges)
-    polygons.push(...clipped.polygons)
-    segments.push(...clipped.segments)
+    for (const p of clipped.polygons) polygons.push(p)
+    for (const s of clipped.segments) segments.push(s)
   }
   for (const edge of contours.segments) {
     const line = clipLine(edge, box)

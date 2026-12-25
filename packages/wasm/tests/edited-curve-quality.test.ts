@@ -222,4 +222,104 @@ describe('edited geometry curveQuality (#328)', () => {
       await session.dispose()
     }
   })
+
+  it('preserves a refresh scene curveQuality when prepare() or iterGeometry() later configures another quality', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const bytes = await roundColumnIfc(runtime, 5)
+    const coarse = { chordErrorMetres: 0.01, maxAngleRadians: 0.5, maxSegments: 4096 } as const
+
+    // 1. Direct model: open default scene (888 tris) -> prepare({ curveQuality: coarse }) -> enterEditing() -> capped/stream/patch refresh all keep 888 tris.
+    const model = await runtime.open(bytes)
+    try {
+      const initial = model.prepareEditedGeometry()
+      expect(triangleCount(initial.renderData)).toBe(888)
+      const scene = model.openGeometryRefreshScene({ modelOrigin: initial.renderData.modelOrigin, sceneProducts: 1 })
+
+      const prepared = await model.prepare({ render: { curveQuality: coarse } })
+      const coarseTris = triangleCount(prepared.renderData!)
+      expect(coarseTris).toBeLessThan(888)
+      model.enterEditing()
+
+      const circleId = model.getEntities().byType('IfcCircleProfileDef').at(0).getExpressID()
+      model.edit.commit([{ expressID: circleId, attribute: 3, value: { kind: 'real64', value: 5.001 } }])
+
+      const patched = model.refreshGeometry(scene)
+      expect(patched.kind).toBe('patch')
+      if (patched.kind === 'patch') {
+        expect(triangleCount(patched.renderData!)).toBe(888)
+        model.discardGeometryRefresh(patched)
+      }
+
+      const streamed = model.refreshGeometry(scene, { fullRefresh: 'stream', maxVisits: 1 })
+      expect(streamed.kind).toBe('full_stream')
+      if (streamed.kind === 'full_stream') {
+        let streamTris = 0
+        for (const batch of streamed.stream) streamTris += triangleCount(batch)
+        expect(streamTris).toBe(888)
+        model.discardGeometryRefresh(streamed)
+      }
+
+      const capped = model.refreshGeometry(scene, { fullRefresh: 'capped', maxVisits: 1 })
+      expect(capped.kind).toBe('full')
+      if (capped.kind === 'full') {
+        expect(triangleCount(capped.geometry.renderData)).toBe(888)
+      }
+      model.closeGeometryRefreshScene(scene)
+    } finally {
+      model.close()
+    }
+
+    // 2. Direct model: open default scene -> iterGeometry({ curveQuality: coarse }) -> capped refresh still keeps 888 tris.
+    const iterModel = await runtime.open(bytes)
+    try {
+      const initial = iterModel.prepareEditedGeometry()
+      expect(triangleCount(initial.renderData)).toBe(888)
+      const scene = iterModel.openGeometryRefreshScene({ modelOrigin: initial.renderData.modelOrigin, sceneProducts: 1 })
+
+      let iterTris = 0
+      for (const batch of iterModel.iterGeometry({ curveQuality: coarse })) iterTris += triangleCount(batch)
+      expect(iterTris).toBeLessThan(888)
+
+      const circleId = iterModel.getEntities().byType('IfcCircleProfileDef').at(0).getExpressID()
+      iterModel.edit.commit([{ expressID: circleId, attribute: 3, value: { kind: 'real64', value: 5.001 } }])
+
+      const capped = iterModel.refreshGeometry(scene, { fullRefresh: 'capped', maxVisits: 1 })
+      expect(capped.kind).toBe('full')
+      if (capped.kind === 'full') {
+        expect(triangleCount(capped.geometry.renderData)).toBe(888)
+      }
+      iterModel.closeGeometryRefreshScene(scene)
+    } finally {
+      iterModel.close()
+    }
+
+    // 3. Local session: open default scene -> iterGeometry({ curveQuality: coarse }) -> capped refresh keeps 888 tris.
+    const session = await runtime.openSession(bytes, { worker: false })
+    try {
+      const initial = await session.prepareEditedGeometry()
+      expect(triangleCount(initial.renderData)).toBe(888)
+      const scene = await session.openGeometryRefreshScene({ modelOrigin: initial.renderData.modelOrigin, sceneProducts: 1 })
+
+      let iterTris = 0
+      for await (const batch of await session.iterGeometry({ curveQuality: coarse })) iterTris += triangleCount(batch)
+      expect(iterTris).toBeLessThan(888)
+
+      const view = await session.acquireReadView({ at: 'current' })
+      let circleId = 0n
+      for await (const row of view.rows({ type: 'IfcCircleProfileDef' })) circleId = row.id
+      await view.release()
+      expect(circleId).toBeGreaterThan(0n)
+
+      await session.commit([{ expressID: circleId, attribute: 3, value: { kind: 'real64', value: 5.001 } }])
+
+      const capped = await session.refreshGeometry(scene, { fullRefresh: 'capped', maxVisits: 1 })
+      expect(capped.kind).toBe('full')
+      if (capped.kind === 'full') {
+        expect(triangleCount(capped.geometry.renderData)).toBe(888)
+      }
+      await session.closeGeometryRefreshScene(scene)
+    } finally {
+      await session.dispose()
+    }
+  })
 })

@@ -239,12 +239,11 @@ export function createIfcModel(
     if (configuredQuality !== undefined) return configuredQuality
     return resolvedQuality
   }
-  const applyLiveCurveQuality = (
+  const applyFixedLiveCurveQuality = (
     activeRaw: WasmRawApi,
-    resolvedQuality: Required<CurveQualityOptions> | null,
+    target: Required<CurveQualityOptions> | null,
     explicit: boolean,
   ) => {
-    const target = effectiveLiveCurveQuality(resolvedQuality, explicit)
     if (activeRaw.supportsLiveCurveQuality()) {
       activeRaw.configureLiveCurveQuality(handle, target)
       return
@@ -256,6 +255,13 @@ export function createIfcModel(
     if (!matchesExisting) {
       throw new IfcAbiError('WASM module does not support curveQuality for edited geometry')
     }
+  }
+  const applyLiveCurveQuality = (
+    activeRaw: WasmRawApi,
+    resolvedQuality: Required<CurveQualityOptions> | null,
+    explicit: boolean,
+  ) => {
+    applyFixedLiveCurveQuality(activeRaw, effectiveLiveCurveQuality(resolvedQuality, explicit), explicit)
   }
   const selectGeometryIDs = (options: ReturnType<typeof resolveGeometrySelection> | undefined) => {
     let selected = options?.expressIDs === undefined ? undefined : new Set(options.expressIDs)
@@ -645,7 +651,7 @@ export function createIfcModel(
       }, () => {
         const saved = sceneQualities.get(scene.id)
         if (saved !== undefined) {
-          applyLiveCurveQuality(activeRaw, saved.quality, saved.explicit)
+          applyFixedLiveCurveQuality(activeRaw, saved.quality, saved.explicit)
         } else {
           const fallback = resolvePrepareOptions({ render: {}, metadata: false }).render!.curveQuality
           applyLiveCurveQuality(activeRaw, fallback, false)

@@ -500,15 +500,13 @@ it('reclaims prepared reference index in slopifc_wasm_edit_bim_exec without leak
   const minPages = planMemoryLayout(readModuleMemoryInfo(await compileSlopIfcModule({ wasmBinary })), undefined, undefined).minimumPages
   const tightCap = minPages + 25
   const bootstrap = readFileSync(new URL('../../../src/slopifc/testing/bootstrap-ifc4.ifc.txt', import.meta.url))
-  const wallInput = {
-    storeyId: 17,
-    start: [0, 0] as const,
-    end: [4000, 0] as const,
-    baseZ: 0,
-    height: 3000,
-    thickness: 200,
-    name: 'Wall',
-    randomBytes: Uint8Array.from({ length: 64 }, (_, i) => i + 1),
+  const wallBytes = (index: number) => {
+    const bytes = new Uint8Array(64)
+    for (let g = 0; g < 4; g += 1) {
+      bytes[g * 16] = index + 1
+      bytes[g * 16 + 1] = g + 1
+    }
+    return bytes
   }
   for (const mode of ['fresh', 'prepared', 'prepared-and-released'] as const) {
     const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: tightCap })
@@ -516,10 +514,30 @@ it('reclaims prepared reference index in slopifc_wasm_edit_bim_exec without leak
     try {
       if (mode === 'prepared' || mode === 'prepared-and-released') model.edit.prepareReferenceIndex()
       if (mode === 'prepared-and-released') model.edit.releaseReferenceIndex()
-      const result = model.edit.createWall(wallInput)
-      expect(result.wallId).toBe(39n)
-      expect(result.revision).toBe(1n)
-      expect(model.edit.getRevision()).toBe(1n)
+      let evicted = false
+      for (let i = 0; i < 40; i += 1) {
+        const result = model.edit.createWall({
+          storeyId: 17,
+          start: [i * 100, 0] as const,
+          end: [i * 100 + 4000, 0] as const,
+          baseZ: 0,
+          height: 3000,
+          thickness: 200,
+          name: `Wall${i}`,
+          randomBytes: wallBytes(i),
+        })
+        expect(result.wallId).toBe(39n + 20n * BigInt(i))
+        expect(result.revision).toBe(BigInt(i + 1))
+        expect(model.edit.getRevision()).toBe(BigInt(i + 1))
+        if (mode === 'prepared') {
+          const info = model.edit.getReferenceIndexInfo()
+          if (!info.present && info.lazyBuildFallbacks > 0) {
+            evicted = true
+            break
+          }
+        }
+      }
+      if (mode === 'prepared') expect(evicted).toBe(true)
     } finally {
       model.close()
     }
@@ -569,9 +587,9 @@ it('reclaims prepared reference index for composed builders inside edit.transact
   }
 
   const cases: readonly [string, (tx: IfcEditTransaction) => number][] = [
-    ['100 storeys', tx => tx.addStoreys(15n, makeStoreys(100)).length],
-    ['400 triangle meshes', tx => tx.addTriangleMeshes(makeTriangleMeshes(400)).meshIDs.length],
-    ['600 swept solids', tx => tx.addSweptSolids(makeSweptSolids(600)).solidIDs.length],
+    ['180 storeys', tx => tx.addStoreys(15n, makeStoreys(180)).length],
+    ['500 triangle meshes', tx => tx.addTriangleMeshes(makeTriangleMeshes(500)).meshIDs.length],
+    ['800 swept solids', tx => tx.addSweptSolids(makeSweptSolids(800)).solidIDs.length],
   ]
 
   for (const [, run] of cases) {
@@ -584,6 +602,11 @@ it('reclaims prepared reference index for composed builders inside edit.transact
         const count = model.edit.transaction(tx => run(tx))
         expect(count).toBeGreaterThan(0)
         expect(model.edit.getRevision()).toBe(1n)
+        if (mode === 'prepared') {
+          const info = model.edit.getReferenceIndexInfo()
+          expect(info.present).toBe(false)
+          expect(info.lazyBuildFallbacks).toBeGreaterThan(0)
+        }
       } finally {
         model.close()
       }
@@ -639,9 +662,14 @@ it('keeps checkOccurrenceNames sound across multi-product allocation pressure an
   const randomBytes = Uint8Array.from({ length: 32 }, (_, i) => i + 5)
 
   // Sweep tight page limits relative to static minimumPages where the reference
-  // index fits on prepare and checkOccurrenceNames hits allocation pressure
-  // mid-loop, evicting cleanly and falling back to the exact scan without trapping.
+  // index fits on prepare and addPropertySet hits allocation pressure,
+  // evicting cleanly and keeping duplicate occurrence checks sound without trapping.
   const minPages = planMemoryLayout(readModuleMemoryInfo(await compileSlopIfcModule({ wasmBinary })), undefined, undefined).minimumPages
+  const properties = Array.from({ length: 400 }, (_, i) => ({
+    name: `P${i}`,
+    value: { kind: 'typed' as const, name: 'IFCLABEL', value: { kind: 'string' as const, value: `v${i}` } },
+  }))
+  let evictionTriggered = false
   for (const offset of [28, 29, 30, 31, 32]) {
     const maximumMemoryPages = minPages + offset
     const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages })
@@ -650,30 +678,45 @@ it('keeps checkOccurrenceNames sound across multi-product allocation pressure an
       model.edit.prepareReferenceIndex()
       expect(model.edit.getReferenceIndexInfo().present).toBe(true)
       // Duplicate occurrence name on the last product must still be detected
-      // accurately even when the index is evicted mid-loop under tight memory.
+      // accurately under tight memory.
       expect(() =>
         model.edit.addPropertySet({
           products,
           name: `Existing_${productCount - 1}`,
-          properties: [{ name: 'P', value: { kind: 'typed', name: 'IFCLABEL', value: { kind: 'string', value: 'v' } } }],
+          properties,
           randomBytes,
         }),
       ).toThrow(/a set with this name already exists/i)
       expect(model.edit.getRevision()).toBe(0n)
 
-      // Distinct property set across all 200 products must succeed cleanly.
+      // Distinct property set across all 200 products must succeed cleanly,
+      // evicting the prepared index on the tightest caps.
       const setId = model.edit.addPropertySet({
         products,
         name: 'SharedNew',
-        properties: [{ name: 'P', value: { kind: 'typed', name: 'IFCLABEL', value: { kind: 'string', value: 'v' } } }],
+        properties,
         randomBytes,
       })
-      expect(setId).toBe(2201n)
+      expect(setId).toBe(2600n)
+      expect(model.edit.getRevision()).toBe(1n)
+      const afterInfo = model.edit.getReferenceIndexInfo()
+      if (!afterInfo.present && afterInfo.lazyBuildFallbacks > 0) evictionTriggered = true
+
+      // Duplicate occurrence detection remains exact after eviction as well.
+      expect(() =>
+        model.edit.addPropertySet({
+          products,
+          name: 'SharedNew',
+          properties: [{ name: 'P', value: { kind: 'typed', name: 'IFCLABEL', value: { kind: 'string', value: 'v' } } }],
+          randomBytes,
+        }),
+      ).toThrow(/a set with this name already exists/i)
       expect(model.edit.getRevision()).toBe(1n)
     } finally {
       model.close()
     }
   }
+  expect(evictionTriggered).toBe(true)
 })
 
 it('retains prepared reference index across consecutive large description resizes when memory headroom exists', async () => {

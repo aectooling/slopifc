@@ -5,7 +5,7 @@ import { ifcClassName } from '../snapshot/schema-presentation.js'
 import type { IfcGridSnapshot, IfcLevelSnapshot } from '../snapshot/grid-axes.js'
 import type { IfcRenderData } from '../tables/render-data.types.js'
 import type { IfcMetadataTable } from '../tables/metadata-table.types.js'
-import { chainSegments, clipLine, compareEdges, cropContours, ringEdges, ringOrder } from './plan-loops.js'
+import { chainSegments, clipLine, compareEdges, cropContours, mergeStitchedPolygons, ringEdges, ringOrder } from './plan-loops.js'
 import type { PlanBounds, PlanContours, PlanPoint, PlanPolygon, PlanSegment } from './plan-loops.js'
 
 export const pens = {
@@ -186,7 +186,7 @@ export function slicePlanCut(input: PlanCutInput): PlanCutResult {
     const value = col.get(i)
     if (value) ids.set(toSafeNumber(metadata.expressIDs[i]!, 'product ID'), value)
   }
-  const groups = new Map<number, { ifcClass: string; layer: PlanLayer; polygons: PlanPolygon[]; looseEdges: PlanSegment[]; context: PlanSegment[] }>()
+  const groups = new Map<number, { ifcClass: string; layer: PlanLayer; polygons: PlanPolygon[]; looseEdges: PlanSegment[]; looseInstances: number; context: PlanSegment[] }>()
   for (let i = 0; i < data.instances.count; i++) {
     const e = data.instances.entityIndices[i]!, id = toSafeNumber(data.entities.expressIDs[e]!, 'product ID')
     if (input.visibleExpressIDs && !input.visibleExpressIDs.has(id)) continue
@@ -195,7 +195,7 @@ export function slicePlanCut(input: PlanCutInput): PlanCutResult {
     if (layer === 'A-OPEN-CUT' ? input.includeOpenings === false : data.instances.flags[i]! & INSTANCE_FLAG_HIDDEN) continue
     let group = groups.get(id)
     if (!group) {
-      group = { ifcClass, layer, polygons: [], looseEdges: [], context: [] }
+      group = { ifcClass, layer, polygons: [], looseEdges: [], looseInstances: 0, context: [] }
       groups.set(id, group)
     }
     const below = input.includeBelowCut && storey?.elevation != null && storey.elevation < cut && /^(IfcSlab|IfcStair|IfcWindow)/.test(ifcClass)
@@ -204,8 +204,11 @@ export function slicePlanCut(input: PlanCutInput): PlanCutResult {
     sliceInstance(data, i, cut, below, instanceEdges, group.context)
     if (instanceEdges.length) {
       const part = chainSegments(instanceEdges)
-      group.polygons.push(...part.polygons)
-      group.looseEdges.push(...part.segments)
+      for (const p of part.polygons) group.polygons.push(p)
+      if (part.segments.length) {
+        group.looseInstances++
+        for (const s of part.segments) group.looseEdges.push(s)
+      }
     }
   }
   const elements: PlanElement[] = []
@@ -216,14 +219,16 @@ export function slicePlanCut(input: PlanCutInput): PlanCutResult {
     extents[2] = Math.max(extents[2], x)
     extents[3] = Math.max(extents[3], y)
   }
-  for (const [expressID, { ifcClass, layer, polygons, looseEdges, context }] of groups) {
+  for (const [expressID, { ifcClass, layer, polygons, looseEdges, looseInstances, context }] of groups) {
     let shape: PlanContours = { polygons, segments: [] }
-    if (looseEdges.length) {
+    if (looseInstances > 1) {
       const combined = chainSegments(looseEdges)
-      shape.polygons.push(...combined.polygons)
-      shape.segments.push(...combined.segments)
+      shape.polygons = mergeStitchedPolygons(shape.polygons, combined.polygons)
+      for (const s of combined.segments) shape.segments.push(s)
+    } else {
+      shape.polygons.sort((a, b) => ringOrder(a.outer, b.outer))
+      for (const s of looseEdges) shape.segments.push(s)
     }
-    shape.polygons.sort((a, b) => ringOrder(a.outer, b.outer))
     shape.segments.sort(compareEdges)
     if (context.length) {
       const lines = chainSegments(context)

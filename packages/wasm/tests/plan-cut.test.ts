@@ -360,13 +360,16 @@ it('chains touching multi-body products into closed outlines without loose lines
       expect(cropped.elements[0]!.polygons, `${c.name} cropped outlines`).toHaveLength(3)
       expect(cropped.elements[0]!.segments, `${c.name} cropped loose lines`).toHaveLength(0)
 
-      // SVG emits one closed path with 3 subpaths and no loose <line> elements in the door group.
+      // SVG emits one closed <path> per polygon (3 paths, 1 subpath each) and no loose <line> elements.
       const svg = emitPlanSvg(plan)
       const root = parseXml(svg)
       const doorGroup = descendants(root).find(n => n.name === 'g' && n.attributes['data-layer'] === 'A-DOOR-CUT')!
       expect(descendants(doorGroup).filter(n => n.name === 'line')).toHaveLength(0)
-      const path = descendants(doorGroup).find(n => n.name === 'path')!
-      expect(path.attributes.d!.split('Z').filter(s => s.trim())).toHaveLength(3)
+      const paths = descendants(doorGroup).filter(n => n.name === 'path')
+      expect(paths).toHaveLength(3)
+      for (const path of paths) {
+        expect(path.attributes.d!.split('Z').filter(s => s.trim())).toHaveLength(1)
+      }
     }
   }
 
@@ -398,3 +401,137 @@ it('chains touching multi-body products into closed outlines without loose lines
     }
   }
 })
+
+it('nests cross-instance stitched holes, keeps overlapping wall SVG fills solid, and handles 130k cut segments without stack overflow', async () => {
+  const identityMatrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+  const wallTypeNames = new Map<number, string>([[1, 'IFCWALL']])
+  const makeWallRenderData = (meshes: readonly { vertices: Float32Array; indices: Uint32Array }[]) => {
+    const count = meshes.length
+    const vertexOffsets = new Uint32Array(count)
+    const vertexCounts = new Uint32Array(count)
+    const indexOffsets = new Uint32Array(count)
+    const indexCounts = new Uint32Array(count)
+    const vertexChunkIndices = new Uint32Array(count)
+    const indexChunkIndices = new Uint32Array(count)
+    const geometryIndices = new Uint32Array(count)
+    const entityIndices = new Uint32Array(count)
+    const matrices = new Float32Array(count * 16)
+    const flags = new Uint8Array(count)
+    for (let i = 0; i < count; i++) {
+      vertexCounts[i] = meshes[i]!.vertices.length / 3
+      indexCounts[i] = meshes[i]!.indices.length
+      vertexChunkIndices[i] = i
+      indexChunkIndices[i] = i
+      geometryIndices[i] = i
+      entityIndices[i] = 0
+      matrices.set(identityMatrix, i * 16)
+    }
+    return {
+      vertexStride: 3 as const,
+      vertexChunks: meshes.map(m => m.vertices),
+      indexChunks: meshes.map(m => m.indices),
+      geometries: { count, vertexOffsets, vertexCounts, indexOffsets, indexCounts, vertexChunkIndices, indexChunkIndices, representationItemIDs: new BigUint64Array(count) },
+      instances: { count, geometryIndices, materialIndices: new Uint32Array(count), entityIndices, matrices, flags },
+      batches: { count: 0, geometryIndices: new Uint32Array(0), materialIndices: new Uint32Array(0), instanceOffsets: new Uint32Array(0), instanceCounts: new Uint32Array(0), flags: new Uint8Array(0) },
+      materials: { count: 0, rgba: new Float32Array(0), nameData: new Uint8Array(0), nameOffsets: Uint32Array.of(0), name: () => undefined },
+      entities: { expressIDs: BigUint64Array.of(100n), typeIDs: Uint16Array.of(1) },
+      modelOrigin: Float64Array.of(0, 0, 0),
+      worldFromModel: Float64Array.of(...identityMatrix),
+      modelBounds: Float32Array.of(0, 0, 0, 0, 0, 0),
+    }
+  }
+  const verticalRibbonMesh = (segments: readonly (readonly [PlanPoint, PlanPoint])[]) => {
+    const vertices = new Float32Array(segments.length * 4 * 3)
+    const indices = new Uint32Array(segments.length * 6)
+    for (let i = 0; i < segments.length; i++) {
+      const [[x0, y0], [x1, y1]] = segments[i]!
+      const vBase = i * 12
+      vertices.set([x0, y0, 0, x1, y1, 0, x1, y1, 2, x0, y0, 2], vBase)
+      const pBase = i * 4
+      indices.set([pBase, pBase + 1, pBase + 2, pBase, pBase + 2, pBase + 3], i * 6)
+    }
+    return { vertices, indices }
+  }
+
+  // 1. Wall with 3 open triangle meshes: 4x4 m outer perimeter + 2 open halves of a 2x2 m interior hole.
+  const outerMesh = verticalRibbonMesh([
+    [[0, 0], [4, 0]], [[4, 0], [4, 4]], [[4, 4], [0, 4]], [[0, 4], [0, 0]],
+  ])
+  const holeHalfA = verticalRibbonMesh([[[1, 1], [1, 3]], [[1, 3], [3, 3]]])
+  const holeHalfB = verticalRibbonMesh([[[3, 3], [3, 1]], [[3, 1], [1, 1]]])
+  const openHoleData = makeWallRenderData([outerMesh, holeHalfA, holeHalfB])
+  const openHolePlan = slicePlanCut({ renderData: openHoleData, typeNames: wallTypeNames, absoluteElevationMetres: 1.0 })
+  expect(openHolePlan.elements).toHaveLength(1)
+  const hollowWall = openHolePlan.elements[0]!
+  expect(hollowWall.polygons).toHaveLength(1)
+  expect(hollowWall.polygons[0]!.holes).toHaveLength(1)
+  expect(hollowWall.segments).toHaveLength(0)
+  const netArea = signedArea(hollowWall.polygons[0]!.outer) + signedArea(hollowWall.polygons[0]!.holes[0]!)
+  expect(netArea).toBeCloseTo(12, 6)
+
+  // Cropping strictly inside the 2x2 void returns 0 elements.
+  const voidCrop = slicePlanCut({
+    renderData: openHoleData,
+    typeNames: wallTypeNames,
+    absoluteElevationMetres: 1.0,
+    cropEngineeringXY: [1.2, 1.2, 2.8, 2.8],
+  })
+  expect(voidCrop.elements).toHaveLength(0)
+
+  // DXF emits 1 HATCH entity (outer + hole) and 2 closed LWPOLYLINE rings.
+  const openHoleDxf = emitPlanDxf(openHolePlan, { includeHatches: true })
+  expect(openHoleDxf.match(/\nHATCH\n/g)?.length).toBe(1)
+  expect(openHoleDxf.match(/\nLWPOLYLINE\n/g)?.length).toBe(2)
+
+  // 2. Overlapping walls in one product emit separate filled <path> elements in SVG (never cancelling overlap).
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const runtime = await createSlopIfc({ wasmBinary })
+  const overlapSnapshot = await runtime.prepareSnapshot(multiBodySource('IFCWALL', [
+    { x: 1000, y: 0, w: 2000, d: 200 },
+    { x: 2000, y: 0, w: 2000, d: 200 },
+  ]), { worker: false, includeLevels: true, metadata: { attributes: ['GlobalId'] } })
+  const overlapPlan = slicePlanCut({ ...overlapSnapshot, absoluteElevationMetres: 1.0 })
+  expect(overlapPlan.elements).toHaveLength(1)
+  expect(overlapPlan.elements[0]!.polygons).toHaveLength(2)
+  const overlapSvg = parseXml(emitPlanSvg(overlapPlan))
+  const wallGroup = descendants(overlapSvg).find(n => n.name === 'g' && n.attributes['data-layer'] === 'A-WALL-CUT')!
+  const overlapPaths = descendants(wallGroup).filter(n => n.name === 'path')
+  expect(overlapPaths).toHaveLength(2)
+  for (const p of overlapPaths) expect(p.attributes.fill).toBe('#444444')
+
+  // Cropping strictly inside the overlap region keeps two separately filled <path> elements.
+  const croppedOverlap = slicePlanCut({
+    ...overlapSnapshot,
+    absoluteElevationMetres: 1.0,
+    cropEngineeringXY: [1.2, -0.05, 1.8, 0.05],
+  })
+  expect(croppedOverlap.elements).toHaveLength(1)
+  expect(croppedOverlap.elements[0]!.polygons).toHaveLength(2)
+  const croppedSvg = parseXml(emitPlanSvg(croppedOverlap))
+  const croppedGroup = descendants(croppedSvg).find(n => n.name === 'g' && n.attributes['data-layer'] === 'A-WALL-CUT')!
+  const croppedPaths = descendants(croppedGroup).filter(n => n.name === 'path')
+  expect(croppedPaths).toHaveLength(2)
+  for (const p of croppedPaths) expect(p.attributes.fill).toBe('#444444')
+
+  // 3. 130,000 disconnected cut segments in a single instance must not overflow the JS call stack.
+  const segCount = 130_000
+  const hugeVertices = new Float32Array(segCount * 3 * 3)
+  const hugeIndices = new Uint32Array(segCount * 3)
+  for (let i = 0; i < segCount; i++) {
+    const x = i * 2
+    const vBase = i * 9
+    hugeVertices[vBase] = x; hugeVertices[vBase + 1] = 0; hugeVertices[vBase + 2] = 0
+    hugeVertices[vBase + 3] = x + 1; hugeVertices[vBase + 4] = 0; hugeVertices[vBase + 5] = 0
+    hugeVertices[vBase + 6] = x + 0.5; hugeVertices[vBase + 7] = 0; hugeVertices[vBase + 8] = 2
+    const pBase = i * 3
+    hugeIndices[pBase] = pBase; hugeIndices[pBase + 1] = pBase + 1; hugeIndices[pBase + 2] = pBase + 2
+  }
+  const hugePlan = slicePlanCut({
+    renderData: makeWallRenderData([{ vertices: hugeVertices, indices: hugeIndices }]),
+    typeNames: wallTypeNames,
+    absoluteElevationMetres: 1.0,
+  })
+  expect(hugePlan.elements).toHaveLength(1)
+  expect(hugePlan.elements[0]!.polygons).toHaveLength(0)
+  expect(hugePlan.elements[0]!.segments).toHaveLength(segCount)
+}, 20_000)
