@@ -75,8 +75,8 @@ Things that work today, and things that don't, listed by feature area.
   Some writers mean the whole polyline by them. Their files hold no sign of
   that, so they too are drawn as they read. A corner that also rolls the
   section is unsupported.
-  `IfcSweptDiskSolidPolygonal` follows the same path with its fillet radius
-  omitted or zero. Positive fillet radii remain unsupported.
+  `IfcSweptDiskSolidPolygonal` follows the same path and rounds its corners
+  with the fillet radius. See [swept disks](swept-disk-geometry.md).
   The derived-reference sweep accepts a planar path with its plane normal
   as reference. Horizontal sections also follow single trimmed circles or
   single-segment composites of circular arcs and straight lines.
@@ -92,8 +92,9 @@ Things that work today, and things that don't, listed by feature area.
 - **Advanced boundary representations**. Supported closed `IfcAdvancedBrep`
   shells reuse samples on shared edges, which may be lines, polylines, circles,
   ellipses or B-splines. B-splines have a degree of 1 to 15 and a bounded
-  control net. Faces may be planar, cylindrical, on a B-spline surface or a
-  linear extrusion of one, or drawn from a subset of surfaces of revolution.
+  control net. Faces may be planar, cylindrical, spherical, toroidal, on a
+  B-spline surface or a linear extrusion of one, or drawn from a subset of
+  surfaces of revolution.
   A revolved face can use an open profile with a trimmed line, a two-point
   polyline or a trimmed circle. The optional surface placement moves both
   the profile and the axis. The mapper still accepts 3D trimmed curves from
@@ -102,21 +103,29 @@ Things that work today, and things that don't, listed by feature area.
   inward-facing shells of the voids. Shell-based surface models accept
   polygon loops and linear edge loops. Curved edge loops in these models
   remain unsupported.
-  Cylinder and spline faces with any trims and holes are triangulated in their
+  Cylinder, sphere, torus and spline faces with any trims and holes are triangulated in their
   parameter plane and refined to the curve quality, along sides and inside
   triangles. Both are compared with the surface at and between all knot lines
   that they cross. The curves that bound a curved face must lie on it within
   the declared precision, or coordinate rounding if none is declared.
-  A trimmed face may add 65,536 interior vertices. Display preparation
-  caps B-spline refinement at 49,152 to leave scratch space for the output
-  mesh. At that limit it retries once with four times the chord error,
-  keeping the boundary and angle limit unchanged. A successful retry reports
-  a partial item with `resource_limit` and the surface ID. Strict mode rejects
-  this approximation. Boolean operands do not retry. A coarsened host
-  stays uncut and reports `opening_fallback/resource_limit` when openings
-  are requested. Both passes share the
-  item's budget of 536,870,912 work units, charged for operations such as
-  blending control points.
+  A sphere uses the stereographic plane around a point outside the face, so
+  it has neither a seam nor a pole there. Seams in its loops are dropped, and
+  a face without any boundary is the whole sphere. A band around a cylinder,
+  a torus or a closed spline may have two loops and no seam. It is cut between
+  them, clear of its holes. A patch between two parallels of a sphere or a
+  torus is a grid. A cell of it can sag along both directions, so it may leave
+  the surface by up to twice the chord error.
+  A trimmed face may add 65,536 interior vertices, or 49,152 for display, which
+  leaves scratch space for the output mesh. The faces of an item share a budget
+  of 536,870,912 work units, charged for operations such as blending control
+  points. A display item that exceeds a limit starts again with four times the
+  chord error and a fresh budget, at most twice. This samples all edges anew,
+  so the solid stays closed, and keeps the angle limit. It reports a partial
+  item with `resource_limit` and the ID of the surface or curve that exceeded
+  the limit. Strict mode rejects this approximation. Boolean operands do not
+  retry. A coarsened host stays uncut and reports
+  `opening_fallback/resource_limit` when openings are requested.
+  An `unsupported_type` record names the surface or curve that has no reader.
   Unsupported faces prevent the entire shell from being exported.
   Exporters merge vertices that lie within their modelling tolerance, which can
   put a corner on the wrong one of two nearby cylinders. Preparation moves such

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `IfcAdvancedBrep` faces on an `IfcSphericalSurface` or an `IfcToroidalSurface` are drawn, with or without a seam and with any holes. A record for a face that cannot be drawn names its surface or curve (#255).
+- `IfcSweptDiskSolidPolygonal` rounds its corners with a `FilletRadius` (#125).
+- A solid with several large curved faces is drawn coarser instead of left out when it exceeds its limits, and one large face no longer depends on how late it does (#122).
 - Clash detection adds a cached vertex-bounded PCA cylinder broad-phase filter for oblique parallel pipes, localizes crossed-pair vertex probing to overlapping BVH leaves on large meshes, and measures through-obstruction depth when a thin-walled hollow duct passes through a solid beam (#119, #146).
 - Unmapped identical `IfcExtrudedAreaSolid` elements share canonical local-frame master meshes via content-addressed structural auto-instancing (retaining rigid `Position` placements in `f64` and per-instance item provenance), and multi-hole profile validation, hole-separation checks, bridging, ear clipping, and failure classification use 2D AABB BVHs to eliminate quadratic scaling and classify nested/overlapping holes accurately beyond 90–2,000+ holes (#123, #90).
 - Alignment sweeps preserve sharp bends near the start at map coordinates, accept 6-decimal cant lift/direction tolerances, interpolate roll and lift linearly across continuous `IfcLine` cant transitions, and accept nonzero constant terms in `IfcPolynomialCurve` vertical grades (#114, #115, #153, #264).

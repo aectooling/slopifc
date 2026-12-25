@@ -53,9 +53,12 @@ pub const End = struct {
 };
 
 pub const Context = struct {
-    reduced_surface: ?*?u64 = null,
     file: *const IfcFile,
     alloc: A,
+    /// The surface or edge curve at hand. A failure names it.
+    at: u64 = 0,
+    /// Leave room for the mesh that a display preparation builds next.
+    display: bool = false,
     work: *Work,
     quality: ?curve_quality.Resolved,
     planar_precision: f64 = 0,
@@ -66,6 +69,20 @@ pub const Context = struct {
     tris: std.ArrayListUnmanaged([3]u32) = .empty,
     vertices: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     edges: std.AutoHashMapUnmanaged(u64, Edge) = .empty,
+    /// The buffers of the last trimmed face, for the next one.
+    spare: ?trimmed.Face = null,
+
+    /// Start again with fresh work, but in the same memory: the arena below
+    /// may not take any back.
+    fn coarsen(ctx: *Context) bool {
+        const q = ctx.quality orelse return false;
+        const chord = q.chord_error orelse return false;
+        if (!std.math.isFinite(4 * chord) or ctx.work.cancelled()) return false;
+        ctx.quality.?.chord_error = 4 * chord;
+        ctx.work.* = .{ .cancellation = ctx.work.cancellation };
+        inline for (.{ "verts", "tris", "vertices", "edges" }) |name| @field(ctx, name).clearRetainingCapacity();
+        return true;
+    }
 
     pub fn corners(ctx: *const Context, ids: []const u32) [2]V {
         var min: V = @splat(std.math.inf(f64));
@@ -109,14 +126,20 @@ pub const Context = struct {
             return slot.value_ptr.*;
         }
         const e = ctx.file.byId(id) orelse return malformed;
-        if (!e.isType("IFCEDGECURVE")) return error.UnsupportedEntity;
+        if (!e.isType("IFCEDGECURVE")) {
+            ctx.at = e.id;
+            return error.UnsupportedEntity;
+        }
         const start_id = e.refIdAt(0) orelse return malformed;
         const end_id = e.refIdAt(1) orelse return malformed;
         const start = try ctx.vertex(start_id);
         const end = try ctx.vertex(end_id);
         const curve = ctx.file.refAt(e, 2) orelse return malformed;
         const first = ctx.verts.items.len;
+        const surface = ctx.at;
+        ctx.at = curve.id;
         try ctx.sample(curve, try ctx.endAt(start_id, start), try ctx.endAt(end_id, end), try flag(e, 3), start == end);
+        ctx.at = surface;
         if (ctx.verts.items.len > max_samples) return error.GeometryTooLarge;
         slot.value_ptr.* = .{ .start = start, .end = end, .first = @intCast(first), .count = @intCast(ctx.verts.items.len - first) };
         return slot.value_ptr.*;
@@ -255,6 +278,23 @@ pub const Context = struct {
         }
     }
 
+    fn isVertexLoop(ctx: *const Context, bound: Entity, surface: Entity) Error!bool {
+        const b = mapping.faceBoundAt(ctx.file, bound.id) orelse return malformed;
+        const loop = ctx.file.byId(b.loop_id) orelse return malformed;
+        if (!loop.isType("IFCVERTEXLOOP")) return false;
+        const vertex_id = loop.refIdAt(0) orelse return malformed;
+        const v = ctx.file.byId(vertex_id) orelse return malformed;
+        if (!v.isType("IFCVERTEXPOINT")) return malformed;
+        const p = mapping.strictCurvePoint(ctx.file, v.valueAt(0) orelse return malformed) catch return malformed;
+        const frame = try placement(ctx.file, surface);
+        const radius = try number(surface, 1);
+        if (!(radius > 0)) return malformed;
+        const centre = frame.transformPoint(@splat(0));
+        const tol = if (ctx.approximate) radius * 0.02 else mapping.sourceTolerance(ctx.file, &.{p}, radius);
+        if (!(@abs(vec.distance(p, centre) - radius) <= tol)) return malformed;
+        return true;
+    }
+
     fn ring(ctx: *Context, bound: Entity, sizes: ?*std.ArrayListUnmanaged(usize)) Error![]u32 {
         const b = mapping.faceBoundAt(ctx.file, bound.id) orelse return malformed;
         const loop = ctx.file.byId(b.loop_id) orelse return malformed;
@@ -262,7 +302,10 @@ pub const Context = struct {
     }
 
     fn edgeLoop(ctx: *Context, loop: Entity, positive: bool, sizes: ?*std.ArrayListUnmanaged(usize)) Error![]u32 {
-        if (!loop.isType("IFCEDGELOOP")) return error.UnsupportedEntity;
+        if (!loop.isType("IFCEDGELOOP")) {
+            ctx.at = loop.id;
+            return error.UnsupportedEntity;
+        }
         const refs = loop.listAt(0) orelse return malformed;
         if (refs.len == 0) return malformed;
         if (refs.len > max_samples) return error.GeometryTooLarge;
@@ -362,6 +405,7 @@ pub const Context = struct {
         const planar = surface.isType("IFCPLANE");
         if (ctx.planar_precision > 0 and !planar) return malformed;
         const cylindrical = surface.isType("IFCCYLINDRICALSURFACE");
+        const spherical = surface.isType("IFCSPHERICALSURFACE");
         const loops = try ctx.alloc.alloc([]const u32, bounds.len);
         var outer: ?usize = null;
         var sizes: std.ArrayListUnmanaged(usize) = .empty;
@@ -371,13 +415,15 @@ pub const Context = struct {
                 if (outer != null) return malformed;
                 outer = i;
             } else if (!bound.isType("IFCFACEBOUND")) return malformed;
-            loops[i] = try ctx.ring(bound, if (planar or cylindrical) null else &sizes);
+            // A lone vertex bounds nothing: the face is the whole sphere.
+            loops[i] = if (spherical and try ctx.isVertexLoop(bound, surface)) &.{} else try ctx.ring(bound, if (planar or cylindrical) null else &sizes);
         }
         if (planar) return plane(ctx, surface, sense, loops, outer, false);
         if (cylindrical) return cylinder(ctx, surface, sense, loops);
+        const round = spherical or surface.isType("IFCTOROIDALSURFACE");
         const before = .{ ctx.verts.items.len, ctx.tris.items.len };
         return @import("advanced_curved.zig").append(ctx, surface, sense, loops, sizes.items) catch |err| {
-            if (err != error.UnsupportedEntity) return err;
+            if (err != error.UnsupportedEntity and !(round and err == malformed)) return err;
             ctx.verts.shrinkRetainingCapacity(before[0]);
             ctx.tris.shrinkRetainingCapacity(before[1]);
             return trimmed.append(ctx, surface, sense, loops);
@@ -570,10 +616,14 @@ pub fn collect(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
     return collectImpl(file, alloc, item, transform, quality, work, .{});
 }
 
-/// Only display meshes can trade chord error for a complete face. Boolean
+/// Only display meshes can trade chord error for a complete solid. Boolean
 /// operands, opening cutters and repair paths retain their requested quality.
-pub fn collectForDisplay(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, work: *Work, reduced_surface: *?u64) Error!?tax.Faceted {
-    return collectImpl(file, alloc, item, transform, quality, work, .{ .reduced_surface = reduced_surface });
+/// A solid that exceeds its limits starts again with four times the chord
+/// error and fresh work, up to twice. All of its edges are sampled anew, so its
+/// faces still share them. `culprit` names the surface or curve at which the
+/// last failure stopped, also when a coarser try then succeeds.
+pub fn collectForDisplay(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, work: *Work, culprit: *?u64) Error!?tax.Faceted {
+    return collectImpl(file, alloc, item, transform, quality, work, .{ .culprit = culprit });
 }
 
 /// Best effort for a closed shell whose trims only approximate its surfaces,
@@ -598,7 +648,8 @@ pub fn collectOpen(file: *const IfcFile, alloc: A, item: Entity, transform: mapp
 
 /// What a retry changes. The defaults are the exact reading.
 const Retry = struct {
-    reduced_surface: ?*?u64 = null,
+    /// Set for a display mesh.
+    culprit: ?*?u64 = null,
     corrections: ?*const Corrections = null,
     planar_precision: f64 = 0,
     approximate: bool = false,
@@ -612,11 +663,33 @@ fn collectFaces(ctx: *Context, faces: []const entity.Argument) Error!void {
     while (i < faces.len) : (i += 1) {
         const ref = faces[i];
         const f = file.byId(ref.value.asRef() orelse return malformed) orelse return malformed;
+        ctx.at = f.refIdAt(1) orelse f.id;
         if (try ctx.handleAdjacentFaces(f, faces[i + 1 ..])) |extra| {
             i += extra;
         } else try ctx.face(f);
         if (ctx.tris.items.len > max_samples or ctx.verts.items.len > max_samples) return error.GeometryTooLarge;
     }
+}
+
+fn collectShells(ctx: *Context, item: Entity, faces: []const entity.Argument, open: bool) Error!void {
+    try collectFaces(ctx, faces);
+    if (item.isType("IFCADVANCEDBREPWITHVOIDS")) {
+        const voids = item.listAt(1) orelse return malformed;
+        if (voids.len == 0) return malformed;
+        for (voids) |entry| {
+            const inner = ctx.file.byId(entry.value.asRef() orelse return malformed) orelse return malformed;
+            if (!inner.isType("IFCCLOSEDSHELL")) return malformed;
+            const inner_faces = inner.listAt(0) orelse return malformed;
+            if (inner_faces.len == 0) return malformed;
+            try collectFaces(ctx, inner_faces);
+        }
+    }
+    ctx.at = 0;
+    var edges = ctx.edges.valueIterator();
+    var unpaired: usize = 0;
+    while (edges.next()) |e| unpaired += @intFromBool(!e.paired);
+    if ((unpaired != 0) != open) return malformed;
+    try checkSides(ctx, open);
 }
 
 fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?curve_quality.Resolved, work: *Work, retry: Retry) Error!?tax.Faceted {
@@ -628,7 +701,10 @@ fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
     if (faces.len > max_samples) return error.GeometryTooLarge;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    var ctx = Context{ .file = file, .alloc = arena.allocator(), .work = work, .quality = quality, .corrections = retry.corrections, .planar_precision = retry.planar_precision, .approximate = retry.approximate, .reduced_surface = retry.reduced_surface };
+    var ctx = Context{ .file = file, .alloc = arena.allocator(), .work = work, .quality = quality, .corrections = retry.corrections, .planar_precision = retry.planar_precision, .approximate = retry.approximate, .display = retry.culprit != null };
+    errdefer if (retry.culprit) |id| {
+        id.* = if (ctx.at != 0) ctx.at else null;
+    };
     // Estimate the common quadrilateral shell. Cap the initial allocation
     // so a malformed large list cannot force proportional scratch storage.
     const n: u32 = @intCast(@min(faces.len, 128));
@@ -636,30 +712,41 @@ fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
     try ctx.vertices.ensureTotalCapacity(ctx.alloc, n + 2);
     try ctx.verts.ensureTotalCapacity(ctx.alloc, n + 2);
     try ctx.tris.ensureTotalCapacity(ctx.alloc, 2 * n);
-    try collectFaces(&ctx, faces);
-    if (item.isType("IFCADVANCEDBREPWITHVOIDS")) {
-        const voids = item.listAt(1) orelse return malformed;
-        if (voids.len == 0) return malformed;
-        for (voids) |entry| {
-            const inner = file.byId(entry.value.asRef() orelse return malformed) orelse return malformed;
-            if (!inner.isType("IFCCLOSEDSHELL")) return malformed;
-            const inner_faces = inner.listAt(0) orelse return malformed;
-            if (inner_faces.len == 0) return malformed;
-            try collectFaces(&ctx, inner_faces);
-        }
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        collectShells(&ctx, item, faces, retry.open) catch |err| {
+            if (!ctx.display or err != error.GeometryTooLarge or tries == 2 or !ctx.coarsen()) return err;
+            retry.culprit.?.* = if (ctx.at != 0) ctx.at else item.id;
+            continue;
+        };
+        break;
     }
-    var edges = ctx.edges.valueIterator();
-    var unpaired: usize = 0;
-    while (edges.next()) |e| unpaired += @intFromBool(!e.paired);
-    if ((unpaired != 0) != retry.open) return malformed;
-    try checkSides(&ctx, retry.open);
-    const vertices = try alloc.alloc(V, ctx.verts.items.len);
+    // Compact away any unreferenced vertices (for example interior samples of
+    // dropped sphere seam edges) so exported bounds and vertex tables stay exact.
+    const unused = std.math.maxInt(u32);
+    const remap = try ctx.alloc.alloc(u32, ctx.verts.items.len);
+    @memset(remap, unused);
+    var used: u32 = 0;
+    for (ctx.tris.items) |tri| for (tri) |vi| if (remap[vi] == unused) {
+        remap[vi] = used;
+        used += 1;
+    };
+    const vertices = try alloc.alloc(V, used);
     errdefer alloc.free(vertices);
-    for (vertices, ctx.verts.items) |*out, p| {
-        out.* = transform.transformPoint(p);
-        for (out.*) |x| if (!std.math.isFinite(x)) return malformed;
+    if (used == ctx.verts.items.len) {
+        for (vertices, ctx.verts.items) |*out, p| {
+            out.* = transform.transformPoint(p);
+            for (out.*) |x| if (!std.math.isFinite(x)) return malformed;
+        }
+        return .{ .verts = vertices, .tris = try alloc.dupe([3]u32, ctx.tris.items), .verts_are_welded = true };
     }
-    return .{ .verts = vertices, .tris = try alloc.dupe([3]u32, ctx.tris.items), .verts_are_welded = true };
+    for (ctx.verts.items, remap) |p, dst| if (dst != unused) {
+        vertices[dst] = transform.transformPoint(p);
+        for (vertices[dst]) |x| if (!std.math.isFinite(x)) return malformed;
+    };
+    const tris = try alloc.alloc([3]u32, ctx.tris.items.len);
+    for (tris, ctx.tris.items) |*out, tri| out.* = .{ remap[tri[0]], remap[tri[1]], remap[tri[2]] };
+    return .{ .verts = vertices, .tris = tris, .verts_are_welded = true };
 }
 
 test "shell surface shares linear edge-loop decoding with the advanced reader" {
