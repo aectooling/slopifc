@@ -786,20 +786,20 @@ export interface IfcCompareReport extends AsyncDisposable {
   /** One page; pass the previous page's `next` to continue. One page request is in flight per report. */
   page(kind: 'entries' | 'products', options?: {
     filter?: IfcComparePageFilter
-    /** Rows per page (1 to 500); omitted uses the report default. */
+    /** Rows per page (1 to 500); omitted uses the report default. Head reports additionally cap `rows` at `limits.pageRows`. */
     rows?: number
     cursor?: string
   }): Promise<IfcComparePage>
   /** Iterate through pages of entries or products until complete. */
   pages(kind: 'entries' | 'products', options?: {
     filter?: IfcComparePageFilter
-    /** Rows per page (1 to 500); omitted uses the report default. */
+    /** Rows per page (1 to 500); omitted uses the report default. Head reports additionally cap `rows` at `limits.pageRows`. */
     rows?: number
     signal?: AbortSignal
   }): AsyncGenerator<IfcComparePage, void, undefined>
   /** Raw STEP bytes of one attribute, at most 64 KiB per call. */
   value(side: 'from' | 'to', id: bigint | number, attribute: number, options?: { offset?: number; length?: number }): Promise<Uint8Array>
-  /** Content summary and pages. Defaults to the report's page size for a head, or two rows otherwise (1 to 500 when given). */
+  /** Content summary and pages. Defaults to the report's page size for a head, or two rows otherwise (1 to 500 when given; head reports additionally cap `rows` at `limits.pageRows`). */
   content(rows?: number): Promise<string>
   /** Owner Compare counters and committed memory. */
   ownerStats(): Promise<IfcCompareOwnerStats>
@@ -1070,7 +1070,7 @@ function createReport(
       })
     },
     async content(rows?: number) {
-      const pageRows = rows ?? (info.status === 'head' ? undefined : 2)
+      const pageRows = rows !== undefined ? rows : (info.status === 'head' ? undefined : 2)
       let out = await report.contentSummary()
       for (const kind of ['entries', 'products'] as const) {
         for await (const page of report.pages(kind, pageRows === undefined ? {} : { rows: pageRows })) {

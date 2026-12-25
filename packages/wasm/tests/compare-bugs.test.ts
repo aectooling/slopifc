@@ -116,6 +116,8 @@ describe('compare multi-item shape changes (#143)', () => {
     const unchangedCases: Array<{ name: string; from: number[]; to: number[] }> = [
       { name: 'reordered identical boxes', from: [1, 2, 3], to: [3, 1, 2] },
       { name: 'reordered within-tolerance boxes', from: [1, 2, 3], to: [3.000001, 1.000001, 2.000001] },
+      { name: 'tolerance chain across exact-matched box', from: [1.0, 1.000008, 2.0], to: [1.000008, 1.000016, 2.000001] },
+      { name: 'two-item tolerance chain across exact-matched box', from: [1.0, 1.000008], to: [1.000008, 1.000016] },
     ]
 
     for (const tc of unchangedCases) {
@@ -182,6 +184,13 @@ describe('compare report.pages() / report.page() rows validation (#342)', () => 
 
       await expect(report.content(501)).rejects.toThrow('rows must be 1 to 500')
       await expect(report.content(0)).rejects.toThrow('rows must be 1 to 500')
+      await expect(report.content(null as unknown as number)).rejects.toThrow(IfcInvalidArgumentError)
+      await expect(report.content(null as unknown as number)).rejects.toThrow('rows must be 1 to 500')
+      await expect(report.page('products', { rows: null as unknown as number })).rejects.toThrow('rows must be 1 to 500')
+      await expect(async () => {
+        for await (const page of report.pages('products', { rows: null as unknown as number })) void page
+      }).rejects.toThrow('rows must be 1 to 500')
+      expect(typeof (await report.content())).toBe('string')
     } finally {
       await report.release()
     }

@@ -109,10 +109,35 @@ pub const Stats = struct {
 const Labels = struct {
     left: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     right: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    trail: std.ArrayList([2]u32) = .empty,
     next: u32 = 0,
+
     fn deinit(self: *Labels, a: std.mem.Allocator) void {
         self.left.deinit(a);
         self.right.deinit(a);
+        self.trail.deinit(a);
+    }
+
+    fn assign(self: *Labels, a: std.mem.Allocator, l_slot: u32, r_slot: u32) !void {
+        try self.left.put(a, l_slot, self.next);
+        errdefer _ = self.left.remove(l_slot);
+        try self.right.put(a, r_slot, self.next);
+        errdefer _ = self.right.remove(r_slot);
+        try self.trail.append(a, .{ l_slot, r_slot });
+        self.next += 1;
+    }
+
+    fn mark(self: *const Labels) usize {
+        return self.trail.items.len;
+    }
+
+    fn rollback(self: *Labels, saved_mark: usize) void {
+        while (self.trail.items.len > saved_mark) {
+            const pair = self.trail.pop().?;
+            _ = self.left.remove(pair[0]);
+            _ = self.right.remove(pair[1]);
+            self.next -= 1;
+        }
     }
 };
 
@@ -131,6 +156,9 @@ pub const Descent = struct {
     /// Nested node comparisons before a pair is `over_budget`.
     depth_limit: u32,
     depth: u32 = 0,
+    /// Shallowest active-stack depth hit by any coinductive cycle check in the
+    /// current subtree (`none` = no open ancestor cycle assumption).
+    cycle_low: u32 = none,
     /// Over-budget and exhausted outcomes so far: an outcome below which one
     /// happened depends on this run (depth reached, allowance left), so it is
     /// never memoised unless it is a proved change.
@@ -138,7 +166,8 @@ pub const Descent = struct {
     stats: Stats = .{},
     memo: std.AutoHashMapUnmanaged(u64, Memo) = .empty,
     witnesses: std.ArrayList(Outcome) = .empty,
-    active: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Active `(l.slot, r.slot)` pairs mapped to their entry depth on the stack.
+    active: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     labels: ?*Labels = null,
     /// Full-digest equality of row pairs decided under the shortcut.
     same_memo: std.AutoHashMapUnmanaged(u64, bool) = .empty,
@@ -318,7 +347,8 @@ pub const Descent = struct {
         return .{ .verdict = .unresolved, .reason = .tolerance_unresolved, .exhausted_limit = self.stats.exhausted_limit };
     }
 
-    fn charge(self: *Descent, bytes: u64) bool {
+    fn charge(self: *Descent, bytes: u64) !bool {
+        try self.left.work.charge(1, self.left.borrow);
         self.stats.visits += 1;
         self.stats.payload_bytes += bytes;
         if (self.stats.visits > self.visit_limit) {
@@ -364,8 +394,7 @@ pub const Descent = struct {
     }
 
     fn value(self: *Descent, lv: lazy.Value, rv: lazy.Value, length: bool, unordered: bool) anyerror!Outcome {
-        try self.left.work.checkNow(self.left.borrow);
-        if (!self.charge(16)) return self.exhausted();
+        if (!try self.charge(16)) return self.exhausted();
         if (lv.kind != rv.kind) return self.changed(lv.text, rv.text);
         switch (lv.kind) {
             .omitted, .derived => return .{},
@@ -466,6 +495,9 @@ pub const Descent = struct {
         position = 0;
         var ri = lazy.ElementIterator.init(rv.inner);
         while (ri.next()) |text| : (position += 1) try rm.append(self.scratch, .{ .key = undefined, .text = text, .position = position });
+        if (lm.items.len != rm.items.len) return self.changed(lv.text, rv.text);
+        const total = lm.items.len;
+        if (total == 0) return .{};
         // Outside topology scopes, members with the same text on both sides
         // that are equal pair first, in source order. The rest pair by
         // digest; only they need one.
@@ -527,6 +559,9 @@ pub const Descent = struct {
         }
         const lcount = ls.items.len;
         const rcount = rs.items.len;
+        const label_mark = if (self.labels) |labels| labels.mark() else 0;
+        var keep_labels = false;
+        defer if (!keep_labels) if (self.labels) |labels| labels.rollback(label_mark);
         if (lcount == 0 and rcount == 0) {
             // Equal multisets. In a topology scope the labels still need the
             // members visited in canonical order; ties leave that unproved.
@@ -539,6 +574,7 @@ pub const Descent = struct {
                     if (outcome.verdict == .changed) return outcome;
                 }
             }
+            keep_labels = true;
             return .{};
         }
         if (self.labels != null) for (matched.items) |pair| {
@@ -548,6 +584,7 @@ pub const Descent = struct {
             if (outcome.verdict == .changed) return if (tie) .{ .verdict = .unresolved, .reason = .topology_unresolved } else outcome;
         };
         if (lcount != rcount) return self.changed(lv.text, rv.text);
+        const cancelled_any = lcount < total;
         if (lcount > 1) {
             const byPosition = struct {
                 fn less(_: void, x: Member, y: Member) bool {
@@ -558,20 +595,159 @@ pub const Descent = struct {
             wasm_sort.sortUnstable(Member, ls.items, {}, byPosition);
             try self.left.work.checkNow(self.left.borrow);
             wasm_sort.sortUnstable(Member, rs.items, {}, byPosition);
-            return self.matchLeftovers(ls.items, rs.items, lv, rv, length, tie);
+            const outcome = try self.matchLeftovers(ls.items, rs.items, lv, rv, length, tie);
+            if (outcome.verdict == .equal or outcome.verdict == .within) {
+                keep_labels = true;
+                return outcome;
+            }
+            if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
+            // Exact-pair cancellation is only transitive when tolerance is 0.
+            // Under active numeric tolerance, recheck the full set before
+            // returning changed so tolerance chains across cancelled members
+            // are never missed.
+            if (cancelled_any and self.tolerance > 0) {
+                if (self.labels) |labels| labels.rollback(label_mark);
+                return self.recheckFullSet(lv, rv, total, ls.items, rs.items, length, tie);
+            }
+            return outcome;
         }
         if (lcount == 1) {
             const a = lazy.scan(ls.items[0].text) orelse return self.changed(lv.text, rv.text);
             const b = lazy.scan(rs.items[0].text) orelse return self.changed(lv.text, rv.text);
             const outcome = try self.value(a, b, length, false);
+            if (outcome.verdict == .equal or outcome.verdict == .within) {
+                keep_labels = true;
+                return outcome;
+            }
+            if (self.labels) |labels| labels.rollback(label_mark);
+            if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
             if (outcome.verdict == .changed and self.labels != null and tie) return .{ .verdict = .unresolved, .reason = .topology_unresolved };
+            if (cancelled_any and self.tolerance > 0) {
+                const full = try self.recheckFullSet(lv, rv, total, ls.items, rs.items, length, tie);
+                if (full.verdict != .changed) return full;
+                // Full set confirmed changed: preserve the detailed leaf witness
+                // when the single leftover itself produced `.changed`.
+                if (outcome.verdict == .changed) return outcome;
+                return full;
+            }
             return outcome;
         }
         return .{ .verdict = .unresolved, .reason = if (self.labels != null) .topology_unresolved else .ambiguous };
     }
 
+    /// Recheck the full multiset (including previously cancelled exact pairs)
+    /// when active numeric tolerance may admit a bijection across cancelled
+    /// members (e.g. `[1.000000, 1.000008]` vs `[1.000008, 1.000016]`).
+    fn recheckFullSet(self: *Descent, lv: lazy.Value, rv: lazy.Value, total: usize, ls: []const Member, rs: []const Member, length: bool, tie: bool) anyerror!Outcome {
+        var all_l: std.ArrayList(Member) = .empty;
+        defer all_l.deinit(self.scratch);
+        try all_l.ensureTotalCapacity(self.scratch, total);
+        var position: u32 = 0;
+        var li = lazy.ElementIterator.init(lv.inner);
+        while (li.next()) |text| : (position += 1) all_l.appendAssumeCapacity(.{ .key = undefined, .text = text, .position = position });
+
+        var all_r: std.ArrayList(Member) = .empty;
+        defer all_r.deinit(self.scratch);
+        try all_r.ensureTotalCapacity(self.scratch, total);
+        position = 0;
+        var ri = lazy.ElementIterator.init(rv.inner);
+        while (ri.next()) |text| : (position += 1) all_r.appendAssumeCapacity(.{ .key = undefined, .text = text, .position = position });
+
+        if (self.labels != null) {
+            if (tie) return .{ .verdict = .unresolved, .reason = .topology_unresolved };
+            const saved = self.labels;
+            self.labels = null;
+            defer self.labels = saved;
+            const fa = lazy.scan(ls[0].text) orelse return self.changed(lv.text, rv.text);
+            var left_possible = false;
+            for (all_r.items) |y| {
+                const b = lazy.scan(y.text) orelse return self.changed(lv.text, rv.text);
+                const outcome = try self.value(fa, b, length, false);
+                if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
+                if (outcome.verdict != .changed) {
+                    left_possible = true;
+                    break;
+                }
+            }
+            if (!left_possible) return self.changed(lv.text, rv.text);
+            const fb = lazy.scan(rs[0].text) orelse return self.changed(lv.text, rv.text);
+            var right_possible = false;
+            for (all_l.items) |x| {
+                const a = lazy.scan(x.text) orelse return self.changed(lv.text, rv.text);
+                const outcome = try self.value(a, fb, length, false);
+                if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
+                if (outcome.verdict != .changed) {
+                    right_possible = true;
+                    break;
+                }
+            }
+            if (!right_possible) return self.changed(lv.text, rv.text);
+            return .{ .verdict = .unresolved, .reason = .topology_unresolved };
+        }
+
+        const grid: ?[]Edge = if (total <= max_bipartite) try self.scratch.alloc(Edge, total * total) else null;
+        defer if (grid) |g| self.scratch.free(g);
+        if (grid) |g| @memset(g, .unknown);
+        var first_unresolved: ?Outcome = null;
+
+        // O(n) full-set disproof on the first leftover from each side.
+        const l0_pos: usize = ls[0].position;
+        const r0_pos: usize = rs[0].position;
+        {
+            const fa = lazy.scan(all_l.items[l0_pos].text) orelse return self.changed(lv.text, rv.text);
+            var left_possible = false;
+            for (all_r.items, 0..) |y, col| {
+                const b = lazy.scan(y.text) orelse return self.changed(lv.text, rv.text);
+                const outcome = try self.value(fa, b, length, false);
+                if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
+                if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
+                if (grid) |g| g[l0_pos * total + col] = edgeOf(outcome);
+                if (outcome.verdict != .changed) {
+                    left_possible = true;
+                    break;
+                }
+            }
+            if (!left_possible) return self.changed(lv.text, rv.text);
+        }
+        {
+            const fb = lazy.scan(all_r.items[r0_pos].text) orelse return self.changed(lv.text, rv.text);
+            var right_possible = false;
+            for (all_l.items, 0..) |x, row| {
+                if (grid) |g| {
+                    const cached = g[row * total + r0_pos];
+                    if (cached != .unknown) {
+                        if (cached != .changed) {
+                            right_possible = true;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                const a = lazy.scan(x.text) orelse return self.changed(lv.text, rv.text);
+                const outcome = try self.value(a, fb, length, false);
+                if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
+                if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
+                if (grid) |g| g[row * total + r0_pos] = edgeOf(outcome);
+                if (outcome.verdict != .changed) {
+                    right_possible = true;
+                    break;
+                }
+            }
+            if (!right_possible) return self.changed(lv.text, rv.text);
+        }
+
+        const g = grid orelse return first_unresolved orelse Outcome{ .verdict = .unresolved, .reason = .ambiguous };
+        return self.solveBipartite(all_l.items, all_r.items, lv, rv, length, g, first_unresolved);
+    }
+
     fn matchLeftovers(self: *Descent, ls: []const Member, rs: []const Member, lv: lazy.Value, rv: lazy.Value, length: bool, tie: bool) anyerror!Outcome {
         const k = ls.len;
+        // Snapshot tentative topology labels before Phase 1 so any failure or
+        // error rolls back all speculative insertions cleanly.
+        const label_mark = if (self.labels) |labels| labels.mark() else 0;
+        var keep_labels = false;
+        defer if (!keep_labels) if (self.labels) |labels| labels.rollback(label_mark);
+
         // Phase 1: try leftovers in source order as a fast witness bijection.
         var witness: Outcome = .{};
         var diag_within: [max_bipartite]bool = @splat(false);
@@ -590,7 +766,11 @@ pub const Descent = struct {
             if (idx < max_bipartite) diag_within[idx] = outcome.verdict == .within;
             witness.merge(outcome);
         }
-        const fi = fail_idx orelse return witness;
+        const fi = fail_idx orelse {
+            keep_labels = true;
+            return witness;
+        };
+        if (self.labels) |labels| labels.rollback(label_mark);
 
         // Inside a shared topology scope, standalone comparisons ignore
         // cross-member sharing so they cannot prove equality, but they can
@@ -683,6 +863,12 @@ pub const Descent = struct {
 
         // Phase 3: exact bipartite matching over bounded leftover sets.
         const g = grid orelse return first_unresolved orelse Outcome{ .verdict = .unresolved, .reason = .ambiguous };
+        return self.solveBipartite(ls, rs, lv, rv, length, g, first_unresolved);
+    }
+
+    fn solveBipartite(self: *Descent, ls: []const Member, rs: []const Member, lv: lazy.Value, rv: lazy.Value, length: bool, g: []Edge, initial_unresolved: ?Outcome) anyerror!Outcome {
+        const k = ls.len;
+        var first_unresolved = initial_unresolved;
         for (0..k) |row| {
             const a = lazy.scan(ls[row].text) orelse return self.changed(lv.text, rv.text);
             var row_possible = false;
@@ -710,9 +896,8 @@ pub const Descent = struct {
             if (!col_possible) return self.changed(lv.text, rv.text);
         }
 
-        try self.left.work.checkNow(self.left.borrow);
         var match_r: [max_bipartite]u8 = undefined;
-        if (maxMatching(k, g, false, match_r[0..k]) == k) {
+        if (try self.maxMatching(k, g, false, match_r[0..k]) == k) {
             var any_within = false;
             for (0..k) |col| {
                 if (g[@as(usize, match_r[col]) * k + col] == .within) {
@@ -723,15 +908,15 @@ pub const Descent = struct {
             return .{ .verdict = if (any_within) .within else .equal };
         }
         if (first_unresolved == null) return self.changed(lv.text, rv.text);
-        try self.left.work.checkNow(self.left.borrow);
-        if (maxMatching(k, g, true, match_r[0..k]) < k) return self.changed(lv.text, rv.text);
+        if (try self.maxMatching(k, g, true, match_r[0..k]) < k) return self.changed(lv.text, rv.text);
         return first_unresolved.?;
     }
 
-    fn maxMatching(k: usize, grid: []const Edge, allow_unresolved: bool, match_r: []u8) usize {
+    fn maxMatching(self: *Descent, k: usize, grid: []const Edge, allow_unresolved: bool, match_r: []u8) !usize {
         @memset(match_r, 0xff);
         var matched_count: usize = 0;
         for (0..k) |u| {
+            try self.left.work.charge(1, self.left.borrow);
             var visited: [max_bipartite]bool = @splat(false);
             if (augment(k, grid, allow_unresolved, u, match_r, &visited)) {
                 matched_count += 1;
@@ -839,9 +1024,7 @@ pub const Descent = struct {
                     if (a != null and b != null and a.? == b.?) return .{};
                     return self.changed(lv.text, rv.text);
                 }
-                try labels.left.put(self.scratch, l.slot, labels.next);
-                try labels.right.put(self.scratch, r.slot, labels.next);
-                labels.next += 1;
+                try labels.assign(self.scratch, l.slot, r.slot);
                 return self.node(l, r, false);
             }
             // Enter a scope: equal scope digests prove equal sharing.
@@ -854,9 +1037,7 @@ pub const Descent = struct {
             if (!ld.flags.sharing and !rd.flags.sharing) return self.node(l, r, true);
             var labels: Labels = .{};
             defer labels.deinit(self.scratch);
-            try labels.left.put(self.scratch, l.slot, 0);
-            try labels.right.put(self.scratch, r.slot, 0);
-            labels.next = 1;
+            try labels.assign(self.scratch, l.slot, r.slot);
             self.labels = &labels;
             defer self.labels = null;
             var outcome = try self.node(l, r, false);
@@ -867,9 +1048,11 @@ pub const Descent = struct {
     }
 
     fn node(self: *Descent, l: pin.Row, r: pin.Row, memoise: bool) anyerror!Outcome {
-        try self.left.work.checkNow(self.left.borrow);
         const key = (@as(u64, l.slot) << 32) | r.slot;
-        if (self.active.contains(key)) return .{};
+        if (self.active.get(key)) |hit_depth| {
+            self.cycle_low = @min(self.cycle_low, hit_depth);
+            return .{};
+        }
         if (memoise) {
             if (self.memo.get(key)) |hit| {
                 self.stats.memo_hits += 1;
@@ -882,8 +1065,16 @@ pub const Descent = struct {
             self.volatile_events += 1;
             return .{ .verdict = .unresolved, .reason = .over_budget };
         }
-        if (!self.charge(@sizeOf(Step))) return self.exhausted();
+        if (!try self.charge(@sizeOf(Step))) return self.exhausted();
         const events = self.volatile_events;
+        const entry_depth = self.depth;
+        const parent_cycle_low = self.cycle_low;
+        self.cycle_low = none;
+        defer if (self.cycle_low < entry_depth) {
+            self.cycle_low = @min(parent_cycle_low, self.cycle_low);
+        } else {
+            self.cycle_low = parent_cycle_low;
+        };
         self.depth += 1;
         defer self.depth -= 1;
         const lname = self.left.table.typeName(l.type_id);
@@ -892,7 +1083,7 @@ pub const Descent = struct {
         if (!std.mem.eql(u8, lname, rname)) {
             outcome = self.changed(lname, rname);
         } else {
-            try self.active.put(self.scratch, key, {});
+            try self.active.put(self.scratch, key, entry_depth);
             defer _ = self.active.remove(key);
             const count = @max(self.left.borrow.attributeCount(l), self.right.borrow.attributeCount(r));
             var index: u16 = 0;
@@ -906,9 +1097,10 @@ pub const Descent = struct {
             }
         }
         if (outcome.verdict != .changed) outcome.merge(try self.attachments(l, r));
-        // An exhausted allowance or the depth reached is a property of this
-        // run, not of the pair.
-        if (memoise and (outcome.verdict == .changed or self.volatile_events == events)) {
+        // An exhausted allowance, depth bound, or coinductive assumption on an
+        // active ancestor cycle is a property of this traversal stack, not the
+        // pair itself.
+        if (memoise and self.cycle_low >= entry_depth and (outcome.verdict == .changed or self.volatile_events == events)) {
             self.remember(key, outcome) catch {};
         }
         return outcome;
@@ -924,8 +1116,7 @@ pub const Descent = struct {
         var a: ?pin.Row = null;
         var b: ?pin.Row = null;
         while (i < left.len or j < right.len) {
-            try self.left.work.checkNow(self.left.borrow);
-            if (!self.charge(1)) return self.exhausted();
+            if (!try self.charge(1)) return self.exhausted();
             const order: std.math.Order = if (i == left.len) .gt else if (j == right.len) .lt else std.mem.order(u8, &left[i].payload.bytes, &right[j].payload.bytes);
             if (order == .lt and a == null) a = self.left.borrow.rowAt(left[i].holder);
             if (order == .gt and b == null) b = self.right.borrow.rowAt(right[j].holder);
@@ -1210,4 +1401,259 @@ test "compare (#143): mapped door switching between two-box RepresentationMaps r
     try t.expectEqual(types.ProductStatus.changed, product.status);
     try t.expectEqual(@as(u32, 1), product.counts[@backingInt(types.Category.representation)]);
     try t.expectEqual(@as(usize, 0), product.reasons.count());
+}
+
+test "compare (#143 review): tolerance chains across exact-matched members do not falsely report changed" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // 3-item chain: 1.000008 matches exactly on both sides, but greedy
+    // cancellation leaves (1.000000, 1.000016) > 1e-5 even though
+    // 1.000000<->1.000008, 1.000008<->1.000016, 2.000000<->2.000001 is within 1e-5.
+    {
+        const left = try MultiItemTest.buildBoxes(a, &.{ "1.000000", "1.000008", "2.000000" }, null);
+        defer a.free(left);
+        const right = try MultiItemTest.buildBoxes(a, &.{ "1.000008", "1.000016", "2.000001" }, null);
+        defer a.free(right);
+        const res = try MultiItemTest.comparePair(a, left, right, .{});
+        defer res.destroy();
+        try t.expectEqual(MultiItemTest.result_mod.Status.complete, res.status);
+        try t.expectEqual(@as(usize, 0), res.products.items.len);
+    }
+
+    // 2-item chain (single leftover after greedy cancellation).
+    {
+        const left = try MultiItemTest.buildBoxes(a, &.{ "1.000000", "1.000008" }, null);
+        defer a.free(left);
+        const right = try MultiItemTest.buildBoxes(a, &.{ "1.000008", "1.000016" }, null);
+        defer a.free(right);
+        const res = try MultiItemTest.comparePair(a, left, right, .{});
+        defer res.destroy();
+        try t.expectEqual(MultiItemTest.result_mod.Status.complete, res.status);
+        try t.expectEqual(@as(usize, 0), res.products.items.len);
+    }
+
+    // Negative control: 3rd box actually changed beyond tolerance -> changed.
+    {
+        const left = try MultiItemTest.buildBoxes(a, &.{ "1.000000", "1.000008", "2.000000" }, null);
+        defer a.free(left);
+        const right = try MultiItemTest.buildBoxes(a, &.{ "1.000008", "1.000016", "5.000000" }, null);
+        defer a.free(right);
+        const res = try MultiItemTest.comparePair(a, left, right, .{});
+        defer res.destroy();
+        try t.expectEqual(MultiItemTest.result_mod.Status.complete, res.status);
+        try t.expectEqual(@as(usize, 1), res.products.items.len);
+        try t.expectEqual(types.ProductStatus.changed, res.products.items[0].status);
+        try t.expectEqual(@as(u32, 1), res.products.items[0].counts[@backingInt(types.Category.representation)]);
+    }
+
+    // Large n > max_bipartite (70 items) with a tolerance chain across a
+    // cancelled member stays unresolved (never a false changed).
+    {
+        var from_buf: [70][16]u8 = undefined;
+        var to_buf: [70][16]u8 = undefined;
+        var from_slices: [70][]const u8 = undefined;
+        var to_slices: [70][]const u8 = undefined;
+        from_slices[0] = "1.000000";
+        from_slices[1] = "1.000008";
+        to_slices[0] = "1.000008";
+        to_slices[1] = "1.000016";
+        for (2..70) |idx| {
+            from_slices[idx] = try std.fmt.bufPrint(&from_buf[idx], "{d}.000000", .{idx + 10});
+            to_slices[idx] = try std.fmt.bufPrint(&to_buf[idx], "{d}.000000", .{idx + 10});
+        }
+        const left = try MultiItemTest.buildBoxes(a, &from_slices, null);
+        defer a.free(left);
+        const right = try MultiItemTest.buildBoxes(a, &to_slices, null);
+        defer a.free(right);
+        const res = try MultiItemTest.comparePair(a, left, right, .{});
+        defer res.destroy();
+        try t.expectEqual(@as(usize, 1), res.products.items.len);
+        try t.expectEqual(types.ProductStatus.unresolved, res.products.items[0].status);
+        try t.expect(res.products.items[0].reasons.contains(.ambiguous));
+    }
+}
+
+test "compare (#143 review): coinductive active-cycle assumptions never poison memo across products" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    const buildCyclic = struct {
+        fn make(alloc: std.mem.Allocator, g1: []const u8, g2: []const u8, p1_items: []const u8, d22: []const u8, d24: []const u8) ![]u8 {
+            return std.fmt.allocPrint(alloc,
+                \\ISO-10303-21;
+                \\HEADER;
+                \\FILE_DESCRIPTION((''),'2;1');
+                \\FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');
+                \\FILE_SCHEMA(('IFC4'));
+                \\ENDSEC;
+                \\DATA;
+                \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+                \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+                \\#3=IFCUNITASSIGNMENT((#5));
+                \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+                \\#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+                \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+                \\#7=IFCLOCALPLACEMENT($,#4);
+                \\#8=IFCDIRECTION((0.,0.,1.));
+                \\#9=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.5,0.3);
+                \\#22=IFCEXTRUDEDAREASOLID(#9,$,#8,{s});
+                \\#23=IFCEXTRUDEDAREASOLID(#9,$,#8,2.000);
+                \\#24=IFCEXTRUDEDAREASOLID(#9,$,#8,{s});
+                \\#20=IFCBOOLEANRESULT(.UNION.,#21,#22);
+                \\#21=IFCBOOLEANRESULT(.UNION.,#20,#23);
+                \\#30=IFCSHAPEREPRESENTATION(#2,'Body','CSG',({s}));
+                \\#31=IFCPRODUCTDEFINITIONSHAPE($,$,(#30));
+                \\#32=IFCDUCTFITTING('{s}',$,'P1',$,$,#7,#31,$,$);
+                \\#40=IFCSHAPEREPRESENTATION(#2,'Body','CSG',(#21));
+                \\#41=IFCPRODUCTDEFINITIONSHAPE($,$,(#40));
+                \\#42=IFCDUCTFITTING('{s}',$,'P2',$,$,#7,#41,$,$);
+                \\ENDSEC;
+                \\END-ISO-10303-21;
+                \\
+            , .{ d22, d24, p1_items, g1, g2 });
+        }
+    }.make;
+
+    // Test both GUID orders (P1 first vs P2 first) and reordered members on P1.
+    const orders = [_][2][]const u8{
+        .{ "0000000000000000000002", "0000000000000000000003" },
+        .{ "0000000000000000000003", "0000000000000000000002" },
+    };
+    for (orders) |guids| {
+        const left = try buildCyclic(a, guids[0], guids[1], "#20,#24", "1.000", "3.000");
+        defer a.free(left);
+        const right = try buildCyclic(a, guids[0], guids[1], "#24,#20", "5.000", "7.000");
+        defer a.free(right);
+        const res = try MultiItemTest.comparePair(a, left, right, .{});
+        defer res.destroy();
+        try t.expectEqual(MultiItemTest.result_mod.Status.complete, res.status);
+        try t.expectEqual(@as(usize, 2), res.products.items.len);
+        for (res.products.items) |product| {
+            try t.expectEqual(types.ProductStatus.changed, product.status);
+            try t.expectEqual(@as(u32, 1), product.counts[@backingInt(types.Category.representation)]);
+            try t.expectEqual(@as(usize, 0), product.reasons.count());
+        }
+    }
+}
+
+test "compare (#143 review): candidate descent charges global limits.work and cancel_at_work" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // 40 boxes reversed and perturbed within tolerance forces quadratic
+    // candidate grid probing in solveBipartite.
+    const n = 40;
+    var from_buf: [n][16]u8 = undefined;
+    var to_buf: [n][16]u8 = undefined;
+    var from_slices: [n][]const u8 = undefined;
+    var to_slices: [n][]const u8 = undefined;
+    for (0..n) |idx| {
+        from_slices[idx] = try std.fmt.bufPrint(&from_buf[idx], "{d}.000000", .{idx + 1});
+        to_slices[n - 1 - idx] = try std.fmt.bufPrint(&to_buf[n - 1 - idx], "{d}.000001", .{idx + 1});
+    }
+    const left = try MultiItemTest.buildBoxes(a, &from_slices, null);
+    defer a.free(left);
+    const right = try MultiItemTest.buildBoxes(a, &to_slices, null);
+    defer a.free(right);
+
+    // Unbounded: completes as unchanged and global work accounts for descent visits.
+    const full = try MultiItemTest.comparePair(a, left, right, .{});
+    defer full.destroy();
+    try t.expectEqual(MultiItemTest.result_mod.Status.complete, full.status);
+    try t.expectEqual(@as(usize, 0), full.products.items.len);
+    try t.expect(full.execution.descent_visits > 1000);
+    try t.expect(full.execution.work >= full.execution.descent_visits);
+
+    // Tight limits.work stops during candidate descent with partial / work_limit.
+    const capped = try MultiItemTest.comparePair(a, left, right, .{ .limits = .{ .work = 300 } });
+    defer capped.destroy();
+    try t.expectEqual(MultiItemTest.result_mod.Status.partial, capped.status);
+    const rep = capped.coverage[@backingInt(types.Category.representation)];
+    try t.expectEqual(types.CoverageState.partial, rep.state);
+    try t.expectEqualStrings("work_limit", rep.reason);
+
+    // Deterministic cancel_at_work cancels mid-descent.
+    try t.expectError(error.Cancelled, MultiItemTest.comparePair(a, left, right, .{ .cancel_at_work = 300 }));
+}
+
+test "compare (#143 review): failed topology source-order witness rolls back tentative labels" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // Two shared vertices #v1/#v2 appear in Face 1's unordered Bounds SET
+    // (reordered within tolerance in `to`) AND in Face 2's EdgeLoop (same
+    // order, within tolerance). Without rollback, Phase 1 on Face 1 leaks
+    // wrong tentative labels for (#v1, #v2') and causes Face 2 to falsely
+    // return `.changed` instead of `.unresolved(.topology_unresolved)`.
+    const buildShell = struct {
+        fn make(alloc: std.mem.Allocator, x1: []const u8, x2: []const u8, face1_bounds: []const u8) ![]u8 {
+            return std.fmt.allocPrint(alloc,
+                \\ISO-10303-21;
+                \\HEADER;
+                \\FILE_DESCRIPTION((''),'2;1');
+                \\FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');
+                \\FILE_SCHEMA(('IFC4'));
+                \\ENDSEC;
+                \\DATA;
+                \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+                \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+                \\#3=IFCUNITASSIGNMENT((#5));
+                \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+                \\#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+                \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+                \\#7=IFCLOCALPLACEMENT($,#4);
+                \\#20=IFCCARTESIANPOINT(({s},0.,0.));
+                \\#21=IFCCARTESIANPOINT(({s},0.,0.));
+                \\#22=IFCVERTEXPOINT(#20);
+                \\#23=IFCVERTEXPOINT(#21);
+                \\#24=IFCVERTEXLOOP(#22);
+                \\#25=IFCVERTEXLOOP(#23);
+                \\#26=IFCFACEBOUND(#24,.T.);
+                \\#27=IFCFACEBOUND(#25,.T.);
+                \\#28=IFCFACE(({s}));
+                \\#29=IFCEDGE(#22,#23);
+                \\#30=IFCORIENTEDEDGE(*,*,#29,.T.);
+                \\#31=IFCEDGELOOP((#30));
+                \\#32=IFCFACEBOUND(#31,.T.);
+                \\#33=IFCFACE((#32));
+                \\#34=IFCCLOSEDSHELL((#28,#33));
+                \\#35=IFCSHAPEREPRESENTATION(#2,'Body','Brep',(#34));
+                \\#36=IFCPRODUCTDEFINITIONSHAPE($,$,(#35));
+                \\#37=IFCDUCTFITTING('0000000000000000000002',$,'Shell',$,$,#7,#36,$,$);
+                \\ENDSEC;
+                \\END-ISO-10303-21;
+                \\
+            , .{ x1, x2, face1_bounds });
+        }
+    }.make;
+
+    // Reordered within tolerance: must stay unresolved (topology_unresolved), NOT false changed.
+    {
+        const left = try buildShell(a, "0.000000", "1.000000", "#26,#27");
+        defer a.free(left);
+        const right = try buildShell(a, "0.000001", "1.000001", "#27,#26");
+        defer a.free(right);
+        const res = try MultiItemTest.comparePair(a, left, right, .{});
+        defer res.destroy();
+        try t.expectEqual(@as(usize, 1), res.products.items.len);
+        const product = res.products.items[0];
+        try t.expectEqual(types.ProductStatus.unresolved, product.status);
+        try t.expect(product.reasons.contains(.topology_unresolved));
+    }
+
+    // Genuine coordinate change beyond tolerance: still proves changed.
+    {
+        const left = try buildShell(a, "0.000000", "1.000000", "#26,#27");
+        defer a.free(left);
+        const right = try buildShell(a, "5.000000", "6.000000", "#27,#26");
+        defer a.free(right);
+        const res = try MultiItemTest.comparePair(a, left, right, .{});
+        defer res.destroy();
+        try t.expectEqual(MultiItemTest.result_mod.Status.complete, res.status);
+        try t.expectEqual(@as(usize, 1), res.products.items.len);
+        const product = res.products.items[0];
+        try t.expectEqual(types.ProductStatus.changed, product.status);
+        try t.expectEqual(@as(u32, 1), product.counts[@backingInt(types.Category.representation)]);
+    }
 }
