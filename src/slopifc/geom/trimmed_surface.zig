@@ -164,7 +164,7 @@ pub const Spline = struct {
     pub fn read(file: *const IfcFile, alloc: A, work: *Work, e: Entity) Error!Spline {
         if (e.isType("IFCSURFACEOFLINEAREXTRUSION")) {
             const profile = file.refAt(e, 0) orelse return invalid;
-            if (!profile.isType("IFCARBITRARYOPENPROFILEDEF")) return unsupported;
+            if (!profile.isType("IFCARBITRARYOPENPROFILEDEF") and !profile.isType("IFCARBITRARYCLOSEDPROFILEDEF")) return unsupported;
             const curve = try nurbs.Curve.read(file, alloc, file.refAt(profile, 2) orelse return invalid);
             const direction = mapping.strictPlacementDirection(file, e, 2, 3, @splat(0)) orelse return invalid;
             const depth = try number(e, 3);
@@ -258,7 +258,30 @@ pub const Spline = struct {
                 }
                 step = .{ step[0] / 2, step[1] / 2 };
             }
-            if (!improved) break;
+            if (!improved) {
+                // Escape stationary derivatives (e.g. collapsed control points
+                // where du == 0 or dv == 0) via small coordinate probes.
+                const eps_u = 1e-4 * (self.net.u.domain()[1] - self.net.u.domain()[0]);
+                const eps_v = 1e-4 * (self.net.v.domain()[1] - self.net.v.domain()[0]);
+                const probes = [_]UV{
+                    .{ eps_u, 0 },     .{ -eps_u, 0 },     .{ 0, eps_v },      .{ 0, -eps_v },
+                    .{ eps_u, eps_v }, .{ eps_u, -eps_v }, .{ -eps_u, eps_v }, .{ -eps_u, -eps_v },
+                };
+                for (probes) |delta| {
+                    var cand = UV{ best.uv[0] + delta[0], best.uv[1] + delta[1] };
+                    for (&cand, self.limits, self.closed) |*x, limit, closed| if (!closed) {
+                        x.* = std.math.clamp(x.*, limit[0], limit[1]);
+                    };
+                    if (cand[0] == best.uv[0] and cand[1] == best.uv[1]) continue;
+                    const distance = vec.distance(self.at(cand).point, p);
+                    if (distance < best.distance) {
+                        best = .{ .uv = cand, .distance = distance };
+                        improved = true;
+                        break;
+                    }
+                }
+                if (!improved) break;
+            }
         }
         for (&best.uv, self.limits, self.closed) |*x, limit, closed| if (!closed) {
             x.* = std.math.clamp(x.*, limit[0], limit[1]);
@@ -274,6 +297,632 @@ pub const Spline = struct {
         const period = if (self.closed[axis]) range[1] - range[0] else 0;
         const shift = if (period > 0) period * @floor((lo - range[0]) / period) else 0;
         return .{ .basis = basis, .period = period, .shift = shift, .index = basis.find(lo - shift) + 1, .last = lo, .end = hi };
+    }
+};
+
+/// A surface of revolution whose generator is a B-spline or NURBS curve.
+/// U is the revolution angle around `axis_dir` (periodic with period tau)
+/// and V is the curve parameter along `curve` (periodic when the curve closes).
+pub const Revolution = struct {
+    curve: nurbs.Curve,
+    axis_origin: V,
+    axis_dir: V,
+    v_closed: bool,
+    v_domain: UV,
+    max_radius: f64,
+    work: *Work,
+
+    pub const Hit = struct { uv: UV, distance: f64 };
+
+    pub fn read(file: *const IfcFile, alloc: A, work: *Work, e: Entity) Error!Revolution {
+        if (!e.isType("IFCSURFACEOFREVOLUTION")) return unsupported;
+        const profile = file.refAt(e, 0) orelse return invalid;
+        if (!profile.isType("IFCARBITRARYOPENPROFILEDEF") and !profile.isType("IFCARBITRARYCLOSEDPROFILEDEF")) return unsupported;
+        const curve_ent = file.refAt(profile, 2) orelse return invalid;
+        const local_curve = try nurbs.Curve.read(file, alloc, curve_ent);
+        const frame = if ((e.valueAt(1) orelse return invalid) == .omitted) mapping.Mat4.identity() else try placement(file, e, 1);
+        const axis_ent = file.refAt(e, 2) orelse return invalid;
+        if (!axis_ent.isType("IFCAXIS1PLACEMENT")) return invalid;
+        const local_origin = try mapping.curvePoint(file, axis_ent.valueAt(0) orelse return invalid);
+        const local_dir = mapping.strictPlacementDirection(file, axis_ent, 1, 3, .{ 0, 0, 1 }) orelse return invalid;
+
+        const curve = try local_curve.transformed(alloc, frame);
+        const axis_origin = frame.transformPoint(local_origin);
+        const axis_dir = vec.normalize(frame.transformVec(local_dir)) orelse return invalid;
+        const v_domain = curve.basis.domain();
+        const p0 = curve.at(v_domain[0]).point;
+        const p1 = curve.at(v_domain[1]).point;
+        const v_closed = vec.distance(p0, p1) <= 1e-9 * @max(1.0, vec.length(p0));
+
+        var max_radius: f64 = 0;
+        var has_active_span = false;
+        var spans = curve.basis.spans();
+        const steps = curve.basis.degree + 2;
+        while (spans.next()) |span| {
+            if (!curve.constantSpan(curve.basis.find(0.5 * (span[0] + span[1])))) has_active_span = true;
+            for (0..steps + 1) |i| {
+                try work.spend(32 + 3 * (curve.basis.degree + 1));
+                const v = lerp(span, ratio(i, steps));
+                const rel = vec.sub(curve.at(v).point, axis_origin);
+                const h = vec.dot(rel, axis_dir);
+                const r = vec.length(vec.sub(rel, vec.scale(axis_dir, h)));
+                if (!std.math.isFinite(r)) return invalid;
+                max_radius = @max(max_radius, r);
+            }
+        }
+        if (!has_active_span or !(max_radius > 0)) return invalid;
+        const rev = Revolution{
+            .curve = curve,
+            .axis_origin = axis_origin,
+            .axis_dir = axis_dir,
+            .v_closed = v_closed,
+            .v_domain = v_domain,
+            .max_radius = max_radius,
+            .work = work,
+        };
+        try rev.validateMeridian(alloc);
+        return rev;
+    }
+
+    fn segmentsIntersect2D(a: UV, b: UV, c: UV, d: UV, eps: f64, allow_shared_end: bool) bool {
+        if (@max(a[0], b[0]) < @min(c[0], d[0]) - eps or @max(c[0], d[0]) < @min(a[0], b[0]) - eps) return false;
+        if (@max(a[1], b[1]) < @min(c[1], d[1]) - eps or @max(c[1], d[1]) < @min(a[1], b[1]) - eps) return false;
+        const o1 = orient(a, b, c);
+        const o2 = orient(a, b, d);
+        const o3 = orient(c, d, a);
+        const o4 = orient(c, d, b);
+        const ab_len = vec.distance2(a, b);
+        const cd_len = vec.distance2(c, d);
+        const area_eps = eps * @max(ab_len, cd_len, eps);
+        const proper = ((o1 > area_eps and o2 < -area_eps) or (o1 < -area_eps and o2 > area_eps)) and
+            ((o3 > area_eps and o4 < -area_eps) or (o3 < -area_eps and o4 > area_eps));
+        if (proper) return true;
+        if (allow_shared_end) {
+            // Two adjacent/closing segments share one endpoint; reject only if
+            // they fold back onto each other (collinear overlap).
+            if (@abs(o1) <= area_eps and @abs(o2) <= area_eps and @abs(o3) <= area_eps and @abs(o4) <= area_eps) {
+                const dot = (b[0] - a[0]) * (d[0] - c[0]) + (b[1] - a[1]) * (d[1] - c[1]);
+                // For a->b and b->d (shared vertex b == c), dot < 0 means 180-deg fold-back.
+                if (vec.distance2(b, c) <= eps) return dot < 0;
+                // For closing pair (a->b and c->a, shared vertex a == d), dot < 0 means 180-deg fold-back.
+                if (vec.distance2(a, d) <= eps) return dot < 0;
+            }
+            return false;
+        }
+        // Non-adjacent segments: reject any touching or collinear overlap too.
+        const onSeg = struct {
+            fn check(p: UV, q: UV, r: UV, tol: f64) bool {
+                return r[0] >= @min(p[0], q[0]) - tol and r[0] <= @max(p[0], q[0]) + tol and
+                    r[1] >= @min(p[1], q[1]) - tol and r[1] <= @max(p[1], q[1]) + tol;
+            }
+        }.check;
+        if (@abs(o1) <= area_eps and onSeg(a, b, c, eps)) return true;
+        if (@abs(o2) <= area_eps and onSeg(a, b, d, eps)) return true;
+        if (@abs(o3) <= area_eps and onSeg(c, d, a, eps)) return true;
+        if (@abs(o4) <= area_eps and onSeg(c, d, b, eps)) return true;
+        return false;
+    }
+
+    const Bez2H = [nurbs.max_degree + 1][3]f64;
+
+    fn bezierSeparated(pts: []const [2]f64, pole_tol: f64) bool {
+        var avg = [2]f64{ 0, 0 };
+        var max_len2: f64 = 0;
+        var farthest = [2]f64{ 0, 0 };
+        for (pts) |p| {
+            avg[0] += p[0];
+            avg[1] += p[1];
+            const l2 = p[0] * p[0] + p[1] * p[1];
+            if (l2 > max_len2) {
+                max_len2 = l2;
+                farthest = p;
+            }
+        }
+        const mid = pts[pts.len / 2];
+        const cands = [_][2]f64{ avg, mid, pts[0], pts[pts.len - 1], farthest };
+        for (cands) |c| {
+            const len = std.math.hypot(c[0], c[1]);
+            if (!(len > 0)) continue;
+            const dx = c[0] / len;
+            const dy = c[1] / len;
+            var all_pos = true;
+            for (pts) |p| {
+                if (!(p[0] * dx + p[1] * dy > pole_tol)) {
+                    all_pos = false;
+                    break;
+                }
+            }
+            if (all_pos) return true;
+        }
+        return false;
+    }
+
+    fn bezierEndpointPoleSafe(pts: []const [2]f64, from_start: bool, pole_tol: f64, neg_eps: f64) bool {
+        const n = pts.len;
+        var m: usize = 0;
+        if (from_start) {
+            while (m < n and std.math.hypot(pts[m][0], pts[m][1]) <= pole_tol) : (m += 1) {}
+            if (m == 0 or m == n) return false;
+        } else {
+            while (m < n and std.math.hypot(pts[n - 1 - m][0], pts[n - 1 - m][1]) <= pole_tol) : (m += 1) {}
+            if (m == 0 or m == n) return false;
+        }
+        const non_pole = if (from_start) pts[m..n] else pts[0 .. n - m];
+        const pole_grp = if (from_start) pts[0..m] else pts[n - m .. n];
+        var avg = [2]f64{ 0, 0 };
+        for (non_pole) |p| {
+            avg[0] += p[0];
+            avg[1] += p[1];
+        }
+        const cands = [_][2]f64{ avg, non_pole[0], non_pole[non_pole.len - 1] };
+        for (cands) |c| {
+            const len = std.math.hypot(c[0], c[1]);
+            if (!(len > 0)) continue;
+            const dx = c[0] / len;
+            const dy = c[1] / len;
+            var ok = true;
+            for (non_pole) |p| {
+                if (!(p[0] * dx + p[1] * dy > pole_tol)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            for (pole_grp) |p| {
+                if (p[0] * dx + p[1] * dy < -neg_eps) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return true;
+        }
+        return false;
+    }
+
+    fn checkBezierSubspan(
+        self: Revolution,
+        bez: *const Bez2H,
+        deg: usize,
+        t0: f64,
+        t1: f64,
+        pole_tol: f64,
+        neg_eps: f64,
+        splits: *usize,
+        depth: usize,
+    ) Error!void {
+        try self.work.spend(4 * (deg + 1));
+        var pts: [nurbs.max_degree + 1][2]f64 = undefined;
+        var max_abs_y: f64 = 0;
+        for (0..deg + 1) |k| {
+            const w = bez[k][2];
+            if (!(w > 0 and std.math.isFinite(w))) return invalid;
+            pts[k] = .{ bez[k][0] / w, bez[k][1] / w };
+            max_abs_y = @max(max_abs_y, @abs(pts[k][1]));
+        }
+        const slice = pts[0 .. deg + 1];
+
+        // 1) Certified strictly separated from the axis by a half-plane.
+        if (bezierSeparated(slice, pole_tol)) return;
+
+        const allow_lo = !self.v_closed and t0 == self.v_domain[0];
+        const allow_hi = !self.v_closed and t1 == self.v_domain[1];
+        const r0 = std.math.hypot(slice[0][0], slice[0][1]);
+        const r1 = std.math.hypot(slice[deg][0], slice[deg][1]);
+
+        // 2) Interior endpoints touching the axis are always invalid.
+        if (!allow_lo and r0 <= pole_tol) return invalid;
+        if (!allow_hi and r1 <= pole_tol) return invalid;
+
+        // 3) Planar sign-flip across x = 0 guarantees an interior axis crossing.
+        if (max_abs_y <= 1e-12 * @max(1.0, self.max_radius)) {
+            if ((slice[0][0] < -pole_tol and slice[deg][0] > pole_tol) or
+                (slice[deg][0] < -pole_tol and slice[0][0] > pole_tol))
+            {
+                return invalid;
+            }
+        }
+
+        // 4) Certified safe at a legitimate open endpoint pole (including
+        //    higher-order endpoint tangencies such as u = t^2 or cubic poles).
+        if (allow_lo and r0 <= pole_tol and bezierEndpointPoleSafe(slice, true, pole_tol, neg_eps)) return;
+        if (allow_hi and r1 <= pole_tol and bezierEndpointPoleSafe(slice, false, pole_tol, neg_eps)) return;
+
+        // 5) Exact homogeneous de Casteljau midpoint subdivision.
+        if (depth >= 40 or splits.* >= 8192) return invalid;
+        splits.* += 1;
+
+        var work_pts: Bez2H = undefined;
+        var left: Bez2H = undefined;
+        var right: Bez2H = undefined;
+        for (0..deg + 1) |k| work_pts[k] = bez[k];
+        left[0] = work_pts[0];
+        right[deg] = work_pts[deg];
+        for (1..deg + 1) |r| {
+            for (0..deg + 1 - r) |i| {
+                for (0..3) |c| work_pts[i][c] = 0.5 * (work_pts[i][c] + work_pts[i + 1][c]);
+            }
+            left[r] = work_pts[0];
+            right[deg - r] = work_pts[deg - r];
+        }
+        const mid_w = left[deg][2];
+        const mid_r = std.math.hypot(left[deg][0] / mid_w, left[deg][1] / mid_w);
+        if (mid_r <= pole_tol) return invalid;
+
+        const t_mid = 0.5 * (t0 + t1);
+        try self.checkBezierSubspan(&left, deg, t0, t_mid, pole_tol, neg_eps, splits, depth + 1);
+        try self.checkBezierSubspan(&right, deg, t_mid, t1, pole_tol, neg_eps, splits, depth + 1);
+    }
+
+    /// Reject revolution profiles that cross or touch the revolution axis in
+    /// their interior, or self-intersect in the (r, h) meridian half-plane.
+    fn validateMeridian(self: Revolution, alloc: A) Error!void {
+        const pole_tol = 1e-9 * @max(1.0, self.max_radius);
+        const neg_eps = 1e-12 * @max(1.0, self.max_radius);
+        const ctrl_pts = self.curve.cartesian.?;
+        const deg = self.curve.basis.degree;
+        const knots = self.curve.basis.knots;
+
+        // Orthonormal basis (e1, e2) in the plane perpendicular to axis_dir.
+        var ref_rad: V = @splat(0);
+        var best_r: f64 = 0;
+        for (ctrl_pts) |pt| {
+            const rel = vec.sub(pt, self.axis_origin);
+            const h = vec.dot(rel, self.axis_dir);
+            const rad = vec.sub(rel, vec.scale(self.axis_dir, h));
+            const r = vec.length(rad);
+            if (r > best_r) {
+                best_r = r;
+                ref_rad = rad;
+            }
+        }
+        const e1 = vec.normalize(ref_rad) orelse return invalid;
+        const e2 = vec.cross(self.axis_dir, e1);
+
+        // 1) Exact per-span Bezier extraction (de Boor blossoming) + recursive
+        //    homogeneous 2D de Casteljau convex-hull / endpoint-pole verification.
+        var splits: usize = 0;
+        var spans = self.curve.basis.spans();
+        while (spans.next()) |sp| {
+            const span_idx = self.curve.basis.find(sp[0]);
+            if (self.curve.constantSpan(span_idx)) {
+                const prof = self.profileRH(sp[0]);
+                if (prof.radius <= pole_tol) return invalid;
+                continue;
+            }
+            var q_span: Bez2H = undefined;
+            for (0..deg + 1) |k| {
+                const ci = span_idx - deg + k;
+                const w = self.curve.net[ci][3];
+                const rel = vec.sub(ctrl_pts[ci], self.axis_origin);
+                const h = vec.dot(rel, self.axis_dir);
+                const rad = vec.sub(rel, vec.scale(self.axis_dir, h));
+                q_span[k] = .{ w * vec.dot(rad, e1), w * vec.dot(rad, e2), w };
+            }
+            // Extract exact Bezier control polygon of this knot span [sp[0], sp[1]].
+            var bez: Bez2H = undefined;
+            for (0..deg + 1) |j| {
+                var b: Bez2H = undefined;
+                for (0..deg + 1) |m| b[m] = q_span[m];
+                for (1..deg + 1) |r| {
+                    const u = if (r <= j) sp[1] else sp[0];
+                    var h_idx: usize = deg;
+                    while (h_idx >= r) : (h_idx -= 1) {
+                        const lo = knots[span_idx - deg + h_idx];
+                        const hi = knots[span_idx + 1 + h_idx - r];
+                        const alpha = (u - lo) / (hi - lo);
+                        for (0..3) |c| b[h_idx][c] = (1.0 - alpha) * b[h_idx - 1][c] + alpha * b[h_idx][c];
+                    }
+                }
+                bez[j] = b[deg];
+            }
+            try self.checkBezierSubspan(&bez, deg, sp[0], sp[1], pole_tol, neg_eps, &splits, 0);
+        }
+
+        // 2) Self-intersection & fold-back checks in the 2D (r, h) meridian half-plane.
+        var params: std.ArrayListUnmanaged(f64) = .empty;
+        try params.append(alloc, self.v_domain[0]);
+        const limit = nurbs.Curve.Limit{
+            .turn = std.math.pi / 16.0,
+            .sagitta = self.max_radius * 1e-3,
+            .count = 2048,
+        };
+        var spans2 = self.curve.basis.spans();
+        var first_span = true;
+        while (spans2.next()) |sp| {
+            if (!first_span) try nurbs.Curve.put(alloc, &params, sp[0], limit);
+            first_span = false;
+            if (!self.curve.constantSpan(self.curve.basis.find(0.5 * (sp[0] + sp[1])))) {
+                self.curve.divide(alloc, self.work, &params, sp[0], sp[1], limit) catch |err| switch (err) {
+                    error.GeometryTooLarge => {
+                        const steps = self.curve.basis.degree + 2;
+                        for (1..steps) |k| {
+                            if (params.items.len < 2048) try params.append(alloc, lerp(sp, ratio(k, steps)));
+                        }
+                    },
+                    else => return err,
+                };
+            }
+        }
+        try params.append(alloc, self.v_domain[1]);
+        const n = params.items.len;
+        if (n < 2) return invalid;
+
+        const rh = try alloc.alloc(UV, n);
+        for (params.items, rh) |v, *pt| {
+            try self.work.spend(self.cost());
+            const prof = self.profileRH(v);
+            if (!std.math.isFinite(prof.radius) or !std.math.isFinite(prof.height)) return invalid;
+            pt.* = .{ prof.radius, prof.height };
+        }
+        const seg_eps = 1e-9 * @max(1.0, self.max_radius);
+        for (0..n - 1) |i| {
+            try self.work.spend(4 * (n - 1 - i));
+            const a = rh[i];
+            const b = rh[i + 1];
+            if (vec.distance2(a, b) <= seg_eps) continue;
+            for (i + 1..n - 1) |j| {
+                const c = rh[j];
+                const d = rh[j + 1];
+                if (vec.distance2(c, d) <= seg_eps) continue;
+                const shared = (j == i + 1) or (self.v_closed and i == 0 and j == n - 2);
+                if (segmentsIntersect2D(a, b, c, d, seg_eps, shared)) return invalid;
+            }
+        }
+    }
+
+    pub fn cost(self: Revolution) u64 {
+        return 32 + 3 * (self.curve.basis.degree + 1);
+    }
+
+    pub fn wrapV(self: Revolution, v: f64) f64 {
+        return if (self.v_closed)
+            self.v_domain[0] + @mod(v - self.v_domain[0], self.v_domain[1] - self.v_domain[0])
+        else
+            std.math.clamp(v, self.v_domain[0], self.v_domain[1]);
+    }
+
+    pub fn wrap(self: Revolution, uv: UV) UV {
+        return .{ @mod(uv[0], std.math.tau), self.wrapV(uv[1]) };
+    }
+
+    pub fn profileRH(self: Revolution, v: f64) struct { height: f64, radius: f64, radial: V, dh: f64, dradial: V } {
+        const s = self.curve.at(self.wrapV(v));
+        const rel = vec.sub(s.point, self.axis_origin);
+        const h = vec.dot(rel, self.axis_dir);
+        const radial = vec.sub(rel, vec.scale(self.axis_dir, h));
+        const dh = vec.dot(s.tangent, self.axis_dir);
+        const dradial = vec.sub(s.tangent, vec.scale(self.axis_dir, dh));
+        return .{ .height = h, .radius = vec.length(radial), .radial = radial, .dh = dh, .dradial = dradial };
+    }
+
+    pub fn at(self: Revolution, uv: UV) nurbs.Surface.Sample {
+        const q = self.wrap(uv);
+        const prof = self.profileRH(q[1]);
+        const perp = vec.cross(self.axis_dir, prof.radial);
+        const cu = @cos(q[0]);
+        const su = @sin(q[0]);
+        const rot_radial = vec.add(vec.scale(prof.radial, cu), vec.scale(perp, su));
+        const point = vec.add(self.axis_origin, vec.add(vec.scale(self.axis_dir, prof.height), rot_radial));
+        const du = vec.cross(self.axis_dir, rot_radial);
+        const dperp = vec.cross(self.axis_dir, prof.dradial);
+        const dv = vec.add(vec.scale(self.axis_dir, prof.dh), vec.add(vec.scale(prof.dradial, cu), vec.scale(dperp, su)));
+        return .{ .point = point, .du = du, .dv = dv };
+    }
+
+    pub fn metric(self: Revolution) UV {
+        var sum_u: f64 = 0;
+        var sum_v: f64 = 0;
+        for (0..25) |i| {
+            const v = lerp(self.v_domain, (ratio(i, 25) + 0.02));
+            const s = self.at(.{ 0, v });
+            sum_u += vec.length(s.du) / 25.0;
+            sum_v += vec.length(s.dv) / 25.0;
+        }
+        return .{ @max(sum_u, 0.1 * self.max_radius), sum_v };
+    }
+
+    pub fn betweenV(self: Revolution, lo: f64, hi: f64) Knots {
+        const basis = self.curve.basis;
+        const range = self.v_domain;
+        const period = if (self.v_closed) range[1] - range[0] else 0;
+        const shift = if (period > 0) period * @floor((lo - range[0]) / period) else 0;
+        return .{ .basis = basis, .period = period, .shift = shift, .index = basis.find(lo - shift) + 1, .last = lo, .end = hi };
+    }
+
+    fn meridianDist(self: Revolution, v: f64, rp: f64, hp: f64) f64 {
+        const prof = self.profileRH(v);
+        return vec.length2(.{ prof.radius - rp, prof.height - hp });
+    }
+
+    fn descendVRange(self: Revolution, rp: f64, hp: f64, start_v: f64, lo: f64, hi: f64, wrap_range: bool) Error!struct { v: f64, dist: f64 } {
+        var best_v = if (wrap_range) self.wrapV(start_v) else std.math.clamp(start_v, lo, hi);
+        var best_d = self.meridianDist(best_v, rp, hp);
+        const pole_eps = 1e-12 * @max(1.0, self.max_radius, rp);
+        const span_idx = if (!wrap_range) self.curve.basis.find(0.5 * (lo + hi)) else null;
+        for (0..32) |_| {
+            try self.work.spend(4 * self.cost());
+            const s = if (span_idx) |sp| self.curve.on(sp, best_v) else self.curve.at(best_v);
+            const rel = vec.sub(s.point, self.axis_origin);
+            const hv = vec.dot(rel, self.axis_dir);
+            const radial = vec.sub(rel, vec.scale(self.axis_dir, hv));
+            const rv = vec.length(radial);
+            const dh = vec.dot(s.tangent, self.axis_dir);
+            const dradial = vec.sub(s.tangent, vec.scale(self.axis_dir, dh));
+            const er = rp - rv;
+            const eh = hp - hv;
+            var step: f64 = 0;
+            if (rv > pole_eps) {
+                const drv = vec.dot(radial, dradial) / rv;
+                const denom = drv * drv + dh * dh;
+                if (denom > 0) step = (er * drv + eh * dh) / denom;
+            } else {
+                const dr_len = vec.length(dradial);
+                const denom = dr_len * dr_len + dh * dh;
+                if (denom > 0) {
+                    const s_pos = (rp * dr_len + eh * dh) / denom;
+                    const s_neg = (-rp * dr_len + eh * dh) / denom;
+                    const can_pos = s_pos > 0 and (wrap_range or best_v < hi);
+                    const can_neg = s_neg < 0 and (wrap_range or best_v > lo);
+                    if (can_pos and can_neg) {
+                        const c_pos = if (wrap_range) self.wrapV(best_v + s_pos) else std.math.clamp(best_v + s_pos, lo, hi);
+                        const c_neg = if (wrap_range) self.wrapV(best_v + s_neg) else std.math.clamp(best_v + s_neg, lo, hi);
+                        step = if (self.meridianDist(c_pos, rp, hp) <= self.meridianDist(c_neg, rp, hp)) s_pos else s_neg;
+                    } else if (can_pos) {
+                        step = s_pos;
+                    } else if (can_neg) {
+                        step = s_neg;
+                    }
+                }
+            }
+            if (!std.math.isFinite(step) or step == 0) break;
+            if (!wrap_range) step = std.math.clamp(best_v + step, lo, hi) - best_v;
+            if (step == 0) break;
+            var improved = false;
+            for (0..12) |_| {
+                const cand = if (wrap_range) self.wrapV(best_v + step) else std.math.clamp(best_v + step, lo, hi);
+                const d = self.meridianDist(cand, rp, hp);
+                if (d < best_d) {
+                    best_v = cand;
+                    best_d = d;
+                    improved = true;
+                    break;
+                }
+                step *= 0.5;
+            }
+            if (!improved) break;
+        }
+        return .{ .v = best_v, .dist = best_d };
+    }
+
+    fn hitAtV(self: Revolution, p: V, rad_p: V, rp: f64, v: f64, previous: ?UV) Hit {
+        const prof = self.profileRH(v);
+        const pole_eps = 1e-12 * @max(1.0, self.max_radius, rp);
+        const u = if (prof.radius > pole_eps and rp > pole_eps)
+            std.math.atan2(vec.dot(self.axis_dir, vec.cross(prof.radial, rad_p)), vec.dot(prof.radial, rad_p))
+        else if (previous) |prev|
+            prev[0]
+        else
+            0.0;
+        const uv = UV{ u, v };
+        return .{ .uv = uv, .distance = vec.distance(self.at(uv).point, p) };
+    }
+
+    /// Nearest surface point via 1D projection in the meridian (r, h) half-plane
+    /// across all competing local minima in every knot span (so multi-branch /
+    /// U-turn profiles within a single span never stall on an adjacent branch),
+    /// followed by exact analytic azimuth recovery.
+    pub fn locate(self: Revolution, p: V, previous: ?UV, tolerance: f64) Error!Hit {
+        const rel_p = vec.sub(p, self.axis_origin);
+        const hp = vec.dot(rel_p, self.axis_dir);
+        const rad_p = vec.sub(rel_p, vec.scale(self.axis_dir, hp));
+        const rp = vec.length(rad_p);
+        if (previous) |start| {
+            const res = try self.descendVRange(rp, hp, start[1], self.v_domain[0], self.v_domain[1], self.v_closed);
+            const hit = self.hitAtV(p, rad_p, rp, res.v, previous);
+            if (hit.distance <= tolerance) return hit;
+        }
+        var best_v = self.v_domain[0];
+        var best_d = std.math.inf(f64);
+        var best_pref_v = self.v_domain[0];
+        var best_pref_d = std.math.inf(f64);
+        var best_pref_dv = std.math.inf(f64);
+        const v_period = self.v_domain[1] - self.v_domain[0];
+        const pole_eps = 1e-12 * @max(1.0, self.max_radius, rp);
+
+        const Consider = struct {
+            best_v: *f64,
+            best_d: *f64,
+            best_pref_v: *f64,
+            best_pref_d: *f64,
+            best_pref_dv: *f64,
+            v_closed: bool,
+            v_period: f64,
+            previous: ?UV,
+            tolerance: f64,
+
+            fn record(st: @This(), v: f64, dist: f64) void {
+                if (dist < st.best_d.*) {
+                    st.best_d.* = dist;
+                    st.best_v.* = v;
+                }
+                if (st.previous) |prev| if (dist <= st.tolerance) {
+                    var dv = @abs(v - prev[1]);
+                    if (st.v_closed and st.v_period > 0) dv = @min(dv, st.v_period - dv);
+                    if (dv < st.best_pref_dv.* or (dv == st.best_pref_dv.* and dist < st.best_pref_d.*)) {
+                        st.best_pref_dv.* = dv;
+                        st.best_pref_d.* = dist;
+                        st.best_pref_v.* = v;
+                    }
+                };
+            }
+        };
+        const consider = Consider{
+            .best_v = &best_v,
+            .best_d = &best_d,
+            .best_pref_v = &best_pref_v,
+            .best_pref_d = &best_pref_d,
+            .best_pref_dv = &best_pref_dv,
+            .v_closed = self.v_closed,
+            .v_period = v_period,
+            .previous = previous,
+            .tolerance = tolerance,
+        };
+
+        var spans = self.curve.basis.spans();
+        const steps = @max(@as(usize, 8), 2 * self.curve.basis.degree + 4);
+        while (spans.next()) |span| {
+            var span_v = span[0];
+            var span_d = std.math.inf(f64);
+            var prev_v_s: f64 = span[0];
+            var prev_slope: f64 = 0;
+            var prev_drv: f64 = 0;
+            var prev_dh: f64 = 0;
+            for (0..steps + 1) |i| {
+                try self.work.spend(self.cost());
+                const v = lerp(span, ratio(i, steps));
+                const prof = self.profileRH(v);
+                const d = vec.length2(.{ prof.radius - rp, prof.height - hp });
+                const drv = if (prof.radius > pole_eps) vec.dot(prof.radial, prof.dradial) / prof.radius else vec.length(prof.dradial);
+                const slope = (prof.radius - rp) * drv + (prof.height - hp) * prof.dh;
+                if (d < span_d) {
+                    span_d = d;
+                    span_v = v;
+                }
+                if (i == 0 and slope >= 0) {
+                    const res = try self.descendVRange(rp, hp, span[0], span[0], span[1], false);
+                    consider.record(res.v, res.dist);
+                } else if (i > 0) {
+                    const local_min_bracket = prev_slope <= 0 and slope >= 0;
+                    const turn_bracket = (prev_dh * prof.dh <= 0 and (prev_dh != 0 or prof.dh != 0)) or
+                        (prev_drv * drv <= 0 and (prev_drv != 0 or drv != 0));
+                    if (local_min_bracket) {
+                        const res = try self.descendVRange(rp, hp, 0.5 * (prev_v_s + v), prev_v_s, v, false);
+                        consider.record(res.v, res.dist);
+                    } else if (turn_bracket) {
+                        for ([_]f64{ 0.25, 0.75 }) |frac| {
+                            const res = try self.descendVRange(rp, hp, lerp(.{ prev_v_s, v }, frac), prev_v_s, v, false);
+                            consider.record(res.v, res.dist);
+                        }
+                    }
+                    if (i == steps and slope <= 0) {
+                        const res = try self.descendVRange(rp, hp, span[1], span[0], span[1], false);
+                        consider.record(res.v, res.dist);
+                    }
+                }
+                prev_v_s = v;
+                prev_slope = slope;
+                prev_drv = drv;
+                prev_dh = prof.dh;
+            }
+            if (!std.math.isFinite(span_d)) continue;
+            const res = try self.descendVRange(rp, hp, span_v, span[0], span[1], false);
+            consider.record(res.v, res.dist);
+        }
+        if (std.math.isFinite(best_pref_d)) {
+            return self.hitAtV(p, rad_p, rp, best_pref_v, previous);
+        }
+        if (!std.math.isFinite(best_d)) return .{ .uv = .{ 0, self.v_domain[0] }, .distance = std.math.inf(f64) };
+        return self.hitAtV(p, rad_p, rp, best_v, previous);
     }
 };
 
@@ -316,7 +965,11 @@ const Samples = struct {
     i: usize = 0,
 
     fn init(spline: ?Spline, axis: usize, range: UV, parts: usize) Samples {
-        var self = Samples{ .knots = if (spline) |s| s.between(axis, range[0], range[1]) else null, .parts = parts, .from = range[0], .to = range[0], .end = range[1] };
+        return initKnots(if (spline) |s| s.between(axis, range[0], range[1]) else null, range, parts);
+    }
+
+    fn initKnots(knots: ?Knots, range: UV, parts: usize) Samples {
+        var self = Samples{ .knots = knots, .parts = parts, .from = range[0], .to = range[0], .end = range[1] };
         self.advance();
         return self;
     }
@@ -337,11 +990,300 @@ const Samples = struct {
     }
 };
 
-const Surface = union(enum) {
+pub const EdgeCurve = union(enum) {
+    linear,
+    nurbs: nurbs.Curve,
+    circle: struct { centre: V, x: V, y: V, radius: f64 },
+    ellipse: struct { centre: V, x: V, y: V, rx: f64, ry: f64 },
+
+    pub fn evalFrac(self: EdgeCurve, p0: V, t0: f64, p1: V, t1: f64, frac: f64) V {
+        return switch (self) {
+            .linear => vec.add(p0, vec.scale(vec.sub(p1, p0), frac)),
+            .nurbs => |c| c.at(t0 + (t1 - t0) * frac).point,
+            .circle => |c| blk: {
+                const a = t0 + (t1 - t0) * frac;
+                break :blk vec.add(c.centre, vec.add(vec.scale(c.x, c.radius * @cos(a)), vec.scale(c.y, c.radius * @sin(a))));
+            },
+            .ellipse => |e| blk: {
+                const a = t0 + (t1 - t0) * frac;
+                break :blk vec.add(e.centre, vec.add(vec.scale(e.x, e.rx * @cos(a)), vec.scale(e.y, e.ry * @sin(a))));
+            },
+        };
+    }
+};
+
+pub const Surface = union(enum) {
     cylinder: Cylinder,
     sphere: Sphere,
     torus: Torus,
     spline: Spline,
+    revolution: Revolution,
+
+    /// Read a parametric surface supported by shared-edge pre-validation and
+    /// UV-bowing subdivision (B-spline/NURBS, linear extrusion of B-spline, or
+    /// surface of revolution with B-spline profile). Returns null for planar,
+    /// elementary, or unsupported surfaces so the regular face pass handles them.
+    pub fn readCurvedForEdgePass(ctx: *Context, e: Entity) Error!?Surface {
+        if (e.isType("IFCPLANE") or e.isType("IFCCYLINDRICALSURFACE") or e.isType("IFCSPHERICALSURFACE") or e.isType("IFCTOROIDALSURFACE")) {
+            return null;
+        }
+        if (e.isType("IFCSURFACEOFREVOLUTION")) {
+            return .{ .revolution = Revolution.read(ctx.file, ctx.alloc, ctx.work, e) catch |err| switch (err) {
+                error.UnsupportedEntity => return null,
+                else => return err,
+            } };
+        }
+        if (e.isType("IFCBSPLINESURFACEWITHKNOTS") or e.isType("IFCRATIONALBSPLINESURFACEWITHKNOTS") or e.isType("IFCSURFACEOFLINEAREXTRUSION")) {
+            return .{ .spline = Spline.read(ctx.file, ctx.alloc, ctx.work, e) catch |err| switch (err) {
+                error.UnsupportedEntity => return null,
+                else => return err,
+            } };
+        }
+        return null;
+    }
+
+    fn locatePoint(self: Surface, p: V, previous: ?UV, tolerance: f64) Error!struct { uv: UV, distance: f64 } {
+        return switch (self) {
+            .spline => |s| blk: {
+                const hit = try s.locate(p, previous, tolerance);
+                break :blk .{ .uv = hit.uv, .distance = hit.distance };
+            },
+            .revolution => |r| blk: {
+                const hit = try r.locate(p, previous, tolerance);
+                break :blk .{ .uv = hit.uv, .distance = hit.distance };
+            },
+            else => unreachable,
+        };
+    }
+
+    fn sampleDerivative(self: Surface, uv: UV) nurbs.Surface.Sample {
+        return switch (self) {
+            .spline => |s| s.at(uv),
+            .revolution => |r| r.at(uv),
+            else => unreachable,
+        };
+    }
+
+    fn evalCost(self: Surface) u64 {
+        return switch (self) {
+            .spline => |s| s.net.cost(),
+            .revolution => |r| r.cost(),
+            else => 32,
+        };
+    }
+
+    fn segmentUvBow(self: Surface, alloc: A, work: *Work, uv0: UV, p0: V, uv1: UV, p1: V, p_mid: V) Error!f64 {
+        const line = vec.sub(p1, p0);
+        const sq = vec.dot(line, line);
+        var cuts: std.ArrayListUnmanaged(f64) = .empty;
+        var parts: usize = 4;
+        switch (self) {
+            .spline => |s| {
+                parts = s.net.u.degree + s.net.v.degree;
+                for (0..2) |k| {
+                    var knots = s.between(k, @min(uv0[k], uv1[k]), @max(uv0[k], uv1[k]));
+                    while (knots.next()) |x| try cuts.append(alloc, (x - uv0[k]) / (uv1[k] - uv0[k]));
+                }
+                std.mem.sort(f64, cuts.items, {}, std.sort.asc(f64));
+            },
+            .revolution => |r| {
+                parts = @max(@as(usize, 4), r.curve.basis.degree + 1);
+                var knots = r.betweenV(@min(uv0[1], uv1[1]), @max(uv0[1], uv1[1]));
+                while (knots.next()) |x| try cuts.append(alloc, (x - uv0[1]) / (uv1[1] - uv0[1]));
+                std.mem.sort(f64, cuts.items, {}, std.sort.asc(f64));
+            },
+            else => {},
+        }
+        try cuts.append(alloc, 1.0);
+        var worst: f64 = 0;
+        var from: f64 = 0;
+        for (cuts.items) |to| {
+            if (!(to > from)) continue;
+            try work.spend(parts * self.evalCost());
+            for (1..parts + 1) |i| {
+                const t = lerp(.{ from, to }, ratio(i, parts));
+                if (t == 1.0) break;
+                const pt = self.at(.{ lerp(.{ uv0[0], uv1[0] }, t), lerp(.{ uv0[1], uv1[1] }, t) });
+                const d = vec.sub(pt, p0);
+                const along = if (sq > 0) std.math.clamp(vec.dot(d, line) / sq, 0.0, 1.0) else 0.0;
+                const off = vec.length(vec.sub(d, vec.scale(line, along)));
+                worst = @max(worst, off);
+            }
+            from = to;
+        }
+        // Also measure UV-midpoint departure from the true curve midpoint (catches
+        // reparameterized rulings that bow along the tangent direction in UV space).
+        try work.spend(self.evalCost());
+        const uv_mid_pt = self.at(.{ 0.5 * (uv0[0] + uv1[0]), 0.5 * (uv0[1] + uv1[1]) });
+        const d_mid = vec.sub(uv_mid_pt, p0);
+        const along_mid = if (sq > 0) std.math.clamp(vec.dot(d_mid, line) / sq, 0.0, 1.0) else 0.0;
+        worst = @max(worst, vec.length(vec.sub(d_mid, vec.scale(line, along_mid))));
+        worst = @max(worst, 0.5 * vec.distance(uv_mid_pt, p_mid));
+        return worst;
+    }
+
+    /// Validate that every intermediate point of a shared edge lies on `self`
+    /// within surface tolerance (rejecting off-surface straight chords/seams),
+    /// and subdivide segments whose UV chord bows past the quality tolerance so
+    /// all incident faces share identical watertight boundary vertices.
+    pub fn refineEdge(
+        self: Surface,
+        ctx: *Context,
+        edge_curve: EdgeCurve,
+        points: []const V,
+        params: ?[]const f64,
+        face_box: [2]V,
+        out_points: *std.ArrayListUnmanaged(V),
+        out_params: *std.ArrayListUnmanaged(f64),
+    ) Error!bool {
+        if (points.len < 2) return invalid;
+        const face_diam = vec.distance(face_box[0], face_box[1]);
+        const surf_tol = if (ctx.approximate) face_diam * 0.002 else mapping.sourceTolerance(ctx.file, &face_box, face_diam);
+        const chord_tol = if (ctx.quality) |q| q.chord_error orelse return invalid else std.math.inf(f64);
+        const turn_tol = 1.01 * if (ctx.quality) |q| q.max_angle else @as(f64, std.math.pi / 16.0);
+        const max_segs: usize = if (ctx.quality) |q| @min(@as(usize, q.max_segments), max_boundary) else max_boundary;
+        const wraps = self.period();
+
+        const RefineState = struct {
+            surf: Surface,
+            ctx: *Context,
+            curve: EdgeCurve,
+            wraps: UV,
+            surf_tol: f64,
+            chord_tol: f64,
+            turn_tol: f64,
+            face_diam: f64,
+            max_segs: usize,
+            total_segs: usize,
+            modified: bool = false,
+            out_pts: *std.ArrayListUnmanaged(V),
+            out_t: *std.ArrayListUnmanaged(f64),
+            has_params: bool,
+
+            fn alignSingular(st: *@This(), p0: V, uv0_in: UV, p1: V, uv1_in: UV) Error![2]UV {
+                var uv0 = uv0_in;
+                var uv1 = nearest(uv1_in, uv0, st.wraps);
+                switch (st.surf) {
+                    .revolution => |r| {
+                        const pole_tol = 1e-9 * @max(1.0, r.max_radius);
+                        const r0 = r.profileRH(uv0[1]).radius;
+                        const r1 = r.profileRH(uv1[1]).radius;
+                        if (r0 <= pole_tol and r1 > pole_tol) {
+                            uv0[0] = uv1[0];
+                        } else if (r1 <= pole_tol and r0 > pole_tol) {
+                            uv1[0] = uv0[0];
+                        }
+                    },
+                    .spline => |s| {
+                        const mid_err = edgeMidpointError(s, uv0, uv1, p0, p1);
+                        const s0 = s.at(uv0);
+                        const n0 = vec.length(vec.cross(s0.du, s0.dv));
+                        const sc0 = vec.length(s0.du) * vec.length(s0.dv);
+                        if (!(n0 > 1e-12 * sc0 and sc0 > 0) or mid_err > st.surf_tol) {
+                            const h = try s.descend(p0, uv1);
+                            if (h.distance <= st.surf_tol) {
+                                const cand = nearest(h.uv, uv1, st.wraps);
+                                if (edgeMidpointError(s, cand, uv1, p0, p1) + 1e-12 < edgeMidpointError(s, uv0, uv1, p0, p1)) {
+                                    uv0 = cand;
+                                }
+                            }
+                        }
+                        const s1 = s.at(uv1);
+                        const n1 = vec.length(vec.cross(s1.du, s1.dv));
+                        const sc1 = vec.length(s1.du) * vec.length(s1.dv);
+                        if (!(n1 > 1e-12 * sc1 and sc1 > 0) or edgeMidpointError(s, uv0, uv1, p0, p1) > st.surf_tol) {
+                            const h = try s.descend(p1, uv0);
+                            if (h.distance <= st.surf_tol) {
+                                const cand = nearest(h.uv, uv0, st.wraps);
+                                if (edgeMidpointError(s, uv0, cand, p0, p1) + 1e-12 < edgeMidpointError(s, uv0, uv1, p0, p1)) {
+                                    uv1 = cand;
+                                }
+                            }
+                        }
+                    },
+                    else => {},
+                }
+                return .{ uv0, uv1 };
+            }
+
+            fn refineSeg(st: *@This(), p0: V, uv0_raw: UV, t0: f64, p1: V, uv1_raw: UV, t1: f64, depth: usize, check_quarters: bool) Error!void {
+                const aligned = try st.alignSingular(p0, uv0_raw, p1, uv1_raw);
+                const uv0 = aligned[0];
+                const uv1 = aligned[1];
+                const t_mid = 0.5 * (t0 + t1);
+                const p_mid = st.curve.evalFrac(p0, t0, p1, t1, 0.5);
+                const uv_guess = UV{ 0.5 * (uv0[0] + uv1[0]), 0.5 * (uv0[1] + uv1[1]) };
+                const hit_mid = try st.surf.locatePoint(p_mid, uv_guess, st.surf_tol);
+                if (!(hit_mid.distance <= st.surf_tol)) return invalid;
+                const uv_mid = nearest(hit_mid.uv, uv_guess, st.wraps);
+
+                if (check_quarters) {
+                    for ([_]f64{ 0.25, 0.75 }) |frac| {
+                        const pq = st.curve.evalFrac(p0, t0, p1, t1, frac);
+                        const gq = UV{ lerp(.{ uv0[0], uv1[0] }, frac), lerp(.{ uv0[1], uv1[1] }, frac) };
+                        const hq = try st.surf.locatePoint(pq, gq, st.surf_tol);
+                        if (!(hq.distance <= st.surf_tol)) return invalid;
+                    }
+                }
+
+                // Skip UV-bowing subdivision when approximate repair mode is active.
+                if (st.ctx.approximate) return;
+
+                const seg_len = vec.distance(p0, p1);
+                const bow_uv = try st.surf.segmentUvBow(st.ctx.alloc, st.ctx.work, uv0, p0, uv1, p1, p_mid);
+                const gentle_ok = bow_uv <= st.face_diam * 1e-5 or 4.0 * std.math.atan2(bow_uv, seg_len * 0.5) <= st.turn_tol;
+                if (bow_uv <= st.chord_tol and gentle_ok) return;
+                if (st.total_segs >= st.max_segs) return error.GeometryTooLarge;
+                if (depth >= 12) return;
+                if (vec.distance(p_mid, p0) <= 1e-12 * st.face_diam or vec.distance(p_mid, p1) <= 1e-12 * st.face_diam) return;
+
+                st.total_segs += 1;
+                st.modified = true;
+                try st.refineSeg(p0, uv0, t0, p_mid, uv_mid, t_mid, depth + 1, false);
+                try st.out_pts.append(st.ctx.alloc, p_mid);
+                if (st.has_params) try st.out_t.append(st.ctx.alloc, t_mid);
+                try st.refineSeg(p_mid, uv_mid, t_mid, p1, uv1, t1, depth + 1, false);
+            }
+        };
+
+        const hit0 = try self.locatePoint(points[0], null, surf_tol);
+        if (!(hit0.distance <= surf_tol)) return invalid;
+        var state = RefineState{
+            .surf = self,
+            .ctx = ctx,
+            .curve = edge_curve,
+            .wraps = wraps,
+            .surf_tol = surf_tol,
+            .chord_tol = chord_tol,
+            .turn_tol = turn_tol,
+            .face_diam = face_diam,
+            .max_segs = max_segs,
+            .total_segs = points.len - 1,
+            .out_pts = out_points,
+            .out_t = out_params,
+            .has_params = params != null,
+        };
+
+        var prev_uv = hit0.uv;
+        if (params != null) try out_params.append(ctx.alloc, params.?[0]);
+        for (0..points.len - 1) |i| {
+            const p0 = points[i];
+            const p1 = points[i + 1];
+            const t0 = if (params) |ps| ps[i] else 0.0;
+            const t1 = if (params) |ps| ps[i + 1] else 1.0;
+            const hit1 = try self.locatePoint(p1, prev_uv, surf_tol);
+            if (!(hit1.distance <= surf_tol)) return invalid;
+            const uv1 = nearest(hit1.uv, prev_uv, wraps);
+            try state.refineSeg(p0, prev_uv, t0, p1, uv1, t1, 0, points.len == 2);
+            if (i + 1 < points.len - 1) {
+                try out_points.append(ctx.alloc, p1);
+                if (params != null) try out_params.append(ctx.alloc, t1);
+            }
+            prev_uv = uv1;
+        }
+        if (params != null) try out_params.append(ctx.alloc, params.?[points.len - 1]);
+        return state.modified;
+    }
 
     fn read(ctx: *Context, e: Entity) Error!Surface {
         if (e.isType("IFCCYLINDRICALSURFACE")) {
@@ -360,6 +1302,9 @@ const Surface = union(enum) {
             if (!(torus.minor > 0 and torus.minor < torus.major)) return invalid;
             return .{ .torus = torus };
         }
+        if (e.isType("IFCSURFACEOFREVOLUTION")) {
+            return .{ .revolution = try Revolution.read(ctx.file, ctx.alloc, ctx.work, e) };
+        }
         return .{ .spline = try Spline.read(ctx.file, ctx.alloc, ctx.work, e) };
     }
 
@@ -367,6 +1312,7 @@ const Surface = union(enum) {
         return switch (self) {
             .cylinder => |c| c.frame.transformPoint(.{ c.radius * @cos(uv[0]), c.radius * @sin(uv[0]), uv[1] }),
             .spline => |s| s.at(uv).point,
+            .revolution => |r| r.at(uv).point,
             inline .sphere, .torus => |s| s.at(uv),
         };
     }
@@ -384,6 +1330,7 @@ const Surface = union(enum) {
                 };
                 return result;
             },
+            .revolution => |r| return .{ std.math.tau, if (r.v_closed) r.v_domain[1] - r.v_domain[0] else 0 },
         }
     }
 
@@ -404,6 +1351,7 @@ const Surface = union(enum) {
                 }
                 return sum;
             },
+            .revolution => |r| return r.metric(),
         }
     }
 
@@ -415,7 +1363,7 @@ const Surface = union(enum) {
         const tolerance = switch (self) {
             inline .cylinder, .sphere => |c| ctx.roundTolerance(loop, c.radius),
             .torus => |t| ctx.roundTolerance(loop, t.minor),
-            .spline => spline: {
+            .spline, .revolution => spline: {
                 const box = ctx.corners(loop);
                 const diameter = vec.distance(box[0], box[1]);
                 break :spline if (ctx.approximate) diameter * 0.002 else mapping.sourceTolerance(ctx.file, &box, diameter);
@@ -439,6 +1387,11 @@ const Surface = union(enum) {
                     uv.* = hit.uv;
                     break :hit hit.distance;
                 },
+                .revolution => |r| hit: {
+                    const hit = try r.locate(p, previous, tolerance);
+                    uv.* = hit.uv;
+                    break :hit hit.distance;
+                },
             };
             if (!(distance <= tolerance)) return invalid;
             if (previous) |q| uv.* = nearest(uv.*, q, wraps);
@@ -452,16 +1405,16 @@ const Surface = union(enum) {
             if (!is_wrapping) {
                 const s = self.spline;
                 for (loop, 0..) |id, i| {
-                    const sample = s.at(out[i]);
-                    const area_n = vec.length(vec.cross(sample.du, sample.dv));
-                    const scale_n = vec.length(sample.du) * vec.length(sample.dv);
-                    if (area_n > 1e-12 * scale_n and scale_n > 0) continue;
                     const prev = (i + out.len - 1) % out.len;
                     const next = (i + 1) % out.len;
                     const p = ctx.verts.items[id];
                     const p_prev = ctx.verts.items[loop[prev]];
                     const p_next = ctx.verts.items[loop[next]];
                     const cur_err = edgeMidpointError(s, out[prev], out[i], p_prev, p) + edgeMidpointError(s, out[i], out[next], p, p_next);
+                    const sample = s.at(out[i]);
+                    const area_n = vec.length(vec.cross(sample.du, sample.dv));
+                    const scale_n = vec.length(sample.du) * vec.length(sample.dv);
+                    if (area_n > 1e-12 * scale_n and scale_n > 0 and cur_err <= tolerance) continue;
                     var best_uv = out[i];
                     var best_err = cur_err;
                     for ([_]usize{ prev, next }) |nb| {
@@ -475,6 +1428,20 @@ const Surface = union(enum) {
                         }
                     }
                     out[i] = best_uv;
+                }
+            }
+        } else if (self == .revolution and out.len >= 3) {
+            const probe = nearest(out[0], out[out.len - 1], wraps);
+            const is_wrapping = @abs(probe[0] - out[0][0]) > wraps[0] / 2 or @abs(probe[1] - out[0][1]) > wraps[1] / 2;
+            if (!is_wrapping) {
+                const r = self.revolution;
+                const pole_tol = 1e-9 * @max(1.0, r.max_radius);
+                for (0..out.len) |i| {
+                    if (r.profileRH(out[i][1]).radius > pole_tol) continue;
+                    const prev = (i + out.len - 1) % out.len;
+                    const next = (i + 1) % out.len;
+                    if (r.profileRH(out[prev][1]).radius <= pole_tol or r.profileRH(out[next][1]).radius <= pole_tol) continue;
+                    out[i][0] = 0.5 * (out[prev][0] + out[next][0]);
                 }
             }
         }
@@ -713,6 +1680,7 @@ fn joined(ids: []u32, uv: []UV, first: Ring, second: Ring, i: usize, j: usize, b
 
 /// Sample both sides of a cut alike, as if the file had an edge there.
 fn sampleCut(ctx: *Context, face: *Face, ring: *Ring, corner: usize) Error!void {
+    const max_cut: usize = if (ctx.quality) |q| @min(@as(usize, q.max_segments), max_boundary) else max_boundary;
     var points: std.ArrayListUnmanaged(UV) = .empty;
     const a = ring.uv[corner];
     const b = ring.uv[corner + 1];
@@ -722,7 +1690,7 @@ fn sampleCut(ctx: *Context, face: *Face, ring: *Ring, corner: usize) Error!void 
         const from = face.vertex(.{ lerp(.{ a[0], b[0] }, range[0]), lerp(.{ a[1], b[1] }, range[0]) });
         const to = face.vertex(.{ lerp(.{ a[0], b[0] }, range[1]), lerp(.{ a[1], b[1] }, range[1]) });
         if (try face.split(from, to)) |at| {
-            if (points.items.len + todo.items.len > max_boundary) return error.GeometryTooLarge;
+            if (points.items.len + todo.items.len >= max_cut) return error.GeometryTooLarge;
             const mid = lerp(range, at);
             try todo.append(ctx.alloc, .{ mid, range[1] });
             try todo.append(ctx.alloc, .{ range[0], mid });
@@ -925,10 +1893,61 @@ pub fn append(ctx: *Context, e: Entity, same_sense: bool, authored: []const []co
         if ((signed > 0) != same_sense) return unsupported;
     }
     var extent: f64 = 0;
+    var u_min: f64 = std.math.inf(f64);
+    var u_max: f64 = -std.math.inf(f64);
+    var v_min: f64 = std.math.inf(f64);
+    var v_max: f64 = -std.math.inf(f64);
     for (rings[0].uv) |uv| {
+        u_min = @min(u_min, uv[0]);
+        u_max = @max(u_max, uv[0]);
+        v_min = @min(v_min, uv[1]);
+        v_max = @max(v_max, uv[1]);
         for (0..2) |k| extent = @max(extent, @abs(uv[k] - rings[0].uv[0][k]) * metric[k]);
     }
     if (!(extent > 0 and std.math.isFinite(extent))) return invalid;
+
+    // Enforce explicit max_segments consistently on revolution faces falling back
+    // to trimmed_surface (e.g., two-loop bands without seams).
+    if (surface == .revolution) if (ctx.quality) |q| {
+        const rev = surface.revolution;
+        const u_span = @min(u_max - u_min, std.math.tau);
+        var r_max_face: f64 = 0;
+        var spans = rev.curve.basis.spans();
+        const steps = rev.curve.basis.degree + 2;
+        const v_lo = if (rev.v_closed) rev.v_domain[0] else @max(v_min, rev.v_domain[0]);
+        const v_hi = if (rev.v_closed) rev.v_domain[1] else @min(v_max, rev.v_domain[1]);
+        while (spans.next()) |sp| {
+            const lo = @max(sp[0], v_lo);
+            const hi = @min(sp[1], v_hi);
+            if (!(hi > lo)) continue;
+            for (0..steps + 1) |i| {
+                r_max_face = @max(r_max_face, rev.profileRH(lerp(.{ lo, hi }, ratio(i, steps))).radius);
+            }
+        }
+        if (r_max_face > 0 and u_span > 0) {
+            _ = try q.segments(r_max_face, u_span, 2);
+        }
+        if (v_hi > v_lo) {
+            var v_check: std.ArrayListUnmanaged(f64) = .empty;
+            const limit = nurbs.Curve.Limit{
+                .turn = q.max_angle,
+                .sagitta = q.chord_error orelse return invalid,
+                .count = @max(@as(usize, 1), @as(usize, q.max_segments)) - 1,
+            };
+            var check_spans = rev.curve.basis.spans();
+            var had_span = false;
+            while (check_spans.next()) |sp| {
+                const lo = @max(sp[0], v_lo);
+                const hi = @min(sp[1], v_hi);
+                if (!(hi > lo)) continue;
+                if (had_span) try nurbs.Curve.put(ctx.alloc, &v_check, lo, limit);
+                had_span = true;
+                if (!rev.curve.constantSpan(rev.curve.basis.find(0.5 * (lo + hi)))) {
+                    try rev.curve.divide(ctx.alloc, ctx.work, &v_check, lo, hi, limit);
+                }
+            }
+        }
+    };
 
     const chord = if (ctx.quality) |q| q.chord_error orelse return invalid else std.math.inf(f64);
     var face = Face{
@@ -972,8 +1991,22 @@ pub fn append(ctx: *Context, e: Entity, same_sense: bool, authored: []const []co
         if (!(orient(v[t[0]].uv, v[t[1]].uv, v[t[2]].uv) > 0)) return invalid;
     }
     if (try overlapsPeriod(ctx, rings, triangles, &face, wraps)) return invalid;
+    const boundary = face.vertices.items.len;
+    const limit: usize = if (ctx.display) max_display else max_added;
     for (triangles) |t| try face.add(t);
-    if (!try face.refine(if (ctx.display) max_display else max_added)) return error.GeometryTooLarge;
+    if (!try face.refine(limit)) return error.GeometryTooLarge;
+
+    // Repair slivers whose orientation flips or severely tilts after f32 vertex
+    // publication, then never silently emit folded/reversed triangles in strict mode.
+    if (!ctx.approximate and (surface == .spline or surface == .revolution)) {
+        try face.repairFoldedRounded(boundary);
+        for (face.triangles.items) |t| {
+            const v0 = face.vertices.items[t[0]];
+            const v1 = face.vertices.items[t[1]];
+            const v2 = face.vertices.items[t[2]];
+            if (face.isFoldedTri(v0, v1, v2) or face.isFoldedRoundedTri(v0, v1, v2)) return invalid;
+        }
+    }
 
     const table = try ctx.alloc.alloc(u32, face.vertices.items.len);
     var filled: usize = 0;
@@ -1199,7 +2232,7 @@ pub const Face = struct {
     }
 
     fn queueTriangle(self: *Face, index: u32) Error!void {
-        if (self.surface != .spline or self.waiting.items[index]) return;
+        if ((self.surface != .spline and self.surface != .revolution) or self.waiting.items[index]) return;
         self.waiting.items[index] = true;
         try self.uninspected.append(self.alloc, index);
     }
@@ -1259,7 +2292,7 @@ pub const Face = struct {
             try self.queueFlip(e);
             try self.queueCheck(e);
         }
-        if (self.surface == .spline) {
+        if (self.surface == .spline or self.surface == .revolution) {
             for (0..nt) |ti| try self.queueTriangle(@intCast(ti));
         }
     }
@@ -1330,10 +2363,354 @@ pub const Face = struct {
         return .{ self.origin[0] + v.uv[0] / self.scale[0], self.origin[1] + v.uv[1] / self.scale[1] };
     }
 
+    fn stored(p: V) V {
+        return .{ @as(f32, @floatCast(p[0])), @as(f32, @floatCast(p[1])), @as(f32, @floatCast(p[2])) };
+    }
+
+    fn isFoldedTri(self: Face, v0: Vertex, v1: Vertex, v2: Vertex) bool {
+        if (self.surface != .spline and self.surface != .revolution) return false;
+        const tri_n = vec.cross(vec.sub(v1.point, v0.point), vec.sub(v2.point, v0.point));
+        const tri_len = vec.length(tri_n);
+        const max_e = @max(vec.distance(v0.point, v1.point), vec.distance(v1.point, v2.point), vec.distance(v2.point, v0.point));
+        if (!(max_e > 0) or tri_len <= 1e-12 * max_e * max_e) return false;
+        const uv0 = self.parameters(v0);
+        const uv1 = self.parameters(v1);
+        const uv2 = self.parameters(v2);
+        const uv_c = UV{ (uv0[0] + uv1[0] + uv2[0]) / 3.0, (uv0[1] + uv1[1] + uv2[1]) / 3.0 };
+        const s = self.surface.sampleDerivative(uv_c);
+        const surf_n = vec.cross(s.du, s.dv);
+        const surf_len = vec.length(surf_n);
+        const scale_n = vec.length(s.du) * vec.length(s.dv);
+        return surf_len > 1e-10 * scale_n and scale_n > 0 and vec.dot(tri_n, surf_n) < -1e-6 * tri_len * surf_len;
+    }
+
+    fn isFoldedRoundedTri(self: Face, v0: Vertex, v1: Vertex, v2: Vertex) bool {
+        if (self.surface != .spline and self.surface != .revolution) return false;
+        const a = stored(v0.point);
+        const b = stored(v1.point);
+        const c = stored(v2.point);
+        const tri_n = vec.cross(vec.sub(b, a), vec.sub(c, a));
+        const tri_len = vec.length(tri_n);
+        if (!(tri_len > 0)) return false;
+        const uv0 = self.parameters(v0);
+        const uv1 = self.parameters(v1);
+        const uv2 = self.parameters(v2);
+        const uv_c = UV{ (uv0[0] + uv1[0] + uv2[0]) / 3.0, (uv0[1] + uv1[1] + uv2[1]) / 3.0 };
+        const s = self.surface.sampleDerivative(uv_c);
+        const surf_n = vec.cross(s.du, s.dv);
+        const surf_len = vec.length(surf_n);
+        const scale_n = vec.length(s.du) * vec.length(s.dv);
+        return surf_len > 1e-10 * scale_n and scale_n > 0 and vec.dot(tri_n, surf_n) < -1e-6 * tri_len * surf_len;
+    }
+
+    fn isBadRoundedTri(self: Face, v0: Vertex, v1: Vertex, v2: Vertex) bool {
+        if (self.surface != .spline and self.surface != .revolution) return false;
+        const a = stored(v0.point);
+        const b = stored(v1.point);
+        const c = stored(v2.point);
+        const tri_n = vec.cross(vec.sub(b, a), vec.sub(c, a));
+        const tri_len = vec.length(tri_n);
+        const uv0 = self.parameters(v0);
+        const uv1 = self.parameters(v1);
+        const uv2 = self.parameters(v2);
+        const uv_c = UV{ (uv0[0] + uv1[0] + uv2[0]) / 3.0, (uv0[1] + uv1[1] + uv2[1]) / 3.0 };
+        const s = self.surface.sampleDerivative(uv_c);
+        const surf_n = vec.cross(s.du, s.dv);
+        const surf_len = vec.length(surf_n);
+        const scale_n = vec.length(s.du) * vec.length(s.dv);
+        if (!(surf_len > 1e-10 * scale_n and scale_n > 0)) return false;
+        if (!(tri_len > 0) or vec.dot(tri_n, surf_n) <= 0) return true;
+        // Also flag severe f32 normal tilt (> ~30 deg from the true f64 plane),
+        // which can invert projected XY orientation even while 3D dot > 0.
+        const n64 = vec.cross(vec.sub(v1.point, v0.point), vec.sub(v2.point, v0.point));
+        const len64 = vec.length(n64);
+        return len64 > 0 and vec.dot(tri_n, n64) < 0.85 * tri_len * len64;
+    }
+
+    /// Collect all triangles incident to vertex `target` starting from half-edge
+    /// `start_edge` (whose origin is `target`), walking both CCW and CW around
+    /// `target` via `twins`. Returns false if the ring exceeds the stack cap.
+    fn collectVertexRing(self: *const Face, start_edge: u32, target: u32, out_tris: *[64]u32, out_len: *usize) bool {
+        out_len.* = 0;
+        // Walk CCW: from outgoing half-edge e=(target -> x) in tri i, prev edge in tri i
+        // is (y -> target); its twin is outgoing (target -> y) in the next CCW triangle.
+        var e = start_edge;
+        while (true) {
+            const ti = e / 3;
+            const ek = e % 3;
+            if (self.triangles.items[ti][ek] != target) return false;
+            if (out_len.* >= out_tris.len) return false;
+            out_tris[out_len.*] = ti;
+            out_len.* += 1;
+            const prev_e = 3 * ti + (ek + 2) % 3;
+            const twin = self.twins.items[prev_e];
+            if (twin == none or twin == start_edge) break;
+            e = twin;
+        }
+        // If we hit a boundary walking CCW, also walk CW from start_edge's twin.
+        const first_twin = self.twins.items[start_edge];
+        if (first_twin != none) {
+            var cur = first_twin;
+            while (true) {
+                const ti = cur / 3;
+                const ck = cur % 3;
+                // cur is (x -> target); its next edge in tri ti is outgoing (target -> z).
+                const out_e = 3 * ti + (ck + 1) % 3;
+                if (out_e == start_edge) break;
+                // Check if already collected in the closed-ring CCW walk.
+                var seen = false;
+                for (out_tris[0..out_len.*]) |prev_ti| if (prev_ti == ti) {
+                    seen = true;
+                    break;
+                };
+                if (seen) break;
+                if (out_len.* >= out_tris.len) return false;
+                out_tris[out_len.*] = ti;
+                out_len.* += 1;
+                const next_twin = self.twins.items[out_e];
+                if (next_twin == none) break;
+                cur = next_twin;
+            }
+        }
+        return true;
+    }
+
+    /// Collapse interior vertex `a` onto neighbor `b` along half-edge `e = (a -> b)`.
+    /// Never moves or deletes any boundary vertex (`a >= boundary`), checks the
+    /// manifold link condition, UV properness, chord tolerance, and non-folding
+    /// of every surviving triangle in `a`'s 1-ring.
+    fn tryCollapseInteriorEdge(self: *Face, e: u32, boundary: usize, dead: []bool) Error!bool {
+        const f = self.twins.items[e];
+        if (f == none) return false;
+        const t_left = e / 3;
+        const ek = e % 3;
+        const t_right = f / 3;
+        const fk = f % 3;
+        if (dead[t_left] or dead[t_right]) return false;
+        const a = self.triangles.items[t_left][ek];
+        const b = self.triangles.items[t_left][(ek + 1) % 3];
+        const c = self.triangles.items[t_left][(ek + 2) % 3];
+        const d = self.triangles.items[t_right][(fk + 2) % 3];
+        if (a < boundary or a == b or c == d) return false;
+
+        var a_tris: [64]u32 = undefined;
+        var a_len: usize = 0;
+        if (!self.collectVertexRing(e, a, &a_tris, &a_len)) return false;
+
+        var b_tris: [64]u32 = undefined;
+        var b_len: usize = 0;
+        if (!self.collectVertexRing(f, b, &b_tris, &b_len)) return false;
+
+        // Collect neighbors of b for the manifold link condition.
+        var b_nb: [128]u32 = undefined;
+        var b_nb_len: usize = 0;
+        for (b_tris[0..b_len]) |ti| {
+            if (dead[ti]) continue;
+            for (self.triangles.items[ti]) |vid| {
+                if (vid == b) continue;
+                var dup = false;
+                for (b_nb[0..b_nb_len]) |prev_v| if (prev_v == vid) {
+                    dup = true;
+                    break;
+                };
+                if (!dup) {
+                    if (b_nb_len >= b_nb.len) return false;
+                    b_nb[b_nb_len] = vid;
+                    b_nb_len += 1;
+                }
+            }
+        }
+
+        const v = self.vertices.items;
+        var old_bad: usize = 0;
+        var new_bad: usize = 0;
+        var old_flipped: usize = 0;
+        var new_flipped: usize = 0;
+        for (a_tris[0..a_len]) |ti| {
+            if (dead[ti]) continue;
+            const tri = self.triangles.items[ti];
+            if (self.isBadRoundedTri(v[tri[0]], v[tri[1]], v[tri[2]])) old_bad += 1;
+            if (self.isFoldedRoundedTri(v[tri[0]], v[tri[1]], v[tri[2]])) old_flipped += 1;
+            if (ti == t_left or ti == t_right) continue;
+            // Find a's corner in tri = (a, u, w).
+            const k: usize = if (tri[0] == a) 0 else if (tri[1] == a) 1 else if (tri[2] == a) 2 else return false;
+            const u = tri[(k + 1) % 3];
+            const w = tri[(k + 2) % 3];
+            if (u == b or w == b) return false;
+            // Link condition: no neighbor of a outside {b, c, d} may already be adjacent to b.
+            for ([_]u32{ u, w }) |nb| {
+                if (nb == c or nb == d) continue;
+                for (b_nb[0..b_nb_len]) |existing| {
+                    if (existing == nb) return false;
+                }
+            }
+            if (!proper(v[b].uv, v[u].uv, v[w].uv)) return false;
+            if (self.isFoldedTri(v[b], v[u], v[w])) return false;
+            if (self.isFoldedRoundedTri(v[b], v[u], v[w])) new_flipped += 1;
+            if (self.isBadRoundedTri(v[b], v[u], v[w])) new_bad += 1;
+            // Check chord error on new radial edges (b, u) and (b, w).
+            if (u != c and u != d and !((try self.bow(v[b], v[u])).off <= self.chord)) return false;
+            if (w != c and w != d and !((try self.bow(v[b], v[w])).off <= self.chord)) return false;
+        }
+        const edge_tiny = vec.distance(v[a].point, v[b].point) <= 0.1 * self.chord;
+        const improves = (new_flipped < old_flipped) or
+            (new_flipped == 0 and new_bad < old_bad) or
+            (old_flipped > 0 and new_flipped <= old_flipped and edge_tiny);
+        if (!improves) return false;
+
+        // Commit half-edge collapse: rewire the two deleted triangles' outer twins.
+        const e_bc = 3 * t_left + (ek + 1) % 3;
+        const e_ca = 3 * t_left + (ek + 2) % 3;
+        const e_ad = 3 * t_right + (fk + 1) % 3;
+        const e_db = 3 * t_right + (fk + 2) % 3;
+        const t_bc = self.twins.items[e_bc];
+        const t_ca = self.twins.items[e_ca];
+        const t_ad = self.twins.items[e_ad];
+        const t_db = self.twins.items[e_db];
+        if (t_ca == none or t_ad == none) return false;
+
+        if (t_bc != none) {
+            self.bind(t_bc, t_ca, false);
+        } else {
+            self.twins.items[t_ca] = none;
+        }
+        if (t_db != none) {
+            self.bind(t_db, t_ad, false);
+        } else {
+            self.twins.items[t_ad] = none;
+        }
+
+        for (a_tris[0..a_len]) |ti| {
+            if (ti == t_left or ti == t_right or dead[ti]) continue;
+            for (&self.triangles.items[ti]) |*vid| {
+                if (vid.* == a) vid.* = b;
+            }
+        }
+        dead[t_left] = true;
+        dead[t_right] = true;
+        for (0..3) |k| {
+            self.twins.items[3 * t_left + k] = none;
+            self.twins.items[3 * t_right + k] = none;
+        }
+        return true;
+    }
+
+    /// Flip or collapse interior edges adjacent to triangles that reverse,
+    /// collapse, or severely tilt after f32 vertex quantization (preserving
+    /// watertight boundaries and chord tolerance).
+    fn repairFoldedRounded(self: *Face, boundary: usize) Error!void {
+        const nt = self.triangles.items.len;
+        const dead = try self.alloc.alloc(bool, nt);
+        @memset(dead, false);
+        var any_dead = false;
+
+        for (0..32) |_| {
+            var any_change = false;
+            // 1) Flip pass: prefer non-destructive twin-edge flips first.
+            for (0..4) |_| {
+                var changed = false;
+                var i: usize = 0;
+                while (i < nt) : (i += 1) {
+                    if (dead[i]) continue;
+                    const v = self.vertices.items;
+                    const t = self.triangles.items[i];
+                    if (!self.isBadRoundedTri(v[t[0]], v[t[1]], v[t[2]])) continue;
+                    for (0..3) |ek| {
+                        const e: u32 = @intCast(3 * i + ek);
+                        const f = self.twins.items[e];
+                        if (f == none) continue;
+                        const j = f / 3;
+                        if (dead[j]) continue;
+                        const fk = f % 3;
+                        const a = t[ek];
+                        const b = t[(ek + 1) % 3];
+                        const c = t[(ek + 2) % 3];
+                        const d = self.triangles.items[j][(fk + 2) % 3];
+                        if (!(proper(v[a].uv, v[d].uv, v[c].uv) and proper(v[d].uv, v[b].uv, v[c].uv))) continue;
+                        if (self.isFoldedTri(v[a], v[d], v[c]) or self.isFoldedTri(v[d], v[b], v[c])) continue;
+                        if (self.isBadRoundedTri(v[a], v[d], v[c]) or self.isBadRoundedTri(v[d], v[b], v[c])) continue;
+                        const diag = try self.bow(v[c], v[d]);
+                        if (!(diag.off <= self.chord)) continue;
+                        const e_bc: u32 = @intCast(3 * i + (ek + 1) % 3);
+                        const e_ca: u32 = @intCast(3 * i + (ek + 2) % 3);
+                        const e_ad: u32 = @intCast(3 * j + (fk + 1) % 3);
+                        const e_db: u32 = @intCast(3 * j + (fk + 2) % 3);
+                        const t_bc = self.twins.items[e_bc];
+                        const f_bc = self.flat_edges.items[e_bc];
+                        const t_ca = self.twins.items[e_ca];
+                        const f_ca = self.flat_edges.items[e_ca];
+                        const t_ad = self.twins.items[e_ad];
+                        const f_ad = self.flat_edges.items[e_ad];
+                        const t_db = self.twins.items[e_db];
+                        const f_db = self.flat_edges.items[e_db];
+                        self.triangles.items[i] = .{ a, d, c };
+                        self.triangles.items[j] = .{ d, b, c };
+                        self.bind(@intCast(3 * i + 0), t_ad, f_ad);
+                        self.bind(@intCast(3 * i + 2), t_ca, f_ca);
+                        self.bind(@intCast(3 * j + 0), t_db, f_db);
+                        self.bind(@intCast(3 * j + 1), t_bc, f_bc);
+                        self.bind(@intCast(3 * i + 1), @intCast(3 * j + 2), true);
+                        changed = true;
+                        any_change = true;
+                        break;
+                    }
+                }
+                if (!changed) break;
+            }
+
+            // 2) Collapse pass: remove sub-ULP interior vertex clusters where
+            //    f32 quantization collapses edge deltas below 1 ULP.
+            var i: usize = 0;
+            while (i < nt) : (i += 1) {
+                if (dead[i]) continue;
+                const v = self.vertices.items;
+                const t = self.triangles.items[i];
+                if (!self.isBadRoundedTri(v[t[0]], v[t[1]], v[t[2]])) continue;
+                // Order the 3 edges shortest-first so sub-ULP clusters collapse cleanly.
+                var order = [3]usize{ 0, 1, 2 };
+                const lens = [3]f64{
+                    vec.distance(v[t[0]].point, v[t[1]].point),
+                    vec.distance(v[t[1]].point, v[t[2]].point),
+                    vec.distance(v[t[2]].point, v[t[0]].point),
+                };
+                if (lens[order[1]] < lens[order[0]]) std.mem.swap(usize, &order[0], &order[1]);
+                if (lens[order[2]] < lens[order[1]]) std.mem.swap(usize, &order[1], &order[2]);
+                if (lens[order[1]] < lens[order[0]]) std.mem.swap(usize, &order[0], &order[1]);
+
+                for (order) |ek| {
+                    const e: u32 = @intCast(3 * i + ek);
+                    const f = self.twins.items[e];
+                    if (f == none) continue;
+                    // Try collapsing either endpoint (preferring interior -> boundary if one is on boundary).
+                    if (try self.tryCollapseInteriorEdge(e, boundary, dead) or
+                        try self.tryCollapseInteriorEdge(f, boundary, dead))
+                    {
+                        any_dead = true;
+                        any_change = true;
+                        break;
+                    }
+                }
+            }
+            if (!any_change) break;
+        }
+
+        if (any_dead) {
+            var write: usize = 0;
+            for (self.triangles.items, 0..) |tri, idx| {
+                if (!dead[idx]) {
+                    self.triangles.items[write] = tri;
+                    write += 1;
+                }
+            }
+            self.triangles.items.len = write;
+        }
+    }
+
     fn charge(self: Face, evaluations: usize) Error!void {
         return self.work.spend(evaluations * switch (self.surface) {
             .cylinder, .sphere, .torus => 32,
             .spline => |s| s.net.cost(),
+            .revolution => |r| r.cost(),
         });
     }
 
@@ -1357,6 +2734,12 @@ pub const Face = struct {
                     var knots = s.between(k, @min(p[k], q[k]), @max(p[k], q[k]));
                     while (knots.next()) |x| try self.cuts.append(self.alloc, (x - p[k]) / (q[k] - p[k]));
                 }
+                std.mem.sort(f64, self.cuts.items, {}, std.sort.asc(f64));
+            },
+            .revolution => |r| {
+                parts = @max(@as(usize, 4), r.curve.basis.degree + 1);
+                var knots = r.betweenV(@min(p[1], q[1]), @max(p[1], q[1]));
+                while (knots.next()) |x| try self.cuts.append(self.alloc, (x - p[1]) / (q[1] - p[1]));
                 std.mem.sort(f64, self.cuts.items, {}, std.sort.asc(f64));
             },
         }
@@ -1388,7 +2771,7 @@ pub const Face = struct {
     fn gentle(self: Face, sagitta: f64, chord: f64) bool {
         // A crease or an apex keeps its angle at any scale. Stop once it is
         // too small to see.
-        if (sagitta <= self.extent * @as(f64, if (self.surface == .spline) 1e-5 else 1e-9)) return true;
+        if (sagitta <= self.extent * @as(f64, if (self.surface == .spline or self.surface == .revolution) 1e-5 else 1e-9)) return true;
         return 4 * std.math.atan2(sagitta, chord / 2) <= self.turn;
     }
 
@@ -1404,7 +2787,6 @@ pub const Face = struct {
     /// triangle, and lines between them.
     fn bulge(self: *Face, index: u32) Error!?Vertex {
         const t = self.triangles.items[index];
-        const spline = self.surface.spline;
         var v: [3]Vertex = undefined;
         var p: [3]UV = undefined;
         for (t, &v, &p) |id, *corner, *uv| {
@@ -1423,7 +2805,12 @@ pub const Face = struct {
         const normal = vec.normalize(vec.cross(vec.sub(v[1].point, v[0].point), vec.sub(v[2].point, v[0].point)));
         var worst: f64 = 0;
         var found: ?Vertex = null;
-        var rows = Samples.init(spline, 0, .{ @min(p[0][0], p[1][0], p[2][0]), @max(p[0][0], p[1][0], p[2][0]) }, spline.net.u.degree + 1);
+        const u_span = UV{ @min(p[0][0], p[1][0], p[2][0]), @max(p[0][0], p[1][0], p[2][0]) };
+        var rows = switch (self.surface) {
+            .spline => |spline| Samples.init(spline, 0, u_span, spline.net.u.degree + 1),
+            .revolution => Samples.initKnots(null, u_span, 4),
+            else => return null,
+        };
         while (rows.next()) |u| {
             // The part of this line inside the triangle.
             var range = UV{ std.math.inf(f64), -std.math.inf(f64) };
@@ -1434,7 +2821,11 @@ pub const Face = struct {
                 range = .{ @min(range[0], x), @max(range[1], x) };
             }
             if (!(range[0] < range[1])) continue;
-            var columns = Samples.init(spline, 1, range, spline.net.v.degree + 1);
+            var columns = switch (self.surface) {
+                .spline => |spline| Samples.init(spline, 1, range, spline.net.v.degree + 1),
+                .revolution => |rev| Samples.initKnots(rev.betweenV(range[0], range[1]), range, rev.curve.basis.degree + 1),
+                else => return null,
+            };
             while (columns.next()) |x| {
                 try self.charge(1);
                 const inside = self.vertex(.{ u, x });
@@ -1486,6 +2877,64 @@ pub const Face = struct {
         try self.unchecked.ensureTotalCapacityPrecise(self.alloc, 6 * vertices);
     }
 
+    fn splitInteriorEdge(self: *Face, e: u32, at: f64, boundary: usize, limit: usize) Error!bool {
+        const f = self.twins.items[e];
+        if (f == none) return true;
+        const left = e / 3;
+        const ek = e % 3;
+        const right = f / 3;
+        const fk = f % 3;
+        const a_id = self.triangles.items[left][ek];
+        const b_id = self.triangles.items[left][(ek + 1) % 3];
+        const a = self.vertices.items[a_id];
+        const b = self.vertices.items[b_id];
+        const c = self.triangles.items[left][(ek + 2) % 3];
+        const d = self.triangles.items[right][(fk + 2) % 3];
+        const mid = self.between(a, b, at);
+        const v = self.vertices.items;
+        // Never mark an out-of-tolerance edge flat when UV precision
+        // collapses the split triangles; fail refinement instead.
+        if (!(orient(a.uv, mid.uv, v[c].uv) > 0 and orient(mid.uv, b.uv, v[c].uv) > 0 and
+            orient(b.uv, mid.uv, v[d].uv) > 0 and orient(mid.uv, a.uv, v[d].uv) > 0))
+            return invalid;
+        if (self.vertices.items.len - boundary >= limit) return false;
+        const m = try self.added(mid);
+        const e_bc = 3 * left + (ek + 1) % 3;
+        const e_ca = 3 * left + (ek + 2) % 3;
+        const e_ad = 3 * right + (fk + 1) % 3;
+        const e_db = 3 * right + (fk + 2) % 3;
+        const t_bc = self.twins.items[e_bc];
+        const f_bc = self.flat_edges.items[e_bc];
+        const t_ca = self.twins.items[e_ca];
+        const f_ca = self.flat_edges.items[e_ca];
+        const t_ad = self.twins.items[e_ad];
+        const f_ad = self.flat_edges.items[e_ad];
+        const t_db = self.twins.items[e_db];
+        const f_db = self.flat_edges.items[e_db];
+        self.triangles.items[left] = .{ a_id, m, c };
+        self.triangles.items[right] = .{ b_id, m, d };
+        const t2 = try self.appendTriangleSlot(.{ m, b_id, c });
+        const t3 = try self.appendTriangleSlot(.{ m, a_id, d });
+        self.bind(3 * left + 2, t_ca, f_ca);
+        self.bind(3 * t2 + 1, t_bc, f_bc);
+        self.bind(3 * right + 2, t_db, f_db);
+        self.bind(3 * t3 + 1, t_ad, f_ad);
+        self.bind(3 * left + 0, 3 * t3 + 0, false);
+        self.bind(3 * left + 1, 3 * t2 + 2, false);
+        self.bind(3 * t2 + 0, 3 * right + 0, false);
+        self.bind(3 * right + 1, 3 * t3 + 2, false);
+        for ([_]u32{
+            3 * left + 0,  3 * left + 1, 3 * left + 2,
+            3 * t2 + 0,    3 * t2 + 1,   3 * right + 1,
+            3 * right + 2, 3 * t3 + 1,
+        }) |edge| {
+            try self.queueFlip(edge);
+            try self.queueCheck(edge);
+        }
+        for ([_]u32{ left, right, t2, t3 }) |tri| try self.queueTriangle(tri);
+        return true;
+    }
+
     /// False if the face needs more than so many interior vertices.
     fn refine(self: *Face, limit: usize) Error!bool {
         try self.buildTopology();
@@ -1507,7 +2956,6 @@ pub const Face = struct {
                 const left = e / 3;
                 const ek = e % 3;
                 const right = f / 3;
-                const fk = f % 3;
                 const a_id = self.triangles.items[left][ek];
                 const b_id = self.triangles.items[left][(ek + 1) % 3];
                 const a = self.vertices.items[a_id];
@@ -1519,53 +2967,39 @@ pub const Face = struct {
                 };
                 const length = vec.distance2(a.uv, b.uv);
                 if (try self.limited(left, length) or try self.limited(right, length)) continue;
-                const c = self.triangles.items[left][(ek + 2) % 3];
-                const d = self.triangles.items[right][(fk + 2) % 3];
-                const mid = self.between(a, b, at);
-                const v = self.vertices.items;
-                // Never mark an out-of-tolerance edge flat when UV precision
-                // collapses the split triangles; fail refinement instead.
-                if (!(orient(a.uv, mid.uv, v[c].uv) > 0 and orient(mid.uv, b.uv, v[c].uv) > 0 and
-                    orient(b.uv, mid.uv, v[d].uv) > 0 and orient(mid.uv, a.uv, v[d].uv) > 0))
-                    return invalid;
-                if (self.vertices.items.len - boundary >= limit) return false;
-                const m = try self.added(mid);
-                const e_bc = 3 * left + (ek + 1) % 3;
-                const e_ca = 3 * left + (ek + 2) % 3;
-                const e_ad = 3 * right + (fk + 1) % 3;
-                const e_db = 3 * right + (fk + 2) % 3;
-                const t_bc = self.twins.items[e_bc];
-                const f_bc = self.flat_edges.items[e_bc];
-                const t_ca = self.twins.items[e_ca];
-                const f_ca = self.flat_edges.items[e_ca];
-                const t_ad = self.twins.items[e_ad];
-                const f_ad = self.flat_edges.items[e_ad];
-                const t_db = self.twins.items[e_db];
-                const f_db = self.flat_edges.items[e_db];
-                self.triangles.items[left] = .{ a_id, m, c };
-                self.triangles.items[right] = .{ b_id, m, d };
-                const t2 = try self.appendTriangleSlot(.{ m, b_id, c });
-                const t3 = try self.appendTriangleSlot(.{ m, a_id, d });
-                self.bind(3 * left + 2, t_ca, f_ca);
-                self.bind(3 * t2 + 1, t_bc, f_bc);
-                self.bind(3 * right + 2, t_db, f_db);
-                self.bind(3 * t3 + 1, t_ad, f_ad);
-                self.bind(3 * left + 0, 3 * t3 + 0, false);
-                self.bind(3 * left + 1, 3 * t2 + 2, false);
-                self.bind(3 * t2 + 0, 3 * right + 0, false);
-                self.bind(3 * right + 1, 3 * t3 + 2, false);
-                for ([_]u32{
-                    3 * left + 0, 3 * left + 1, 3 * left + 2,
-                    3 * t2 + 0,   3 * t2 + 1,   3 * right + 1,
-                    3 * right + 2, 3 * t3 + 1,
-                }) |edge| {
-                    try self.queueFlip(edge);
-                    try self.queueCheck(edge);
-                }
-                for ([_]u32{ left, right, t2, t3 }) |tri| try self.queueTriangle(tri);
+                if (!try self.splitInteriorEdge(e, at, boundary, limit)) return false;
             } else if (self.uninspected.pop()) |index| {
                 self.waiting.items[index] = false;
-                const inside = try self.bulge(index) orelse continue;
+                const inside = try self.bulge(index) orelse blk: {
+                    const t_fold = self.triangles.items[index];
+                    const verts = self.vertices.items;
+                    if (!self.isFoldedTri(verts[t_fold[0]], verts[t_fold[1]], verts[t_fold[2]])) continue;
+                    // Split the longest interior edge of a 3D-folded triangle
+                    // so extreme UV distortion resolves cleanly without folding.
+                    var best_edge: ?u32 = null;
+                    var best_len: f64 = 0;
+                    for (0..3) |k| {
+                        const edge_idx: u32 = 3 * index + @as(u32, @intCast(k));
+                        if (self.twins.items[edge_idx] == none) continue;
+                        const d2 = vec.distance2(verts[t_fold[k]].uv, verts[t_fold[(k + 1) % 3]].uv);
+                        if (d2 > best_len) {
+                            best_len = d2;
+                            best_edge = edge_idx;
+                        }
+                    }
+                    if (best_edge) |edge_idx| {
+                        if (!try self.splitInteriorEdge(edge_idx, 0.5, boundary, limit)) return false;
+                        continue;
+                    }
+                    const uv0 = self.parameters(verts[t_fold[0]]);
+                    const uv1 = self.parameters(verts[t_fold[1]]);
+                    const uv2 = self.parameters(verts[t_fold[2]]);
+                    const mid_v = self.vertex(.{ (uv0[0] + uv1[0] + uv2[0]) / 3.0, (uv0[1] + uv1[1] + uv2[1]) / 3.0 });
+                    if (!(proper(verts[t_fold[0]].uv, verts[t_fold[1]].uv, mid_v.uv) and
+                        proper(verts[t_fold[1]].uv, verts[t_fold[2]].uv, mid_v.uv) and
+                        proper(verts[t_fold[2]].uv, verts[t_fold[0]].uv, mid_v.uv))) continue;
+                    break :blk mid_v;
+                };
                 if (self.vertices.items.len - boundary >= limit) return false;
                 const m = try self.added(inside);
                 const t = self.triangles.items[index];
@@ -2420,7 +3854,7 @@ fn sampleTrimmedProfileCurve(ctx: *Context, curve: Entity, t1: f64, t2: f64, sen
 
 fn tessellateTrimmedExtrusion(ctx: *Context, basis: Entity, u_start: f64, v_start: f64, u_end: f64, v_end: f64, usense: bool, vsense: bool, same_sense: bool) StandaloneError!void {
     const profile = ctx.file.refAt(basis, 0) orelse return invalid;
-    if (!profile.isType("IFCARBITRARYOPENPROFILEDEF")) return unsupported;
+    if (!profile.isType("IFCARBITRARYOPENPROFILEDEF") and !profile.isType("IFCARBITRARYCLOSEDPROFILEDEF")) return unsupported;
     const curve = ctx.file.refAt(profile, 2) orelse return invalid;
     const direction = mapping.strictPlacementDirection(ctx.file, basis, 2, 3, @splat(0)) orelse return invalid;
     const depth = try number(basis, 3);
@@ -2465,7 +3899,7 @@ fn rotateAroundAxis(radial: V, axis_dir: V, angle: f64) V {
 
 fn tessellateTrimmedRevolution(ctx: *Context, basis: Entity, u_start: f64, v_start: f64, u_end: f64, v_end: f64, usense: bool, vsense: bool, same_sense: bool) StandaloneError!void {
     const profile = ctx.file.refAt(basis, 0) orelse return invalid;
-    if (!profile.isType("IFCARBITRARYOPENPROFILEDEF")) return unsupported;
+    if (!profile.isType("IFCARBITRARYOPENPROFILEDEF") and !profile.isType("IFCARBITRARYCLOSEDPROFILEDEF")) return unsupported;
     const curve = ctx.file.refAt(profile, 2) orelse return invalid;
     const frame = if ((basis.valueAt(1) orelse return invalid) == .omitted) mapping.Mat4.identity() else try placement(ctx.file, basis, 1);
     const axis_ent = ctx.file.refAt(basis, 2) orelse return invalid;

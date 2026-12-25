@@ -22,7 +22,11 @@ const Edge = struct {
     end: u32,
     first: u32,
     count: u32,
-    paired: bool = false,
+    uses: u8 = 0,
+    curve_id: u64 = 0,
+    forward: bool = true,
+    corrected: bool = false,
+    params: ?[]const f64 = null,
 };
 
 /// One end of an edge. A correction moves the vertex, and nothing else: only a
@@ -120,31 +124,46 @@ pub const Context = struct {
         return slot.value_ptr.*;
     }
 
-    fn edge(ctx: *Context, id: u64) Error!Edge {
-        const slot = try ctx.edges.getOrPut(ctx.alloc, id);
-        if (slot.found_existing) {
-            if (!ctx.surface_model and slot.value_ptr.paired) return malformed;
-            slot.value_ptr.paired = true;
-            return slot.value_ptr.*;
-        }
+    fn sampleEdgeOnce(ctx: *Context, id: u64) Error!*Edge {
+        if (ctx.edges.getPtr(id)) |existing| return existing;
         const e = ctx.file.byId(id) orelse return malformed;
-        if (!e.isType("IFCEDGECURVE")) {
-            ctx.at = e.id;
-            return error.UnsupportedEntity;
-        }
+        const surface = ctx.at;
+        ctx.at = e.id;
+        if (!e.isType("IFCEDGECURVE")) return error.UnsupportedEntity;
         const start_id = e.refIdAt(0) orelse return malformed;
         const end_id = e.refIdAt(1) orelse return malformed;
         const start = try ctx.vertex(start_id);
         const end = try ctx.vertex(end_id);
         const curve = ctx.file.refAt(e, 2) orelse return malformed;
+        const sense = try flag(e, 3);
+        const from_end = try ctx.endAt(start_id, start);
+        const to_end = try ctx.endAt(end_id, end);
         const first = ctx.verts.items.len;
-        const surface = ctx.at;
         ctx.at = curve.id;
-        try ctx.sample(curve, try ctx.endAt(start_id, start), try ctx.endAt(end_id, end), try flag(e, 3), start == end);
+        var resolved_curve_id: u64 = curve.id;
+        var resolved_forward: bool = sense;
+        var params: ?[]const f64 = null;
+        try ctx.sampleTracked(curve, from_end, to_end, sense, start == end, &resolved_curve_id, &resolved_forward, &params);
         ctx.at = surface;
         if (ctx.verts.items.len > max_samples) return error.GeometryTooLarge;
-        slot.value_ptr.* = .{ .start = start, .end = end, .first = @intCast(first), .count = @intCast(ctx.verts.items.len - first) };
-        return slot.value_ptr.*;
+        try ctx.edges.put(ctx.alloc, id, .{
+            .start = start,
+            .end = end,
+            .first = @intCast(first),
+            .count = @intCast(ctx.verts.items.len - first),
+            .curve_id = resolved_curve_id,
+            .forward = resolved_forward,
+            .corrected = from_end.corrected() or to_end.corrected(),
+            .params = params,
+        });
+        return ctx.edges.getPtr(id).?;
+    }
+
+    fn edge(ctx: *Context, id: u64) Error!Edge {
+        const e = try ctx.sampleEdgeOnce(id);
+        if (!ctx.surface_model and e.uses >= 2) return malformed;
+        e.uses +|= 1;
+        return e.*;
     }
 
     fn endAt(ctx: *Context, id: u64, index: u32) Error!End {
@@ -157,6 +176,20 @@ pub const Context = struct {
     }
 
     pub fn sample(ctx: *Context, original: Entity, from_end: End, to_end: End, sense: bool, closed: bool) Error!void {
+        return ctx.sampleTracked(original, from_end, to_end, sense, closed, null, null, null);
+    }
+
+    fn sampleTracked(
+        ctx: *Context,
+        original: Entity,
+        from_end: End,
+        to_end: End,
+        sense: bool,
+        closed: bool,
+        resolved_curve_id: ?*u64,
+        resolved_forward: ?*bool,
+        out_params: ?*?[]const f64,
+    ) Error!void {
         var curve = original;
         var forward = sense;
         const start = from_end.at;
@@ -169,6 +202,8 @@ pub const Context = struct {
             forward = sense == try flag(curve, 3);
             curve = ctx.file.refAt(curve, 0) orelse return malformed;
         }
+        if (resolved_curve_id) |ptr| ptr.* = curve.id;
+        if (resolved_forward) |ptr| ptr.* = forward;
         if (curve.isType("IFCLINE")) {
             // The topological vertices bound an infinite straight line.
             const origin = mapping.strictCurvePoint(ctx.file, curve.valueAt(0) orelse return malformed) catch return malformed;
@@ -195,10 +230,16 @@ pub const Context = struct {
         if (ctx.planar_precision > 0) return malformed;
         if (curve.isType("IFCBSPLINECURVEWITHKNOTS") or curve.isType("IFCRATIONALBSPLINECURVEWITHKNOTS")) {
             if (curve.id != original.id) return error.UnsupportedEntity;
+            if (out_params) |ptr| {
+                var ps: std.ArrayListUnmanaged(f64) = .empty;
+                try @import("advanced_curved.zig").sampleWithParams(ctx, curve, from_end, to_end, forward, &ps);
+                ptr.* = ps.items;
+                return;
+            }
             return @import("advanced_curved.zig").sample(ctx, curve, from_end, to_end, forward);
         }
         if (curve.isType("IFCPOLYLINE")) return ctx.samplePolyline(curve, from_end, to_end, forward);
-        if (curve.isType("IFCELLIPSE")) return ctx.sampleEllipse(curve, start, end, forward, closed);
+        if (curve.isType("IFCELLIPSE")) return ctx.sampleEllipse(curve, start, end, forward, closed, out_params);
         if (!curve.isType("IFCCIRCLE")) return error.UnsupportedEntity;
         const frame = try placement(ctx.file, curve);
         const radius = try number(curve, 1);
@@ -218,10 +259,17 @@ pub const Context = struct {
         if (!std.math.isFinite(span)) return malformed;
         const n = if (ctx.quality) |q| try q.segments(radius, span, 3) else @max(3, @as(usize, @intFromFloat(@ceil(32 * span / std.math.tau))));
         try ctx.reserve(n);
+        const angles: ?[]f64 = if (out_params != null) try ctx.alloc.alloc(f64, n + 1) else null;
+        if (angles) |ps| {
+            ps[0] = 0;
+            ps[n] = span;
+        }
         for (1..n) |i| {
             const angle = span * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n));
+            if (angles) |ps| ps[i] = angle;
             ctx.verts.appendAssumeCapacity(vec.add(centre, vec.add(vec.scale(a, @cos(angle)), vec.scale(tangent, @sin(angle)))));
         }
+        if (out_params) |ptr| ptr.* = angles;
     }
 
     /// Pay for n samples of an edge and make room for them.
@@ -246,7 +294,7 @@ pub const Context = struct {
         }
     }
 
-    fn sampleEllipse(ctx: *Context, curve: Entity, start: V, end: V, forward: bool, closed: bool) Error!void {
+    fn sampleEllipse(ctx: *Context, curve: Entity, start: V, end: V, forward: bool, closed: bool, out_params: ?*?[]const f64) Error!void {
         const frame = try placement(ctx.file, curve);
         const size = [2]f64{ try number(curve, 1), try number(curve, 2) };
         if (!(size[0] > 0 and size[1] > 0)) return malformed;
@@ -274,9 +322,121 @@ pub const Context = struct {
             n = @max(n, @as(usize, @intFromFloat(turning)));
         }
         try ctx.reserve(n);
+        const params: ?[]f64 = if (out_params != null) try ctx.alloc.alloc(f64, n + 1) else null;
+        if (params) |ps| {
+            ps[0] = angles[0];
+            ps[n] = angles[0] + span;
+        }
         for (1..n) |i| {
             const angle = angles[0] + span * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n));
+            if (params) |ps| ps[i] = angle;
             ctx.verts.appendAssumeCapacity(vec.add(centre, vec.add(vec.scale(x, size[0] * @cos(angle)), vec.scale(y, size[1] * @sin(angle)))));
+        }
+        if (out_params) |ptr| ptr.* = params;
+    }
+
+    fn buildEdgeCurve(ctx: *Context, e: *const Edge) Error!?trimmed.EdgeCurve {
+        if (e.corrected) return null;
+        const curve = ctx.file.byId(e.curve_id) orelse return malformed;
+        if (curve.isType("IFCLINE") or curve.isType("IFCPOLYLINE")) return .linear;
+        if (curve.isType("IFCBSPLINECURVEWITHKNOTS") or curve.isType("IFCRATIONALBSPLINECURVEWITHKNOTS")) {
+            if (e.params == null) return null;
+            return .{ .nurbs = try @import("nurbs.zig").Curve.read(ctx.file, ctx.alloc, curve) };
+        }
+        if (curve.isType("IFCCIRCLE")) {
+            if (e.params == null) return null;
+            const frame = try placement(ctx.file, curve);
+            const radius = try number(curve, 1);
+            if (!(radius > 0)) return malformed;
+            const centre = frame.transformPoint(@splat(0));
+            const axis = frame.transformVec(.{ 0, 0, if (e.forward) 1 else -1 });
+            const a = vec.sub(ctx.verts.items[e.start], centre);
+            const x = vec.normalize(a) orelse return malformed;
+            const y = vec.cross(axis, x);
+            return .{ .circle = .{ .centre = centre, .x = x, .y = y, .radius = radius } };
+        }
+        if (curve.isType("IFCELLIPSE")) {
+            if (e.params == null) return null;
+            const frame = try placement(ctx.file, curve);
+            const rx = try number(curve, 1);
+            const ry = try number(curve, 2);
+            if (!(rx > 0 and ry > 0)) return malformed;
+            const centre = frame.transformPoint(@splat(0));
+            const x = frame.transformVec(.{ 1, 0, 0 });
+            const y = frame.transformVec(.{ 0, if (e.forward) 1 else -1, 0 });
+            return .{ .ellipse = .{ .centre = centre, .x = x, .y = y, .rx = rx, .ry = ry } };
+        }
+        return null;
+    }
+
+    /// Pre-validate intermediate points of every edge bounding a curved face
+    /// against its surface (rejecting off-surface chords/seams) and subdivide
+    /// shared edges whose UV chords bow past tolerance so all incident faces
+    /// (curved and planar alike) reuse identical watertight boundary samples.
+    fn prepareCurvedFace(ctx: *Context, f: Entity) Error!void {
+        if (ctx.planar_precision > 0) return;
+        if (!f.isType("IFCADVANCEDFACE") and !(ctx.surface_model and f.isType("IFCFACESURFACE"))) return;
+        const surface = ctx.file.refAt(f, 1) orelse return;
+        ctx.at = surface.id;
+        const surf = (try trimmed.Surface.readCurvedForEdgePass(ctx, surface)) orelse return;
+        const bounds = f.listAt(0) orelse return;
+        if (bounds.len == 0 or bounds.len > max_samples) return;
+
+        var edge_ids: std.ArrayListUnmanaged(u64) = .empty;
+        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        var face_box = [2]V{ @splat(std.math.inf(f64)), @splat(-std.math.inf(f64)) };
+        for (bounds) |ref| {
+            const bound = ctx.file.byId(ref.value.asRef() orelse return) orelse return;
+            const b = mapping.faceBoundAt(ctx.file, bound.id) orelse return;
+            const loop = ctx.file.byId(b.loop_id) orelse return;
+            if (!loop.isType("IFCEDGELOOP")) return;
+            const refs = loop.listAt(0) orelse return;
+            if (refs.len == 0 or refs.len > max_samples) return;
+            for (refs) |oe_ref| {
+                const oe = ctx.file.byId(oe_ref.value.asRef() orelse return) orelse return;
+                if (!oe.isType("IFCORIENTEDEDGE")) return;
+                const e_id = oe.refIdAt(2) orelse return;
+                const e = try ctx.sampleEdgeOnce(e_id);
+                const gop = try seen.getOrPut(ctx.alloc, e_id);
+                if (!gop.found_existing) {
+                    try edge_ids.append(ctx.alloc, e_id);
+                    for ([_]V{ ctx.verts.items[e.start], ctx.verts.items[e.end] }) |pt| {
+                        for (&face_box[0], &face_box[1], pt) |*lo, *hi, x| {
+                            lo.* = @min(lo.*, x);
+                            hi.* = @max(hi.*, x);
+                        }
+                    }
+                    for (ctx.verts.items[e.first..][0..e.count]) |pt| {
+                        for (&face_box[0], &face_box[1], pt) |*lo, *hi, x| {
+                            lo.* = @min(lo.*, x);
+                            hi.* = @max(hi.*, x);
+                        }
+                    }
+                }
+            }
+        }
+        if (edge_ids.items.len == 0) return;
+
+        ctx.at = surface.id;
+        for (edge_ids.items) |e_id| {
+            const e = ctx.edges.getPtr(e_id).?;
+            const ec = (try ctx.buildEdgeCurve(e)) orelse continue;
+            const pts = try ctx.alloc.alloc(V, e.count + 2);
+            pts[0] = ctx.verts.items[e.start];
+            @memcpy(pts[1 .. e.count + 1], ctx.verts.items[e.first..][0..e.count]);
+            pts[e.count + 1] = ctx.verts.items[e.end];
+
+            var new_pts: std.ArrayListUnmanaged(V) = .empty;
+            var new_params: std.ArrayListUnmanaged(f64) = .empty;
+            const modified = try surf.refineEdge(ctx, ec, pts, e.params, face_box, &new_pts, &new_params);
+            if (modified) {
+                if (new_pts.items.len > max_samples - ctx.verts.items.len) return error.GeometryTooLarge;
+                const new_first: u32 = @intCast(ctx.verts.items.len);
+                try ctx.verts.appendSlice(ctx.alloc, new_pts.items);
+                e.first = new_first;
+                e.count = @intCast(new_pts.items.len);
+                if (e.params != null) e.params = new_params.items;
+            }
         }
     }
 
@@ -316,10 +476,14 @@ pub const Context = struct {
         for (0..refs.len) |k| {
             const oe = ctx.file.byId(refs[if (positive) k else refs.len - 1 - k].value.asRef() orelse return malformed) orelse return malformed;
             if (!oe.isType("IFCORIENTEDEDGE")) return malformed;
-            const e = try ctx.edge(oe.refIdAt(2) orelse return malformed);
+            const e_id = oe.refIdAt(2) orelse return malformed;
+            const e = try ctx.edge(e_id);
             const forward = positive == try flag(oe, 3);
             const begin = if (forward) e.start else e.end;
-            if (previous != null and previous.? != begin) return malformed;
+            if (previous != null and previous.? != begin) {
+                ctx.at = e_id;
+                return malformed;
+            }
             previous = if (forward) e.end else e.start;
             if (e.count + 1 > max_samples - indices.items.len) return error.GeometryTooLarge;
             try ctx.work.spend(8 * @as(u64, e.count + 1));
@@ -661,6 +825,12 @@ const Retry = struct {
 fn collectFaces(ctx: *Context, faces: []const entity.Argument) Error!void {
     if (faces.len > max_samples) return error.GeometryTooLarge;
     const file = ctx.file;
+    if (ctx.planar_precision == 0) {
+        for (faces) |ref| {
+            const f = file.byId(ref.value.asRef() orelse return malformed) orelse return malformed;
+            try ctx.prepareCurvedFace(f);
+        }
+    }
     var i: usize = 0;
     while (i < faces.len) : (i += 1) {
         const ref = faces[i];
@@ -689,7 +859,7 @@ fn collectShells(ctx: *Context, item: Entity, faces: []const entity.Argument, op
     ctx.at = 0;
     var edges = ctx.edges.valueIterator();
     var unpaired: usize = 0;
-    while (edges.next()) |e| unpaired += @intFromBool(!e.paired);
+    while (edges.next()) |e| unpaired += @intFromBool(e.uses != 2);
     if ((unpaired != 0) != open) return malformed;
     try checkSides(ctx, open);
 }
@@ -741,6 +911,12 @@ pub fn collectSurfaceFaces(
 
 fn collectSurfaceFaceIds(ctx: *Context, faces: []const u64) Error!void {
     const file = ctx.file;
+    if (ctx.planar_precision == 0) {
+        for (faces) |face_id| {
+            const f = file.byId(face_id) orelse return malformed;
+            try ctx.prepareCurvedFace(f);
+        }
+    }
     for (faces) |face_id| {
         const f = file.byId(face_id) orelse return malformed;
         ctx.at = f.refIdAt(1) orelse f.id;
@@ -964,7 +1140,7 @@ test "advanced shell preserves a correctly wound first face on a shared plane" {
     try std.testing.expectEqual(@as(?usize, 0), try ctx.handleAdjacentFaces(file.byId(7094).?, faces[1..]));
     try std.testing.expectEqual(1, ctx.tris.items.len);
     var edges = ctx.edges.valueIterator();
-    while (edges.next()) |e| try std.testing.expect(!e.paired);
+    while (edges.next()) |e| try std.testing.expectEqual(@as(u8, 1), e.uses);
 }
 
 test "planar face accepts shared edge samples only within source precision" {
