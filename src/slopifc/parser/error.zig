@@ -34,6 +34,7 @@ pub const Error = error{
     FileNotFound,
     AccessDenied,
     IsDir,
+    BadPathName,
     IoError,
     /// The input file exceeded the size limit the caller passed to
     /// `readFileAlloc`. The CLI's default entry point (`parseFile`)
@@ -64,6 +65,7 @@ pub fn describe(err: Error) []const u8 {
         Error.FileNotFound => "file not found",
         Error.AccessDenied => "permission denied",
         Error.IsDir => "path is a directory, not a file",
+        Error.BadPathName => "the path is not valid",
         Error.IoError => "I/O error reading file",
         Error.FileTooBig => "input file exceeds the size limit passed to the reader",
         Error.OutOfMemory => "out of memory",

@@ -1574,14 +1574,23 @@ export function createWasmRawApi(
         }
         const run = requiredEditExport(command ? 'slopifc_wasm_edit_bim_command' : 'slopifc_wasm_edit_bim_query')
         let capacity = 65536
-        for (let attempt = 0; attempt < 2; attempt++) {
+        const maxAttempts = command ? 1 : 2
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
           const result = withEditAllocation(capacity, out => {
             const status = run(handle, 1, ptr, len, out, capacity, scratchPtr)
             if (command) checkEditCommit(status, handle)
             else check(status)
             const view = dataView()
             const size = view.getUint32(scratchPtr, true)
-            if (size > capacity) { capacity = size; return undefined }
+            if (size > capacity) {
+              if (command) {
+                throw new IfcAbiError(
+                  `BIM command result (${size} bytes) exceeded legacy buffer (${capacity} bytes); update slopifc.wasm to a build exporting slopifc_wasm_edit_bim_exec`,
+                )
+              }
+              capacity = size
+              return undefined
+            }
             return decodeTuple(out, size)
           })
           if (result !== undefined) return result

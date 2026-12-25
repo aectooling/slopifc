@@ -653,4 +653,10 @@ test "opening a path longer than 32,767 bytes returns an io_error instead of cra
     try eq(Status.ok, native.slopifc_native_edit_error_view(err_handle, &view, @sizeOf(@TypeOf(view))));
     const reason = view.reason.ptr.?[0..@intCast(view.reason.len)];
     try expect(std.mem.startsWith(u8, reason, "NameTooLong:"));
+
+    // Truncated multibyte UTF-8 tail must return BadPathName without panicking in calcUtf16LeLen.
+    const owner = try model();
+    defer close(owner);
+    const bad_utf8 = [_]u8{ 'a', 0xe2 };
+    try std.testing.expectError(error.BadPathName, session.readSource(owner, &bad_utf8, null));
 }

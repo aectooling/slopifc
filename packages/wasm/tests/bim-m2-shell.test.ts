@@ -2,7 +2,9 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
-import { createSlopIfc } from '../src/index.js'
+import { createSlopIfc, IfcAbiError } from '../src/index.js'
+import { createWasmConversionBridge, createWasmRawApi } from '../src/abi/raw-api.js'
+import { SLOPIFC_WASM_ABI_VERSION } from '../src/abi/constants.js'
 
 it.each(['local', 'worker'])(
   'round trips shell authoring and spatial snapshots in a %s session',
@@ -221,4 +223,57 @@ it('previewProductDelete and removeProducts accept more than 500 products in one
   } finally {
     model.close()
   }
+})
+
+it('legacy BIM fallback never retries mutating commands but still retries read-only queries (#206)', () => {
+  const memory = new WebAssembly.Memory({ initial: 4 })
+  let cursor = 4096
+  let commandCalls = 0
+  let queryCalls = 0
+  const fakeInstance = {
+    exports: {
+      memory,
+      slopifc_wasm_abi_version: () => SLOPIFC_WASM_ABI_VERSION,
+      slopifc_wasm_scratch_ptr: () => 64,
+      slopifc_wasm_scratch_len: () => 1024,
+      slopifc_wasm_edit_input_alloc: (count: number, outPtr: number) => {
+        const ptr = cursor
+        cursor += count * 8
+        new DataView(memory.buffer).setUint32(outPtr, ptr, true)
+        return 0
+      },
+      slopifc_wasm_ids_free: () => 0,
+      slopifc_wasm_edit_bim_command: (_h: number, _v: number, _p: number, _l: number, _out: number, _cap: number, neededPtr: number) => {
+        commandCalls += 1
+        new DataView(memory.buffer).setUint32(neededPtr, 70000, true)
+        return 0
+      },
+      slopifc_wasm_edit_bim_query: (_h: number, _v: number, _p: number, _l: number, outPtr: number, cap: number, neededPtr: number) => {
+        queryCalls += 1
+        const view = new DataView(memory.buffer)
+        if (cap < 70000) {
+          view.setUint32(neededPtr, 70000, true)
+          return 0
+        }
+        // Encode a 1-element tuple [42n]: tag 12, count 1, tag 10, u64 42n (14 bytes).
+        view.setUint8(outPtr, 12)
+        view.setUint32(outPtr + 1, 1, true)
+        view.setUint8(outPtr + 5, 10)
+        view.setBigUint64(outPtr + 6, 42n, true)
+        view.setUint32(neededPtr, 14, true)
+        return 0
+      },
+    },
+  } as unknown as WebAssembly.Instance
+
+  const raw = createWasmRawApi(fakeInstance, memory, createWasmConversionBridge(memory))
+  const dummyInput = { kind: 'list' as const, values: [{ kind: 'integer' as const, value: 1n }, { kind: 'ref' as const, expressID: 1n }] }
+
+  expect(() => raw.editBim(1, true, dummyInput)).toThrowError(IfcAbiError)
+  expect(() => raw.editBim(1, true, dummyInput)).toThrow(/slopifc_wasm_edit_bim_exec/)
+  expect(commandCalls).toBe(2) // once per explicit call above, NEVER retried internally
+
+  const queryResult = raw.editBim(1, false, dummyInput)
+  expect(queryCalls).toBe(2)
+  expect(queryResult).toEqual([42n])
 })

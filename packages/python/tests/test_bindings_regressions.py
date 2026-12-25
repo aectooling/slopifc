@@ -70,8 +70,8 @@ def _make_unrenderable_wire_ifc(path):
         model.save(path)
 
 
-def test_open_for_edit_long_path_and_ifc_bytes_hint():
-    """#185: >32,767-char path returns a typed error instead of crashing; IFC bytes hint open_for_edit_bytes."""
+def test_open_for_edit_long_path_and_ifc_bytes_hint(tmp_path):
+    """#185: >32,767-char path returns a typed error instead of crashing; IFC content hints open_for_edit_bytes."""
     for length in (300, 30_000, 56_681):
         with pytest.raises(slopifc.IfcEditError) as exc_info:
             slopifc.open_for_edit("x" * length)
@@ -81,7 +81,26 @@ def test_open_for_edit_long_path_and_ifc_bytes_hint():
         model.bootstrap("P")
         data = model.save_buffered().bytes
 
-    for raw in (data, b"\xef\xbb\xbf" + data, b"  \n" + data):
+    # Legitimate filename starting with ISO-10303-21 opens normally as both str and bytes.
+    named_file = tmp_path / "ISO-10303-21.ifc"
+    named_file.write_bytes(data)
+    with slopifc.open_for_edit(str(named_file)) as reopened_str:
+        assert len(reopened_str) > 0
+    with slopifc.open_for_edit(str(named_file).encode("utf-8")) as reopened_bytes:
+        assert len(reopened_bytes) > 0
+    # Relative filename b"ISO-10303-21.ifc" is NOT misidentified as STEP content.
+    with pytest.raises(slopifc.IfcEditError) as missing_exc:
+        slopifc.open_for_edit(b"ISO-10303-21.ifc")
+    assert missing_exc.value.code == "io_error"
+
+    # Genuine STEP content (bytes or str, single-line or multi-line, with optional BOM/whitespace) hints open_for_edit_bytes.
+    for raw in (
+        data,
+        b"\xef\xbb\xbf" + data,
+        b"  \n" + data,
+        b"ISO-10303-21;HEADER;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;",
+        data.decode("utf-8"),
+    ):
         with pytest.raises(slopifc.IfcEditError) as exc_info:
             slopifc.open_for_edit(raw)
         assert exc_info.value.code == "invalid_argument"
@@ -234,11 +253,17 @@ def test_geometry_error_is_pickleable_and_survives_process_pool(tmp_path):
         _strict_prepare_worker(str(ifc_path))
 
     err = direct_exc.value
+    if hasattr(err, "add_note"):
+        err.add_note("worker context note")
+    err.custom_tag = "preserved"
     roundtripped = pickle.loads(pickle.dumps(err))
     assert isinstance(roundtripped, slopifc.GeometryError)
     assert str(roundtripped) == str(err)
     assert roundtripped.status == err.status
     assert roundtripped.report == err.report
+    if hasattr(err, "__notes__"):
+        assert roundtripped.__notes__ == err.__notes__
+    assert roundtripped.custom_tag == "preserved"
 
     with ProcessPoolExecutor(1) as pool:
         with pytest.raises(slopifc.GeometryError) as pool_exc:
@@ -314,6 +339,22 @@ def test_column_builders_reject_unknown_columns():
             model.add_mapped_items(mapped | {"transforms": {"positions": [[0.0, 0, 0]]}, "mirrored": [1]})
         assert exc_info.value.code == "invalid_columns"
         assert "axes" in str(exc_info.value)
+
+        # Duplicate snake_case + camelCase aliases in the same mapping are rejected
+        with pytest.raises(slopifc.IfcEditError) as exc_info:
+            model.add_products(door | {"body_context": ids.body_context, "bodyContext": ids.body_context})
+        assert "duplicate" in str(exc_info.value)
+
+        with pytest.raises(slopifc.IfcEditError) as exc_info:
+            model.add_mapped_items(
+                mapped | {"transforms": frame | {"refDirections": [[1.0, 0, 0]]}}
+            )
+        assert "duplicate" in str(exc_info.value)
+
+        # add_storeys rows reject unknown keys too
+        with pytest.raises(slopifc.IfcEditError) as exc_info:
+            model.add_storeys(ids.building, [{"name": "L2", "elevation": 3.0, "extra": 1}])
+        assert "extra" in str(exc_info.value)
 
         # Valid calls still work
         created_door = model.add_products(door | {"names": ["Door 1"]}).created_ids.row_ids[0]

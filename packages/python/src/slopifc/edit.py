@@ -428,7 +428,8 @@ def _field(mapping: Mapping, *names, default=None):
     return default
 
 
-def _check_columns(mapping: Mapping, allowed: frozenset[str], context: str) -> None:
+def _check_columns(mapping: Mapping, allowed: frozenset[str], context: str,
+                   aliases: Sequence[tuple[str, str]] = ()) -> None:
     if not isinstance(mapping, Mapping):
         raise TypeError(f"{context} must be a mapping")
     for key in mapping:
@@ -439,6 +440,9 @@ def _check_columns(mapping: Mapping, allowed: frozenset[str], context: str) -> N
                 if matches:
                     hint = f" (did you mean {matches[0]!r}?)"
             raise _invalid(f"unknown column {key!r} in {context}{hint}")
+    for first, second in aliases:
+        if first in mapping and second in mapping:
+            raise _invalid(f"duplicate column {first!r} and {second!r} in {context}")
 
 
 def _scope(value) -> int:
@@ -1599,7 +1603,10 @@ class _Builders:
         """
         _require("storeys")
         keep = _Keep(self._builder_model)
-        rows = [abi.StoreyRow(keep.bytes(row["name"]), float(row["elevation"])) for row in storeys]
+        rows = []
+        for row in storeys:
+            _check_columns(row, _STOREY_ROW_COLUMNS, "add_storeys row")
+            rows.append(abi.StoreyRow(keep.bytes(row["name"]), float(row["elevation"])))
         array = (abi.StoreyRow * len(rows))(*rows)
         request = abi.init(abi.StoreyRequest())
         request.building = keep.id(building)
@@ -1648,7 +1655,7 @@ class _Builders:
         ``ring_points``, ``ring_offsets``, ``profile_ring_offsets``.
         """
         _require("swept")
-        _check_columns(columns, _SWEPT_SOLID_COLUMNS, "add_swept_solids")
+        _check_columns(columns, _SWEPT_SOLID_COLUMNS, "add_swept_solids", _SWEPT_SOLID_ALIASES)
         keep = _Keep(self._builder_model)
         c = abi.init(abi.SweptSolidColumns())
         c.profile_kinds = _span(keep, _field(columns, "profile_kinds", "profileKinds"), "u1", 1, "profileKinds")
@@ -1676,7 +1683,7 @@ class _Builders:
         Boolean values are accepted for flag columns.
         """
         _require("breps")
-        _check_columns(columns, _ANALYTIC_BREP_COLUMNS, "add_analytic_breps")
+        _check_columns(columns, _ANALYTIC_BREP_COLUMNS, "add_analytic_breps", _ANALYTIC_BREP_ALIASES)
         try:
             if isinstance(encoding, str):
                 encoding = {"auto": BrepEncoding.AUTO, "advanced": BrepEncoding.ADVANCED,
@@ -1717,7 +1724,7 @@ class _Builders:
         pair in first appearance order. Each opening needs its own void relationship.
         """
         _require("products")
-        _check_columns(columns, _PRODUCT_COLUMNS, "add_products")
+        _check_columns(columns, _PRODUCT_COLUMNS, "add_products", _PRODUCT_ALIASES)
         keep = _Keep(self._builder_model)
         c = abi.init(abi.ProductColumns())
         c.items = _id_span(keep, columns["items"], "items")
@@ -1778,7 +1785,7 @@ class _Builders:
         ``scales``, ``mirrored`` (requires explicit ``transforms["axes"]``).
         """
         _require("mapped")
-        _check_columns(columns, _MAPPED_ITEM_COLUMNS, "add_mapped_items")
+        _check_columns(columns, _MAPPED_ITEM_COLUMNS, "add_mapped_items", _MAPPED_ITEM_ALIASES)
         keep = _Keep(self._builder_model)
         c = abi.init(abi.MappedItemColumns())
         c.body_context = keep.id(_field(columns, "body_context", "bodyContext"))
@@ -2316,7 +2323,9 @@ def _id_span(keep: _Keep, data, name: str) -> abi.Span:
 _PRODUCT_FIELDS = ("type_names", "tags", "object_types", "predefined_types", "long_names",
                    "overall_heights", "overall_widths", "extra_representations")
 
+_STOREY_ROW_COLUMNS = frozenset({"name", "elevation"})
 _FRAME_COLUMNS = frozenset({"positions", "axes", "ref_directions", "refDirections"})
+_FRAME_ALIASES = (("ref_directions", "refDirections"),)
 _SWEPT_SOLID_COLUMNS = frozenset({
     "profile_kinds", "profileKinds",
     "profile_parameters", "profileParameters",
@@ -2329,6 +2338,16 @@ _SWEPT_SOLID_COLUMNS = frozenset({
     "ring_offsets", "ringOffsets",
     "profile_ring_offsets", "profileRingOffsets",
 })
+_SWEPT_SOLID_ALIASES = (
+    ("profile_kinds", "profileKinds"),
+    ("profile_parameters", "profileParameters"),
+    ("kinds", "sweep_kinds"),
+    ("axis_origins", "axisOrigins"),
+    ("depths_or_angles", "depthsOrAngles"),
+    ("ring_points", "ringPoints"),
+    ("ring_offsets", "ringOffsets"),
+    ("profile_ring_offsets", "profileRingOffsets"),
+)
 _PRODUCT_COLUMNS = frozenset({
     "items",
     "body_context", "bodyContext",
@@ -2343,6 +2362,14 @@ _PRODUCT_COLUMNS = frozenset({
     *_PRODUCT_FIELDS,
     *(_camel(key) for key in _PRODUCT_FIELDS),
 })
+_PRODUCT_ALIASES = (
+    ("body_context", "bodyContext"),
+    ("owner_history", "ownerHistory"),
+    ("item_offsets", "itemOffsets"),
+    ("random_bytes", "randomBytes"),
+    ("global_ids", "globalIds"),
+    *((key, _camel(key)) for key in _PRODUCT_FIELDS if _camel(key) != key),
+)
 _MAPPED_ITEM_COLUMNS = frozenset({
     "body_context", "bodyContext",
     "representation_map", "representationMap",
@@ -2351,8 +2378,15 @@ _MAPPED_ITEM_COLUMNS = frozenset({
     "scales",
     "mirrored",
 })
+_MAPPED_ITEM_ALIASES = (
+    ("body_context", "bodyContext"),
+    ("representation_map", "representationMap"),
+)
 _ANALYTIC_BREP_COLUMNS = frozenset(
     {name for name, _, _, _ in abi.BREP_COLUMNS} | {_camel(name) for name, _, _, _ in abi.BREP_COLUMNS}
+)
+_ANALYTIC_BREP_ALIASES = tuple(
+    (name, _camel(name)) for name, _, _, _ in abi.BREP_COLUMNS if _camel(name) != name
 )
 
 
@@ -2410,7 +2444,7 @@ def _frames(keep: _Keep, frames, name: str, required=True) -> abi.Frames:
             raise _invalid(f"{name} is required")
         return abi.Frames()
     if isinstance(frames, Mapping):
-        _check_columns(frames, _FRAME_COLUMNS, name)
+        _check_columns(frames, _FRAME_COLUMNS, name, _FRAME_ALIASES)
     else:
         frames = {"positions": frames}
     return abi.Frames(
@@ -3840,12 +3874,28 @@ def _open(name: str, data: bytes, memory_cap_bytes, cancellation) -> EditableFil
     return EditableFile(handle)
 
 
+def _looks_like_ifc_content(raw) -> bool:
+    if isinstance(raw, bytes):
+        stripped = raw.lstrip(b"\xef\xbb\xbf \t\r\n")
+        if not stripped.startswith(b"ISO-10303-21;"):
+            return False
+        rest = stripped[len(b"ISO-10303-21;"):]
+        return b"\n" in raw or b"\r" in raw or rest.lstrip(b" \t\r\n").startswith((b"HEADER;", b"/*"))
+    if isinstance(raw, str):
+        stripped = raw.lstrip("\ufeff \t\r\n")
+        if not stripped.startswith("ISO-10303-21;"):
+            return False
+        rest = stripped[len("ISO-10303-21;"):]
+        return "\n" in raw or "\r" in raw or rest.lstrip(" \t\r\n").startswith(("HEADER;", "/*"))
+    return False
+
+
 def open_for_edit(path, *, memory_cap_bytes: Optional[int] = None,
                   cancellation: Optional[CancellationToken] = None) -> EditableFile:
     """Open an IFC file as an edit session (the native library reads the path)."""
     raw = os.fspath(path)
-    if isinstance(raw, bytes) and raw.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"ISO-10303-21"):
-        raise _invalid("path looks like IFC file content (starts with ISO-10303-21); use open_for_edit_bytes() instead")
+    if _looks_like_ifc_content(raw):
+        raise _invalid("path looks like IFC file content (starts with ISO-10303-21;); use open_for_edit_bytes() instead")
     return _open("slopifc_native_edit_open_path", _path_bytes(raw), memory_cap_bytes, cancellation)
 
 
