@@ -1115,5 +1115,33 @@ ${pipe(10, 'A', a[0], a[1], '$')}${pipe(20, 'B', b[0], b[1], '#33')}ENDSEC;END-I
         expect(rAbove.rows).toHaveLength(0)
       }
     }
+
+    // 64-triangle crossing strip with a 0.031251 vertex peak (standalone and paired
+    // with an unrelated 64-triangle exterior strip) must preserve exact depth and
+    // Contact X = 0.375 regardless of BVH path selection (PR #344 Round-2 P2).
+    const peakExact = Math.fround(0.031251)
+    for (const otherSteps of [0, 32, 33]) {
+      const strip: Mesh = { points: [], faces: [] }
+      for (const compIdx of [0, 1]) {
+        const steps = compIdx === 0 ? 32 : otherSteps
+        if (!steps) continue
+        const start = strip.points.length + 1
+        for (let j = 0; j <= steps; j++) {
+          const x = compIdx === 0 ? -0.25 + j / steps : 2 + j / steps
+          const z = compIdx === 1 ? 0.015625 : j === 16 ? 0.031251 : 0.03125
+          strip.points.push([x, 0.375, z], [x, 0.625, z])
+          const u = start + 2 * j
+          if (j > 0) strip.faces.push([u - 2, u, u + 1], [u - 2, u + 1, u - 1])
+        }
+      }
+      for (const tol of [0.001, peakExact]) {
+        const res = await runPair(strip, cube, tol)
+        expect(res.rows, `strip other=${otherSteps} tol=${tol}`).toHaveLength(1)
+        expect(res.rows[0]!.penetration_depth_m).toBe(peakExact)
+        expect(res.rows[0]!.contact_point[0]).toBeCloseTo(0.375, 12)
+      }
+      const resAbove = await runPair(strip, cube, peakExact + 1e-12)
+      expect(resAbove.rows, `strip other=${otherSteps} above`).toHaveLength(0)
+    }
   })
 })

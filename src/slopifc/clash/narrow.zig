@@ -7358,14 +7358,12 @@ noinline fn maxOpenComponentDepth(
     const use_bvh = s.tree != null and comp.tri_count >= 32 and
         (s_comps.items.len == 1 or @as(usize, comp.tri_count) * 2 >= s.mesh.indices.len / 3);
 
-    // Sample all unique vertices up front (with full per-vertex tick accounting
-    // and zero cache-skipping so vertex order never shifts witnesses or depth)
-    // whenever not using the large-component BVH path.
-    if (!use_bvh or comp.vert_count <= 64) {
-        for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
-            try samplePoint(s.m.apply(lv), null, null, other, ob, hard_tol, &best, hit_box, &face_cache, c);
-            if (stop_on_any_hit and best > eps) return best;
-        }
+    // Always sample all unique vertices up front (with full per-vertex tick
+    // accounting and zero cache-skipping) so BVH/component thresholds never
+    // shift reported depth or contact witnesses on subtle vertex peaks.
+    for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
+        try samplePoint(s.m.apply(lv), null, null, other, ob, hard_tol, &best, hit_box, &face_cache, c);
+        if (stop_on_any_hit and best > eps) return best;
     }
 
     var pq = std.PriorityQueue(SubTri, void, SubTri.order).initContext({});

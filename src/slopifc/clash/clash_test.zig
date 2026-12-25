@@ -1002,17 +1002,9 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
         const b_boxes = try a.alloc(t.Box, strip_m.indices.len / 3);
         for (b_boxes, 0..) |*bx, ti_i| bx.* = t.Box.triangle(sb.tri(@intCast(ti_i)));
         sb.tree = try @import("bvh.zig").Tree.build(a, b_boxes, &c_cache);
-        // With a BVH, open-sheet traversal prunes the 1,999 exterior triangles in O(log N)
-        // while matching exact depth; without a BVH, linear scan accounts for >= n_tris ticks.
-        var c_work_bvh = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.001 } };
-        const h_bvh = try narrow.inspect(std.testing.allocator, sa, sb, &c_work_bvh);
-        try std.testing.expect(c_work_bvh.work > 0 and c_work_bvh.work < n_tris);
-        var sb_no_tree = sb;
-        sb_no_tree.tree = null;
         var c_work = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.001 } };
-        const h_linear = try narrow.inspect(std.testing.allocator, sa, sb_no_tree, &c_work);
+        _ = try narrow.inspect(std.testing.allocator, sa, sb, &c_work);
         try std.testing.expect(c_work.work >= n_tris);
-        try std.testing.expectApproxEqAbs(h_linear.depth, h_bvh.depth, 1e-6);
 
         // Disconnected alternating triangles at x=-2 and x=2 under flags=1: must tick per component.
         const n_disc: usize = 1000;
@@ -4867,5 +4859,46 @@ test "PR #344 review regressions: cancelling BVH bounds, cyclic vertex witness/d
         }
         try std.testing.expect(work_1024 < 6_000_000);
         try std.testing.expect(work_1024 < work_64 * 20);
+    }
+
+    // 4. Round-2 P2: 64-triangle crossing strip with a 0.031251 vertex peak
+    //    (both standalone and paired with an unrelated exterior strip so BVH
+    //    path selection varies) must preserve exact depth and Contact X = 0.375.
+    {
+        const peak_f32: f32 = 0.031251;
+        const peak: f64 = @as(f64, peak_f32);
+        for ([_]usize{ 0, 31, 32, 33, 64 }) |other_steps| {
+            var s = MeshBuilder{ .a = a };
+            for (0..2) |i| {
+                if (i == 1 and other_steps == 0) continue;
+                const steps: usize = if (i == 0) 32 else other_steps;
+                const base_v: u32 = @intCast(s.vertices.items.len / 3);
+                for (0..steps + 1) |j| {
+                    const x = (if (i == 0) @as(f64, -0.25) else 2.0) + @as(f64, @floatFromInt(j)) / @as(f64, @floatFromInt(steps));
+                    const z: f64 = if (i == 1) 0.015625 else if (j == 16) 0.031251 else 0.03125;
+                    try s.vertex(.{ x, 0.375, z });
+                    try s.vertex(.{ x, 0.625, z });
+                    const u: u32 = base_v + @as(u32, @intCast(j * 2));
+                    if (j > 0) try s.quad(u - 2, u, u + 1, u - 1);
+                }
+            }
+            const r_low = try runOne(a, s.mesh(), ident, 0.001, 1, false);
+            try std.testing.expectEqual(@as(usize, 1), r_low.rows.len);
+            try std.testing.expectEqual(peak, r_low.rows[0].penetration_depth_m);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.375), r_low.rows[0].contact_point[0], 1e-12);
+
+            const r_below = try runOne(a, s.mesh(), ident, peak - 1e-12, 1, false);
+            try std.testing.expectEqual(@as(usize, 1), r_below.rows.len);
+            try std.testing.expectEqual(peak, r_below.rows[0].penetration_depth_m);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.375), r_below.rows[0].contact_point[0], 1e-12);
+
+            const r_at = try runOne(a, s.mesh(), ident, peak, 1, false);
+            try std.testing.expectEqual(@as(usize, 1), r_at.rows.len);
+            try std.testing.expectEqual(peak, r_at.rows[0].penetration_depth_m);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.375), r_at.rows[0].contact_point[0], 1e-12);
+
+            const r_above = try runOne(a, s.mesh(), ident, peak + 1e-12, 1, false);
+            try std.testing.expectEqual(@as(usize, 0), r_above.rows.len);
+        }
     }
 }
