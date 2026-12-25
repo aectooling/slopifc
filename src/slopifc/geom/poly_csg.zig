@@ -298,6 +298,11 @@ const Tree = struct {
     clip_box: ?planar.Box = null,
     /// The entity to blame for a failure.
     culprit: u64 = 0,
+    /// Memoized per-entity `CurveQuality` dependency checks (prevents exponential
+    /// blowup on shared curve/profile/shell DAGs).
+    quality_memo: std.AutoHashMapUnmanaged(u64, QualityState) = .empty,
+    /// Total entity visits spent classifying curve/profile/shell quality dependency.
+    quality_visits: usize = 0,
 
     /// A node whose operands are still being evaluated.
     const Step = struct { id: u64, op: Op, second: Entity, first: ?Value = null };
@@ -383,7 +388,7 @@ const Tree = struct {
         // Without bounds there is no solid to return.
         if (op == .join) return error.UnsupportedBooleanOperand;
         if (item.isType("IFCPOLYGONALBOUNDEDHALFSPACE")) {
-            if (curveUsesQuality(tree.file, tree.file.refAt(item, 3), 0)) tree.curved = true;
+            if (try tree.curveUsesQuality(tree.file.refAt(item, 3), 0)) tree.curved = true;
             const cutter = halfSpace(tree.a, tree.budget, tree.file, item, first.box, tree.issues, tree.quality) catch |err| {
                 try geom.errors_mod.propagateResource(err);
                 return if (err == error.InvalidBoolean) error.InvalidBoolean else error.UnsupportedBooleanOperand;
@@ -608,13 +613,13 @@ const Tree = struct {
                 for (@constCast(shape.verts)) |*p| p.* = position.transformPoint(p.*);
                 return shape;
             }
-            if (profileUsesQuality(file, file.refAt(item, 0), 0) or profileUsesQuality(file, file.refAt(item, 4), 0)) is_curved.* = true;
+            if (try tree.profileUsesQuality(file.refAt(item, 0), 0) or try tree.profileUsesQuality(file.refAt(item, 4), 0)) is_curved.* = true;
             const schema = file.header.schemaName() orelse "";
             if (mapping.sameType(schema, "IFC2X3") or mapping.sameType(schema, "IFC2X3TC1")) return error.UnsupportedBooleanOperand;
             return geom.tapered.buildExact(file, a, item, position, false, tree.quality);
         }
         if (mapping.isAdvancedBrep(item)) {
-            if (advancedBrepUsesQuality(file, item)) is_curved.* = true;
+            if (try tree.advancedBrepUsesQuality(item)) is_curved.* = true;
             var work: geom.Work = .{ .cancellation = planar.cancellation };
             return (try mapping.advanced_brep.collect(file, a, item, .identity(), tree.quality, &work)) orelse error.UnsupportedBooleanOperand;
         }
@@ -622,7 +627,7 @@ const Tree = struct {
         if (!geom.is_closed(file, item) or geom.invalid_placement(file, item)) return error.UnsupportedBooleanOperand;
         if (mapping.isFacetedBrep(item) and !(try refAt(file, item, 0)).isType("IFCCLOSEDSHELL")) return error.UnsupportedBooleanOperand;
         if (item.isType("IFCEXTRUDEDAREASOLID")) {
-            if (profileUsesQuality(file, file.refAt(item, 0), 0)) is_curved.* = true;
+            if (try tree.profileUsesQuality(file.refAt(item, 0), 0)) is_curved.* = true;
             if (geom.has_voids(file, item)) {
                 if (try tree.hollow(item)) |shape| return shape;
             } else {
@@ -632,7 +637,7 @@ const Tree = struct {
         }
         if (geom.closed_faceted(file, item)) return tree.collectFaceted(item, issues);
         if (item.isType("IFCFIXEDREFERENCESWEPTAREASOLID") or item.isType("IFCSURFACECURVESWEPTAREASOLID")) {
-            if (profileUsesQuality(file, file.refAt(item, 0), 0) or curveUsesQuality(file, file.refAt(item, 2), 0)) is_curved.* = true;
+            if (try tree.profileUsesQuality(file.refAt(item, 0), 0) or try tree.curveUsesQuality(file.refAt(item, 2), 0)) is_curved.* = true;
         } else {
             is_curved.* = true;
         }
@@ -680,7 +685,161 @@ const Tree = struct {
         const rest = try evaluate(a, tree.budget, &.{outer}, voids, .subtract);
         return if (@abs(planar.volume6(rest) - volume6) <= 1e-6 * volume6) rest else null;
     }
+
+    fn noteQualityVisit(tree: *Tree) E!bool {
+        if (comptime @import("builtin").is_test) test_last_quality_visits += 1;
+        if (tree.quality_visits >= max_quality_visits) return false;
+        tree.quality_visits += 1;
+        if ((tree.quality_visits & 63) == 0 and cancelled()) return error.OutOfMemory;
+        try tree.budget.charge(1);
+        return true;
+    }
+
+    /// Whether sampling `curve` actually depends on `CurveQuality` (false for
+    /// purely straight lines, polylines, and linear-only indexed/composite curves).
+    fn curveUsesQuality(tree: *Tree, maybe_curve: ?Entity, depth: usize) E!bool {
+        const curve = maybe_curve orelse return false;
+        if (!try tree.noteQualityVisit()) return true;
+        if (tree.quality_memo.get(curve.id)) |state| return state != .straight;
+        if (curve.isType("IFCPOLYLINE") or curve.isType("IFCLINE")) return false;
+        if (depth >= 32) return true;
+        try tree.quality_memo.put(tree.a, curve.id, .visiting);
+        const curved = blk: {
+            if (curve.isType("IFCINDEXEDPOLYCURVE")) {
+                const segments = curve.valueAt(1) orelse break :blk false;
+                if (segments == .omitted) break :blk false;
+                const list = switch (segments) {
+                    .list => |l| l,
+                    else => break :blk true,
+                };
+                for (list) |entry| {
+                    const seg = switch (entry.value) {
+                        .typed_wrapper => |w| w,
+                        else => break :blk true,
+                    };
+                    if (!std.ascii.eqlIgnoreCase(seg.name, "IFCLINEINDEX")) break :blk true;
+                }
+                break :blk false;
+            }
+            if (curve.isType("IFCTRIMMEDCURVE")) break :blk try tree.curveUsesQuality(tree.file.refAt(curve, 0), depth + 1);
+            if (curve.isType("IFCCOMPOSITECURVE")) {
+                const segs = curve.listAt(0) orelse break :blk true;
+                for (segs) |entry| {
+                    const seg = tree.file.byId(entry.value.asRef() orelse break :blk true) orelse break :blk true;
+                    if (!seg.isType("IFCCOMPOSITECURVESEGMENT")) break :blk true;
+                    if (try tree.curveUsesQuality(tree.file.refAt(seg, 2), depth + 1)) break :blk true;
+                }
+                break :blk false;
+            }
+            break :blk true;
+        };
+        try tree.quality_memo.put(tree.a, curve.id, if (curved) .curved else .straight);
+        return curved;
+    }
+
+    /// Whether sampling `prof` actually depends on `CurveQuality`.
+    fn profileUsesQuality(tree: *Tree, maybe_prof: ?Entity, depth: usize) E!bool {
+        const prof = maybe_prof orelse return false;
+        if (!try tree.noteQualityVisit()) return true;
+        if (tree.quality_memo.get(prof.id)) |state| return state != .straight;
+        if (prof.isType("IFCRECTANGLEPROFILEDEF") or prof.isType("IFCTRAPEZIUMPROFILEDEF")) return false;
+        if (prof.isType("IFCRECTANGLEHOLLOWPROFILEDEF")) return positiveRealAt(prof, 6) or positiveRealAt(prof, 7);
+        if (prof.isType("IFCROUNDEDRECTANGLEPROFILEDEF")) return positiveRealAt(prof, 5);
+        if (prof.isType("IFCCIRCLEPROFILEDEF") or prof.isType("IFCCIRCLEHOLLOWPROFILEDEF") or prof.isType("IFCELLIPSEPROFILEDEF")) return true;
+        if (depth >= 32) return true;
+        try tree.quality_memo.put(tree.a, prof.id, .visiting);
+        const curved = blk: {
+            if (prof.isType("IFCDERIVEDPROFILEDEF") or prof.isType("IFCMIRROREDPROFILEDEF")) {
+                break :blk try tree.profileUsesQuality(tree.file.refAt(prof, 2), depth + 1);
+            }
+            if (prof.isType("IFCCOMPOSITEPROFILEDEF")) {
+                const list = prof.listAt(2) orelse break :blk true;
+                for (list) |entry| {
+                    if (try tree.profileUsesQuality(tree.file.byId(entry.value.asRef() orelse break :blk true), depth + 1)) break :blk true;
+                }
+                break :blk false;
+            }
+            if (prof.isType("IFCARBITRARYCLOSEDPROFILEDEF") or prof.isType("IFCARBITRARYOPENPROFILEDEF") or prof.isType("IFCCENTERLINEPROFILEDEF")) {
+                break :blk try tree.curveUsesQuality(tree.file.refAt(prof, 2), depth + 1);
+            }
+            if (prof.isType("IFCARBITRARYPROFILEDEFWITHVOIDS")) {
+                if (try tree.curveUsesQuality(tree.file.refAt(prof, 2), depth + 1)) break :blk true;
+                const inners = prof.listAt(3) orelse break :blk false;
+                for (inners) |entry| {
+                    if (try tree.curveUsesQuality(tree.file.byId(entry.value.asRef() orelse break :blk true), depth + 1)) break :blk true;
+                }
+                break :blk false;
+            }
+            if (prof.isType("IFCISHAPEPROFILEDEF")) {
+                const legacy = std.ascii.startsWithIgnoreCase(tree.file.header.schemaName() orelse "", "IFC2X3");
+                break :blk positiveRealAt(prof, 7) or (!legacy and positiveRealAt(prof, 8));
+            }
+            if (prof.isType("IFCASYMMETRICISHAPEPROFILEDEF")) {
+                const legacy = std.ascii.startsWithIgnoreCase(tree.file.header.schemaName() orelse "", "IFC2X3");
+                break :blk positiveRealAt(prof, 7) or positiveRealAt(prof, 10) or (!legacy and (positiveRealAt(prof, 11) or positiveRealAt(prof, 13)));
+            }
+            if (prof.isType("IFCLSHAPEPROFILEDEF")) break :blk positiveRealAt(prof, 6) or positiveRealAt(prof, 7);
+            if (prof.isType("IFCUSHAPEPROFILEDEF") or prof.isType("IFCZSHAPEPROFILEDEF")) break :blk positiveRealAt(prof, 7) or positiveRealAt(prof, 8);
+            if (prof.isType("IFCCSHAPEPROFILEDEF")) break :blk positiveRealAt(prof, 7);
+            if (prof.isType("IFCTSHAPEPROFILEDEF")) break :blk positiveRealAt(prof, 7) or positiveRealAt(prof, 8) or positiveRealAt(prof, 9);
+            if (prof.isType("IFCCRANERAILASHAPEPROFILEDEF") or prof.isType("IFCCRANERAILFSHAPEPROFILEDEF")) break :blk positiveRealAt(prof, 5);
+            break :blk true;
+        };
+        try tree.quality_memo.put(tree.a, prof.id, if (curved) .curved else .straight);
+        return curved;
+    }
+
+    fn shellUsesQuality(tree: *Tree, maybe_shell: ?Entity) E!bool {
+        const shell = maybe_shell orelse return true;
+        if (!try tree.noteQualityVisit()) return true;
+        if (tree.quality_memo.get(shell.id)) |state| return state != .straight;
+        try tree.quality_memo.put(tree.a, shell.id, .visiting);
+        const curved = blk: {
+            const faces = shell.listAt(0) orelse break :blk true;
+            for (faces) |f_entry| {
+                if (!try tree.noteQualityVisit()) break :blk true;
+                const face = tree.file.byId(f_entry.value.asRef() orelse break :blk true) orelse break :blk true;
+                if (face.isType("IFCADVANCEDFACE")) {
+                    const surf = tree.file.refAt(face, 1) orelse break :blk true;
+                    if (!surf.isType("IFCPLANE")) break :blk true;
+                }
+                const bounds = face.listAt(0) orelse break :blk true;
+                for (bounds) |b_entry| {
+                    const fb_id = b_entry.value.asRef() orelse break :blk true;
+                    const fb = mapping.faceBoundAt(tree.file, fb_id) orelse break :blk true;
+                    const loop = tree.file.byId(fb.loop_id) orelse break :blk true;
+                    if (loop.isType("IFCPOLYLOOP")) continue;
+                    if (loop.isType("IFCEDGELOOP")) {
+                        const edges = loop.listAt(0) orelse break :blk true;
+                        for (edges) |e_entry| {
+                            const oe = tree.file.byId(e_entry.value.asRef() orelse break :blk true) orelse break :blk true;
+                            const ec = tree.file.refAt(oe, 2) orelse break :blk true;
+                            if (!ec.isType("IFCEDGECURVE")) break :blk true;
+                            if (try tree.curveUsesQuality(tree.file.refAt(ec, 2), 0)) break :blk true;
+                        }
+                    } else break :blk true;
+                }
+            }
+            break :blk false;
+        };
+        try tree.quality_memo.put(tree.a, shell.id, if (curved) .curved else .straight);
+        return curved;
+    }
+
+    fn advancedBrepUsesQuality(tree: *Tree, item: Entity) E!bool {
+        if (try tree.shellUsesQuality(tree.file.refAt(item, 0))) return true;
+        if (item.isType("IFCADVANCEDBREPWITHVOIDS")) {
+            const voids = item.listAt(1) orelse return true;
+            for (voids) |v_entry| {
+                if (try tree.shellUsesQuality(tree.file.byId(v_entry.value.asRef() orelse return true))) return true;
+            }
+        }
+        return false;
+    }
 };
+
+const QualityState = enum { visiting, straight, curved };
+const max_quality_visits: usize = 65_536;
 
 fn fromMesh(a: A, mesh: geom.MeshType) E!PolySolid {
     const verts = try a.alloc(V, mesh.nv);
@@ -716,125 +875,10 @@ fn positiveRealAt(item: Entity, index: usize) bool {
     return std.math.isFinite(r) and r > 0;
 }
 
-/// Whether sampling `curve` actually depends on `CurveQuality` (false for
-/// purely straight lines, polylines, and linear-only indexed/composite curves).
-fn curveUsesQuality(file: *const File, maybe_curve: ?Entity, depth: usize) bool {
-    const curve = maybe_curve orelse return false;
-    if (depth >= 16) return true;
-    if (curve.isType("IFCPOLYLINE") or curve.isType("IFCLINE")) return false;
-    if (curve.isType("IFCINDEXEDPOLYCURVE")) {
-        const segments = curve.valueAt(1) orelse return false;
-        if (segments == .omitted) return false;
-        const list = switch (segments) {
-            .list => |l| l,
-            else => return true,
-        };
-        for (list) |entry| {
-            const seg = switch (entry.value) {
-                .typed_wrapper => |w| w,
-                else => return true,
-            };
-            if (!std.ascii.eqlIgnoreCase(seg.name, "IFCLINEINDEX")) return true;
-        }
-        return false;
-    }
-    if (curve.isType("IFCTRIMMEDCURVE")) return curveUsesQuality(file, file.refAt(curve, 0), depth + 1);
-    if (curve.isType("IFCCOMPOSITECURVE")) {
-        const segs = curve.listAt(0) orelse return true;
-        for (segs) |entry| {
-            const seg = file.byId(entry.value.asRef() orelse return true) orelse return true;
-            if (!seg.isType("IFCCOMPOSITECURVESEGMENT")) return true;
-            if (curveUsesQuality(file, file.refAt(seg, 2), depth + 1)) return true;
-        }
-        return false;
-    }
-    return true;
-}
-
-/// Whether sampling `prof` actually depends on `CurveQuality`.
-fn profileUsesQuality(file: *const File, maybe_prof: ?Entity, depth: usize) bool {
-    const prof = maybe_prof orelse return false;
-    if (depth >= 16) return true;
-    if (prof.isType("IFCRECTANGLEPROFILEDEF") or prof.isType("IFCTRAPEZIUMPROFILEDEF")) return false;
-    if (prof.isType("IFCRECTANGLEHOLLOWPROFILEDEF")) return positiveRealAt(prof, 6) or positiveRealAt(prof, 7);
-    if (prof.isType("IFCROUNDEDRECTANGLEPROFILEDEF")) return positiveRealAt(prof, 5);
-    if (prof.isType("IFCCIRCLEPROFILEDEF") or prof.isType("IFCCIRCLEHOLLOWPROFILEDEF") or prof.isType("IFCELLIPSEPROFILEDEF")) return true;
-    if (prof.isType("IFCDERIVEDPROFILEDEF") or prof.isType("IFCMIRROREDPROFILEDEF")) return profileUsesQuality(file, file.refAt(prof, 2), depth + 1);
-    if (prof.isType("IFCCOMPOSITEPROFILEDEF")) {
-        const list = prof.listAt(2) orelse return true;
-        for (list) |entry| {
-            if (profileUsesQuality(file, file.byId(entry.value.asRef() orelse return true), depth + 1)) return true;
-        }
-        return false;
-    }
-    if (prof.isType("IFCARBITRARYCLOSEDPROFILEDEF") or prof.isType("IFCARBITRARYOPENPROFILEDEF") or prof.isType("IFCCENTERLINEPROFILEDEF")) {
-        return curveUsesQuality(file, file.refAt(prof, 2), depth + 1);
-    }
-    if (prof.isType("IFCARBITRARYPROFILEDEFWITHVOIDS")) {
-        if (curveUsesQuality(file, file.refAt(prof, 2), depth + 1)) return true;
-        const inners = prof.listAt(3) orelse return false;
-        for (inners) |entry| {
-            if (curveUsesQuality(file, file.byId(entry.value.asRef() orelse return true), depth + 1)) return true;
-        }
-        return false;
-    }
-    if (prof.isType("IFCISHAPEPROFILEDEF")) {
-        const legacy = std.ascii.startsWithIgnoreCase(file.header.schemaName() orelse "", "IFC2X3");
-        return positiveRealAt(prof, 7) or (!legacy and positiveRealAt(prof, 8));
-    }
-    if (prof.isType("IFCASYMMETRICISHAPEPROFILEDEF")) {
-        const legacy = std.ascii.startsWithIgnoreCase(file.header.schemaName() orelse "", "IFC2X3");
-        return positiveRealAt(prof, 7) or positiveRealAt(prof, 10) or (!legacy and (positiveRealAt(prof, 11) or positiveRealAt(prof, 13)));
-    }
-    if (prof.isType("IFCLSHAPEPROFILEDEF")) return positiveRealAt(prof, 6) or positiveRealAt(prof, 7);
-    if (prof.isType("IFCUSHAPEPROFILEDEF") or prof.isType("IFCZSHAPEPROFILEDEF")) return positiveRealAt(prof, 7) or positiveRealAt(prof, 8);
-    if (prof.isType("IFCCSHAPEPROFILEDEF")) return positiveRealAt(prof, 7);
-    if (prof.isType("IFCTSHAPEPROFILEDEF")) return positiveRealAt(prof, 7) or positiveRealAt(prof, 8) or positiveRealAt(prof, 9);
-    if (prof.isType("IFCCRANERAILASHAPEPROFILEDEF") or prof.isType("IFCCRANERAILFSHAPEPROFILEDEF")) return positiveRealAt(prof, 5);
-    return true;
-}
-
-fn shellUsesQuality(file: *const File, maybe_shell: ?Entity) bool {
-    const shell = maybe_shell orelse return true;
-    const faces = shell.listAt(0) orelse return true;
-    for (faces) |f_entry| {
-        const face = file.byId(f_entry.value.asRef() orelse return true) orelse return true;
-        if (face.isType("IFCADVANCEDFACE")) {
-            const surf = file.refAt(face, 1) orelse return true;
-            if (!surf.isType("IFCPLANE")) return true;
-        }
-        const bounds = face.listAt(0) orelse return true;
-        for (bounds) |b_entry| {
-            const fb = file.byId(b_entry.value.asRef() orelse return true) orelse return true;
-            const loop = file.refAt(fb, 0) orelse return true;
-            if (loop.isType("IFCPOLYLOOP")) continue;
-            if (loop.isType("IFCEDGELOOP")) {
-                const edges = loop.listAt(0) orelse return true;
-                for (edges) |e_entry| {
-                    const oe = file.byId(e_entry.value.asRef() orelse return true) orelse return true;
-                    const ec = file.refAt(oe, 2) orelse return true;
-                    if (!ec.isType("IFCEDGECURVE")) return true;
-                    if (curveUsesQuality(file, file.refAt(ec, 2), 0)) return true;
-                }
-            } else return true;
-        }
-    }
-    return false;
-}
-
-fn advancedBrepUsesQuality(file: *const File, item: Entity) bool {
-    if (shellUsesQuality(file, file.refAt(item, 0))) return true;
-    if (item.isType("IFCADVANCEDBREPWITHVOIDS")) {
-        const voids = item.listAt(1) orelse return true;
-        for (voids) |v_entry| {
-            if (shellUsesQuality(file, file.byId(v_entry.value.asRef() orelse return true))) return true;
-        }
-    }
-    return false;
-}
-
 /// Test-only counter recording attempts taken by the latest `evaluateBodies` call.
 pub var test_last_evaluate_attempts: usize = 0;
+/// Test-only counter recording entity visits in quality classification during the latest `evaluateBodies` call.
+pub var test_last_quality_visits: usize = 0;
 
 /// Combine every additive operand in a single frame before cutting openings.
 /// All operands share the same work, memory and depth limits. When curved
@@ -854,7 +898,10 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
     var prev_curved_tris: usize = std.math.maxInt(usize);
     var prev_zero_tris = false;
     var attempt: usize = 0;
-    if (comptime @import("builtin").is_test) test_last_evaluate_attempts = 0;
+    if (comptime @import("builtin").is_test) {
+        test_last_evaluate_attempts = 0;
+        test_last_quality_visits = 0;
+    }
 
     while (true) : (attempt += 1) {
         if (cancelled()) return error.OutOfMemory;
@@ -936,34 +983,57 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
             const is_limit = exhausted(err, &budget, &limit) or err == error.GeometryTooLarge;
             if (is_limit and issues != null and tree.curved and attempt < max_coarsen_attempts) {
                 if (current_quality) |*q| if (q.chord_error) |chord| {
-                    const progressed = if (tree.curved_tris > 0)
-                        (attempt == 0 or tree.curved_tris < prev_curved_tris)
-                    else
-                        !prev_zero_tris;
-                    if (progressed) {
-                        const ratio: f64 = if (tree.curved_tris > 0) @as(f64, @floatFromInt(tree.curved_tris)) / target_curved_tris else 4.0;
-                        const factor: f64 = @max(4.0, ratio);
-                        const next_chord = chord * factor;
+                    if (tree.curved_tris == 0 and prev_zero_tris) {
+                        // Repeated 0-triangle failure may be blocked by chord_error,
+                        // max_angle, or both (e.g. max_segments limit); relax both together.
+                        var changed = false;
+                        const next_chord = chord * 4.0;
                         if (std.math.isFinite(next_chord) and next_chord > chord) {
+                            q.chord_error = next_chord;
+                            changed = true;
+                        }
+                        if (q.max_angle < std.math.pi / 4.0) {
+                            const next_angle = @min(std.math.pi / 4.0, q.max_angle * 2.0);
+                            if (next_angle > q.max_angle) {
+                                q.max_angle = next_angle;
+                                changed = true;
+                            }
+                        }
+                        if (changed) {
                             if (!coarsened) coarsen_culprit = if (tree.culprit != 0) tree.culprit else item.id;
                             coarsened = true;
-                            if (tree.curved_tris > 0) {
-                                prev_curved_tris = tree.curved_tris;
-                                prev_zero_tris = false;
-                            } else {
-                                prev_zero_tris = true;
-                            }
-                            q.chord_error = next_chord;
                             continue;
                         }
-                    } else if (q.max_angle < std.math.pi / 4.0) {
-                        const next_angle = @min(std.math.pi / 4.0, q.max_angle * 2.0);
-                        if (next_angle > q.max_angle) {
-                            if (!coarsened) coarsen_culprit = if (tree.culprit != 0) tree.culprit else item.id;
-                            coarsened = true;
-                            if (tree.curved_tris > 0) prev_curved_tris = tree.curved_tris;
-                            q.max_angle = next_angle;
-                            continue;
+                    } else {
+                        const progressed = if (tree.curved_tris > 0)
+                            (attempt == 0 or tree.curved_tris < prev_curved_tris)
+                        else
+                            true;
+                        if (progressed) {
+                            const ratio: f64 = if (tree.curved_tris > 0) @as(f64, @floatFromInt(tree.curved_tris)) / target_curved_tris else 4.0;
+                            const factor: f64 = @max(4.0, ratio);
+                            const next_chord = chord * factor;
+                            if (std.math.isFinite(next_chord) and next_chord > chord) {
+                                if (!coarsened) coarsen_culprit = if (tree.culprit != 0) tree.culprit else item.id;
+                                coarsened = true;
+                                if (tree.curved_tris > 0) {
+                                    prev_curved_tris = tree.curved_tris;
+                                    prev_zero_tris = false;
+                                } else {
+                                    prev_zero_tris = true;
+                                }
+                                q.chord_error = next_chord;
+                                continue;
+                            }
+                        } else if (q.max_angle < std.math.pi / 4.0) {
+                            const next_angle = @min(std.math.pi / 4.0, q.max_angle * 2.0);
+                            if (next_angle > q.max_angle) {
+                                if (!coarsened) coarsen_culprit = if (tree.culprit != 0) tree.culprit else item.id;
+                                coarsened = true;
+                                prev_curved_tris = tree.curved_tris;
+                                q.max_angle = next_angle;
+                                continue;
+                            }
                         }
                     }
                 };

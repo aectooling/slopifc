@@ -1606,10 +1606,16 @@ test "cancelled boolean terminates immediately without coarsening retries" {
 }
 
 test "zero-triangle max_segments failure relaxes max_angle and preserves culprit sub_id" {
-    // 1 m sphere at chord=2 mm, max_angle=0.08, max_segments=64 fails with 0 triangles
-    // on chord-only retries because max_angle clamps segments to 79 > 64; relaxing
-    // max_angle allows it to succeed cleanly with resource_limit attributed to the sphere.
-    {
+    // 1 m sphere with max_segments=64 fails with 0 triangles on attempt 0 for both:
+    // - angle-limited (chord=2 mm, max_angle=0.08 -> 79 > 64)
+    // - chord-limited (chord=0.1 mm, max_angle=0.35 -> 223 > 64)
+    // Repeated zero-triangle retries must relax both chord_error and max_angle so
+    // both recover cleanly with resource_limit attributed to the sphere.
+    const recover_cases = [_]struct { chord: f64, angle: f64 }{
+        .{ .chord = 0.002, .angle = 0.08 },
+        .{ .chord = 0.0001, .angle = 0.35 },
+    };
+    for (recover_cases) |case| {
         var m = try Model.init(testing.allocator);
         defer m.text.deinit();
         try m.declare(1e-5);
@@ -1618,8 +1624,8 @@ test "zero-triangle max_segments failure relaxes max_angle and preserves culprit
         const cut = try m.boolean(.subtract, sphere, hs);
         const host = try m.wall(cut, &.{});
         const quality: @import("curve_quality.zig").Options = .{
-            .chord_error_metres = 0.002,
-            .max_angle_radians = 0.08,
+            .chord_error_metres = case.chord,
+            .max_angle_radians = case.angle,
             .max_segments = 64,
         };
         const res = try prepareWithCurveQualityMode(&m, host, quality, .best_effort);
@@ -1680,6 +1686,107 @@ test "straight-edged operands do not trigger wasteful coarsening retries" {
     const res = try prepareWithCurveQualityMode(&m, host, quality, .best_effort);
     try testing.expectEqual(geom.diagnostic.Outcome.failed, res.outcome);
     try testing.expectEqual(@as(?Detail, .resource_limit), res.detail);
+    try testing.expectEqual(@as(usize, 1), poly.test_last_evaluate_attempts);
+
+    // Planar IfcAdvancedBrep cube with typed IFCFACEOUTERBOUND and straight
+    // polyline edges must also take 1 attempt under resource exhaustion.
+    {
+        var am = try Model.init(testing.allocator);
+        defer am.text.deinit();
+        try am.declare(1e-5);
+        const corners = [_]V{
+            .{ 0, 0, 0 }, .{ 2, 0, 0 }, .{ 2, 2, 0 }, .{ 0, 2, 0 },
+            .{ 0, 0, 2 }, .{ 2, 0, 2 }, .{ 2, 2, 2 }, .{ 0, 2, 2 },
+        };
+        var cp: [8]u32 = undefined;
+        var vp: [8]u32 = undefined;
+        for (corners, 0..) |c, i| {
+            cp[i] = try am.point(c);
+            vp[i] = try am.add("IFCVERTEXPOINT(#{d})", .{cp[i]});
+        }
+        const edge_ends = [_][2]usize{
+            .{ 0, 1 }, .{ 1, 2 }, .{ 2, 3 }, .{ 3, 0 },
+            .{ 4, 5 }, .{ 5, 6 }, .{ 6, 7 }, .{ 7, 4 },
+            .{ 0, 4 }, .{ 1, 5 }, .{ 2, 6 }, .{ 3, 7 },
+        };
+        var ec: [12]u32 = undefined;
+        for (edge_ends, 0..) |ee, i| {
+            const pl = try am.polyline(&.{ cp[ee[0]], cp[ee[1]] });
+            ec[i] = try am.add("IFCEDGECURVE(#{d},#{d},#{d},.T.)", .{ vp[ee[0]], vp[ee[1]], pl });
+        }
+        const face_defs = [_]struct {
+            origin: V,
+            normal: V,
+            ref: V,
+            edges: [4]struct { usize, bool },
+        }{
+            .{ .origin = .{ 0, 0, 0 }, .normal = .{ 0, 0, -1 }, .ref = .{ 1, 0, 0 }, .edges = .{ .{ 3, false }, .{ 2, false }, .{ 1, false }, .{ 0, false } } },
+            .{ .origin = .{ 0, 0, 2 }, .normal = .{ 0, 0, 1 }, .ref = .{ 1, 0, 0 }, .edges = .{ .{ 4, true }, .{ 5, true }, .{ 6, true }, .{ 7, true } } },
+            .{ .origin = .{ 0, 0, 0 }, .normal = .{ 0, -1, 0 }, .ref = .{ 1, 0, 0 }, .edges = .{ .{ 0, true }, .{ 9, true }, .{ 4, false }, .{ 8, false } } },
+            .{ .origin = .{ 2, 2, 0 }, .normal = .{ 0, 1, 0 }, .ref = .{ -1, 0, 0 }, .edges = .{ .{ 2, true }, .{ 11, true }, .{ 6, false }, .{ 10, false } } },
+            .{ .origin = .{ 0, 2, 0 }, .normal = .{ -1, 0, 0 }, .ref = .{ 0, -1, 0 }, .edges = .{ .{ 3, true }, .{ 8, true }, .{ 7, false }, .{ 11, false } } },
+            .{ .origin = .{ 2, 0, 0 }, .normal = .{ 1, 0, 0 }, .ref = .{ 0, 1, 0 }, .edges = .{ .{ 1, true }, .{ 10, true }, .{ 5, false }, .{ 9, false } } },
+        };
+        var face_ids: [6]u32 = undefined;
+        for (face_defs, 0..) |fd, fi| {
+            var oe: [4]u32 = undefined;
+            for (fd.edges, 0..) |e, ei| {
+                oe[ei] = try am.add("IFCORIENTEDEDGE(*,*,#{d},{s})", .{ ec[e[0]], if (e[1]) ".T." else ".F." });
+            }
+            const loop = try am.add("IFCEDGELOOP((#{d},#{d},#{d},#{d}))", .{ oe[0], oe[1], oe[2], oe[3] });
+            const bound = try am.add("IFCFACEOUTERBOUND(#{d},.T.)", .{loop});
+            const place = try am.placement(fd.origin, fd.normal, fd.ref);
+            const plane = try am.add("IFCPLANE(#{d})", .{place});
+            face_ids[fi] = try am.add("IFCADVANCEDFACE((#{d}),#{d},.T.)", .{ bound, plane });
+        }
+        const shell = try am.add("IFCCLOSEDSHELL((#{d},#{d},#{d},#{d},#{d},#{d}))", .{
+            face_ids[0], face_ids[1], face_ids[2], face_ids[3], face_ids[4], face_ids[5],
+        });
+        const brep = try am.add("IFCADVANCEDBREP(#{d})", .{shell});
+        // Verify the planar IfcAdvancedBrep cube itself is valid first.
+        const single_host = try am.wall(try am.boolean(.subtract, brep, try am.halfSpace(.{ 0, 0, 10 }, .{ 0, 0, 1 })), &.{});
+        const ok = try prepareWithCurveQualityMode(&am, single_host, quality, .strict);
+        try testing.expectApproxEqAbs(@as(f64, 8.0), ok.volume, 1e-4);
+
+        // Now repeat unions to exhaust work/memory budget: must take exactly 1 attempt.
+        var brep_solid = brep;
+        for (0..16) |_| brep_solid = try am.boolean(.join, brep_solid, brep_solid);
+        const fail_host = try am.wall(brep_solid, &.{});
+        const fail_res = try prepareWithCurveQualityMode(&am, fail_host, quality, .best_effort);
+        try testing.expectEqual(geom.diagnostic.Outcome.failed, fail_res.outcome);
+        try testing.expectEqual(@as(?Detail, .resource_limit), fail_res.detail);
+        try testing.expectEqual(@as(usize, 1), poly.test_last_evaluate_attempts);
+    }
+}
+
+test "shared composite-curve DAG quality classification stays O(V)" {
+    const poly = @import("poly_csg.zig");
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    try m.declare(1e-5);
+    const p0 = try m.add("IFCCARTESIANPOINT((0.,0.))", .{});
+    const p1 = try m.add("IFCCARTESIANPOINT((1.,0.))", .{});
+    var cur = try m.polyline(&.{ p0, p1 });
+    // 6 levels x 8-way sharing -> 299,593 tree visits without memoization, O(V) with memoization.
+    for (0..6) |_| {
+        var segs: [8]u32 = undefined;
+        for (&segs) |*s| s.* = try m.add("IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#{d})", .{cur});
+        cur = try m.add("IFCCOMPOSITECURVE((#{d},#{d},#{d},#{d},#{d},#{d},#{d},#{d}),.F.)", .{
+            segs[0], segs[1], segs[2], segs[3], segs[4], segs[5], segs[6], segs[7],
+        });
+    }
+    const profile = try m.add("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#{d})", .{cur});
+    const extrude = try m.add("IFCEXTRUDEDAREASOLID(#{d},#3,#1,2.)", .{profile});
+    const cut = try m.boolean(.subtract, extrude, try m.halfSpace(.{ 0, 0, 1 }, .{ 0, 0, 1 }));
+    const host = try m.wall(cut, &.{});
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 4096,
+    };
+    _ = try prepareWithCurveQualityMode(&m, host, quality, .best_effort);
+    try testing.expect(poly.test_last_quality_visits > 0);
+    try testing.expect(poly.test_last_quality_visits <= 100);
     try testing.expectEqual(@as(usize, 1), poly.test_last_evaluate_attempts);
 }
 
