@@ -209,14 +209,23 @@ pub const Components = struct {
     all_closed: bool,
     any_closed: bool,
     closed_local_bounds: Box = .{},
-    /// Non-empty only when the mesh mixes closed and open components.
-    /// Bit `ti` is 1 iff triangle `ti` belongs to a closed component.
+    /// Non-empty only when the mesh mixes closed and open components or drops
+    /// cancelled opposite-winding duplicate faces. Bit `ti` is 1 iff triangle
+    /// `ti` belongs to a surviving closed component.
     tri_closed_bits: []const u8 = &.{},
+    /// Non-empty only when exact opposite-winding duplicate triangles were
+    /// cancelled. Bit `ti` is 1 iff triangle `ti` was dropped by cancellation.
+    tri_cancelled_bits: []const u8 = &.{},
 
     pub inline fn triClosed(self: Components, ti: u32) bool {
-        if (self.all_closed) return true;
-        if (!self.any_closed) return false;
-        return (self.tri_closed_bits[ti >> 3] & (@as(u8, 1) << @intCast(ti & 7))) != 0;
+        if (self.tri_closed_bits.len != 0)
+            return (self.tri_closed_bits[ti >> 3] & (@as(u8, 1) << @intCast(ti & 7))) != 0;
+        return self.all_closed;
+    }
+
+    pub inline fn triCancelled(self: Components, ti: u32) bool {
+        if (self.tri_cancelled_bits.len == 0) return false;
+        return (self.tri_cancelled_bits[ti >> 3] & (@as(u8, 1) << @intCast(ti & 7))) != 0;
     }
 
     pub inline fn componentOf(self: Components, ti: u32) u32 {
@@ -300,18 +309,17 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
     defer scratch.free(tri_vids);
     const tri_valid = try scratch.alloc(bool, tri_count);
     defer scratch.free(tri_valid);
+    const tri_cancelled = try scratch.alloc(bool, tri_count);
+    defer scratch.free(tri_cancelled);
+    @memset(tri_cancelled, false);
+    const cancelled_fwd = try scratch.alloc(bool, tri_count);
+    defer scratch.free(cancelled_fwd);
+    @memset(cancelled_fwd, false);
     const tri_parent = try scratch.alloc(u32, tri_count);
     defer scratch.free(tri_parent);
-    for (0..tri_count) |ti| tri_parent[ti] = @intCast(ti);
 
-    // Group triangles into shells by shared undirected EDGES (not vertices),
-    // so an open triangle touching a closed shell at a single corner vertex
-    // cannot merge with or invalidate the closed shell.
-    const EdgeInfo = struct { first_tri: u32, count: u32 };
-    var edge_map: std.AutoHashMapUnmanaged(u64, EdgeInfo) = .{};
-    defer edge_map.deinit(scratch);
-
-    var valid_total: usize = 0;
+    // Pass 1: deduplicate vertex positions by PosKey and mark non-degenerate triangles.
+    var non_degen_total: usize = 0;
     for (0..tri_count) |ti| {
         if (ti % 64 == 0) try c.tick();
         var ids: [3]u32 = undefined;
@@ -329,49 +337,230 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
         tri_vids[ti] = ids;
         const valid = ids[0] != ids[1] and ids[1] != ids[2] and ids[2] != ids[0];
         tri_valid[ti] = valid;
-        if (!valid) continue;
-        valid_total += 1;
-        inline for (0..3) |e| {
-            const u = ids[e];
-            const v = ids[(e + 1) % 3];
-            const lo = if (u < v) u else v;
-            const hi = if (u < v) v else u;
-            const key = (@as(u64, lo) << 32) | hi;
-            const egop = try edge_map.getOrPut(scratch, key);
-            if (!egop.found_existing) {
-                egop.value_ptr.* = .{ .first_tri = @intCast(ti), .count = 1 };
+        if (valid) non_degen_total += 1;
+    }
+    if (non_degen_total == 0) return .{ .items = &.{}, .unique_verts = &.{}, .all_closed = false, .any_closed = false };
+
+    // Pass 2: cancel exact opposite-winding duplicate triangle pairs on the
+    // same 3 PosKey vertices (zero-volume 2-chain cancellation: T + (-T) = 0).
+    // Same-winding duplicate triangles never cancel.
+    const none_tri = std.math.maxInt(u32);
+    const FacePairStack = struct { fwd_head: u32 = none_tri, rev_head: u32 = none_tri };
+    var face_stacks: std.AutoHashMapUnmanaged([3]u32, FacePairStack) = .{};
+    defer face_stacks.deinit(scratch);
+    const next_same = try scratch.alloc(u32, tri_count);
+    defer scratch.free(next_same);
+    @memset(next_same, none_tri);
+    var cancelled_pairs: usize = 0;
+    for (0..tri_count) |ti| {
+        if (ti % 64 == 0) try c.tick();
+        if (!tri_valid[ti]) continue;
+        var fkey = tri_vids[ti];
+        var odd = false;
+        if (fkey[0] > fkey[1]) {
+            std.mem.swap(u32, &fkey[0], &fkey[1]);
+            odd = !odd;
+        }
+        if (fkey[1] > fkey[2]) {
+            std.mem.swap(u32, &fkey[1], &fkey[2]);
+            odd = !odd;
+        }
+        if (fkey[0] > fkey[1]) {
+            std.mem.swap(u32, &fkey[0], &fkey[1]);
+            odd = !odd;
+        }
+        const fgop = try face_stacks.getOrPut(scratch, fkey);
+        if (!fgop.found_existing) fgop.value_ptr.* = .{};
+        const ti_u32: u32 = @intCast(ti);
+        if (!odd) {
+            if (fgop.value_ptr.rev_head != none_tri) {
+                const partner = fgop.value_ptr.rev_head;
+                fgop.value_ptr.rev_head = next_same[partner];
+                tri_cancelled[ti] = true;
+                tri_cancelled[partner] = true;
+                cancelled_fwd[ti] = true;
+                cancelled_pairs += 1;
             } else {
-                egop.value_ptr.count += 1;
-                const r0 = findRoot(tri_parent, egop.value_ptr.first_tri);
-                const r1 = findRoot(tri_parent, @intCast(ti));
-                if (r0 != r1) tri_parent[r1] = r0;
+                next_same[ti] = fgop.value_ptr.fwd_head;
+                fgop.value_ptr.fwd_head = ti_u32;
+            }
+        } else {
+            if (fgop.value_ptr.fwd_head != none_tri) {
+                const partner = fgop.value_ptr.fwd_head;
+                fgop.value_ptr.fwd_head = next_same[partner];
+                tri_cancelled[ti] = true;
+                tri_cancelled[partner] = true;
+                cancelled_fwd[partner] = true;
+                cancelled_pairs += 1;
+            } else {
+                next_same[ti] = fgop.value_ptr.rev_head;
+                fgop.value_ptr.rev_head = ti_u32;
             }
         }
     }
-    if (valid_total == 0) return .{ .items = &.{}, .unique_verts = &.{}, .all_closed = false, .any_closed = false };
 
+    var force_open = false;
+    if (cancelled_pairs * 2 == non_degen_total) {
+        // Pure double-sided surface (every triangle had an opposite-winding twin):
+        // encloses zero volume so it must stay open, keeping one representative per pair.
+        force_open = true;
+        for (0..tri_count) |ti| {
+            if (cancelled_fwd[ti]) tri_cancelled[ti] = false;
+        }
+    }
+
+    // Group active triangles into shells by shared undirected EDGES (not vertices),
+    // so an open triangle touching a closed shell at a single corner vertex
+    // cannot merge with or invalidate the closed shell.
+    const EdgeInfo = struct { first_tri: u32, count: u32 };
+    var edge_map: std.AutoHashMapUnmanaged(u64, EdgeInfo) = .{};
+    defer edge_map.deinit(scratch);
     const root_to_comp = try scratch.alloc(u32, tri_count);
     defer scratch.free(root_to_comp);
-    @memset(root_to_comp, std.math.maxInt(u32));
     const tri_comp_scratch = try scratch.alloc(u32, tri_count);
     defer scratch.free(tri_comp_scratch);
-    @memset(tri_comp_scratch, std.math.maxInt(u32));
+    var seen_faces: std.AutoHashMapUnmanaged([3]u32, void) = .{};
+    defer seen_faces.deinit(scratch);
+
     var comp_count: u32 = 0;
-    for (0..tri_count) |ti| {
-        if (!tri_valid[ti]) continue;
-        const root = findRoot(tri_parent, @intCast(ti));
-        if (root_to_comp[root] == std.math.maxInt(u32)) {
-            root_to_comp[root] = comp_count;
-            comp_count += 1;
+    var tri_counts: []u32 = &.{};
+    defer if (tri_counts.len != 0) scratch.free(tri_counts);
+    var comp_bounds: []Box = &.{};
+    defer if (comp_bounds.len != 0) scratch.free(comp_bounds);
+    var comp_closed: []bool = &.{};
+    defer if (comp_closed.len != 0) scratch.free(comp_closed);
+    var all_closed = false;
+    var any_closed = false;
+    var closed_count: u32 = 0;
+
+    while (true) {
+        for (0..tri_count) |ti| tri_parent[ti] = @intCast(ti);
+        edge_map.clearRetainingCapacity();
+        for (0..tri_count) |ti| {
+            if (ti % 64 == 0) try c.tick();
+            if (!tri_valid[ti] or tri_cancelled[ti]) continue;
+            const ids = tri_vids[ti];
+            inline for (0..3) |e| {
+                const u = ids[e];
+                const v = ids[(e + 1) % 3];
+                const lo = if (u < v) u else v;
+                const hi = if (u < v) v else u;
+                const key = (@as(u64, lo) << 32) | hi;
+                const egop = try edge_map.getOrPut(scratch, key);
+                if (!egop.found_existing) {
+                    egop.value_ptr.* = .{ .first_tri = @intCast(ti), .count = 1 };
+                } else {
+                    egop.value_ptr.count += 1;
+                    const r0 = findRoot(tri_parent, egop.value_ptr.first_tri);
+                    const r1 = findRoot(tri_parent, @intCast(ti));
+                    if (r0 != r1) tri_parent[r1] = r0;
+                }
+            }
         }
-        tri_comp_scratch[ti] = root_to_comp[root];
+
+        @memset(root_to_comp, std.math.maxInt(u32));
+        @memset(tri_comp_scratch, std.math.maxInt(u32));
+        comp_count = 0;
+        for (0..tri_count) |ti| {
+            if (!tri_valid[ti] or tri_cancelled[ti]) continue;
+            const root = findRoot(tri_parent, @intCast(ti));
+            if (root_to_comp[root] == std.math.maxInt(u32)) {
+                root_to_comp[root] = comp_count;
+                comp_count += 1;
+            }
+            tri_comp_scratch[ti] = root_to_comp[root];
+        }
+
+        if (tri_counts.len != 0) scratch.free(tri_counts);
+        tri_counts = try scratch.alloc(u32, comp_count);
+        @memset(tri_counts, 0);
+        if (comp_bounds.len != 0) scratch.free(comp_bounds);
+        comp_bounds = try scratch.alloc(Box, comp_count);
+        @memset(comp_bounds, Box{});
+        for (0..tri_count) |ti| {
+            if (!tri_valid[ti] or tri_cancelled[ti]) continue;
+            const cid = tri_comp_scratch[ti];
+            tri_counts[cid] += 1;
+            for (tri_vids[ti]) |vid| {
+                comp_bounds[cid] = comp_bounds[cid].join(Box.point(verts.items[vid]));
+            }
+        }
+
+        // Classify each edge-connected shell's volumetric closure: requires >= 4
+        // non-degenerate faces, even undirected edge incidence, no remaining
+        // duplicate geometric triangles, and nonzero signed volume.
+        const comp_has_odd = try scratch.alloc(bool, comp_count);
+        defer scratch.free(comp_has_odd);
+        @memset(comp_has_odd, false);
+        var edge_it = edge_map.valueIterator();
+        while (edge_it.next()) |info| {
+            if (info.count % 2 != 0) comp_has_odd[tri_comp_scratch[info.first_tri]] = true;
+        }
+        const has_dup_face = try scratch.alloc(bool, comp_count);
+        defer scratch.free(has_dup_face);
+        @memset(has_dup_face, false);
+        const signed_vol6 = try scratch.alloc(f64, comp_count);
+        defer scratch.free(signed_vol6);
+        @memset(signed_vol6, 0);
+        seen_faces.clearRetainingCapacity();
+        for (0..tri_count) |ti| {
+            if (ti % 64 == 0) try c.tick();
+            if (!tri_valid[ti] or tri_cancelled[ti]) continue;
+            const ids = tri_vids[ti];
+            const cid = tri_comp_scratch[ti];
+            var fkey = ids;
+            if (fkey[0] > fkey[1]) std.mem.swap(u32, &fkey[0], &fkey[1]);
+            if (fkey[1] > fkey[2]) std.mem.swap(u32, &fkey[1], &fkey[2]);
+            if (fkey[0] > fkey[1]) std.mem.swap(u32, &fkey[0], &fkey[1]);
+            const fgop = try seen_faces.getOrPut(scratch, fkey);
+            if (fgop.found_existing) has_dup_face[cid] = true;
+            const origin = comp_bounds[cid].lo;
+            const p0 = verts.items[ids[0]] - origin;
+            const p1 = verts.items[ids[1]] - origin;
+            const p2 = verts.items[ids[2]] - origin;
+            signed_vol6[cid] += dot(p0, cross(p1, p2));
+        }
+
+        if (comp_closed.len != 0) scratch.free(comp_closed);
+        comp_closed = try scratch.alloc(bool, comp_count);
+        all_closed = comp_count > 0;
+        any_closed = false;
+        closed_count = 0;
+        for (0..comp_count) |cid| {
+            const size = comp_bounds[cid].hi - comp_bounds[cid].lo;
+            const scale_len = @max(size[0], @max(size[1], size[2]));
+            const vol_eps = @max(1e-18, 1e-12 * scale_len * scale_len * scale_len);
+            const closed = !force_open and tri_counts[cid] >= 4 and !comp_has_odd[cid] and !has_dup_face[cid] and @abs(signed_vol6[cid]) > vol_eps;
+            comp_closed[cid] = closed;
+            if (closed) {
+                any_closed = true;
+                closed_count += 1;
+            } else {
+                all_closed = false;
+            }
+        }
+        // If no closed shell survived (e.g. an open surface with some double-sided
+        // faces), restore one representative per cancelled pair into the open mesh.
+        if (!force_open and !any_closed and cancelled_pairs > 0) {
+            force_open = true;
+            for (0..tri_count) |ti| {
+                if (cancelled_fwd[ti]) tri_cancelled[ti] = false;
+            }
+            continue;
+        }
+        break;
+    }
+
+    var any_dropped_cancelled = false;
+    for (0..tri_count) |ti| {
+        if (tri_cancelled[ti]) {
+            tri_valid[ti] = false;
+            any_dropped_cancelled = true;
+        }
     }
 
     // Deduplicate vertices per shell component (a vertex pinched between two
     // edge-disjoint shells appears once in each shell's unique_verts slice).
-    const tri_counts = try scratch.alloc(u32, comp_count);
-    defer scratch.free(tri_counts);
-    @memset(tri_counts, 0);
     const vert_counts = try scratch.alloc(u32, comp_count);
     defer scratch.free(vert_counts);
     @memset(vert_counts, 0);
@@ -381,7 +570,6 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
     for (0..tri_count) |ti| {
         if (!tri_valid[ti]) continue;
         const cid = tri_comp_scratch[ti];
-        tri_counts[cid] += 1;
         for (tri_vids[ti]) |vid| {
             const key = (@as(u64, cid) << 32) | vid;
             const gop = try seen_cv.getOrPut(scratch, key);
@@ -399,8 +587,17 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
     const cursors = try scratch.alloc(u32, comp_count);
     defer scratch.free(cursors);
     var offset: u32 = 0;
+    var open_tri_total: u32 = 0;
+    var closed_local_bounds = Box{};
     for (0..comp_count) |cid| {
-        items[cid] = .{ .bounds = .{}, .sample = @splat(0), .first_vert = offset, .vert_count = vert_counts[cid], .first_tri = 0, .tri_count = tri_counts[cid], .closed = false };
+        const closed = comp_closed[cid];
+        const first_tri = if (closed) 0 else open_tri_total;
+        if (closed) {
+            closed_local_bounds = closed_local_bounds.join(comp_bounds[cid]);
+        } else {
+            open_tri_total += tri_counts[cid];
+        }
+        items[cid] = .{ .bounds = comp_bounds[cid], .sample = @splat(0), .first_vert = offset, .vert_count = vert_counts[cid], .first_tri = first_tri, .tri_count = tri_counts[cid], .closed = closed };
         cursors[cid] = offset;
         offset += vert_counts[cid];
     }
@@ -412,7 +609,6 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
         const pos = cursors[cid];
         unique_verts[pos] = v;
         cursors[cid] = pos + 1;
-        items[cid].bounds = items[cid].bounds.join(Box.point(v));
     }
     for (items) |*item| {
         const center = item.bounds.center();
@@ -428,64 +624,6 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
             }
         }
         item.sample = best;
-    }
-
-    // Classify each edge-connected shell's volumetric closure: requires >= 4
-    // non-degenerate faces, even undirected edge incidence, no duplicate
-    // geometric triangles (rejecting double-sided sheets), and nonzero volume.
-    const comp_has_odd = try scratch.alloc(bool, comp_count);
-    defer scratch.free(comp_has_odd);
-    @memset(comp_has_odd, false);
-    var edge_it = edge_map.valueIterator();
-    while (edge_it.next()) |info| {
-        if (info.count % 2 != 0) comp_has_odd[tri_comp_scratch[info.first_tri]] = true;
-    }
-    const has_dup_face = try scratch.alloc(bool, comp_count);
-    defer scratch.free(has_dup_face);
-    @memset(has_dup_face, false);
-    const signed_vol6 = try scratch.alloc(f64, comp_count);
-    defer scratch.free(signed_vol6);
-    @memset(signed_vol6, 0);
-    var seen_faces: std.AutoHashMapUnmanaged([3]u32, void) = .{};
-    defer seen_faces.deinit(scratch);
-    for (0..tri_count) |ti| {
-        if (ti % 64 == 0) try c.tick();
-        if (!tri_valid[ti]) continue;
-        const ids = tri_vids[ti];
-        const cid = tri_comp_scratch[ti];
-        var fkey = ids;
-        if (fkey[0] > fkey[1]) std.mem.swap(u32, &fkey[0], &fkey[1]);
-        if (fkey[1] > fkey[2]) std.mem.swap(u32, &fkey[1], &fkey[2]);
-        if (fkey[0] > fkey[1]) std.mem.swap(u32, &fkey[0], &fkey[1]);
-        const fgop = try seen_faces.getOrPut(scratch, fkey);
-        if (fgop.found_existing) has_dup_face[cid] = true;
-        const origin = items[cid].bounds.lo;
-        const p0 = verts.items[ids[0]] - origin;
-        const p1 = verts.items[ids[1]] - origin;
-        const p2 = verts.items[ids[2]] - origin;
-        signed_vol6[cid] += dot(p0, cross(p1, p2));
-    }
-
-    var all_closed = comp_count > 0;
-    var any_closed = false;
-    var closed_count: u32 = 0;
-    var open_tri_total: u32 = 0;
-    var closed_local_bounds = Box{};
-    for (items, 0..) |*item, cid| {
-        const size = item.bounds.hi - item.bounds.lo;
-        const scale_len = @max(size[0], @max(size[1], size[2]));
-        const vol_eps = @max(1e-18, 1e-12 * scale_len * scale_len * scale_len);
-        const closed = tri_counts[cid] >= 4 and !comp_has_odd[cid] and !has_dup_face[cid] and @abs(signed_vol6[cid]) > vol_eps;
-        item.closed = closed;
-        if (closed) {
-            any_closed = true;
-            closed_count += 1;
-            closed_local_bounds = closed_local_bounds.join(item.bounds);
-        } else {
-            all_closed = false;
-            item.first_tri = open_tri_total;
-            open_tri_total += tri_counts[cid];
-        }
     }
     var open_tris: []u32 = &.{};
     errdefer if (open_tris.len != 0) cache_alloc.free(open_tris);
@@ -509,13 +647,24 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
     }
     var tri_closed_bits: []u8 = &.{};
     errdefer if (tri_closed_bits.len != 0) cache_alloc.free(tri_closed_bits);
-    if (any_closed and !all_closed) {
+    if (any_closed and (!all_closed or any_dropped_cancelled)) {
         tri_closed_bits = try cache_alloc.alloc(u8, (tri_count + 7) / 8);
         @memset(tri_closed_bits, 0);
         for (0..tri_count) |ti| {
             if (!tri_valid[ti]) continue;
             if (items[tri_comp_scratch[ti]].closed) {
                 tri_closed_bits[ti >> 3] |= @as(u8, 1) << @intCast(ti & 7);
+            }
+        }
+    }
+    var tri_cancelled_bits: []u8 = &.{};
+    errdefer if (tri_cancelled_bits.len != 0) cache_alloc.free(tri_cancelled_bits);
+    if (any_dropped_cancelled) {
+        tri_cancelled_bits = try cache_alloc.alloc(u8, (tri_count + 7) / 8);
+        @memset(tri_cancelled_bits, 0);
+        for (0..tri_count) |ti| {
+            if (tri_cancelled[ti]) {
+                tri_cancelled_bits[ti >> 3] |= @as(u8, 1) << @intCast(ti & 7);
             }
         }
     }
@@ -709,6 +858,7 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
         .any_closed = any_closed,
         .closed_local_bounds = closed_local_bounds,
         .tri_closed_bits = tri_closed_bits,
+        .tri_cancelled_bits = tri_cancelled_bits,
     };
 }
 fn shapeRayDirs(m: t.Transform, basis: [3]V) [3]V {
@@ -800,6 +950,10 @@ pub const Shape = struct {
     inline fn triClosed(s: Shape, ti: u32) bool {
         const cp = s.comps orelse return true;
         return cp.triClosed(ti);
+    }
+    inline fn triCancelled(s: Shape, ti: u32) bool {
+        const cp = s.comps orelse return false;
+        return cp.triCancelled(ti);
     }
     inline fn pointAllowed(s: Shape, allowed_odd: bool, tri_idx: u32) bool {
         const stamps = s.allowed_stamps orelse return true;
@@ -1444,6 +1598,72 @@ noinline fn boxOverlapDepth(local: Box, m_a: t.Transform, other_local: Box, rela
 noinline fn overlapDepth(a: Shape, b: Shape, relative: ?t.Transform) f64 {
     return boxOverlapDepth(a.mesh.bounds, a.m, b.mesh.bounds, relative);
 }
+/// Conservative upward f64 rounding slack for open-component box depth bounds.
+inline fn openCapSlack(a: Box, b: Box) f64 {
+    const mag = @max(
+        @max(@reduce(.Max, @abs(a.lo)), @reduce(.Max, @abs(a.hi))),
+        @max(@max(@reduce(.Max, @abs(b.lo)), @reduce(.Max, @abs(b.hi))), 1.0),
+    );
+    return @max(1e-12, mag * 1e-12);
+}
+/// Sound upper bound on `sup_{p in comp ∩ other} dist(p, boundary(other))`
+/// from the 1D slab projections of `comp_in_frame` and `other_in_frame` along
+/// `frame_m`'s three slab normals. Uses `min(c.hi - o.lo, o.hi - c.lo, 0.5*(o.hi - o.lo))`
+/// per axis so touching pairs cap tightly at their micro-overlap while zero-thickness
+/// sheets and deeply contained components preserve their full interior depth.
+noinline fn openBoxDepthBoundInFrame(comp_in_frame: Box, other_in_frame: Box, frame_m: t.Transform) f64 {
+    const volume = @abs(frame_m.determinant());
+    if (volume <= 1e-12) return t.inf;
+    const cols = frame_m.cols;
+    const c_lo: [3]f64 = comp_in_frame.lo;
+    const c_hi: [3]f64 = comp_in_frame.hi;
+    const o_lo: [3]f64 = other_in_frame.lo;
+    const o_hi: [3]f64 = other_in_frame.hi;
+    var upper = t.inf;
+    inline for (0..3) |i| {
+        const local_bound = @min(c_hi[i] - o_lo[i], @min(o_hi[i] - c_lo[i], 0.5 * (o_hi[i] - o_lo[i])));
+        const n = cross(cols[(i + 1) % 3], cols[(i + 2) % 3]);
+        const n_len = @sqrt(dot(n, n));
+        if (n_len > 0) {
+            upper = @min(upper, local_bound * (volume / n_len));
+        }
+    }
+    return upper;
+}
+/// Tightest sound upper bound on `sup_{p in comp ∩ other} dist(p, boundary(other))`
+/// across world axes, `other`'s local axes, `comp`'s local axes, and (when a
+/// rotated PCA `ray_tree` is active on `other`) `other`'s PCA frame.
+noinline fn openBoxDepthBound(
+    comp_local: Box,
+    s_m: t.Transform,
+    comp_world: Box,
+    other_local: Box,
+    other: Shape,
+    other_world: Box,
+    s_from_other: ?t.Transform,
+    other_from_s: ?t.Transform,
+) f64 {
+    const c_lo: [3]f64 = comp_world.lo;
+    const c_hi: [3]f64 = comp_world.hi;
+    const o_lo: [3]f64 = other_world.lo;
+    const o_hi: [3]f64 = other_world.hi;
+    var upper = t.inf;
+    inline for (0..3) |i| {
+        upper = @min(upper, @min(c_hi[i] - o_lo[i], @min(o_hi[i] - c_lo[i], 0.5 * (o_hi[i] - o_lo[i]))));
+    }
+    if (other_from_s) |m| {
+        upper = @min(upper, openBoxDepthBoundInFrame(m.bounds(comp_local), other_local, other.m));
+    }
+    if (s_from_other) |m| {
+        upper = @min(upper, openBoxDepthBoundInFrame(comp_local, m.bounds(other_local), s_m));
+    }
+    if (other.tree_m) |tm| {
+        if (tm.relative(s_m)) |rel| {
+            upper = @min(upper, openBoxDepthBoundInFrame(rel.bounds(comp_local), other.local(0), tm));
+        }
+    }
+    return upper;
+}
 pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *t.Control) !Hit {
     if (a_in.mesh.indices.len < 3 or b_in.mesh.indices.len < 3) return .{};
     var a = a_in;
@@ -1482,16 +1702,20 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
         b.ray_dirs_ready = true;
         if (a_comps.any_closed or b_comps.any_closed) {
             if (!a_comps.all_closed or !b_comps.all_closed) {
-                var max_closed: f64 = 0;
+                var max_open: f64 = 0;
                 if (a_comps.any_closed) {
                     const acb = a.m.bounds(a_comps.closed_local_bounds);
-                    max_closed = @max(max_closed, @reduce(.Min, acb.hi - acb.lo));
+                    const bnd = openBoxDepthBound(b.mesh.bounds, b.m, bb, a_comps.closed_local_bounds, a, acb, b_from_a, a_from_b);
+                    const slack = openCapSlack(bb, acb);
+                    if (bnd + slack > eps) max_open = @max(max_open, bnd + slack);
                 }
                 if (b_comps.any_closed) {
                     const bcb = b.m.bounds(b_comps.closed_local_bounds);
-                    max_closed = @max(max_closed, @reduce(.Min, bcb.hi - bcb.lo));
+                    const bnd = openBoxDepthBound(a.mesh.bounds, a.m, ab, b_comps.closed_local_bounds, b, bcb, a_from_b, b_from_a);
+                    const slack = openCapSlack(ab, bcb);
+                    if (bnd + slack > eps) max_open = @max(max_open, bnd + slack);
                 }
-                extent = @max(closed_extent, max_closed);
+                extent = @max(closed_extent, max_open);
             }
             hard = extent > eps and extent >= c.req.hard_tolerance_m;
         }
@@ -1556,6 +1780,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                 if (lb > 0 and lb >= hit.closest.sq) continue;
                 if (c.req.flags & 2 != 0 and hit.closest.sq > 0) distance(ta, tb, &hit.closest);
                 if (!hard or lb > 0) continue;
+                if (a.triCancelled(pa_idx) or b.triCancelled(pb_idx)) continue;
                 const tb_closed = b.triClosed(pb_idx);
                 if (!ta_closed and !tb_closed) continue;
                 const seg = chord(ta, tb, true) orelse continue;
@@ -1768,23 +1993,27 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                 }
 
                 const cb = s.m.bounds(comp.bounds);
-                if (ob.distance(cb) > 0) continue;
+                const ob_cap = other.m.bounds(other_local);
+                if (ob_cap.distance(cb) > 0) continue;
 
                 if (!comp.closed) {
                     // Open components have no volumetric thickness of their own.
-                    // Maximize interior surface distance via exact Jensen 2D LP
-                    // cutting planes + longest-edge branch-and-bound so depth is
-                    // tessellation-independent and exact on peaks and ridges.
-                    const max_depth = try maxOpenComponentDepth(alloc, s, s_comps, comp, other, ob, 0.5 * other_min_dim, &hit.box, c);
+                    // Bound interior surface distance tightly across world and
+                    // local slab axes before entering exact branch-and-bound.
+                    const open_cap = openBoxDepthBound(comp.bounds, s.m, cb, other_local, other, ob_cap, s_from_other, other_from_s);
+                    const cap_slack = openCapSlack(cb, ob_cap);
+                    if (open_cap + cap_slack <= eps) continue;
+                    if (c.req.hard_tolerance_m > 0 and open_cap + cap_slack < c.req.hard_tolerance_m) continue;
+                    const eff_cap = @min(0.5 * other_min_dim, open_cap + cap_slack);
+                    const max_depth = try maxOpenComponentDepth(alloc, s, s_comps, comp, other, ob_cap, eff_cap, &hit.box, c);
                     if (max_depth > eps) {
                         if (!comp_crossed) inside_uncrossed_comps += 1;
-                        hit.depth = @max(hit.depth, @min(max_depth, 0.5 * other_min_dim));
+                        hit.depth = @max(hit.depth, @min(max_depth, eff_cap));
                     }
                     continue;
                 }
 
                 if (comp_crossed) {
-                    const ob_cap = other.m.bounds(other_local);
                     const comp_overlap = Box{ .lo = @max(cb.lo, ob_cap.lo), .hi = @min(cb.hi, ob_cap.hi) };
                     const cap_depth = @min(
                         @reduce(.Min, comp_overlap.hi - comp_overlap.lo),
@@ -4011,8 +4240,17 @@ noinline fn maxOpenComponentDepth(
         fn run(a: std.mem.Allocator, q: *std.PriorityQueue(SubTri, void, SubTri.order), tr: Tri, root_tr: Tri, oth: Shape, box_ob: Box, cap_val: f64, h_tol: f64, best_ptr: *f64, hbox: *Box, ctrl: *t.Control, split_budget: u8) !void {
             try ctrl.tick();
             const tb = Box.triangle(tr);
+            var tri_cap = cap_val;
             inline for (0..3) |ax| {
-                if (tb.hi[ax] <= box_ob.lo[ax] + eps or tb.lo[ax] >= box_ob.hi[ax] - eps) return;
+                const ax_bound = @min(tb.hi[ax] - box_ob.lo[ax], box_ob.hi[ax] - tb.lo[ax]);
+                if (ax_bound <= eps) return;
+                tri_cap = @min(tri_cap, ax_bound);
+            }
+            if (h_tol > 0 and tri_cap + exactBand(tb.center(), h_tol) < h_tol) return;
+            if (best_ptr.* > 0) {
+                const tri_tol_u = h_tol > 0 and best_ptr.* < h_tol and tri_cap >= h_tol;
+                const tri_mg = if (tri_tol_u) @max(1e-14, h_tol * 1e-12) else @max(1e-6, best_ptr.* * 1e-5);
+                if (tri_cap <= best_ptr.* + tri_mg) return;
             }
             const t0: [3]f64 = tr[0];
             const t1: [3]f64 = tr[1];
@@ -4032,7 +4270,7 @@ noinline fn maxOpenComponentDepth(
             const min_radius = if (h_tol > 0 and best_ptr.* < h_tol) @max(1e-15, h_tol * 1e-13) else eps;
             if (radius <= min_radius) return;
 
-            var upper: f64 = radius;
+            var upper: f64 = @min(radius, tri_cap);
             if (box_ob.contains(Box.point(center))) {
                 const pr = try ray(oth, center, ctrl);
                 if (pr.inside and !pr.grazed) {
@@ -4070,7 +4308,7 @@ noinline fn maxOpenComponentDepth(
                             best_ptr.* = @max(best_ptr.*, cdist);
                             hbox.* = hbox.join(Box.point(center));
                         }
-                        upper = sd.dist + radius;
+                        upper = @min(sd.dist + radius, tri_cap);
                         if (sd.face) |face| {
                             // Fast 0-BVH single-face convex upper bound first.
                             var single_max_sq: f64 = 0;
@@ -4252,14 +4490,14 @@ noinline fn maxOpenComponentDepth(
                                 try samplePoint(cuts[0], null, root_tr, oth, box_ob, best_ptr, hbox, ctrl);
                                 try samplePoint(cuts[1], null, root_tr, oth, box_ob, best_ptr, hbox, ctrl);
                                 for (kids[0..n_kids]) |kid| {
-                                    try run(a, q, kid, root_tr, oth, box_ob, cap_val, h_tol, best_ptr, hbox, ctrl, split_budget - 1);
+                                    try run(a, q, kid, root_tr, oth, box_ob, tri_cap, h_tol, best_ptr, hbox, ctrl, split_budget - 1);
                                 }
                                 return;
                             }
                         }
                     }
                     const sd = try surfaceDistanceWithFace(oth, center, ctrl);
-                    upper = radius - sd.dist;
+                    upper = @min(radius - sd.dist, tri_cap);
                     if (sd.face) |face| {
                         var face_max_sq: f64 = 0;
                         inline for (0..3) |k| {
@@ -4271,8 +4509,10 @@ noinline fn maxOpenComponentDepth(
                 }
             } else {
                 const d_box = @sqrt(box_ob.distance(Box.point(center)));
-                upper = radius - d_box;
-                if (upper > best_ptr.*) {
+                upper = @min(radius - d_box, tri_cap);
+                const tol_out = h_tol > 0 and best_ptr.* < h_tol and upper >= h_tol;
+                const mg_out = if (tol_out) @max(1e-14, h_tol * 1e-12) else @max(1e-6, best_ptr.* * 1e-5);
+                if (upper > best_ptr.* + (if (best_ptr.* > 0) mg_out else 0.0)) {
                     const hit_face = (try findInteriorBoundaryHit(oth, tr, ctrl)) orelse return;
                     if (split_budget > 0) {
                         const n_f = normal(hit_face);
@@ -4284,7 +4524,7 @@ noinline fn maxOpenComponentDepth(
                                 try samplePoint(cuts[0], null, root_tr, oth, box_ob, best_ptr, hbox, ctrl);
                                 try samplePoint(cuts[1], null, root_tr, oth, box_ob, best_ptr, hbox, ctrl);
                                 for (kids[0..n_kids]) |kid| {
-                                    try run(a, q, kid, root_tr, oth, box_ob, cap_val, h_tol, best_ptr, hbox, ctrl, split_budget - 1);
+                                    try run(a, q, kid, root_tr, oth, box_ob, tri_cap, h_tol, best_ptr, hbox, ctrl, split_budget - 1);
                                 }
                                 return;
                             }
@@ -4292,7 +4532,7 @@ noinline fn maxOpenComponentDepth(
                     }
                 }
             }
-            upper = @min(upper, cap_val);
+            upper = @min(upper, tri_cap);
             const tol_unresolved = h_tol > 0 and best_ptr.* < h_tol and upper >= h_tol;
             const min_gain = if (tol_unresolved) @max(1e-14, h_tol * 1e-12) else @max(1e-6, best_ptr.* * 1e-5);
             if (upper > best_ptr.* + min_gain) {
@@ -4305,21 +4545,24 @@ noinline fn maxOpenComponentDepth(
         try c.tick();
         const tr = s.tri(ti);
         const tb = Box.triangle(tr);
-        var strict_overlap = true;
+        var tri_cap = cap;
         inline for (0..3) |ax| {
-            if (tb.hi[ax] <= ob.lo[ax] + eps or tb.lo[ax] >= ob.hi[ax] - eps) {
-                strict_overlap = false;
+            const ax_bound = @min(tb.hi[ax] - ob.lo[ax], ob.hi[ax] - tb.lo[ax]);
+            if (ax_bound <= eps) {
+                tri_cap = 0;
                 break;
             }
+            tri_cap = @min(tri_cap, ax_bound);
         }
-        if (!strict_overlap) continue;
+        if (tri_cap <= eps) continue;
+        if (hard_tol > 0 and tri_cap + exactBand(tb.center(), hard_tol) < hard_tol) continue;
         // Strip coplanar closed boundary faces topologically so even finely
         // subdivided flush sheets vanish at depth 0 while interior portions stay intact.
         seed_tris.clearRetainingCapacity();
         try pruneOrSplitCoplanar(alloc, other, tr, &seed_tris, c, 0);
         for (seed_tris.items) |sub| {
             try samplePoint(closestPoint(ob_center, sub), null, tr, other, ob, &best, hit_box, c);
-            try EvalPush.run(alloc, &pq, sub, tr, other, ob, cap, hard_tol, &best, hit_box, c, 6);
+            try EvalPush.run(alloc, &pq, sub, tr, other, ob, tri_cap, hard_tol, &best, hit_box, c, 6);
         }
     }
 
