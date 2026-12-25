@@ -419,3 +419,319 @@ test "removing a hole before its door cleans up orphaned ancestor placements (#2
         _ = try props.record(&o, shared_base, 3);
     }
 }
+
+test "purgeUnreferenced reclaims orphaned IfcStyledItem and protects live, shared, and boolean-operand styles (#168)" {
+    const doc = fixture.document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCLOCALPLACEMENT($,#2);",
+        "#4=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,0.00001,#2,$);",
+        // Live mesh (#11) with shared style (#22)
+        "#10=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.)));",
+        "#11=IFCTRIANGULATEDFACESET(#10,$,.T.,((1,3,2),(1,2,4),(1,4,3),(2,3,4)),$);",
+        "#12=IFCSHAPEREPRESENTATION(#4,'Body','Tessellation',(#11));",
+        "#13=IFCPRODUCTDEFINITIONSHAPE($,$,(#12));",
+        "#14=IFCFURNITURE('0000000000000000000014',$,'LiveDesk',$,$,#3,#13,$,$);",
+        "#20=IFCCOLOURRGB($,0.6,0.5,0.4);",
+        "#21=IFCSURFACESTYLERENDERING(#20,0.,$,$,$,$,$,$,.NOTDEFINED.);",
+        "#22=IFCSURFACESTYLE('Shared',.BOTH.,(#21));",
+        "#23=IFCSTYLEDITEM(#11,(#22),$);",
+        // Orphaned mesh (#31) with unique style (#35) AND shared style (#22)
+        "#30=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,2.)));",
+        "#31=IFCTRIANGULATEDFACESET(#30,$,.T.,((1,3,2),(1,2,4),(1,4,3),(2,3,4)),$);",
+        "#33=IFCCOLOURRGB($,0.9,0.1,0.1);",
+        "#34=IFCSURFACESTYLERENDERING(#33,0.,$,$,$,$,$,$,.NOTDEFINED.);",
+        "#35=IFCSURFACESTYLE('OrphanOnly',.BOTH.,(#34));",
+        "#36=IFCSTYLEDITEM(#31,(#35,#22),$);",
+        // Live boolean clipping result whose FirstOperand (#42) carries a style (#48)
+        "#40=IFCAXIS2PLACEMENT2D(#1,$);",
+        "#41=IFCRECTANGLEPROFILEDEF(.AREA.,$,#40,1.,1.);",
+        "#42=IFCEXTRUDEDAREASOLID(#41,#2,#43,2.);",
+        "#43=IFCDIRECTION((0.,0.,1.));",
+        "#44=IFCPLANE(#2);",
+        "#45=IFCHALFSPACESOLID(#44,.F.);",
+        "#46=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#42,#45);",
+        "#47=IFCCOLOURRGB($,0.2,0.4,0.8);",
+        "#48=IFCSURFACESTYLERENDERING(#47,0.,$,$,$,$,$,$,.NOTDEFINED.);",
+        "#49=IFCSURFACESTYLE('Clipped',.BOTH.,(#48));",
+        "#50=IFCSTYLEDITEM(#42,(#49),$);",
+        "#51=IFCSHAPEREPRESENTATION(#4,'Body','Clipping',(#46));",
+        "#52=IFCPRODUCTDEFINITIONSHAPE($,$,(#51));",
+        "#53=IFCWALL('0000000000000000000053',$,'ClippedWall',$,$,#3,#52,$,.NOTDEFINED.);",
+        // Orphaned boolean clipping result whose FirstOperand (#62) carries a style (#67)
+        "#61=IFCRECTANGLEPROFILEDEF(.AREA.,$,#40,2.,2.);",
+        "#62=IFCEXTRUDEDAREASOLID(#61,#2,#43,3.);",
+        "#63=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#62,#45);",
+        "#64=IFCCOLOURRGB($,0.1,0.9,0.1);",
+        "#65=IFCSURFACESTYLERENDERING(#64,0.,$,$,$,$,$,$,.NOTDEFINED.);",
+        "#66=IFCSURFACESTYLE('OrphanClipped',.BOTH.,(#65));",
+        "#67=IFCSTYLEDITEM(#62,(#66),$);",
+        // Standalone material style (omitted Item) must survive
+        "#70=IFCCOLOURRGB($,0.5,0.5,0.5);",
+        "#71=IFCSURFACESTYLERENDERING(#70,0.,$,$,$,$,$,$,.NOTDEFINED.);",
+        "#72=IFCSURFACESTYLE('MaterialStyle',.BOTH.,(#71));",
+        "#73=IFCSTYLEDITEM($,(#72),$);",
+    });
+    var store = try fixtureStore(doc);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = schema };
+
+    var o = edit.EditOverlay.init(a, @intCast(store.count()));
+    defer o.deinit();
+    const dry = try safe.purgeUnreferenced(&o, base, .{ .dry_run = true }, a);
+    defer dry.deinit(a);
+    const actual = try safe.purgeUnreferenced(&o, base, .{}, a);
+    defer actual.deinit(a);
+    try t.expectEqualSlices(u64, dry.removed_ids, actual.removed_ids);
+    try t.expectEqualSlices(u64, &.{ 30, 31, 33, 34, 35, 36, 61, 62, 63, 64, 65, 66, 67 }, actual.removed_ids);
+    // Live mesh, shared style, live clipped boolean operand + style, and standalone style survive.
+    for ([_]u64{ 10, 11, 20, 21, 22, 23, 42, 46, 47, 48, 49, 50, 70, 71, 72, 73 }) |id| _ = try props.record(&o, base, id);
+    try validateSave(base, &o, doc);
+
+    // OOM safety across all allocations in purgeUnreferenced.
+    const oom = struct {
+        fn run(alloc: std.mem.Allocator, b: edit.Base) !void {
+            var ov = edit.EditOverlay.init(alloc, @intCast(b.store.count()));
+            defer ov.deinit();
+            const r = try safe.purgeUnreferenced(&ov, b, .{}, alloc);
+            defer r.deinit(alloc);
+            try t.expectEqual(@as(usize, 13), r.removed_ids.len);
+        }
+    };
+    try t.checkAllAllocationFailures(a, oom.run, .{base});
+}
+
+test "byog.replaceProductGeometry reclaims replaced mesh, styled item, and unshared styles (#168)" {
+    const authoring = @import("authoring.zig");
+    const byog = @import("byog.zig");
+    const ctx = @import("authoring_context.zig");
+
+    var store = try authoring.emptyStore(a, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(a, 0);
+    defer o.deinit();
+
+    var rand_boot: [256]u8 = @splat(0);
+    for (0..16) |k| std.mem.writeInt(u64, rand_boot[k * 16 + 8 ..][0..8], 100 + k, .big);
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{
+        .project_name = "P",
+        .spatial = .{ .site = "S", .building = "B", .storey = "G" },
+        .owner = .{ .person = "T", .organization = "O", .application = "A", .application_identifier = "id", .application_version = "1", .timestamp = 0 },
+    }, rand_boot[0..authoring.requiredRandomBytes(true)]);
+    _ = try o.commit(base);
+
+    const idx = [_]u32{ 0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3 };
+    const mkAsset = struct {
+        fn make(pos: []const f64) byog.Asset {
+            return .{
+                .mesh = .{ .positions = .{ .f64 = pos }, .indices = &idx, .offsets = &.{ 0, 0 }, .closed = &.{1} },
+                .materials = &.{0},
+                .rgba = &.{.{ 0.6, 0.5, 0.4, 1.0 }},
+                .flags = &.{1},
+                .names = &.{},
+                .name_offsets = &.{ 0, 0 },
+                .parts = &.{0},
+                .groups = &.{ 0, 1 },
+                .nodes = &.{},
+                .frames = .{ .positions = &.{} },
+                .scales = &.{},
+                .mirrored = &.{},
+            };
+        }
+    }.make;
+
+    var rand_place: [32]u8 = @splat(0);
+    std.mem.writeInt(u64, rand_place[8..16], 9001, .big);
+    std.mem.writeInt(u64, rand_place[24..32], 9002, .big);
+    const pos1 = [_]f64{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    var desk_ids: [1]u64 = undefined;
+    var map_ids: [1]u64 = undefined;
+    {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        try o.begin();
+        o.composeBuilders();
+        const row = ctx.list(&.{
+            ctx.ref(boot.storey),
+            .omitted,
+            ctx.str("IfcFurniture"),
+            ctx.str("Desk"),
+            .omitted,
+            .omitted,
+            .omitted,
+            .omitted,
+            .{ .binary = .{ .bit_length = rand_place.len * 8, .data = &rand_place } },
+            ctx.list(&.{}),
+        });
+        try byog.placeOccurrences(&.{ .o = &o, .base = base, .a = scratch.allocator() }, mkAsset(&pos1), &.{row}, &desk_ids, &map_ids);
+        _ = try o.commit(base);
+    }
+    const count_after_place = o.live_count;
+    try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCTRIANGULATEDFACESET"));
+    try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCSTYLEDITEM"));
+    try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCSURFACESTYLE"));
+
+    for ([_]f64{ 2, 3, 4 }) |h| {
+        const pos_h = [_]f64{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, h };
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        try o.begin();
+        o.composeBuilders();
+        var out_id: [1]u64 = undefined;
+        var out_map: [1]u64 = undefined;
+        const payload = ctx.list(&.{ ctx.ref(desk_ids[0]), .omitted, .omitted });
+        try byog.replaceProductGeometry(&.{ .o = &o, .base = base, .a = scratch.allocator() }, mkAsset(&pos_h), payload, 8, &out_id, &out_map);
+        _ = try o.commit(base);
+    }
+    try t.expectEqual(count_after_place, o.live_count);
+    try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCTRIANGULATEDFACESET"));
+    try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCSTYLEDITEM"));
+    try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCSURFACESTYLE"));
+    try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCCOLOURRGB"));
+
+    const purged = try safe.purgeUnreferenced(&o, base, .{}, a);
+    defer purged.deinit(a);
+    try t.expectEqual(@as(usize, 0), purged.removed_ids.len);
+}
+
+test "removeProduct clears surviving space boundary CorrespondingBoundary and ParentBoundary (#151)" {
+    const rooms_doc = fixture.document("IFC4", &.{
+        "#1=IFCBUILDINGSTOREY('0000000000000000000001',$,'G',$,$,$,$,$,.ELEMENT.,0.);",
+        "#10=IFCSPACE('0000000000000000000010',$,'Office',$,$,$,$,$,$,.ELEMENT.,$);",
+        "#11=IFCSPACE('0000000000000000000011',$,'Corridor',$,$,$,$,$,$,.ELEMENT.,$);",
+        "#12=IFCWALL('0000000000000000000012',$,'Partition',$,$,$,$,$,.NOTDEFINED.);",
+        "#13=IFCWINDOW('0000000000000000000013',$,'Transom',$,$,$,$,$,1.0,1.0,$,$,$);",
+        "#20=IFCRELAGGREGATES('0000000000000000000020',$,$,$,#1,(#10,#11));",
+        "#21=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000021',$,$,$,(#12,#13),#1);",
+        "#30=IFCRELSPACEBOUNDARY2NDLEVEL('0000000000000000000030',$,'2ndLevel','2a',#10,#12,$,.PHYSICAL.,.INTERNAL.,$,#31);",
+        "#31=IFCRELSPACEBOUNDARY2NDLEVEL('0000000000000000000031',$,'2ndLevel','2a',#11,#12,$,.PHYSICAL.,.INTERNAL.,$,#30);",
+        "#32=IFCRELSPACEBOUNDARY2NDLEVEL('0000000000000000000032',$,'Child','2a',#11,#13,$,.PHYSICAL.,.INTERNAL.,#30,$);",
+    });
+    var store = try fixtureStore(rooms_doc);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = schema };
+
+    for ([_]bool{ false, true }) |indexed| {
+        var o = edit.EditOverlay.init(a, @intCast(store.count()));
+        defer o.deinit();
+        if (indexed) try o.prepareReferenceIndex(base, std.math.maxInt(u64)) else o.releaseReferenceIndex();
+
+        const dry = try safe.removeProduct(&o, base, 10, .{ .dry_run = true }, a);
+        defer dry.deinit(a);
+        try t.expectEqualSlices(u64, &.{ 10, 30 }, dry.removed_ids);
+        try t.expectEqualSlices(u64, &.{ 20, 31, 32 }, dry.updated_ids);
+
+        const actual = try safe.removeProduct(&o, base, 10, .{}, a);
+        defer actual.deinit(a);
+        try t.expectEqualSlices(u64, dry.removed_ids, actual.removed_ids);
+        try t.expectEqualSlices(u64, dry.updated_ids, actual.updated_ids);
+        try t.expectEqualStrings("$", edit.EditOverlay.attr(try props.record(&o, base, 31), 10).?);
+        try t.expectEqualStrings("$", edit.EditOverlay.attr(try props.record(&o, base, 32), 9).?);
+        try validateSave(base, &o, rooms_doc);
+    }
+
+    // Removing both rooms together handles the mutual CorrespondingBoundary cycle cleanly.
+    for ([_]bool{ false, true }) |indexed| {
+        var o = edit.EditOverlay.init(a, @intCast(store.count()));
+        defer o.deinit();
+        if (indexed) try o.prepareReferenceIndex(base, std.math.maxInt(u64)) else o.releaseReferenceIndex();
+        const both = try safe.removeProducts(&o, base, &.{ 10, 11 }, .{}, a);
+        defer both.deinit(a);
+        try t.expectEqualSlices(u64, &.{ 10, 11, 20, 30, 31, 32 }, both.removed_ids);
+        try validateSave(base, &o, rooms_doc);
+    }
+
+    // OOM safety on room removal with partner boundary.
+    const oom = struct {
+        fn run(alloc: std.mem.Allocator, b: edit.Base) !void {
+            var ov = edit.EditOverlay.init(alloc, @intCast(b.store.count()));
+            defer ov.deinit();
+            const r = try safe.removeProduct(&ov, b, 10, .{}, alloc);
+            defer r.deinit(alloc);
+            try t.expectEqualSlices(u64, &.{ 10, 30 }, r.removed_ids);
+        }
+    };
+    try t.checkAllAllocationFailures(a, oom.run, .{base});
+}
+
+test "removeProduct reclaims property sets with template, declares, and association metadata (#136)" {
+    const doc = fixture.document("IFC4", &.{
+        "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,$,$);",
+        "#10=IFCPUMP('0000000000000000000010',$,'Pump1',$,$,$,$,$,$);",
+        "#11=IFCPUMP('0000000000000000000011',$,'Pump2',$,$,$,$,$,$);",
+        "#20=IFCPROPERTYSINGLEVALUE('SerialNumber',$,IFCIDENTIFIER('A'),$);",
+        "#21=IFCPROPERTYSINGLEVALUE('SerialNumber',$,IFCIDENTIFIER('B'),$);",
+        "#30=IFCPROPERTYSET('0000000000000000000030',$,'Client_Asset',$,(#20));",
+        "#31=IFCPROPERTYSET('0000000000000000000031',$,'Client_Asset',$,(#21));",
+        "#40=IFCRELDEFINESBYPROPERTIES('0000000000000000000040',$,$,$,(#10),#30);",
+        "#41=IFCRELDEFINESBYPROPERTIES('0000000000000000000041',$,$,$,(#11),#31);",
+        "#50=IFCSIMPLEPROPERTYTEMPLATE('0000000000000000000050',$,'SerialNumber',$,.P_SINGLEVALUE.,$,$,$,$,$,$,$);",
+        "#51=IFCPROPERTYSETTEMPLATE('0000000000000000000051',$,'Client_Asset',$,$,$,(#50));",
+        "#52=IFCRELDEFINESBYTEMPLATE('0000000000000000000052',$,$,$,(#30,#31),#51);",
+        "#53=IFCRELDECLARES('0000000000000000000053',$,$,$,#1,(#30));",
+        "#54=IFCDOCUMENTREFERENCE($,$,'Manual',$,$);",
+        "#55=IFCRELASSOCIATESDOCUMENT('0000000000000000000055',$,$,$,(#30),#54);",
+    });
+    var store = try fixtureStore(doc);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = schema };
+
+    for ([_]bool{ false, true }) |indexed| {
+        var o = edit.EditOverlay.init(a, @intCast(store.count()));
+        defer o.deinit();
+        if (indexed) try o.prepareReferenceIndex(base, std.math.maxInt(u64)) else o.releaseReferenceIndex();
+
+        const r1 = try safe.removeProduct(&o, base, 10, .{}, a);
+        defer r1.deinit(a);
+        try t.expectEqualSlices(u64, &.{ 10, 20, 30, 40, 53, 55 }, r1.removed_ids);
+        try t.expectEqualSlices(u64, &.{52}, r1.updated_ids);
+        try t.expectEqualStrings("(#31)", edit.EditOverlay.attr(try props.record(&o, base, 52), 4).?);
+        try validateSave(base, &o, doc);
+
+        const r2 = try safe.removeProduct(&o, base, 11, .{}, a);
+        defer r2.deinit(a);
+        try t.expectEqualSlices(u64, &.{ 11, 21, 31, 41, 52 }, r2.removed_ids);
+        try t.expectEqual(@as(usize, 0), countLiveType(&o, base, "IFCPROPERTYSET"));
+        try t.expectEqual(@as(usize, 0), countLiveType(&o, base, "IFCPROPERTYSINGLEVALUE"));
+        _ = try props.record(&o, base, 51);
+        _ = try props.record(&o, base, 54);
+    }
+
+    const oom = struct {
+        fn run(alloc: std.mem.Allocator, b: edit.Base) !void {
+            var ov = edit.EditOverlay.init(alloc, @intCast(b.store.count()));
+            defer ov.deinit();
+            const r = try safe.removeProduct(&ov, b, 10, .{}, alloc);
+            defer r.deinit(alloc);
+            try t.expectEqualSlices(u64, &.{ 10, 20, 30, 40, 53, 55 }, r.removed_ids);
+        }
+    };
+    try t.checkAllAllocationFailures(a, oom.run, .{base});
+}
+
+test "removeRelationshipMember handles IfcExternalReferenceRelationship (#139)" {
+    const doc = fixture.document("IFC4", &.{
+        "#10=IFCDOCUMENTINFORMATION('M-1','Manual',$,$,$,$,$,$,$,$,$,$,$,$,$,$,$);",
+        "#11=IFCDOCUMENTINFORMATION('M-2','Other',$,$,$,$,$,$,$,$,$,$,$,$,$,$,$);",
+        "#12=IFCCLASSIFICATIONREFERENCE($,'A.1','Manuals',$,$,$);",
+        "#20=IFCEXTERNALREFERENCERELATIONSHIP($,$,#12,(#10,#11));",
+    });
+    var store = try fixtureStore(doc);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = schema };
+
+    var o = edit.EditOverlay.init(a, @intCast(store.count()));
+    defer o.deinit();
+    const r1 = try safe.removeRelationshipMember(&o, base, 20, 10, .{}, a);
+    defer r1.deinit(a);
+    try t.expectEqualSlices(u64, &.{}, r1.removed_ids);
+    try t.expectEqualSlices(u64, &.{20}, r1.updated_ids);
+    try t.expectEqualStrings("(#11)", edit.EditOverlay.attr(try props.record(&o, base, 20), 3).?);
+    try validateSave(base, &o, doc);
+
+    const r2 = try safe.removeRelationshipMember(&o, base, 20, 11, .{}, a);
+    defer r2.deinit(a);
+    try t.expectEqualSlices(u64, &.{20}, r2.removed_ids);
+}

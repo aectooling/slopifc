@@ -356,6 +356,8 @@ pub fn replaceProductGeometry(g: *const Graph, a: Asset, payload: V, flags: u32,
     const foreign = try foreignHolders(g, id, pds, reps);
     const shared = pds != 0 and foreign.get(pds).? != 0;
     const body = try stageAsset(g, a, context, try frame(r[1]), false, maps);
+    const changes_start = if (g.o) |o| o.pending.?.changes.items.len else 0;
+    var discarded: std.ArrayList(u64) = .empty;
     var children: std.ArrayList(V) = .empty;
     var found = false;
     for (reps) |rep| {
@@ -375,7 +377,7 @@ pub fn replaceProductGeometry(g: *const Graph, a: Asset, payload: V, flags: u32,
             const child = if (shared) try g.create("IFCSHAPEREPRESENTATION", &.{ ref(try g.link(rep, 0)), try label(g, rep, 1), try label(g, rep, 2), list(try refs(g, try g.refs(rep, 3))) }) else rep;
             try children.append(g.a, ref(child));
         } else if (!shared and foreign.get(rep).? == 0) {
-            try g.o.?.delete(g.base, g.base.baseRowForId(rep) orelse g.o.?.appendedRow(rep) orelse return error.MissingEntity);
+            try discarded.append(g.a, rep);
         }
     }
     if (!found) try children.append(g.a, try common.shape(g, 0, context.body_context, "Body", body.kind, body.items));
@@ -387,6 +389,7 @@ pub fn replaceProductGeometry(g: *const Graph, a: Asset, payload: V, flags: u32,
         } else reps.len == children.items.len;
         if (!unchanged) try g.set(pds, 2, list(children.items));
     }
+    if (g.o) |o| try deps.safe_delete.reclaimDiscardedGeometry(o, g.base, changes_start, discarded.items);
     ids[0] = id;
 }
 
