@@ -756,6 +756,10 @@ pub const Shape = struct {
     /// Transform mapping `tree` node coordinates to world space. When `comps.ray_tree`
     /// replaces `tree`, equals `m * R` (with orthonormal PCA columns `R = comps.ray_basis`).
     tree_m: ?t.Transform = null,
+    /// Optional single-component filter used by hollow-duct through-obstruction
+    /// probes so rays only intersect triangles belonging to the crossed shell.
+    only_comp: ?u32 = null,
+    only_comp_box: ?Box = null,
     /// Optional per-component stamp filter used when containment is disabled:
     /// rays always run unmasked across all closed shells for exact odd-even
     /// parity, and an interior point qualifies iff an allowed shell had odd
@@ -936,6 +940,7 @@ noinline fn raySingle(s_in: Shape, p: V, d: V, c: *t.Control) !RayParity {
         sp -= 1;
         const i = stack[sp];
         try c.tick();
+        if (s.only_comp_box) |ocb| if (s.bounds(i).distance(ocb) > eps * eps) continue;
         const hit_node = if (p_loc) |pl| rayBox(pl, d_loc, s.local(i)) else rayBox(p, d, s.bounds(i));
         if (!hit_node) continue;
         const n = s.count(i);
@@ -951,6 +956,7 @@ noinline fn raySingle(s_in: Shape, p: V, d: V, c: *t.Control) !RayParity {
             try c.tick();
             const ti = s.prim(i, k);
             if (!s.triClosed(ti)) continue;
+            if (s.only_comp) |oc| if (s.comps) |cp| if (cp.componentOf(ti) != oc) continue;
             switch (rayHit(p, d, s.tri(ti))) {
                 .hit => |h| {
                     near = @min(near, h);
@@ -1038,7 +1044,8 @@ noinline fn ray(s_in: Shape, p: V, c: *t.Control) !RayParity {
                 st[ax].sp -= 1;
                 const i = st[ax].stack[st[ax].sp];
                 try c.tick();
-                const hit_node = if (p_loc) |pl| rayBox(pl, d_locs[ax], s.local(i)) else rayBox(p, d, s.bounds(i));
+                const in_comp = if (s.only_comp_box) |ocb| s.bounds(i).distance(ocb) <= eps * eps else true;
+                const hit_node = in_comp and (if (p_loc) |pl| rayBox(pl, d_locs[ax], s.local(i)) else rayBox(p, d, s.bounds(i)));
                 if (hit_node) {
                     const n = s.count(i);
                     if (n == 0) {
@@ -1051,6 +1058,7 @@ noinline fn ray(s_in: Shape, p: V, c: *t.Control) !RayParity {
                             try c.tick();
                             const ti = s.prim(i, k);
                             if (!s.triClosed(ti)) continue;
+                            if (s.only_comp) |oc| if (s.comps) |cp| if (cp.componentOf(ti) != oc) continue;
                             switch (rayHit(p, d, s.tri(ti))) {
                                 .hit => |h| {
                                     st[ax].near = @min(st[ax].near, h);
@@ -1106,6 +1114,23 @@ noinline fn ray(s_in: Shape, p: V, c: *t.Control) !RayParity {
     return .{ .inside = st[0].count % 2 == 1, .exit = st[0].near, .grazed = true, .allowed_odd = false };
 }
 const CrossPair = struct { a: u32, b: u32 };
+const CrossWitness = struct {
+    /// Length-weighted sum of confirmed crossing chord midpoints for this
+    /// specific `(a_comp, b_comp)` component pair (100% rotation-invariant and
+    /// invariant to subdividing triangles along the intersection chord).
+    sum: V = @splat(0),
+    weight: f64 = 0,
+    fn add(self: *CrossWitness, seg: [2]V) void {
+        const m = scale(seg[0] + seg[1], 0.5);
+        const d = seg[1] - seg[0];
+        const w = @max(@sqrt(dot(d, d)), eps);
+        self.sum += scale(m, w);
+        self.weight += w;
+    }
+    fn mean(self: CrossWitness) ?V {
+        return if (self.weight > 0) scale(self.sum, 1.0 / self.weight) else null;
+    }
+};
 /// Record every closed shell of `s` (other than `skip_cid`) that strictly
 /// contains the crossing midpoint `p` (odd ray parity) into `cross_pairs`.
 /// Uses the same 3-axis orthogonal lockstep traversal on large BVHs so distant
@@ -1117,7 +1142,7 @@ noinline fn recordContainingShells(
     skip_cid: u32,
     other_cid: u32,
     swap_pair: bool,
-    cross_pairs: *std.AutoHashMapUnmanaged(CrossPair, void),
+    cross_pairs: *std.AutoHashMapUnmanaged(CrossPair, CrossWitness),
     c: *t.Control,
 ) !void {
     var s = s_in;
@@ -1209,14 +1234,16 @@ noinline fn recordContainingShells(
     for (0..st[win_ax].len) |oi| {
         if (st[win_ax].par[oi] == 1) {
             const key: CrossPair = if (swap_pair) .{ .a = st[win_ax].ids[oi], .b = other_cid } else .{ .a = other_cid, .b = st[win_ax].ids[oi] };
-            try cross_pairs.put(alloc, key, {});
+            const gop = try cross_pairs.getOrPut(alloc, key);
+            if (!gop.found_existing) gop.value_ptr.* = .{};
         }
     }
     var it = st[win_ax].extra.iterator();
     while (it.next()) |e| {
         if (e.value_ptr.* == 1) {
             const key: CrossPair = if (swap_pair) .{ .a = e.key_ptr.*, .b = other_cid } else .{ .a = other_cid, .b = e.key_ptr.* };
-            try cross_pairs.put(alloc, key, {});
+            const gop = try cross_pairs.getOrPut(alloc, key);
+            if (!gop.found_existing) gop.value_ptr.* = .{};
         }
     }
 }
@@ -1245,6 +1272,7 @@ noinline fn rayExit(s: Shape, p: V, d: V, c: *t.Control) !struct { exit: f64, gr
         if (entry.dist >= near) continue;
         try c.tick();
         const i = entry.id;
+        if (s.only_comp_box) |ocb| if (s.bounds(i).distance(ocb) > eps * eps) continue;
         const n = s.count(i);
         if (n == 0) {
             const tr = s.tree orelse continue;
@@ -1288,6 +1316,7 @@ noinline fn rayExit(s: Shape, p: V, d: V, c: *t.Control) !struct { exit: f64, gr
             try c.tick();
             const ti = s.prim(i, k);
             if (!s.triClosed(ti)) continue;
+            if (s.only_comp) |oc| if (s.comps) |cp| if (cp.componentOf(ti) != oc) continue;
             switch (rayHit(p, d, s.tri(ti))) {
                 .hit => |h| near = @min(near, h),
                 .grazed => grazed = true,
@@ -1325,6 +1354,7 @@ noinline fn surfaceDistanceWithFace(s: Shape, p: V, c: *t.Control) !struct { dis
         if (entry.dist >= best) continue;
         try c.tick();
         const i = entry.id;
+        if (s.only_comp_box) |ocb| if (s.bounds(i).distance(ocb) > eps * eps) continue;
         const n = s.count(i);
         if (n == 0) {
             const tr = s.tree orelse continue;
@@ -1484,7 +1514,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
     defer if (b_crossed_heap) |s| alloc.free(s);
     const a_crossed: []bool = if (hard) (a_crossed_heap orelse a_crossed_stack[0..a_comps.items.len]) else &.{};
     const b_crossed: []bool = if (hard) (b_crossed_heap orelse b_crossed_stack[0..b_comps.items.len]) else &.{};
-    var cross_pairs: std.AutoHashMapUnmanaged(CrossPair, void) = .{};
+    var cross_pairs: std.AutoHashMapUnmanaged(CrossPair, CrossWitness) = .{};
     defer cross_pairs.deinit(alloc);
     const bvh_a_from_b = a.treeTransform().relative(b.treeTransform());
     const bvh_b_from_a = b.treeTransform().relative(a.treeTransform());
@@ -1533,7 +1563,8 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                 const cb_comp = b_comps.componentOf(pb_idx);
                 a_crossed[ca_comp] = true;
                 b_crossed[cb_comp] = true;
-                try cross_pairs.put(alloc, .{ .a = ca_comp, .b = cb_comp }, {});
+                const cp_gop = try cross_pairs.getOrPut(alloc, .{ .a = ca_comp, .b = cb_comp });
+                if (!cp_gop.found_existing) cp_gop.value_ptr.* = .{};
                 const m = t.scale(seg[0] + seg[1], 0.5);
                 if (c.req.flags & 32 == 0) {
                     if (tb_closed and b_comps.closed_count > 1) {
@@ -1577,6 +1608,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                     // so `hit.box` and contact points do not depend on triangle order.
                     if (bound <= hit.depth) {
                         hit.box = hit.box.join(Box.point(seg[0])).join(Box.point(seg[1]));
+                        if (cross_pairs.getPtr(.{ .a = ca_comp, .b = cb_comp })) |w| w.add(seg);
                         continue;
                     }
                     const da = 2 * try surfaceDistance(a, center, c);
@@ -1587,6 +1619,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                     if (depth > eps) {
                         hit.depth = @max(hit.depth, depth);
                         hit.box = hit.box.join(Box.point(seg[0])).join(Box.point(seg[1]));
+                        if (cross_pairs.getPtr(.{ .a = ca_comp, .b = cb_comp })) |w| w.add(seg);
                     }
                 } else if (ta_closed != tb_closed) {
                     // An open surface has no interior; test only whether the open
@@ -1759,17 +1792,74 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                         boxOverlapDepth(other_local, other.m, comp.bounds, other_from_s),
                         other_min_dim,
                     );
-                    for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
-                        try c.tick();
-                        const w = s.m.apply(lv);
-                        if (!ob.contains(Box.point(w))) continue;
-                        const pr = try ray(other, w, c);
-                        if (!pr.inside or pr.grazed) continue;
-                        const sd = try surfaceDistanceWithFace(other, w, c);
-                        if (!other.pointAllowed(pr.allowed_odd, sd.tri_idx)) continue;
-                        if (sd.dist <= eps) continue;
-                        hit.depth = @max(hit.depth, @min(sd.dist, cap_depth));
-                        hit.box = hit.box.join(Box.point(w));
+                    if (s.tree != null and s_comps.items.len == 1 and comp.vert_count >= 128) {
+                        // On single-component large meshes (e.g. terrain/grids), a vertex
+                        // inside `ob` must belong to a triangle whose BVH leaf overlaps `ob`.
+                        // Stream overlapping leaves directly with PosKey deduplication; multi-
+                        // component meshes iterate each component's own `unique_verts` in O(N).
+                        var seen_pos: std.AutoHashMapUnmanaged(PosKey, void) = .{};
+                        defer seen_pos.deinit(alloc);
+                        var todo: [65]u32 = undefined;
+                        todo[0] = 0;
+                        var sp: usize = 1;
+                        while (sp > 0) {
+                            sp -= 1;
+                            const id = todo[sp];
+                            try c.tick();
+                            if (s.bounds(id).distance(ob) > eps * eps) continue;
+                            const n = s.count(id);
+                            if (n == 0) {
+                                const first = s.tree.?.nodes[id].first;
+                                todo[sp] = first;
+                                todo[sp + 1] = first + 1;
+                                sp += 2;
+                                continue;
+                            }
+                            for (0..n) |k| {
+                                try c.tick();
+                                const ti = s.prim(id, k);
+                                if (s_comps.componentOf(ti) != cid) continue;
+                                const base = @as(usize, ti) * 3;
+                                const v0 = s.mesh.indices[base + 0];
+                                const v1 = s.mesh.indices[base + 1];
+                                const v2 = s.mesh.indices[base + 2];
+                                if (v0 == v1 or v1 == v2 or v2 == v0) continue;
+                                const p0 = s.mesh.vertices[@as(usize, v0) * s.mesh.stride ..][0..3].*;
+                                const p1 = s.mesh.vertices[@as(usize, v1) * s.mesh.stride ..][0..3].*;
+                                const p2 = s.mesh.vertices[@as(usize, v2) * s.mesh.stride ..][0..3].*;
+                                const k0 = posKey(p0);
+                                const k1 = posKey(p1);
+                                const k2 = posKey(p2);
+                                if (std.meta.eql(k0, k1) or std.meta.eql(k1, k2) or std.meta.eql(k2, k0)) continue;
+                                for ([3][3]f32{ p0, p1, p2 }, [3]PosKey{ k0, k1, k2 }) |xyz, pk| {
+                                    const w = s.m.apply(.{ xyz[0], xyz[1], xyz[2] });
+                                    if (!ob.contains(Box.point(w))) continue;
+                                    const gop = try seen_pos.getOrPut(alloc, pk);
+                                    if (gop.found_existing) continue;
+                                    try c.tick();
+                                    const pr = try ray(other, w, c);
+                                    if (!pr.inside or pr.grazed) continue;
+                                    const sd = try surfaceDistanceWithFace(other, w, c);
+                                    if (!other.pointAllowed(pr.allowed_odd, sd.tri_idx)) continue;
+                                    if (sd.dist <= eps) continue;
+                                    hit.depth = @max(hit.depth, @min(sd.dist, cap_depth));
+                                    hit.box = hit.box.join(Box.point(w));
+                                }
+                            }
+                        }
+                    } else {
+                        for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
+                            try c.tick();
+                            const w = s.m.apply(lv);
+                            if (!ob.contains(Box.point(w))) continue;
+                            const pr = try ray(other, w, c);
+                            if (!pr.inside or pr.grazed) continue;
+                            const sd = try surfaceDistanceWithFace(other, w, c);
+                            if (!other.pointAllowed(pr.allowed_odd, sd.tri_idx)) continue;
+                            if (sd.dist <= eps) continue;
+                            hit.depth = @max(hit.depth, @min(sd.dist, cap_depth));
+                            hit.box = hit.box.join(Box.point(w));
+                        }
                     }
                     continue;
                 }
@@ -1853,8 +1943,849 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                 return hit;
             }
         }
+        if (cross_pairs.count() > 0 and hit.depth > eps) {
+            try measureThroughObstruction(alloc, a, a_comps, b, b_comps, &cross_pairs, a_from_b, b_from_a, &hit, c);
+        }
     }
     return hit;
+}
+
+const SliceEdgeKey = [2]PosKey;
+const SliceSeg2 = struct {
+    a: [2]f64,
+    b: [2]f64,
+    key_a: SliceEdgeKey,
+    key_b: SliceEdgeKey,
+};
+
+const Loop2D = struct {
+    start: usize,
+    len: usize,
+    abs_area: f64,
+};
+
+fn slicePoint2D(p: V, origin: V, u: V, v: V) [2]f64 {
+    const q = p - origin;
+    return .{ dot(q, u), dot(q, v) };
+}
+
+/// Slice ONLY component `cid`'s closed triangles by plane `(plane_origin, sweep)`
+/// using symbolic perturbation (`s <= 0` vs `s > 0`) so vertices lying directly
+/// on the plane still produce exact degree-2 closed topological loops.
+noinline fn sliceComponent2D(
+    alloc: std.mem.Allocator,
+    shell: Shape,
+    shell_comps: Components,
+    cid: u32,
+    comp_world_box: Box,
+    plane_origin: V,
+    sweep: V,
+    u: V,
+    v: V,
+    segs: *std.ArrayList(SliceSeg2),
+    c: *t.Control,
+) !void {
+    const plane_d = dot(plane_origin, sweep);
+    const tri_count = shell.mesh.indices.len / 3;
+
+    const visitTri = struct {
+        fn run(
+            a: std.mem.Allocator,
+            sh: Shape,
+            cp: Components,
+            comp_id: u32,
+            ti: u32,
+            p_orig: V,
+            p_d: f64,
+            sw: V,
+            ux: V,
+            vx: V,
+            out: *std.ArrayList(SliceSeg2),
+        ) !void {
+            if (!sh.triClosed(ti) or cp.componentOf(ti) != comp_id) return;
+            const base = @as(usize, ti) * 3;
+            const vi = [3]u32{ sh.mesh.indices[base + 0], sh.mesh.indices[base + 1], sh.mesh.indices[base + 2] };
+            if (vi[0] == vi[1] or vi[1] == vi[2] or vi[2] == vi[0]) return;
+            const ks = [3]PosKey{
+                meshPosKey(sh.mesh, vi[0]),
+                meshPosKey(sh.mesh, vi[1]),
+                meshPosKey(sh.mesh, vi[2]),
+            };
+            if (std.meta.eql(ks[0], ks[1]) or std.meta.eql(ks[1], ks[2]) or std.meta.eql(ks[2], ks[0])) return;
+            const raw = sh.mesh.triangle(ti);
+            const pts = [3]V{ sh.m.apply(raw[0]), sh.m.apply(raw[1]), sh.m.apply(raw[2]) };
+            const sd = [3]f64{
+                dot(pts[0], sw) - p_d,
+                dot(pts[1], sw) - p_d,
+                dot(pts[2], sw) - p_d,
+            };
+            const pos = [3]bool{ sd[0] > 0, sd[1] > 0, sd[2] > 0 };
+            if (pos[0] == pos[1] and pos[1] == pos[2]) return;
+
+            var hit_pts: [2][2]f64 = undefined;
+            var hit_keys: [2]SliceEdgeKey = undefined;
+            var nh: usize = 0;
+            const edge_pairs = [3][2]usize{ .{ 0, 1 }, .{ 1, 2 }, .{ 2, 0 } };
+            inline for (edge_pairs) |ep| {
+                const ia = ep[0];
+                const ib = ep[1];
+                if (pos[ia] != pos[ib]) {
+                    // Canonical endpoint order: `lo` has `sd <= 0`, `hi` has `sd > 0`,
+                    // so adjacent triangles sharing this 3D edge compute identical points.
+                    const lo = if (!pos[ia]) ia else ib;
+                    const hi = if (!pos[ia]) ib else ia;
+                    const denom = sd[hi] - sd[lo];
+                    const frac = if (denom > 0) clamp((-sd[lo]) / denom) else 0.0;
+                    const q3 = pts[lo] + scale(pts[hi] - pts[lo], frac);
+                    hit_pts[nh] = slicePoint2D(q3, p_orig, ux, vx);
+                    hit_keys[nh] = if (posKeyLess(ks[lo], ks[hi])) .{ ks[lo], ks[hi] } else .{ ks[hi], ks[lo] };
+                    nh += 1;
+                }
+            }
+            if (nh == 2) {
+                try out.append(a, .{
+                    .a = hit_pts[0],
+                    .b = hit_pts[1],
+                    .key_a = hit_keys[0],
+                    .key_b = hit_keys[1],
+                });
+            }
+        }
+    }.run;
+
+    const nodeHitsPlane = struct {
+        inline fn run(b: Box, sw: V, p_d: f64) bool {
+            const sa: [3]f64 = sw;
+            var lo: f64 = 0;
+            var hi: f64 = 0;
+            inline for (0..3) |k| {
+                const a0 = sa[k] * @as([3]f64, b.lo)[k];
+                const a1 = sa[k] * @as([3]f64, b.hi)[k];
+                lo += @min(a0, a1);
+                hi += @max(a0, a1);
+            }
+            return lo <= p_d + eps and hi >= p_d - eps;
+        }
+    }.run;
+
+    if (shell.tree) |tr| {
+        var todo: [65]u32 = undefined;
+        todo[0] = 0;
+        var sp: usize = 1;
+        while (sp > 0) {
+            sp -= 1;
+            const id = todo[sp];
+            try c.tick();
+            const nb = shell.bounds(id);
+            if (nb.distance(comp_world_box) > eps * eps) continue;
+            if (!nodeHitsPlane(nb, sweep, plane_d)) continue;
+            const n = shell.count(id);
+            if (n == 0) {
+                const first = tr.nodes[id].first;
+                todo[sp] = first;
+                todo[sp + 1] = first + 1;
+                sp += 2;
+                continue;
+            }
+            for (0..n) |k| {
+                try c.tick();
+                try visitTri(alloc, shell, shell_comps, cid, shell.prim(id, k), plane_origin, plane_d, sweep, u, v, segs);
+            }
+        }
+    } else {
+        for (0..tri_count) |ti| {
+            try c.tick();
+            try visitTri(alloc, shell, shell_comps, cid, @intCast(ti), plane_origin, plane_d, sweep, u, v, segs);
+        }
+    }
+}
+
+/// Chain 2D slice segments into strictly closed manifold polygon loops via exact
+/// 3D `SliceEdgeKey` matching. Returns `false` if any slice vertex is open or
+/// non-manifold (degree != 2), preventing open or broken sections from passing.
+noinline fn chainSliceLoops(
+    alloc: std.mem.Allocator,
+    segs: []const SliceSeg2,
+    loop_pts: *std.ArrayList([2]f64),
+    loops: *std.ArrayList(Loop2D),
+) !bool {
+    const m = segs.len;
+    if (m < 3) return false;
+    const nil = std.math.maxInt(u32);
+
+    var head: std.AutoHashMapUnmanaged(SliceEdgeKey, u32) = .{};
+    defer head.deinit(alloc);
+    var deg: std.AutoHashMapUnmanaged(SliceEdgeKey, u32) = .{};
+    defer deg.deinit(alloc);
+    const next_he = try alloc.alloc(u32, m * 2);
+    defer alloc.free(next_he);
+    @memset(next_he, nil);
+
+    for (segs, 0..) |seg, i| {
+        const keys = [2]SliceEdgeKey{ seg.key_a, seg.key_b };
+        for (keys, 0..) |key, end_i| {
+            const he: u32 = @intCast(i * 2 + end_i);
+            const gop = try head.getOrPut(alloc, key);
+            if (gop.found_existing) {
+                next_he[he] = gop.value_ptr.*;
+            }
+            gop.value_ptr.* = he;
+            const dg = try deg.getOrPut(alloc, key);
+            dg.value_ptr.* = if (dg.found_existing) dg.value_ptr.* + 1 else 1;
+        }
+    }
+    var dit = deg.valueIterator();
+    while (dit.next()) |d_ptr| {
+        if (d_ptr.* != 2) return false;
+    }
+
+    const used = try alloc.alloc(bool, m);
+    defer alloc.free(used);
+    @memset(used, false);
+
+    for (0..m) |start_i| {
+        if (used[start_i]) continue;
+        const loop_start = loop_pts.items.len;
+        var cur_seg: usize = start_i;
+        var enter_end: usize = 0; // enter segment at key_a, exit at key_b
+        const start_key = segs[start_i].key_a;
+        var steps: usize = 0;
+        while (steps <= m) : (steps += 1) {
+            if (used[cur_seg]) return false;
+            used[cur_seg] = true;
+            const p_in = if (enter_end == 0) segs[cur_seg].a else segs[cur_seg].b;
+            const out_key = if (enter_end == 0) segs[cur_seg].key_b else segs[cur_seg].key_a;
+            if (loop_pts.items.len == loop_start) {
+                try loop_pts.append(alloc, p_in);
+            } else {
+                const prev = loop_pts.items[loop_pts.items.len - 1];
+                const dx = p_in[0] - prev[0];
+                const dy = p_in[1] - prev[1];
+                if (dx * dx + dy * dy > 1e-24) try loop_pts.append(alloc, p_in);
+            }
+            if (std.meta.eql(out_key, start_key)) break;
+            var he = head.get(out_key) orelse return false;
+            var next_seg: ?usize = null;
+            var next_enter: usize = 0;
+            while (he != nil) : (he = next_he[he]) {
+                const si: usize = he >> 1;
+                if (si != cur_seg and !used[si]) {
+                    next_seg = si;
+                    next_enter = he & 1;
+                    break;
+                }
+            }
+            cur_seg = next_seg orelse return false;
+            enter_end = next_enter;
+        } else return false;
+
+        // Collapse closing duplicate against first vertex.
+        while (loop_pts.items.len > loop_start + 1) {
+            const first = loop_pts.items[loop_start];
+            const last = loop_pts.items[loop_pts.items.len - 1];
+            const dx = last[0] - first[0];
+            const dy = last[1] - first[1];
+            if (dx * dx + dy * dy <= 1e-24) {
+                loop_pts.items.len -= 1;
+            } else break;
+        }
+        // Merge consecutive collinear flat-wall segments so subdividing one wall
+        // into many segments collapses cleanly back to a single polygon edge.
+        var pass: usize = 0;
+        while (pass < 2) : (pass += 1) {
+            const cur_len = loop_pts.items.len - loop_start;
+            if (cur_len < 3) break;
+            var write: usize = loop_start;
+            var removed = false;
+            for (0..cur_len) |k| {
+                const prev = if (write > loop_start) loop_pts.items[write - 1] else loop_pts.items[loop_start + cur_len - 1];
+                const cur = loop_pts.items[loop_start + k];
+                const next = loop_pts.items[loop_start + ((k + 1) % cur_len)];
+                const e1x = cur[0] - prev[0];
+                const e1y = cur[1] - prev[1];
+                const e2x = next[0] - cur[0];
+                const e2y = next[1] - cur[1];
+                const l1 = @sqrt(e1x * e1x + e1y * e1y);
+                const l2 = @sqrt(e2x * e2x + e2y * e2y);
+                const cr = @abs(e1x * e2y - e1y * e2x);
+                const dt = e1x * e2x + e1y * e2y;
+                if (l1 > 1e-12 and l2 > 1e-12 and dt > 0 and cr <= 1e-6 * l1 * l2) {
+                    removed = true;
+                    continue;
+                }
+                loop_pts.items[write] = cur;
+                write += 1;
+            }
+            loop_pts.items.len = write;
+            if (!removed) break;
+        }
+        const len = loop_pts.items.len - loop_start;
+        if (len >= 3) {
+            const pts = loop_pts.items[loop_start..][0..len];
+            var area2: f64 = 0;
+            for (0..len) |k| {
+                const a = pts[k];
+                const b = pts[(k + 1) % len];
+                area2 += a[0] * b[1] - b[0] * a[1];
+            }
+            const abs_area = 0.5 * @abs(area2);
+            if (abs_area > 1e-12) {
+                try loops.append(alloc, .{ .start = loop_start, .len = len, .abs_area = abs_area });
+            }
+        }
+    }
+    return loops.items.len >= 2;
+}
+
+const PointInLoop = enum { outside, inside, on_edge };
+
+fn pointInLoop2D(p: [2]f64, pts: []const [2]f64) PointInLoop {
+    var inside = false;
+    const n = pts.len;
+    const edge_tol_sq = (eps * 16) * (eps * 16);
+    for (0..n) |i| {
+        const a = pts[i];
+        const b = pts[(i + 1) % n];
+        const dx = b[0] - a[0];
+        const dy = b[1] - a[1];
+        const len2 = dx * dx + dy * dy;
+        if (len2 > 0) {
+            const t_cl = clamp(((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2);
+            const qx = a[0] + dx * t_cl - p[0];
+            const qy = a[1] + dy * t_cl - p[1];
+            if (qx * qx + qy * qy <= edge_tol_sq) return .on_edge;
+        }
+        if ((a[1] > p[1]) != (b[1] > p[1])) {
+            const x_cross = a[0] + (p[1] - a[1]) * dx / dy;
+            if (p[0] < x_cross) inside = !inside;
+        }
+    }
+    return if (inside) .inside else .outside;
+}
+
+fn rayLoop2D(origin: [2]f64, dir: [2]f64, pts: []const [2]f64, min_t: f64) f64 {
+    var best = t.inf;
+    const n = pts.len;
+    for (0..n) |i| {
+        const a = pts[i];
+        const b = pts[(i + 1) % n];
+        const ex = b[0] - a[0];
+        const ey = b[1] - a[1];
+        const det = dir[0] * ey - dir[1] * ex;
+        if (@abs(det) <= 1e-18) continue;
+        const wx = a[0] - origin[0];
+        const wy = a[1] - origin[1];
+        const dist = (wx * ey - wy * ex) / det;
+        const s = (wx * dir[1] - wy * dir[0]) / det;
+        if (dist > min_t and s >= -1e-9 and s <= 1.0 + 1e-9) {
+            best = @min(best, dist);
+        }
+    }
+    return best;
+}
+
+const ComponentFrame = struct {
+    basis: [3]V,
+    order: [3]usize,
+    base: V,
+    valid: bool,
+};
+
+/// Compute area-weighted face-normal PCA basis and min/max bounding center
+/// ONCE per closed component `cid` (100% invariant to retriangulation).
+noinline fn computeComponentFrame(
+    shell: Shape,
+    shell_comps: Components,
+    cid: u32,
+    comp: Component,
+    c: *t.Control,
+) !ComponentFrame {
+    const invalid = ComponentFrame{
+        .basis = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
+        .order = .{ 0, 1, 2 },
+        .base = @splat(0),
+        .valid = false,
+    };
+    if (comp.vert_count < 4) return invalid;
+    const comp_world_box = shell.m.bounds(comp.bounds);
+
+    var ncov = [3][3]f64{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
+    var total_area2: f64 = 0;
+    const accumTri = struct {
+        fn run(sh: Shape, cp: Components, comp_id: u32, ti: u32, mat: *[3][3]f64, area_acc: *f64) void {
+            if (!sh.triClosed(ti) or cp.componentOf(ti) != comp_id) return;
+            const tr = sh.tri(ti);
+            const cr = cross(tr[1] - tr[0], tr[2] - tr[0]);
+            const area2 = @sqrt(dot(cr, cr));
+            if (area2 <= 1e-18 or !std.math.isFinite(area2)) return;
+            const n: [3]f64 = scale(cr, 1.0 / area2);
+            inline for (0..3) |r| {
+                inline for (0..3) |col| mat[r][col] += area2 * n[r] * n[col];
+            }
+            area_acc.* += area2;
+        }
+    }.run;
+
+    if (shell.tree) |tr| {
+        var todo: [65]u32 = undefined;
+        todo[0] = 0;
+        var sp: usize = 1;
+        while (sp > 0) {
+            sp -= 1;
+            const id = todo[sp];
+            try c.tick();
+            if (shell.bounds(id).distance(comp_world_box) > eps * eps) continue;
+            const n = shell.count(id);
+            if (n == 0) {
+                const first = tr.nodes[id].first;
+                todo[sp] = first;
+                todo[sp + 1] = first + 1;
+                sp += 2;
+                continue;
+            }
+            for (0..n) |k| {
+                try c.tick();
+                accumTri(shell, shell_comps, cid, shell.prim(id, k), &ncov, &total_area2);
+            }
+        }
+    } else {
+        for (0..shell.mesh.indices.len / 3) |ti| {
+            try c.tick();
+            accumTri(shell, shell_comps, cid, @intCast(ti), &ncov, &total_area2);
+        }
+    }
+    if (total_area2 <= 1e-18) return invalid;
+
+    const raw_basis = jacobiBasis(ncov);
+    var eig_vals: [3]f64 = undefined;
+    inline for (0..3) |k| {
+        const b: [3]f64 = raw_basis[k];
+        var sum: f64 = 0;
+        inline for (0..3) |r| {
+            inline for (0..3) |col| sum += b[r] * ncov[r][col] * b[col];
+        }
+        eig_vals[k] = sum;
+    }
+    var order = [3]usize{ 0, 1, 2 };
+    if (eig_vals[order[0]] > eig_vals[order[1]]) std.mem.swap(usize, &order[0], &order[1]);
+    if (eig_vals[order[1]] > eig_vals[order[2]]) std.mem.swap(usize, &order[1], &order[2]);
+    if (eig_vals[order[0]] > eig_vals[order[1]]) std.mem.swap(usize, &order[0], &order[1]);
+
+    var lo = [3]f64{ t.inf, t.inf, t.inf };
+    var hi = [3]f64{ -t.inf, -t.inf, -t.inf };
+    for (shell_comps.unique_verts[comp.first_vert..][0..comp.vert_count], 0..) |lv, vi| {
+        if (vi % 64 == 0) try c.tick();
+        const w = shell.m.apply(lv);
+        inline for (0..3) |k| {
+            const p = dot(w, raw_basis[k]);
+            lo[k] = @min(lo[k], p);
+            hi[k] = @max(hi[k], p);
+        }
+    }
+    const base = scale(raw_basis[0], 0.5 * (lo[0] + hi[0])) +
+        scale(raw_basis[1], 0.5 * (lo[1] + hi[1])) +
+        scale(raw_basis[2], 0.5 * (lo[2] + hi[2]));
+    return .{ .basis = raw_basis, .order = order, .base = base, .valid = true };
+}
+
+/// Evaluate a candidate cavity point `center` (already confirmed outside
+/// `shell_comp` and inside `host`) on the sliced plane `(plane_origin, sweep)`
+/// against `shell_comp`'s exact closed 2D cross-section loops. Tests both
+/// `inner_loop` edge normals (all edges visited, collinear walls merged, angle-
+/// bucketed without skipping any wall) and `host`'s principal axes projected into
+/// the slice plane, requiring an opposing-wall through crossing (`+d` and `-d`).
+noinline fn probeSliceCavity(
+    shell_comp: Shape,
+    host: Shape,
+    host_frame: ComponentFrame,
+    center: V,
+    plane_origin: V,
+    sweep: V,
+    u: V,
+    v: V,
+    loop_pts: []const [2]f64,
+    loops: []const Loop2D,
+    c: *t.Control,
+) !f64 {
+    const c2 = slicePoint2D(center, plane_origin, u, v);
+    var enc_count: usize = 0;
+    var inner_idx: ?usize = null;
+    var outer_idx: ?usize = null;
+    for (loops, 0..) |lp, li| {
+        const pts = loop_pts[lp.start..][0..lp.len];
+        switch (pointInLoop2D(c2, pts)) {
+            .on_edge => return 0,
+            .outside => {},
+            .inside => {
+                enc_count += 1;
+                if (inner_idx == null or lp.abs_area < loops[inner_idx.?].abs_area) {
+                    outer_idx = inner_idx;
+                    inner_idx = li;
+                } else if (outer_idx == null or lp.abs_area < loops[outer_idx.?].abs_area) {
+                    outer_idx = li;
+                }
+            },
+        }
+    }
+    // Must lie strictly inside an enclosed void: even non-zero loop nesting (>= 2).
+    if (enc_count < 2 or enc_count % 2 != 0) return 0;
+    const inner_lp = loops[inner_idx.?];
+    const outer_lp = loops[outer_idx.?];
+    if (inner_lp.abs_area <= 0.25 * outer_lp.abs_area) return 0;
+
+    const inner_pts = loop_pts[inner_lp.start..][0..inner_lp.len];
+    const outer_pts = loop_pts[outer_lp.start..][0..outer_lp.len];
+
+    // Visit EVERY edge of `inner_pts` (zero stride skipping) and bin distinct edge
+    // normals into 32 angular buckets across [0, pi) so flat walls can never be
+    // crowded out by finely tessellated curves or subdivided adjacent sides.
+    const num_bins: usize = 32;
+    var bin_valid: [num_bins]bool = @splat(false);
+    var bin_norm: [num_bins][2]f64 = undefined;
+    var bin_len: [num_bins]f64 = @splat(0);
+    const n_edges = inner_pts.len;
+    for (0..n_edges) |ei| {
+        try c.tick();
+        const p0 = inner_pts[ei];
+        const p1 = inner_pts[(ei + 1) % n_edges];
+        const dx = p1[0] - p0[0];
+        const dy = p1[1] - p0[1];
+        const l = @sqrt(dx * dx + dy * dy);
+        if (l <= 1e-12) continue;
+        var nx = -dy / l;
+        var ny = dx / l;
+        if (ny < 0 or (ny == 0 and nx < 0)) {
+            nx = -nx;
+            ny = -ny;
+        }
+        const ang = std.math.atan2(ny, nx);
+        const bi = @min(num_bins - 1, @as(usize, @intFromFloat(@max(0.0, ang / std.math.pi * @as(f64, @floatFromInt(num_bins))))));
+        if (!bin_valid[bi] or l > bin_len[bi]) {
+            bin_valid[bi] = true;
+            bin_norm[bi] = .{ nx, ny };
+            bin_len[bi] = l;
+        }
+    }
+
+    var all_normals: [num_bins][2]f64 = undefined;
+    var all_widths: [num_bins]f64 = undefined;
+    var n_all: usize = 0;
+    for (0..num_bins) |bi| {
+        if (!bin_valid[bi]) continue;
+        const n2 = bin_norm[bi];
+        var dup = false;
+        for (all_normals[0..n_all]) |prev| {
+            if (@abs(prev[0] * n2[0] + prev[1] * n2[1]) > 1.0 - 1e-6) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        var p_lo = t.inf;
+        var p_hi = -t.inf;
+        for (inner_pts) |pt| {
+            const proj = pt[0] * n2[0] + pt[1] * n2[1];
+            p_lo = @min(p_lo, proj);
+            p_hi = @max(p_hi, proj);
+        }
+        all_normals[n_all] = n2;
+        all_widths[n_all] = p_hi - p_lo;
+        n_all += 1;
+    }
+    if (n_all == 0) return 0;
+
+    // Pick up to 8 loop normals (always including the narrowest caliper width) plus
+    // up to 3 host principal axes projected onto plane P (handles diagonal beams).
+    var sel_normals: [11][2]f64 = undefined;
+    var n_sel: usize = 0;
+    if (n_all <= 8) {
+        for (0..n_all) |k| sel_normals[k] = all_normals[k];
+        n_sel = n_all;
+    } else {
+        var min_k: usize = 0;
+        for (1..n_all) |k| if (all_widths[k] < all_widths[min_k]) {
+            min_k = k;
+        };
+        sel_normals[0] = all_normals[min_k];
+        n_sel = 1;
+        for (1..8) |s_idx| {
+            const idx = (min_k + (s_idx * n_all) / 8) % n_all;
+            sel_normals[n_sel] = all_normals[idx];
+            n_sel += 1;
+        }
+    }
+    if (host_frame.valid) {
+        for (host_frame.basis) |hb| {
+            const hx = dot(hb, u);
+            const hy = dot(hb, v);
+            const hl = @sqrt(hx * hx + hy * hy);
+            if (hl <= 1e-6) continue;
+            const n2 = [2]f64{ hx / hl, hy / hl };
+            var dup = false;
+            for (sel_normals[0..n_sel]) |prev| {
+                if (@abs(prev[0] * n2[0] + prev[1] * n2[1]) > 1.0 - 1e-6) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup and n_sel < sel_normals.len) {
+                sel_normals[n_sel] = n2;
+                n_sel += 1;
+            }
+        }
+    }
+
+    const step = eps * 32;
+    var span = t.inf;
+    var min_chord = t.inf;
+    var has_opposing_pair = false;
+
+    for (sel_normals[0..n_sel]) |n2| {
+        const ax3 = scale(u, n2[0]) + scale(v, n2[1]);
+        const dirs2 = [2][2]f64{ n2, .{ -n2[0], -n2[1] } };
+        const dirs3 = [2]V{ ax3, -ax3 };
+        var inner_d: [2]f64 = undefined;
+        var outer_d: [2]f64 = undefined;
+        var thickness: [2]f64 = undefined;
+        var across_d: [2]f64 = undefined;
+
+        for (0..2) |si| {
+            const id = rayLoop2D(c2, dirs2[si], inner_pts, step);
+            if (!std.math.isFinite(id) or id <= step) return 0;
+            const od = rayLoop2D(c2, dirs2[si], outer_pts, id + step);
+            if (!std.math.isFinite(od) or od <= id + step) return 0;
+            const thick = od - id;
+            const probe_wall = center + scale(dirs3[si], id + 0.5 * thick);
+            const in_wall = try ray(shell_comp, probe_wall, c);
+            if (!in_wall.inside or in_wall.grazed) return 0;
+            const probe_out = center + scale(dirs3[si], od + step);
+            const out_shell = try ray(shell_comp, probe_out, c);
+            if (out_shell.inside or out_shell.grazed) return 0;
+            const across = try rayExit(host, center, dirs3[si], c);
+            if (across.grazed or !std.math.isFinite(across.exit) or across.exit <= step) return 0;
+            inner_d[si] = id;
+            outer_d[si] = od;
+            thickness[si] = thick;
+            across_d[si] = across.exit;
+        }
+        const cavity_w = inner_d[0] + inner_d[1];
+        if (thickness[0] >= cavity_w * 0.25 or thickness[1] >= cavity_w * 0.25) return 0;
+
+        var blocked_w: f64 = 0;
+        var side_pierced = [2]bool{ false, false };
+        var side_chord = [2]f64{ t.inf, t.inf };
+        for (0..2) |si| {
+            blocked_w += @min(inner_d[si], across_d[si]);
+            if (across_d[si] > outer_d[si] + step) {
+                const witness = center + scale(dirs3[si], inner_d[si] + 0.5 * thickness[si]);
+                const hw = try ray(host, witness, c);
+                if (!hw.inside or hw.grazed) continue;
+                var chord_length: f64 = 0;
+                var axial_ok = true;
+                for ([_]V{ sweep, -sweep }) |along| {
+                    const beam = try rayExit(host, witness, along, c);
+                    const duct = try rayExit(shell_comp, witness, along, c);
+                    if (beam.grazed or duct.grazed or
+                        !std.math.isFinite(beam.exit) or !std.math.isFinite(duct.exit))
+                    {
+                        axial_ok = false;
+                        break;
+                    }
+                    // If the shell terminates inside the host along the sweep axis,
+                    // this is a stubbing end-cap clash rather than a through-duct.
+                    if (duct.exit <= beam.exit + step) return 0;
+                    chord_length += beam.exit;
+                }
+                if (axial_ok) {
+                    side_pierced[si] = true;
+                    side_chord[si] = chord_length;
+                }
+            }
+        }
+        // A true through-obstruction must pierce opposing walls (+d and -d) across
+        // the cavity continuously so single-wall penetrations can never spoof it.
+        if (side_pierced[0] and side_pierced[1]) {
+            has_opposing_pair = true;
+            min_chord = @min(min_chord, @min(side_chord[0], side_chord[1]));
+        }
+        span = @min(span, blocked_w);
+    }
+    if (!has_opposing_pair) return 0;
+    span = @min(span, min_chord);
+    return if (std.math.isFinite(span) and span > eps) span else 0;
+}
+
+/// Measure through-obstruction span for one closed shell component (`cid`)
+/// against a crossed closed `host`. Reuses cached area-weighted normal-PCA
+/// frames and fast-rejects solid candidates before slicing `shell` so large
+/// multi-duct × subdivided-beam scenes stay linear in work.
+noinline fn componentObstruction(
+    alloc: std.mem.Allocator,
+    shell: Shape,
+    shell_comps: Components,
+    cid: u32,
+    comp: Component,
+    shell_frame: ComponentFrame,
+    host: Shape,
+    host_frame: ComponentFrame,
+    comp_ov: Box,
+    hit_box: Box,
+    pair_witness: CrossWitness,
+    c: *t.Control,
+) !f64 {
+    if (!shell_frame.valid or comp.vert_count < 6) return 0;
+    const comp_world_box = shell.m.bounds(comp.bounds);
+    const ov_center = comp_ov.center();
+    const local_hit = Box{ .lo = @max(hit_box.lo, comp_ov.lo), .hi = @min(hit_box.hi, comp_ov.hi) };
+    const has_local_hit = local_hit.lo[0] <= local_hit.hi[0] and local_hit.lo[1] <= local_hit.hi[1] and local_hit.lo[2] <= local_hit.hi[2];
+    const ref = pair_witness.mean() orelse (if (has_local_hit) local_hit.center() else ov_center);
+
+    var shell_comp = shell;
+    shell_comp.only_comp = cid;
+    shell_comp.only_comp_box = comp_world_box;
+
+    var segs: std.ArrayList(SliceSeg2) = .empty;
+    defer segs.deinit(alloc);
+    var loop_pts: std.ArrayList([2]f64) = .empty;
+    defer loop_pts.deinit(alloc);
+    var loops: std.ArrayList(Loop2D) = .empty;
+    defer loops.deinit(alloc);
+
+    // Cache candidate-point 3D parity across all 3 candidate sweep axes so
+    // duplicate points (e.g. `c_axis == c_host == ref == ov_plane`) are ray-tested once.
+    var tested_pts: [12]V = undefined;
+    var tested_ok: [12]bool = undefined;
+    var n_tested: usize = 0;
+
+    var best: f64 = 0;
+    for (0..3) |zi| {
+        const k_sw = shell_frame.order[zi];
+        const sweep = shell_frame.basis[k_sw];
+        const u = shell_frame.basis[(k_sw + 1) % 3];
+        const v = shell_frame.basis[(k_sw + 2) % 3];
+        const c_axis = shell_frame.base + scale(sweep, dot(ref - shell_frame.base, sweep));
+        const host_sw = host_frame.basis[host_frame.order[0]];
+        const host_axis_pt = if (host_frame.valid)
+            host_frame.base + scale(host_sw, dot(ref - host_frame.base, host_sw))
+        else
+            ref;
+        const c_host = host_axis_pt + scale(sweep, dot(ref - host_axis_pt, sweep));
+        const ov_plane = ov_center + scale(sweep, dot(ref - ov_center, sweep));
+
+        const cands: [4]V = .{ c_axis, c_host, ref, ov_plane };
+        var valid_cands: [4]V = undefined;
+        var n_valid: usize = 0;
+        for (cands) |cand| {
+            var dup_valid = false;
+            for (valid_cands[0..n_valid]) |prev| {
+                const diff = cand - prev;
+                if (dot(diff, diff) <= (eps * 16) * (eps * 16)) {
+                    dup_valid = true;
+                    break;
+                }
+            }
+            if (dup_valid) continue;
+            var cached_ok: ?bool = null;
+            for (0..n_tested) |ti| {
+                const diff = cand - tested_pts[ti];
+                if (dot(diff, diff) <= (eps * 16) * (eps * 16)) {
+                    cached_ok = tested_ok[ti];
+                    break;
+                }
+            }
+            const ok = if (cached_ok) |prev_ok| prev_ok else blk: {
+                // Fast 3D parity pre-check before slicing: skip slicing completely
+                // when `shell_comp` is solid (or `host` does not fill the cavity).
+                const cav = try ray(shell_comp, cand, c);
+                const res_ok = if (cav.inside or cav.grazed) false else blk2: {
+                    const sol = try ray(host, cand, c);
+                    break :blk2 sol.inside and !sol.grazed;
+                };
+                if (n_tested < tested_pts.len) {
+                    tested_pts[n_tested] = cand;
+                    tested_ok[n_tested] = res_ok;
+                    n_tested += 1;
+                }
+                break :blk res_ok;
+            };
+            if (ok) {
+                valid_cands[n_valid] = cand;
+                n_valid += 1;
+            }
+        }
+        if (n_valid == 0) continue;
+
+        segs.clearRetainingCapacity();
+        loop_pts.clearRetainingCapacity();
+        loops.clearRetainingCapacity();
+        try sliceComponent2D(alloc, shell, shell_comps, cid, comp_world_box, c_axis, sweep, u, v, &segs, c);
+        if (!(try chainSliceLoops(alloc, segs.items, &loop_pts, &loops))) continue;
+
+        for (valid_cands[0..n_valid]) |center| {
+            const span = try probeSliceCavity(shell_comp, host, host_frame, center, c_axis, sweep, u, v, loop_pts.items, loops.items, c);
+            if (span > best) best = span;
+            if (best > eps) break;
+        }
+        if (best > eps) break;
+    }
+    return best;
+}
+
+/// Only runs after a confirmed material crossing with positive depth (`hit.depth > eps`).
+/// For each crossed closed-component pair whose overlap cap exceeds `hit.depth`, checks
+/// whether a thin-walled hollow closed shell passes through a solid host so standard
+/// tolerances (e.g. 1–5 mm) do not hide a through-duct behind its sheet thickness.
+noinline fn measureThroughObstruction(
+    alloc: std.mem.Allocator,
+    a: Shape,
+    a_comps: Components,
+    b: Shape,
+    b_comps: Components,
+    cross_pairs: *const std.AutoHashMapUnmanaged(CrossPair, CrossWitness),
+    a_from_b: ?t.Transform,
+    b_from_a: ?t.Transform,
+    hit: *Hit,
+    c: *t.Control,
+) !void {
+    if (!a_comps.any_closed or !b_comps.any_closed) return;
+    // Cache normal-PCA frames per component for this pair inspection so shared
+    // multi-crossing hosts (e.g. 512 ducts crossing one subdivided beam) are
+    // analyzed once instead of once per crossing pair.
+    const a_frames = try alloc.alloc(?ComponentFrame, a_comps.items.len);
+    defer alloc.free(a_frames);
+    @memset(a_frames, null);
+    const b_frames = try alloc.alloc(?ComponentFrame, b_comps.items.len);
+    defer alloc.free(b_frames);
+    @memset(b_frames, null);
+
+    var it = cross_pairs.iterator();
+    while (it.next()) |entry| {
+        try c.tick();
+        const pair = entry.key_ptr.*;
+        const witness = entry.value_ptr.*;
+        const ca = a_comps.items[pair.a];
+        const cb = b_comps.items[pair.b];
+        if (!ca.closed or !cb.closed) continue;
+        const ab_comp = a.m.bounds(ca.bounds);
+        const bb_comp = b.m.bounds(cb.bounds);
+        const comp_ov = Box{ .lo = @max(ab_comp.lo, bb_comp.lo), .hi = @min(ab_comp.hi, bb_comp.hi) };
+        const ov_min = @reduce(.Min, comp_ov.hi - comp_ov.lo);
+        if (ov_min <= hit.depth + eps) continue;
+        const comp_cap = @min(
+            ov_min,
+            boxOverlapDepth(ca.bounds, a.m, cb.bounds, a_from_b),
+            boxOverlapDepth(cb.bounds, b.m, ca.bounds, b_from_a),
+        );
+        if (comp_cap <= hit.depth + eps) continue;
+        if (a_frames[pair.a] == null) a_frames[pair.a] = try computeComponentFrame(a, a_comps, pair.a, ca, c);
+        if (b_frames[pair.b] == null) b_frames[pair.b] = try computeComponentFrame(b, b_comps, pair.b, cb, c);
+        const fa = a_frames[pair.a].?;
+        const fb = b_frames[pair.b].?;
+        const span_ab = try componentObstruction(alloc, a, a_comps, pair.a, ca, fa, b, fb, comp_ov, hit.box, witness, c);
+        const span_ba = try componentObstruction(alloc, b, b_comps, pair.b, cb, fb, a, fa, comp_ov, hit.box, witness, c);
+        const span = @min(@max(span_ab, span_ba), comp_cap);
+        if (span > hit.depth) hit.depth = span;
+    }
 }
 
 /// Split triangle `tr` by a 3D plane `(plane_pt, plane_n)` into 1..3 child

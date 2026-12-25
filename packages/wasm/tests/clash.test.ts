@@ -669,5 +669,34 @@ END-ISO-10303-21;
         s.dispose()
       }
     }
+
+    // #119: thin-walled circular and rectangular ducts passing through a solid beam survive 5 mm tolerance.
+    const ductThroughBeamIfc = (profile: string) => `ISO-10303-21;
+HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;
+DATA;
+#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);#3=IFCUNITASSIGNMENT((#5));
+#4=IFCAXIS2PLACEMENT3D(#6,$,$);#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#6=IFCCARTESIANPOINT((0.,0.,0.));#7=IFCLOCALPLACEMENT($,#4);#8=IFCDIRECTION((0.,0.,1.));
+#9=${profile};#10=IFCEXTRUDEDAREASOLID(#9,$,#8,2.);#11=IFCSHAPEREPRESENTATION(#2,'Body','SweptSolid',(#10));#12=IFCPRODUCTDEFINITIONSHAPE($,$,(#11));
+#13=IFCDUCTSEGMENT('0000000000000000000013',$,'duct',$,$,#7,#12,$,.RIGIDSEGMENT.);
+#19=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,3.,0.6);#18=IFCCARTESIANPOINT((0.,0.05,0.9));#17=IFCAXIS2PLACEMENT3D(#18,$,$);#20=IFCEXTRUDEDAREASOLID(#19,#17,#8,0.2);#21=IFCSHAPEREPRESENTATION(#2,'Body','SweptSolid',(#20));#22=IFCPRODUCTDEFINITIONSHAPE($,$,(#21));
+#23=IFCBEAM('0000000000000000000023',$,'beam',$,$,#7,#22,$,.BEAM.);
+ENDSEC;END-ISO-10303-21;`
+    for (const [profile, minDepth] of [
+      ['IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,$,$,0.08,0.003)', 0.15],
+      ['IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,$,$,0.08,0.0006)', 0.15],
+      ['IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,$,0.5,0.2,0.0008,$,$)', 0.19],
+    ] as const) {
+      const ds = await runtime.openSession(new TextEncoder().encode(ductThroughBeamIfc(profile)), { worker: false })
+      try {
+        await ds.prepareSnapshot()
+        for (const hardToleranceM of [0, 0.001, 0.005]) {
+          const { rows } = await ds.detectClashes({ mode: 'hard', hardToleranceM })
+          expect(rows).toHaveLength(1)
+          expect(rows[0]!.penetration_depth_m).toBeGreaterThanOrEqual(minDepth)
+        }
+      } finally {
+        ds.dispose()
+      }
+    }
   })
 })
