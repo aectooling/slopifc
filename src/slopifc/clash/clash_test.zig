@@ -4000,4 +4000,18 @@ test "hollow pipe-vs-pipe round-3 regressions: multi-waist sleeve, competing 2D 
             try std.testing.expectApproxEqAbs(d_ab, d_ba, 1e-5);
         }
     }
+
+    // 4. Steep 45-degree reducer (radii 100-150 mm, length 50 mm, wall 0.6 mm) + perpendicular DN50
+    //    at y = 0.144 m, z = 0.025 m must not misclassify steep inner walls as exterior (~5.693 mm,
+    //    detected at 5 mm tol across both orientations and both ID orders).
+    {
+        const steep_red = try buildSplitEdgeTubeMesh(a, 32, 0.10, 0.15, 0.0006, 0.05, false, ident);
+        const mb = shiftM(across, 0, 0.144, 0.025);
+        for ([2][2]t.Transform{ .{ ident, mb }, .{ rot, mulM(rot, mb) } }) |pair_m| {
+            const d_ab = try runDepth(a, &.{ steep_red, small }, pair_m[0], pair_m[1], false, 0.005);
+            const d_ba = try runDepth(a, &.{ steep_red, small }, pair_m[0], pair_m[1], true, 0.005);
+            try std.testing.expect(d_ab > 0.0055 and d_ab < 0.006);
+            try std.testing.expectApproxEqAbs(d_ab, d_ba, 1e-5);
+        }
+    }
 }

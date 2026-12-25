@@ -4395,7 +4395,7 @@ noinline fn isOuterTriangle(
                 // tilts axially and exits an open mouth) using the purely transverse
                 // projection confirmed by the cached 2D slice at `tz_q`.
                 const sw_dot = dot(n_out, h_sec.sweep);
-                if (@abs(sw_dot) > 0.02 and @abs(sw_dot) < 0.70) {
+                if (@abs(sw_dot) > 0.02 and @abs(sw_dot) < 0.99) {
                     const qq = q_air - h_sec.orig;
                     const tz_q = dot(qq, h_sec.sweep);
                     if (tz_q >= h_sec.t_lo - st and tz_q <= h_sec.t_hi + st) {
@@ -6744,5 +6744,61 @@ test "90-degree hollow elbow outer classification ignores all cavity triangles a
         try std.testing.expectApproxEqAbs(expected_outer, got_outer, 1e-7);
         const verified_r = try verifyHollowWitness(a, sh, cp, 0, comp, sec, pc, 0.004, &ctrl);
         try std.testing.expectApproxEqAbs(@as(f64, 0.004), verified_r, 1e-7);
+    }
+
+    // Also verify a steep 45-degree hollow reducer (r = 0.10 -> 0.15 m, len = 0.05 m, wall = 0.6 mm)
+    // classifies all 64 inner-wall triangles as interior and all 64 outer-wall + 128 annular end-cap
+    // triangles as exterior under both ident and rot.
+    {
+        const r_sides: u32 = 32;
+        var rv: std.ArrayList(f32) = .empty;
+        var ri: std.ArrayList(u32) = .empty;
+        var rb = Box{};
+        for ([_]struct { r0: f64, r1: f64 }{
+            .{ .r0 = 0.10, .r1 = 0.15 },
+            .{ .r0 = 0.10 - 0.0006, .r1 = 0.15 - 0.0006 },
+        }) |pair_r| {
+            for ([_]struct { z: f64, r: f64 }{ .{ .z = 0.0, .r = pair_r.r0 }, .{ .z = 0.05, .r = pair_r.r1 } }) |ring| {
+                for (0..r_sides) |k| {
+                    const ang = 2.0 * std.math.pi * @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(r_sides));
+                    const pt: [3]f32 = .{ @floatCast(ring.r * @cos(ang)), @floatCast(ring.r * @sin(ang)), @floatCast(ring.z) };
+                    try rv.appendSlice(a, &pt);
+                    rb = rb.join(Box.point(.{ pt[0], pt[1], pt[2] }));
+                }
+            }
+        }
+        for (0..r_sides) |k| {
+            const i: u32 = @intCast(k);
+            const j = (i + 1) % r_sides;
+            try pushQuad(a, &ri, i, j, j + r_sides, i + r_sides); // outer wall (cls 0)
+            try pushQuad(a, &ri, 2 * r_sides + i, 3 * r_sides + i, 3 * r_sides + j, 2 * r_sides + j); // inner wall (cls 1)
+            try pushQuad(a, &ri, i, 2 * r_sides + i, 2 * r_sides + j, j); // bottom cap (cls 2)
+            try pushQuad(a, &ri, r_sides + i, r_sides + j, 3 * r_sides + j, 3 * r_sides + i); // top cap (cls 2)
+        }
+        const rm = t.Mesh{ .vertices = rv.items, .indices = ri.items, .stride = 3, .bounds = rb };
+        const r_tcount = rm.indices.len / 3;
+        const r_boxes = try a.alloc(Box, r_tcount);
+        for (r_boxes, 0..) |*b, idx| b.* = Box.triangle(rm.triangle(@intCast(idx)));
+        const r_cp = try buildComponents(a, a, rm, &ctrl);
+        const r_tree = try Tree.build(a, r_boxes, &ctrl);
+        for ([2]t.Transform{ ident, rot }) |xf| {
+            var sh = Shape{ .mesh = rm, .m = xf, .tree = r_tree, .comps = r_cp, .ray_dirs = shapeRayDirs(xf, r_cp.ray_basis), .ray_dirs_ready = true };
+            sh.bindRayTree();
+            const comp = r_cp.items[0];
+            const wb = xf.bounds(comp.bounds);
+            const fr = try computeComponentFrame(sh, r_cp, 0, comp, &ctrl);
+            const sec = (try extractHollowSection(a, sh, r_cp, 0, comp, fr, xf.apply(.{ 0, 0.144, 0.025 }), &ctrl)).?;
+            defer sec.deinit(a);
+            var cache = SliceCache{};
+            defer cache.deinit(a);
+            var sc = sh;
+            sc.only_comp = 0;
+            sc.only_comp_box = wb;
+            for (0..r_tcount) |ti| {
+                const cls = @min(@as(usize, 2), (ti % 8) / 2);
+                const outer = try isOuterTriangle(a, sh, sc, r_cp, 0, wb, sec, sh.tri(@intCast(ti)), &cache, &ctrl);
+                try std.testing.expectEqual(cls != 1, outer);
+            }
+        }
     }
 }
