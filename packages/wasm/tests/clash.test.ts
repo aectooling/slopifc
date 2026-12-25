@@ -835,4 +835,76 @@ ${pipe(10, 'A', a[0], a[1], '$')}${pipe(20, 'B', b[0], b[1], '#33')}ENDSEC;END-I
       }
     }
   })
+
+  it('handles interlocking combs cleanly across flush, separated, and clashing positions (#324)', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const runCombs = async (teeth: number, apartMm: number, pairs: number) => {
+      const model = await runtime.createModel({ schema: 'IFC4' })
+      try {
+        const { bodyContext, spatial } = model.edit.bootstrap({
+          projectName: 'P',
+          lengthPrefix: 'milli',
+          spatial: { site: 'S', building: 'B', storey: 'G' },
+        })
+        const edge = Array.from({ length: teeth }, (_, n) => [
+          n * 100, 0, n * 100 + 50, 0, n * 100 + 50, 50, n * 100 + 100, 50,
+        ]).flat()
+        const long = teeth * 100
+        const lower = [...edge, long, -50, 0, -50]
+        const upper = [...edge, long, 100, 0, 100]
+        const n = BigInt(lower.length / 2)
+        const { solidIDs } = model.edit.addSweptSolids({
+          profileKinds: new Uint8Array(2).fill(IfcProfileKind.polyline),
+          profileParameters: new Float64Array(8),
+          placements: { positions: new Float64Array(6) },
+          kinds: new Uint8Array(2).fill(IfcSweepKind.extrusion),
+          directions: Float64Array.of(0, 0, 1, 0, 0, 1),
+          depthsOrAngles: Float64Array.of(50, 50),
+          ringPoints: Float64Array.of(...lower, ...upper),
+          ringOffsets: BigUint64Array.of(0n, n, 2n * n),
+          profileRingOffsets: BigUint64Array.of(0n, 1n, 2n),
+        })
+        const every = Array.from({ length: 2 * pairs }, (_, q) => q)
+        model.edit.addProducts({
+          typeNames: every.map(() => 'IfcMember'),
+          placements: {
+            positions: Float64Array.from(every.flatMap((q) => [0, (q % 2) * apartMm, Math.floor(q / 2) * 200])),
+          },
+          containers: new BigUint64Array(2 * pairs).fill(spatial!.storey),
+          bodyContext,
+          items: BigUint64Array.from(every, (q) => solidIDs[q % 2]!),
+          itemOffsets: BigUint64Array.from([...every, 2 * pairs], BigInt),
+        })
+        const session = await runtime.openSession(model.edit.save(), { worker: false })
+        try {
+          await session.prepareSnapshot()
+          return await session.detectClashes({
+            mode: 'hard',
+            hardToleranceM: 0.0001,
+            checkContainment: false,
+          })
+        } finally {
+          session.dispose()
+        }
+      } finally {
+        model.close()
+      }
+    }
+
+    // Flush (0 mm) and separated (5 mm) combs report 0 hard clashes and stay well below the 50M budget.
+    for (const apartMm of [0, 5]) {
+      const r16 = await runCombs(16, apartMm, 10)
+      expect(r16.rows, `16 teeth apart=${apartMm}mm`).toHaveLength(0)
+      expect(r16.summary.partial).toBe(false)
+    }
+    // 100 pairs of 32-tooth flush combs previously exhausted the default 50M workBudget.
+    const r32 = await runCombs(32, 0, 100)
+    expect(r32.rows).toHaveLength(0)
+    expect(r32.summary.partial).toBe(false)
+
+    // Positive control: shifting the upper comb down by 1 mm detects the exact 1 mm clash.
+    const overlap = await runCombs(16, -1, 1)
+    expect(overlap.rows).toHaveLength(1)
+    expect(overlap.rows[0]!.penetration_depth_m).toBeCloseTo(0.001, 4)
+  })
 })

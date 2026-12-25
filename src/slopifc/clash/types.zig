@@ -7,7 +7,7 @@ pub fn scale(v: V, t: f64) V {
 pub fn dot(a: V, b: V) f64 {
     return @reduce(.Add, a * b);
 }
-pub noinline fn cross(a: V, b: V) V {
+pub fn cross(a: V, b: V) V {
     return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
 }
 pub const inf = std.math.inf(f64);
@@ -17,31 +17,31 @@ pub const Box = struct {
     pub fn point(p: V) Box {
         return .{ .lo = p, .hi = p };
     }
-    pub noinline fn join(a: Box, b: Box) Box {
+    pub fn join(a: Box, b: Box) Box {
         return .{ .lo = @min(a.lo, b.lo), .hi = @max(a.hi, b.hi) };
     }
     pub fn center(a: Box) V {
         return scale(a.lo + a.hi, 0.5);
     }
-    pub noinline fn area(a: Box) f64 {
+    pub fn area(a: Box) f64 {
         const e = @max(a.hi - a.lo, @as(V, @splat(0)));
         return e[0] * e[1] + e[1] * e[2] + e[2] * e[0];
     }
-    pub noinline fn distance(a: Box, b: Box) f64 {
+    pub fn distance(a: Box, b: Box) f64 {
         const d = @max(@max(a.lo - b.hi, b.lo - a.hi), @as(V, @splat(0)));
         return dot(d, d);
     }
     pub fn contains(a: Box, b: Box) bool {
         return @reduce(.And, a.lo <= b.lo) and @reduce(.And, a.hi >= b.hi);
     }
-    pub noinline fn triangle(t: Tri) Box {
+    pub fn triangle(t: Tri) Box {
         return .{ .lo = @min(t[0], t[1], t[2]), .hi = @max(t[0], t[1], t[2]) };
     }
 };
 pub const Transform = struct {
     cols: [3]V,
     offset: V,
-    noinline fn linear(m: Transform, v: V) V {
+    fn linear(m: Transform, v: V) V {
         return scale(m.cols[0], v[0]) + scale(m.cols[1], v[1]) + scale(m.cols[2], v[2]);
     }
     pub fn determinant(m: Transform) f64 {
@@ -56,10 +56,10 @@ pub const Transform = struct {
         const inv = Transform{ .offset = @splat(0), .cols = .{ .{ x[0], y[0], z[0] }, .{ x[1], y[1], z[1] }, .{ x[2], y[2], z[2] } } };
         return .{ .offset = inv.linear(other.offset - m.offset), .cols = .{ inv.linear(other.cols[0]), inv.linear(other.cols[1]), inv.linear(other.cols[2]) } };
     }
-    pub noinline fn apply(m: Transform, v: V) V {
+    pub fn apply(m: Transform, v: V) V {
         return m.offset + m.linear(v);
     }
-    pub noinline fn bounds(m: Transform, b: Box) Box {
+    pub fn bounds(m: Transform, b: Box) Box {
         var out = Box.point(m.offset);
         for (m.cols, 0..) |col, i| {
             const a = scale(col, @as([3]f64, b.lo)[i]);
@@ -100,7 +100,7 @@ pub const Control = struct {
     req: Request,
     work: u64 = 0,
     poll: ?*const fn () bool = null,
-    pub noinline fn tick(c: *Control) !void {
+    pub fn tick(c: *Control) !void {
         if (c.work % 1024 == 0 and c.poll != null and c.poll.?()) return error.Cancelled;
         c.work += 1;
         if (c.req.cancel_at_work != 0 and c.work >= c.req.cancel_at_work) return error.Cancelled;
@@ -112,7 +112,7 @@ pub const Mesh = struct {
     indices: []const u32,
     stride: u32,
     bounds: Box,
-    pub noinline fn triangle(m: Mesh, i: u32) Tri {
+    pub fn triangle(m: Mesh, i: u32) Tri {
         var t: Tri = undefined;
         for (&t, m.indices[3 * @as(usize, i) ..][0..3]) |*p, id| {
             const xyz = m.vertices[@as(usize, id) * m.stride ..][0..3];

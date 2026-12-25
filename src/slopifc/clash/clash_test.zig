@@ -2644,6 +2644,7 @@ test "review regressions: component-local cancellation, large-offset cap, OOM sa
                 if (comps.tri_comp.len != 0) alloc.free(comps.tri_comp);
                 if (comps.tri_closed_bits.len != 0) alloc.free(comps.tri_closed_bits);
                 if (comps.tri_cancelled_bits.len != 0) alloc.free(comps.tri_cancelled_bits);
+                if (comps.tri_convex_nbr.len != 0) alloc.free(comps.tri_convex_nbr);
                 if (comps.ray_tree) |rt| {
                     alloc.free(rt.nodes);
                     alloc.free(rt.ids);
@@ -4013,5 +4014,236 @@ test "hollow pipe-vs-pipe round-3 regressions: multi-waist sleeve, competing 2D 
             try std.testing.expect(d_ab > 0.0055 and d_ab < 0.006);
             try std.testing.expectApproxEqAbs(d_ab, d_ba, 1e-5);
         }
+    }
+}
+
+fn buildInterlockingCombMesh(a: std.mem.Allocator, teeth: u32, upper: bool) !t.Mesh {
+    const pitch: f64 = 0.05;
+    const width: f64 = 0.05;
+    const depth: f64 = 0.05;
+    const long: f64 = @as(f64, @floatFromInt(teeth)) * 2.0 * pitch;
+
+    // 2D comb perimeter matching issue #324: `4*teeth + 2` vertices ->
+    // `8*teeth + 4` side triangles + `2*(4*teeth) = 8*teeth` ear-clipped cap triangles.
+    var poly: std.ArrayList([2]f64) = .empty;
+    defer poly.deinit(a);
+    for (0..teeth) |k| {
+        const x0 = @as(f64, @floatFromInt(k)) * 2.0 * pitch;
+        try poly.append(a, .{ x0, 0 });
+        try poly.append(a, .{ x0 + pitch, 0 });
+        try poly.append(a, .{ x0 + pitch, width });
+        try poly.append(a, .{ x0 + 2.0 * pitch, width });
+    }
+    const base_y: f64 = if (upper) 2.0 * width else -width;
+    try poly.append(a, .{ long, base_y });
+    try poly.append(a, .{ 0, base_y });
+
+    const n: u32 = @intCast(poly.items.len);
+    var verts: std.ArrayList(f32) = .empty;
+    var idx: std.ArrayList(u32) = .empty;
+    var bounds = t.Box{};
+    for ([_]f64{ 0.0, depth }) |z| {
+        for (poly.items) |pt| {
+            try verts.appendSlice(a, &.{ @floatCast(pt[0]), @floatCast(pt[1]), @floatCast(z) });
+            bounds = bounds.join(t.Box.point(.{ pt[0], pt[1], z }));
+        }
+    }
+
+    // Side quads with outward normals (lower polygon is CW in XY, upper is CCW in XY).
+    for (0..n) |i_us| {
+        const i: u32 = @intCast(i_us);
+        const j: u32 = (i + 1) % n;
+        if (upper) {
+            try idx.appendSlice(a, &.{ i, j, j + n, i, j + n, i + n });
+        } else {
+            try idx.appendSlice(a, &.{ i, j + n, j, i, i + n, j + n });
+        }
+    }
+
+    // Fan-triangulated caps matching extruded ear-clipping (long base-bar triangles
+    // spanning the full comb width, which trigger the #324 BVH overlap bottleneck).
+    const emitCap = struct {
+        fn run(al: std.mem.Allocator, out: *std.ArrayList(u32), v0: u32, v1: u32, v2: u32, top: bool, is_upper: bool) !void {
+            const flip = top != is_upper;
+            if (flip) {
+                try out.appendSlice(al, &.{ v0, v2, v1 });
+            } else {
+                try out.appendSlice(al, &.{ v0, v1, v2 });
+            }
+        }
+    }.run;
+    const bar = try a.alloc(u32, 2 * teeth);
+    defer a.free(bar);
+    for ([_]bool{ false, true }) |top| {
+        const off: u32 = if (top) n else 0;
+        const br: u32 = off + 4 * teeth;
+        const bl: u32 = off + 4 * teeth + 1;
+        if (!upper) {
+            for (0..teeth - 1) |k| {
+                const base: u32 = off + @as(u32, @intCast(k * 4));
+                try emitCap(a, &idx, base + 1, base + 2, base + 3, top, false);
+                try emitCap(a, &idx, base + 1, base + 3, base + 4, top, false);
+            }
+            {
+                const base: u32 = off + (teeth - 1) * 4;
+                try emitCap(a, &idx, base + 1, base + 2, base + 3, top, false);
+                try emitCap(a, &idx, base + 1, base + 3, br, top, false);
+            }
+            for (0..teeth) |k| {
+                bar[2 * k] = off + @as(u32, @intCast(k * 4));
+                bar[2 * k + 1] = off + @as(u32, @intCast(k * 4 + 1));
+            }
+            for (0..bar.len - 1) |i| {
+                try emitCap(a, &idx, bar[i], bar[i + 1], br, top, false);
+            }
+            try emitCap(a, &idx, bar[0], br, bl, top, false);
+        } else {
+            try emitCap(a, &idx, bl, off + 0, off + 1, top, true);
+            try emitCap(a, &idx, bl, off + 1, off + 2, top, true);
+            for (1..teeth) |k| {
+                const prev_top: u32 = off + @as(u32, @intCast((k - 1) * 4 + 3));
+                const base: u32 = off + @as(u32, @intCast(k * 4));
+                try emitCap(a, &idx, prev_top, base + 0, base + 1, top, true);
+                try emitCap(a, &idx, prev_top, base + 1, base + 2, top, true);
+            }
+            for (0..teeth) |k| {
+                bar[2 * k] = off + @as(u32, @intCast(k * 4 + 2));
+                bar[2 * k + 1] = off + @as(u32, @intCast(k * 4 + 3));
+            }
+            for (0..bar.len - 1) |i| {
+                try emitCap(a, &idx, bar[i], bar[i + 1], br, top, true);
+            }
+            try emitCap(a, &idx, bar[0], br, bl, top, true);
+        }
+    }
+    return .{ .vertices = verts.items, .indices = idx.items, .stride = 3, .bounds = bounds };
+}
+
+test "interlocking combs stay linear and exact across flush, separated, and clashing positions (#324)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const ident = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+    const rot = t.Transform{ .cols = .{ .{ 0.8, -0.6, 0 }, .{ 0.48, 0.64, -0.6 }, .{ 0.36, 0.48, 0.8 } }, .offset = @splat(0) };
+
+    // 1. Flush (0 mm) and separated (5 mm) combs scale linearly in work up to 32 teeth
+    //    and 100 pairs of 32-tooth combs finish well below the default 50M workBudget.
+    const counts = [_]u32{ 4, 8, 16, 32 };
+    for ([_]f64{ 0.0, 0.005 }) |apart| {
+        var works: [counts.len]u64 = undefined;
+        for (counts, 0..) |teeth, ci| {
+            const lower = try buildInterlockingCombMesh(a, teeth, false);
+            const upper = try buildInterlockingCombMesh(a, teeth, true);
+            const pair_count: usize = 100;
+            const prods = try a.alloc(t.Product, 2 * pair_count);
+            for (0..2 * pair_count) |q| {
+                prods[q] = .{
+                    .id = q + 1,
+                    .model = 0,
+                    .geometry = @intCast(q % 2),
+                    .set = 1,
+                    .origin = @splat(0),
+                    .matrix = .{
+                        .cols = ident.cols,
+                        .offset = .{ 0, if (q % 2 == 1) apart else 0, @as(f64, @floatFromInt(q / 2)) * 0.2 },
+                    },
+                };
+            }
+            var ctrl = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.0001 } };
+            const res = try engine.run(a, std.testing.allocator, .{
+                .meshes = &.{ lower, upper },
+                .products = prods,
+                .excluded = .{},
+            }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+            try std.testing.expect(!res.partial);
+            works[ci] = res.work;
+        }
+        // Linear O(T) scaling: doubling triangles from 8->16 and 16->32 stays <= 2.6x work.
+        try std.testing.expect(works[2] * 10 <= works[1] * 26);
+        try std.testing.expect(works[3] * 10 <= works[2] * 26);
+        // 32 teeth x 100 pairs uses < 20% of the 50M default workBudget (previously exceeded 50M).
+        try std.testing.expect(works[3] < 10_000_000);
+    }
+
+    // 2. Rotated flush/separated combs and checkContainment=true still report 0 clashes.
+    {
+        const lower = try buildInterlockingCombMesh(a, 16, false);
+        const upper = try buildInterlockingCombMesh(a, 16, true);
+        for ([_]f64{ 0.0, 0.005 }) |apart| {
+            for ([_]u32{ 1, 33 }) |flags| {
+                const prods = [_]t.Product{
+                    .{ .id = 1, .model = 0, .geometry = 0, .set = 1, .origin = @splat(0), .matrix = rot },
+                    .{ .id = 2, .model = 0, .geometry = 1, .set = 1, .origin = @splat(0), .matrix = .{ .cols = rot.cols, .offset = rot.apply(.{ 0, apart, 0 }) } },
+                };
+                var ctrl = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = 0.0001 } };
+                const res = try engine.run(a, std.testing.allocator, .{
+                    .meshes = &.{ lower, upper },
+                    .products = &prods,
+                    .excluded = .{},
+                }, &ctrl);
+                try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+            }
+        }
+    }
+
+    // 3. Positive control: shifting the upper comb down by 1 mm detects the exact 1 mm clash
+    //    across tooth counts, rigid rotation, ID swaps, and tolerance boundaries.
+    for ([_]u32{ 1, 4, 16, 32 }) |teeth| {
+        const lower = try buildInterlockingCombMesh(a, teeth, false);
+        const upper = try buildInterlockingCombMesh(a, teeth, true);
+        for ([_]t.Transform{ ident, rot }) |rm| {
+            for ([_]bool{ false, true }) |sw| {
+                const prods = [_]t.Product{
+                    .{ .id = if (sw) 2 else 1, .model = 0, .geometry = 0, .set = 1, .origin = @splat(0), .matrix = rm },
+                    .{ .id = if (sw) 1 else 2, .model = 0, .geometry = 1, .set = 1, .origin = @splat(0), .matrix = .{ .cols = rm.cols, .offset = rm.apply(.{ 0, -0.001, 0 }) } },
+                };
+                var ctrl = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.0001 } };
+                const res = try engine.run(a, std.testing.allocator, .{
+                    .meshes = &.{ lower, upper },
+                    .products = &prods,
+                    .excluded = .{},
+                }, &ctrl);
+                try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+                try std.testing.expectApproxEqAbs(@as(f64, 0.001), res.rows[0].penetration_depth_m, 1e-5);
+            }
+        }
+        // Threshold above 1 mm rejects the 1 mm clash cleanly.
+        const prods = [_]t.Product{
+            .{ .id = 1, .model = 0, .geometry = 0, .set = 1, .origin = @splat(0), .matrix = ident },
+            .{ .id = 2, .model = 0, .geometry = 1, .set = 1, .origin = @splat(0), .matrix = .{ .cols = ident.cols, .offset = .{ 0, -0.001, 0 } } },
+        };
+        var ctrl = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.0015 } };
+        const res = try engine.run(a, std.testing.allocator, .{
+            .meshes = &.{ lower, upper },
+            .products = &prods,
+            .excluded = .{},
+        }, &ctrl);
+        try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+    }
+
+    // 4. OOM safety on a comb pair exercising spatial-split BVH and convex-neighbor cache.
+    {
+        const lower = try buildInterlockingCombMesh(a, 8, false);
+        const upper = try buildInterlockingCombMesh(a, 8, true);
+        const prods = [_]t.Product{
+            .{ .id = 1, .model = 0, .geometry = 0, .set = 1, .origin = @splat(0), .matrix = ident },
+            .{ .id = 2, .model = 0, .geometry = 1, .set = 1, .origin = @splat(0), .matrix = ident },
+        };
+        const Ctx = struct { meshes: []const t.Mesh, products: []const t.Product };
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+            fn run(al: std.mem.Allocator, ctx: Ctx) !void {
+                var res_arena = std.heap.ArenaAllocator.init(al);
+                defer res_arena.deinit();
+                var ctrl = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.0001 } };
+                const r = try engine.run(res_arena.allocator(), al, .{
+                    .meshes = ctx.meshes,
+                    .products = ctx.products,
+                    .excluded = .{},
+                }, &ctrl);
+                try std.testing.expectEqual(@as(usize, 0), r.rows.len);
+            }
+        }.run, .{Ctx{ .meshes = &.{ lower, upper }, .products = &prods }});
     }
 }

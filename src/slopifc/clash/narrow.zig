@@ -10,11 +10,11 @@ const cross = t.cross;
 const scale = t.scale;
 const eps = 1e-9;
 
-noinline fn unit(v: V) V {
+fn unit(v: V) V {
     const l = @sqrt(dot(v, v));
     return if (l == 0) @splat(0) else scale(v, 1 / l);
 }
-noinline fn normal(tr: Tri) V {
+fn normal(tr: Tri) V {
     return unit(cross(tr[1] - tr[0], tr[2] - tr[0]));
 }
 fn clamp(v: f64) f64 {
@@ -118,6 +118,56 @@ noinline fn coplanar(a: Tri, b: Tri, n: V) ?[2]V {
     const center = scale(sum, 1 / @as(f64, @floatFromInt(count)));
     return .{ center, center };
 }
+inline fn cutDists(tr: Tri, dists: [3]f64, dir: V) ?struct { p0: V, p1: V, u0: f64, u1: f64 } {
+    var lo = t.inf;
+    var hi = -t.inf;
+    var p0: V = undefined;
+    var p1: V = undefined;
+    inline for (0..3) |i| {
+        const j = (i + 1) % 3;
+        const da = dists[i];
+        const db = dists[j];
+        const on_plane = @abs(da) <= eps;
+        if (on_plane or (da < 0) != (db < 0)) {
+            const q = if (on_plane) tr[i] else tr[i] + scale(tr[j] - tr[i], da / (da - db));
+            const u = dot(q, dir);
+            if (u < lo) {
+                lo = u;
+                p0 = q;
+            }
+            if (u > hi) {
+                hi = u;
+                p1 = q;
+            }
+        }
+    }
+    return if (lo <= hi) .{ .p0 = p0, .p1 = p1, .u0 = lo, .u1 = hi } else null;
+}
+/// Fast-path `chord(..., true)` using precomputed unit normals and world AABBs.
+/// Rejects coplanar zero-area edge touches and strictly one-sided planes in O(1)
+/// before computing line cuts or polygon clipping, and reuses the plane distances.
+inline fn chordFast(a: Tri, na: V, a_box: Box, b: Tri, nb: V, b_box: Box) ?[2]V {
+    const axis = cross(na, nb);
+    if (dot(axis, axis) <= @as(f64, 1e-24)) {
+        if (dot(na, nb) <= 0 or @abs(dot(b[0] - a[0], na)) > eps) return null;
+        const oe = @max(@min(a_box.hi, b_box.hi) - @max(a_box.lo, b_box.lo), @as(V, @splat(0)));
+        if (oe[0] * oe[1] + oe[1] * oe[2] + oe[2] * oe[0] <= 0) return null;
+        return coplanar(a, b, na);
+    }
+    const da = [3]f64{ dot(a[0] - b[0], nb), dot(a[1] - b[0], nb), dot(a[2] - b[0], nb) };
+    if ((da[0] > eps and da[1] > eps and da[2] > eps) or (da[0] < -eps and da[1] < -eps and da[2] < -eps)) return null;
+    const db = [3]f64{ dot(b[0] - a[0], na), dot(b[1] - a[0], na), dot(b[2] - a[0], na) };
+    if ((db[0] > eps and db[1] > eps and db[2] > eps) or (db[0] < -eps and db[1] < -eps and db[2] < -eps)) return null;
+    const d = unit(axis);
+    const ac = cutDists(a, da, d) orelse return null;
+    const bc = cutDists(b, db, d) orelse return null;
+    const lo_u = @max(ac.u0, bc.u0);
+    const hi_u = @min(ac.u1, bc.u1);
+    if (hi_u - lo_u <= eps) return null;
+    const lo = if (ac.u0 > bc.u0) ac.p0 else bc.p0;
+    const hi = if (ac.u1 < bc.u1) ac.p1 else bc.p1;
+    return .{ lo, hi };
+}
 pub noinline fn chord(a: Tri, b: Tri, surface: bool) ?[2]V {
     const na = normal(a);
     const nb = normal(b);
@@ -132,7 +182,7 @@ pub noinline fn chord(a: Tri, b: Tri, surface: bool) ?[2]V {
     const bc = cut(b, a[0], na, d, tolerance) orelse return null;
     const lo = if (dot(ac[0] - bc[0], d) > 0) ac[0] else bc[0];
     const hi = if (dot(ac[1] - bc[1], d) < 0) ac[1] else bc[1];
-    return if (dot(hi - lo, d) >= 0) .{ lo, hi } else null;
+    return if (if (surface) dot(hi - lo, d) > eps else dot(hi - lo, d) >= 0) .{ lo, hi } else null;
 }
 // A zero-area triangle can still be a segment piercing the interior of a
 // face. Its endpoints and the three face edges alone do not witness that hit.
@@ -216,6 +266,12 @@ pub const Components = struct {
     /// Non-empty only when exact opposite-winding duplicate triangles were
     /// cancelled. Bit `ti` is 1 iff triangle `ti` was dropped by cancellation.
     tri_cancelled_bits: []const u8 = &.{},
+    /// Populated only when `closed_count == 1` and that shell is a consistently
+    /// outward-oriented manifold (`signed_vol6 > 0`, every edge shared by 2
+    /// triangles with opposite half-edge directions). Entry `[ti][e]` stores
+    /// the neighbor triangle across local edge `e` iff the dihedral angle is
+    /// strictly convex, else `std.math.maxInt(u32)`.
+    tri_convex_nbr: []const [3]u32 = &.{},
 
     pub inline fn triClosed(self: Components, ti: u32) bool {
         if (self.tri_closed_bits.len != 0)
@@ -322,20 +378,52 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
     defer scratch.free(tri_parent);
 
     // Pass 1: deduplicate vertex positions by PosKey and mark non-degenerate triangles.
+    // On indexed meshes, cache vertex-index -> PosKey-vid mapping so each shared
+    // vertex is hashed at most once instead of once per incident triangle corner.
+    const none_tri = std.math.maxInt(u32);
+    const raw_vert_count = if (mesh.stride > 0) mesh.vertices.len / mesh.stride else 0;
+    const use_remap = raw_vert_count > 0 and raw_vert_count <= tri_count * 2 + 64;
+    const vert_remap: []u32 = if (use_remap) blk: {
+        const rm = try scratch.alloc(u32, raw_vert_count);
+        @memset(rm, none_tri);
+        break :blk rm;
+    } else &.{};
+    defer if (vert_remap.len != 0) scratch.free(vert_remap);
+    const est_verts: u32 = @intCast(@min(if (use_remap) raw_vert_count else tri_count, std.math.maxInt(u32)));
+    try by_pos.ensureTotalCapacity(scratch, est_verts);
+    try verts.ensureTotalCapacity(scratch, est_verts);
+
     var non_degen_total: usize = 0;
     for (0..tri_count) |ti| {
         if (ti % 64 == 0) try c.tick();
         var ids: [3]u32 = undefined;
-        for (0..3) |k| {
+        inline for (0..3) |k| {
             const idx = mesh.indices[ti * 3 + k];
-            const xyz = mesh.vertices[@as(usize, idx) * mesh.stride ..][0..3].*;
-            const gop = try by_pos.getOrPut(scratch, posKey(xyz));
-            if (!gop.found_existing) {
-                const vid: u32 = @intCast(verts.items.len);
-                gop.value_ptr.* = vid;
-                try verts.append(scratch, .{ xyz[0], xyz[1], xyz[2] });
+            if (use_remap and idx < vert_remap.len) {
+                var vid = vert_remap[idx];
+                if (vid == none_tri) {
+                    const xyz = mesh.vertices[@as(usize, idx) * mesh.stride ..][0..3].*;
+                    const gop = try by_pos.getOrPut(scratch, posKey(xyz));
+                    if (!gop.found_existing) {
+                        vid = @intCast(verts.items.len);
+                        gop.value_ptr.* = vid;
+                        try verts.append(scratch, .{ xyz[0], xyz[1], xyz[2] });
+                    } else {
+                        vid = gop.value_ptr.*;
+                    }
+                    vert_remap[idx] = vid;
+                }
+                ids[k] = vid;
+            } else {
+                const xyz = mesh.vertices[@as(usize, idx) * mesh.stride ..][0..3].*;
+                const gop = try by_pos.getOrPut(scratch, posKey(xyz));
+                if (!gop.found_existing) {
+                    const vid: u32 = @intCast(verts.items.len);
+                    gop.value_ptr.* = vid;
+                    try verts.append(scratch, .{ xyz[0], xyz[1], xyz[2] });
+                }
+                ids[k] = gop.value_ptr.*;
             }
-            ids[k] = gop.value_ptr.*;
         }
         tri_vids[ti] = ids;
         const valid = ids[0] != ids[1] and ids[1] != ids[2] and ids[2] != ids[0];
@@ -347,14 +435,15 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
     // Pass 2: cancel exact opposite-winding duplicate triangle pairs on the
     // same 3 PosKey vertices (zero-volume 2-chain cancellation: T + (-T) = 0).
     // Same-winding duplicate triangles never cancel.
-    const none_tri = std.math.maxInt(u32);
     const FacePairStack = struct { fwd_head: u32 = none_tri, rev_head: u32 = none_tri };
     var face_stacks: std.AutoHashMapUnmanaged([3]u32, FacePairStack) = .{};
     defer face_stacks.deinit(scratch);
+    try face_stacks.ensureTotalCapacity(scratch, @intCast(@min(non_degen_total, std.math.maxInt(u32))));
     const next_same = try scratch.alloc(u32, tri_count);
     defer scratch.free(next_same);
     @memset(next_same, none_tri);
     var cancelled_pairs: usize = 0;
+    var any_same_winding_dup = false;
     for (0..tri_count) |ti| {
         if (ti % 64 == 0) try c.tick();
         if (!tri_valid[ti]) continue;
@@ -384,6 +473,7 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
                 cancelled_fwd[ti] = true;
                 cancelled_pairs += 1;
             } else {
+                if (fgop.value_ptr.fwd_head != none_tri) any_same_winding_dup = true;
                 next_same[ti] = fgop.value_ptr.fwd_head;
                 fgop.value_ptr.fwd_head = ti_u32;
             }
@@ -396,6 +486,7 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
                 cancelled_fwd[partner] = true;
                 cancelled_pairs += 1;
             } else {
+                if (fgop.value_ptr.rev_head != none_tri) any_same_winding_dup = true;
                 next_same[ti] = fgop.value_ptr.rev_head;
                 fgop.value_ptr.rev_head = ti_u32;
             }
@@ -405,9 +496,18 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
     // Group active triangles into shells by shared undirected EDGES (not vertices),
     // so an open triangle touching a closed shell at a single corner vertex
     // cannot merge with or invalidate the closed shell.
-    const EdgeInfo = struct { first_tri: u32, count: u32 };
+    const EdgeInfo = struct {
+        first_tri: u32,
+        first_edge: u8,
+        first_fwd: bool,
+        second_tri: u32 = none_tri,
+        second_edge: u8 = 0,
+        second_fwd: bool = false,
+        count: u32,
+    };
     var edge_map: std.AutoHashMapUnmanaged(u64, EdgeInfo) = .{};
     defer edge_map.deinit(scratch);
+    try edge_map.ensureTotalCapacity(scratch, @intCast(@min(non_degen_total * 3 / 2 + 8, std.math.maxInt(u32))));
     const root_to_comp = try scratch.alloc(u32, tri_count);
     defer scratch.free(root_to_comp);
     const tri_comp_scratch = try scratch.alloc(u32, tri_count);
@@ -425,6 +525,8 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
     defer if (comp_bounds.len != 0) scratch.free(comp_bounds);
     var comp_closed: []bool = &.{};
     defer if (comp_closed.len != 0) scratch.free(comp_closed);
+    var comp_oriented_manifold: []bool = &.{};
+    defer if (comp_oriented_manifold.len != 0) scratch.free(comp_oriented_manifold);
     var all_closed = false;
     var any_closed = false;
     var closed_count: u32 = 0;
@@ -440,14 +542,20 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
             inline for (0..3) |e| {
                 const u = ids[e];
                 const v = ids[(e + 1) % 3];
-                const lo = if (u < v) u else v;
-                const hi = if (u < v) v else u;
+                const fwd = u < v;
+                const lo = if (fwd) u else v;
+                const hi = if (fwd) v else u;
                 const key = (@as(u64, lo) << 32) | hi;
                 const egop = try edge_map.getOrPut(scratch, key);
                 if (!egop.found_existing) {
-                    egop.value_ptr.* = .{ .first_tri = @intCast(ti), .count = 1 };
+                    egop.value_ptr.* = .{ .first_tri = @intCast(ti), .first_edge = @intCast(e), .first_fwd = fwd, .count = 1 };
                 } else {
                     egop.value_ptr.count += 1;
+                    if (egop.value_ptr.count == 2) {
+                        egop.value_ptr.second_tri = @intCast(ti);
+                        egop.value_ptr.second_edge = @intCast(e);
+                        egop.value_ptr.second_fwd = fwd;
+                    }
                     const r0 = findRoot(tri_parent, egop.value_ptr.first_tri);
                     const r1 = findRoot(tri_parent, @intCast(ti));
                     if (r0 != r1) tri_parent[r1] = r0;
@@ -509,18 +617,21 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
         const signed_vol6 = try scratch.alloc(f64, comp_count);
         defer scratch.free(signed_vol6);
         @memset(signed_vol6, 0);
-        seen_faces.clearRetainingCapacity();
+        const check_dup_faces = cancelled_pairs > 0 or any_same_winding_dup;
+        if (check_dup_faces) seen_faces.clearRetainingCapacity();
         for (0..tri_count) |ti| {
             if (ti % 64 == 0) try c.tick();
             if (!tri_valid[ti] or tri_cancelled[ti]) continue;
             const ids = tri_vids[ti];
             const cid = tri_comp_scratch[ti];
-            var fkey = ids;
-            if (fkey[0] > fkey[1]) std.mem.swap(u32, &fkey[0], &fkey[1]);
-            if (fkey[1] > fkey[2]) std.mem.swap(u32, &fkey[1], &fkey[2]);
-            if (fkey[0] > fkey[1]) std.mem.swap(u32, &fkey[0], &fkey[1]);
-            const fgop = try seen_faces.getOrPut(scratch, fkey);
-            if (fgop.found_existing) has_dup_face[cid] = true;
+            if (check_dup_faces) {
+                var fkey = ids;
+                if (fkey[0] > fkey[1]) std.mem.swap(u32, &fkey[0], &fkey[1]);
+                if (fkey[1] > fkey[2]) std.mem.swap(u32, &fkey[1], &fkey[2]);
+                if (fkey[0] > fkey[1]) std.mem.swap(u32, &fkey[0], &fkey[1]);
+                const fgop = try seen_faces.getOrPut(scratch, fkey);
+                if (fgop.found_existing) has_dup_face[cid] = true;
+            }
             const origin = comp_bounds[cid].lo;
             const p0 = verts.items[ids[0]] - origin;
             const p1 = verts.items[ids[1]] - origin;
@@ -533,6 +644,11 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
             comp_closed = &.{};
         }
         comp_closed = try scratch.alloc(bool, comp_count);
+        if (comp_oriented_manifold.len != 0) {
+            scratch.free(comp_oriented_manifold);
+            comp_oriented_manifold = &.{};
+        }
+        comp_oriented_manifold = try scratch.alloc(bool, comp_count);
         all_closed = comp_count > 0;
         any_closed = false;
         closed_count = 0;
@@ -542,11 +658,18 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
             const vol_eps = @max(1e-18, 1e-12 * scale_len * scale_len * scale_len);
             const closed = !comp_has_restored[cid] and tri_counts[cid] >= 4 and !comp_has_odd[cid] and !has_dup_face[cid] and @abs(signed_vol6[cid]) > vol_eps;
             comp_closed[cid] = closed;
+            comp_oriented_manifold[cid] = closed and signed_vol6[cid] > vol_eps;
             if (closed) {
                 any_closed = true;
                 closed_count += 1;
             } else {
                 all_closed = false;
+            }
+        }
+        var em_orient_it = edge_map.valueIterator();
+        while (em_orient_it.next()) |info| {
+            if (info.count != 2 or info.first_fwd == info.second_fwd) {
+                comp_oriented_manifold[tri_comp_scratch[info.first_tri]] = false;
             }
         }
 
@@ -606,16 +729,33 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
     @memset(vert_counts, 0);
     var seen_cv: std.AutoHashMapUnmanaged(u64, void) = .{};
     defer seen_cv.deinit(scratch);
+    var single_vert_used: []bool = &.{};
+    defer if (single_vert_used.len != 0) scratch.free(single_vert_used);
     var total_cv: usize = 0;
-    for (0..tri_count) |ti| {
-        if (!tri_valid[ti]) continue;
-        const cid = tri_comp_scratch[ti];
-        for (tri_vids[ti]) |vid| {
-            const key = (@as(u64, cid) << 32) | vid;
-            const gop = try seen_cv.getOrPut(scratch, key);
-            if (!gop.found_existing) {
-                vert_counts[cid] += 1;
-                total_cv += 1;
+    if (comp_count == 1) {
+        single_vert_used = try scratch.alloc(bool, verts.items.len);
+        @memset(single_vert_used, false);
+        for (0..tri_count) |ti| {
+            if (!tri_valid[ti]) continue;
+            inline for (tri_vids[ti]) |vid| {
+                if (!single_vert_used[vid]) {
+                    single_vert_used[vid] = true;
+                    total_cv += 1;
+                }
+            }
+        }
+        vert_counts[0] = @intCast(total_cv);
+    } else {
+        for (0..tri_count) |ti| {
+            if (!tri_valid[ti]) continue;
+            const cid = tri_comp_scratch[ti];
+            for (tri_vids[ti]) |vid| {
+                const key = (@as(u64, cid) << 32) | vid;
+                const gop = try seen_cv.getOrPut(scratch, key);
+                if (!gop.found_existing) {
+                    vert_counts[cid] += 1;
+                    total_cv += 1;
+                }
             }
         }
     }
@@ -641,14 +781,24 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
         cursors[cid] = offset;
         offset += vert_counts[cid];
     }
-    var cv_it = seen_cv.keyIterator();
-    while (cv_it.next()) |key_ptr| {
-        const cid: u32 = @intCast(key_ptr.* >> 32);
-        const vid: u32 = @truncate(key_ptr.*);
-        const v = verts.items[vid];
-        const pos = cursors[cid];
-        unique_verts[pos] = v;
-        cursors[cid] = pos + 1;
+    if (comp_count == 1) {
+        var pos: u32 = 0;
+        for (verts.items, 0..) |v, vid| {
+            if (single_vert_used[vid]) {
+                unique_verts[pos] = v;
+                pos += 1;
+            }
+        }
+    } else {
+        var cv_it = seen_cv.keyIterator();
+        while (cv_it.next()) |key_ptr| {
+            const cid: u32 = @intCast(key_ptr.* >> 32);
+            const vid: u32 = @truncate(key_ptr.*);
+            const v = verts.items[vid];
+            const pos = cursors[cid];
+            unique_verts[pos] = v;
+            cursors[cid] = pos + 1;
+        }
     }
     for (items) |*item| {
         const center = item.bounds.center();
@@ -708,6 +858,47 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
             }
         }
     }
+    var tri_convex_nbr: [][3]u32 = &.{};
+    errdefer if (tri_convex_nbr.len != 0) cache_alloc.free(tri_convex_nbr);
+    if (closed_count == 1) {
+        var single_cid: ?u32 = null;
+        for (0..comp_count) |cid| {
+            if (comp_closed[cid] and comp_oriented_manifold[cid]) {
+                single_cid = @intCast(cid);
+                break;
+            }
+        }
+        if (single_cid) |cid| {
+            tri_convex_nbr = try cache_alloc.alloc([3]u32, tri_count);
+            @memset(tri_convex_nbr, .{ none_tri, none_tri, none_tri });
+            var em_it = edge_map.valueIterator();
+            while (em_it.next()) |info| {
+                if (info.count != 2 or info.first_fwd == info.second_fwd) continue;
+                const t0 = info.first_tri;
+                const t1 = info.second_tri;
+                if (tri_comp_scratch[t0] != cid or tri_comp_scratch[t1] != cid) continue;
+                const ids0 = tri_vids[t0];
+                const ids1 = tri_vids[t1];
+                const tr0 = Tri{ verts.items[ids0[0]], verts.items[ids0[1]], verts.items[ids0[2]] };
+                const tr1 = Tri{ verts.items[ids1[0]], verts.items[ids1[1]], verts.items[ids1[2]] };
+                const cr0 = cross(tr0[1] - tr0[0], tr0[2] - tr0[0]);
+                const l0_sq = dot(cr0, cr0);
+                if (l0_sq <= 0) continue;
+                const opp1 = tr1[(info.second_edge + 2) % 3];
+                const d0 = dot(opp1 - tr0[0], cr0);
+                if (!(d0 < 0 and d0 * d0 > (eps * eps) * l0_sq)) continue;
+                const cr1 = cross(tr1[1] - tr1[0], tr1[2] - tr1[0]);
+                const l1_sq = dot(cr1, cr1);
+                if (l1_sq <= 0) continue;
+                const opp0 = tr0[(info.first_edge + 2) % 3];
+                const d1 = dot(opp0 - tr1[0], cr1);
+                if (d1 < 0 and d1 * d1 > (eps * eps) * l1_sq) {
+                    tri_convex_nbr[t0][info.first_edge] = t1;
+                    tri_convex_nbr[t1][info.second_edge] = t0;
+                }
+            }
+        }
+    }
     // Evaluate per-component normalized face-normal PCA and median-trimmed
     // centroid PCA; when a rotated orthonormal basis materially shrinks closed
     // component OBBs (e.g. oblique parallel plate stacks with normal (1,1,1)),
@@ -728,35 +919,59 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
 
         // Candidate 1: per-component area-normalized face-normal covariance.
         {
-            const comp_area = try scratch.alloc(f64, comp_count);
-            defer scratch.free(comp_area);
-            @memset(comp_area, 0);
-            for (0..tri_count) |ti| {
-                if (!tri_valid[ti]) continue;
-                const cid = tri_comp_scratch[ti];
-                if (!items[cid].closed) continue;
-                const tri = mesh.triangle(@intCast(ti));
-                const cr = cross(tri[1] - tri[0], tri[2] - tri[0]);
-                comp_area[cid] += @sqrt(dot(cr, cr));
-            }
             var ncov = [3][3]f64{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
             var has_n = false;
-            for (0..tri_count) |ti| {
-                if (!tri_valid[ti]) continue;
-                const cid = tri_comp_scratch[ti];
-                if (!items[cid].closed or comp_area[cid] <= 0) continue;
-                const tri = mesh.triangle(@intCast(ti));
-                const cr = cross(tri[1] - tri[0], tri[2] - tri[0]);
-                const l = @sqrt(dot(cr, cr));
-                if (l <= 0) continue;
-                const u: [3]f64 = scale(cr, 1.0 / l);
-                const w = l / comp_area[cid];
-                inline for (0..3) |r| {
-                    inline for (0..3) |col| ncov[r][col] += w * u[r] * u[col];
+            if (closed_count == 1) {
+                for (0..tri_count) |ti| {
+                    if (!tri_valid[ti]) continue;
+                    const cid = tri_comp_scratch[ti];
+                    if (!items[cid].closed) continue;
+                    const ids = tri_vids[ti];
+                    const p0 = verts.items[ids[0]];
+                    const cr = cross(verts.items[ids[1]] - p0, verts.items[ids[2]] - p0);
+                    const l2 = dot(cr, cr);
+                    if (l2 <= 0) continue;
+                    const inv_l = 1.0 / @sqrt(l2);
+                    const ca: [3]f64 = cr;
+                    // cr_r * cr_col / |cr| == |cr| * u_r * u_col
+                    inline for (0..3) |r| {
+                        inline for (0..3) |col| ncov[r][col] += ca[r] * ca[col] * inv_l;
+                    }
+                    has_n = true;
                 }
-                has_n = true;
+            } else {
+                const comp_area = try scratch.alloc(f64, comp_count);
+                defer scratch.free(comp_area);
+                @memset(comp_area, 0);
+                for (0..tri_count) |ti| {
+                    if (!tri_valid[ti]) continue;
+                    const cid = tri_comp_scratch[ti];
+                    if (!items[cid].closed) continue;
+                    const ids = tri_vids[ti];
+                    const p0 = verts.items[ids[0]];
+                    const cr = cross(verts.items[ids[1]] - p0, verts.items[ids[2]] - p0);
+                    comp_area[cid] += @sqrt(dot(cr, cr));
+                }
+                for (0..tri_count) |ti| {
+                    if (!tri_valid[ti]) continue;
+                    const cid = tri_comp_scratch[ti];
+                    if (!items[cid].closed or comp_area[cid] <= 0) continue;
+                    const ids = tri_vids[ti];
+                    const p0 = verts.items[ids[0]];
+                    const cr = cross(verts.items[ids[1]] - p0, verts.items[ids[2]] - p0);
+                    const l2 = dot(cr, cr);
+                    if (l2 <= 0) continue;
+                    const inv_scale = 1.0 / (@sqrt(l2) * comp_area[cid]);
+                    const ca: [3]f64 = cr;
+                    inline for (0..3) |r| {
+                        inline for (0..3) |col| ncov[r][col] += ca[r] * ca[col] * inv_scale;
+                    }
+                    has_n = true;
+                }
             }
-            if (has_n) {
+            const trace = ncov[0][0] + ncov[1][1] + ncov[2][2];
+            const off_diag = @abs(ncov[0][1]) + @abs(ncov[0][2]) + @abs(ncov[1][2]);
+            if (has_n and off_diag > 1e-6 * trace) {
                 cands[n_cands] = jacobiBasis(ncov);
                 n_cands += 1;
             }
@@ -899,6 +1114,7 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
         .closed_local_bounds = closed_local_bounds,
         .tri_closed_bits = tri_closed_bits,
         .tri_cancelled_bits = tri_cancelled_bits,
+        .tri_convex_nbr = tri_convex_nbr,
     };
 }
 fn shapeRayDirs(m: t.Transform, basis: [3]V) [3]V {
@@ -1022,7 +1238,7 @@ pub const Shape = struct {
     fn count(s: Shape, i: u32) u32 {
         return if (s.tree) |tr| tr.nodes[i].count else @intCast(s.mesh.indices.len / 3);
     }
-    noinline fn prim(s: Shape, i: u32, k: usize) u32 {
+    fn prim(s: Shape, i: u32, k: usize) u32 {
         return if (s.tree) |tr| tr.ids[tr.nodes[i].first + k] else @intCast(k);
     }
 };
@@ -1065,6 +1281,37 @@ noinline fn rayHit(p: V, d: V, tr: Tri) RayHit {
     if (k > eps) return .{ .hit = k };
     return if (k >= -eps) .grazed else .miss;
 }
+/// Exact, zero-allocation per-ray triangle deduplicator for spatial-split BVHs
+/// (`Tree.has_dups == true`, guaranteed `tri_count <= 8192`).
+const RayHitSet = struct {
+    ids: [64]u32,
+    len: usize,
+    use_bits: bool,
+    bits: [128]u64,
+    inline fn insert(self: *RayHitSet, ti: u32) bool {
+        if (!self.use_bits) {
+            for (self.ids[0..self.len]) |prev| {
+                if (prev == ti) return false;
+            }
+            if (self.len < self.ids.len) {
+                self.ids[self.len] = ti;
+                self.len += 1;
+                return true;
+            }
+            @memset(&self.bits, 0);
+            for (self.ids[0..self.len]) |prev| {
+                if (prev < 8192) self.bits[prev >> 6] |= (@as(u64, 1) << @intCast(prev & 63));
+            }
+            self.use_bits = true;
+        }
+        std.debug.assert(ti < 8192);
+        const mask = @as(u64, 1) << @intCast(ti & 63);
+        const slot = &self.bits[ti >> 6];
+        if ((slot.* & mask) != 0) return false;
+        slot.* |= mask;
+        return true;
+    }
+};
 fn rayBoxDist(p: V, d: V, b: Box) ?f64 {
     var lo: f64 = 0;
     var hi = t.inf;
@@ -1111,22 +1358,56 @@ inline fn invLocalPointBox(tm: t.Transform, im: t.Transform, p: V) Box {
     const pad = @max(1e-12, 1e-11 * @max(mag, qmag));
     return .{ .lo = q - @as(V, @splat(pad)), .hi = q + @as(V, @splat(pad)) };
 }
-noinline fn raySingle(s_in: Shape, p: V, d: V, c: *t.Control) !RayParity {
+noinline fn raySingle(s_in: Shape, p: V, d_in: V, c: *t.Control) !RayParity {
     var s = s_in;
     if (s.tree_m == null and s.comps != null and s.comps.?.ray_tree != null) s.bindRayTree();
+    const root_b = s.bounds(0);
+    if (root_b.distance(Box.point(p)) > eps * eps) {
+        return .{ .inside = false, .exit = t.inf, .grazed = false, .allowed_odd = false };
+    }
+    if (s.only_comp_box) |ocb| if (ocb.distance(Box.point(p)) > eps * eps) {
+        return .{ .inside = false, .exit = t.inf, .grazed = false, .allowed_odd = false };
+    };
+    const p_loc: ?V = if (s.inv_m) |im| invApplyStable(s.treeTransform(), im, p) else null;
+    if (s.inv_m) |im| {
+        const pt_loc = invLocalPointBox(s.treeTransform(), im, p);
+        const lss = minSingularScaleSq(s.treeTransform(), im);
+        if (s.local(0).distance(pt_loc) * lss > eps * eps) {
+            return .{ .inside = false, .exit = t.inf, .grazed = false, .allowed_odd = false };
+        }
+    }
+    var d = d_in;
+    var d_loc: V = if (s.inv_m) |im| blk: {
+        const wd: [3]f64 = d;
+        break :blk scale(im.cols[0], wd[0]) + scale(im.cols[1], wd[1]) + scale(im.cols[2], wd[2]);
+    } else @splat(0);
+    if (p_loc) |pl| {
+        if (dot(pl - s.local(0).center(), d_loc) < 0) {
+            d = -d;
+            d_loc = -d_loc;
+        }
+    } else if (dot(p - root_b.center(), d) < 0) {
+        d = -d;
+    }
+    const nodeRayDist = struct {
+        inline fn run(sh: Shape, idx: u32, wp: V, wd: V, lp: ?V, ld: V) ?f64 {
+            return if (lp) |ql| rayBoxDist(ql, ld, sh.local(idx)) else rayBoxDist(wp, wd, sh.bounds(idx));
+        }
+    }.run;
+    if (nodeRayDist(s, 0, p, d, p_loc, d_loc) == null) {
+        return .{ .inside = false, .exit = t.inf, .grazed = false, .allowed_odd = false };
+    }
     var count: u32 = 0;
     var near = t.inf;
-    var grazed = false;
     var odd_ids: [32]u32 = undefined;
     var odd_par: [32]u8 = undefined;
     var odd_len: usize = 0;
     var odd_overflow = false;
     const stamps = s.allowed_stamps;
-    const p_loc: ?V = if (s.inv_m) |im| invApplyStable(s.treeTransform(), im, p) else null;
-    const d_loc: V = if (s.inv_m) |im| blk: {
-        const wd: [3]f64 = d;
-        break :blk scale(im.cols[0], wd[0]) + scale(im.cols[1], wd[1]) + scale(im.cols[2], wd[2]);
-    } else @splat(0);
+    const has_dups = if (s.tree) |tr| tr.has_dups else false;
+    var hit_set: RayHitSet = undefined;
+    hit_set.len = 0;
+    hit_set.use_bits = false;
     var stack: [65]u32 = undefined;
     stack[0] = 0;
     var sp: usize = 1;
@@ -1135,15 +1416,28 @@ noinline fn raySingle(s_in: Shape, p: V, d: V, c: *t.Control) !RayParity {
         const i = stack[sp];
         try c.tick();
         if (s.only_comp_box) |ocb| if (s.bounds(i).distance(ocb) > eps * eps) continue;
-        const hit_node = if (p_loc) |pl| rayBox(pl, d_loc, s.local(i)) else rayBox(p, d, s.bounds(i));
-        if (!hit_node) continue;
         const n = s.count(i);
         if (n == 0) {
             const tr = s.tree orelse continue;
             const first = tr.nodes[i].first;
-            stack[sp] = first;
-            stack[sp + 1] = first + 1;
-            sp += 2;
+            const d0 = nodeRayDist(s, first, p, d, p_loc, d_loc);
+            const d1 = nodeRayDist(s, first + 1, p, d, p_loc, d_loc);
+            if (d0 != null and d1 != null) {
+                if (d0.? <= d1.?) {
+                    stack[sp] = first + 1;
+                    stack[sp + 1] = first;
+                } else {
+                    stack[sp] = first;
+                    stack[sp + 1] = first + 1;
+                }
+                sp += 2;
+            } else if (d0 != null) {
+                stack[sp] = first;
+                sp += 1;
+            } else if (d1 != null) {
+                stack[sp] = first + 1;
+                sp += 1;
+            }
             continue;
         }
         for (0..n) |k| {
@@ -1153,6 +1447,7 @@ noinline fn raySingle(s_in: Shape, p: V, d: V, c: *t.Control) !RayParity {
             if (s.only_comp) |oc| if (s.comps) |cp| if (cp.componentOf(ti) != oc) continue;
             switch (rayHit(p, d, s.tri(ti))) {
                 .hit => |h| {
+                    if (has_dups and !hit_set.insert(ti)) continue;
                     near = @min(near, h);
                     count += 1;
                     if (stamps) |st| {
@@ -1178,7 +1473,7 @@ noinline fn raySingle(s_in: Shape, p: V, d: V, c: *t.Control) !RayParity {
                         }
                     }
                 },
-                .grazed => grazed = true,
+                .grazed => return .{ .inside = false, .exit = 0, .grazed = true, .allowed_odd = false },
                 .miss => {},
             }
         }
@@ -1192,7 +1487,7 @@ noinline fn raySingle(s_in: Shape, p: V, d: V, c: *t.Control) !RayParity {
             }
         }
     }
-    return .{ .inside = count % 2 == 1, .exit = near, .grazed = grazed, .allowed_odd = allowed_odd };
+    return .{ .inside = count % 2 == 1, .exit = near, .grazed = false, .allowed_odd = allowed_odd };
 }
 /// Rotation- and outlier-invariant ray parity: on small meshes uses `s.ray_dirs[0]`
 /// directly; on large BVHs interleaves all 3 mutually orthogonal directions in
@@ -1201,33 +1496,84 @@ noinline fn raySingle(s_in: Shape, p: V, d: V, c: *t.Control) !RayParity {
 noinline fn ray(s_in: Shape, p: V, c: *t.Control) !RayParity {
     var s = s_in;
     if (s.tree_m == null and s.comps != null and s.comps.?.ray_tree != null) s.bindRayTree();
-    const dirs = if (s.ray_dirs_ready) s.ray_dirs else if (s.comps) |cp| shapeRayDirs(s.m, cp.ray_basis) else s.ray_dirs;
-    const tr = s.tree orelse return raySingle(s, p, dirs[0], c);
-    if (tr.nodes.len <= 64) return raySingle(s, p, dirs[0], c);
+    const base_dirs = if (s.ray_dirs_ready) s.ray_dirs else if (s.comps) |cp| shapeRayDirs(s.m, cp.ray_basis) else s.ray_dirs;
+    const tr = s.tree orelse return raySingle(s, p, base_dirs[0], c);
+    if (tr.nodes.len <= 16) return raySingle(s, p, base_dirs[0], c);
 
-    const State = struct {
-        stack: [65]u32 = undefined,
-        sp: usize = 1,
-        count: u32 = 0,
-        near: f64 = t.inf,
-        grazed: bool = false,
-        done: bool = false,
-        odd_ids: [32]u32 = undefined,
-        odd_par: [32]u8 = undefined,
-        odd_len: usize = 0,
-        odd_overflow: bool = false,
+    const root_b = s.bounds(0);
+    if (root_b.distance(Box.point(p)) > eps * eps) {
+        return .{ .inside = false, .exit = t.inf, .grazed = false, .allowed_odd = false };
+    }
+    if (s.only_comp_box) |ocb| if (ocb.distance(Box.point(p)) > eps * eps) {
+        return .{ .inside = false, .exit = t.inf, .grazed = false, .allowed_odd = false };
     };
-    var st = [3]State{ .{}, .{}, .{} };
-    inline for (0..3) |ax| st[ax].stack[0] = 0;
-    const stamps = s.allowed_stamps;
     const p_loc: ?V = if (s.inv_m) |im| invApplyStable(s.treeTransform(), im, p) else null;
-    var d_locs: [3]V = undefined;
     if (s.inv_m) |im| {
-        inline for (0..3) |ax| {
-            const wd: [3]f64 = dirs[ax];
-            d_locs[ax] = scale(im.cols[0], wd[0]) + scale(im.cols[1], wd[1]) + scale(im.cols[2], wd[2]);
+        const pt_loc = invLocalPointBox(s.treeTransform(), im, p);
+        const lss = minSingularScaleSq(s.treeTransform(), im);
+        if (s.local(0).distance(pt_loc) * lss > eps * eps) {
+            return .{ .inside = false, .exit = t.inf, .grazed = false, .allowed_odd = false };
         }
     }
+    var dirs = base_dirs;
+    var d_locs: [3]V = undefined;
+    if (s.inv_m) |im| {
+        const loc_center = s.local(0).center();
+        const rel_loc = p_loc.? - loc_center;
+        inline for (0..3) |ax| {
+            const wd: [3]f64 = dirs[ax];
+            var dl = scale(im.cols[0], wd[0]) + scale(im.cols[1], wd[1]) + scale(im.cols[2], wd[2]);
+            if (dot(rel_loc, dl) < 0) {
+                dirs[ax] = -dirs[ax];
+                dl = -dl;
+            }
+            d_locs[ax] = dl;
+        }
+    } else {
+        const rel_w = p - root_b.center();
+        inline for (0..3) |ax| {
+            if (dot(rel_w, dirs[ax]) < 0) dirs[ax] = -dirs[ax];
+        }
+    }
+
+    const nodeRayDist = struct {
+        inline fn run(sh: Shape, idx: u32, wp: V, wd: V, lp: ?V, ld: V) ?f64 {
+            return if (lp) |ql| rayBoxDist(ql, ld, sh.local(idx)) else rayBoxDist(wp, wd, sh.bounds(idx));
+        }
+    }.run;
+
+    const has_dups = tr.has_dups;
+    const State = struct {
+        stack: [65]u32,
+        sp: usize,
+        count: u32,
+        near: f64,
+        grazed: bool,
+        done: bool,
+        odd_ids: [32]u32,
+        odd_par: [32]u8,
+        odd_len: usize,
+        odd_overflow: bool,
+        hit_set: RayHitSet,
+    };
+    var st: [3]State = undefined;
+    inline for (0..3) |ax| {
+        if (nodeRayDist(s, 0, p, dirs[ax], p_loc, d_locs[ax]) != null) {
+            st[ax].stack[0] = 0;
+            st[ax].sp = 1;
+            st[ax].count = 0;
+            st[ax].near = t.inf;
+            st[ax].grazed = false;
+            st[ax].done = false;
+            st[ax].odd_len = 0;
+            st[ax].odd_overflow = false;
+            st[ax].hit_set.len = 0;
+            st[ax].hit_set.use_bits = false;
+        } else {
+            return .{ .inside = false, .exit = t.inf, .grazed = false, .allowed_odd = false };
+        }
+    }
+    const stamps = s.allowed_stamps;
 
     while (true) {
         var any_active = false;
@@ -1239,14 +1585,28 @@ noinline fn ray(s_in: Shape, p: V, c: *t.Control) !RayParity {
                 const i = st[ax].stack[st[ax].sp];
                 try c.tick();
                 const in_comp = if (s.only_comp_box) |ocb| s.bounds(i).distance(ocb) <= eps * eps else true;
-                const hit_node = in_comp and (if (p_loc) |pl| rayBox(pl, d_locs[ax], s.local(i)) else rayBox(p, d, s.bounds(i)));
-                if (hit_node) {
+                if (in_comp) {
                     const n = s.count(i);
                     if (n == 0) {
                         const first = tr.nodes[i].first;
-                        st[ax].stack[st[ax].sp] = first;
-                        st[ax].stack[st[ax].sp + 1] = first + 1;
-                        st[ax].sp += 2;
+                        const d0 = nodeRayDist(s, first, p, d, p_loc, d_locs[ax]);
+                        const d1 = nodeRayDist(s, first + 1, p, d, p_loc, d_locs[ax]);
+                        if (d0 != null and d1 != null) {
+                            if (d0.? <= d1.?) {
+                                st[ax].stack[st[ax].sp] = first + 1;
+                                st[ax].stack[st[ax].sp + 1] = first;
+                            } else {
+                                st[ax].stack[st[ax].sp] = first;
+                                st[ax].stack[st[ax].sp + 1] = first + 1;
+                            }
+                            st[ax].sp += 2;
+                        } else if (d0 != null) {
+                            st[ax].stack[st[ax].sp] = first;
+                            st[ax].sp += 1;
+                        } else if (d1 != null) {
+                            st[ax].stack[st[ax].sp] = first + 1;
+                            st[ax].sp += 1;
+                        }
                     } else {
                         for (0..n) |k| {
                             try c.tick();
@@ -1255,6 +1615,7 @@ noinline fn ray(s_in: Shape, p: V, c: *t.Control) !RayParity {
                             if (s.only_comp) |oc| if (s.comps) |cp| if (cp.componentOf(ti) != oc) continue;
                             switch (rayHit(p, d, s.tri(ti))) {
                                 .hit => |h| {
+                                    if (has_dups and !st[ax].hit_set.insert(ti)) continue;
                                     st[ax].near = @min(st[ax].near, h);
                                     st[ax].count += 1;
                                     if (stamps) |stp| {
@@ -1280,26 +1641,28 @@ noinline fn ray(s_in: Shape, p: V, c: *t.Control) !RayParity {
                                         }
                                     }
                                 },
-                                .grazed => st[ax].grazed = true,
+                                .grazed => {
+                                    st[ax].grazed = true;
+                                    st[ax].done = true;
+                                    break;
+                                },
                                 .miss => {},
                             }
                         }
                     }
                 }
-                if (st[ax].sp == 0) {
+                if (!st[ax].done and st[ax].sp == 0) {
                     st[ax].done = true;
-                    if (!st[ax].grazed) {
-                        var allowed_odd = stamps == null or st[ax].odd_overflow;
-                        if (!allowed_odd) {
-                            for (0..st[ax].odd_len) |oi| {
-                                if (st[ax].odd_par[oi] == 1) {
-                                    allowed_odd = true;
-                                    break;
-                                }
+                    var allowed_odd = stamps == null or st[ax].odd_overflow;
+                    if (!allowed_odd) {
+                        for (0..st[ax].odd_len) |oi| {
+                            if (st[ax].odd_par[oi] == 1) {
+                                allowed_odd = true;
+                                break;
                             }
                         }
-                        return .{ .inside = st[ax].count % 2 == 1, .exit = st[ax].near, .grazed = false, .allowed_odd = allowed_odd };
                     }
+                    return .{ .inside = st[ax].count % 2 == 1, .exit = st[ax].near, .grazed = false, .allowed_odd = allowed_odd };
                 }
             }
         }
@@ -1418,21 +1781,31 @@ noinline fn recordContainingShells(
     var s = s_in;
     if (s.tree_m == null and s.comps != null and s.comps.?.ray_tree != null) s.bindRayTree();
     const cp = s.comps orelse return;
+    const has_dups = if (s.tree) |tr| tr.has_dups else false;
     const State = struct {
-        stack: [65]u32 = undefined,
-        sp: usize = 1,
-        done: bool = false,
-        ids: [32]u32 = undefined,
-        par: [32]u8 = undefined,
-        len: usize = 0,
-        extra: std.AutoHashMapUnmanaged(u32, u8) = .{},
+        stack: [65]u32,
+        sp: usize,
+        done: bool,
+        ids: [32]u32,
+        par: [32]u8,
+        len: usize,
+        extra: std.AutoHashMapUnmanaged(u32, u8),
+        hit_set: RayHitSet,
     };
     const dirs = if (s.ray_dirs_ready) s.ray_dirs else shapeRayDirs(s.m, cp.ray_basis);
     const multi = if (s.tree) |tr| tr.nodes.len > 64 else false;
     const n_axes: usize = if (multi) 3 else 1;
-    var st = [3]State{ .{}, .{}, .{} };
+    var st: [3]State = undefined;
+    for (0..n_axes) |ax| {
+        st[ax].stack[0] = 0;
+        st[ax].sp = 1;
+        st[ax].done = false;
+        st[ax].len = 0;
+        st[ax].extra = .{};
+        st[ax].hit_set.len = 0;
+        st[ax].hit_set.use_bits = false;
+    }
     defer for (0..n_axes) |ax| st[ax].extra.deinit(alloc);
-    for (0..n_axes) |ax| st[ax].stack[0] = 0;
     const p_loc: ?V = if (s.inv_m) |im| invApplyStable(s.treeTransform(), im, p) else null;
     var d_locs: [3]V = undefined;
     if (s.inv_m) |im| {
@@ -1470,6 +1843,7 @@ noinline fn recordContainingShells(
                         if (cid == skip_cid) continue;
                         switch (rayHit(p, d, s.tri(ti))) {
                             .hit => {
+                                if (has_dups and !st[ax].hit_set.insert(ti)) continue;
                                 var found = false;
                                 for (0..st[ax].len) |oi| {
                                     if (st[ax].ids[oi] == cid) {
@@ -1829,7 +2203,7 @@ noinline fn hasOppositeTwin(s: Shape, ti: u32, c: *t.Control) !bool {
             const id = stack[sp];
             try c.tick();
             const node = tr.nodes[id];
-            if (!node.box().contains(tbox)) continue;
+            if (if (tr.has_dups) node.box().distance(tbox) > 0 else !node.box().contains(tbox)) continue;
             if (node.count == 0) {
                 stack[sp] = node.first;
                 stack[sp + 1] = node.first + 1;
@@ -1961,8 +2335,10 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
     }
     if (!hard and hit.closest.sq == 0) return hit;
     const solid_extent = if (a_comps.all_closed and b_comps.all_closed) closed_extent else extent;
-    var a_crossed_stack: [64]bool = @splat(false);
-    var b_crossed_stack: [64]bool = @splat(false);
+    var a_crossed_stack: [64]bool = undefined;
+    var b_crossed_stack: [64]bool = undefined;
+    @memset(&a_crossed_stack, false);
+    @memset(&b_crossed_stack, false);
     const a_crossed_heap: ?[]bool = if (hard and a_comps.items.len > a_crossed_stack.len) blk: {
         const s = try alloc.alloc(bool, a_comps.items.len);
         @memset(s, false);
@@ -1981,81 +2357,265 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
     defer cross_pairs.deinit(alloc);
     const bvh_a_from_b = a.treeTransform().relative(b.treeTransform());
     const bvh_b_from_a = b.treeTransform().relative(a.treeTransform());
+    const isIdentityLinear = struct {
+        inline fn run(m: t.Transform) bool {
+            const c0: [3]f64 = m.cols[0];
+            const c1: [3]f64 = m.cols[1];
+            const c2: [3]f64 = m.cols[2];
+            return c0[0] == 1 and c0[1] == 0 and c0[2] == 0 and
+                c1[0] == 0 and c1[1] == 1 and c1[2] == 0 and
+                c2[0] == 0 and c2[1] == 0 and c2[2] == 1;
+        }
+    }.run;
+    const a_pure_trans = isIdentityLinear(a.treeTransform());
+    const b_pure_trans = isIdentityLinear(b.treeTransform());
+    const a_mesh_pure = isIdentityLinear(a.m) and !a.flipped;
+    const b_mesh_pure = isIdentityLinear(b.m) and !b.flipped;
+    const a_tree_off = a.treeTransform().offset;
+    const b_tree_off = b.treeTransform().offset;
+    const a_m_off = a.m.offset;
+    const b_m_off = b.m.offset;
+    const fastNodeBox = struct {
+        inline fn run(sh: Shape, idx: u32, pure: bool, off: V) Box {
+            if (pure) {
+                const l = sh.local(idx);
+                return .{ .lo = l.lo + off, .hi = l.hi + off };
+            }
+            return sh.bounds(idx);
+        }
+    }.run;
+    const fastTri = struct {
+        inline fn run(sh: Shape, ti: u32, pure: bool, off: V) Tri {
+            if (pure) {
+                const base = @as(usize, ti) * 3;
+                const v0 = sh.mesh.indices[base + 0];
+                const v1 = sh.mesh.indices[base + 1];
+                const v2 = sh.mesh.indices[base + 2];
+                const p0 = sh.mesh.vertices[@as(usize, v0) * sh.mesh.stride ..][0..3];
+                const p1 = sh.mesh.vertices[@as(usize, v1) * sh.mesh.stride ..][0..3];
+                const p2 = sh.mesh.vertices[@as(usize, v2) * sh.mesh.stride ..][0..3];
+                return .{
+                    @as(V, .{ p0[0], p0[1], p0[2] }) + off,
+                    @as(V, .{ p1[0], p1[1], p1[2] }) + off,
+                    @as(V, .{ p2[0], p2[1], p2[2] }) + off,
+                };
+            }
+            return sh.tri(ti);
+        }
+    }.run;
+    const both_pure_trans = a_pure_trans and b_pure_trans;
+    const rel_pure_trans = if (bvh_a_from_b) |m| isIdentityLinear(m) else false;
+    const rel_off: V = if (bvh_a_from_b) |m| m.offset else @splat(0);
     const init_closest_sq = hit.closest.sq;
+    const localConvexEdgeReject = struct {
+        inline fn run(s: Shape, comps: Components, ti: u32, tr: Tri, m_pt: V, p_pt: V, pure: bool, off: V) bool {
+            if (comps.tri_convex_nbr.len == 0) return false;
+            const nbrs = comps.tri_convex_nbr[ti];
+            inline for (0..3) |e| {
+                const local_e = if (s.flipped) (2 - e) else e;
+                const nbr = nbrs[local_e];
+                if (nbr != std.math.maxInt(u32)) {
+                    const va = tr[e];
+                    const vb = tr[(e + 1) % 3];
+                    const edge_v = vb - va;
+                    const len2 = dot(edge_v, edge_v);
+                    if (len2 > (eps * 128) * (eps * 128)) {
+                        const t_proj = dot(m_pt - va, edge_v) / len2;
+                        const margin_sq = (eps * 64) * (eps * 64);
+                        if (t_proj > 0 and t_proj < 1.0 and
+                            t_proj * t_proj * len2 > margin_sq and
+                            (1.0 - t_proj) * (1.0 - t_proj) * len2 > margin_sq)
+                        {
+                            const q = va + scale(edge_v, t_proj);
+                            const diff = m_pt - q;
+                            if (dot(diff, diff) <= (eps * 4) * (eps * 4)) {
+                                const adj_tri = fastTri(s, nbr, pure, off);
+                                const cr = cross(adj_tri[1] - adj_tri[0], adj_tri[2] - adj_tri[0]);
+                                const d = dot(p_pt - adj_tri[0], cr);
+                                if (d > 0 and d * d > (eps * 2) * (eps * 2) * dot(cr, cr)) return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+    }.run;
+    const any_tree_splits = (a.tree != null and a.tree.?.has_dups) or (b.tree != null and b.tree.?.has_dups);
+    var seen_chords: std.AutoHashMapUnmanaged(u64, void) = .{};
+    defer seen_chords.deinit(alloc);
     var heap = std.PriorityQueue(Entry, void, Entry.order).initContext({});
     defer heap.deinit(alloc);
+    var dfs_extra: std.ArrayList([2]u32) = .empty;
+    defer dfs_extra.deinit(alloc);
     while (true) {
         var best_pa: ?u32 = null;
         var best_pb: ?u32 = null;
-        try heap.push(alloc, .{ .a = 0, .b = 0, .lb = ab.distance(bb) });
-        while (heap.pop()) |e| {
+        const hard_only = hit.closest.sq == 0;
+        var dfs_buf: [256][2]u32 = undefined;
+        var dfs_sp: usize = 0;
+        dfs_extra.clearRetainingCapacity();
+        if (hard_only) {
+            if (ab.distance(bb) == 0) {
+                dfs_buf[0] = .{ 0, 0 };
+                dfs_sp = 1;
+            }
+        } else {
+            try heap.push(alloc, .{ .a = 0, .b = 0, .lb = ab.distance(bb) });
+        }
+        while (true) {
+            const e: Entry = if (hard_only) blk: {
+                if (dfs_extra.items.len > 0) {
+                    const pair = dfs_extra.pop().?;
+                    break :blk .{ .a = pair[0], .b = pair[1], .lb = 0 };
+                }
+                if (dfs_sp == 0) break;
+                dfs_sp -= 1;
+                break :blk .{ .a = dfs_buf[dfs_sp][0], .b = dfs_buf[dfs_sp][1], .lb = 0 };
+            } else (heap.pop() orelse break);
             try c.tick();
             if (e.lb > 0 and e.lb >= hit.closest.sq) break;
             const an = a.count(e.a);
             const bn = b.count(e.b);
             if (an == 0 or bn == 0) {
-                const splitA = bn != 0 or (an == 0 and a.bounds(e.a).area() >= b.bounds(e.b).area());
+                const a_box = fastNodeBox(a, e.a, a_pure_trans, a_tree_off);
+                const b_box = fastNodeBox(b, e.b, b_pure_trans, b_tree_off);
+                const a_ext = @max(a_box.hi - a_box.lo, @as(V, @splat(0)));
+                const b_ext = @max(b_box.hi - b_box.lo, @as(V, @splat(0)));
+                const a_area = a_ext[0] * a_ext[1] + a_ext[1] * a_ext[2] + a_ext[2] * a_ext[0];
+                const b_area = b_ext[0] * b_ext[1] + b_ext[1] * b_ext[2] + b_ext[2] * b_ext[0];
+                const splitA = bn != 0 or (an == 0 and a_area >= b_area);
                 const first = if (splitA) a.tree.?.nodes[e.a].first else b.tree.?.nodes[e.b].first;
+                const fixed_local = if (hard_only and !both_pure_trans) (if (splitA) b.local(e.b) else a.local(e.a)) else Box{};
                 for (0..2) |k| {
                     const child = first + @as(u32, @intCast(k));
                     const ai = if (splitA) child else e.a;
                     const bi = if (splitA) e.b else child;
-                    const lb = a.bounds(ai).distance(b.bounds(bi));
-                    if (lb == 0 and hit.closest.sq == 0) {
-                        const al = a.local(ai);
-                        const bl = b.local(bi);
-                        if (bvh_a_from_b) |m| if (al.distance(m.bounds(bl)) > eps * eps) continue;
-                        if (bvh_b_from_a) |m| if (bl.distance(m.bounds(al)) > eps * eps) continue;
+                    const ca_box = if (splitA) fastNodeBox(a, child, a_pure_trans, a_tree_off) else a_box;
+                    const cb_box = if (splitA) b_box else fastNodeBox(b, child, b_pure_trans, b_tree_off);
+                    if (hard_only) {
+                        if (!(@reduce(.And, ca_box.lo <= cb_box.hi) and @reduce(.And, cb_box.lo <= ca_box.hi))) continue;
+                        if (!both_pure_trans) {
+                            const al = if (splitA) a.local(child) else fixed_local;
+                            const bl = if (splitA) fixed_local else b.local(child);
+                            if (rel_pure_trans) {
+                                const bl_in_a = Box{ .lo = bl.lo + rel_off, .hi = bl.hi + rel_off };
+                                if (al.distance(bl_in_a) > eps * eps) continue;
+                            } else {
+                                if (bvh_a_from_b) |m| if (al.distance(m.bounds(bl)) > eps * eps) continue;
+                                if (bvh_b_from_a) |m| if (bl.distance(m.bounds(al)) > eps * eps) continue;
+                            }
+                        }
+                        if (dfs_sp < dfs_buf.len) {
+                            dfs_buf[dfs_sp] = .{ ai, bi };
+                            dfs_sp += 1;
+                        } else {
+                            try dfs_extra.append(alloc, .{ ai, bi });
+                        }
+                    } else {
+                        const lb = ca_box.distance(cb_box);
+                        if (lb == 0 or lb < hit.closest.sq) {
+                            try heap.push(alloc, .{ .a = ai, .b = bi, .lb = lb });
+                        }
                     }
-                    if (lb == 0 or lb < hit.closest.sq) try heap.push(alloc, .{ .a = ai, .b = bi, .lb = lb });
                 }
                 continue;
+            }
+            var b_idx_buf: [8]u32 = undefined;
+            var b_tri_buf: [8]Tri = undefined;
+            var b_box_buf: [8]Box = undefined;
+            var b_norm_buf: [8]V = undefined;
+            var b_norm_ready: [8]bool = @splat(false);
+            var b_valid_buf: [8]bool = undefined;
+            const use_b_cache = an > 1 and bn <= b_tri_buf.len;
+            if (use_b_cache) {
+                for (0..bn) |bi| {
+                    const pb_idx = b.prim(e.b, bi);
+                    b_idx_buf[bi] = pb_idx;
+                    if (b.triCancelled(pb_idx)) {
+                        b_valid_buf[bi] = false;
+                    } else {
+                        b_valid_buf[bi] = true;
+                        const tb = fastTri(b, pb_idx, b_mesh_pure, b_m_off);
+                        b_tri_buf[bi] = tb;
+                        b_box_buf[bi] = .{ .lo = @min(tb[0], tb[1], tb[2]), .hi = @max(tb[0], tb[1], tb[2]) };
+                    }
+                }
             }
             for (0..an) |ai| {
                 const pa_idx = a.prim(e.a, ai);
                 if (a.triCancelled(pa_idx)) continue;
-                const ta = a.tri(pa_idx);
+                const ta = fastTri(a, pa_idx, a_mesh_pure, a_m_off);
+                const ta_box = Box{ .lo = @min(ta[0], ta[1], ta[2]), .hi = @max(ta[0], ta[1], ta[2]) };
                 const ta_closed = a.triClosed(pa_idx);
+                var ta_norm: V = undefined;
+                var ta_norm_ready = false;
                 for (0..bn) |bi| {
                     try c.tick();
-                    const pb_idx = b.prim(e.b, bi);
-                    if (b.triCancelled(pb_idx)) continue;
-                    const tb = b.tri(pb_idx);
-                    const lb = Box.triangle(ta).distance(Box.triangle(tb));
-                    if (lb > 0 and lb >= hit.closest.sq) continue;
-                    if (c.req.flags & 2 != 0 and hit.closest.sq > 0) {
-                        const prev_sq = hit.closest.sq;
-                        distance(ta, tb, &hit.closest);
-                        if (hit.closest.sq < prev_sq) {
-                            best_pa = pa_idx;
-                            best_pb = pb_idx;
+                    const pb_idx = if (use_b_cache) b_idx_buf[bi] else b.prim(e.b, bi);
+                    if (use_b_cache) {
+                        if (!b_valid_buf[bi]) continue;
+                    } else if (b.triCancelled(pb_idx)) continue;
+                    const tb = if (use_b_cache) b_tri_buf[bi] else fastTri(b, pb_idx, b_mesh_pure, b_m_off);
+                    const tb_box = if (use_b_cache) b_box_buf[bi] else Box{ .lo = @min(tb[0], tb[1], tb[2]), .hi = @max(tb[0], tb[1], tb[2]) };
+                    if (hard_only) {
+                        if (!(@reduce(.And, ta_box.lo <= tb_box.hi) and @reduce(.And, tb_box.lo <= ta_box.hi))) continue;
+                        if (!hard) continue;
+                    } else {
+                        const lb = ta_box.distance(tb_box);
+                        if (lb > 0 and lb >= hit.closest.sq) continue;
+                        if (c.req.flags & 2 != 0 and hit.closest.sq > 0) {
+                            const prev_sq = hit.closest.sq;
+                            distance(ta, tb, &hit.closest);
+                            if (hit.closest.sq < prev_sq) {
+                                best_pa = pa_idx;
+                                best_pb = pb_idx;
+                            }
                         }
+                        if (!hard or lb > 0) continue;
                     }
-                    if (!hard or lb > 0) continue;
                     const tb_closed = b.triClosed(pb_idx);
                     if (!ta_closed and !tb_closed) continue;
-                    const seg = chord(ta, tb, true) orelse continue;
+                    if (!ta_norm_ready) {
+                        ta_norm = normal(ta);
+                        ta_norm_ready = true;
+                    }
+                    const tb_norm = if (use_b_cache) blk: {
+                        if (!b_norm_ready[bi]) {
+                            b_norm_buf[bi] = normal(tb);
+                            b_norm_ready[bi] = true;
+                        }
+                        break :blk b_norm_buf[bi];
+                    } else normal(tb);
+                    const seg = chordFast(ta, ta_norm, ta_box, tb, tb_norm, tb_box) orelse continue;
                     const ca_comp = a_comps.componentOf(pa_idx);
                     const cb_comp = b_comps.componentOf(pb_idx);
-                    a_crossed[ca_comp] = true;
-                    b_crossed[cb_comp] = true;
-                    const cp_gop = try cross_pairs.getOrPut(alloc, .{ .a = ca_comp, .b = cb_comp });
-                    if (!cp_gop.found_existing) cp_gop.value_ptr.* = .{};
                     const m = t.scale(seg[0] + seg[1], 0.5);
-                    if (c.req.flags & 32 == 0) {
-                        if (tb_closed and b_comps.closed_count > 1) {
-                            try recordContainingShells(alloc, b, m, cb_comp, ca_comp, false, &cross_pairs, c);
-                        }
-                        if (ta_closed and a_comps.closed_count > 1) {
-                            try recordContainingShells(alloc, a, m, ca_comp, cb_comp, true, &cross_pairs, c);
-                        }
-                    }
                     if (ta_closed and tb_closed) {
-                        const d = unit(-normal(ta) - normal(tb));
+                        const d = unit(-ta_norm - tb_norm);
                         if (dot(d, d) == 0) continue;
                         // Confirm a point strictly inside both solids (never grazed)
                         // before measuring the inward chord.
                         const p = m + scale(d, eps * 8);
+                        if (localConvexEdgeReject(a, a_comps, pa_idx, ta, m, p, a_mesh_pure, a_m_off)) continue;
+                        if (localConvexEdgeReject(b, b_comps, pb_idx, tb, m, p, b_mesh_pure, b_m_off)) continue;
+                        if (any_tree_splits) {
+                            const pair_key = (@as(u64, pa_idx) << 32) | pb_idx;
+                            const sgop = try seen_chords.getOrPut(alloc, pair_key);
+                            if (sgop.found_existing) continue;
+                        }
+                        a_crossed[ca_comp] = true;
+                        b_crossed[cb_comp] = true;
+                        const cp_gop = try cross_pairs.getOrPut(alloc, .{ .a = ca_comp, .b = cb_comp });
+                        if (!cp_gop.found_existing) cp_gop.value_ptr.* = .{};
+                        if (c.req.flags & 32 == 0) {
+                            if (b_comps.closed_count > 1) {
+                                try recordContainingShells(alloc, b, m, cb_comp, ca_comp, false, &cross_pairs, c);
+                            }
+                            if (a_comps.closed_count > 1) {
+                                try recordContainingShells(alloc, a, m, ca_comp, cb_comp, true, &cross_pairs, c);
+                            }
+                        }
                         const pa = try ray(a, p, c);
                         if (!pa.inside or pa.grazed) continue;
                         const pb = try ray(b, p, c);
@@ -2098,6 +2658,23 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                             if (cross_pairs.getPtr(.{ .a = ca_comp, .b = cb_comp })) |w| w.add(seg);
                         }
                     } else if (ta_closed != tb_closed) {
+                        if (any_tree_splits) {
+                            const pair_key = (@as(u64, pa_idx) << 32) | pb_idx;
+                            const sgop = try seen_chords.getOrPut(alloc, pair_key);
+                            if (sgop.found_existing) continue;
+                        }
+                        a_crossed[ca_comp] = true;
+                        b_crossed[cb_comp] = true;
+                        const cp_gop = try cross_pairs.getOrPut(alloc, .{ .a = ca_comp, .b = cb_comp });
+                        if (!cp_gop.found_existing) cp_gop.value_ptr.* = .{};
+                        if (c.req.flags & 32 == 0) {
+                            if (tb_closed and b_comps.closed_count > 1) {
+                                try recordContainingShells(alloc, b, m, cb_comp, ca_comp, false, &cross_pairs, c);
+                            }
+                            if (ta_closed and a_comps.closed_count > 1) {
+                                try recordContainingShells(alloc, a, m, ca_comp, cb_comp, true, &cross_pairs, c);
+                            }
+                        }
                         // An open surface has no interior; test only whether the open
                         // triangle strictly pierces the interior of the closed solid.
                         const line = seg[1] - seg[0];
@@ -2299,7 +2876,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                         boxOverlapDepth(other_local, other.m, comp.bounds, other_from_s),
                         other_min_dim,
                     );
-                    if (s.tree != null and s_comps.items.len == 1 and comp.vert_count >= 128) {
+                    if (s.tree != null and s_comps.items.len == 1 and comp.vert_count >= 128 and comp_overlap.area() < cb.area() * 0.5) {
                         // On single-component large meshes (e.g. terrain/grids), a vertex
                         // inside `ob` must belong to a triangle whose BVH leaf overlaps `ob`.
                         // Stream overlapping leaves directly with PosKey deduplication; multi-
@@ -2580,6 +3157,9 @@ noinline fn sliceComponent2D(
     }.run;
 
     if (shell.tree) |tr| {
+        const has_splits = tr.has_dups;
+        var seen_tris: std.AutoHashMapUnmanaged(u32, void) = .{};
+        defer seen_tris.deinit(alloc);
         var todo: [65]u32 = undefined;
         todo[0] = 0;
         var sp: usize = 1;
@@ -2600,7 +3180,12 @@ noinline fn sliceComponent2D(
             }
             for (0..n) |k| {
                 try c.tick();
-                try visitTri(alloc, shell, shell_comps, cid, shell.prim(id, k), plane_origin, sweep, u, v, segs);
+                const ti = shell.prim(id, k);
+                if (has_splits) {
+                    const tgop = try seen_tris.getOrPut(alloc, ti);
+                    if (tgop.found_existing) continue;
+                }
+                try visitTri(alloc, shell, shell_comps, cid, ti, plane_origin, sweep, u, v, segs);
             }
         }
     } else {
@@ -2825,6 +3410,7 @@ const ComponentFrame = struct {
 /// Compute area-weighted face-normal PCA basis and min/max bounding center
 /// ONCE per closed component `cid` (100% invariant to retriangulation).
 noinline fn computeComponentFrame(
+    alloc: std.mem.Allocator,
     shell: Shape,
     shell_comps: Components,
     cid: u32,
@@ -2858,6 +3444,9 @@ noinline fn computeComponentFrame(
     }.run;
 
     if (shell.tree) |tr| {
+        const has_splits = tr.has_dups;
+        var seen_tris: std.AutoHashMapUnmanaged(u32, void) = .{};
+        defer seen_tris.deinit(alloc);
         var todo: [65]u32 = undefined;
         todo[0] = 0;
         var sp: usize = 1;
@@ -2876,7 +3465,12 @@ noinline fn computeComponentFrame(
             }
             for (0..n) |k| {
                 try c.tick();
-                accumTri(shell, shell_comps, cid, shell.prim(id, k), &ncov, &total_area2);
+                const ti = shell.prim(id, k);
+                if (has_splits) {
+                    const tgop = try seen_tris.getOrPut(alloc, ti);
+                    if (tgop.found_existing) continue;
+                }
+                accumTri(shell, shell_comps, cid, ti, &ncov, &total_area2);
             }
         }
     } else {
@@ -3309,8 +3903,8 @@ noinline fn measureThroughObstruction(
             boxOverlapDepth(cb.bounds, b.m, ca.bounds, b_from_a),
         );
         if (comp_cap <= hit.depth + eps) continue;
-        if (a_frames[pair.a] == null) a_frames[pair.a] = try computeComponentFrame(a, a_comps, pair.a, ca, c);
-        if (b_frames[pair.b] == null) b_frames[pair.b] = try computeComponentFrame(b, b_comps, pair.b, cb, c);
+        if (a_frames[pair.a] == null) a_frames[pair.a] = try computeComponentFrame(alloc, a, a_comps, pair.a, ca, c);
+        if (b_frames[pair.b] == null) b_frames[pair.b] = try computeComponentFrame(alloc, b, b_comps, pair.b, cb, c);
         const fa = a_frames[pair.a].?;
         const fb = b_frames[pair.b].?;
         const span_ab = try componentObstruction(alloc, a, a_comps, pair.a, ca, fa, b, fb, comp_ov, hit.box, witness, c);
@@ -4019,7 +4613,10 @@ noinline fn extendsOutsideActual3D(
         p2: [2]f64 = .{ 0, 0 },
         tz: f64 = 0,
     };
-    var buckets: [n_bands][n_sec]Bucket = @splat(@splat(.{}));
+    var buckets: [n_bands][n_sec]Bucket = undefined;
+    for (&buckets) |*row| {
+        for (row) |*bk| bk.* = .{};
+    }
     var any_point = false;
     var min_r: f64 = t.inf;
 
@@ -5110,6 +5707,9 @@ noinline fn pruneOrSplitCoplanar(alloc: std.mem.Allocator, s: Shape, tr: Tri, ou
     var any_coplanar = false;
     var center_covered = false;
 
+    const has_splits = s.tree != null and s.tree.?.has_dups;
+    var seen_tris: std.AutoHashMapUnmanaged(u32, void) = .{};
+    defer seen_tris.deinit(alloc);
     const query_loc: ?Box = if (s.inv_m) |im| im.bounds(query) else null;
     var stack: [65]u32 = undefined;
     stack[0] = 0;
@@ -5133,6 +5733,10 @@ noinline fn pruneOrSplitCoplanar(alloc: std.mem.Allocator, s: Shape, tr: Tri, ou
             try c.tick();
             const ti = s.prim(i, k);
             if (!s.triClosed(ti)) continue;
+            if (has_splits) {
+                const tgop = try seen_tris.getOrPut(alloc, ti);
+                if (tgop.found_existing) continue;
+            }
             const face = s.tri(ti);
             if (Box.triangle(face).distance(query) > 0) continue;
             var face_coplanar = true;
@@ -5387,6 +5991,9 @@ noinline fn isCoplanarCovered(alloc: std.mem.Allocator, s: Shape, tr_proj: Tri, 
     defer edges.deinit(alloc);
     var probe_covered = false;
 
+    const has_splits = s.tree != null and s.tree.?.has_dups;
+    var seen_tris: std.AutoHashMapUnmanaged(u32, void) = .{};
+    defer seen_tris.deinit(alloc);
     const query_loc: ?Box = if (s.inv_m) |im| im.bounds(query) else null;
     var stack: [65]u32 = undefined;
     stack[0] = 0;
@@ -5410,6 +6017,10 @@ noinline fn isCoplanarCovered(alloc: std.mem.Allocator, s: Shape, tr_proj: Tri, 
             try c.tick();
             const ti = s.prim(i, k);
             if (!s.triClosed(ti)) continue;
+            if (has_splits) {
+                const tgop = try seen_tris.getOrPut(alloc, ti);
+                if (tgop.found_existing) continue;
+            }
             const face = s.tri(ti);
             if (Box.triangle(face).distance(query) > 0) continue;
             var face_coplanar = true;
@@ -6712,7 +7323,7 @@ test "90-degree hollow elbow outer classification ignores all cavity triangles a
         sh.bindRayTree();
         const comp = cp.items[0];
         const wb = xf.bounds(comp.bounds);
-        const fr = try computeComponentFrame(sh, cp, 0, comp, &ctrl);
+        const fr = try computeComponentFrame(a, sh, cp, 0, comp, &ctrl);
         const sec = (try extractHollowSection(a, sh, cp, 0, comp, fr, xf.apply(.{ 0, 0, 0.00123 }), &ctrl)).?;
         defer sec.deinit(a);
         var cache = SliceCache{};
@@ -6786,7 +7397,7 @@ test "90-degree hollow elbow outer classification ignores all cavity triangles a
             sh.bindRayTree();
             const comp = r_cp.items[0];
             const wb = xf.bounds(comp.bounds);
-            const fr = try computeComponentFrame(sh, r_cp, 0, comp, &ctrl);
+            const fr = try computeComponentFrame(a, sh, r_cp, 0, comp, &ctrl);
             const sec = (try extractHollowSection(a, sh, r_cp, 0, comp, fr, xf.apply(.{ 0, 0.144, 0.025 }), &ctrl)).?;
             defer sec.deinit(a);
             var cache = SliceCache{};
