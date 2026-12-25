@@ -52,6 +52,20 @@ Other directrix types (including ellipses, nested splines and unbounded lines) r
 `invalid_geometry`. Segment gaps report `disconnected_directrix`; no edge is
 invented to bridge them. A bend at/below the disk radius reports `bend_radius`.
 
+## Fillets
+
+`IfcSweptDiskSolidPolygonal` replaces each corner by an arc of its FilletRadius,
+tangent to both edges at `FilletRadius * tan(turn / 2)` from the corner. Two
+arcs may use up the whole edge between them, as in a hook. Arcs that need more
+than the edge report `bend_radius`, as does a positive FilletRadius below the
+disk radius (`CorrectRadii`) or a bent corner with `FilletRadius == Radius`
+(whose inner wall pinches to a singularity, matching circular swept-disk bends),
+and a reversal reports `invalid_direction`. A straight corner needs no
+arc. StartParam and EndParam still count the edges of the polyline as written:
+an arc takes the parameters of the two pieces that it replaces. A closed
+polyline without a trim is also rounded where it begins. The schema does not
+say so, but such a bar has no ends.
+
 ## Closure and best effort
 
 The final composite transition declares whether the curve closes. An open bar

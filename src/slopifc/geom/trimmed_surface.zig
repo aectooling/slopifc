@@ -20,6 +20,9 @@ const Error = mapping.Error;
 const invalid = error.MalformedGeometry;
 const unsupported = error.UnsupportedEntity;
 const max_added = 65536;
+/// Leaves room in the item's arena for the output mesh.
+const max_display = 48 * 1024;
+const large_face = 4096;
 const max_boundary = 4096;
 
 const Cylinder = struct {
@@ -32,6 +35,116 @@ const Cylinder = struct {
         const y = vec.dot(d, self.frame.transformVec(.{ 0, 1, 0 }));
         const z = vec.dot(d, self.frame.transformVec(.{ 0, 0, 1 }));
         return .{ .uv = .{ std.math.atan2(y, x), z }, .distance = @abs(vec.length2(.{ x, y }) - self.radius) };
+    }
+};
+
+/// A sphere in the stereographic plane that leaves out one point, the pole.
+/// Any point will do that the face does not hold: the plane then has neither a
+/// seam nor a singular point. It keeps angles and circles, so a Delaunay
+/// triangulation of the plane is one of the sphere.
+const Sphere = struct {
+    centre: V,
+    radius: f64,
+    x: V = .{ 1, 0, 0 },
+    y: V = .{ 0, 1, 0 },
+    pole: V = .{ 0, 0, -1 },
+
+    fn setPole(self: *Sphere, pole: V) void {
+        self.pole = pole;
+        const side: V = if (@abs(pole[0]) < 0.6) .{ 1, 0, 0 } else .{ 0, 1, 0 };
+        self.y = vec.normalize(vec.cross(side, pole)).?;
+        // Counterclockwise seen from outside, opposite the pole.
+        self.x = vec.cross(self.y, vec.scale(pole, -1));
+    }
+
+    fn project(self: Sphere, p: V) UV {
+        const d = vec.normalize(vec.sub(p, self.centre)) orelse return @splat(std.math.inf(f64));
+        const t = 1 / (1 - vec.dot(d, self.pole));
+        return .{ vec.dot(d, self.x) * t, vec.dot(d, self.y) * t };
+    }
+
+    fn at(self: Sphere, uv: UV) V {
+        const square = uv[0] * uv[0] + uv[1] * uv[1];
+        const flat = vec.add(vec.scale(self.x, 2 * uv[0]), vec.scale(self.y, 2 * uv[1]));
+        return vec.add(self.centre, vec.scale(vec.add(flat, vec.scale(self.pole, square - 1)), self.radius / (1 + square)));
+    }
+
+    /// Choose a pole outside a face that lies to the left of its loops. Around
+    /// each loop's own normal the sphere is on the other side of that loop.
+    fn avoid(self: *Sphere, ctx: *Context, loops: []const []const u32) Error!void {
+        const d = @sqrt(1.0 / 3.0);
+        const spare = [_]V{ .{ 1, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, -1, 0 }, .{ 0, 0, 1 }, .{ 0, 0, -1 }, .{ d, d, d }, .{ d, d, -d }, .{ d, -d, d }, .{ d, -d, -d }, .{ -d, d, d }, .{ -d, d, -d }, .{ -d, -d, d }, .{ -d, -d, -d } };
+        var best: ?V = null;
+        var furthest: f64 = 0;
+        for (0..loops.len + spare.len) |i| {
+            if (i >= loops.len and best != null) break;
+            const pole = if (i < loops.len) vec.scale(self.normalOf(ctx, loops[i]) orelse continue, -1) else spare[i - loops.len];
+            self.setPole(pole);
+            var clearance: f64 = 2;
+            // Of a face that holds the pole, each loop bounds a hole.
+            // Outside a connected face, exactly one loop projects CCW.
+            var positive: usize = 0;
+            var finite = true;
+            for (loops) |loop| {
+                try ctx.work.spend(16 * loop.len);
+                var sum: f64 = 0;
+                const last_p = ctx.verts.items[loop[loop.len - 1]];
+                var a = self.project(last_p);
+                var prev_u = vec.normalize(vec.sub(last_p, self.centre)) orelse return invalid;
+                for (loop) |id| {
+                    const p = ctx.verts.items[id];
+                    const b = self.project(p);
+                    sum += a[0] * b[1] - a[1] * b[0];
+                    a = b;
+                    const curr_u = vec.normalize(vec.sub(p, self.centre)) orelse return invalid;
+                    clearance = @min(clearance, vec.distance(curr_u, pole));
+                    if (vec.normalize(vec.add(prev_u, curr_u))) |mid_u| {
+                        clearance = @min(clearance, vec.distance(mid_u, pole));
+                    }
+                    prev_u = curr_u;
+                }
+                if (!std.math.isFinite(sum)) {
+                    finite = false;
+                    break;
+                }
+                if (sum > 0) positive += 1;
+            }
+            if (!finite or positive != 1 or clearance <= furthest) continue;
+            furthest = clearance;
+            best = pole;
+        }
+        if (!(furthest > 1e-6)) return unsupported;
+        self.setPole(best.?);
+    }
+
+    fn normalOf(self: Sphere, ctx: *Context, loop: []const u32) ?V {
+        var sum: V = @splat(0);
+        for (loop, 0..) |id, i| {
+            const next = loop[(i + 1) % loop.len];
+            sum = vec.add(sum, vec.cross(vec.sub(ctx.verts.items[id], self.centre), vec.sub(ctx.verts.items[next], self.centre)));
+        }
+        return vec.normalize(sum);
+    }
+};
+
+/// U runs around the axis and V around the tube.
+const Torus = struct {
+    frame: mapping.Mat4,
+    major: f64,
+    minor: f64,
+
+    fn locate(self: Torus, p: V) struct { uv: UV, distance: f64 } {
+        const d = vec.sub(p, self.frame.transformPoint(@splat(0)));
+        const x = vec.dot(d, self.frame.transformVec(.{ 1, 0, 0 }));
+        const y = vec.dot(d, self.frame.transformVec(.{ 0, 1, 0 }));
+        const z = vec.dot(d, self.frame.transformVec(.{ 0, 0, 1 }));
+        const out = vec.length2(.{ x, y }) - self.major;
+        return .{ .uv = .{ std.math.atan2(y, x), std.math.atan2(z, out) }, .distance = @abs(vec.length2(.{ out, z }) - self.minor) };
+    }
+
+    fn at(self: Torus, uv: UV) V {
+        const r = self.major + self.minor * @cos(uv[1]);
+        return self.frame.transformPoint(.{ r * @cos(uv[0]), r * @sin(uv[0]), self.minor * @sin(uv[1]) });
     }
 };
 
@@ -222,6 +335,8 @@ const Samples = struct {
 
 const Surface = union(enum) {
     cylinder: Cylinder,
+    sphere: Sphere,
+    torus: Torus,
     spline: Spline,
 
     fn read(ctx: *Context, e: Entity) Error!Surface {
@@ -230,6 +345,17 @@ const Surface = union(enum) {
             if (!(radius > 0)) return invalid;
             return .{ .cylinder = .{ .frame = try placement(ctx.file, e, 0), .radius = radius } };
         }
+        if (e.isType("IFCSPHERICALSURFACE")) {
+            const radius = try number(e, 1);
+            if (!(radius > 0)) return invalid;
+            return .{ .sphere = .{ .centre = (try placement(ctx.file, e, 0)).transformPoint(@splat(0)), .radius = radius } };
+        }
+        if (e.isType("IFCTOROIDALSURFACE")) {
+            const torus = Torus{ .frame = try placement(ctx.file, e, 0), .major = try number(e, 1), .minor = try number(e, 2) };
+            // MajorLargerMinor: otherwise the surface crosses itself.
+            if (!(torus.minor > 0 and torus.minor < torus.major)) return invalid;
+            return .{ .torus = torus };
+        }
         return .{ .spline = try Spline.read(ctx.file, ctx.alloc, ctx.work, e) };
     }
 
@@ -237,6 +363,7 @@ const Surface = union(enum) {
         return switch (self) {
             .cylinder => |c| c.frame.transformPoint(.{ c.radius * @cos(uv[0]), c.radius * @sin(uv[0]), uv[1] }),
             .spline => |s| s.at(uv).point,
+            inline .sphere, .torus => |s| s.at(uv),
         };
     }
 
@@ -244,6 +371,8 @@ const Surface = union(enum) {
     fn period(self: Surface) UV {
         switch (self) {
             .cylinder => return .{ std.math.tau, 0 },
+            .sphere => return .{ 0, 0 },
+            .torus => return @splat(std.math.tau),
             .spline => |s| {
                 var result: UV = .{ 0, 0 };
                 for (&result, s.limits, s.closed) |*p, limit, closed| if (closed) {
@@ -258,6 +387,10 @@ const Surface = union(enum) {
     fn metric(self: Surface) UV {
         switch (self) {
             .cylinder => |c| return .{ c.radius, 1 },
+            .sphere => |c| return @splat(2 * c.radius),
+            // A step departs from the surface by its radius times the square of
+            // its angle. Weigh both directions alike in that.
+            .torus => |t| return .{ @sqrt(t.minor * (t.major + t.minor)), t.minor },
             .spline => |s| {
                 var sum: UV = .{ 0, 0 };
                 for (0..25) |i| {
@@ -271,12 +404,13 @@ const Surface = union(enum) {
     }
 
     /// Parameters of a closed boundary loop, continuous across any seam.
-    fn unwrap(self: Surface, ctx: *Context, loop: []const u32) Error![]UV {
+    fn unwrap(self: Surface, ctx: *Context, loop: []const u32) Error!Ring {
         if (loop.len > max_boundary) return error.GeometryTooLarge;
         const out = try ctx.alloc.alloc(UV, loop.len);
         const wraps = self.period();
         const tolerance = switch (self) {
-            .cylinder => |c| ctx.roundTolerance(loop, c.radius),
+            inline .cylinder, .sphere => |c| ctx.roundTolerance(loop, c.radius),
+            .torus => |t| ctx.roundTolerance(loop, t.minor),
             .spline => spline: {
                 const box = ctx.corners(loop);
                 const diameter = vec.distance(box[0], box[1]);
@@ -287,7 +421,11 @@ const Surface = union(enum) {
             const p = ctx.verts.items[id];
             const previous: ?UV = if (i == 0) null else out[i - 1];
             const distance = switch (self) {
-                .cylinder => |c| hit: {
+                .sphere => |c| hit: {
+                    uv.* = c.project(p);
+                    break :hit @abs(vec.distance(p, c.centre) - c.radius);
+                },
+                inline .cylinder, .torus => |c| hit: {
                     const hit = c.locate(p);
                     uv.* = hit.uv;
                     break :hit hit.distance;
@@ -301,10 +439,20 @@ const Surface = union(enum) {
             if (!(distance <= tolerance)) return invalid;
             if (previous) |q| uv.* = nearest(uv.*, q, wraps);
         }
-        // A loop around the whole surface does not bound a parameter region.
         const back = nearest(out[0], out[out.len - 1], wraps);
-        for (back, out[0], wraps) |a, b, p| if (@abs(a - b) > p / 2) return unsupported;
-        return out;
+        return .{ .ids = loop, .uv = out, .turn = .{ back[0] - out[0][0], back[1] - out[0][1] } };
+    }
+};
+
+const Ring = struct {
+    ids: []const u32,
+    uv: []UV,
+    /// What a loop around the whole surface gains on its way: a multiple of the
+    /// period. Such a loop alone does not bound a parameter region.
+    turn: UV,
+
+    fn wraps(self: Ring, period: UV) bool {
+        return @abs(self.turn[0]) > period[0] / 2 or @abs(self.turn[1]) > period[1] / 2;
     }
 };
 
@@ -358,63 +506,407 @@ fn contains(ring: []const UV, p: UV) bool {
 /// Positive if the loop runs counterclockwise around the face's own normal.
 pub fn signedArea(ctx: *Context, e: Entity, same_sense: bool, loop: []const u32) Error!f64 {
     const surface = try Surface.read(ctx, e);
-    const value = area(try surface.unwrap(ctx, loop));
+    const ring = try surface.unwrap(ctx, loop);
+    if (ring.wraps(surface.period())) return unsupported;
+    const value = area(ring.uv);
     return if (same_sense) value else -value;
 }
 
-pub fn append(ctx: *Context, e: Entity, same_sense: bool, loops: []const []const u32) Error!void {
+/// The loops of a face on a sphere, which lies to their left, without the seams
+/// that they follow in both directions. What is left bounds the face, and may be
+/// nothing. A seam belongs to this face alone, so its samples are not missed.
+fn withoutSeams(ctx: *Context, loops: []const []const u32, same_sense: bool) Error![]const []const u32 {
+    var next: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    var sides: std.AutoHashMapUnmanaged(Side, void) = .empty;
+    for (loops) |loop| for (loop, 0..) |from, i| {
+        const to = loop[(i + 1) % loop.len];
+        const side: Side = if (same_sense) .{ from, to } else .{ to, from };
+        if (sides.remove(.{ side[1], side[0] })) continue;
+        if ((try sides.getOrPut(ctx.alloc, side)).found_existing) return invalid;
+    };
+    var kept = sides.keyIterator();
+    while (kept.next()) |side| {
+        // Two loops that touch in a vertex.
+        if ((try next.getOrPut(ctx.alloc, side[0])).found_existing) return unsupported;
+        next.putAssumeCapacity(side[0], side[1]);
+    }
+    var out: std.ArrayListUnmanaged([]const u32) = .empty;
+    for (loops) |loop| for (loop) |start| {
+        var at = (next.fetchRemove(start) orelse continue).value;
+        var ring: std.ArrayListUnmanaged(u32) = .empty;
+        try ring.append(ctx.alloc, start);
+        while (at != start) {
+            try ring.append(ctx.alloc, at);
+            at = (next.fetchRemove(at) orelse return invalid).value;
+        }
+        if (ring.items.len < 3) return invalid;
+        try out.append(ctx.alloc, ring.items);
+    };
+    return out.items;
+}
+
+/// A whole sphere has no boundary. Give it an equator and draw both halves.
+fn wholeSphere(ctx: *Context, e: Entity, sphere: Sphere, same_sense: bool) Error!void {
+    const n = if (ctx.quality) |q| try q.segments(sphere.radius, std.math.tau, 4) else 32;
+    if (n > max_boundary) return error.GeometryTooLarge;
+    const rings = [2][]u32{ try ctx.alloc.alloc(u32, n), try ctx.alloc.alloc(u32, n) };
+    for (0..n) |i| {
+        const angle = std.math.tau * ratio(i, n);
+        rings[0][i] = @intCast(ctx.verts.items.len);
+        rings[1][n - 1 - i] = rings[0][i];
+        try ctx.verts.append(ctx.alloc, vec.add(sphere.centre, vec.scale(.{ @cos(angle), @sin(angle), 0 }, sphere.radius)));
+    }
+    for (rings) |ring| try append(ctx, e, same_sense, &.{ring});
+}
+
+/// Do two segments of the parameter plane meet?
+fn meet(a: UV, b: UV, c: UV, d: UV) bool {
+    for (0..2) |k| if (@max(a[k], b[k]) < @min(c[k], d[k]) or @max(c[k], d[k]) < @min(a[k], b[k])) return false;
+    return orient(a, b, c) * orient(a, b, d) <= 0 and orient(c, d, a) * orient(c, d, b) <= 0;
+}
+
+fn plus(a: UV, b: UV, times: f64) UV {
+    return .{ a[0] + times * b[0], a[1] + times * b[1] };
+}
+
+/// A band around the surface has two loops, neither of which bounds a region.
+/// Cut it from one to the other. The ring runs along the first loop, over the
+/// cut, back along the second and over the cut again; the last side closes it.
+fn cutBand(ctx: *Context, surface: Surface, first: Ring, second: Ring, others: []const Ring, same_sense: bool) Error!Ring {
+    const period = surface.period();
+    const metric = surface.metric();
+    for (first.turn, second.turn, period) |a, b, p| {
+        if (@abs(a + b) > p / 2) return unsupported;
+        if (p > 0 and @abs(a) > 1.5 * p) return unsupported;
+    }
+    if (first.wraps(.{ period[0], std.math.inf(f64) }) and first.wraps(.{ std.math.inf(f64), period[1] })) return unsupported;
+    const n = first.uv.len;
+    const m = second.uv.len;
+    const ids = try ctx.alloc.alloc(u32, n + m + 2);
+    const uv = try ctx.alloc.alloc(UV, n + m + 2);
+    const across: usize = if (@abs(first.turn[0]) > period[0] / 2) 1 else 0;
+    const turns = [_]f64{ 0, 1, -1, 2, -2 };
+    // On a torus the loops bound two bands. The face lies to their left.
+    var offset: UV = @splat(0);
+    var smallest = std.math.inf(f64);
+    for (turns) |k| {
+        if (k != 0 and period[across] == 0) break;
+        var by: UV = @splat(0);
+        by[across] = k * period[across];
+        joined(ids, uv, first, second, 0, 0, by);
+        const size = if (same_sense) area(uv) else -area(uv);
+        if (size > 0 and size < smallest) {
+            smallest = size;
+            offset = by;
+        }
+    }
+    if (!std.math.isFinite(smallest)) return invalid;
+    var total = n + m;
+    for (others) |ring| total += ring.uv.len;
+    for (0..n) |i| {
+        try ctx.work.spend(64 * total);
+        const start = plus(first.uv[i], first.turn, 1);
+        var j: usize = 0;
+        var by = offset;
+        var least = std.math.inf(f64);
+        for (second.uv, 0..) |p, k| for (turns) |t| {
+            const shift = plus(offset, first.turn, t);
+            const q = plus(p, shift, 1);
+            const length = vec.length2(.{ (q[0] - start[0]) * metric[0], (q[1] - start[1]) * metric[1] });
+            if (length < least) {
+                least = length;
+                j = k;
+                by = shift;
+            }
+        };
+        const cut = [2]UV{ start, plus(second.uv[j], by, 1) };
+        if (crosses(cut, first, @splat(0), first.turn, i) or crosses(cut, second, offset, first.turn, j)) continue;
+        const clear = for (others) |ring| {
+            for (turns) |t| {
+                var shift: UV = @splat(0);
+                shift[across] = t * period[across];
+                if (crosses(cut, ring, shift, first.turn, null)) break;
+            } else continue;
+            break false;
+        } else true;
+        if (!clear) continue;
+        joined(ids, uv, first, second, i, j, by);
+        return .{ .ids = ids, .uv = uv, .turn = @splat(0) };
+    }
+    return unsupported;
+}
+
+/// Does a cut meet a loop, wherever that repeats around the surface? The two
+/// sides at the vertex where the cut itself begins or ends do not count.
+fn crosses(cut: [2]UV, ring: Ring, offset: UV, period: UV, own: ?usize) bool {
+    for (ring.uv, 0..) |p, i| {
+        const next = (i + 1) % ring.uv.len;
+        if (own) |k| if (i == k or next == k) continue;
+        const q = if (next == 0) plus(ring.uv[0], ring.turn, 1) else ring.uv[next];
+        for ([_]f64{ 0, 1, -1, 2, -2 }) |t| {
+            const shift = plus(offset, period, t);
+            if (meet(cut[0], cut[1], plus(p, shift, 1), plus(q, shift, 1))) return true;
+        }
+    }
+    return false;
+}
+
+/// The first loop from vertex i once around, then the second from vertex j.
+fn joined(ids: []u32, uv: []UV, first: Ring, second: Ring, i: usize, j: usize, by: UV) void {
+    const n = first.uv.len;
+    for ([_]Ring{ first, second }, [_]usize{ i, j }, [_]UV{ @splat(0), by }, [_]usize{ 0, n + 1 }) |ring, start, shift, at| {
+        for (0..ring.uv.len + 1) |k| {
+            const from = start + k;
+            ids[at + k] = ring.ids[from % ring.uv.len];
+            uv[at + k] = plus(plus(ring.uv[from % ring.uv.len], shift, 1), ring.turn, if (from >= ring.uv.len) 1 else 0);
+        }
+    }
+}
+
+/// Sample both sides of a cut alike, as if the file had an edge there.
+fn sampleCut(ctx: *Context, face: *Face, ring: *Ring, corner: usize) Error!void {
+    var points: std.ArrayListUnmanaged(UV) = .empty;
+    const a = ring.uv[corner];
+    const b = ring.uv[corner + 1];
+    var todo: std.ArrayListUnmanaged(UV) = .empty;
+    try todo.append(ctx.alloc, .{ 0, 1 });
+    while (todo.pop()) |range| {
+        const from = face.vertex(.{ lerp(.{ a[0], b[0] }, range[0]), lerp(.{ a[1], b[1] }, range[0]) });
+        const to = face.vertex(.{ lerp(.{ a[0], b[0] }, range[1]), lerp(.{ a[1], b[1] }, range[1]) });
+        if (try face.split(from, to)) |at| {
+            if (points.items.len + todo.items.len > max_boundary) return error.GeometryTooLarge;
+            const mid = lerp(range, at);
+            try todo.append(ctx.alloc, .{ mid, range[1] });
+            try todo.append(ctx.alloc, .{ range[0], mid });
+        } else if (range[1] < 1) try points.append(ctx.alloc, .{ lerp(.{ a[0], b[0] }, range[1]), lerp(.{ a[1], b[1] }, range[1]) });
+    }
+    const n = points.items.len;
+    const ids = try ctx.alloc.alloc(u32, ring.ids.len + 2 * n);
+    const uv = try ctx.alloc.alloc(UV, ids.len);
+    const last = ring.uv[ring.uv.len - 1];
+    @memcpy(ids[0 .. corner + 1], ring.ids[0 .. corner + 1]);
+    @memcpy(uv[0 .. corner + 1], ring.uv[0 .. corner + 1]);
+    @memcpy(ids[corner + 1 + n ..][0 .. ring.ids.len - corner - 1], ring.ids[corner + 1 ..]);
+    @memcpy(uv[corner + 1 + n ..][0 .. ring.uv.len - corner - 1], ring.uv[corner + 1 ..]);
+    for (points.items, 0..) |p, i| {
+        const id: u32 = @intCast(ctx.verts.items.len);
+        try ctx.verts.append(ctx.alloc, face.surface.at(p));
+        ids[corner + 1 + i] = id;
+        uv[corner + 1 + i] = p;
+        ids[ids.len - 1 - i] = id;
+        uv[uv.len - 1 - i] = .{ p[0] + last[0] - b[0], p[1] + last[1] - b[1] };
+    }
+    ring.ids = ids;
+    ring.uv = uv;
+}
+
+/// Distance from point p to segment ab in normalized parameter coordinates.
+fn pointSegmentDistanceScaled(p: UV, a: UV, b: UV, inv_tol: UV) f64 {
+    const px = (p[0] - a[0]) * inv_tol[0];
+    const py = (p[1] - a[1]) * inv_tol[1];
+    const dx = (b[0] - a[0]) * inv_tol[0];
+    const dy = (b[1] - a[1]) * inv_tol[1];
+    const dd = dx * dx + dy * dy;
+    const t = if (dd > 0) std.math.clamp((px * dx + py * dy) / dd, 0, 1) else 0;
+    const ex = px - t * dx;
+    const ey = py - t * dy;
+    return @sqrt(ex * ex + ey * ey);
+}
+
+fn strictlyInsideFace(rings: []const Ring, p: UV, inv_tol: UV) bool {
+    if (!contains(rings[0].uv, p)) return false;
+    for (rings[1..]) |hole| if (contains(hole.uv, p)) return false;
+    for (rings) |ring| {
+        const uv = ring.uv;
+        for (uv, 0..) |a, i| {
+            const b = uv[(i + 1) % uv.len];
+            if (pointSegmentDistanceScaled(p, a, b, inv_tol) <= 1) return false;
+        }
+    }
+    return true;
+}
+
+fn properCross(a: UV, b: UV, c: UV, d: UV, eps: f64) bool {
+    for (0..2) |k| if (@max(a[k], b[k]) <= @min(c[k], d[k]) + eps or @max(c[k], d[k]) <= @min(a[k], b[k]) + eps) return false;
+    const o1 = orient(a, b, c);
+    const o2 = orient(a, b, d);
+    const o3 = orient(c, d, a);
+    const o4 = orient(c, d, b);
+    return ((o1 > eps and o2 < -eps) or (o1 < -eps and o2 > eps)) and
+        ((o3 > eps and o4 < -eps) or (o3 < -eps and o4 > eps));
+}
+
+/// Detect periodic self-overlap when an unwrapped UV patch spans more than one
+/// period in a periodic axis (for example a multi-turn seam-bounded torus loop).
+fn overlapsPeriod(ctx: *Context, rings: []const Ring, tris: []const [3]u32, face: *const Face, wraps: UV) Error!bool {
+    if (wraps[0] == 0 and wraps[1] == 0) return false;
+    var lo: UV = @splat(std.math.inf(f64));
+    var hi: UV = @splat(-std.math.inf(f64));
+    for (rings[0].uv) |p| {
+        lo = .{ @min(lo[0], p[0]), @min(lo[1], p[1]) };
+        hi = .{ @max(hi[0], p[0]), @max(hi[1], p[1]) };
+    }
+    const span = UV{ hi[0] - lo[0], hi[1] - lo[1] };
+    const over_u = wraps[0] > 0 and span[0] > wraps[0] * (1 + 1e-6);
+    const over_v = wraps[1] > 0 and span[1] > wraps[1] * (1 + 1e-6);
+    if (!over_u and !over_v) return false;
+    // Doubly periodic surfaces cannot cover more area than one fundamental cell
+    // without overlapping themselves.
+    if (wraps[0] > 0 and wraps[1] > 0) {
+        var net_area = @abs(area(rings[0].uv));
+        for (rings[1..]) |hole| net_area -= @abs(area(hole.uv));
+        if (net_area > wraps[0] * wraps[1] * (1 + 1e-6)) return true;
+    }
+    const max_ku: i32 = if (over_u) @intFromFloat(@ceil(span[0] / wraps[0])) else 0;
+    const max_kv: i32 = if (over_v) @intFromFloat(@ceil(span[1] / wraps[1])) else 0;
+    if (max_ku > 64 or max_kv > 64) return true;
+    const tol = UV{
+        if (wraps[0] > 0) 1e-6 * wraps[0] else 1e-6 * @max(1, span[0]),
+        if (wraps[1] > 0) 1e-6 * wraps[1] else 1e-6 * @max(1, span[1]),
+    };
+    const inv_tol = UV{ 1 / tol[0], 1 / tol[1] };
+    const cross_eps = 1e-9 * tol[0] * tol[1];
+    // 1) Any interior triangle centroid landing strictly inside another periodic copy.
+    for (tris) |t| {
+        try ctx.work.spend(16 * rings[0].uv.len);
+        const p0 = face.parameters(face.vertices.items[t[0]]);
+        const p1 = face.parameters(face.vertices.items[t[1]]);
+        const p2 = face.parameters(face.vertices.items[t[2]]);
+        const c = UV{ (p0[0] + p1[0] + p2[0]) / 3, (p0[1] + p1[1] + p2[1]) / 3 };
+        var ku: i32 = -max_ku;
+        while (ku <= max_ku) : (ku += 1) {
+            var kv: i32 = -max_kv;
+            while (kv <= max_kv) : (kv += 1) {
+                if (ku == 0 and kv == 0) continue;
+                const q = UV{ c[0] + @as(f64, @floatFromInt(ku)) * wraps[0], c[1] + @as(f64, @floatFromInt(kv)) * wraps[1] };
+                if (q[0] < lo[0] or q[0] > hi[0] or q[1] < lo[1] or q[1] > hi[1]) continue;
+                if (strictlyInsideFace(rings, q, inv_tol)) return true;
+            }
+        }
+    }
+    // 2) Boundary edge midpoints strictly inside another copy, or proper edge crossings.
+    const outer_uv = rings[0].uv;
+    var ku: i32 = -max_ku;
+    while (ku <= max_ku) : (ku += 1) {
+        var kv: i32 = -max_kv;
+        while (kv <= max_kv) : (kv += 1) {
+            if (ku == 0 and kv == 0) continue;
+            const shift = UV{ @as(f64, @floatFromInt(ku)) * wraps[0], @as(f64, @floatFromInt(kv)) * wraps[1] };
+            if (hi[0] + shift[0] <= lo[0] + tol[0] or lo[0] + shift[0] >= hi[0] - tol[0]) continue;
+            if (hi[1] + shift[1] <= lo[1] + tol[1] or lo[1] + shift[1] >= hi[1] - tol[1]) continue;
+            try ctx.work.spend(16 * outer_uv.len * outer_uv.len);
+            for (outer_uv, 0..) |a, i| {
+                const b = outer_uv[(i + 1) % outer_uv.len];
+                const sa = plus(a, shift, 1);
+                const sb = plus(b, shift, 1);
+                const mid = UV{ (sa[0] + sb[0]) / 2, (sa[1] + sb[1]) / 2 };
+                if (mid[0] >= lo[0] and mid[0] <= hi[0] and mid[1] >= lo[1] and mid[1] <= hi[1]) {
+                    if (strictlyInsideFace(rings, mid, inv_tol)) return true;
+                }
+                for (outer_uv, 0..) |c, j| {
+                    const d = outer_uv[(j + 1) % outer_uv.len];
+                    if (properCross(sa, sb, c, d, cross_eps)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+pub fn append(ctx: *Context, e: Entity, same_sense: bool, authored: []const []const u32) Error!void {
+    var surface = try Surface.read(ctx, e);
+    var loops = authored;
+    if (surface == .sphere) {
+        // Validate every authored vertex (including internal seam samples)
+        // against the sphere before withoutSeams strips paired seam edges.
+        for (authored) |loop| {
+            if (loop.len == 0) continue;
+            const tolerance = ctx.roundTolerance(loop, surface.sphere.radius);
+            for (loop) |id| {
+                if (!(@abs(vec.distance(ctx.verts.items[id], surface.sphere.centre) - surface.sphere.radius) <= tolerance)) return invalid;
+            }
+        }
+        loops = try withoutSeams(ctx, authored, same_sense);
+        if (loops.len == 0) return wholeSphere(ctx, e, surface.sphere, same_sense);
+        try surface.sphere.avoid(ctx, loops);
+    }
     var count: usize = 0;
     for (loops) |loop| count += loop.len;
     if (count > max_boundary) return error.GeometryTooLarge;
-    const surface = try Surface.read(ctx, e);
     const metric = surface.metric();
     if (!(metric[0] > 0 and metric[1] > 0 and std.math.isFinite(metric[0] + metric[1]))) return invalid;
-    const rings = try ctx.alloc.alloc([]UV, loops.len);
-    var outer: usize = 0;
-    for (loops, rings, 0..) |loop, *ring, i| {
-        ring.* = try surface.unwrap(ctx, loop);
-        if (@abs(area(ring.*)) > @abs(area(rings[outer]))) outer = i;
-    }
-    // Move every hole next to the outer loop on a surface that wraps around.
     const wraps = surface.period();
+    var rings = try ctx.alloc.alloc(Ring, loops.len);
+    var around: usize = 0;
+    for (loops, 0..) |loop, i| {
+        rings[i] = try surface.unwrap(ctx, loop);
+        if (!rings[i].wraps(wraps)) continue;
+        // Bring the loops of a band to the front.
+        if (around == 2) return unsupported;
+        std.mem.swap(Ring, &rings[around], &rings[i]);
+        around += 1;
+    }
+    const cut_at: ?usize = if (around == 0) null else rings[0].uv.len;
+    if (around == 1) return unsupported;
+    if (around == 2) {
+        rings[1] = try cutBand(ctx, surface, rings[0], rings[1], rings[2..], same_sense);
+        rings = rings[1..];
+    }
+    var outer: usize = 0;
+    if (around == 0) for (rings, 0..) |ring, i| if (@abs(area(ring.uv)) > @abs(area(rings[outer].uv))) {
+        outer = i;
+    };
+    // Move every hole next to the outer loop on a surface that wraps around.
     for (rings, 0..) |ring, i| if (i != outer) {
         const turns = [_]f64{ 0, 1, -1, 2, -2 };
         const shift = search: for (turns) |i_u| {
             for (turns) |i_v| {
                 const by = UV{ i_u * wraps[0], i_v * wraps[1] };
-                if (contains(rings[outer], .{ ring[0][0] + by[0], ring[0][1] + by[1] })) break :search by;
+                if (contains(rings[outer].uv, plus(ring.uv[0], by, 1))) break :search by;
             }
         } else return invalid;
-        for (ring) |*uv| uv.* = .{ uv[0] + shift[0], uv[1] + shift[1] };
+        for (ring.uv) |*uv| uv.* = plus(uv.*, shift, 1);
     };
+    std.mem.swap(Ring, &rings[0], &rings[outer]);
+    if (surface == .torus and around == 0) {
+        const signed = area(rings[0].uv);
+        if (signed == 0) return invalid;
+        // A contractible torus loop whose winding opposes same_sense bounds
+        // the genus-1 complement rather than the loop's interior. Never flip it
+        // into the interior patch.
+        if ((signed > 0) != same_sense) return unsupported;
+    }
     var extent: f64 = 0;
-    for (rings[outer]) |uv| {
-        for (0..2) |k| extent = @max(extent, @abs(uv[k] - rings[outer][0][k]) * metric[k]);
+    for (rings[0].uv) |uv| {
+        for (0..2) |k| extent = @max(extent, @abs(uv[k] - rings[0].uv[0][k]) * metric[k]);
     }
     if (!(extent > 0 and std.math.isFinite(extent))) return invalid;
 
-    std.mem.swap([]UV, &rings[0], &rings[outer]);
-    const ids = try ctx.alloc.dupe([]const u32, loops);
-    std.mem.swap([]const u32, &ids[0], &ids[outer]);
+    const chord = if (ctx.quality) |q| q.chord_error orelse return invalid else std.math.inf(f64);
     var face = Face{
         .alloc = ctx.alloc,
         .work = ctx.work,
         .surface = surface,
-        .origin = rings[0][0],
+        .origin = rings[0].uv[0],
         .scale = .{ metric[0] / extent, metric[1] / extent },
         .extent = extent,
-        .chord = if (ctx.quality) |q| q.chord_error orelse return invalid else std.math.inf(f64),
+        // Where a surface bends both ways, the inside of a triangle can leave
+        // it by a third more than its sides do, but not by any more than that.
+        .chord = if (surface == .sphere or surface == .torus) 0.75 * chord else chord,
+        .rim = if (surface == .sphere or surface == .torus) 1.001 * chord else null,
         // Neighbouring rim samples are up to one full step apart.
         .turn = 1.01 * if (ctx.quality) |q| q.max_angle else @as(f64, std.math.pi / 16.0),
     };
-    try face.vertices.ensureTotalCapacity(ctx.alloc, count);
+    if (ctx.spare) |spare| face.reuse(spare);
+    defer ctx.spare = face;
+    if (cut_at) |corner| try sampleCut(ctx, &face, &rings[0], corner);
     const flat = try ctx.alloc.alloc([]V, rings.len);
     for (rings, flat) |ring, *points| {
-        points.* = try ctx.alloc.alloc(V, ring.len);
-        for (ring, points.*) |uv, *p| {
+        points.* = try ctx.alloc.alloc(V, ring.uv.len);
+        for (ring.uv, points.*) |uv, *p| {
             const vertex = face.vertex(uv);
             p.* = .{ vertex.uv[0], vertex.uv[1], 0 };
-            face.vertices.appendAssumeCapacity(vertex);
+            try face.vertices.append(ctx.alloc, vertex);
         }
     }
     const up = V{ 0, 0, 1 };
@@ -428,16 +920,15 @@ pub fn append(ctx: *Context, e: Entity, same_sense: bool, loops: []const []const
         const v = face.vertices.items;
         if (!(orient(v[t[0]].uv, v[t[1]].uv, v[t[2]].uv) > 0)) return invalid;
     }
-    if (try face.tessellate(triangles, max_added, ctx.reduced_surface != null)) {
-        const reduced = ctx.reduced_surface.?;
-        if (reduced.* == null) reduced.* = e.id;
-    }
+    if (try overlapsPeriod(ctx, rings, triangles, &face, wraps)) return invalid;
+    for (triangles) |t| try face.add(t);
+    if (!try face.refine(if (ctx.display) max_display else max_added)) return error.GeometryTooLarge;
 
     const table = try ctx.alloc.alloc(u32, face.vertices.items.len);
     var filled: usize = 0;
-    for (ids) |loop| {
-        @memcpy(table[filled..][0..loop.len], loop);
-        filled += loop.len;
+    for (rings) |ring| {
+        @memcpy(table[filled..][0..ring.ids.len], ring.ids);
+        filled += ring.ids.len;
     }
     for (table[filled..], face.vertices.items[filled..]) |*id, vertex| {
         id.* = @intCast(ctx.verts.items.len);
@@ -457,7 +948,7 @@ const Bow = struct { off: f64 = 0, at: f64 = 0.5 };
 
 /// A constrained Delaunay triangulation in length-scaled parameters. Sides
 /// without a twin are the face boundary.
-const Face = struct {
+pub const Face = struct {
     // A flip or split can relink an unchanged side many times. Whether it
     // meets the chord tolerance depends only on its immutable endpoints.
     const Link = packed struct(u32) { triangle: u31, flat: bool };
@@ -469,6 +960,8 @@ const Face = struct {
     scale: UV,
     extent: f64,
     chord: f64,
+    /// The chord error that the boundary was sampled with, if not the same.
+    rim: ?f64 = null,
     turn: f64,
     vertices: std.ArrayListUnmanaged(Vertex) = .empty,
     triangles: std.ArrayListUnmanaged([3]u32) = .empty,
@@ -481,6 +974,13 @@ const Face = struct {
     waiting: std.ArrayListUnmanaged(bool) = .empty,
     /// Where the side at hand crosses knot lines.
     cuts: std.ArrayListUnmanaged(f64) = .empty,
+
+    fn reuse(self: *Face, spare: Face) void {
+        inline for (.{ "vertices", "triangles", "sides", "unflipped", "unchecked", "uninspected", "waiting", "cuts" }) |name| {
+            @field(self, name) = @field(spare, name);
+            @field(self, name).clearRetainingCapacity();
+        }
+    }
 
     fn vertex(self: Face, uv: UV) Vertex {
         return .{
@@ -565,7 +1065,7 @@ const Face = struct {
 
     fn charge(self: Face, evaluations: usize) Error!void {
         return self.work.spend(evaluations * switch (self.surface) {
-            .cylinder => 32,
+            .cylinder, .sphere, .torus => 32,
             .spline => |s| s.net.cost(),
         });
     }
@@ -582,6 +1082,8 @@ const Face = struct {
         var parts: usize = 2;
         switch (self.surface) {
             .cylinder => {},
+            // Along an asymptote the torus leaves a side to both ways.
+            .sphere, .torus => parts = 4,
             .spline => |s| {
                 parts = s.net.u.degree + s.net.v.degree;
                 for (0..2) |k| {
@@ -613,7 +1115,10 @@ const Face = struct {
 
     // An arc of sagitta s over a half chord c turns by 4 atan(s / c).
     fn flat(self: Face, sagitta: f64, chord: f64) bool {
-        if (!(sagitta <= self.chord)) return false;
+        return sagitta <= self.chord and self.gentle(sagitta, chord);
+    }
+
+    fn gentle(self: Face, sagitta: f64, chord: f64) bool {
         // A crease or an apex keeps its angle at any scale. Stop once it is
         // too small to see.
         if (sagitta <= self.extent * @as(f64, if (self.surface == .spline) 1e-5 else 1e-9)) return true;
@@ -689,35 +1194,10 @@ const Face = struct {
         for (t, 0..) |a, i| {
             const b = t[(i + 1) % 3];
             if (self.sides.contains(.{ b, a }) or vec.distance2(v[a].uv, v[b].uv) < length) continue;
-            if (try self.split(v[a], v[b]) != null) return true;
+            const off = (try self.bow(v[a], v[b])).off;
+            if (!(off <= (self.rim orelse self.chord) and self.gentle(off, vec.distance(v[a].point, v[b].point)))) return true;
         }
         return false;
-    }
-
-    /// Retry only a full vertex table. Work exhaustion, cancellation and
-    /// allocation errors propagate immediately. Keep the same charged Work,
-    /// boundary samples and backing storage for both passes.
-    fn tessellate(self: *Face, seed: []const [3]u32, limit: usize, display: bool) Error!bool {
-        const boundary = self.vertices.items.len;
-        for (seed) |t| try self.add(t);
-        // Reserve room for the output mesh before another growth of
-        // the triangulation's scratch buffers consumes the item arena.
-        const retry = display and self.surface == .spline and std.math.isFinite(self.chord * 4);
-        const capacity = if (retry) @min(limit, 48 * 1024) else limit;
-        if (try self.refine(capacity)) return false;
-        if (!retry) return error.GeometryTooLarge;
-        self.vertices.shrinkRetainingCapacity(boundary);
-        self.triangles.clearRetainingCapacity();
-        self.sides.clearRetainingCapacity();
-        self.unflipped.clearRetainingCapacity();
-        self.unchecked.clearRetainingCapacity();
-        self.uninspected.clearRetainingCapacity();
-        self.waiting.clearRetainingCapacity();
-        self.cuts.clearRetainingCapacity();
-        self.chord *= 4;
-        for (seed) |t| try self.add(t);
-        if (!try self.refine(capacity)) return error.GeometryTooLarge;
-        return true;
     }
 
     fn added(self: *Face, v: Vertex) Error!u32 {
@@ -725,9 +1205,26 @@ const Face = struct {
         return @intCast(self.vertices.items.len - 1);
     }
 
+    /// Take the final size of a large face at once. An arena keeps what a
+    /// buffer outgrows, which adds up to several times the buffers themselves.
+    fn reserve(self: *Face, vertices: usize) Error!void {
+        try self.vertices.ensureTotalCapacityPrecise(self.alloc, vertices);
+        try self.triangles.ensureTotalCapacityPrecise(self.alloc, 2 * vertices);
+        try self.waiting.ensureTotalCapacityPrecise(self.alloc, 2 * vertices);
+        try self.uninspected.ensureTotalCapacityPrecise(self.alloc, 2 * vertices);
+        try self.unchecked.ensureTotalCapacityPrecise(self.alloc, 6 * vertices);
+        try self.sides.ensureTotalCapacity(self.alloc, @intCast(6 * vertices));
+    }
+
+    /// False if the face needs more than so many interior vertices.
     fn refine(self: *Face, limit: usize) Error!bool {
         const boundary = self.vertices.items.len;
+        var reserved = false;
         while (true) {
+            if (!reserved and self.vertices.items.len >= boundary + large_face) {
+                reserved = true;
+                try self.reserve(@max(boundary, max_boundary) + limit);
+            }
             try self.flip();
             // Sides first: once they follow the surface, few triangles need a
             // vertex of their own.
@@ -859,38 +1356,6 @@ test "a face whose sides are all straight still follows the surface inside" {
         if (t[i] < 3 and t[(i + 1) % 3] < 3) boundary += 1;
     };
     try std.testing.expectEqual(3, boundary);
-}
-
-test "a spline face retries its interior once at the vertex limit only for display" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var net: [9][4]f64 = undefined;
-    for (&net, 0..) |*p, i| p.* = .{ @floatFromInt(i / 3), @floatFromInt(i % 3), if (i == 4) 1 else 0, 1 };
-    const basis = try nurbs.Basis.init(2, &.{ 0, 0, 0, 1, 1, 1 });
-    const seed = &[_][3]u32{ .{ 0, 1, 2 }, .{ 0, 2, 3 } };
-    for ([_]bool{ false, true }) |display| {
-        var work: Work = .{};
-        var face = Face{
-            .alloc = a,
-            .work = &work,
-            .surface = .{ .spline = .{ .net = .{ .u = basis, .v = basis, .net = &net }, .closed = @splat(false), .limits = @splat(.{ 0, 1 }), .work = &work } },
-            .origin = @splat(0),
-            .scale = @splat(1),
-            .extent = 2,
-            .chord = 0.01,
-            .turn = 1.5,
-        };
-        for ([_]UV{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 } }) |uv| try face.vertices.append(a, face.vertex(uv));
-        if (!display) {
-            try std.testing.expectError(error.GeometryTooLarge, face.tessellate(seed, 20, false));
-        } else {
-            try std.testing.expect(try face.tessellate(seed, 20, true));
-            try std.testing.expectEqual(0.04, face.chord);
-            try std.testing.expect(face.vertices.items.len > 4 and face.vertices.items.len <= 24);
-            try std.testing.expectEqual(2 * face.vertices.items.len - 6, face.triangles.items.len);
-        }
-    }
 }
 
 test "a bump between the samples of a coarse net is found by its knots" {
