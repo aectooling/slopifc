@@ -126,7 +126,7 @@ pub fn reclaimReplacedGeometry(o: *edit.EditOverlay, base: edit.Base, changes_st
         }
         try work.expandOwned(&owned, &cursor);
     }
-    try work.deleteUnretained(&owned);
+    try work.deleteUnretained(&owned, null);
 }
 
 pub fn removeProduct(o: *edit.EditOverlay, base: edit.Base, id: u64, options: ProductOptions, allocator: std.mem.Allocator) !Result {
@@ -1475,10 +1475,79 @@ const Work = struct {
             try self.addAttachment(owned, mapping.target, mapping.id);
         }
         try self.expandOwned(owned, &cursor);
-        try self.deleteUnretained(owned);
+        var placement_parents: Ids = .empty;
+        try self.deleteUnretained(owned, if (owned.replacements == null) &placement_parents else null);
+        if (placement_parents.items.len != 0) try self.reclaimOrphanedPlacementAncestors(placement_parents.items);
     }
 
-    fn deleteUnretained(self: *Work, owned: *Owned) !void {
+    fn collectUnreferencedPlacements(self: *Work, candidates: []const u64, out: *Ids) !void {
+        var live: Ids = .empty;
+        var uncovered: IdSet = .empty;
+        for (candidates) |id| {
+            const row = (try checks.rowForId(self.o, self.base, id)) orelse continue;
+            const state = self.o.stagedState(self.base, row);
+            if (state != .record or !self.isA(state.record.type_id, "IFCOBJECTPLACEMENT")) continue;
+            if (!self.o.hasIndexedReferenceHolders(self.base, id)) {
+                try live.append(self.a(), id);
+                try uncovered.put(self.a(), id, {});
+                continue;
+            }
+            const holders = try self.o.referenceHolders(self.base, id, self.o.allocator);
+            defer self.o.allocator.free(holders);
+            const has_holder = for (holders) |holder| {
+                if (holder != id) break true;
+            } else false;
+            if (!has_holder) try out.append(self.a(), id);
+        }
+        if (uncovered.count() == 0) return;
+        for (0..edit.reference.bound(self.o)) |i| {
+            const row: u32 = @intCast(i);
+            const state = self.o.stagedState(self.base, row);
+            if (state != .record) continue;
+            const holder_id = self.o.idAt(self.base, row);
+            var refs = Scanner.init(self.o.bytes(self.base, state.record));
+            while (refs.next()) |target| {
+                if (target != holder_id and uncovered.contains(target)) {
+                    _ = uncovered.remove(target);
+                    if (uncovered.count() == 0) return;
+                }
+            }
+        }
+        for (live.items) |id| {
+            if (uncovered.contains(id)) try out.append(self.a(), id);
+        }
+    }
+
+    fn reclaimOrphanedPlacementAncestors(self: *Work, initial_parents: []const u64) !void {
+        var frontier: Ids = .empty;
+        var seen_frontier: IdSet = .empty;
+        for (initial_parents) |id| {
+            if (!(try seen_frontier.getOrPut(self.a(), id)).found_existing)
+                try frontier.append(self.a(), id);
+        }
+        while (frontier.items.len != 0) {
+            var orphaned: Ids = .empty;
+            try self.collectUnreferencedPlacements(frontier.items, &orphaned);
+            frontier.clearRetainingCapacity();
+            seen_frontier.clearRetainingCapacity();
+            if (orphaned.items.len == 0) break;
+            var ancestor_owned: Owned = .{};
+            for (orphaned.items) |id| try self.addOwned(&ancestor_owned, id, .placement);
+            if (ancestor_owned.candidates.items.len == 0) break;
+            var cursor: usize = 0;
+            try self.expandOwned(&ancestor_owned, &cursor);
+            self.scanned_targets.clearRetainingCapacity();
+            self.scanned_holders.clearRetainingCapacity();
+            var next_parents: Ids = .empty;
+            try self.deleteUnretained(&ancestor_owned, &next_parents);
+            for (next_parents.items) |parent_id| {
+                if (!(try seen_frontier.getOrPut(self.a(), parent_id)).found_existing)
+                    try frontier.append(self.a(), parent_id);
+            }
+        }
+    }
+
+    fn deleteUnretained(self: *Work, owned: *Owned, deleted_placement_parents: ?*Ids) !void {
         var retained: Ids = .empty;
         try self.gatherOutsideHolders(owned, &retained);
         var cursor: usize = 0;
@@ -1520,7 +1589,18 @@ const Work = struct {
         try self.detachAnnotations(owned);
         // retainMemberOwners keeps an owner for every surviving required
         // member, so staging these deletes cannot orphan one.
-        for (owned.candidates.items) |candidate| if (!candidate.retained) try self.delete(candidate.row);
+        for (owned.candidates.items) |candidate| {
+            if (candidate.retained) continue;
+            if (deleted_placement_parents) |parents| {
+                const entry = self.o.stagedState(self.base, candidate.row).record;
+                if (self.isA(entry.type_id, "IFCLOCALPLACEMENT")) {
+                    if (self.attributeRef(entry, "PlacementRelTo")) |parent_id| {
+                        if (!owned.positions.contains(parent_id)) try parents.append(self.a(), parent_id);
+                    }
+                }
+            }
+            try self.delete(candidate.row);
+        }
     }
 
     fn propagateRetained(self: *Work, owned: *Owned, retained: *Ids, cursor: *usize) !void {
