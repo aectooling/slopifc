@@ -1367,85 +1367,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             }
         };
 
-        /// Exact 2D XY convex hull of a pinned master's unscaled vertices plus
-        /// exact Z extrema, for bit-identical O(|hull|) bounds on XY rotations.
-        const XyHull = struct {
-            points: [][2]f32,
-            z_lo: f32,
-            z_hi: f32,
-
-            fn deinit(self: XyHull, allocator: std.mem.Allocator) void {
-                if (self.points.len != 0) allocator.free(self.points);
-            }
-        };
-
-        fn buildXyHull(allocator: std.mem.Allocator, verts: []const f32, nv: u32) ?XyHull {
-            if (nv == 0 or verts.len < @as(usize, nv) * 3) return null;
-            var z_lo: f32 = std.math.inf(f32);
-            var z_hi: f32 = -std.math.inf(f32);
-            const pts = allocator.alloc([2]f32, nv) catch return null;
-            defer allocator.free(pts);
-            for (0..nv) |i| {
-                const vx = verts[3 * i];
-                const vy = verts[3 * i + 1];
-                const vz = verts[3 * i + 2];
-                if (!std.math.isFinite(vx) or !std.math.isFinite(vy) or !std.math.isFinite(vz)) return null;
-                pts[i] = .{ vx, vy };
-                if (vz < z_lo) z_lo = vz;
-                if (vz > z_hi) z_hi = vz;
-            }
-            std.sort.pdq([2]f32, pts, {}, struct {
-                fn less(_: void, a: [2]f32, b: [2]f32) bool {
-                    if (a[0] != b[0]) return a[0] < b[0];
-                    return a[1] < b[1];
-                }
-            }.less);
-            var uniq: usize = 0;
-            for (pts) |pt| {
-                if (uniq == 0 or pts[uniq - 1][0] != pt[0] or pts[uniq - 1][1] != pt[1]) {
-                    pts[uniq] = pt;
-                    uniq += 1;
-                }
-            }
-            const unique_pts = pts[0..uniq];
-            if (uniq <= 2) {
-                const owned = allocator.dupe([2]f32, unique_pts) catch return null;
-                return .{ .points = owned, .z_lo = z_lo, .z_hi = z_hi };
-            }
-            const hull_buf = allocator.alloc([2]f32, uniq * 2) catch return null;
-            defer allocator.free(hull_buf);
-            const strictlyConcave = struct {
-                inline fn check(o: [2]f32, a: [2]f32, b: [2]f32) bool {
-                    const ax = @as(f64, a[0]) - @as(f64, o[0]);
-                    const ay = @as(f64, a[1]) - @as(f64, o[1]);
-                    const bx = @as(f64, b[0]) - @as(f64, o[0]);
-                    const by = @as(f64, b[1]) - @as(f64, o[1]);
-                    const p1 = ax * by;
-                    const p2 = ay * bx;
-                    const tol = 16.0 * std.math.floatEps(f64) * (@abs(p1) + @abs(p2));
-                    return (p1 - p2) < -tol;
-                }
-            }.check;
-            var k: usize = 0;
-            for (unique_pts) |pt| {
-                while (k >= 2 and strictlyConcave(hull_buf[k - 2], hull_buf[k - 1], pt)) k -= 1;
-                hull_buf[k] = pt;
-                k += 1;
-            }
-            const lower_len = k;
-            var rev: usize = uniq - 1;
-            while (rev > 0) {
-                rev -= 1;
-                const pt = unique_pts[rev];
-                while (k > lower_len and strictlyConcave(hull_buf[k - 2], hull_buf[k - 1], pt)) k -= 1;
-                hull_buf[k] = pt;
-                k += 1;
-            }
-            const hull_len = if (k > 1) k - 1 else k;
-            const owned = allocator.dupe([2]f32, hull_buf[0..hull_len]) catch return null;
-            return .{ .points = owned, .z_lo = z_lo, .z_hi = z_hi };
-        }
-
         /// Lazy, immutable per-geometry summary computed at most once per shared
         /// uploaded geometry. Provides sound O(1) sufficient certificates for
         /// rebased precision, all-orders positive support, closed volume, and
@@ -2991,13 +2912,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             // This rare upload table stores geometry, not source approval.
             var reference_geometry: std.AutoHashMapUnmanaged(SharedGeometryKey, u32) = .empty;
             defer reference_geometry.deinit(abi_allocator);
-            // Lazily cached exact 2D XY convex hulls keyed by pinned master ID.
-            var master_xy_hulls: std.AutoHashMapUnmanaged(usize, ?XyHull) = .empty;
-            defer {
-                var hull_it = master_xy_hulls.valueIterator();
-                while (hull_it.next()) |opt| if (opt.*) |hull| hull.deinit(abi_allocator);
-                master_xy_hulls.deinit(abi_allocator);
-            }
 
             const include_bounds = flags & prepare_flag_include_bounds != 0;
             const include_normals = flags & prepare_flag_include_normals != 0;
@@ -3278,49 +3192,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             updateBounds(&product_bounds, hi);
                             fast_bounds_done = true;
                         }
-                    }
-                    if (!fast_bounds_done and group.mesh.borrowed and group.immutable_master_id != 0 and group.mesh.nv > 32 and unit_scale > 0) xy_fast: {
-                        // Exact bit-identical tight bounds for XY-plane rotations (z decoupled)
-                        // via the cached exact 2D XY convex hull of the pinned master.
-                        const m = mesh_to_world.m;
-                        if (m[2] != 0 or m[6] != 0 or m[8] != 0 or m[9] != 0) break :xy_fast;
-                        const entry = master_xy_hulls.getOrPut(abi_allocator, group.immutable_master_id) catch break :xy_fast;
-                        if (!entry.found_existing) {
-                            entry.value_ptr.* = buildXyHull(abi_allocator, group.mesh.verts, group.mesh.nv);
-                        }
-                        const hull = entry.value_ptr.* orelse break :xy_fast;
-                        var x_lo = std.math.inf(f64);
-                        var x_hi = -std.math.inf(f64);
-                        var y_lo = std.math.inf(f64);
-                        var y_hi = -std.math.inf(f64);
-                        for (hull.points) |pt| {
-                            const px: f64 = pt[0];
-                            const py: f64 = pt[1];
-                            const dx = m[0] * px + m[1] * py;
-                            const dy = m[4] * px + m[5] * py;
-                            if (dx < x_lo) x_lo = dx;
-                            if (dx > x_hi) x_hi = dx;
-                            if (dy < y_lo) y_lo = dy;
-                            if (dy > y_hi) y_hi = dy;
-                        }
-                        const za = m[10] * @as(f64, hull.z_lo);
-                        const zb = m[10] * @as(f64, hull.z_hi);
-                        const lo = [3]f64{
-                            (x_lo + ref_delta[0]) * unit_scale,
-                            (y_lo + ref_delta[1]) * unit_scale,
-                            (render_rounding.minF64(za, zb) + ref_delta[2]) * unit_scale,
-                        };
-                        const hi = [3]f64{
-                            (x_hi + ref_delta[0]) * unit_scale,
-                            (y_hi + ref_delta[1]) * unit_scale,
-                            (render_rounding.maxF64(za, zb) + ref_delta[2]) * unit_scale,
-                        };
-                        for (0..3) |axis| {
-                            if (!std.math.isFinite(lo[axis]) or !std.math.isFinite(hi[axis])) break :upload error.GeometryTooLarge;
-                        }
-                        updateBounds(&product_bounds, lo);
-                        updateBounds(&product_bounds, hi);
-                        fast_bounds_done = true;
                     }
                     if (!fast_bounds_done) {
                         const m = mesh_to_world.m;
@@ -5340,4 +5211,147 @@ test "rotated 91-vertex asymmetric grid produces identical model origin across c
     try std.testing.expectEqualSlices(f64, &origins[0], &origins[2]);
     try std.testing.expectEqualSlices(f32, &bounds_out[0], &bounds_out[1]);
     try std.testing.expectEqualSlices(f32, &bounds_out[0], &bounds_out[2]);
+}
+
+test "rounded interior XY support produces cache-independent model origin" {
+    const a = std.testing.allocator;
+    const Model = struct {
+        file: *const parser.IfcFile,
+        pub fn expressIdAt(self: *const @This(), row: usize) u64 {
+            return self.file.ids.items[row];
+        }
+        pub fn typeIdAt(self: *const @This(), row: usize) u16 {
+            return self.file.type_ids.items[row];
+        }
+        pub fn indexOfExpressId(self: *const @This(), id: u64) u32 {
+            return @intCast(self.file.rowById(id) orelse return std.math.maxInt(u32));
+        }
+    };
+    const Span = struct {
+        ptr: ?*const anyopaque = null,
+        len: u64 = 0,
+        pub fn ofSlice(comptime T: type, s: []const T) @This() {
+            return .{ .ptr = if (s.len == 0) null else @ptrCast(s.ptr), .len = s.len };
+        }
+        pub fn of(s: []const u8) @This() {
+            return ofSlice(u8, s);
+        }
+    };
+    const Desc = struct {
+        feature_flags: u32 = 0,
+        vertex_stride: u32 = 0,
+        vertex_chunks: Span = .{},
+        index_chunks: Span = .{},
+        geometry_count: u32 = 0,
+        instance_count: u32 = 0,
+        batch_count: u32 = 0,
+        material_count: u32 = 0,
+        entity_count: u32 = 0,
+        geometry_vertex_offsets: Span = .{},
+        geometry_vertex_counts: Span = .{},
+        geometry_index_offsets: Span = .{},
+        geometry_index_counts: Span = .{},
+        geometry_vertex_chunk_indices: Span = .{},
+        geometry_index_chunk_indices: Span = .{},
+        geometry_bounds: Span = .{},
+        geometry_representation_item_ids: Span = .{},
+        instance_geometry_indices: Span = .{},
+        instance_material_indices: Span = .{},
+        instance_entity_indices: Span = .{},
+        instance_matrices: Span = .{},
+        instance_flags: Span = .{},
+        batch_geometry_indices: Span = .{},
+        batch_material_indices: Span = .{},
+        batch_instance_offsets: Span = .{},
+        batch_instance_counts: Span = .{},
+        batch_flags: Span = .{},
+        material_rgba: Span = .{},
+        material_name_data: Span = .{},
+        material_name_offsets: Span = .{},
+        entity_express_ids: Span = .{},
+        entity_type_ids: Span = .{},
+        model_origin: Span = .{},
+        world_from_model: Span = .{},
+        model_bounds: Span = .{},
+    };
+    const render = Implementation(Span, Desc);
+    // The second vertex lies just inside edge 1-3. Its rounded X projection exceeds both endpoints by one ULP.
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(a);
+    try buf.appendSlice(a,
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_DESCRIPTION((''),'2;1');
+        \\FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');
+        \\FILE_SCHEMA(('IFC4'));
+        \\ENDSEC;
+        \\DATA;
+        \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+        \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+        \\#3=IFCUNITASSIGNMENT((#5));
+        \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+        \\#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+        \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#7=IFCDIRECTION((0.,0.,1.));
+        \\#8=IFCCARTESIANPOINTLIST3D((
+    );
+    try buf.appendSlice(a, "(1.,-4.E-17,0.),(1.000686168670654296875,0.0024015903472900390625,0.),(1.25,0.875,0.),(1.,1.,0.)");
+    for (0..32) |i| try buf.print(a, ",({d:.16},{d:.16},0.)", .{ 1 + @as(f64, @floatFromInt(i + 1)) / 132, 1 - @as(f64, @floatFromInt(i + 1)) / 264 });
+    try buf.appendSlice(a, "));\n#9=IFCTRIANGULATEDFACESET(#8,$,.F.,((1,2,4)");
+    for (0..33) |i| try buf.print(a, ",({d},2,{d})", .{ i + 4, if (i == 32) @as(usize, 3) else i + 5 });
+    try buf.appendSlice(a,
+        \\),$);
+        \\#10=IFCSHAPEREPRESENTATION(#2,'Body','Tessellation',(#9));
+        \\#11=IFCREPRESENTATIONMAP(#4,#10);
+        \\#20=IFCDIRECTION((7.,2.,0.));
+        \\#21=IFCDIRECTION((-2.,7.,0.));
+        \\#24=IFCCARTESIANTRANSFORMATIONOPERATOR3D(#20,#21,#6,1.,#7);
+        \\#26=IFCMAPPEDITEM(#11,#24);
+        \\#28=IFCSHAPEREPRESENTATION(#2,'Body','MappedRepresentation',(#26));
+        \\#29=IFCPRODUCTDEFINITIONSHAPE($,$,(#28));
+        \\#30=IFCLOCALPLACEMENT($,#4);
+        \\#31=IFCMEMBER('0000000000000000000031',$,'A',$,$,#30,#29,$,$);
+        \\#32=IFCMEMBER('0000000000000000000032',$,'B',$,$,#30,#29,$,$);
+        \\#33=IFCMEMBER('0000000000000000000033',$,'C',$,$,#30,#29,$,$);
+        \\ENDSEC;
+        \\END-ISO-10303-21;
+    );
+
+    var file = try @import("../parser/parser.zig").parseBytes(a, buf.items, "near-edge-36.ifc");
+    defer file.deinit();
+    const model = Model{ .file = &file };
+    const flags = prepare_flag_include_bounds | prepare_flag_include_normals | prepare_flag_coordinate_to_origin | prepare_flag_scope_building;
+
+    const Case = struct { budget: usize, workers: u32 };
+    var origins: [3][3]f64 = undefined;
+    var bounds_out: [3][6]f32 = undefined;
+    for ([_]Case{
+        .{ .budget = 1, .workers = 1 },
+        .{ .budget = 1024 * 1024, .workers = 1 },
+        .{ .budget = 1024 * 1024, .workers = 2 },
+    }, 0..) |cfg, ci| {
+        var prep = try geom.PreparationContext.initWithQuality(a, &file, cfg.budget, null);
+        defer prep.deinit();
+        var scratch = render.initScratch(a);
+        defer scratch.deinit();
+        var colors = try color_mod.ColorIndex.build(&file, a);
+        defer colors.deinit(a);
+        var report = geom.diagnostics.Report{ .mode = .best_effort };
+        var res = try render.buildWithContext(a, &file, model, flags, null, &report, .{
+            .preparation = &prep,
+            .product_scratch = &scratch,
+            .colors = &colors,
+            .selection = null,
+            .execution = .{ .workers = cfg.workers },
+        }, null);
+        defer res.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(u32, 3), res.render.instance_count);
+        @memcpy(&origins[ci], res.render_storage.model_origin[0..3]);
+        @memcpy(&bounds_out[ci], res.render_storage.model_bounds[0..6]);
+    }
+
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&origins[0]), std.mem.asBytes(&origins[1]));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&origins[0]), std.mem.asBytes(&origins[2]));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&bounds_out[0]), std.mem.asBytes(&bounds_out[1]));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&bounds_out[0]), std.mem.asBytes(&bounds_out[2]));
 }
