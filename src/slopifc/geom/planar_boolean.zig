@@ -1559,6 +1559,9 @@ pub fn close(a: A, budget: *Budget, solid: Solid, faces: Faces) Error!Solid {
 /// lose all its thickness, nor a triangle its area.
 pub fn storable(a: A, budget: *Budget, solid: Solid) Error!bool {
     if (solid.tris.len == 0) return true;
+    for (solid.verts) |p| {
+        for (p) |x| if (!std.math.isFinite(@as(f32, @floatCast(x)))) return false;
+    }
     for (solid.tris) |t| {
         const p0 = solid.verts[t[0]];
         const p1 = solid.verts[t[1]];
@@ -1567,7 +1570,7 @@ pub fn storable(a: A, budget: *Budget, solid: Solid) Error!bool {
         const s1 = V{ @as(f32, @floatCast(p1[0])), @as(f32, @floatCast(p1[1])), @as(f32, @floatCast(p1[2])) };
         const s2 = V{ @as(f32, @floatCast(p2[0])), @as(f32, @floatCast(p2[1])), @as(f32, @floatCast(p2[2])) };
         const n = vec.cross(vec.sub(s1, s0), vec.sub(s2, s0));
-        if (magnitude(n) == 0) return false;
+        if (!std.math.isFinite(n[0]) or !std.math.isFinite(n[1]) or !std.math.isFinite(n[2]) or magnitude(n) == 0) return false;
     }
     if (!budget.narrow) return true;
     const stored = try narrowed(a, solid);

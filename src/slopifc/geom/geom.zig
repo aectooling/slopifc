@@ -3508,7 +3508,7 @@ fn anchoredMesh(
 /// A solid's Position belongs to the product frame. Its profile and axis
 /// belong to the solid frame, so walking the first profile point instead can
 /// miss the entire translation. For a difference, follow the host operand.
-fn distantSolidOrigin(file: *const IfcFile, root: EntityInstance, strict_unit_scale: ?f64, allow_faceted: bool, has_openings: bool) ?taxonomy_mod.Point3 {
+fn distantSolidOrigin(file: *const IfcFile, root: EntityInstance, strict_unit_scale: ?f64, allow_faceted: bool) ?taxonomy_mod.Point3 {
     const tolerance = @import("render_tolerance.zig");
     var solid = root;
     if (solid.isType("IFCCSGSOLID")) solid = file.refAt(solid, 0) orelse return null;
@@ -3532,8 +3532,7 @@ fn distantSolidOrigin(file: *const IfcFile, root: EntityInstance, strict_unit_sc
     const magnitude = @max(@abs(point[0]), @abs(point[1]), @abs(point[2]));
     if (!std.math.isFinite(magnitude) or magnitude == 0) return null;
     const scale = strict_unit_scale orelse return null;
-    const threshold = if (faceted) (if (has_openings) tolerance.displacement_metres / 32 else tolerance.displacement_metres / 8) else tolerance.displacement_metres;
-    return if (tolerance.step(magnitude) * scale > threshold) point else null;
+    return if (tolerance.step(magnitude) * scale > tolerance.displacement_metres) point else null;
 }
 
 /// Some f64 source point of a faceted or swept item, in the item's own frame.
@@ -3547,6 +3546,151 @@ fn sourcePoint(file: *const IfcFile, item: EntityInstance) ?taxonomy_mod.Point3 
     return (mapping_mod.strictAxisPlacementTransform(file, position.id) orelse return null).transformPoint(point);
 }
 
+fn pointAtIndex3D(file: *const IfcFile, list_id: u64, zero_based: usize) ?taxonomy_mod.Point3 {
+    const point: taxonomy_mod.Point3 = if (file.cursorById(list_id)) |cursor| blk: {
+        var points = cursor.cartesianPointList3DCoordinates() orelse return null;
+        var idx: usize = 0;
+        while (points.next()) |pt| : (idx += 1) {
+            if (idx == zero_based) break :blk pt;
+        }
+        return null;
+    } else blk: {
+        const list = file.byId(list_id) orelse return null;
+        if (!list.isType("IFCCARTESIANPOINTLIST3D")) return null;
+        const rows = list.listAt(0) orelse return null;
+        if (zero_based >= rows.len) return null;
+        const coords = switch (rows[zero_based].value) {
+            .list => |l| l,
+            else => return null,
+        };
+        if (coords.len != 3) return null;
+        break :blk .{
+            coords[0].value.asReal() orelse return null,
+            coords[1].value.asReal() orelse return null,
+            coords[2].value.asReal() orelse return null,
+        };
+    };
+    if (!std.math.isFinite(point[0]) or !std.math.isFinite(point[1]) or !std.math.isFinite(point[2])) return null;
+    return point;
+}
+
+fn resolveLazyPnIndex(pn_attr: ?@import("../parser/lazy_value.zig").Value, one_based: u32) ?usize {
+    if (one_based == 0) return null;
+    const pn = pn_attr orelse return one_based - 1;
+    if (pn.kind == .omitted) return one_based - 1;
+    if (pn.kind != .list) return null;
+    const entry = pn.child(one_based - 1) orelse return null;
+    if (entry.kind != .integer or entry.integer <= 0) return null;
+    return std.math.cast(usize, entry.integer - 1);
+}
+
+fn argInt(v: entity_mod.ArgumentValue) ?i64 {
+    return switch (v) {
+        .integer => |i| i,
+        else => null,
+    };
+}
+
+fn resolveDecodedPnIndex(pn_list: ?[]const entity_mod.Argument, one_based: i64) ?usize {
+    if (one_based <= 0) return null;
+    const idx = std.math.cast(usize, one_based - 1) orelse return null;
+    const pn = pn_list orelse return idx;
+    if (idx >= pn.len) return null;
+    const mapped = argInt(pn[idx].value) orelse return null;
+    if (mapped <= 0) return null;
+    return std.math.cast(usize, mapped - 1);
+}
+
+fn firstTriangulatedFaceSetPoint(file: *const IfcFile, e: EntityInstance) ?taxonomy_mod.Point3 {
+    const is_tin = e.isType("IFCTRIANGULATEDIRREGULARNETWORK");
+    if (file.cursorById(e.id)) |cursor| {
+        const cpl_id = cursor.refAt(0) orelse return null;
+        const pn_attr = cursor.attribute(4);
+        const flags_attr = if (is_tin) cursor.attribute(5) else null;
+        var coord_indices = cursor.triangulatedFaceCoordIndices() orelse return null;
+        var face_i: u32 = 0;
+        while (coord_indices.next()) |tri| : (face_i += 1) {
+            if (flags_attr) |fa| if (fa.kind == .list) {
+                if (fa.child(face_i)) |fv| if (fv.kind == .integer and fv.integer < 0) continue;
+            };
+            for (tri) |one_based| {
+                const target = resolveLazyPnIndex(pn_attr, one_based) orelse continue;
+                if (pointAtIndex3D(file, cpl_id, target)) |pt| return pt;
+            }
+        }
+        return null;
+    }
+    const cpl_id = e.refIdAt(0) orelse return null;
+    const coord_index = e.listAt(3) orelse return null;
+    const pn_list = e.listAt(4);
+    const flags_list = if (is_tin) e.listAt(5) else null;
+    for (coord_index, 0..) |tri_arg, face_i| {
+        if (flags_list) |fl| if (face_i < fl.len) {
+            if (argInt(fl[face_i].value)) |fv| if (fv < 0) continue;
+        };
+        const idxs = switch (tri_arg.value) {
+            .list => |l| l,
+            else => continue,
+        };
+        for (idxs) |arg| {
+            const one_based = argInt(arg.value) orelse continue;
+            const target = resolveDecodedPnIndex(pn_list, one_based) orelse continue;
+            if (pointAtIndex3D(file, cpl_id, target)) |pt| return pt;
+        }
+    }
+    return null;
+}
+
+fn firstPolygonalFaceSetPoint(file: *const IfcFile, e: EntityInstance) ?taxonomy_mod.Point3 {
+    if (file.cursorById(e.id)) |cursor| {
+        const cpl_id = cursor.refAt(0) orelse return null;
+        const pn_attr = cursor.attribute(3);
+        var faces = cursor.refListAt(2) catch return null;
+        while (faces.next() catch null) |face_id| {
+            if (file.cursorById(face_id)) |face_cursor| {
+                if (face_cursor.indexedPolygonalFaceCoordIndices()) |idx_init| {
+                    var idx_it = idx_init;
+                    while (idx_it.next()) |one_based| {
+                        const target = resolveLazyPnIndex(pn_attr, one_based) orelse continue;
+                        if (pointAtIndex3D(file, cpl_id, target)) |pt| return pt;
+                    }
+                    continue;
+                }
+                const coord_attr = face_cursor.attribute(0) orelse continue;
+                if (coord_attr.kind != .list) continue;
+                var ci: u32 = 0;
+                while (coord_attr.child(ci)) |entry| : (ci += 1) {
+                    if (entry.kind != .integer or entry.integer <= 0) continue;
+                    const one_based = std.math.cast(u32, entry.integer) orelse continue;
+                    const target = resolveLazyPnIndex(pn_attr, one_based) orelse continue;
+                    if (pointAtIndex3D(file, cpl_id, target)) |pt| return pt;
+                }
+            } else if (file.byId(face_id)) |face| {
+                const coord_idx = face.listAt(0) orelse continue;
+                for (coord_idx) |arg| {
+                    const one_based = std.math.cast(u32, argInt(arg.value) orelse continue) orelse continue;
+                    const target = resolveLazyPnIndex(pn_attr, one_based) orelse continue;
+                    if (pointAtIndex3D(file, cpl_id, target)) |pt| return pt;
+                }
+            }
+        }
+        return null;
+    }
+    const cpl_id = e.refIdAt(0) orelse return null;
+    const faces = e.listAt(2) orelse return null;
+    const pn_list = e.listAt(3);
+    for (faces) |face_arg| {
+        const face = file.byId(face_arg.value.asRef() orelse continue) orelse continue;
+        const coord_idx = face.listAt(0) orelse continue;
+        for (coord_idx) |arg| {
+            const one_based = argInt(arg.value) orelse continue;
+            const target = resolveDecodedPnIndex(pn_list, one_based) orelse continue;
+            if (pointAtIndex3D(file, cpl_id, target)) |pt| return pt;
+        }
+    }
+    return null;
+}
+
 /// Depth first, so that a shell leads to a corner of its first face.
 /// Alignment gradient/cant curves store station-elevation or roll offsets in
 /// attribute 0 (`Segments`) and world/map XY in attribute 2 (`BaseCurve`), so
@@ -3555,23 +3699,26 @@ fn firstPoint(file: *const IfcFile, e: EntityInstance, budget: *usize) ?taxonomy
     if (budget.* == 0) return null;
     budget.* -= 1;
     if (e.isType("IFCCARTESIANPOINT")) return (file.cartesianPointAt(e.id) orelse return null).c;
-    if (e.isType("IFCCARTESIANPOINTLIST3D")) {
-        if (file.cursorById(e.id)) |cursor| {
-            var points = cursor.cartesianPointList3DCoordinates() orelse return null;
-            return points.next();
+    if (isTriangulatedFaceSet(e.type_name)) return firstTriangulatedFaceSetPoint(file, e);
+    if (e.isType("IFCPOLYGONALFACESET")) return firstPolygonalFaceSetPoint(file, e);
+    if (e.isType("IFCCARTESIANPOINTLIST3D")) return pointAtIndex3D(file, e.id, 0);
+    if (file.faceBoundRefsAt(e.id)) |bounds| {
+        for (bounds) |bid| {
+            if (file.byId(bid)) |child| {
+                if (firstPoint(file, child, budget)) |point| return point;
+            }
         }
-        const rows = e.listAt(0) orelse return null;
-        if (rows.len == 0) return null;
-        const coords = switch (rows[0].value) {
-            .list => |l| l,
-            else => return null,
-        };
-        if (coords.len != 3) return null;
-        return .{
-            coords[0].value.asReal() orelse return null,
-            coords[1].value.asReal() orelse return null,
-            coords[2].value.asReal() orelse return null,
-        };
+        return null;
+    }
+    if (file.faceBoundLoopRefAt(e.id)) |loop_id| {
+        if (file.byId(loop_id)) |child| return firstPoint(file, child, budget);
+        return null;
+    }
+    if (file.polyLoopAt(e.id)) |pts| {
+        for (pts) |pid| {
+            if (file.cartesianPointAt(pid)) |pt| return pt.c;
+        }
+        return null;
     }
     if (e.isType("IFCGRADIENTCURVE") or e.isType("IFCSEGMENTEDREFERENCECURVE")) {
         if (file.refAt(e, 2)) |base| {
@@ -4101,6 +4248,7 @@ pub const PolyContext = struct {
     pub const tapered = @import("tapered_extrude.zig");
     pub const swept_disk = @import("swept_disk.zig");
     pub const is_reference_opening = isReferenceOnlyOpening;
+    pub const source_point = sourcePoint;
     pub const limit = @import("../limited_allocator.zig");
 };
 const poly = @import("poly_csg.zig");
@@ -5139,7 +5287,7 @@ fn walkElementGroupedCore(
         // Use the source position as a common origin for rigid occurrences.
         // The occurrence carries its transformed origin in f64.
         const solid_origin = if (measurements != null and !bake_product_placement and !want_analytic and !placement_issues.incomplete())
-            distantSolidOrigin(file, bi.item, context.strict_unit_scale, anchorable, subtract_voids and openings_index.contains(inst.id))
+            distantSolidOrigin(file, bi.item, context.strict_unit_scale, anchorable and (!opts.internal_text_output or (subtract_voids and openings_index.contains(inst.id))))
         else
             null;
         if (markers != null and !bake_product_placement and !want_analytic and bi.via_map and

@@ -1931,3 +1931,106 @@ test "unsupported open host checks opening bounding box before reporting unsuppo
         try testing.expectEqual(if (disjoint) Detail.opening_no_intersection else Detail.unsupported_opening, report.details()[0].detail);
     }
 }
+
+test "curved opening bounds padding prevents false disjoint on open sheet (#188)" {
+    const full = @import("geom.zig");
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 4096,
+    };
+    for ([_]bool{ false, true }) |inherited| {
+        for ([_]bool{ false, true }) |bent| {
+            var m = try Model.init(testing.allocator);
+            defer m.text.deinit();
+            try m.declare(1e-5);
+            const pts = try m.add("IFCCARTESIANPOINTLIST3D(((0.2,-0.2,0.00995),(0.8,0.,0.00995),(0.2,0.2,0.00995)))", .{});
+            const sheet = try m.add("IFCTRIANGULATEDFACESET(#{d},$,.F.,((1,2,3)),$)", .{pts});
+            const cutter = if (bent) blk: {
+                const line = try m.polyline(&.{
+                    try m.point(.{ 0, 0, 0 }),
+                    try m.point(.{ 1, 0, 0 }),
+                    try m.point(.{ 2, 0, 0.3 }),
+                });
+                break :blk try m.add("IFCSWEPTDISKSOLID(#{d},0.01,$,$,$)", .{line});
+            } else try m.rod(.{ 0, 0, 0 }, .{ 2, 0, 0 }, 0.01);
+            const host = if (inherited) blk: {
+                const part = try m.wall(sheet, &.{});
+                const parent = try m.add("IFCELEMENTASSEMBLY('asm',$,$,$,$,#4,$,$,$,$)", .{});
+                _ = try m.add("IFCRELAGGREGATES('agg',$,$,$,#{d},(#{d}))", .{ parent, part });
+                try m.open(parent, cutter);
+                break :blk part;
+            } else try m.wall(sheet, &.{cutter});
+            var file = try m.parse();
+            defer file.deinit();
+            var ctx = try full.PreparationContext.initWithQuality(testing.allocator, &file, 0, quality);
+            defer ctx.deinit();
+            var records: [8]geom.diagnostic.Record = undefined;
+            var report: geom.diagnostic.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+            const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+            defer {
+                for (groups) |*g| g.mesh.deinit();
+                testing.allocator.free(groups);
+            }
+            try testing.expectEqual(@as(usize, 1), report.details().len);
+            try testing.expectEqual(Detail.unsupported_opening, report.details()[0].detail);
+        }
+    }
+}
+
+test "opening curve limits preserve renderable open host (#188)" {
+    const full = @import("geom.zig");
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 8,
+    };
+    for ([_]bool{ false, true }) |inherited| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const pts = try m.add("IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)))", .{});
+        const sheet = try m.add("IFCTRIANGULATEDFACESET(#{d},$,.F.,((1,2,3)),$)", .{pts});
+        const cutter = try m.rod(.{ 50, 0, 0 }, .{ 52, 0, 0 }, 0.05);
+        const host = if (inherited) blk: {
+            const part = try m.wall(sheet, &.{});
+            const parent = try m.add("IFCELEMENTASSEMBLY('asm',$,$,$,$,#4,$,$,$,$)", .{});
+            _ = try m.add("IFCRELAGGREGATES('agg',$,$,$,#{d},(#{d}))", .{ parent, part });
+            try m.open(parent, cutter);
+            break :blk part;
+        } else try m.wall(sheet, &.{cutter});
+        var file = try m.parse();
+        defer file.deinit();
+        var ctx = try full.PreparationContext.initWithQuality(testing.allocator, &file, 0, quality);
+        defer ctx.deinit();
+        var records: [8]geom.diagnostic.Record = undefined;
+        var report: geom.diagnostic.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+        const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+        defer {
+            for (groups) |*g| g.mesh.deinit();
+            testing.allocator.free(groups);
+        }
+        try testing.expectEqual(@as(usize, 1), groups.len);
+        for (report.details()) |rec| {
+            try testing.expect(rec.reason != .resource_limit);
+        }
+    }
+}
+
+test "planar_boolean storable rejects non-finite f32 overflow even when narrow is false" {
+    const planar = @import("planar_boolean.zig");
+    var budget: planar.Budget = .{ .scratch = testing.allocator, .precision = 1e-5, .narrow = false };
+    const verts = [_]V{
+        .{ 1e40, 0, 0 },
+        .{ 2e40, 0, 0 },
+        .{ 1e40, 1e40, 0 },
+        .{ 1e40, 0, 1e40 },
+    };
+    const tris = [_][3]u32{
+        .{ 0, 2, 1 },
+        .{ 0, 1, 3 },
+        .{ 1, 2, 3 },
+        .{ 2, 0, 3 },
+    };
+    try testing.expect(!(try planar.storable(testing.allocator, &budget, .{ .verts = &verts, .tris = &tris })));
+}

@@ -16,6 +16,32 @@ def _mesh_volume(mesh) -> float:
     return float(np.linalg.det(v[t] - v[0]).sum() / 6.0)
 
 
+def _vertical_ray_hits(mesh, x: float, y: float) -> list[float]:
+    """Return z-coordinates where the vertical line (x, y, *) intersects mesh triangles."""
+    v = np.asarray(mesh.vertices, float)
+    t = np.asarray(mesh.triangles)
+    if len(t) == 0:
+        return []
+    tri = v[t]
+    ax, ay = tri[:, 0, 0] - x, tri[:, 0, 1] - y
+    bx, by = tri[:, 1, 0] - x, tri[:, 1, 1] - y
+    cx, cy = tri[:, 2, 0] - x, tri[:, 2, 1] - y
+    c0 = ax * by - ay * bx
+    c1 = bx * cy - by * cx
+    c2 = cx * ay - cy * ax
+    area = c0 + c1 + c2
+    pos = (area > 1e-12) & (c0 >= -1e-12) & (c1 >= -1e-12) & (c2 >= -1e-12)
+    neg = (area < -1e-12) & (c0 <= 1e-12) & (c1 <= 1e-12) & (c2 <= 1e-12)
+    hit = pos | neg
+    if not np.any(hit):
+        return []
+    w0 = c1[hit] / area[hit]
+    w1 = c2[hit] / area[hit]
+    w2 = c0[hit] / area[hit]
+    zs = w0 * tri[hit, 0, 2] + w1 * tri[hit, 1, 2] + w2 * tri[hit, 2, 2]
+    return sorted(float(z) for z in zs)
+
+
 def _wall_with_opening(tmp_path, rep_identifiers, *, mode="best_effort"):
     model = slopifc.create("IFC4")
     boot = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
@@ -140,6 +166,7 @@ def _run_large_coord_slabs(tmp_path, distance: float, word, count: int = 200, of
             return new(kind, slopifc.generate_global_id(), None, None, None, None, place, shape, None, *rest)
 
         slabs = []
+        hole_centers = {}
         for k in range(count):
             x, y, turn = pick.uniform(1, 8), pick.uniform(1, 6), pick.uniform(0, 1.5)
 
@@ -166,6 +193,11 @@ def _run_large_coord_slabs(tmp_path, distance: float, word, count: int = 200, of
                 None,
             )
             slabs.append(slab)
+            hole_world = [at(*p, 0.0, False) for p in hole]
+            hole_centers[int(slab.express_id)] = (
+                sum(p[0] for p in hole_world) / 4.0,
+                sum(p[1] for p in hole_world) / 4.0,
+            )
             if word:
                 opening = product(
                     "IfcOpeningElement",
@@ -185,23 +217,231 @@ def _run_large_coord_slabs(tmp_path, distance: float, word, count: int = 200, of
         reasons = {}
         for r in g.report["records"]:
             reasons[(r["reason"], r["detail"])] = reasons.get((r["reason"], r["detail"]), 0) + 1
-        volumes = [_mesh_volume(g.instance_mesh(i)) for i in range(len(g.instances.entity_indices))]
-        return volumes, reasons
+        cut_volumes = {}
+        hole_hits = {}
+        for i, row in enumerate(g.instances.entity_indices):
+            eid = int(g.entities.express_ids[int(row)])
+            mesh = g.instance_mesh(i)
+            cut_volumes[eid] = _mesh_volume(mesh)
+            hx, hy = hole_centers[eid]
+            hole_hits[eid] = _vertical_ray_hits(mesh, hx, hy)
+        g_uncut = file.prepare_geometry(
+            slopifc.GeometryOptions(subtract_openings=False, diagnostics="best_effort", diagnostic_capacity=2 * count)
+        )
+        uncut_volumes = {}
+        uncut_hits = {}
+        for i, row in enumerate(g_uncut.instances.entity_indices):
+            eid = int(g_uncut.entities.express_ids[int(row)])
+            mesh = g_uncut.instance_mesh(i)
+            uncut_volumes[eid] = _mesh_volume(mesh)
+            hx, hy = hole_centers[eid]
+            uncut_hits[eid] = _vertical_ray_hits(mesh, hx, hy)
+        return cut_volumes, uncut_volumes, hole_hits, uncut_hits, reasons
 
 
 @pytest.mark.parametrize("distance", [0, 1_000, 10_000, 100_000, 500_000, 5_000_000])
 def test_issue_235_large_coordinate_slabs_all_drawn(tmp_path, distance):
-    volumes, reasons = _run_large_coord_slabs(tmp_path, distance, "Body", count=200)
-    assert len(volumes) == 200, f"distance={distance}: only {len(volumes)}/200 drawn, reasons={reasons}"
+    cut_vols, uncut_vols, hole_hits, uncut_hits, reasons = _run_large_coord_slabs(tmp_path, distance, "Body", count=200)
+    assert len(cut_vols) == 200, f"distance={distance}: only {len(cut_vols)}/200 drawn, reasons={reasons}"
+    assert len(uncut_vols) == 200
     assert ("invalid_geometry", "render_precision") not in reasons
-    assert min(volumes) >= 23.95 and max(volumes) <= 23.99
+    assert min(cut_vols.values()) >= 23.95 and max(cut_vols.values()) <= 23.99
+    # Subtraction must never add material or create faces across an open through-hole.
+    # Anchored slabs (distance >= 10 km) stay within 1e-4 m^3 (0.1 L); unanchored
+    # slabs up to 5 km still stay well within binary32 quantization (< 5e-4 m^3).
+    vol_tol = 1e-4 if distance >= 10_000 else 5e-4
+    open_hole_count = 0
+    for eid, vol_after in cut_vols.items():
+        vol_before = uncut_vols[eid]
+        assert vol_after <= vol_before + vol_tol, (
+            f"distance={distance} slab #{eid}: volume grew from {vol_before:.6f} to {vol_after:.6f}"
+        )
+        assert not any(0.01 < z < 0.29 for z in hole_hits[eid]), (
+            f"distance={distance} slab #{eid}: interior material inside through-hole at z={hole_hits[eid]}"
+        )
+        if uncut_hits[eid] == []:
+            open_hole_count += 1
+            assert hole_hits[eid] == [], f"distance={distance} slab #{eid}: through-hole blocked at z={hole_hits[eid]}"
+    assert open_hole_count >= 150
 
 
 def test_issue_235_and_236_reference_openings_at_5000km(tmp_path):
-    volumes, reasons = _run_large_coord_slabs(tmp_path, 5_000_000, "Reference", count=40)
-    assert len(volumes) == 40
+    cut_vols, uncut_vols, hole_hits, uncut_hits, reasons = _run_large_coord_slabs(tmp_path, 5_000_000, "Reference", count=40)
+    assert len(cut_vols) == 40
     assert reasons == {}
-    assert min(volumes) >= 23.96 and max(volumes) <= 23.98
+    assert min(cut_vols.values()) >= 23.96 and max(cut_vols.values()) <= 23.98
+    assert cut_vols == uncut_vols
+    assert hole_hits == uncut_hits
+
+
+@pytest.mark.parametrize("distant", [500_000.0, 5_000_000.0])
+@pytest.mark.parametrize("kind", ["tfs", "tfs_pnindex", "polygonal"])
+def test_issue_235_unused_distant_point_in_face_set(tmp_path, distant, kind):
+    """An unreferenced distant point at index 1 must not anchor a valid local face set away from the origin."""
+    model = slopifc.create("IFC4")
+    boot = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+    with model.transaction() as tx:
+        new = lambda kind_name, *a: Ref(tx.create_typed(kind_name, a))
+        place = new(
+            "IfcLocalPlacement",
+            None,
+            new("IfcAxis2Placement3D", new("IfcCartesianPoint", [0.0, 0.0, 0.0]), None, None),
+        )
+        local_box = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.3],
+            [4.0, 0.0, 0.3],
+            [4.0, 2.0, 0.3],
+            [0.0, 2.0, 0.3],
+        ]
+        # Prepend an unused distant point at 1-based index 1; real vertices start at index 2.
+        points = [[distant, distant, 0.0]] + local_box
+        cpl = new("IfcCartesianPointList3D", points)
+        quads = [
+            [4, 3, 2, 1],
+            [5, 6, 7, 8],
+            [1, 2, 6, 5],
+            [2, 3, 7, 6],
+            [3, 4, 8, 7],
+            [4, 1, 5, 8],
+        ]
+        if kind == "tfs":
+            tris = [[i + 1, j + 1, k + 1] for a, b, c, d in quads for i, j, k in ((a, b, c), (a, c, d))]
+            item = new("IfcTriangulatedFaceSet", cpl, None, True, tris, None)
+        elif kind == "tfs_pnindex":
+            # CoordIndex 1..8 maps via PnIndex to 2..9 (skipping unused index 1).
+            tris = [[i, j, k] for a, b, c, d in quads for i, j, k in ((a, b, c), (a, c, d))]
+            pn = [i + 2 for i in range(8)]
+            item = new("IfcTriangulatedFaceSet", cpl, None, True, tris, pn)
+        else:
+            faces = [new("IfcIndexedPolygonalFace", [i + 1 for i in q]) for q in quads]
+            item = new("IfcPolygonalFaceSet", cpl, True, faces, None)
+
+        slab_shape = new(
+            "IfcProductDefinitionShape",
+            None,
+            None,
+            [new("IfcShapeRepresentation", Ref(boot.body_context), "Body", "Tessellation", [item])],
+        )
+        slab = new("IfcSlab", slopifc.generate_global_id(), None, None, None, None, place, slab_shape, None, None)
+
+        cut_solid = new(
+            "IfcExtrudedAreaSolid",
+            new("IfcRectangleProfileDef", E("AREA"), None, None, 0.2, 0.2),
+            new("IfcAxis2Placement3D", new("IfcCartesianPoint", [2.0, 1.0, -0.1]), None, None),
+            new("IfcDirection", [0.0, 0.0, 1.0]),
+            0.5,
+        )
+        op_shape = new(
+            "IfcProductDefinitionShape",
+            None,
+            None,
+            [new("IfcShapeRepresentation", Ref(boot.body_context), "Body", "SweptSolid", [cut_solid])],
+        )
+        opening = new(
+            "IfcOpeningElement",
+            slopifc.generate_global_id(),
+            None,
+            None,
+            None,
+            None,
+            place,
+            op_shape,
+            None,
+            E("OPENING"),
+        )
+        new("IfcRelVoidsElement", slopifc.generate_global_id(), None, None, None, slab, opening)
+        new("IfcRelContainedInSpatialStructure", slopifc.generate_global_id(), None, None, None, [slab], Ref(boot.site))
+
+    path = tmp_path / f"unused_distant_{kind}_{int(distant)}.ifc"
+    model.save(path)
+    model.close()
+    with slopifc.open(path) as file:
+        g = file.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict", diagnostic_capacity=16))
+        assert len(g.instances.entity_indices) == 1
+        assert g.report["records"] == []
+        vol = _mesh_volume(g.instance_mesh(0))
+        assert math.isclose(vol, 4.0 * 2.0 * 0.3 - 0.2 * 0.2 * 0.3, abs_tol=1e-3)
+
+
+@pytest.mark.parametrize("distance", [5_000_000.0, 100_000_000.0])
+def test_issue_235_large_coordinate_faceted_brep_wall(tmp_path, distance):
+    """A 4x0.2x3 m IfcFacetedBrep wall at 5,000 km / 100,000 km with an opening renders cleanly in strict mode."""
+    model = slopifc.create("IFC4")
+    boot = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+    with model.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        place = new(
+            "IfcLocalPlacement",
+            None,
+            new("IfcAxis2Placement3D", new("IfcCartesianPoint", [0.0, 0.0, 0.0]), None, None),
+        )
+        pts = [
+            new("IfcCartesianPoint", [distance + x, distance + y, z])
+            for z in (0.0, 3.0)
+            for x, y in ((0.0, 0.0), (4.0, 0.0), (4.0, 0.2), (0.0, 0.2))
+        ]
+        quads = [
+            [3, 2, 1, 0],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [1, 2, 6, 5],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+        ]
+        faces = [
+            new("IfcFace", [new("IfcFaceOuterBound", new("IfcPolyLoop", [pts[i] for i in q]), True)])
+            for q in quads
+        ]
+        brep = new("IfcFacetedBrep", new("IfcClosedShell", faces))
+        wall_shape = new(
+            "IfcProductDefinitionShape",
+            None,
+            None,
+            [new("IfcShapeRepresentation", Ref(boot.body_context), "Body", "Brep", [brep])],
+        )
+        wall = new("IfcWall", slopifc.generate_global_id(), None, None, None, None, place, wall_shape, None, None)
+
+        cut_solid = new(
+            "IfcExtrudedAreaSolid",
+            new("IfcRectangleProfileDef", E("AREA"), None, None, 1.0, 0.4),
+            new("IfcAxis2Placement3D", new("IfcCartesianPoint", [distance + 2.0, distance + 0.1, 1.0]), None, None),
+            new("IfcDirection", [0.0, 0.0, 1.0]),
+            1.0,
+        )
+        op_shape = new(
+            "IfcProductDefinitionShape",
+            None,
+            None,
+            [new("IfcShapeRepresentation", Ref(boot.body_context), "Body", "SweptSolid", [cut_solid])],
+        )
+        opening = new(
+            "IfcOpeningElement",
+            slopifc.generate_global_id(),
+            None,
+            None,
+            None,
+            None,
+            place,
+            op_shape,
+            None,
+            E("OPENING"),
+        )
+        new("IfcRelVoidsElement", slopifc.generate_global_id(), None, None, None, wall, opening)
+        new("IfcRelContainedInSpatialStructure", slopifc.generate_global_id(), None, None, None, [wall], Ref(boot.site))
+
+    path = tmp_path / f"brep_wall_{int(distance)}.ifc"
+    model.save(path)
+    model.close()
+    with slopifc.open(path) as file:
+        g = file.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict", diagnostic_capacity=16))
+        assert len(g.instances.entity_indices) == 1
+        assert g.report["records"] == []
+        vol = _mesh_volume(g.instance_mesh(0))
+        assert math.isclose(vol, 2.20, abs_tol=1e-3)
 
 
 def test_issue_188_swept_disk_solid_openings_and_disjoint_reporting(tmp_path):
@@ -394,3 +634,112 @@ def test_issue_188_wall_with_formwork_cones_and_non_touching_bent_rebar_hooks(tm
         # Strict mode must also succeed with zero diagnostics.
         g_strict = file.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))
         assert len(g_strict.instances.entity_indices) == 9
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+@pytest.mark.parametrize("bent", [False, True])
+def test_issue_188_curved_opening_bounds_not_falsely_disjoint(tmp_path, inherited, bent):
+    """An open sheet at z=0.00995 intersecting an R=0.01 swept-disk opening must report unsupported_opening."""
+    model = slopifc.create("IFC4")
+    at = model.bootstrap("CurvedProbe", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+    with model.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        root = lambda kind, *a: new(kind, slopifc.generate_global_id(), None, *a)
+        point = lambda *c: new("IfcCartesianPoint", [float(v) for v in c])
+        place = new("IfcLocalPlacement", None, new("IfcAxis2Placement3D", point(0, 0, 0), None, None))
+        shape = lambda item, kind: new(
+            "IfcProductDefinitionShape",
+            None,
+            None,
+            [new("IfcShapeRepresentation", Ref(at.body_context), "Body", kind, [item])],
+        )
+        # Open triangular sheet at z = 0.00995 m spanning x in [0.2, 0.8], y in [-0.2, 0.2]
+        sheet_pts = new(
+            "IfcCartesianPointList3D",
+            [[0.2, -0.2, 0.00995], [0.8, 0.0, 0.00995], [0.2, 0.2, 0.00995]],
+        )
+        sheet_item = new("IfcTriangulatedFaceSet", sheet_pts, None, False, [[1, 2, 3]], None)
+        sheet = root("IfcPlate", "Open sheet", None, None, place, shape(sheet_item, "Tessellation"), None, None)
+
+        line = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 0.3)] if bent else [(0.0, 0.0, 0.0), (2.0, 0.0, 0.0)]
+        rod_item = new("IfcSweptDiskSolid", new("IfcPolyline", [point(*p) for p in line]), 0.01, None, None, None)
+        opening = root("IfcOpeningElement", "Rod opening", None, None, place, shape(rod_item, "AdvancedSweptSolid"), None, E("OPENING"))
+
+        if inherited:
+            parent = root("IfcElementAssembly", "Assembly", None, None, place, None, None, None, None)
+            root("IfcRelAggregates", None, None, parent, [sheet])
+            root("IfcRelVoidsElement", None, None, parent, opening)
+            root("IfcRelContainedInSpatialStructure", None, None, [parent], Ref(at.storey))
+        else:
+            root("IfcRelVoidsElement", None, None, sheet, opening)
+            root("IfcRelContainedInSpatialStructure", None, None, [sheet], Ref(at.storey))
+
+    path = tmp_path / f"curved_probe_{'inh' if inherited else 'dir'}_{'bent' if bent else 'str'}.ifc"
+    model.save(path)
+    model.close()
+    with slopifc.open(path) as file:
+        g = file.prepare_geometry(
+            slopifc.GeometryOptions(
+                diagnostics="best_effort",
+                diagnostic_capacity=16,
+                curve_quality=slopifc.CurveQuality(0.0005, 0.35, 4096),
+            )
+        )
+        assert len(g.instances.entity_indices) == 1
+        details = [(r["reason"], r["detail"]) for r in g.report["records"]]
+        assert ("opening_fallback", "unsupported_opening") in details, f"got {details}"
+        assert all(d != "opening_no_intersection" for _, d in details)
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_issue_188_opening_curve_limit_preserves_renderable_host(tmp_path, inherited):
+    """CurveQuality limits hit while probing a distant opening must never drop an otherwise renderable host."""
+    model = slopifc.create("IFC4")
+    at = model.bootstrap("LimitProbe", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+    with model.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        root = lambda kind, *a: new(kind, slopifc.generate_global_id(), None, *a)
+        point = lambda *c: new("IfcCartesianPoint", [float(v) for v in c])
+        place = new("IfcLocalPlacement", None, new("IfcAxis2Placement3D", point(0, 0, 0), None, None))
+        shape = lambda item, kind: new(
+            "IfcProductDefinitionShape",
+            None,
+            None,
+            [new("IfcShapeRepresentation", Ref(at.body_context), "Body", kind, [item])],
+        )
+        sheet_pts = new("IfcCartesianPointList3D", [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        sheet_item = new("IfcTriangulatedFaceSet", sheet_pts, None, False, [[1, 2, 3]], None)
+        sheet = root("IfcPlate", "Open sheet", None, None, place, shape(sheet_item, "Tessellation"), None, None)
+
+        rod_item = new(
+            "IfcSweptDiskSolid",
+            new("IfcPolyline", [point(50.0, 0.0, 0.0), point(52.0, 0.0, 0.0)]),
+            0.05,
+            None,
+            None,
+            None,
+        )
+        opening = root("IfcOpeningElement", "Far rod opening", None, None, place, shape(rod_item, "AdvancedSweptSolid"), None, E("OPENING"))
+
+        if inherited:
+            parent = root("IfcElementAssembly", "Assembly", None, None, place, None, None, None, None)
+            root("IfcRelAggregates", None, None, parent, [sheet])
+            root("IfcRelVoidsElement", None, None, parent, opening)
+            root("IfcRelContainedInSpatialStructure", None, None, [parent], Ref(at.storey))
+        else:
+            root("IfcRelVoidsElement", None, None, sheet, opening)
+            root("IfcRelContainedInSpatialStructure", None, None, [sheet], Ref(at.storey))
+
+    path = tmp_path / f"curve_limit_{'inh' if inherited else 'dir'}.ifc"
+    model.save(path)
+    model.close()
+    with slopifc.open(path) as file:
+        g = file.prepare_geometry(
+            slopifc.GeometryOptions(
+                diagnostics="best_effort",
+                diagnostic_capacity=16,
+                curve_quality=slopifc.CurveQuality(0.0005, 0.35, 8),
+            )
+        )
+        assert len(g.instances.entity_indices) == 1
+        assert all(r["reason"] != "resource_limit" for r in g.report["records"])
