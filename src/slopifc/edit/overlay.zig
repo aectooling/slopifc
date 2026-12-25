@@ -151,6 +151,11 @@ const Pending = struct {
     /// Interned primitives staged by composed builders in this transaction so
     /// subsequent builders in the same transaction reuse them cleanly.
     staged_interns: intern.Cache = .empty,
+    /// Reverse index for `staged_interns` (row -> key) so replacing or deleting
+    /// a staged interned row in the same transaction evicts it in O(1).
+    staged_intern_rows: @import("map.zig").Map(u32, intern.Key) = .empty,
+    /// Distinct committed intern rows modified or deleted in this transaction.
+    shadowed_interns: usize = 0,
 
     fn deinitIndexes(self: *Pending, allocator: std.mem.Allocator) void {
         self.checked.deinit(allocator);
@@ -161,6 +166,7 @@ const Pending = struct {
         self.created.deinit(allocator);
         self.created_by_id.deinit(allocator);
         self.staged_interns.deinit(allocator);
+        self.staged_intern_rows.deinit(allocator);
     }
 };
 
@@ -775,6 +781,17 @@ pub const EditOverlay = struct {
         if (!latest.found_existing) try self.pending.?.ids.append(self.allocator, id);
         latest.value_ptr.* = index;
         self.highest_overlay_reference = @max(self.highest_overlay_reference, referenced);
+        if (operation != .create) {
+            const pending = &self.pending.?;
+            if (!latest.found_existing and self.committedInternKey(row) != null) {
+                pending.shadowed_interns += 1;
+            }
+            if (pending.staged_intern_rows.fetchRemove(row)) |kv| {
+                if (pending.staged_interns.get(kv.value)) |entry| {
+                    if (entry.row == row) _ = pending.staged_interns.remove(kv.value);
+                }
+            }
+        }
     }
     pub fn create(self: *EditOverlay, base: Base, text: []const u8) !u32 {
         if (self.pending == null) return error.NoTransaction;
@@ -1055,8 +1072,10 @@ pub const EditOverlay = struct {
         errdefer self.abort();
         try pending.created.ensureUnusedCapacity(self.allocator, batch.ids.count);
         try pending.created_by_id.ensureUnusedCapacity(self.allocator, batch.ids.count);
-        if (batch.intern_keys.len != 0)
+        if (batch.intern_keys.len != 0) {
             try pending.staged_interns.ensureUnusedCapacity(self.allocator, @intCast(batch.intern_keys.len));
+            try pending.staged_intern_rows.ensureUnusedCapacity(self.allocator, @intCast(batch.intern_keys.len));
+        }
         for (0..batch.ids.count) |index| {
             const offset: u32 = @intCast(index);
             const row = batch.first_row + offset;
@@ -1067,16 +1086,16 @@ pub const EditOverlay = struct {
             pending.created.appendAssumeCapacity(.{ .id = id, .row = row });
             pending.created_by_id.putAssumeCapacity(id, row);
         }
-        if (pending.changes.items.len == pending.created.items.len) {
-            for (batch.intern_keys, 0..) |key, i| {
-                if (!self.authoring_interns.contains(key) and !pending.staged_interns.contains(key) and
-                    self.authoring_interns.count() + pending.staged_interns.count() < intern.max_entries)
-                {
-                    pending.staged_interns.putAssumeCapacity(key, .{
-                        .id = batch.ids.first + i,
-                        .row = batch.first_row + @as(u32, @intCast(i)),
-                    });
-                }
+        for (batch.intern_keys, 0..) |key, i| {
+            if (self.lookupIntern(base, key) == null and
+                self.effectiveInternCount() < intern.max_entries)
+            {
+                const row = batch.first_row + @as(u32, @intCast(i));
+                pending.staged_interns.putAssumeCapacity(key, .{
+                    .id = batch.ids.first + i,
+                    .row = row,
+                });
+                pending.staged_intern_rows.putAssumeCapacity(row, key);
             }
         }
     }
@@ -1154,7 +1173,7 @@ pub const EditOverlay = struct {
                 self.authoring_interns = .empty;
                 self.authoring_intern_rows.deinit(self.allocator);
                 self.authoring_intern_rows = .empty;
-            } else if (batch.intern_keys.len != 0) self.authoring_interns.rehash(std.hash_map.AutoContext(intern.Key){});
+            } else if (batch.intern_keys.len != 0) self.authoring_interns.rehash(intern.KeyContext{});
             self.allocator.free(batch.intern_keys);
             batch.intern_keys = &.{};
             self.live_count -= batch.ids.count;
@@ -1165,6 +1184,50 @@ pub const EditOverlay = struct {
         if (self.authoring_interns.get(key)) |entry| {
             if (entry.row == row) _ = self.authoring_interns.remove(key);
         }
+    }
+    fn committedInternKey(self: *const EditOverlay, row: u32) ?intern.Key {
+        if (self.authoring_interns.count() == 0 or row < self.base_rows) return null;
+        if (self.authoring_intern_rows.get(row)) |key| {
+            if (self.authoring_interns.get(key)) |entry| {
+                if (entry.row == row) return key;
+            }
+            return null;
+        }
+        if (self.bulkAt(row)) |b| {
+            const offset = row - b.first_row;
+            if (offset < b.intern_keys.len) {
+                const key = b.intern_keys[offset];
+                if (self.authoring_interns.get(key)) |entry| {
+                    if (entry.row == row) return key;
+                }
+            }
+        }
+        return null;
+    }
+    /// Look up an interned primitive visible to builders in the current view.
+    /// Staged interns take precedence; committed interns whose row has been
+    /// replaced or deleted in the open transaction are skipped in O(1).
+    pub fn lookupIntern(self: *const EditOverlay, base: Base, key: intern.Key) ?intern.Entry {
+        const pending = if (self.pending) |*p| p else null;
+        if (pending) |p| {
+            if (p.staged_interns.get(key)) |entry| {
+                if (self.stagedState(base, entry.row).live()) return entry;
+            }
+        }
+        if (self.authoring_interns.get(key)) |entry| {
+            if (pending) |p| {
+                if (p.latest.contains(entry.row)) return null;
+            }
+            if (self.stagedState(base, entry.row).live()) return entry;
+        }
+        return null;
+    }
+    /// Count of active interned entries accounting for pending additions and
+    /// committed entries shadowed by pending edits/deletes.
+    pub fn effectiveInternCount(self: *const EditOverlay) usize {
+        const base_count = self.authoring_interns.count();
+        const pending = if (self.pending) |*p| p else return base_count;
+        return base_count - pending.shadowed_interns + pending.staged_interns.count();
     }
     fn membership(row: u32, type_id: u16) u64 {
         return (@as(u64, row) << 16) | type_id;
@@ -1254,8 +1317,7 @@ pub const EditOverlay = struct {
                 tail = .{ .first = created.id, .last = created.id, .slot_base = created.row };
             }
         }
-        const promote_staged_interns = pending.staged_interns.count() != 0 and
-            pending.changes.items.len == pending.created.items.len;
+        const promote_staged_interns = pending.staged_interns.count() != 0;
         if (promote_staged_interns) {
             try self.authoring_interns.ensureUnusedCapacity(self.allocator, pending.staged_interns.count());
             try self.authoring_intern_rows.ensureUnusedCapacity(self.allocator, pending.staged_interns.count());
