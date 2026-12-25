@@ -1243,3 +1243,42 @@ test "half-star polygonal prisms with collinear corners report no render slivers
         }
     }
 }
+
+test "scaled mapped cable builds cleanly under legacy sampling (#277)" {
+    const prepared = @import("prepared_geometry.zig");
+    const prep_flags = flags | prepared.prepare_flag_coordinate_to_origin | prepared.prepare_flag_include_bounds | prepared.prepare_flag_include_normals;
+    const adaptive: ?@import("curve_quality.zig").Options = .{ .chord_error_metres = 0.0005, .max_angle_radians = 0.35, .max_segments = 4096 };
+    inline for (.{ .{ "1.E-5", false }, .{ "1.E-3", true } }) |case| {
+        const src = comptime step.document("IFC4X3_ADD2", &.{
+            metres,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3," ++ case[0] ++ ",#2,$);",
+            "#4=IFCLOCALPLACEMENT($,#2);",
+            // Cable coordinates and radius scaled up by 1000x, then mapped back by 0.001x.
+            "#20=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(0.,0.,-530.865),(450.,0.,-532.114),(402000.,21060.,333.613),(1374400.,314060.,-37.9),(1374400.,314060.,1274.291)));",
+            "#21=IFCINDEXEDPOLYCURVE(#20,$,.F.);",
+            "#22=IFCSWEPTDISKSOLID(#21,6.,$,$,$);",
+            "#23=IFCSHAPEREPRESENTATION(#3,'Body','AdvancedSweptSolid',(#22));",
+            "#24=IFCREPRESENTATIONMAP(#2,#23);",
+            "#25=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,0.001,$);",
+            "#26=IFCMAPPEDITEM(#24,#25);",
+            "#27=IFCSHAPEREPRESENTATION(#3,'Body','MappedRepresentation',(#26));",
+            "#28=IFCPRODUCTDEFINITIONSHAPE($,$,(#27));",
+            "#29=IFCCABLESEGMENT('0000000000000000000020',$,'cable',$,$,#4,#28,$,$);",
+        });
+        var file = try parser.parseBytes(a, src, "scaled-cable277.ifc");
+        defer file.deinit();
+        for ([_]?@import("curve_quality.zig").Options{ null, adaptive }) |quality| {
+            inline for (.{ diag.Mode.best_effort, diag.Mode.strict }) |mode| {
+                if (mode == .strict and !case[1]) continue;
+                var records: [8]diag.Record = undefined;
+                var report: diag.Report = .{ .mode = mode, .capture_details = true, .records = &records };
+                var res = try native.buildSelectedReportedQuality(a, &file, prep_flags, null, null, &report, quality);
+                defer res.render_storage.deinit(a);
+                try std.testing.expectEqual(@as(usize, 0), report.observed_count);
+                try std.testing.expectEqual(@as(usize, 1), res.render.instance_count);
+            }
+        }
+    }
+}

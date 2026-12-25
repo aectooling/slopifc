@@ -235,16 +235,35 @@ pub const Curve = struct {
         try out.append(alloc, u);
     }
 
+    /// Unit tangent at `u`, or the one-sided limit tangent toward `toward` when
+    /// repeated control points make the first derivative vanish at an endpoint.
+    fn oneSidedTangent(self: Curve, span: usize, u: f64, toward: f64) ?V {
+        if (vec.normalize(self.on(span, u).tangent)) |dir| return dir;
+        for ([_]f64{ 1e-4, 1e-3, 1e-2, 5e-2, 2e-1, 5e-1 }) |step| {
+            const probe = u + (toward - u) * step;
+            if (vec.normalize(self.on(span, probe).tangent)) |dir| return dir;
+        }
+        return null;
+    }
+
     fn bisect(self: Curve, alloc: A, work: *Work, out: *std.ArrayListUnmanaged(f64), span: usize, lo: f64, hi: f64, limit: Limit, depth: usize) Error!void {
         try work.spend(3 * (16 + self.basis.degree));
         const mid = (lo + hi) / 2;
         const a = self.on(span, lo);
         const m = self.on(span, mid);
         const b = self.on(span, hi);
-        const middle = vec.normalize(m.tangent) orelse return invalid;
+        const middle = vec.normalize(m.tangent) orelse {
+            if (depth == 16) return invalid;
+            try self.bisect(alloc, work, out, span, lo, mid, limit, depth + 1);
+            try put(alloc, out, mid, limit);
+            try self.bisect(alloc, work, out, span, mid, hi, limit, depth + 1);
+            return;
+        };
         var turn: f64 = 0;
-        for ([_]V{ a.tangent, b.tangent }) |end|
-            turn += 2 * std.math.asin(@min(1, vec.distance(vec.normalize(end) orelse return invalid, middle) / 2));
+        for ([_]struct { u: f64, tangent: V }{ .{ .u = lo, .tangent = a.tangent }, .{ .u = hi, .tangent = b.tangent } }) |end| {
+            const dir = vec.normalize(end.tangent) orelse self.oneSidedTangent(span, end.u, mid) orelse return invalid;
+            turn += 2 * std.math.asin(@min(1, vec.distance(dir, middle) / 2));
+        }
         const chord = vec.sub(b.point, a.point);
         const width = vec.length(chord);
         const sagitta = if (width > 0) vec.length(vec.cross(vec.sub(m.point, a.point), chord)) / width else std.math.inf(f64);

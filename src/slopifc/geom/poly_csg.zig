@@ -396,9 +396,12 @@ const Tree = struct {
     }
 
     fn place(tree: *Tree, shape: PolySolid, faces: planar.Faces) E!PolySolid {
-        const verts = try tree.a.alloc(V, shape.verts.len);
-        for (shape.verts, verts) |p, *q| q.* = tree.transform.transformPoint(p);
-        var placed: PolySolid = .{ .verts = verts, .tris = shape.tris, .rounded = shape.rounded };
+        const verts = if (tree.transform.isIdentity()) shape.verts else blk: {
+            const transformed = try tree.a.alloc(V, shape.verts.len);
+            for (shape.verts, transformed) |p, *q| q.* = tree.transform.transformPoint(p);
+            break :blk transformed;
+        };
+        var placed: PolySolid = .{ .verts = verts, .tris = shape.tris, .verts_are_welded = shape.verts_are_welded, .rounded = shape.rounded };
         for (&placed.noise, 0..) |*noise, axis| {
             if (takesOver(tree.transform.m[4 * axis ..][0..4])) continue;
             // f64 rounds each sum to 53 bits.
@@ -410,6 +413,22 @@ const Tree = struct {
             for (&frame.axes) |*axis| axis.* = tree.transform.transformVec(axis.*);
         }
         return admit(tree.a, tree.budget, if (tree.reflected) try flipped(tree.a, placed) else placed, faces);
+    }
+
+    fn collectFaceted(tree: *Tree, item: Entity, issues: *Issues) !PolySolid {
+        const scratch = tree.budget.scratch;
+        const collected = (try mapping.collectFacetedReported(tree.file, scratch, item, .identity(), issues)) orelse return error.UnsupportedBooleanOperand;
+        defer {
+            scratch.free(collected.verts);
+            scratch.free(collected.tris);
+        }
+        return .{
+            .verts = try tree.a.dupe(V, collected.verts),
+            .tris = try tree.a.dupe(Tri, collected.tris),
+            .verts_are_welded = collected.verts_are_welded,
+            .rounded = collected.rounded,
+            .noise = collected.noise,
+        };
     }
 
     fn source(tree: *Tree, item: Entity, issues: *Issues) !PolySolid {
@@ -432,7 +451,7 @@ const Tree = struct {
             var work: geom.Work = .{ .cancellation = planar.cancellation };
             return (try mapping.advanced_brep.collect(file, a, item, .identity(), tree.quality, &work)) orelse error.UnsupportedBooleanOperand;
         }
-        if (tree.shells and !geom.is_closed(file, item) and geom.ordinary_faceted(item)) return (try mapping.collectFacetedReported(file, a, item, .identity(), issues)) orelse error.UnsupportedBooleanOperand;
+        if (tree.shells and !geom.is_closed(file, item) and geom.ordinary_faceted(item)) return tree.collectFaceted(item, issues);
         if (!geom.is_closed(file, item) or geom.invalid_placement(file, item)) return error.UnsupportedBooleanOperand;
         if (mapping.isFacetedBrep(item) and !(try refAt(file, item, 0)).isType("IFCCLOSEDSHELL")) return error.UnsupportedBooleanOperand;
         if (item.isType("IFCEXTRUDEDAREASOLID")) {
@@ -443,7 +462,7 @@ const Tree = struct {
                 return extrude(a, node.extrude.base_loop, node.extrude.dir, node.extrude.depth);
             }
         }
-        if (geom.closed_faceted(file, item)) return (try mapping.collectFacetedReported(file, a, item, .identity(), issues)) orelse error.UnsupportedBooleanOperand;
+        if (geom.closed_faceted(file, item)) return tree.collectFaceted(item, issues);
         // The others only come as f32 meshes, which are most exact around their
         // own middle. `quality` already accounts for the placement.
         var middle: V = @splat(0);

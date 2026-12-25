@@ -123,6 +123,22 @@ const cases = {
     assert.ok(local.batches.length > 0 && local.elements.some((element) => element?.propertySets.length))
     assert.deepEqual(await read(true), local)
   },
+  async 'allows metadata-only prepareSnapshot() after iterGeometry().close()'() {
+    for (const worker of [false, true]) {
+      const session = await runtime.openSession(source, { worker })
+      try {
+        const iterator = await session.iterGeometry()
+        await iterator.close()
+        const snapshot = await session.prepareSnapshot({
+          render: false,
+          metadata: { entityTypes: ['IFCPRODUCT'], includeSubtypes: true, attributes: ['Name'] },
+        })
+        assert.equal(snapshot.renderData, undefined)
+        assert.ok(snapshot.metadata && snapshot.metadata.expressIDs.length > 0)
+        assert.ok(await session.getSourceDigest())
+      } finally { session.dispose() }
+    }
+  },
   async 'names a worker file that does not load'() {
     const options = { worker: true, workerUrl: new URL('no-such-worker.mjs', import.meta.url) }
     await assert.rejects(settles(runtime.openSession(source, options)), environment(/parser worker.*no-such-worker\.mjs.*workerUrl.*README/s))

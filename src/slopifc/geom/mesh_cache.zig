@@ -553,9 +553,11 @@ pub const MapMeshCache = struct {
             }
             // Classify only after publication. A reported caller that must
             // rebuild an unreported master has not reused the cached result.
-            if (entry.failure != null) {
+            if (entry.failure != null and (!reported or entry.reported)) {
                 self.negative_hits += 1;
                 self.confirmSampleLocked();
+            } else if (entry.failure != null) {
+                self.unavailable += 1;
             } else if (entry.produced_mesh and entry.mesh == null) {
                 self.unavailable += 1;
                 self.rejected_lookups += 1;
@@ -576,6 +578,9 @@ pub const MapMeshCache = struct {
                 // allocator or per-product limit, which best effort can exclude.
                 // Another caller rebuilds directly against its own allocator.
                 if (err == error.OutOfMemory) return null;
+                // An unreported cached failure has no diagnostics (such as a
+                // resource-limit culprit sub-ID); rebuild directly when reported.
+                if (reported and !entry.reported) return null;
                 if (resolved) |out| out.* = true;
                 if (reported) {
                     issues.?.merge(entry.issues);

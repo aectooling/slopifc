@@ -2534,7 +2534,7 @@ fn buildCacheMaster(
     const no_openings: void_graph_mod.OpeningsIndex = .empty;
     var master_issues: diagnostics.Issues = .{};
     var master = (mapBodyItemMeshUncached(output_alloc, &no_openings, @constCast(file), scratch_alloc, item, frame, null, false, mapping_mod.Mat4.identity(), null, if (issues != null) &master_issues else null, quality, error_out, null) catch |err| {
-        try errors.propagateResource(err);
+        try propagateResourceDetail(err, &master_issues, issues);
         return null;
     }) orelse return null;
     var master_owned = true;
@@ -2565,7 +2565,7 @@ fn buildCacheMaster(
             if (error_out) |out| out.* = null;
             const loc_frame = translationBy(vec.scale(mid, -1));
             var localized = (mapBodyItemMeshUncached(output_alloc, &no_openings, @constCast(file), scratch_alloc, item, loc_frame, null, false, mapping_mod.Mat4.identity(), null, if (issues != null) &master_issues else null, quality, error_out, null) catch |err| {
-                try errors.propagateResource(err);
+                try propagateResourceDetail(err, &master_issues, issues);
                 return null;
             }) orelse return null;
             errdefer localized.deinit();
@@ -3121,7 +3121,7 @@ fn mapBodyItemMesh(
         var local_issues: diagnostics.Issues = .{};
         var retry_in_frame = false;
         const local = mapBodyItemMeshUncached(mesh_alloc, openings_index, file, alloc, item, linear, null, false, placement, null, if (issues != null) &local_issues else null, context.curve_quality, error_out, context.cancellation) catch |err| fallback: {
-            try errors.propagateResource(err);
+            try propagateResourceDetail(err, &local_issues, issues);
             retry_in_frame = true;
             break :fallback null;
         };
@@ -3410,6 +3410,14 @@ fn withTranslation(transform: mapping_mod.Mat4, by: taxonomy_mod.Point3) mapping
 
 /// Build an item about a nearby point, which the caller keeps in f64. Its
 /// openings are cut in the same frame.
+fn propagateResourceDetail(err: anyerror, from: *const diagnostics.Issues, to: ?*diagnostics.Issues) error{ OutOfMemory, GeometryTooLarge }!void {
+    if (err == error.GeometryTooLarge and from.has(.resource_limit)) {
+        const sub = from.subId(.resource_limit, .resource_limit);
+        if (sub != 0) diagnostics.noteDetail(to, .resource_limit, .resource_limit, sub);
+    }
+    try errors.propagateResource(err);
+}
+
 fn anchoredMesh(
     context: *const PreparationContext,
     mesh_alloc: std.mem.Allocator,
@@ -3801,10 +3809,12 @@ fn mapBodyItemMeshWithBooleans(
         var open = false;
         var reduced_surface: ?u64 = null;
         const faces = brep.collectForDisplay(file, alloc, item, accum, local_quality, &work, &reduced_surface) catch |err| recover: {
+            const culprit = reduced_surface orelse item.id;
             reduced_surface = null;
+            if (err == error.GeometryTooLarge) diagnostics.noteDetail(issues, .resource_limit, .resource_limit, culprit);
             try errors.propagateResource(err);
             const unsupported = err == error.UnsupportedEntity;
-            diagnostics.noteDetail(issues, if (unsupported) .unsupported_item else .invalid_geometry, if (unsupported) .unsupported_type else .invalid_attribute, item.id);
+            diagnostics.noteDetail(issues, if (unsupported) .unsupported_item else .invalid_geometry, if (unsupported) .unsupported_type else .invalid_attribute, if (unsupported) culprit else item.id);
             // Whatever a repair draws, the source stays defective: keep the
             // diagnostic, and never use such geometry as a Boolean operand or
             // opening. From the least change to the source to the greatest.
@@ -5000,7 +5010,13 @@ fn walkElementGroupedCore(
                 const at = item_transform.transformPoint(point);
                 var local_issues: diagnostics.Issues = .{};
                 var local_bound: ?absolute.Bound = null;
-                if (anchoredMesh(context, mesh_alloc, openings_index, file, alloc, bi.item, item_transform, host, subtract_voids, item_placement, at, if (observer != null) &local_issues else null, &local_bound) catch |err| break :built err) |mesh| {
+                if (anchoredMesh(context, mesh_alloc, openings_index, file, alloc, bi.item, item_transform, host, subtract_voids, item_placement, at, if (observer != null) &local_issues else null, &local_bound) catch |err| {
+                    if (err == error.GeometryTooLarge and local_issues.has(.resource_limit)) {
+                        const sub = local_issues.subId(.resource_limit, .resource_limit);
+                        if (sub != 0) item_issues.addDetail(.resource_limit, .resource_limit, sub);
+                    }
+                    break :built err;
+                }) |mesh| {
                     item_issues = local_issues;
                     measured = local_bound;
                     anchor = at;
@@ -5054,7 +5070,13 @@ fn walkElementGroupedCore(
                     continue;
                 }
             }
-            if (err == error.OutOfMemory or err == error.GeometryTooLarge or observer == null) return err;
+            if (err == error.OutOfMemory or err == error.GeometryTooLarge or observer == null) {
+                if (err == error.GeometryTooLarge) if (observer) |observed| {
+                    const sub = item_issues.subId(.resource_limit, .resource_limit);
+                    if (sub != 0) observed.limit_sub_id = sub;
+                };
+                return err;
+            }
             const reason: diagnostics.Reason = switch (err) {
                 error.UnsupportedBooleanOperator, error.UnsupportedBooleanOperand => .unsupported_boolean,
                 error.InvalidBoolean => .invalid_boolean,
@@ -5110,7 +5132,13 @@ fn walkElementGroupedCore(
                 if (defer_map_translation) at = vec.add(at, .{ item_transform.m[3], item_transform.m[7], item_transform.m[11] });
                 var local_bound: ?absolute.Bound = null;
                 var local_issues: diagnostics.Issues = .{};
-                if (try anchoredMesh(context, mesh_alloc, openings_index, file, alloc, bi.item, item_transform, host, subtract_voids, item_placement, at, &local_issues, &local_bound)) |local| {
+                if (anchoredMesh(context, mesh_alloc, openings_index, file, alloc, bi.item, item_transform, host, subtract_voids, item_placement, at, &local_issues, &local_bound) catch |err| {
+                    if (err == error.GeometryTooLarge) if (observer) |observed| {
+                        const sub = local_issues.subId(.resource_limit, .resource_limit);
+                        if (sub != 0) observed.limit_sub_id = sub;
+                    };
+                    return err;
+                }) |local| {
                     mesh.deinit();
                     mapped = local;
                     // The coarse build may have dropped faces that this keeps.
@@ -5196,6 +5224,10 @@ fn walkElementGroupedCore(
                         item_issues = .{};
                         measured = null;
                         const direct = mapBodyItemMeshUncached(mesh_alloc, openings_index, file, alloc, bi.item, item_transform, host, subtract_voids, item_placement, analytic_out, if (observer != null) &item_issues else null, context.curve_quality, &measured, context.cancellation) catch |err| {
+                            if (err == error.GeometryTooLarge) if (observer) |observed| {
+                                const sub = item_issues.subId(.resource_limit, .resource_limit);
+                                if (sub != 0) observed.limit_sub_id = sub;
+                            };
                             try errors.propagateResource(err);
                             if (item_issues.bits == 0) item_issues.addDetail(.invalid_geometry, .source_walk, bi.item.id);
                             if (observer) |observed| observed.item(bi.item.id, .failed, item_issues) else return err;
@@ -7790,4 +7822,107 @@ test "distant solid occurrences reuse one local master with distinct transforms"
     try std.testing.expectApproxEqAbs(@as(f64, 412346.678), first[0], 1e-8);
     try std.testing.expectApproxEqAbs(@as(f64, -212345.678), second[0], 1e-8);
     try std.testing.expectApproxEqAbs(first[0], second[1], 1e-8);
+}
+
+test "exhausted advanced brep coarsening preserves culprit sub-id in best-effort report" {
+    const a = std.testing.allocator;
+    const source = step_fixture.document("IFC4", &.{
+        test_model_context,
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCDIRECTION((0.,0.,1.));",
+        "#3=IFCDIRECTION((1.,0.,0.));",
+        "#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);",
+        "#5=IFCCARTESIANPOINT((1.,0.,0.));",
+        "#6=IFCVERTEXPOINT(#5);",
+        "#7=IFCCIRCLE(#4,1.);",
+        "#8=IFCEDGECURVE(#6,#6,#7,.T.);",
+        "#9=IFCORIENTEDEDGE(*,*,#8,.T.);",
+        "#10=IFCEDGELOOP((#9));",
+        "#11=IFCFACEOUTERBOUND(#10,.T.);",
+        "#12=IFCSPHERICALSURFACE(#4,1.);",
+        "#13=IFCADVANCEDFACE((#11),#12,.T.);",
+        "#14=IFCDIRECTION((0.,0.,-1.));",
+        "#15=IFCAXIS2PLACEMENT3D(#1,#14,#3);",
+        "#16=IFCPLANE(#15);",
+        "#17=IFCORIENTEDEDGE(*,*,#8,.F.);",
+        "#18=IFCEDGELOOP((#17));",
+        "#19=IFCFACEOUTERBOUND(#18,.T.);",
+        "#20=IFCADVANCEDFACE((#19),#16,.T.);",
+        "#21=IFCCLOSEDSHELL((#13,#20));",
+        "#22=IFCADVANCEDBREP(#21);",
+        "#23=IFCSHAPEREPRESENTATION(#990003,'Body','AdvancedBrep',(#22));",
+        "#24=IFCPRODUCTDEFINITIONSHAPE($,$,(#23));",
+        "#25=IFCBUILDINGELEMENTPROXY('dome',$,$,$,$,$,#24,$,$);",
+    });
+    var file = try parser.parseBytes(a, source, "dome-culprit.ifc");
+    defer file.deinit();
+    var context = try PreparationContext.init(a, &file);
+    defer context.deinit();
+    context.curve_quality = .{ .chord_error = 1e-3, .max_angle = 0.35, .max_segments = 3 };
+    var records: [8]diagnostics.Record = undefined;
+    var report = diagnostics.Report{ .mode = .best_effort, .records = &records };
+    const groups = try walkElementGrouped(&context, &file, a, file.byId(25).?, .{ .diagnostics = &report }, false);
+    try std.testing.expectEqual(@as(?[]ItemMesh, null), groups);
+    try std.testing.expectEqual(@as(usize, 1), report.details().len);
+    const rec = report.details()[0];
+    try std.testing.expectEqual(diagnostics.Reason.resource_limit, rec.reason);
+    try std.testing.expectEqual(diagnostics.Detail.resource_limit, rec.detail);
+    try std.testing.expectEqual(@as(u64, 7), rec.sub_id);
+}
+
+test "cached resource failures preserve culprit sub-id after an unreported lookup" {
+    const a = std.testing.allocator;
+    const source = step_fixture.document("IFC4", &.{
+        test_model_context,
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCDIRECTION((0.,0.,1.));",
+        "#3=IFCDIRECTION((1.,0.,0.));",
+        "#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);",
+        "#5=IFCCARTESIANPOINT((1.,0.,0.));",
+        "#6=IFCVERTEXPOINT(#5);",
+        "#7=IFCCIRCLE(#4,1.);",
+        "#8=IFCEDGECURVE(#6,#6,#7,.T.);",
+        "#9=IFCORIENTEDEDGE(*,*,#8,.T.);",
+        "#10=IFCEDGELOOP((#9));",
+        "#11=IFCFACEOUTERBOUND(#10,.T.);",
+        "#12=IFCSPHERICALSURFACE(#4,1.);",
+        "#13=IFCADVANCEDFACE((#11),#12,.T.);",
+        "#14=IFCDIRECTION((0.,0.,-1.));",
+        "#15=IFCAXIS2PLACEMENT3D(#1,#14,#3);",
+        "#16=IFCPLANE(#15);",
+        "#17=IFCORIENTEDEDGE(*,*,#8,.F.);",
+        "#18=IFCEDGELOOP((#17));",
+        "#19=IFCFACEOUTERBOUND(#18,.T.);",
+        "#20=IFCADVANCEDFACE((#19),#16,.T.);",
+        "#21=IFCCLOSEDSHELL((#13,#20));",
+        "#22=IFCADVANCEDBREP(#21);",
+        "#23=IFCSHAPEREPRESENTATION(#990003,'Body','AdvancedBrep',(#22));",
+        "#24=IFCREPRESENTATIONMAP(#4,#23);",
+        "#25=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);",
+        "#26=IFCMAPPEDITEM(#24,#25);",
+        "#27=IFCSHAPEREPRESENTATION(#990003,'Body','MappedRepresentation',(#26));",
+        "#28=IFCPRODUCTDEFINITIONSHAPE($,$,(#27));",
+        "#29=IFCBUILDINGELEMENTPROXY('dome-a',$,$,$,$,$,#28,$,$);",
+        "#30=IFCMAPPEDITEM(#24,#25);",
+        "#31=IFCSHAPEREPRESENTATION(#990003,'Body','MappedRepresentation',(#30));",
+        "#32=IFCPRODUCTDEFINITIONSHAPE($,$,(#31));",
+        "#33=IFCBUILDINGELEMENTPROXY('dome-b',$,$,$,$,$,#32,$,$);",
+    });
+    var file = try parser.parseBytes(a, source, "dome-cached-culprit.ifc");
+    defer file.deinit();
+    var context = try PreparationContext.init(a, &file);
+    defer context.deinit();
+    context.curve_quality = .{ .chord_error = 1e-3, .max_angle = 0.35, .max_segments = 3 };
+    // First product walks without diagnostics, populating an unreported negative cache entry.
+    try std.testing.expectError(error.GeometryTooLarge, walkElementGrouped(&context, &file, a, file.byId(29).?, .{}, false));
+    // Second product shares the same representation map and preparation context with diagnostics.
+    var records: [8]diagnostics.Record = undefined;
+    var report = diagnostics.Report{ .mode = .best_effort, .records = &records };
+    const groups = try walkElementGrouped(&context, &file, a, file.byId(33).?, .{ .diagnostics = &report }, false);
+    try std.testing.expectEqual(@as(?[]ItemMesh, null), groups);
+    try std.testing.expectEqual(@as(usize, 1), report.details().len);
+    const rec = report.details()[0];
+    try std.testing.expectEqual(diagnostics.Reason.resource_limit, rec.reason);
+    try std.testing.expectEqual(diagnostics.Detail.resource_limit, rec.detail);
+    try std.testing.expectEqual(@as(u64, 7), rec.sub_id);
 }

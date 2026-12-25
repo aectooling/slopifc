@@ -159,6 +159,7 @@ fn general(ctx: *Context, e: Entity) Error![2]V {
         try curve.divide(ctx.alloc, ctx.work, &parameters, span[0], span[1], limit);
         had_active = true;
     }
+    if (!had_active) return invalid;
     for (parameters.items) |u| try ctx.verts.append(ctx.alloc, curve.at(u).point);
     const range = curve.basis.domain();
     return .{ curve.at(range[0]).point, curve.at(range[1]).point };
@@ -181,13 +182,13 @@ fn cubic(ctx: *Context, curve: Entity) Error![2]V {
     for (3..cp.len) |i| if (k[i] < k[i + 1]) {
         try sampler.emit(bezier(cp, k, i, k[i], k[i + 1]), 0);
     };
+    if (ctx.verts.items.len == first) return invalid;
     // The edge already owns its exact end points.
-    if (ctx.verts.items.len > first) _ = ctx.verts.pop();
+    _ = ctx.verts.pop();
     return .{ cp[0], cp[cp.len - 1] };
 }
 
 pub fn append(ctx: *Context, surface: Entity, same_sense: bool, loops: []const []const u32, edge_sizes: []const usize) Error!void {
-    _ = same_sense; // FaceBound.Orientation has already determined traversal.
     if (loops.len != 1 or (edge_sizes.len != 3 and edge_sizes.len != 4)) return unsupported;
     const ring = loops[0];
     var edges: [4][]u32 = undefined;
@@ -201,6 +202,7 @@ pub fn append(ctx: *Context, surface: Entity, same_sense: bool, loops: []const [
     }
     if (offset != ring.len) return invalid;
     if (surface.isType("IFCSURFACEOFREVOLUTION")) return revolve(ctx, surface, edges[0..edge_sizes.len]);
+    if (surface.isType("IFCSPHERICALSURFACE") or surface.isType("IFCTOROIDALSURFACE")) return round(ctx, surface, same_sense, edges[0..edge_sizes.len]);
     if (surface.isType("IFCRATIONALBSPLINESURFACEWITHKNOTS") and edge_sizes.len == 4) return ruled(ctx, surface, edges);
     return unsupported;
 }
@@ -280,6 +282,64 @@ fn generatorLine(ctx: *Context, curve: Entity) Error!GeneratorLine {
     return .{ .origin = coords.c, .direction = dir };
 }
 
+const Sides = struct { []u32, []u32, []u32, []u32, f64, f64 };
+
+/// Two edges around the axis, or one and a pole, with the edges between them
+/// and the angles that both cover.
+fn sides(ctx: *Context, axis: Axis, edges: []const []u32) Error!Sides {
+    // The other two edges follow the generator, possibly at a varying
+    // longitude where a pipe elbow meets another cylindrical surface.
+    const first = for (edges, 0..) |edge, i| {
+        if (axis.rim(ctx, edge) != null) break i;
+    } else return unsupported;
+    const top = edges[first];
+    const right = edges[(first + 1) % edges.len];
+    const left = edges[(first + edges.len - 1) % edges.len];
+    const bottom = if (edges.len == 4) edges[(first + 2) % 4] else right[right.len - 1 ..];
+    std.mem.reverse(u32, left);
+    std.mem.reverse(u32, bottom);
+    const sweep = axis.rim(ctx, top).?;
+    const end_sweep = if (bottom.len == 1) sweep else axis.rim(ctx, bottom) orelse return unsupported;
+    if (!(end_sweep * sweep > 0)) return invalid;
+    return .{ top, right, bottom, left, sweep, end_sweep };
+}
+
+/// A patch of a sphere or a torus between two of its own parallels needs far
+/// fewer triangles as a grid. Any other face (including a complementary patch
+/// whose orientation opposes the grid's analytic normal) is triangulated as
+/// trimmed.
+fn round(ctx: *Context, surface: Entity, same_sense: bool, edges: []const []u32) Error!void {
+    const frame = ctx.file.refAt(surface, 0) orelse return invalid;
+    if (!frame.isType("IFCAXIS2PLACEMENT3D")) return invalid;
+    const position = mapping.strictAxisPlacementTransform(ctx.file, frame.id) orelse return invalid;
+    const torus = surface.isType("IFCTOROIDALSURFACE");
+    const tube = Tube{
+        .axis = .{ .origin = position.transformPoint(@splat(0)), .normal = position.transformVec(.{ 0, 0, 1 }) },
+        .major = if (torus) try number(surface, 1) else 0,
+        .height = 0,
+        .minor = try number(surface, if (torus) 2 else 1),
+    };
+    if (!(tube.minor > 0 and (!torus or tube.minor < tube.major))) return invalid;
+    const top, const right, const bottom, const left, const sweep, const end_sweep = try sides(ctx, tube.axis, edges);
+    const tri_start = ctx.tris.items.len;
+    try tube.fill(ctx, .{ top, right, bottom, left }, sweep, end_sweep);
+    const expected: f64 = if (same_sense) 1 else -1;
+    for (ctx.tris.items[tri_start..]) |tri| {
+        const a = ctx.verts.items[tri[0]];
+        const b = ctx.verts.items[tri[1]];
+        const c = ctx.verts.items[tri[2]];
+        const n = vec.cross(vec.sub(b, a), vec.sub(c, a));
+        const mid = vec.scale(vec.add(a, vec.add(b, c)), 1.0 / 3.0);
+        const out = if (torus) blk: {
+            const split = tube.axis.split(mid);
+            const radial = vec.normalize(split.radial) orelse return unsupported;
+            const ring_centre = vec.add(tube.axis.origin, vec.scale(radial, tube.major));
+            break :blk vec.sub(mid, ring_centre);
+        } else vec.sub(mid, tube.axis.origin);
+        if (!(vec.dot(n, out) * expected > 0)) return unsupported;
+    }
+}
+
 fn revolve(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {
     // Position carries both the generator and its axis into the shell.
     // Compare heights and radii in their respective frames.
@@ -299,20 +359,7 @@ fn revolve(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {
         ctx.file.refAt(curve, 0) orelse return invalid
     else if (curve.isType("IFCPOLYLINE")) curve else return unsupported;
 
-    // The other two edges follow the generator, possibly at a varying
-    // longitude where a pipe elbow meets another cylindrical surface.
-    const first = for (edges, 0..) |edge, i| {
-        if (axis.rim(ctx, edge) != null) break i;
-    } else return unsupported;
-    const top = edges[first];
-    const right = edges[(first + 1) % edges.len];
-    const left = edges[(first + edges.len - 1) % edges.len];
-    const bottom = if (edges.len == 4) edges[(first + 2) % 4] else right[right.len - 1 ..];
-    std.mem.reverse(u32, left);
-    std.mem.reverse(u32, bottom);
-    const sweep = axis.rim(ctx, top).?;
-    const end_sweep = if (bottom.len == 1) sweep else axis.rim(ctx, bottom) orelse return unsupported;
-    if (!(end_sweep * sweep > 0)) return invalid;
+    const top, const right, const bottom, const left, const sweep, const end_sweep = try sides(ctx, axis, edges);
     const a = axis.split(ctx.verts.items[top[0]]);
     const b = axis.split(ctx.verts.items[bottom[0]]);
     const tol = 1e-7 * @max(1, a.radius, b.radius);
@@ -400,7 +447,26 @@ const Tube = struct {
         const l = try self.parameters(ctx, left);
         const r = try self.parameters(ctx, right);
         const arc = l[l.len - 1].angle - l[0].angle;
-        if (!(@abs(arc) > 1e-8 and @abs(arc - (r[r.len - 1].angle - r[0].angle)) < 1e-5 and @abs(end_sweep - sweep - r[r.len - 1].azimuth + l[l.len - 1].azimuth) < 1e-5)) return unsupported;
+        if (!(@abs(arc) > 1e-8 and @abs(arc) <= std.math.tau + 1e-7 and
+            @abs(sweep) <= std.math.tau + 1e-7 and @abs(end_sweep) <= std.math.tau + 1e-7 and
+            @abs(arc - (r[r.len - 1].angle - r[0].angle)) < 1e-5 and
+            @abs(end_sweep - sweep - r[r.len - 1].azimuth + l[l.len - 1].azimuth) < 1e-5)) return unsupported;
+        // Both side azimuths are piecewise linear in meridian angle, so the
+        // exact extrema of the longitude span occur at the breakpoints of `l`
+        // and `r`, not only at the generated grid rows.
+        const r_arc = r[r.len - 1].angle - r[0].angle;
+        var lc_check: usize = 0;
+        var rc_check: usize = 0;
+        for (l) |pt| {
+            const t = std.math.clamp((pt.angle - l[0].angle) / arc, 0, 1);
+            const span = sweep + longitude(r, t, &rc_check) - pt.azimuth;
+            if (!(span * sweep > 0 and @abs(span) <= std.math.tau + 1e-7)) return unsupported;
+        }
+        for (r) |pt| {
+            const t = std.math.clamp((pt.angle - r[0].angle) / r_arc, 0, 1);
+            const span = sweep + pt.azimuth - longitude(l, t, &lc_check);
+            if (!(span * sweep > 0 and @abs(span) <= std.math.tau + 1e-7)) return unsupported;
+        }
         const x = vec.normalize(self.axis.split(ctx.verts.items[top[0]]).radial) orelse return invalid;
         const y = vec.cross(self.axis.normal, x);
         const rim_segments = @max(top.len, bottom.len) - 1;
@@ -421,7 +487,7 @@ const Tube = struct {
             const centre = vec.add(self.axis.origin, vec.scale(self.axis.normal, h));
             const from = longitude(l, t, &lc);
             const span = sweep + longitude(r, t, &rc) - from;
-            if (!(span * sweep > 0 and @abs(span) <= std.math.tau)) return unsupported;
+            if (!(span * sweep > 0 and @abs(span) <= std.math.tau + 1e-7)) return unsupported;
             // A sphere's equator or a torus's outer arc can be much
             // wider than either rim. Size each parallel independently
             // without changing any vertices shared with adjacent faces.
@@ -765,4 +831,46 @@ test "advanced curved splines skip zero-length cubic and general spans without d
     // skipping both collapsed end spans with no duplicate endpoints.
     try std.testing.expectEqual(@as(usize, 1), ctx.verts.items.len);
     try std.testing.expectEqual(V{ 0.5, 0, 1 }, ctx.verts.items[0]);
+}
+
+test "rational cubic and quadratic splines with collapsed spans handle stationary endpoints and reject wholly collapsed curves" {
+    const source = document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,1.));",
+        "#2=IFCCARTESIANPOINT((1.,0.,1.));",
+        // Rational cubic (A,A,A,A,B) with unit weights, knots (0,1,2) mults (4,1,4).
+        "#10=IFCRATIONALBSPLINECURVEWITHKNOTS(3,(#1,#1,#1,#1,#2),.UNSPECIFIED.,.F.,.F.,(4,1,4),(0.,1.,2.),.UNSPECIFIED.,(1.,1.,1.,1.,1.));",
+        // Quadratic (A,A,A,B) with knots (0,1,2) mults (3,1,3).
+        "#11=IFCBSPLINECURVEWITHKNOTS(2,(#1,#1,#1,#2),.UNSPECIFIED.,.F.,.F.,(3,1,3),(0.,1.,2.),.UNSPECIFIED.);",
+        // Trailing collapsed spans: stationary end tangents.
+        "#12=IFCRATIONALBSPLINECURVEWITHKNOTS(3,(#1,#2,#2,#2,#2),.UNSPECIFIED.,.F.,.F.,(4,1,4),(0.,1.,2.),.UNSPECIFIED.,(1.,1.,1.,1.,1.));",
+        "#13=IFCBSPLINECURVEWITHKNOTS(2,(#1,#2,#2,#2),.UNSPECIFIED.,.F.,.F.,(3,1,3),(0.,1.,2.),.UNSPECIFIED.);",
+        // Entirely collapsed cubic and rational cubic curves.
+        "#14=IFCBSPLINECURVEWITHKNOTS(3,(#1,#1,#1,#1),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);",
+        "#15=IFCRATIONALBSPLINECURVEWITHKNOTS(3,(#1,#1,#1,#1),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.,(1.,1.,1.,1.));",
+    });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var file = try parseBytes(alloc, source, "stationary-and-collapsed.ifc");
+    defer file.deinit();
+    var work: Work = .{};
+    var ctx = Context{ .alloc = alloc, .file = &file, .work = &work, .quality = .{ .chord_error = 0.0005, .max_angle = 0.35, .max_segments = 4096 } };
+    const a = V{ 0, 0, 1 };
+    const b = V{ 1, 0, 1 };
+    for ([_]u64{ 10, 11, 12, 13 }) |id| {
+        for ([_]bool{ true, false }) |forward| {
+            ctx.verts.clearRetainingCapacity();
+            try sample(&ctx, file.byId(id).?, .init(if (forward) a else b), .init(if (forward) b else a), forward);
+            try std.testing.expect(ctx.verts.items.len > 0);
+            for (ctx.verts.items) |p| {
+                try std.testing.expect(p[0] > 0 and p[0] < 1);
+                try std.testing.expectApproxEqAbs(@as(f64, 0), p[1], 1e-12);
+                try std.testing.expectApproxEqAbs(@as(f64, 1), p[2], 1e-12);
+            }
+        }
+    }
+    for ([_]u64{ 14, 15 }) |id| {
+        ctx.verts.clearRetainingCapacity();
+        try std.testing.expectError(error.MalformedGeometry, sample(&ctx, file.byId(id).?, .init(a), .init(a), true));
+    }
 }

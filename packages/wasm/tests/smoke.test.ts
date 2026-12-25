@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
-import { DEFAULT_RENDER_OPTIONS, IfcClosedModelError, IfcError, IfcInvalidStateError, IfcParseError, IfcProductKind, IfcProfileKind, IfcSweepKind, createSlopIfc, type EditValue } from '../src/index.js'
+import { DEFAULT_RENDER_OPTIONS, IfcClosedModelError, IfcError, IfcInvalidArgumentError, IfcInvalidStateError, IfcParseError, IfcProductKind, IfcProfileKind, IfcSweepKind, createSlopIfc, type EditValue } from '../src/index.js'
 import { createThreeScene } from '../src/three/index.js'
 
 // End-to-end smoke paths through the public API. Core behaviour is tested in Zig.
@@ -316,6 +316,32 @@ describe('WASM package smoke', () => {
       const prepared = await model.prepare()
       expect(prepared.renderData!.instances.count).toBe(1)
       prepared.dispose()
+    } finally { model.close() }
+  })
+
+  it('allows metadata-only prepare() after iterGeometry().close()', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    for (const batchOptions of [undefined, { curveQuality: { chordErrorMetres: 0.002 } }] as const) {
+      const model = await runtime.open(wall)
+      try {
+        const iter = model.iterGeometry(batchOptions)
+        iter.close()
+        const prepared = await model.prepare({
+          render: false,
+          metadata: { entityTypes: ['IfcWall'], attributes: ['Name'] },
+        })
+        expect(prepared.renderData).toBeUndefined()
+        expect(prepared.getMetadata()!.entityIndices.length).toBe(1)
+        expect(model.isPrepared()).toBe(true)
+        expect(model.isClosed()).toBe(false)
+        prepared.dispose()
+      } finally { model.close() }
+    }
+    const model = await runtime.open(wall)
+    try {
+      await expect(
+        model.prepare({ render: false, metadata: {}, curveQuality: { chordErrorMetres: 0.002 } } as never),
+      ).rejects.toThrow(IfcInvalidArgumentError)
     } finally { model.close() }
   })
 })
