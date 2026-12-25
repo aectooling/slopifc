@@ -2499,3 +2499,252 @@ test "revolved B-spline advanced faces cover full seam, sector, poles, holes, Sa
         try testing.expectEqual(@as(?u64, deg_surf), culprit);
     }
 }
+
+test "wave6 round1 regressions: saddle accuracy, off-surface chords, crossing meridians, knot-inserted seams, U-turn branch, max_segments, two-pole spindle, and edge-flag culprit" {
+    const Y = V{ 0, 1, 0 };
+    const q_half_mm = Quality{ .chord_error = 5e-4, .max_angle = 0.25, .max_segments = 4096 };
+
+    // 1) Reparameterized degree-3x1 saddle z = 0.5*x*y with straight ruling boundaries:
+    //    must refine accurately (< 0.55 mm normal error), with zero reversed triangles.
+    for ([_]f64{ 0.001, 0.2 }) |eps| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w = Writer{ .a = a };
+        // Exact degree 3 in u x degree 1 in v representation of z = 0.5*x*y over
+        // x(u)=4u, y_bot(u)=-eps+4*eps*u*(1-u), y_top(u)=1+eps+4*eps*u*(1-u).
+        const pts_u = [4][2]V{
+            .{ .{ 0.0, -eps, 0.0 }, .{ 0.0, 1.0 + eps, 0.0 } },
+            .{ .{ 4.0 / 3.0, eps / 3.0, -2.0 * eps / 3.0 }, .{ 4.0 / 3.0, 1.0 + 7.0 * eps / 3.0, 2.0 * (1.0 + eps) / 3.0 } },
+            .{ .{ 8.0 / 3.0, eps / 3.0, 4.0 * eps / 3.0 }, .{ 8.0 / 3.0, 1.0 + 7.0 * eps / 3.0, 4.0 / 3.0 + 4.0 * eps } },
+            .{ .{ 4.0, -eps, -2.0 * eps }, .{ 4.0, 1.0 + eps, 2.0 * (1.0 + eps) } },
+        };
+        var rows: [4][]const u8 = undefined;
+        for (0..4) |r| {
+            var cols: [2]u64 = undefined;
+            for (0..2) |c| cols[c] = try w.point(pts_u[r][c]);
+            rows[r] = try w.refs(&cols);
+        }
+        const surf = try w.put(
+            "IFCBSPLINESURFACEWITHKNOTS(3,1,({s},{s},{s},{s}),.UNSPECIFIED.,.F.,.F.,.F.,(4,4),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+            .{ rows[0], rows[1], rows[2], rows[3] },
+        );
+        const c0 = V{ 0, 0, 0 };
+        const c1 = V{ 4, 0, 0 };
+        const c2 = V{ 4, 1, 2 };
+        const c3 = V{ 0, 1, 0 };
+        const v0 = try w.vertex(c0);
+        const v1 = try w.vertex(c1);
+        const v2 = try w.vertex(c2);
+        const v3 = try w.vertex(c3);
+        const e0 = try w.edge(v3, v0, try w.put("IFCPOLYLINE((#{d},#{d}))", .{ try w.point(c3), try w.point(c0) }), true);
+        const e1 = try w.edge(v0, v1, try w.put("IFCPOLYLINE((#{d},#{d}))", .{ try w.point(c0), try w.point(c1) }), true);
+        const e2 = try w.edge(v1, v2, try w.put("IFCPOLYLINE((#{d},#{d}))", .{ try w.point(c1), try w.point(c2) }), true);
+        const e3 = try w.edge(v2, v3, try w.put("IFCPOLYLINE((#{d},#{d}))", .{ try w.point(c2), try w.point(c3) }), true);
+        const f_id = try w.face(surf, true, &.{&.{ e0, e1, e2, e3 }});
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        var culprit: ?u64 = null;
+        const mesh = try brep.collectSurfaceFaces(&file, a, &.{f_id}, .identity(), q_half_mm, &work, &culprit, false);
+        try testing.expect(mesh.tris.len > 500);
+        var area_xy: f64 = 0;
+        for (mesh.tris) |t| {
+            const p0 = mesh.verts[t[0]];
+            const p1 = mesh.verts[t[1]];
+            const p2 = mesh.verts[t[2]];
+            const a2 = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+            try testing.expect(a2 > 0);
+            area_xy += 0.5 * a2;
+            const samples = [_]V{
+                .{ (p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0 },
+                .{ 0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), 0.5 * (p0[2] + p1[2]) },
+                .{ 0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1]), 0.5 * (p1[2] + p2[2]) },
+                .{ 0.5 * (p2[0] + p0[0]), 0.5 * (p2[1] + p0[1]), 0.5 * (p2[2] + p0[2]) },
+            };
+            for (samples) |pt| {
+                const dz = @abs(pt[2] - 0.5 * pt[0] * pt[1]);
+                const gn = @sqrt(1.0 + 0.25 * pt[0] * pt[0] + 0.25 * pt[1] * pt[1]);
+                try testing.expect(dz / gn <= 6e-4);
+            }
+        }
+        try testing.expectApproxEqAbs(4.0, area_xy, 1e-6);
+    }
+
+    // 2) Off-surface straight vertical seam on a revolved hyperbola is rejected,
+    //    and a malformed IfcEdgeCurve SameSense flag attributes culprit to the edge ID.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w = Writer{ .a = a };
+        const p0 = try w.put("IFCCARTESIANPOINT((0.4,0.))", .{});
+        const p1 = try w.put("IFCCARTESIANPOINT((0.2,0.3))", .{});
+        const p2 = try w.put("IFCCARTESIANPOINT((0.4,0.6))", .{});
+        const prof_crv = try w.put("IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#{d},#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.,(1.,2.,1.))", .{ p0, p1, p2 });
+        const prof = try w.put("IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#{d})", .{prof_crv});
+        const axis = try w.put("IFCAXIS1PLACEMENT(#{d},#{d})", .{ try w.point(@splat(0)), try w.put("IFCDIRECTION((0.,1.,0.))", .{}) });
+        const surf = try w.put("IFCSURFACEOFREVOLUTION(#{d},$,#{d})", .{ prof, axis });
+        const v_low = try w.vertex(.{ 0.4, 0, 0 });
+        const v_hi = try w.vertex(.{ 0.4, 0.6, 0 });
+        const c0 = try w.edge(v_low, v_low, try w.put("IFCCIRCLE(#{d},0.4)", .{try w.frame(@splat(0), Y, ahead)}), true);
+        const c1 = try w.edge(v_hi, v_hi, try w.put("IFCCIRCLE(#{d},0.4)", .{try w.frame(.{ 0, 0.6, 0 }, Y, ahead)}), true);
+        const bad_seam_crv = try w.put(
+            "IFCBSPLINECURVEWITHKNOTS(1,(#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.)",
+            .{ try w.point(.{ 0.4, 0, 0 }), try w.point(.{ 0.4, 0.6, 0 }) },
+        );
+        const bad_seam = try w.edge(v_low, v_hi, bad_seam_crv, true);
+        const bot_f = try w.face(try w.plane(.{ 0, -1, 0 }, ahead, @splat(0)), true, &.{&.{-c0}});
+        const top_f = try w.face(try w.plane(Y, ahead, .{ 0, 0.6, 0 }), true, &.{&.{c1}});
+        const bad_seam_brep = try w.brep(&.{ try w.face(surf, true, &.{&.{ c0, bad_seam, -c1, -bad_seam }}), bot_f, top_f });
+        // SameSense = $ on IfcEdgeCurve must point culprit at edge_id (not bad_seam_crv).
+        const bad_flag_edge = try w.put("IFCEDGECURVE(#{d},#{d},#{d},$)", .{ v_low, v_hi, bad_seam_crv });
+        const bf_i: i64 = @intCast(bad_flag_edge);
+        const bad_flag_brep = try w.brep(&.{ try w.face(surf, true, &.{&.{ c0, bf_i, -c1, -bf_i }}), bot_f, top_f });
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        var culprit: ?u64 = null;
+        try testing.expectError(error.MalformedGeometry, brep.collectForDisplay(&file, a, file.byId(bad_seam_brep).?, .identity(), q_half_mm, &work, &culprit));
+        culprit = null;
+        try testing.expectError(error.MalformedGeometry, brep.collectForDisplay(&file, a, file.byId(bad_flag_brep).?, .identity(), q_half_mm, &work, &culprit));
+        try testing.expectEqual(@as(?u64, bad_flag_edge), culprit);
+    }
+
+    // 3) Self-crossing and axis-crossing revolution profiles are rejected cleanly.
+    for ([_][]const [2]f64{
+        &.{ .{ 0.4, 0.0 }, .{ 0.2, 0.7 }, .{ 0.65, 0.15 }, .{ 0.0, 0.8 } },
+        &.{ .{ 0.4, 0.0 }, .{ -0.3, 0.4 }, .{ 0.0, 0.7 } },
+    }) |pts2d| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w = Writer{ .a = a };
+        const ids = try a.alloc(u64, pts2d.len);
+        for (pts2d, ids) |pt, *id| id.* = try w.put("IFCCARTESIANPOINT(({d},{d}))", .{ pt[0], pt[1] });
+        var mults: std.ArrayListUnmanaged(u8) = .empty;
+        var knots_str: std.ArrayListUnmanaged(u8) = .empty;
+        for (0..pts2d.len) |i| {
+            if (i > 0) {
+                try mults.append(a, ',');
+                try knots_str.append(a, ',');
+            }
+            try mults.append(a, if (i == 0 or i + 1 == pts2d.len) '2' else '1');
+            try knots_str.print(a, "{d}", .{@as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(pts2d.len - 1))});
+        }
+        const crv = try w.put("IFCBSPLINECURVEWITHKNOTS(1,{s},.UNSPECIFIED.,.F.,.F.,({s}),({s}),.UNSPECIFIED.)", .{ try w.refs(ids), mults.items, knots_str.items });
+        const prof = try w.put("IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#{d})", .{crv});
+        const axis = try w.put("IFCAXIS1PLACEMENT(#{d},#{d})", .{ try w.point(@splat(0)), try w.put("IFCDIRECTION((0.,1.,0.))", .{}) });
+        const surf = try w.put("IFCSURFACEOFREVOLUTION(#{d},$,#{d})", .{ prof, axis });
+        const v_low = try w.vertex(.{ 0.4, 0, 0 });
+        const v_top = try w.vertex(.{ 0, pts2d[pts2d.len - 1][1], 0 });
+        const c0 = try w.edge(v_low, v_low, try w.put("IFCCIRCLE(#{d},0.4)", .{try w.frame(@splat(0), Y, ahead)}), true);
+        const ids3 = try a.alloc(u64, pts2d.len);
+        for (pts2d, ids3) |pt, *id| id.* = try w.point(.{ pt[0], pt[1], 0 });
+        const seam_crv = try w.put("IFCBSPLINECURVEWITHKNOTS(1,{s},.UNSPECIFIED.,.F.,.F.,({s}),({s}),.UNSPECIFIED.)", .{ try w.refs(ids3), mults.items, knots_str.items });
+        const seam = try w.edge(v_low, v_top, seam_crv, true);
+        const bot_f = try w.face(try w.plane(.{ 0, -1, 0 }, ahead, @splat(0)), true, &.{&.{-c0}});
+        const item = try w.brep(&.{ try w.face(surf, true, &.{&.{ c0, seam, -seam }}), bot_f });
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        try testing.expectError(error.MalformedGeometry, brep.collect(&file, a, file.byId(item).?, .identity(), q_half_mm, &work));
+    }
+
+    // 4) Multi-branch non-monotonic U-turn meridian trimmed to the first branch (seamed & two-loop band).
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w = Writer{ .a = a };
+        const m_pts = [4][2]f64{ .{ 0.4, 0.0 }, .{ 0.4, 0.6 }, .{ 0.42, 0.6 }, .{ 0.42, 0.1 } };
+        var m_ids: [4]u64 = undefined;
+        for (m_pts, &m_ids) |pt, *id| id.* = try w.put("IFCCARTESIANPOINT(({d},{d}))", .{ pt[0], pt[1] });
+        const prof_crv = try w.put("IFCBSPLINECURVEWITHKNOTS(1,{s},.UNSPECIFIED.,.F.,.F.,(2,1,1,2),(0.,0.4,0.5,1.),.UNSPECIFIED.)", .{try w.refs(&m_ids)});
+        const prof = try w.put("IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#{d})", .{prof_crv});
+        const axis = try w.put("IFCAXIS1PLACEMENT(#{d},#{d})", .{ try w.point(@splat(0)), try w.put("IFCDIRECTION((0.,1.,0.))", .{}) });
+        const surf = try w.put("IFCSURFACEOFREVOLUTION(#{d},$,#{d})", .{ prof, axis });
+        const v0 = try w.vertex(.{ 0.4, 0.3, 0 });
+        const v1 = try w.vertex(.{ 0.4, 0.6, 0 });
+        const c0 = try w.edge(v0, v0, try w.put("IFCCIRCLE(#{d},0.4)", .{try w.frame(.{ 0, 0.3, 0 }, Y, ahead)}), true);
+        const c1 = try w.edge(v1, v1, try w.put("IFCCIRCLE(#{d},0.4)", .{try w.frame(.{ 0, 0.6, 0 }, Y, ahead)}), true);
+        const seam = try w.straight(v0, v1, .{ 0.4, 0.3, 0 }, .{ 0.4, 0.6, 0 });
+        const bot_f = try w.face(try w.plane(.{ 0, -1, 0 }, ahead, .{ 0, 0.3, 0 }), true, &.{&.{-c0}});
+        const top_f = try w.face(try w.plane(Y, ahead, .{ 0, 0.6, 0 }), true, &.{&.{c1}});
+        const seamed_item = try w.brep(&.{ try w.face(surf, true, &.{&.{ c0, seam, -c1, -seam }}), bot_f, top_f });
+        const band_item = try w.brep(&.{ try w.face(surf, true, &.{ &.{c0}, &.{-c1} }), bot_f, top_f });
+        var file = try w.parse();
+        defer file.deinit();
+        const exact_vol = pi * 0.4 * 0.4 * 0.3;
+        for ([_]u64{ seamed_item, band_item }) |it| {
+            var work: Work = .{};
+            const solid = (try brep.collect(&file, a, file.byId(it).?, .identity(), q_half_mm, &work)).?;
+            const m = try closed_mesh.measure(a, solid);
+            try testing.expectApproxEqRel(exact_vol, m.volume, 2e-3);
+        }
+    }
+
+    // 5) Consistent max_segments cap on barrel (seamed vs two-loop band both reject with GeometryTooLarge).
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w = Writer{ .a = a };
+        const bp0 = try w.put("IFCCARTESIANPOINT((0.01,0.))", .{});
+        const bp1 = try w.put("IFCCARTESIANPOINT((1.,0.3))", .{});
+        const bp2 = try w.put("IFCCARTESIANPOINT((0.01,0.6))", .{});
+        const prof_crv = try w.put("IFCBSPLINECURVEWITHKNOTS(2,(#{d},#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)", .{ bp0, bp1, bp2 });
+        const prof = try w.put("IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#{d})", .{prof_crv});
+        const axis = try w.put("IFCAXIS1PLACEMENT(#{d},#{d})", .{ try w.point(@splat(0)), try w.put("IFCDIRECTION((0.,1.,0.))", .{}) });
+        const surf = try w.put("IFCSURFACEOFREVOLUTION(#{d},$,#{d})", .{ prof, axis });
+        const v0 = try w.vertex(.{ 0.01, 0, 0 });
+        const v1 = try w.vertex(.{ 0.01, 0.6, 0 });
+        const c0 = try w.edge(v0, v0, try w.put("IFCCIRCLE(#{d},0.01)", .{try w.frame(@splat(0), Y, ahead)}), true);
+        const c1 = try w.edge(v1, v1, try w.put("IFCCIRCLE(#{d},0.01)", .{try w.frame(.{ 0, 0.6, 0 }, Y, ahead)}), true);
+        const s_crv = try w.put("IFCBSPLINECURVEWITHKNOTS(2,(#{d},#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)", .{
+            try w.point(.{ 0.01, 0, 0 }), try w.point(.{ 1.0, 0.3, 0 }), try w.point(.{ 0.01, 0.6, 0 }),
+        });
+        const seam = try w.edge(v0, v1, s_crv, true);
+        const bot_f = try w.face(try w.plane(.{ 0, -1, 0 }, ahead, @splat(0)), true, &.{&.{-c0}});
+        const top_f = try w.face(try w.plane(Y, ahead, .{ 0, 0.6, 0 }), true, &.{&.{c1}});
+        const seamed_barrel = try w.brep(&.{ try w.face(surf, true, &.{&.{ c0, seam, -c1, -seam }}), bot_f, top_f });
+        const band_barrel = try w.brep(&.{ try w.face(surf, true, &.{ &.{c0}, &.{-c1} }), bot_f, top_f });
+        var file = try w.parse();
+        defer file.deinit();
+        const tight = Quality{ .chord_error = 1e-3, .max_angle = 1.0, .max_segments = 8 };
+        for ([_]u64{ seamed_barrel, band_barrel }) |it| {
+            var work: Work = .{};
+            try testing.expectError(error.GeometryTooLarge, brep.collect(&file, a, file.byId(it).?, .identity(), tight, &work));
+        }
+    }
+
+    // 6) Single-face two-pole spindle (2-edge loop: seam forward & backward) closes watertight with exact volume.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w = Writer{ .a = a };
+        const sp0 = try w.put("IFCCARTESIANPOINT((0.,0.))", .{});
+        const sp1 = try w.put("IFCCARTESIANPOINT((0.6,0.3))", .{});
+        const sp2 = try w.put("IFCCARTESIANPOINT((0.,0.6))", .{});
+        const prof_crv = try w.put("IFCBSPLINECURVEWITHKNOTS(2,(#{d},#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)", .{ sp0, sp1, sp2 });
+        const prof = try w.put("IFCARBITRARYOPENPROFILEDEF(.CURVE.,$,#{d})", .{prof_crv});
+        const axis = try w.put("IFCAXIS1PLACEMENT(#{d},#{d})", .{ try w.point(@splat(0)), try w.put("IFCDIRECTION((0.,1.,0.))", .{}) });
+        const surf = try w.put("IFCSURFACEOFREVOLUTION(#{d},$,#{d})", .{ prof, axis });
+        const v_lo = try w.vertex(.{ 0, 0, 0 });
+        const v_hi = try w.vertex(.{ 0, 0.6, 0 });
+        const seam_crv = try w.put("IFCBSPLINECURVEWITHKNOTS(2,(#{d},#{d},#{d}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)", .{
+            try w.point(.{ 0, 0, 0 }), try w.point(.{ 0.6, 0.3, 0 }), try w.point(.{ 0, 0.6, 0 }),
+        });
+        const seam = try w.edge(v_lo, v_hi, seam_crv, true);
+        const spindle_item = try w.brep(&.{try w.face(surf, true, &.{&.{ seam, -seam }})});
+        var file = try w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        const solid = (try brep.collect(&file, a, file.byId(spindle_item).?, .identity(), q_half_mm, &work)).?;
+        // r(t) = 1.2*t*(1-t), y(t) = 0.6*t => V = pi * int_0^1 r(t)^2 * 0.6 dt = pi * 1.44 * 0.6 / 30 = 0.090477868...
+        const exact_vol = pi * 1.44 * 0.6 / 30.0;
+        const m = try closed_mesh.measure(a, solid);
+        try testing.expectApproxEqRel(exact_vol, m.volume, 5e-3);
+    }
+}

@@ -88,6 +88,7 @@ const Sampler = struct {
     chord: f64,
     cos_turn: f64,
     remaining: usize,
+    params: ?*std.ArrayListUnmanaged(f64) = null,
 
     fn flat(self: Sampler, b: Cubic) bool {
         const line = vec.sub(b[3], b[0]);
@@ -106,43 +107,72 @@ const Sampler = struct {
         return true;
     }
 
-    fn emit(self: *Sampler, b: Cubic, depth: usize) Error!void {
+    fn emit(self: *Sampler, b: Cubic, lo: f64, hi: f64, depth: usize) Error!void {
         if (degenerate(b)) return;
         if (self.remaining == 0) return error.GeometryTooLarge;
         try self.ctx.work.spend(64);
         if (self.flat(b)) {
             self.remaining -= 1;
             try self.ctx.verts.append(self.ctx.alloc, b[3]);
+            if (self.params) |ps| try ps.append(self.ctx.alloc, hi);
             return;
         }
         if (depth >= 16) return error.GeometryTooLarge;
-        for (bisect(b)) |part| try self.emit(part, depth + 1);
+        const mid = 0.5 * (lo + hi);
+        const parts = bisect(b);
+        try self.emit(parts[0], lo, mid, depth + 1);
+        try self.emit(parts[1], mid, hi, depth + 1);
     }
 };
 
 /// Append the interior samples of a spline edge. A curve that still ends at
 /// the authored place of a corrected vertex is sheared onto the vertex.
 pub fn sample(ctx: *Context, curve: Entity, start: End, end: End, forward: bool) Error!void {
+    return sampleWithParams(ctx, curve, start, end, forward, null);
+}
+
+/// Same as `sample`, optionally recording the full curve parameter list
+/// (including start and end parameters in traversal order) for shared-edge
+/// surface refinement.
+pub fn sampleWithParams(ctx: *Context, curve: Entity, start: End, end: End, forward: bool, out_params: ?*std.ArrayListUnmanaged(f64)) Error!void {
     const first = ctx.verts.items.len;
     errdefer ctx.verts.shrinkRetainingCapacity(first);
+    var interior_params: std.ArrayListUnmanaged(f64) = .empty;
+    var domain: [2]f64 = .{ 0, 1 };
+    const want_params = out_params != null;
     var ends = if (curve.isType("IFCBSPLINECURVEWITHKNOTS") and try number(curve, 0) == 3)
         // Its reader takes clamped nets only.
-        cubic(ctx, curve) catch |err| if (err == unsupported) try general(ctx, curve) else return err
+        cubic(ctx, curve, if (want_params) &interior_params else null, &domain) catch |err| blk: {
+            if (err != unsupported) return err;
+            interior_params.clearRetainingCapacity();
+            break :blk try general(ctx, curve, if (want_params) &interior_params else null, &domain);
+        }
     else
-        try general(ctx, curve);
+        try general(ctx, curve, if (want_params) &interior_params else null, &domain);
     const added = ctx.verts.items[first..];
     if (!forward) {
         std.mem.reverse(V, added);
         std.mem.swap(V, &ends[0], &ends[1]);
+        if (want_params) {
+            std.mem.reverse(f64, interior_params.items);
+            std.mem.swap(f64, &domain[0], &domain[1]);
+        }
     }
     const tol = @import("../analytic/curves.zig").lengthTolerance(&.{ start.at, end.at }, vec.distance(start.at, end.at));
     if (!(start.fits(ends[0], tol) and end.fits(ends[1], tol))) return invalid;
+    if (out_params) |ps| {
+        ps.clearRetainingCapacity();
+        try ps.ensureTotalCapacity(ctx.alloc, interior_params.items.len + 2);
+        ps.appendAssumeCapacity(domain[0]);
+        ps.appendSliceAssumeCapacity(interior_params.items);
+        ps.appendAssumeCapacity(domain[1]);
+    }
     if (!start.corrected() and !end.corrected()) return;
     for (added, 1..) |*p, i| p.* = vec.add(p.*, lerp(vec.sub(start.at, ends[0]), vec.sub(end.at, ends[1]), fraction(i, added.len + 1)));
 }
 
 /// Interior samples of a spline of any degree or weights, and its two ends.
-fn general(ctx: *Context, e: Entity) Error![2]V {
+fn general(ctx: *Context, e: Entity, out_params: ?*std.ArrayListUnmanaged(f64), out_domain: *[2]f64) Error![2]V {
     const curve = try nurbs.Curve.read(ctx.file, ctx.alloc, e);
     const q = ctx.quality;
     const limit = nurbs.Curve.Limit{
@@ -152,22 +182,31 @@ fn general(ctx: *Context, e: Entity) Error![2]V {
     };
     var parameters: std.ArrayListUnmanaged(f64) = .empty;
     var spans = curve.basis.spans();
+    var active_start: f64 = 0;
+    var active_end: f64 = 0;
     var had_active = false;
     while (spans.next()) |span| {
         if (curve.constantSpan(curve.basis.find((span[0] + span[1]) / 2))) continue;
         // A joint between two active spans ends a segment too.
-        if (had_active) try nurbs.Curve.put(ctx.alloc, &parameters, span[0], limit);
+        if (had_active) {
+            try nurbs.Curve.put(ctx.alloc, &parameters, span[0], limit);
+        } else {
+            active_start = span[0];
+        }
+        active_end = span[1];
         try curve.divide(ctx.alloc, ctx.work, &parameters, span[0], span[1], limit);
         had_active = true;
     }
     if (!had_active) return invalid;
     for (parameters.items) |u| try ctx.verts.append(ctx.alloc, curve.at(u).point);
     const range = curve.basis.domain();
+    out_domain.* = .{ active_start, active_end };
+    if (out_params) |ps| try ps.appendSlice(ctx.alloc, parameters.items);
     return .{ curve.at(range[0]).point, curve.at(range[1]).point };
 }
 
 /// Interior samples of a clamped cubic, and its two ends.
-fn cubic(ctx: *Context, curve: Entity) Error![2]V {
+fn cubic(ctx: *Context, curve: Entity, out_params: ?*std.ArrayListUnmanaged(f64), out_domain: *[2]f64) Error![2]V {
     const refs = curve.listAt(1) orelse return invalid;
     const k = try knots(ctx, curve, refs.len, 5, 6);
     const cp = try ctx.alloc.alloc(V, refs.len);
@@ -178,20 +217,33 @@ fn cubic(ctx: *Context, curve: Entity) Error![2]V {
         .chord = if (q) |v| v.chord_error orelse return invalid else std.math.inf(f64),
         .cos_turn = @cos(if (q) |v| v.max_angle / 2 else @as(f64, std.math.pi / 32.0)),
         .remaining = if (q) |v| @min(v.max_segments, 65536) else 4096,
+        .params = out_params,
     };
     const first = ctx.verts.items.len;
+    var active_start: f64 = k[3];
+    var active_end: f64 = k[cp.len];
+    var had_active = false;
     for (3..cp.len) |i| if (k[i] < k[i + 1]) {
-        try sampler.emit(bezier(cp, k, i, k[i], k[i + 1]), 0);
+        const b = bezier(cp, k, i, k[i], k[i + 1]);
+        if (Sampler.degenerate(b)) continue;
+        if (!had_active) {
+            active_start = k[i];
+            had_active = true;
+        }
+        active_end = k[i + 1];
+        try sampler.emit(b, k[i], k[i + 1], 0);
     };
     if (ctx.verts.items.len == first) return invalid;
     // The edge already owns its exact end points.
     _ = ctx.verts.pop();
+    if (out_params) |ps| _ = ps.pop();
+    out_domain.* = .{ active_start, active_end };
     return .{ cp[0], cp[cp.len - 1] };
 }
 
 pub fn append(ctx: *Context, surface: Entity, same_sense: bool, loops: []const []const u32, edge_sizes: []const usize) Error!void {
     const is_rev = surface.isType("IFCSURFACEOFREVOLUTION");
-    if (loops.len != 1 or (edge_sizes.len != 3 and edge_sizes.len != 4 and !(is_rev and edge_sizes.len == 1))) return unsupported;
+    if (loops.len != 1 or (edge_sizes.len != 3 and edge_sizes.len != 4 and !(is_rev and (edge_sizes.len == 1 or edge_sizes.len == 2)))) return unsupported;
     const ring = loops[0];
     var edges: [4][]u32 = undefined;
     var offset: usize = 0;
@@ -350,7 +402,7 @@ fn revolve(ctx: *Context, surface: Entity, same_sense: bool, edges: []const []u3
             return revolveBSpline(ctx, surface, same_sense, edges);
         }
     }
-    if (edges.len == 1) return unsupported;
+    if (edges.len == 1 or edges.len == 2) return unsupported;
     // Position carries both the generator and its axis into the shell.
     // Compare heights and radii in their respective frames.
     const position: mapping.Mat4 = if ((surface.valueAt(1) orelse return invalid) == .omitted) .identity() else blk: {
@@ -447,6 +499,32 @@ fn revLongitude(side: []const RevSample, v: f64, cursor: *usize) f64 {
     return a.u + t * (b.u - a.u);
 }
 
+/// Join two polylines traversed in the same meridian direction, advancing by
+/// actual meridian parameter `v` (signed by `dir` = +1 or -1) instead of raw
+/// array index ratios so non-uniformly knot-inserted seams never skew.
+fn stripByV(ctx: *Context, a: []const u32, a_v: []const f64, b: []const u32, b_v: []const f64, dir: f64) Error!void {
+    const na = a.len - 1;
+    const nb = b.len - 1;
+    var i: usize = 0;
+    var j: usize = 0;
+    try ctx.tris.ensureUnusedCapacity(ctx.alloc, na + nb);
+    while (i < na or j < nb) {
+        const take_a = if (j == nb)
+            true
+        else if (i == na)
+            false
+        else
+            0.5 * (a_v[i] + a_v[i + 1]) * dir <= 0.5 * (b_v[j] + b_v[j + 1]) * dir;
+        if (take_a) {
+            ctx.tris.appendAssumeCapacity(.{ a[i], a[i + 1], b[j] });
+            i += 1;
+        } else {
+            ctx.tris.appendAssumeCapacity(.{ a[i], b[j + 1], b[j] });
+            j += 1;
+        }
+    }
+}
+
 fn revSideParameters(ctx: *Context, rev: trimmed.Revolution, edge: []const u32, start_u: ?f64) Error![]RevSample {
     const samples = try ctx.alloc.alloc(RevSample, edge.len);
     const box = ctx.corners(edge);
@@ -454,6 +532,7 @@ fn revSideParameters(ctx: *Context, rev: trimmed.Revolution, edge: []const u32, 
     const tol = if (ctx.approximate) diameter * 0.002 else mapping.sourceTolerance(ctx.file, &box, diameter);
     const pole_tol = @max(1e-7 * @max(1.0, rev.max_radius), tol);
     var prev_uv: ?[2]f64 = null;
+    var start_is_pole = false;
     for (edge, 0..) |id, i| {
         const p = ctx.verts.items[id];
         const hit = try rev.locate(p, prev_uv, tol);
@@ -462,11 +541,18 @@ fn revSideParameters(ctx: *Context, rev: trimmed.Revolution, edge: []const u32, 
         const v = hit.uv[1];
         const prof = rev.profileRH(v);
         if (i == 0) {
-            if (start_u) |base_u| u += std.math.tau * @round((base_u - u) / std.math.tau);
+            if (prof.radius <= pole_tol) {
+                start_is_pole = true;
+            } else if (start_u) |base_u| {
+                u += std.math.tau * @round((base_u - u) / std.math.tau);
+            }
         } else {
             if (prof.radius <= pole_tol) {
                 if (i != edge.len - 1) return unsupported;
                 u = samples[i - 1].u;
+            } else if (i == 1 and start_is_pole) {
+                if (start_u) |base_u| u += std.math.tau * @round((base_u - u) / std.math.tau);
+                samples[0].u = u;
             } else {
                 u += std.math.tau * @round((samples[i - 1].u - u) / std.math.tau);
             }
@@ -477,6 +563,45 @@ fn revSideParameters(ctx: *Context, rev: trimmed.Revolution, edge: []const u32, 
         prev_uv = .{ u, v };
     }
     return samples;
+}
+
+fn mergeMeridianRows(
+    alloc: std.mem.Allocator,
+    v_start: f64,
+    v_end: f64,
+    base: []const f64,
+    l: []const RevSample,
+    r: []const RevSample,
+) Error![]f64 {
+    const v_span = v_end - v_start;
+    const dir: f64 = if (v_span > 0) 1.0 else -1.0;
+    const eps = 1e-9 * @abs(v_span);
+    var merged: std.ArrayListUnmanaged(f64) = .empty;
+    try merged.ensureTotalCapacity(alloc, base.len + l.len + r.len);
+    for (base) |v| {
+        if ((v - v_start) * dir > eps and (v_end - v) * dir > eps) merged.appendAssumeCapacity(v);
+    }
+    for (l[1 .. l.len - 1]) |pt| {
+        if ((pt.v - v_start) * dir > eps and (v_end - pt.v) * dir > eps) merged.appendAssumeCapacity(pt.v);
+    }
+    for (r[1 .. r.len - 1]) |pt| {
+        if ((pt.v - v_start) * dir > eps and (v_end - pt.v) * dir > eps) merged.appendAssumeCapacity(pt.v);
+    }
+    if (merged.items.len <= 1) return merged.items;
+    std.mem.sort(f64, merged.items, dir, struct {
+        fn less(d: f64, a: f64, b: f64) bool {
+            return a * d < b * d;
+        }
+    }.less);
+    var write: usize = 0;
+    for (merged.items) |v| {
+        if (write == 0 or @abs(v - merged.items[write - 1]) > eps) {
+            merged.items[write] = v;
+            write += 1;
+        }
+    }
+    merged.items.len = write;
+    return merged.items;
 }
 
 fn revolveBSpline(ctx: *Context, surface: Entity, same_sense: bool, edges: []const []u32) Error!void {
@@ -543,26 +668,73 @@ fn revolveBSpline(ctx: *Context, surface: Entity, same_sense: bool, edges: []con
         return;
     }
 
-    const top, const right, const bottom, const left, const sweep, const end_sweep = try sides(ctx, axis, edges);
-    const a_split = axis.split(ctx.verts.items[top[0]]);
-    const b_split = axis.split(ctx.verts.items[bottom[0]]);
-    const pole_tol = 1e-7 * @max(1.0, a_split.radius, b_split.radius, rev.max_radius);
-    if (bottom.len == 1 and b_split.radius > pole_tol) return unsupported;
-    // Validate top and bottom rims against the surface.
-    for ([_][]const u32{ top, bottom }) |rim_edge| {
-        const box = ctx.corners(rim_edge);
-        const diameter = vec.distance(box[0], box[1]);
-        const tol = if (ctx.approximate) diameter * 0.002 else mapping.sourceTolerance(ctx.file, &box, diameter);
-        var prev_uv: ?[2]f64 = null;
-        for (rim_edge) |id| {
-            const hit = try rev.locate(ctx.verts.items[id], prev_uv, tol);
-            if (!(hit.distance <= tol)) return invalid;
-            prev_uv = hit.uv;
+    var top: []u32 = undefined;
+    var right: []u32 = undefined;
+    var bottom: []u32 = undefined;
+    var left: []u32 = undefined;
+    var sweep: f64 = undefined;
+    var end_sweep: f64 = undefined;
+    var l: []RevSample = undefined;
+    var r: []RevSample = undefined;
+    var pole_tol: f64 = 1e-7 * @max(1.0, rev.max_radius);
+    var min_rim_segments: usize = 2;
+
+    if (edges.len == 2) {
+        // Single-face two-pole spindle (or lune): two meridian edges meeting at
+        // both poles on the revolution axis.
+        right = edges[0];
+        left = edges[1];
+        std.mem.reverse(u32, left);
+        if (right.len < 3 or left.len < 3) return unsupported;
+        if (right[0] != left[0] or right[right.len - 1] != left[left.len - 1]) return unsupported;
+        const a_split = axis.split(ctx.verts.items[right[0]]);
+        const b_split = axis.split(ctx.verts.items[right[right.len - 1]]);
+        if (a_split.radius > pole_tol or b_split.radius > pole_tol) return unsupported;
+        top = right[0..1];
+        bottom = right[right.len - 1 ..];
+        l = try revSideParameters(ctx, rev, left, null);
+        const v_span_2 = l[l.len - 1].v - l[0].v;
+        if (!(@abs(v_span_2) > 1e-9 * domain_span)) return unsupported;
+        const s_v_2: f64 = if (v_span_2 > 0) 1.0 else -1.0;
+        const want_dir: f64 = s_v_2 * expected;
+        if (std.mem.eql(u32, left, right)) {
+            sweep = want_dir * std.math.tau;
+            r = try ctx.alloc.alloc(RevSample, l.len);
+            for (l, r) |src, *dst| dst.* = .{ .v = src.v, .u = src.u + sweep };
+        } else {
+            const r_raw = try revSideParameters(ctx, rev, right, null);
+            var delta = @mod(r_raw[1].u - l[1].u, std.math.tau);
+            if (want_dir < 0) delta = if (delta > 0) delta - std.math.tau else -std.math.tau;
+            if (@abs(delta) <= 1e-6) return unsupported;
+            sweep = delta;
+            const shift = (l[1].u + sweep) - r_raw[1].u;
+            for (r_raw) |*dst| dst.u += shift;
+            r = r_raw;
         }
+        end_sweep = sweep;
+        min_rim_segments = 3;
+    } else {
+        top, right, bottom, left, sweep, end_sweep = try sides(ctx, axis, edges);
+        const a_split = axis.split(ctx.verts.items[top[0]]);
+        const b_split = axis.split(ctx.verts.items[bottom[0]]);
+        pole_tol = 1e-7 * @max(1.0, a_split.radius, b_split.radius, rev.max_radius);
+        if (bottom.len == 1 and b_split.radius > pole_tol) return unsupported;
+        // Validate top and bottom rims against the surface.
+        for ([_][]const u32{ top, bottom }) |rim_edge| {
+            const box = ctx.corners(rim_edge);
+            const diameter = vec.distance(box[0], box[1]);
+            const tol = if (ctx.approximate) diameter * 0.002 else mapping.sourceTolerance(ctx.file, &box, diameter);
+            var prev_uv: ?[2]f64 = null;
+            for (rim_edge) |id| {
+                const hit = try rev.locate(ctx.verts.items[id], prev_uv, tol);
+                if (!(hit.distance <= tol)) return invalid;
+                prev_uv = hit.uv;
+            }
+        }
+        l = try revSideParameters(ctx, rev, left, null);
+        r = try revSideParameters(ctx, rev, right, l[0].u + sweep);
     }
 
-    const l = try revSideParameters(ctx, rev, left, null);
-    const r = try revSideParameters(ctx, rev, right, l[0].u + sweep);
     const v_start = l[0].v;
     const v_end = l[l.len - 1].v;
     const v_span = v_end - v_start;
@@ -590,35 +762,33 @@ fn revolveBSpline(ctx: *Context, surface: Entity, same_sense: bool, edges: []con
         if (!(span * sweep > 0 and @abs(span) <= std.math.tau + 1e-7)) return unsupported;
     }
 
-    var v_rows: std.ArrayListUnmanaged(f64) = .empty;
-    try revSampleInterval(ctx, rev.curve, v_start, v_end, &v_rows);
-    if (v_rows.items.len == 0) {
-        if (left.len == 2 and right.len == 2) {
+    var base_v: std.ArrayListUnmanaged(f64) = .empty;
+    try revSampleInterval(ctx, rev.curve, v_start, v_end, &base_v);
+    const v_rows = try mergeMeridianRows(ctx.alloc, v_start, v_end, base_v.items, l, r);
+    if (v_rows.len == 0) {
+        if (left.len == 2 and right.len == 2 and top.len > 1) {
             return strip(ctx, top, bottom);
         }
-        // Degree-1 / flat profile whose meridian edges carry interior samples:
-        // adopt the interior V parameters from the denser side so shared samples match.
-        const denser = if (left.len >= right.len) l else r;
-        for (denser[1 .. denser.len - 1]) |pt| try v_rows.append(ctx.alloc, pt.v);
+        return unsupported;
     }
 
-    const rim_segments = @max(top.len, bottom.len) - 1;
-    const nv = v_rows.items.len + 1;
+    const rim_segments = @max(min_rim_segments, @max(top.len, bottom.len) - 1);
+    const nv = v_rows.len + 1;
     if (rim_segments < 2 or rim_segments > 65536 / nv) return error.GeometryTooLarge;
     var remaining: usize = 65536 - rim_segments;
     var prev: []const u32 = top;
-    const near_left = try ctx.alloc.alloc(u32, v_rows.items.len);
-    const near_right = try ctx.alloc.alloc(u32, v_rows.items.len);
+    const near_left = try ctx.alloc.alloc(u32, v_rows.len);
+    const near_right = try ctx.alloc.alloc(u32, v_rows.len);
     var lc: usize = 0;
     var rc: usize = 0;
-    for (v_rows.items, 0..) |v, j| {
+    for (v_rows, 0..) |v, j| {
         const prof = rev.profileRH(v);
         if (!(prof.radius > pole_tol)) return unsupported;
         const from = revLongitude(l, v, &lc);
         const span = revLongitude(r, v, &rc) - from;
         if (!(span * sweep > 0 and @abs(span) <= std.math.tau + 1e-7)) return unsupported;
         var nu = rim_segments;
-        if (ctx.quality) |q| nu = @max(nu, try q.segments(prof.radius, @abs(span), 2));
+        if (ctx.quality) |q| nu = @max(nu, try q.segments(prof.radius, @abs(span), @intCast(min_rim_segments)));
         if (nu > remaining) return error.GeometryTooLarge;
         remaining -= nu;
         try ctx.work.spend(16 * nu);
@@ -634,8 +804,12 @@ fn revolveBSpline(ctx: *Context, surface: Entity, same_sense: bool, edges: []con
         prev = row;
     }
     try strip(ctx, prev, bottom);
-    try strip(ctx, right, near_right);
-    try strip(ctx, near_left, left);
+    const l_v = try ctx.alloc.alloc(f64, l.len);
+    for (l, l_v) |pt, *dst| dst.* = pt.v;
+    const r_v = try ctx.alloc.alloc(f64, r.len);
+    for (r, r_v) |pt, *dst| dst.* = pt.v;
+    try stripByV(ctx, right, r_v, near_right, v_rows, s_v);
+    try stripByV(ctx, near_left, v_rows, left, l_v, s_v);
 }
 
 const Tube = struct {
