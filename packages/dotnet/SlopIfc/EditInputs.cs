@@ -12,10 +12,10 @@ public sealed partial class IfcEditValue
     public static implicit operator IfcEditValue(int value) => Integer(value);
     public static implicit operator IfcEditValue(long value) => Integer(value);
     public static implicit operator IfcEditValue(double value) => Real(value);
-    public static implicit operator IfcEditValue(double[] values) => List(Array.ConvertAll(values, Real));
-    public static implicit operator IfcEditValue(int[] values) => List(Array.ConvertAll(values, v => Integer(v)));
-    public static implicit operator IfcEditValue(string[] values) => List(Array.ConvertAll(values, Text));
-    public static implicit operator IfcEditValue(IfcEditValue[] values) => List(values);
+    public static implicit operator IfcEditValue(double[]? values) => values is null ? Omitted : List(Array.ConvertAll(values, Real));
+    public static implicit operator IfcEditValue(int[]? values) => values is null ? Omitted : List(Array.ConvertAll(values, v => Integer(v)));
+    public static implicit operator IfcEditValue(string[]? values) => values is null ? Omitted : List(Array.ConvertAll(values, Text));
+    public static implicit operator IfcEditValue(IfcEditValue[]? values) => values is null ? Omitted : List(values);
 
     public ulong ReferenceId { get; }
     public ulong BitLength { get; }
@@ -39,8 +39,11 @@ public sealed partial class IfcEditValue
         return new(IfcEditValueKind.Binary, bitLength: bitLength, binary: ImmutableArray.Create(bytes));
     }
 
-    public static IfcEditValue List(ReadOnlySpan<IfcEditValue> values) =>
-        new(IfcEditValueKind.List, items: ImmutableArray.Create(values));
+    public static IfcEditValue List(ReadOnlySpan<IfcEditValue> values)
+    {
+        foreach (var item in values) ArgumentNullException.ThrowIfNull(item, nameof(values));
+        return new(IfcEditValueKind.List, items: ImmutableArray.Create(values));
+    }
 
     internal byte[] Encode()
     {

@@ -7,6 +7,10 @@ public sealed record IfcTypedEntity(string TypeName, IReadOnlyList<IfcEditValue?
 public sealed record IfcSpatialNames(string Site, string Building, string Storey);
 public sealed record IfcBootstrapOwner(string Person, string Organization, string Application,
     string ApplicationIdentifier, string ApplicationVersion, long Timestamp);
+/// <summary>Header fields for <see cref="IfcEditModel.StampHeader"/> and <see cref="IfcBootstrapOptions.Header"/>.
+/// Leaving <paramref name="Authors"/>, <paramref name="OriginatingSystem"/>, <see cref="Description"/>,
+/// <see cref="Organizations"/> or <see cref="PreprocessorVersion"/> null keeps the header's existing value
+/// (defaulting to a single empty author or <c>"SlopIfc"</c> when the model has none).</summary>
 public sealed record IfcHeaderStamp(string Timestamp, IReadOnlyList<string>? Authors = null, string? OriginatingSystem = null)
 {
     public IReadOnlyList<string>? Description { get; init; }
@@ -222,6 +226,9 @@ public sealed partial class IfcEditModel
     {
         Require(1UL << 15);
         ArgumentNullException.ThrowIfNull(options);
+        var resolvedHeader = options.Header is { } rawStamp
+            ? ResolveHeaderStamp(rawStamp, expectedRevision, cancellationToken)
+            : null;
         using var lease = Lease();
         using var cancellation = new EditCancellation(cancellationToken);
         using var inputs = new EditInputs();
@@ -230,15 +237,15 @@ public sealed partial class IfcEditModel
         {
             Header = EditHeader.For<EditBootstrap>(), ProjectName = inputs.Text(options.ProjectName),
             Flags = (options.Spatial is null ? 0u : 1u) | (options.Owner is null ? 0u : 2u) |
-                (options.Header is null ? 0u : 4u) | (options.LengthPrefix is null ? 0u : 8u) |
+                (resolvedHeader is null ? 0u : 4u) | (options.LengthPrefix is null ? 0u : 8u) |
                 ids.Flags,
             LengthPrefix = inputs.Text(options.LengthPrefix?.ToUpperInvariant()),
             Site = inputs.Text(options.Spatial?.Site), Building = inputs.Text(options.Spatial?.Building), Storey = inputs.Text(options.Spatial?.Storey),
             Person = inputs.Text(options.Owner?.Person), Organization = inputs.Text(options.Owner?.Organization),
             Application = inputs.Text(options.Owner?.Application), ApplicationIdentifier = inputs.Text(options.Owner?.ApplicationIdentifier),
             ApplicationVersion = inputs.Text(options.Owner?.ApplicationVersion), OwnerTimestamp = options.Owner?.Timestamp ?? 0,
-            Fields = options.Header is { } stamp ? HeaderFields(inputs, stamp) : default,
-            HeaderStamp = options.Header is { } header ? HeaderInput(inputs, header) : default,
+            Fields = resolvedHeader is { } stamp ? HeaderFields(inputs, stamp) : default,
+            HeaderStamp = resolvedHeader is { } header ? HeaderInput(inputs, header) : default,
             Random = inputs.Pin(ids.Bytes),
         };
         var operation = Options(cancellation, expectedRevision);
@@ -251,15 +258,78 @@ public sealed partial class IfcEditModel
         CancellationToken cancellationToken = default)
     {
         Require(1UL << 15);
+        ArgumentNullException.ThrowIfNull(stamp);
+        var resolved = ResolveHeaderStamp(stamp, expectedRevision, cancellationToken);
         using var lease = Lease();
         using var cancellation = new EditCancellation(cancellationToken);
         using var inputs = new EditInputs();
-        var input = new ExtendedHeaderStamp { Prefix = HeaderInput(inputs, stamp), Fields = HeaderFields(inputs, stamp) };
+        var input = new ExtendedHeaderStamp { Prefix = HeaderInput(inputs, resolved), Fields = HeaderFields(inputs, resolved) };
         input.Prefix.Header = EditHeader.For<ExtendedHeaderStamp>();
         if (input.Fields.Flags != 0) input.Prefix.Header.AbiVersion = 2;
         var operation = Options(cancellation, expectedRevision);
         var status = EditNative.StampHeader(handle, &input.Prefix, &operation, out var result, out var error);
         return Mutation(status, result, error, cancellationToken);
+    }
+
+    private IfcHeaderStamp ResolveHeaderStamp(IfcHeaderStamp stamp, ulong? expectedRevision, CancellationToken cancellationToken)
+    {
+        if (expectedRevision is { } expected && GetRevision() != expected)
+            return stamp;
+        if (string.IsNullOrEmpty(stamp.Timestamp))
+            throw new IfcEditException(IfcEditErrorCode.InvalidValue, "InvalidHeaderStamp: Timestamp must not be empty.");
+        ValidateHeaderList(stamp.Authors, nameof(IfcHeaderStamp.Authors));
+        if (stamp.OriginatingSystem is { Length: 0 })
+            throw new IfcEditException(IfcEditErrorCode.InvalidValue, "InvalidHeaderStamp: OriginatingSystem must not be empty.");
+        ValidateHeaderList(stamp.Description, nameof(IfcHeaderStamp.Description));
+        ValidateHeaderList(stamp.Organizations, nameof(IfcHeaderStamp.Organizations));
+        if (stamp.Authors is not null && stamp.OriginatingSystem is not null)
+            return stamp;
+
+        var (existingAuthors, existingSystem) = ReadCurrentFileName(expectedRevision, cancellationToken);
+        return stamp with
+        {
+            Authors = stamp.Authors ?? (existingAuthors is { Length: > 0 } ? existingAuthors : [""]),
+            OriginatingSystem = stamp.OriginatingSystem ?? (string.IsNullOrEmpty(existingSystem) ? "SlopIfc" : existingSystem),
+        };
+    }
+
+    private static void ValidateHeaderList(IReadOnlyList<string>? items, string fieldName)
+    {
+        if (items is null) return;
+        if (items.Count == 0)
+            throw new IfcEditException(IfcEditErrorCode.InvalidValue, $"InvalidHeaderStamp: {fieldName} must not be empty.");
+        foreach (var item in items)
+            if (item is null)
+                throw new IfcEditException(IfcEditErrorCode.InvalidValue, $"InvalidHeaderStamp: {fieldName} must not contain null entries.");
+    }
+
+    private (string[]? Authors, string? OriginatingSystem) ReadCurrentFileName(ulong? expectedRevision, CancellationToken cancellationToken)
+    {
+        using var cancellation = new EditCancellation(cancellationToken);
+        using var receipt = BeginSave(65536, expectedRevision, cancellation, cancellationToken);
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(65536);
+        using var header = new MemoryStream();
+        try
+        {
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var chunk = CopyChunk(receipt, buffer, cancellationToken);
+                if (chunk is null) break;
+                var (count, ordinal, final) = chunk.Value;
+                header.Write(buffer, 0, count);
+                var span = header.GetBuffer().AsSpan(0, (int)header.Length);
+                if (StepHeaderReader.TryReadFileName(span, out var authors, out var system, out var reachedEnd))
+                    return (authors, system);
+                if (final || reachedEnd) break;
+                AcceptChunk(receipt, ordinal, cancellationToken);
+            }
+            return (null, null);
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     private static EditHeaderFields HeaderFields(EditInputs inputs, IfcHeaderStamp stamp) => new()

@@ -32,7 +32,7 @@ public sealed record IfcBimResult(JsonElement Output, IfcMutationResult? Mutatio
 /// <summary>Slab uses supported by the shared BIM builder.</summary>
 public enum IfcSlabType { Floor, Roof, Landing, BaseSlab, NotDefined }
 
-/// <summary>A plan point in project metres.</summary>
+/// <summary>A plan point in project length units.</summary>
 public readonly record struct IfcPlanPoint(double X, double Y)
 {
     public static implicit operator IfcPlanPoint((double X, double Y) point) => new(point.X, point.Y);
@@ -40,17 +40,19 @@ public readonly record struct IfcPlanPoint(double X, double Y)
 }
 
 /// <summary>A triangle mesh in Z-up metres for <see cref="IfcEditModel.PlaceGeometry"/> and
-/// <see cref="IfcEditModel.ReplaceProductGeometry"/>. <see cref="Positions"/> holds XYZ triples and
-/// <see cref="Triangles"/> three vertex indices per triangle.</summary>
+/// <see cref="IfcEditModel.ReplaceProductGeometry"/> (automatically scaled to the model's project length units).
+/// <see cref="Positions"/> holds XYZ triples and <see cref="Triangles"/> three vertex indices per triangle.</summary>
 public sealed record IfcGeometryAsset(double[] Positions, uint[] Triangles)
 {
-    /// <summary>Marks the mesh as a closed shell (an IfcFacetedBrep body); otherwise a surface model.</summary>
+    /// <summary>Marks the mesh as a closed solid (an <c>IfcTriangulatedFaceSet</c> with <c>Closed=.T.</c>
+    /// in IFC4/IFC4X3, or an <c>IfcFacetedBrep</c> in IFC2X3); otherwise an open surface.</summary>
     public bool Closed { get; init; } = true;
     /// <summary>Optional surface colour, RGBA in 0..1.</summary>
     public double[]? Rgba { get; init; }
 }
 
-/// <summary>Where <see cref="IfcEditModel.PlaceGeometry"/> puts a product: origin plus optional Z axis and X direction.</summary>
+/// <summary>Where <see cref="IfcEditModel.PlaceGeometry"/> puts a product: storey-local origin in project length units,
+/// plus optional unit-vector Z axis and X direction.</summary>
 public sealed record IfcPlacementFrame(double[] Position, double[]? Axis = null, double[]? RefDirection = null)
 {
     internal IfcEditValue Wire() => IfcEditValue.List([Vector(Position), Axis is null ? IfcEditValue.Omitted : Vector(Axis),
@@ -167,8 +169,8 @@ public sealed partial class IfcEditModel
 
     // Every command below takes optional randomBytes: the same bytes mint the same GlobalIds; null draws them from the OS.
 
-    /// <summary>A straight IfcWall on <paramref name="storeyId"/> from <paramref name="start"/> to <paramref name="end"/>.
-    /// The result has <c>wall_id</c>. <paramref name="justification"/> is <c>center</c>, <c>left</c> or <c>right</c>.</summary>
+    /// <summary>A straight IfcWall on <paramref name="storeyId"/> from <paramref name="start"/> to <paramref name="end"/>
+    /// in project length units. The result has <c>wall_id</c>. <paramref name="justification"/> is <c>center</c>, <c>left</c> or <c>right</c>.</summary>
     public IfcBimResult CreateStraightWall(ulong storeyId, IfcPlanPoint start, IfcPlanPoint end, double thickness, double height,
         string name, double baseZ = 0, string justification = "center", byte[]? randomBytes = null, ulong? expectedRevision = null,
         CancellationToken cancellationToken = default, double[]? bodyRgba = null) =>
@@ -179,22 +181,52 @@ public sealed partial class IfcEditModel
             ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)),
         }, randomBytes, expectedRevision, cancellationToken);
 
-    /// <summary>A window filling a new opening in <paramref name="wallId"/>, <paramref name="offsetAlongWall"/> metres
-    /// from the wall start. The result has <c>wall_id</c>, <c>opening_id</c> and <c>window_id</c>.</summary>
+    /// <summary>A window filling a new opening in <paramref name="wallId"/>, <paramref name="offsetAlongWall"/> project length units
+    /// from the wall start. All linear dimensions use project length units; omitting <paramref name="frameWidth"/> or
+    /// <paramref name="frameDepth"/> defaults to 0.05 m and 0.08 m converted to project length units.
+    /// The result has <c>wall_id</c>, <c>opening_id</c> and <c>window_id</c>.</summary>
     public IfcBimResult PlaceHostedWindow(ulong wallId, double offsetAlongWall, double sillHeight, double width, double height,
-        string name, double frameWidth = 0.05, double frameDepth = 0.08, byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default, double[]? frameRgba = null, double[]? glassRgba = null) =>
-        Command("place_hosted_window", Hosted(wallId, offsetAlongWall, sillHeight, width, height, name, frameWidth, frameDepth,
+        string name, double? frameWidth = null, double? frameDepth = null, byte[]? randomBytes = null, ulong? expectedRevision = null,
+        CancellationToken cancellationToken = default, double[]? frameRgba = null, double[]? glassRgba = null)
+    {
+        var (fw, fd) = ResolveFrameDimensions(wallId, frameWidth, frameDepth, cancellationToken);
+        return Command("place_hosted_window", Hosted(wallId, offsetAlongWall, sillHeight, width, height, name, fw, fd,
             frameRgba, "glass_rgba", glassRgba),
             randomBytes, expectedRevision, cancellationToken);
+    }
 
-    /// <summary>A door filling a new opening in <paramref name="wallId"/>. The result has <c>door_id</c>.</summary>
+    /// <summary>A door filling a new opening in <paramref name="wallId"/>, <paramref name="offsetAlongWall"/> project length units
+    /// from the wall start. All linear dimensions use project length units; omitting <paramref name="frameWidth"/> or
+    /// <paramref name="frameDepth"/> defaults to 0.05 m and 0.08 m converted to project length units.
+    /// The result has <c>door_id</c>.</summary>
     public IfcBimResult PlaceHostedDoor(ulong wallId, double offsetAlongWall, double width, double height, string name,
-        double sillHeight = 0, double frameWidth = 0.05, double frameDepth = 0.08, byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default, double[]? frameRgba = null, double[]? panelRgba = null) =>
-        Command("place_hosted_door", Hosted(wallId, offsetAlongWall, sillHeight, width, height, name, frameWidth, frameDepth,
+        double sillHeight = 0, double? frameWidth = null, double? frameDepth = null, byte[]? randomBytes = null, ulong? expectedRevision = null,
+        CancellationToken cancellationToken = default, double[]? frameRgba = null, double[]? panelRgba = null)
+    {
+        var (fw, fd) = ResolveFrameDimensions(wallId, frameWidth, frameDepth, cancellationToken);
+        return Command("place_hosted_door", Hosted(wallId, offsetAlongWall, sillHeight, width, height, name, fw, fd,
             frameRgba, "panel_rgba", panelRgba),
             randomBytes, expectedRevision, cancellationToken);
+    }
+
+    private (double Width, double Depth) ResolveFrameDimensions(ulong wallId, double? frameWidth, double? frameDepth,
+        CancellationToken cancellationToken)
+    {
+        if (frameWidth is { } w && frameDepth is { } d) return (w, d);
+        double unitsPerMetre = 1.0;
+        try
+        {
+            var storeyId = RecognizeWall(wallId, cancellationToken).GetProperty("storey_id").GetUInt64();
+            var metresPerUnit = Bim("query", "resolve", storeyId, null, cancellationToken).Output
+                .GetProperty("metres_per_unit").GetDouble();
+            if (double.IsFinite(metresPerUnit) && metresPerUnit > 0) unitsPerMetre = 1.0 / metresPerUnit;
+        }
+        catch (IfcEditException)
+        {
+            // Let the command itself report wall, unit, or expectedRevision failures.
+        }
+        return (frameWidth ?? 0.05 * unitsPerMetre, frameDepth ?? 0.08 * unitsPerMetre);
+    }
 
     private static Dictionary<string, object?> Hosted(ulong wallId, double offset, double sill, double width, double height,
         string name, double frameWidth, double frameDepth, double[]? frameRgba, string fillKey, double[]? fillRgba) => new()
@@ -285,8 +317,9 @@ public sealed partial class IfcEditModel
             ["storey_id"] = storeyId, ["point"] = point.Wire(),
         }, null, cancellationToken).Output;
 
-    /// <summary>Places a triangle mesh as a new product (an IfcBuildingElementProxy unless
-    /// <paramref name="ifcClass"/> says otherwise) on <paramref name="storeyId"/>.
+    /// <summary>Places a triangle mesh (<paramref name="asset"/> in Z-up metres, automatically scaled to project length units)
+    /// as a new product (an IfcBuildingElementProxy unless <paramref name="ifcClass"/> says otherwise) on <paramref name="storeyId"/>.
+    /// <paramref name="frame"/> positions the product in storey-local project length units.
     /// The product ID is <c>CreatedIds.RowIds[0]</c>. <paramref name="randomBytes"/> (32 bytes) derives the
     /// product's and its containment's GlobalIds; null draws them from the OS.</summary>
     public IfcMutationResult PlaceGeometry(IfcGeometryAsset asset, ulong storeyId, string name, IfcPlacementFrame? frame = null,
