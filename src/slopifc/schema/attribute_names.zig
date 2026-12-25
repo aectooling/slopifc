@@ -44,13 +44,14 @@ pub const attr_table = [_]AttrNames{
         "UserDefinedPartitioningType",
     } },
     .{ .type_name = "IFCSPACE", .names = &.{
-        "GlobalId",        "OwnerHistory",            "Name",           "Description",
-        "ObjectType",      "ObjectPlacement",         "Representation", "LongName",
-        "CompositionType", "InteriorOrExteriorSpace", "Elevation",
+        "GlobalId",        "OwnerHistory",    "Name",                  "Description",
+        "ObjectType",      "ObjectPlacement", "Representation",        "LongName",
+        "CompositionType", "PredefinedType",  "ElevationWithFlooring",
     } },
     .{ .type_name = "IFCPROJECT", .names = &.{
-        "GlobalId", "OwnerHistory", "Name",                   "Description",
-        "LongName", "Phase",        "RepresentationContexts", "UnitsInContext",
+        "GlobalId",               "OwnerHistory", "Name",  "Description",
+        "ObjectType",             "LongName",     "Phase", "RepresentationContexts",
+        "UnitsInContext",
     } },
     .{ .type_name = "IFCSITE", .names = &.{
         "GlobalId",        "OwnerHistory",    "Name",           "Description",
@@ -59,9 +60,9 @@ pub const attr_table = [_]AttrNames{
         "LandTitleNumber", "SiteAddress",
     } },
     .{ .type_name = "IFCBUILDING", .names = &.{
-        "GlobalId",        "OwnerHistory",    "Name",            "Description",
-        "ObjectType",      "ObjectPlacement", "Representation",  "LongName",
-        "CompositionType", "Elevation",       "BuildingAddress",
+        "GlobalId",        "OwnerHistory",         "Name",               "Description",
+        "ObjectType",      "ObjectPlacement",      "Representation",     "LongName",
+        "CompositionType", "ElevationOfRefHeight", "ElevationOfTerrain", "BuildingAddress",
     } },
     .{ .type_name = "IFCBUILDINGSTOREY", .names = &.{
         "GlobalId",        "OwnerHistory",    "Name",           "Description",
@@ -108,4 +109,25 @@ pub fn attributeIndex(type_name: []const u8, name: []const u8) ?u32 {
         return null;
     }
     return null;
+}
+
+test "attribute_names: every fallback row matches generated IFC4 and IFC4X3_ADD2 schemas" {
+    const Schema = @import("metadata.zig").Schema;
+    for ([_]Schema{ .ifc4, .ifc4x3_add2 }) |schema| {
+        for (attr_table) |entry| {
+            const entity_type = schema.entityIndex(entry.type_name) orelse return error.MissingFallbackType;
+            for (entry.names, 0..) |expected, idx| {
+                const actual = schema.attributeNameAt(entity_type, @intCast(idx)) orelse return error.MissingAttribute;
+                try std.testing.expectEqualStrings(actual, expected);
+                var scratch: [24]u8 = undefined;
+                try std.testing.expectEqualStrings(expected, attrName(entry.type_name, idx, &scratch));
+                try std.testing.expectEqual(@as(?u32, @intCast(idx)), attributeIndex(entry.type_name, expected));
+            }
+            try std.testing.expect(schema.attributeNameAt(entity_type, @intCast(entry.names.len)) == null);
+            var scratch: [24]u8 = undefined;
+            const expected_surplus = try std.fmt.bufPrint(&scratch, "_{d}", .{entry.names.len});
+            var out_scratch: [24]u8 = undefined;
+            try std.testing.expectEqualStrings(expected_surplus, attrName(entry.type_name, entry.names.len, &out_scratch));
+        }
+    }
 }

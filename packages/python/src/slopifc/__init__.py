@@ -299,12 +299,27 @@ _BINARY = 9
 _LOGICAL = {"T": True, "F": False, "U": "UNKNOWN"}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class TypedValue:
     """An EXPRESS typed wrapper such as ``IFCLENGTHMEASURE(2.5)``."""
 
     type_name: str
     values: tuple
+
+    def __post_init__(self):
+        if not isinstance(self.values, tuple):
+            object.__setattr__(self, "values", (self.values,))
+
+    def __eq__(self, other) -> bool:
+        if not isinstance(other, TypedValue):
+            return NotImplemented
+        left = self.type_name.upper() if isinstance(self.type_name, str) else self.type_name
+        right = other.type_name.upper() if isinstance(other.type_name, str) else other.type_name
+        return left == right and self.values == other.values
+
+    def __hash__(self) -> int:
+        name = self.type_name.upper() if isinstance(self.type_name, str) else self.type_name
+        return hash(("TypedValue", name, self.values))
 
 
 @dataclass(frozen=True)
