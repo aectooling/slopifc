@@ -425,18 +425,25 @@ pub const Owner = struct {
         return self;
     }
     pub fn load(self: *Owner, source: []u8, token: ?*Cancellation) !void {
-        return self.loadSource(source, false, token);
+        return self.loadSourceWithDetail(source, false, token, null);
+    }
+    pub fn loadWithDetail(self: *Owner, source: []u8, token: ?*Cancellation, detail: ?*records.OpenErrorDetail) !void {
+        return self.loadSourceWithDetail(source, false, token, detail);
     }
     /// A borrowed source (attach) is never freed by this owner; `release`
     /// reports its end through `attach_release` instead.
     pub fn loadSource(self: *Owner, source: []u8, borrowed: bool, token: ?*Cancellation) !void {
+        return self.loadSourceWithDetail(source, borrowed, token, null);
+    }
+    pub fn loadSourceWithDetail(self: *Owner, source: []u8, borrowed: bool, token: ?*Cancellation, detail: ?*records.OpenErrorDetail) !void {
         const allocator = self.budget.allocator();
         // Ownership passes to the store as soon as its initializer is called.
-        const name = records.schemaNameFromSource(source) orelse {
+        const name = records.schemaNameFromSourceWithDetail(source, detail) catch |err| {
             if (!borrowed) allocator.free(source);
-            return error.UnknownSchema;
+            return err;
         };
         self.schema = Schema.forName(name) orelse {
+            records.formatUnsupportedSchemaDetail(detail, name);
             if (!borrowed) allocator.free(source);
             return error.UnknownSchema;
         };

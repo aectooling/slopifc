@@ -3,6 +3,7 @@ const std = @import("std");
 const session = @import("native_edit_session.zig");
 const path = @import("native_edit_path.zig");
 const file_error = @import("file_error.zig");
+const records = @import("parser/record_store.zig");
 const checks = @import("edit/checks.zig");
 const overlay = @import("edit/overlay.zig");
 const reads = @import("native_edit_read.zig");
@@ -412,6 +413,8 @@ const base_reason_entries = .{
     .{ "NestingLimit", .resource_limit },
     .{ "SaveIdOverflow", .resource_limit },
     .{ "RecordTooLarge", .resource_limit },
+    .{ "NotStep", .parse_error },
+    .{ "MissingSection", .parse_error },
     .{ "UnknownSchema", .parse_error },
     // M5 PR 5 element data: TS IfcParseError for a cyclic or deep complex graph.
     .{ "ComplexPropertyCycle", .parse_error },
@@ -552,6 +555,8 @@ pub const Context = struct {
     guid: ?[]const u8 = null,
     /// The path of a file call. The reason then says what is wrong with it.
     file: ?struct { action: file_error.Action, path: []const u8 } = null,
+    /// Optional human-readable error message (copied into `owned.message`).
+    detail_message: ?[]const u8 = null,
     // Helper context. Text is copied into the owned error.
     product_index: ?usize = null,
     property_id: u64 = 0,
@@ -605,6 +610,11 @@ pub fn fail(out: ?*?*Error, err: anyerror, context: Context) Status {
     if (context.file) |file| if (file_error.describe(&owned.message, err, file.action, file.path)) |reason| {
         owned.view.reason = .from(reason);
     };
+    if (context.detail_message) |msg| {
+        const n = @min(msg.len, owned.message.len);
+        @memcpy(owned.message[0..n], msg[0..n]);
+        owned.view.reason = .from(owned.message[0..n]);
+    }
     const unknown: ?struct { []const u8, []const u8 } = switch (err) {
         error.UnknownEntity => if (context.guid) |guid| .{ "GlobalId ", guid } else null,
         error.UnknownAttribute => if (context.attribute_name) |name| .{ "", name } else null,
@@ -761,7 +771,7 @@ pub export fn slopifc_native_edit_cancel_release(token: ?*Cancellation) void {
     Cancellation.release(token);
 }
 
-fn open(data: Bytes, input: ?*const Options, from_path: bool) !*Owner {
+fn open(data: Bytes, input: ?*const Options, from_path: bool, detail: *records.OpenErrorDetail) !*Owner {
     const options = try readOptions(input, 0, true);
     const bytes = try data.slice();
     try Cancellation.check(options.cancellation);
@@ -769,15 +779,19 @@ fn open(data: Bytes, input: ?*const Options, from_path: bool) !*Owner {
     const owner = try Owner.create(options.memory_cap_bytes);
     errdefer a.destroy(owner);
     const source = if (from_path) try session.readSource(owner, bytes, options.cancellation) else try session.copySource(owner, bytes, options.cancellation);
-    try owner.load(source, options.cancellation);
+    try owner.loadWithDetail(source, options.cancellation, detail);
     return owner;
 }
 fn openAbi(data: Bytes, options: ?*const Options, from_path: bool, out: ?*?*Owner, err_out: ?*?*Error) Status {
     reset(err_out);
     const target = out orelse return fail(err_out, error.InvalidArgument, .{});
     target.* = null;
-    target.* = open(data, options, from_path) catch |err|
-        return fail(err_out, err, .{ .file = if (from_path) .{ .action = .open, .path = data.slice() catch "" } else null });
+    var detail: records.OpenErrorDetail = .{};
+    target.* = open(data, options, from_path, &detail) catch |err|
+        return fail(err_out, err, .{
+            .file = if (from_path) .{ .action = .open, .path = data.slice() catch "" } else null,
+            .detail_message = detail.slice(),
+        });
     return .ok;
 }
 pub export fn slopifc_native_edit_open_bytes(data: ?[*]const u8, len: u64, options: ?*const Options, out: ?*?*Owner, err_out: ?*?*Error) Status {

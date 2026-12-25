@@ -172,7 +172,10 @@ fn create(file: ?*const File, request: anytype, token: ?*Cancellation, out: anyt
     output.* = null;
     const wanted = request catch |err| return fail(err);
     const opened = file orelse return fail(error.InvalidArgument);
-    const schema = opened.schema orelse return fail(error.UnsupportedSchema);
+    const schema = opened.schema orelse {
+        c.setUnsupportedSchemaError(opened);
+        return 3;
+    };
     const source = opened.records();
     output.* = wanted.build(schema, source, if (token) |t| .{ .context = t, .requested = requested } else null) catch |err| {
         const status = fail(err);
@@ -191,7 +194,10 @@ pub export fn slopifc_property_table_create(file: ?*const File, ids: ?[*]const u
     output.* = null;
     const wanted = PropertyRequest.init(ids, count, all, include_type) catch |err| return fail(err);
     const opened = file orelse return fail(error.InvalidArgument);
-    const schema = opened.schema orelse return fail(error.UnsupportedSchema);
+    const schema = opened.schema orelse {
+        c.setUnsupportedSchemaError(opened);
+        return 3;
+    };
     const source = opened.records();
     const poll: table_values.Poll = if (token) |t| .{ .context = t, .requested = requested } else null;
     if (poll) |p| p.check() catch |err| return fail(err);

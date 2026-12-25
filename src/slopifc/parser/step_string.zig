@@ -28,9 +28,9 @@ pub fn decodeOwnedIfNeeded(allocator: std.mem.Allocator, payload: []const u8) @i
     return .{ .buffer = buffer, .text = text };
 }
 
-/// True when `payload` needs escape decoding or strict escape validation.
+/// True when `payload` needs escape decoding, line-break stripping, or strict escape validation.
 pub fn needsDecoding(payload: []const u8) bool {
-    return std.mem.indexOfAny(u8, payload, "'\\") != null;
+    return std.mem.indexOfAny(u8, payload, "'\\\r\n") != null;
 }
 
 /// Resolve doubled apostrophes and `\X2\`/`\X4\` controlled-character
@@ -96,13 +96,33 @@ fn PayloadError(comptime Poll: type) type {
     return if (Poll == void) Base else Base || error{ ClosedModel, Cancelled };
 }
 
+fn nextSignificantByte(
+    src: []const u8,
+    index: *usize,
+    poll: anytype,
+) PayloadError(@TypeOf(poll))!?u8 {
+    while (index.* < src.len) {
+        if (@TypeOf(poll) != void) try poll.before(index.*, 1);
+        const c = src[index.*];
+        index.* += 1;
+        if (c == '\n' or c == '\r') continue;
+        return c;
+    }
+    return null;
+}
+
 fn processStringPayload(comptime write_output: bool, payload: []const u8, out: []u8, poll: anytype) PayloadError(@TypeOf(poll))!usize {
     var oi: usize = 0;
     var i: usize = 0;
     var page: u8 = 'A';
-    while (i < payload.len) : (i += 1) {
+    while (i < payload.len) {
         if (@TypeOf(poll) != void) try poll.before(i, 1);
-        if (payload[i] == '\'') {
+        const c = payload[i];
+        if (c == '\n' or c == '\r') {
+            i += 1;
+            continue;
+        }
+        if (c == '\'') {
             if (i + 1 >= payload.len or payload[i + 1] != '\'') return error.MalformedToken;
             if (@TypeOf(poll) != void) try poll.before(i, 2);
             if (write_output) {
@@ -110,46 +130,61 @@ fn processStringPayload(comptime write_output: bool, payload: []const u8, out: [
                 out[oi] = '\'';
             }
             oi += 1;
+            i += 2;
+        } else if (c == '\\') {
             i += 1;
-        } else if (payload[i] == '\\' and i + 1 < payload.len and payload[i + 1] == '\\') {
-            if (@TypeOf(poll) != void) try poll.before(i, 2);
-            if (write_output) {
-                if (oi == out.len) return error.NoSpaceLeft;
-                out[oi] = '\\';
+            const directive = (try nextSignificantByte(payload, &i, poll)) orelse return error.MalformedToken;
+            switch (directive) {
+                '\\' => {
+                    if (write_output) {
+                        if (oi == out.len) return error.NoSpaceLeft;
+                        out[oi] = '\\';
+                    }
+                    oi += 1;
+                },
+                'N', 'F' => {
+                    // ISO 10303-21 Clause 13: \N\ (newline) and \F\ (form feed)
+                    // are printer formatting directives and contribute nothing
+                    // to the effective contents of the string.
+                    if ((try nextSignificantByte(payload, &i, poll)) != '\\') return error.MalformedToken;
+                },
+                'P' => {
+                    const next_page = (try nextSignificantByte(payload, &i, poll)) orelse return error.MalformedToken;
+                    if (next_page < 'A' or next_page > 'I') return error.MalformedToken;
+                    if ((try nextSignificantByte(payload, &i, poll)) != '\\') return error.MalformedToken;
+                    page = next_page;
+                },
+                'S' => {
+                    if ((try nextSignificantByte(payload, &i, poll)) != '\\') return error.MalformedToken;
+                    const byte = (try nextSignificantByte(payload, &i, poll)) orelse return error.MalformedToken;
+                    if (byte < 0x20 or byte > 0x7E) return error.MalformedToken;
+                    const code: u21 = if (page == 'A') @as(u21, byte) + 0x80 else alphabet_pages[page - 'B'][byte - 0x20];
+                    if (code == 0) return error.MalformedToken;
+                    oi = try appendCodepoint(write_output, code, out, oi);
+                },
+                'X' => {
+                    const sub = (try nextSignificantByte(payload, &i, poll)) orelse return error.MalformedToken;
+                    if (sub == '\\') {
+                        const h0 = hexNibble((try nextSignificantByte(payload, &i, poll)) orelse return error.MalformedToken) orelse return error.MalformedToken;
+                        const h1 = hexNibble((try nextSignificantByte(payload, &i, poll)) orelse return error.MalformedToken) orelse return error.MalformedToken;
+                        const code: u21 = (@as(u21, h0) << 4) | @as(u21, h1);
+                        oi = try appendCodepoint(write_output, code, out, oi);
+                    } else if (sub == '2' or sub == '4') {
+                        if ((try nextSignificantByte(payload, &i, poll)) != '\\') return error.MalformedToken;
+                        oi = try processXEscape(write_output, payload, &i, sub == '2', out, oi, poll);
+                    } else {
+                        return error.MalformedToken;
+                    }
+                },
+                else => return error.MalformedToken,
             }
-            oi += 1;
-            i += 1;
-        } else if (startsXEscape(payload, i)) {
-            if (@TypeOf(poll) != void) try poll.before(i, 4);
-            if (processXEscape(write_output, payload, i, out, oi, poll)) |result| {
-                oi = result.new_oi;
-                i = result.next_i - 1;
-            } else |err| return err;
-        } else if (startsShortX(payload, i)) {
-            if (@TypeOf(poll) != void) try poll.before(i, 5);
-            const code = parseHexByte(payload[i + 3 .. i + 5]) orelse return error.MalformedToken;
-            oi = try appendCodepoint(write_output, @intCast(code), out, oi);
-            i += 4;
-        } else if (startsPage(payload, i)) {
-            if (@TypeOf(poll) != void) try poll.before(i, 4);
-            page = payload[i + 2];
-            i += 3;
-        } else if (startsShift(payload, i)) {
-            if (@TypeOf(poll) != void) try poll.before(i, 4);
-            const byte = payload[i + 3];
-            if (byte < 0x20 or byte > 0x7E) return error.MalformedToken;
-            const code: u21 = if (page == 'A') @as(u21, byte) + 0x80 else alphabet_pages[page - 'B'][byte - 0x20];
-            if (code == 0) return error.MalformedToken;
-            oi = try appendCodepoint(write_output, code, out, oi);
-            i += 3;
-        } else if (payload[i] == '\\') {
-            return error.MalformedToken;
         } else {
             if (write_output) {
                 if (oi == out.len) return error.NoSpaceLeft;
-                out[oi] = payload[i];
+                out[oi] = c;
             }
             oi += 1;
+            i += 1;
         }
     }
     return oi;
@@ -185,13 +220,6 @@ fn appendCodepoint(
     return offset + len;
 }
 
-fn parseHexByte(bytes: []const u8) ?u8 {
-    if (bytes.len != 2) return null;
-    const high = hexNibble(bytes[0]) orelse return null;
-    const low = hexNibble(bytes[1]) orelse return null;
-    return (high << 4) | low;
-}
-
 fn hexNibble(c: u8) ?u8 {
     return if (c >= '0' and c <= '9')
         c - '0'
@@ -203,69 +231,50 @@ fn hexNibble(c: u8) ?u8 {
         null;
 }
 
-fn startsShortX(src: []const u8, i: usize) bool {
-    return i + 4 < src.len and src[i] == '\\' and src[i + 1] == 'X' and src[i + 2] == '\\';
-}
-
-fn startsPage(src: []const u8, i: usize) bool {
-    return i + 3 < src.len and src[i] == '\\' and src[i + 1] == 'P' and
-        src[i + 2] >= 'A' and src[i + 2] <= 'I' and src[i + 3] == '\\';
-}
-
-fn startsShift(src: []const u8, i: usize) bool {
-    return i + 3 < src.len and src[i] == '\\' and src[i + 1] == 'S' and src[i + 2] == '\\';
-}
-
 /// True iff `src[i]` starts `\X2\` or `\X4\` (not `\X0\`, which closes a body).
 pub fn startsXEscape(src: []const u8, i: usize) bool {
     if (i + 3 >= src.len) return false;
     return src[i] == '\\' and src[i + 1] == 'X' and (src[i + 2] == '2' or src[i + 2] == '4') and src[i + 3] == '\\';
 }
 
-const XEscapeResult = struct { new_oi: usize, next_i: usize };
-
 fn processXEscape(
     comptime write_output: bool,
     src: []const u8,
-    start: usize,
+    index: *usize,
+    is_ucs2: bool,
     out: []u8,
     oi: usize,
     poll: anytype,
-) PayloadError(@TypeOf(poll))!XEscapeResult {
-    var i = start + 4;
-    const is_ucs2 = src[start + 2] == '2';
+) PayloadError(@TypeOf(poll))!usize {
     const hex_len: usize = if (is_ucs2) 4 else 8;
     var oi_local = oi;
 
     while (true) {
-        if (i + 3 < src.len and src[i] == '\\' and src[i + 1] == 'X' and src[i + 2] == '0' and src[i + 3] == '\\') {
-            if (@TypeOf(poll) != void) try poll.before(i, 4);
-            return .{ .new_oi = oi_local, .next_i = i + 4 };
+        const first = (try nextSignificantByte(src, index, poll)) orelse return error.MalformedToken;
+        if (first == '\\') {
+            if ((try nextSignificantByte(src, index, poll)) != 'X') return error.MalformedToken;
+            if ((try nextSignificantByte(src, index, poll)) != '0') return error.MalformedToken;
+            if ((try nextSignificantByte(src, index, poll)) != '\\') return error.MalformedToken;
+            return oi_local;
         }
-        if (i + hex_len + 3 >= src.len) return error.MalformedToken;
-        if (@TypeOf(poll) != void) try poll.before(i, hex_len);
-        var code: u32 = 0;
-        var k: usize = 0;
+        var code: u32 = hexNibble(first) orelse return error.MalformedToken;
+        var k: usize = 1;
         while (k < hex_len) : (k += 1) {
-            const c = src[i + k];
+            const c = (try nextSignificantByte(src, index, poll)) orelse return error.MalformedToken;
             const d: u32 = hexNibble(c) orelse return error.MalformedToken;
             code = (code << 4) | d;
         }
-        i += hex_len;
         var codepoint: u21 = undefined;
         if (is_ucs2 and code >= 0xD800 and code <= 0xDBFF) {
-            if (i + 4 + 3 >= src.len) return error.MalformedToken;
-            if (@TypeOf(poll) != void) try poll.before(i, 4);
             var low: u32 = 0;
             k = 0;
             while (k < 4) : (k += 1) {
-                const c = src[i + k];
+                const c = (try nextSignificantByte(src, index, poll)) orelse return error.MalformedToken;
                 const d: u32 = hexNibble(c) orelse return error.MalformedToken;
                 low = (low << 4) | d;
             }
             if (low < 0xDC00 or low > 0xDFFF) return error.MalformedToken;
             codepoint = @intCast(((code - 0xD800) << 10) + (low - 0xDC00) + 0x10000);
-            i += 4;
         } else if (is_ucs2 and code >= 0xDC00 and code <= 0xDFFF) {
             return error.MalformedToken;
         } else {
@@ -295,7 +304,66 @@ test "decode STEP string payload forms and malformed fallback" {
     }
     try std.testing.expect(!needsDecoding("plain text"));
     try std.testing.expect(needsDecoding("a'b"));
+    try std.testing.expect(needsDecoding("a\nb"));
+    try std.testing.expect(needsDecoding("a\rb"));
     try std.testing.expectEqualStrings("", decodeStringPayload("too long", out[0..4]));
+}
+
+test "ISO 10303-21 raw line breaks inside strings and escapes, plus \\N\\ and \\F\\ (#163)" {
+    const cases = [_]struct { encoded: []const u8, decoded: []const u8 }{
+        // Raw LF, CRLF, and CR-only inside plain strings
+        .{ .encoded = "Bodenplatte", .decoded = "Bodenplatte" },
+        .{ .encoded = "Boden\nplatte", .decoded = "Bodenplatte" },
+        .{ .encoded = "Boden\r\nplatte", .decoded = "Bodenplatte" },
+        .{ .encoded = "Boden\rplatte", .decoded = "Bodenplatte" },
+        .{ .encoded = "\n\r\nBoden\r\n\nplatte\r\n", .decoded = "Bodenplatte" },
+        // Printer formatting directives \N\ and \F\ (including wrapped across line breaks)
+        .{ .encoded = "Boden\\N\\platte", .decoded = "Bodenplatte" },
+        .{ .encoded = "Boden\\F\\platte", .decoded = "Bodenplatte" },
+        .{ .encoded = "Boden\\N\n\\platte", .decoded = "Bodenplatte" },
+        .{ .encoded = "Boden\\\r\nN\\platte", .decoded = "Bodenplatte" },
+        .{ .encoded = "Boden\\F\r\\platte", .decoded = "Bodenplatte" },
+        // Wrapped \X2\ escapes (exact issue #163 reproducers + every split point)
+        .{ .encoded = "\\X2\\8E0F\n307F\\X0\\", .decoded = "踏み" },
+        .{ .encoded = "\\X2\n\\8E0F307F\\X0\\", .decoded = "踏み" },
+        .{ .encoded = "\\X\n2\\8E\r\n0F30\r7F\\X\r\n0\n\\", .decoded = "踏み" },
+        .{ .encoded = "\\\nX2\\\n8E0F\r\n307F\\\nX0\\", .decoded = "踏み" },
+        // Wrapped \X2\ surrogate pairs & \X4\ escapes
+        .{ .encoded = "\\X2\\D83D\r\nDE00\\X0\\", .decoded = "\xF0\x9F\x98\x80" },
+        .{ .encoded = "\\X4\n\\0001\r\nF600\\X\n0\\", .decoded = "\xF0\x9F\x98\x80" },
+        // Wrapped \X\hh, \\, \P.\ and \S\
+        .{ .encoded = "\\X\n\\4\r\n1", .decoded = "A" },
+        .{ .encoded = "\\X\\0A", .decoded = "\n" }, // explicit hex LF is preserved!
+        .{ .encoded = "\\X\\0D", .decoded = "\r" }, // explicit hex CR is preserved!
+        .{ .encoded = "a\\\n\\b", .decoded = "a\\b" },
+        .{ .encoded = "\\P\nB\r\n\\\\S\n\\!", .decoded = "\u{0104}" },
+        .{ .encoded = "\\S\\\n!", .decoded = "\u{00A1}" },
+    };
+
+    var out: [128]u8 = undefined;
+    for (cases) |case| {
+        try validateStringPayloadStrict(case.encoded);
+        try std.testing.expectEqualStrings(case.decoded, try decodeStringPayloadStrict(case.encoded, &out));
+        try std.testing.expectEqualStrings(case.decoded, try decodeStringPayloadBounded(case.encoded, out[0..case.decoded.len]));
+    }
+
+    // Truncated / malformed directives still fail strictly even with line breaks.
+    const invalid = [_][]const u8{
+        "Boden\\Nplatte",
+        "Boden\\Fplatte",
+        "Boden\\N\n",
+        "Boden\\F\r\n",
+        "\\X2\\8E0\n\\X0\\",
+        "\\X2\\8E0F\n",
+        "\\X2\\8E0F\\X0",
+        "\\X\\4\n",
+        "\\S\\\n",
+        "\\P\nZ\\",
+    };
+    for (invalid) |bad| {
+        try std.testing.expectError(error.MalformedToken, validateStringPayloadStrict(bad));
+        try std.testing.expectError(error.MalformedToken, decodeStringPayloadStrict(bad, &out));
+    }
 }
 
 // Independent oracle generated with CPython iso8859_2 through iso8859_9 codecs,

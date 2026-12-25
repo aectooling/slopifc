@@ -2,6 +2,7 @@
 const std = @import("std");
 const c = @import("c_abi.zig");
 const parser = @import("parser/parser.zig");
+const record_store = @import("parser/record_store.zig");
 const native_file = @import("native_file.zig");
 const reports = @import("native_reports.zig");
 const File = native_file.NativeFile;
@@ -101,7 +102,9 @@ pub export fn slopifc_native_open_bytes(data: ?[*]const u8, len: u64, out: ?*?*F
     const o = out orelse return fail(1, "null output");
     o.* = null;
     const bytes = slice(data, len) orelse return fail(1, "null bytes");
-    o.* = File.openBytes(a, bytes) catch |err| return fail(if (err == error.OutOfMemory) 5 else 3, @errorName(err));
+    var detail: record_store.OpenErrorDetail = .{};
+    o.* = File.openBytesWithDetail(a, bytes, &detail) catch |err|
+        return fail(if (err == error.OutOfMemory) 5 else 3, detail.slice() orelse @errorName(err));
     return success();
 }
 pub export fn slopifc_native_open_path(path: ?[*]const u8, len: u64, out: ?*?*File) u32 {
@@ -111,18 +114,19 @@ pub export fn slopifc_native_open_path(path: ?[*]const u8, len: u64, out: ?*?*Fi
     if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name)) return fail(1, "invalid UTF-8 path");
     var threaded: std.Io.Threaded = .init(a, .{});
     defer threaded.deinit();
-    o.* = openPath(threaded.io(), name) catch |err| {
+    var detail: record_store.OpenErrorDetail = .{};
+    o.* = openPath(threaded.io(), name, &detail) catch |err| {
         var message: [file_error.max_bytes]u8 = undefined;
         return fail(switch (err) {
             error.OutOfMemory => 5,
             error.FileNotFound, error.AccessDenied, error.IsDir, error.BadPathName, error.IoError, error.FileTooBig => 4,
             else => 3,
-        }, file_error.describe(&message, err, .open, name) orelse @errorName(err));
+        }, file_error.describe(&message, err, .open, name) orelse detail.slice() orelse @errorName(err));
     };
     return success();
 }
-fn openPath(io: std.Io, path: []const u8) native_file.Error!*File {
-    return File.openOwned(a, try parser.readSource(io, a, path));
+fn openPath(io: std.Io, path: []const u8, detail: ?*record_store.OpenErrorDetail) native_file.Error!*File {
+    return File.openOwnedWithDetail(a, try parser.readSource(io, a, path), detail);
 }
 
 pub export fn slopifc_native_schema(file: ?*File, out: ?*Text) u32 {

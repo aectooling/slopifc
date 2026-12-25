@@ -18,6 +18,7 @@ const reports = @import("native_reports.zig");
 const NativeFile = native_file.NativeFile;
 const IfcFile = @import("parser/ifc_file.zig").IfcFile;
 const parse_error = @import("parser/error.zig");
+const record_store = @import("parser/record_store.zig");
 const fallbackAttrName = @import("schema/attribute_names.zig").attrName;
 const Schema = @import("schema/metadata.zig").Schema;
 
@@ -56,6 +57,18 @@ pub fn geometryOf(file: *NativeFile, best_effort: bool) error{ OutOfMemory, Unre
 
 fn setParserError(err: parse_error.Error) void {
     setLastError("{s}", .{parse_error.describe(err)});
+}
+
+/// Format an `UnsupportedSchema` last-error message naming the file's declared
+/// schema and the known supported schemas.
+pub fn setUnsupportedSchemaError(file: *const NativeFile) void {
+    const name = file.store.schema();
+    const shown = record_store.truncateUtf8(name, 64);
+    setLastError("UnsupportedSchema: unknown schema '{s}{s}'; known: {s}", .{
+        shown,
+        if (shown.len < name.len) "..." else "",
+        record_store.known_schemas_list,
+    });
 }
 
 /// Non-null strings, including empty strings, are owned. Null reports OOM.
@@ -161,8 +174,9 @@ pub export fn slopifc_c_abi_version() u32 {
 
 /// Copies `data`; caller may free immediately.
 pub export fn slopifc_open_bytes(data: [*]const u8, len: usize) ?*NativeFile {
-    return NativeFile.openBytes(abi_allocator, data[0..len]) catch |err| {
-        setParserError(err);
+    var detail: record_store.OpenErrorDetail = .{};
+    return NativeFile.openBytesWithDetail(abi_allocator, data[0..len], &detail) catch |err| {
+        if (detail.slice()) |msg| setLastError("{s}", .{msg}) else setParserError(err);
         return null;
     };
 }
@@ -204,8 +218,9 @@ pub export fn slopifc_open_owned_source(source: ?*?[*]u8, len: usize, out: ?*?*N
         setLastError("null file output", .{});
         return;
     };
-    handle.* = NativeFile.openOwned(abi_allocator, data[0..len]) catch |err| {
-        setParserError(err);
+    var detail: record_store.OpenErrorDetail = .{};
+    handle.* = NativeFile.openOwnedWithDetail(abi_allocator, data[0..len], &detail) catch |err| {
+        if (detail.slice()) |msg| setLastError("{s}", .{msg}) else setParserError(err);
         return;
     };
 }

@@ -6,6 +6,7 @@
 const std = @import("std");
 const abi = @import("native_edit_abi.zig");
 const session = @import("native_edit_session.zig");
+const records = @import("parser/record_store.zig");
 const NativeFile = @import("native_file.zig").NativeFile;
 const Owner = session.Owner;
 const Error = abi.Error;
@@ -27,14 +28,14 @@ pub const AttachOptions = extern struct {
     context: ?*anyopaque = null,
 };
 
-fn attachOwner(file: *const NativeFile, lease: AttachOptions, input: ?*const abi.Options) !*Owner {
+fn attachOwner(file: *const NativeFile, lease: AttachOptions, input: ?*const abi.Options, detail: *records.OpenErrorDetail) !*Owner {
     const options = try abi.readOptions(input, 0, true);
     try Cancellation.check(options.cancellation);
     const owner = try Owner.create(options.memory_cap_bytes);
     errdefer a.destroy(owner);
     // The bytes as opened, with any BOM, so the digest, the saved prefix and
     // the encoding match an edit open of the same bytes.
-    try owner.loadSource(file.store.owned, true, options.cancellation);
+    try owner.loadSourceWithDetail(file.store.owned, true, options.cancellation, detail);
     owner.attach_release = lease.release;
     owner.attach_context = lease.context;
     return owner;
@@ -50,6 +51,7 @@ pub export fn slopifc_native_edit_attach(reader: ?*const anyopaque, lease: ?*con
     const file: *const NativeFile = @ptrCast(@alignCast(reader orelse return abi.fail(err_out, error.InvalidArgument, .{})));
     const settings: AttachOptions = if (lease) |l| l.* else .{};
     if (settings.abi_version != 1 or settings.descriptor_size < @sizeOf(AttachOptions) or settings.reserved != 0) return abi.fail(err_out, error.InvalidArgument, .{});
-    target.* = attachOwner(file, settings, options) catch |err| return abi.fail(err_out, err, .{});
+    var detail: records.OpenErrorDetail = .{};
+    target.* = attachOwner(file, settings, options, &detail) catch |err| return abi.fail(err_out, err, .{ .detail_message = detail.slice() });
     return .ok;
 }

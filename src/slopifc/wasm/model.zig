@@ -506,8 +506,15 @@ const EntityValidation = union(enum) {
 /// an exact registry match. Raw entity reads and validation can run without it.
 pub fn requireModel(handle: u32, comptime allowed: []const State) ModelValidation {
     const result = requireRawModel(handle, allowed);
-    if (result == .model and result.model.schema.bound == null)
-        return .{ .status = fail(.parse, "unsupported IFC schema \"{s}\"", .{result.model.file.schema()}) };
+    if (result == .model and result.model.schema.bound == null) {
+        const name = result.model.file.schema();
+        const shown = record_store.truncateUtf8(name, 64);
+        return .{ .status = fail(.parse, "unsupported IFC schema \"{s}{s}\"; known: {s}", .{
+            shown,
+            if (shown.len < name.len) "..." else "",
+            record_store.known_schemas_list,
+        }) };
+    }
     return result;
 }
 

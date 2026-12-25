@@ -61,7 +61,7 @@ and `/* ... */` comments. Unterminated strings and comments are errors.
 | INTEGER | Optional sign and decimal digits; decoded as `i64`. Overflow returns `ValueOutOfRange`. |
 | REAL | Decimal integer part, optional fractional part, and optional decimal exponent; decoded as finite `f64`. Infinity and nonzero underflow to zero return `ValueOutOfRange`. NaN, hexadecimal floats, and locale separators are not tokens. |
 | Enumeration/logical | Two surrounding dots, alphabetic first character, then ASCII letters, digits, or `_`. Schema membership is a validation check. |
-| String | Apostrophe-delimited. Doubled apostrophes and doubled reverse soliduses, `\X\hh`, `\X2\...\X0\`, `\X4\...\X0\`, `\PA\`, and `\S\` are decoded to UTF-8. Malformed directives fail. Pages B through I currently return `UnsupportedFeature`. |
+| String | Apostrophe-delimited. Doubled apostrophes and doubled reverse soliduses, `\X\hh`, `\X2\...\X0\`, `\X4\...\X0\`, `\PA\` through `\PI\`, and `\S\` are decoded to UTF-8. Raw CR/LF line breaks (including within escape directives) and printer directives `\N\` and `\F\` are ignored when decoding. Malformed directives fail. |
 | Binary | Double-quote-delimited hexadecimal form. The leading nibble is the unused-bit count `0...3`; padding bits must be zero. Decoded values contain packed bytes and a significant bit length. The owning instance retains the original token as part of its source body. `"0"` is empty. |
 | Reference | `#` followed by decimal digits; represented as `u64`. Resolution is a validation check. |
 | Aggregate | Parenthesized, comma-separated values with a maximum nesting depth of 64. |

@@ -797,7 +797,7 @@ pub const IfcFile = struct {
         // Every helper the eager parser also calls is inlined here at the AIR
         // level, so each keeps one call site and the eager code is unchanged.
         try @call(.always_inline, Header_.parse, .{ &header_tokens, &self.header });
-        if (self.header.schemaName() == null) return Error.MissingSection;
+        if (self.header.schemaName() == null) return self.header.schemaError();
 
         const count = bounds.rows;
         if (count > std.math.maxInt(u32)) return Error.ResourceLimit;
@@ -1292,7 +1292,7 @@ pub const IfcFile = struct {
                         if (try tk.next() != .semicolon) return Error.MalformedToken;
                         try Header_.parse(tk, &self.header);
                         if (self.header.schemaName() == null) {
-                            return Error.MissingSection;
+                            return self.header.schemaError();
                         }
                     } else if (std.ascii.eqlIgnoreCase(kw, "DATA")) {
                         // This parser supports the ordinary single unparameterized

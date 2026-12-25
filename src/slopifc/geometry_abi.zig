@@ -6,6 +6,7 @@ const reports = @import("geometry_report.zig");
 const quality_abi = @import("curve_quality_abi.zig");
 const File = @import("native_file.zig").NativeFile;
 const IfcFile = @import("parser/ifc_file.zig").IfcFile;
+const record_store = @import("parser/record_store.zig");
 const allocator = std.heap.c_allocator;
 const Mode = reports.diagnostics.Mode;
 
@@ -132,11 +133,27 @@ pub export fn slopifc_geometry_abi_version() u32 {
 
 /// Outputs are cleared even for invalid input. A report that is not null
 /// belongs to the caller on success and on failure.
+pub fn failSchema(file: ?*const File) u32 {
+    if (file) |f| {
+        const name = f.store.schema();
+        const shown = record_store.truncateUtf8(name, 64);
+        c.setLastError("geometry preparation failed: UnsupportedSchema: unknown schema '{s}{s}'; known: {s}", .{
+            shown,
+            if (shown.len < name.len) "..." else "",
+            record_store.known_schemas_list,
+        });
+    } else {
+        c.setLastError("geometry preparation failed: UnsupportedSchema", .{});
+    }
+    return statusFor(error.UnsupportedSchema);
+}
+
 pub export fn slopifc_native_geometry_prepare(file: ?*File, options: ?*const Options, cancellation: ?*const std.atomic.Value(u32), out: ?*?*geometry.Result, report_out: ?*?*reports.Owned) u32 {
     if (out) |o| o.* = null;
     if (report_out) |o| o.* = null;
     var unreported: reports.diagnostics.Report = .{ .capture_details = false };
     prepare(file, options, cancellation, out, report_out, &unreported) catch |err| {
+        if (err == error.UnsupportedSchema) return failSchema(file);
         const owned = if (report_out) |ptr| ptr.* else null;
         return failAt(err, if (owned) |r| &r.report else &unreported);
     };

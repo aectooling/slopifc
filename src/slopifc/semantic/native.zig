@@ -35,6 +35,10 @@ pub export fn slopifc_semantic_context_create(file: ?*const File, token: ?*Cance
     const output = out orelse return fail(1, "null context output");
     output.* = null;
     const source = file orelse return fail(1, "null file");
+    if (source.schema == null) {
+        c.setUnsupportedSchemaError(source);
+        return 3;
+    }
     var value = Context.initRecords(a, &source.store, source.idLookup()) catch |err| return failure(err);
     _ = value.prepareIndex(poller(token)) catch |err| {
         const id = value.diagnostic.express_id orelse return failure(err);

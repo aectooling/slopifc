@@ -39,22 +39,68 @@ pub const Header = struct {
         return rawSchemaName(payload);
     }
 
-    fn rawSchemaName(payload: []const u8) ?[]const u8 {
-        var tk = Tokenizer.init(payload);
-        var token = tk.next() catch return null;
-        const parenthesized = token == .l_paren;
-        if (parenthesized) token = tk.next() catch return null;
-        const name = switch (token) {
-            .string => |quoted| quoted[1 .. quoted.len - 1],
-            // Record-store projections already hold the bare schema name.
-            .keyword => |name| if (!parenthesized) name else return null,
-            else => return null,
+    /// Error to report when `schemaName()` is null. Distinguishes a missing
+    /// `FILE_SCHEMA` header entity from an empty/multi-schema list or syntax error.
+    pub fn schemaError(self: *const Header) Error {
+        const payload = self.file_schema orelse return Error.MissingSection;
+        return switch (inspectFileSchemaPayload(payload)) {
+            .wrong_count => Error.UnknownSchema,
+            .malformed => Error.MalformedToken,
+            .single => Error.MissingSection,
         };
-        if (parenthesized and (tk.next() catch return null) != .r_paren) return null;
-        if ((tk.next() catch return null) != .eof) return null;
-        return name;
+    }
+
+    fn rawSchemaName(payload: []const u8) ?[]const u8 {
+        return switch (inspectFileSchemaPayload(payload)) {
+            .single => |name| name,
+            else => null,
+        };
     }
 };
+
+pub const FileSchemaInspection = union(enum) {
+    single: []const u8,
+    wrong_count: usize,
+    malformed,
+};
+
+/// Inspect the inner payload of `FILE_SCHEMA(<payload>);`.
+/// Recognizes `(( 'NAME' ))` as `.single`, `(( ))` or `(( 'A', 'B', ... ))` as
+/// `.wrong_count`, bare `NAME` (record-store projections) as `.single`, and
+/// any other syntax as `.malformed`.
+pub fn inspectFileSchemaPayload(payload: []const u8) FileSchemaInspection {
+    var tk = Tokenizer.init(payload);
+    var token = tk.next() catch return .malformed;
+    if (token != .l_paren) {
+        if (token == .keyword and (tk.next() catch return .malformed) == .eof) {
+            return .{ .single = token.keyword };
+        }
+        return .malformed;
+    }
+    token = tk.next() catch return .malformed;
+    if (token == .r_paren) {
+        if ((tk.next() catch return .malformed) != .eof) return .malformed;
+        return .{ .wrong_count = 0 };
+    }
+    if (token != .string or token.string.len < 2) return .malformed;
+    const first = token.string[1 .. token.string.len - 1];
+    var count: usize = 1;
+    while (true) {
+        token = tk.next() catch return .malformed;
+        switch (token) {
+            .r_paren => break,
+            .comma => {
+                const next_tok = tk.next() catch return .malformed;
+                if (next_tok != .string or next_tok.string.len < 2) return .malformed;
+                count += 1;
+            },
+            else => return .malformed,
+        }
+    }
+    if ((tk.next() catch return .malformed) != .eof) return .malformed;
+    if (count != 1) return .{ .wrong_count = count };
+    return .{ .single = first };
+}
 
 /// Parse a header section starting at `tk` (positioned just inside
 /// `HEADER;`). Advances `tk` past `ENDSEC;` on success.
@@ -65,7 +111,7 @@ pub fn parse(tk: *Tokenizer, header: *Header) Error!void {
             .eof => return Error.UnexpectedEof,
             .keyword => |kw| {
                 if (std.ascii.eqlIgnoreCase(kw, "ENDSEC")) {
-                    _ = try tk.next();
+                    if (try tk.next() != .semicolon) return Error.MalformedToken;
                     return;
                 }
                 const payload = try readBalancedParens(tk);

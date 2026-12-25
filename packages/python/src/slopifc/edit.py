@@ -2462,7 +2462,11 @@ def _schema_number(schema: str) -> int:
     name = str(schema).upper()
     name = _SCHEMA_ALIASES.get(name, name)
     if name not in abi.SCHEMAS:
-        raise IfcEditError("invalid_value", f"unknown schema {schema!r}", status=24)
+        raise IfcEditError(
+            "invalid_value",
+            f"unknown schema {schema!r}; known: IFC2X3, IFC4, IFC4X3_ADD2",
+            status=24,
+        )
     return abi.SCHEMAS[name]
 
 
