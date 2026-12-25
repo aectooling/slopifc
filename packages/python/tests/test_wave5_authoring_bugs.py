@@ -127,16 +127,23 @@ def test_add_swept_solids_translation_invariant_offset_profiles(
 
 
 @pytest.mark.parametrize(
-    ("size", "wall", "at", "milli"),
+    ("size", "wall", "at", "milli", "depth"),
     [
-        (1.0, 2e-6, 0.0, False),
-        (1.0, 2e-6, 0.0, True),
-        (1.0, 2e-6, 150.0, False),
-        (100.0, 2e-6, 0.0, False),
+        (1.0, 2e-6, 0.0, False, 1.0),
+        (1.0, 2e-6, 0.0, True, 1.0),
+        (1.0, 2e-6, 150.0, False, 1.0),
+        (100.0, 2e-6, 0.0, False, 1.0),
+        # Offset thin profile in mm units (150100..151100, 0.025 mm wall) across depths.
+        (1.0, 2.5e-5, 150.1, True, 0.001),
+        (1.0, 2.5e-5, 150.1, True, 1.0),
+        (1.0, 2.5e-5, 150.1, True, 100.0),
+        # Unrebased 150 m offset thin walls below f32 resolution floor.
+        (1.0, 1e-4, 150.0, True, 1.0),
+        (1.0, 1e-3, 150.0, True, 1.0),
     ],
 )
 def test_add_swept_solids_rejects_unrenderable_ultra_thin_walls(
-    size: float, wall: float, at: float, milli: bool
+    size: float, wall: float, at: float, milli: bool, depth: float
 ):
     k = 1000.0 if milli else 1.0
     sq = lambda a, b: [(a * k, a * k), (b * k, a * k), (b * k, b * k), (a * k, b * k)]
@@ -156,7 +163,7 @@ def test_add_swept_solids_rejects_unrenderable_ultra_thin_walls(
                     "placements": [[0.0, 0.0, 0.0]],
                     "kinds": [0],
                     "directions": [[0.0, 0.0, 1.0]],
-                    "depths_or_angles": [k],
+                    "depths_or_angles": [depth * k],
                     "ring_points": [pt for ring in rings for pt in ring],
                     "ring_offsets": [0, 4, 8],
                     "profile_ring_offsets": [0, 2],
@@ -164,27 +171,61 @@ def test_add_swept_solids_rejects_unrenderable_ultra_thin_walls(
             )
 
 
-def test_add_swept_solids_accepts_large_coordinate_offset_1e9():
-    at = 1_000_000_000.0
-    wall = 0.001
-    sq = lambda a, b: [(a, a), (b, a), (b, b), (a, b)]
+@pytest.mark.parametrize(
+    ("at", "wall", "milli", "cto"),
+    [
+        (50.0, 0.004, True, False),
+        (150.0, 0.004, True, False),
+        (150.1, 0.005, True, False),
+        (1_000_000.0, 0.001, False, True),
+        (1_000_000.0, 0.001, True, True),
+        (1_000_000_000.0, 0.001, False, True),
+    ],
+)
+def test_add_swept_solids_offset_and_large_coordinate_round_trip(
+    tmp_path, at: float, wall: float, milli: bool, cto: bool
+):
+    k = 1000.0 if milli else 1.0
+    sq = lambda a, b: [(a * k, a * k), (b * k, a * k), (b * k, b * k), (a * k, b * k)]
     rings = [sq(at, at + 1.0), sq(at + wall, at + 1.0 - wall)]
     with slopifc.create("IFC4") as model:
-        model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"})
-        res = model.add_swept_solids(
+        boot = model.bootstrap(
+            "P",
+            length_prefix="MILLI" if milli else None,
+            spatial={"site": "S", "building": "B", "storey": "G"},
+        ).created_ids.bootstrap
+        solid = model.add_swept_solids(
             {
                 "profile_kinds": [3],
                 "profile_parameters": [[0.0, 0.0, 0.0, 0.0]],
                 "placements": [[0.0, 0.0, 0.0]],
                 "kinds": [0],
                 "directions": [[0.0, 0.0, 1.0]],
-                "depths_or_angles": [1.0],
+                "depths_or_angles": [1.0 * k],
                 "ring_points": [pt for ring in rings for pt in ring],
                 "ring_offsets": [0, 4, 8],
                 "profile_ring_offsets": [0, 2],
             }
+        ).created_ids.row_ids[0]
+        model.add_products(
+            {
+                "type_names": ["IfcPlate"],
+                "containers": [boot.storey],
+                "body_context": boot.body_context,
+                "placements": [[0.0, 0.0, 0.0]],
+                "items": [int(solid)],
+                "item_offsets": [0, 1],
+            }
         )
-        assert len(res.created_ids.row_ids) == 1
+        out_path = tmp_path / f"offset_{at}_{wall}_{milli}.ifc"
+        model.save(out_path)
+
+    with slopifc.open(out_path) as reopened:
+        geom = reopened.prepare_geometry(
+            GeometryOptions(diagnostics="strict", coordinate_to_origin=cto)
+        )
+        assert len(geom.instances) == 1
+        assert len(geom.instance_mesh(0).triangles) == 32
 
 
 def test_detect_room_boundary_rejects_nonadjacent_0_5mm_sliver():

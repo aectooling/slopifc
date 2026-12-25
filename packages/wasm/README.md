@@ -321,11 +321,16 @@ subclasses are read through their internal slots.
   ignored. The builder writes the outline counter-clockwise and voids
   clockwise, each from its least vertex, so equivalent rings intern to one
   profile. Rings must be simple, with at least three vertices and nonzero
-  area; voids lie strictly inside the outline and apart from it and each
-  other, by at least the larger of 0.01 mm (converted to project length
-  units) and 2e-5 times the outline's own bounding-box extent, evaluated in
-  the profile's locally rebased frame (independent of distance from the
-  origin). A
+  area; consecutive vertices are at least `floor` apart, and nonadjacent
+  edges, voids, and the outline are separated by strictly greater than
+  `floor`, where `floor` is the larger of 0.01 mm (converted to project
+  length units) and 2e-5 times `scale` (bounded below by 1e-10 and binary64
+  coordinate rounding), evaluated in the profile's locally rebased frame.
+  Here `scale` is the larger of the outline's bounding-box extent and its
+  largest absolute coordinate when the reader renders directly in binary32,
+  or just the outline's bounding-box extent once coordinates are far enough
+  from the origin (`32 * floatEps(f32) * maxAbs >= extent`) that the reader
+  rebases the sweep in binary64. A
   profile has at most 100,000 points, or 1,414 with voids, and coordinates
   within the binary32 range. Only extrusions take voids. A voided slab:
 

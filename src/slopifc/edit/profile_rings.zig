@@ -6,16 +6,20 @@ const wasm_sort = @import("../wasm_sort.zig");
 
 pub const Point = [2]f64;
 
-/// Rings, their edges and their neighbours must stay at least this far
-/// apart: 0.01 mm (1e-5 m, matching the bootstrap context precision),
-/// converted to project length units, or 2e-5 times the outer ring's own
-/// bounding-box extent, whichever is larger (bounded below by the reader's
-/// 1e-10 cleanLoop epsilon and f64 coordinate rounding).
-/// The 2e-5 extent ratio stays safely above the geometry reader's f32 mesh
-/// resolution floor (`64 * sqrt(2) * floatEps(f32) ~= 1.08e-5`) so accepted
-/// profiles pass strict geometry preparation without `precision_loss`, while
-/// remaining translation-invariant for profiles placed far from the origin
-/// and admitting thin sheet-metal walls, fine chamfer cuts, and sub-mm tiles.
+/// Rings, their edges and their neighbours must stay apart by `floor`:
+/// 0.01 mm (1e-5 m, matching the bootstrap context precision), converted to
+/// project length units, or 2e-5 times `scale`, whichever is larger (bounded
+/// below by the reader's 1e-10 cleanLoop epsilon and f64 coordinate rounding).
+///
+/// Here `scale` is `max(extent, magnitude)` while the geometry reader renders
+/// the profile directly in f32 (staying safely above `worldMeshHasResolution`'s
+/// `64 * sqrt(2) * floatEps(f32) ~= 1.08e-5` floor so accepted profiles do not
+/// fail strict geometry preparation with `precision_loss`), or just the outer
+/// ring's own bounding-box `extent` once coordinates are far enough from the
+/// origin (`32 * floatEps(f32) * magnitude >= extent`) that the reader always
+/// rebases the sweep in f64 before f32 vertex storage. Consecutive vertices
+/// require distance `>= floor`; nonadjacent edges and inter-ring pairs require
+/// distance strictly greater than `floor`.
 pub const min_separation_metres: f64 = 1e-5;
 pub const min_separation_ratio: f64 = 2e-5;
 /// The reader's hole-aware extrusion refuses more points than this.
@@ -63,8 +67,10 @@ pub fn signedArea2(ring: []const Point) f64 {
 }
 
 /// The separation floor for a profile, in project length units.
-/// Computed from the outer ring's own bounding-box extent so valid profiles
-/// placed far from the origin are not rejected by world-coordinate offsets.
+/// Uses `max(extent, magnitude)` while the reader renders directly in f32 so
+/// offset ultra-thin walls cannot bypass f32 resolution checks, and switches
+/// to `extent` once coordinates are far enough from the origin that the reader
+/// unconditionally rebases the sweep in f64 (`localSweep` / `localVoidedSweep`).
 pub fn separation(outer: []const Point, metres_per_unit: f64) f64 {
     if (outer.len == 0) return @max(min_separation_metres / metres_per_unit, 1e-10);
     var low: Point = @splat(std.math.inf(f64));
@@ -78,8 +84,10 @@ pub fn separation(outer: []const Point, metres_per_unit: f64) f64 {
         magnitude = @max(magnitude, @abs(p[0]), @abs(p[1]));
     }
     const extent = @max(high[0] - low[0], high[1] - low[1]);
+    const rebased = extent > 0 and 32 * std.math.floatEps(f32) * magnitude >= extent;
+    const scale = if (rebased) extent else @max(extent, magnitude);
     const coord_round = 16 * std.math.floatEps(f64) * magnitude;
-    return @max(@max(min_separation_metres / metres_per_unit, min_separation_ratio * extent), @max(1e-10, coord_round));
+    return @max(@max(min_separation_metres / metres_per_unit, min_separation_ratio * scale), @max(1e-10, coord_round));
 }
 
 pub const Error = error{
@@ -467,13 +475,19 @@ test "ring validation accepts thin walls, far offsets, and short edges while rej
     };
     try t.expectError(error.SelfIntersectingProfileRing, validate(t.allocator, &.{&touching_nick}, 0.001));
 
-    // 6. Ultra-thin unrenderable walls (0.002 mm on 1 m in m/mm, 1 m @ 150 m, 100 m square)
-    // must be rejected at authoring time rather than failing geometry preparation.
+    // 6. Ultra-thin unrenderable walls (0.002 mm on 1 m in m/mm, 1 m @ 150 m, 100 m square,
+    // and offset thin walls like 0.025 mm / 0.1 mm / 1 mm at 150 m in mm where the reader
+    // renders unrebased in f32) must be rejected at authoring time rather than failing
+    // strict geometry preparation.
     for ([_]struct { size: f64, wall: f64, at: f64, mpu: f64 }{
         .{ .size = 1.0, .wall = 2e-6, .at = 0.0, .mpu = 1.0 },
         .{ .size = 1000.0, .wall = 0.002, .at = 0.0, .mpu = 0.001 },
         .{ .size = 1.0, .wall = 2e-6, .at = 150.0, .mpu = 1.0 },
         .{ .size = 100.0, .wall = 2e-6, .at = 0.0, .mpu = 1.0 },
+        .{ .size = 100.0, .wall = 2e-6, .at = -50.0, .mpu = 1.0 },
+        .{ .size = 1000.0, .wall = 0.025, .at = 150_100.0, .mpu = 0.001 },
+        .{ .size = 1000.0, .wall = 0.1, .at = 150_000.0, .mpu = 0.001 },
+        .{ .size = 1000.0, .wall = 1.0, .at = 150_000.0, .mpu = 0.001 },
     }) |uc| {
         const o_ring = [_]Point{ .{ uc.at, uc.at }, .{ uc.at + uc.size, uc.at }, .{ uc.at + uc.size, uc.at + uc.size }, .{ uc.at, uc.at + uc.size } };
         const i_ring = [_]Point{
@@ -483,6 +497,24 @@ test "ring validation accepts thin walls, far offsets, and short edges while rej
             .{ uc.at + uc.wall, uc.at + uc.size - uc.wall },
         };
         try t.expectError(error.ProfileVoidIntersectsOuter, validate(t.allocator, &.{ &o_ring, &i_ring }, uc.mpu));
+    }
+
+    // 1 x 1 m frames at 150 m in mm units with 4 mm and 5 mm walls remain accepted,
+    // and far-offset profiles in the f64-rebased regime (1e6 m, 1e9 m) remain accepted.
+    for ([_]struct { size: f64, wall: f64, at: f64, mpu: f64 }{
+        .{ .size = 1000.0, .wall = 4.0, .at = 150_000.0, .mpu = 0.001 },
+        .{ .size = 1000.0, .wall = 5.0, .at = 150_100.0, .mpu = 0.001 },
+        .{ .size = 1.0, .wall = 0.001, .at = 1_000_000.0, .mpu = 1.0 },
+        .{ .size = 1000.0, .wall = 1.0, .at = 1_000_000_000.0, .mpu = 0.001 },
+    }) |ac| {
+        const o_ring = [_]Point{ .{ ac.at, ac.at }, .{ ac.at + ac.size, ac.at }, .{ ac.at + ac.size, ac.at + ac.size }, .{ ac.at, ac.at + ac.size } };
+        const i_ring = [_]Point{
+            .{ ac.at + ac.wall, ac.at + ac.wall },
+            .{ ac.at + ac.size - ac.wall, ac.at + ac.wall },
+            .{ ac.at + ac.size - ac.wall, ac.at + ac.size - ac.wall },
+            .{ ac.at + ac.wall, ac.at + ac.size - ac.wall },
+        };
+        try validate(t.allocator, &.{ &o_ring, &i_ring }, ac.mpu);
     }
 
     // 7. Custom min_floor rejects nonadjacent 0.5 mm room-boundary indentations.
