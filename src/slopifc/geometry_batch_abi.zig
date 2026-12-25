@@ -51,7 +51,10 @@ pub const Handle = struct {
 pub export fn slopifc_native_geometry_iterator_create(file: ?*File, options: ?*const abi.Options, limits: ?*const Limits, out: ?*?*Handle) u32 {
     const output = out orelse return fail(error.InvalidOptions);
     output.* = null;
-    output.* = create(file, options, limits) catch |err| return fail(err);
+    output.* = create(file, options, limits) catch |err| {
+        if (err == error.UnsupportedSchema) return abi.failSchema(file);
+        return fail(err);
+    };
     return success();
 }
 

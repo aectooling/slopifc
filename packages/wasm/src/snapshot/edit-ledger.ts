@@ -24,7 +24,18 @@ export function editRecordArguments(raw: string): string[] {
   for (let i = 0; i < raw.length; i++) {
     const char = raw[i]!, next = raw[i + 1]
     if (comment) { if (char === '*' && next === '/') { comment = false; i++ }; continue }
-    if (quote) { if (char === quote) { if (next === quote) i++; else quote = '' }; continue }
+    if (quote) {
+      if (char === quote) {
+        if (quote === "'") {
+          let peek = i + 1
+          while (raw[peek] === '\r' || raw[peek] === '\n') peek++
+          if (raw[peek] === "'") { i = peek; continue }
+          quote = ''
+        } else if (next === quote) i++
+        else quote = ''
+      }
+      continue
+    }
     if (char === '/' && next === '*') { comment = true; i++; continue }
     if (char === "'" || char === '"') { quote = char; continue }
     if (char === '(') { if (depth++ === 0) start = i + 1 }
@@ -35,7 +46,7 @@ export function editRecordArguments(raw: string): string[] {
 }
 const recordType = (raw: string | null) => raw?.replace(/\/\*[\s\S]*?\*\//g, '').match(/=\s*([\w]+)/)?.[1]?.toUpperCase() ?? ''
 function parseRefs(raw: string): number[] {
-  const tokens = /'(?:''|[^'])*'|"[^"]*"|\/\*[\s\S]*?\*\/|#(\d+)/g
+  const tokens = /'(?:'[\r\n]*'|[^'])*'|"[^"]*"|\/\*[\s\S]*?\*\/|#(\d+)/g
   const ids: number[] = []
   let match: RegExpExecArray | null
   // Consume opaque text and references in one pass. On large relationship
@@ -46,19 +57,23 @@ function parseRefs(raw: string): number[] {
 function stepString(raw: string): string {
   let page = 'iso-8859-1'
   const decodeByte = (byte: number) => byte < 160 || page === 'iso-8859-1' ? String.fromCharCode(byte) : new TextDecoder(page).decode(new Uint8Array([byte]))
-  return raw.slice(1, -1).replace(/''|\\X2\\(?:[\dA-Fa-f]{4})*\\X0\\|\\X4\\(?:[\dA-Fa-f]{8})*\\X0\\|\\P[A-I]\\|\\S\\[\s\S]|\\X\\[\dA-Fa-f]{2}|\\\\/g, token => {
+  // ISO 10303-21 §5.2/§5.6: raw CR/LF inside a string literal are ignored before escape decoding.
+  const body = raw.slice(1, -1).replace(/[\r\n]+/g, '')
+  return body.replace(/''|\\[NF]\\|\\X2\\(?:[\dA-Fa-f]{4})*\\X0\\|\\X4\\(?:[\dA-Fa-f]{8})*\\X0\\|\\P[A-I]\\|\\S\\[\s\S]|\\X\\[\dA-Fa-f]{2}|\\\\/g, token => {
     if (token === "''") return "'"
+    if (token === '\\N\\' || token === '\\F\\') return ''
     if (token === '\\\\') return '\\'
     if (token.startsWith('\\P')) { page = `iso-8859-${token.charCodeAt(2) - 64}`; return '' }
     if (token.startsWith('\\S\\')) return decodeByte(token.charCodeAt(3) + 128)
-    if (token.startsWith('\\X\\')) return decodeByte(parseInt(token.slice(3), 16))
+    // ISO 10303-21: \X\xx always decodes as ISO 8859-1 (U+0000..U+00FF), ignoring \PA\..\PI\.
+    if (token.startsWith('\\X\\')) return String.fromCharCode(parseInt(token.slice(3), 16))
     const width = token[2] === '2' ? 4 : 8, hex = token.slice(4, -4), codes: number[] = []
     for (let i = 0; i < hex.length; i += width) codes.push(parseInt(hex.slice(i, i + width), 16))
     return width === 4 ? String.fromCharCode(...codes) : String.fromCodePoint(...codes)
   })
 }
 export function editTokenValue(token: string): EditValue {
-  const raw = token.replace(/'(?:''|[^'])*'|"[^"]*"|\/\*[\s\S]*?\*\//g, value => value.startsWith('/*') ? '' : value).trim()
+  const raw = token.replace(/'(?:'[\r\n]*'|[^'])*'|"[^"]*"|\/\*[\s\S]*?\*\//g, value => value.startsWith('/*') ? '' : value).trim()
   if (raw === '$') return { kind: 'omitted' }
   if (raw === '*') return { kind: 'derived' }
   if (raw.startsWith("'")) return { kind: 'string', value: stepString(raw) }

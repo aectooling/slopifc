@@ -126,3 +126,23 @@ test "merge joins compatible spatial anchors and rewrites only actual donor toke
     defer a.free(replay);
     try std.testing.expectEqualStrings(bytes, replay);
 }
+
+test "merge decodes wrapped GlobalIds and context strings (#163)" {
+    const with_wrapped_ctx = try std.mem.replaceOwned(u8, a, donor, "'Model'", "'Mo\ndel'");
+    defer a.free(with_wrapped_ctx);
+    const with_wrapped_site = try std.mem.replaceOwned(u8, a, with_wrapped_ctx, "'0000000000000000000007'", "'0000000000\r\n000000000007'");
+    defer a.free(with_wrapped_site);
+    const with_wrapped_wall = try std.mem.replaceOwned(u8, a, with_wrapped_site, "'1000000000000000000017'", "'1000000000\\N\\000000000017'");
+    defer a.free(with_wrapped_wall);
+
+    var pair = try Pair.open(target, with_wrapped_wall);
+    defer pair.deinit();
+    const source: merge.Source = .{ .pinned = &pair.right };
+    var plan = try merge.planMerge(a, &pair.left, source, .{}, .{});
+    defer plan.deinit();
+    try eq(null, plan.conflict);
+    const bytes = try output(&pair, &plan, source);
+    defer a.free(bytes);
+    const reopened = try Model.open(a, bytes, 4);
+    defer reopened.deinit();
+}

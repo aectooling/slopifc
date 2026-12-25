@@ -15,6 +15,7 @@ pub const properties = @import("properties.zig");
 pub const profile_rings = @import("profile_rings.zig");
 pub const value = @import("value.zig");
 pub const lazy_value = @import("../parser/lazy_value.zig");
+pub const step_string = @import("../parser/step_string.zig");
 pub const real = @import("real.zig");
 pub const validation = @import("../schema/validation_types.zig");
 pub const Binary = @import("../parser/step_binary.zig").Binary;

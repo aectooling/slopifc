@@ -18,6 +18,7 @@ const reports = @import("native_reports.zig");
 const NativeFile = native_file.NativeFile;
 const IfcFile = @import("parser/ifc_file.zig").IfcFile;
 const parse_error = @import("parser/error.zig");
+const record_store = @import("parser/record_store.zig");
 const fallbackAttrName = @import("schema/attribute_names.zig").attrName;
 const Schema = @import("schema/metadata.zig").Schema;
 
@@ -56,6 +57,17 @@ pub fn geometryOf(file: *NativeFile, best_effort: bool) error{ OutOfMemory, Unre
 
 fn setParserError(err: parse_error.Error) void {
     setLastError("{s}", .{parse_error.describe(err)});
+}
+
+/// Format an `UnsupportedSchema` last-error message naming the file's declared
+/// schema and the known supported schemas.
+pub fn setUnsupportedSchemaError(file: *const NativeFile) void {
+    var buf: [260]u8 = undefined;
+    const shown = record_store.sanitizeSchemaName(&buf, file.store.schema());
+    setLastError("UnsupportedSchema: unknown schema '{s}'; known: {s}", .{
+        shown,
+        record_store.known_schemas_list,
+    });
 }
 
 /// Non-null strings, including empty strings, are owned. Null reports OOM.
@@ -161,8 +173,9 @@ pub export fn slopifc_c_abi_version() u32 {
 
 /// Copies `data`; caller may free immediately.
 pub export fn slopifc_open_bytes(data: [*]const u8, len: usize) ?*NativeFile {
-    return NativeFile.openBytes(abi_allocator, data[0..len]) catch |err| {
-        setParserError(err);
+    var detail: record_store.OpenErrorDetail = .{};
+    return NativeFile.openBytesWithDetail(abi_allocator, data[0..len], &detail) catch |err| {
+        if (detail.slice()) |msg| setLastError("{s}", .{msg}) else setParserError(err);
         return null;
     };
 }
@@ -204,8 +217,9 @@ pub export fn slopifc_open_owned_source(source: ?*?[*]u8, len: usize, out: ?*?*N
         setLastError("null file output", .{});
         return;
     };
-    handle.* = NativeFile.openOwned(abi_allocator, data[0..len]) catch |err| {
-        setParserError(err);
+    var detail: record_store.OpenErrorDetail = .{};
+    handle.* = NativeFile.openOwnedWithDetail(abi_allocator, data[0..len], &detail) catch |err| {
+        if (detail.slice()) |msg| setLastError("{s}", .{msg}) else setParserError(err);
         return;
     };
 }
@@ -401,6 +415,18 @@ pub export fn slopifc_python_file_schema(file: ?*NativeFile, out: ?*?[*:0]u8) vo
     pythonFileSchemaWithAllocator(abi_allocator, file, out);
 }
 
+/// Borrowed from the file (valid while the file stays open); returns the full
+/// UTF-8 schema bytes and byte length without NUL truncation.
+pub export fn slopifc_python_file_schema_bytes(file: ?*const NativeFile, out_len: ?*usize) ?[*]const u8 {
+    const f = file orelse {
+        if (out_len) |len| len.* = 0;
+        return null;
+    };
+    const schema = f.store.schema();
+    if (out_len) |len| len.* = schema.len;
+    return if (schema.len > 0) schema.ptr else null;
+}
+
 /// Borrowed from the file. ctypes copies it before it gives up the GIL.
 pub export fn slopifc_python_entity_type(file: ?*const NativeFile, id: u64) ?[*:0]const u8 {
     const f = file orelse return null;
@@ -482,14 +508,9 @@ pub fn isA(file: *const NativeFile, row: u32, name: []const u8) bool {
 /// its place would silently omit every subtype.
 fn subtypeSchema(f: *const NativeFile) error{UnsupportedSchema}!Schema {
     return f.schema orelse {
-        const name = f.store.schema();
-        // The authored name is unbounded. Shorten it on a UTF-8 boundary so the
-        // message always fits the last-error buffer.
-        var end = @min(name.len, 64);
-        while (end > 0 and end < name.len and name[end] & 0xC0 == 0x80) end -= 1;
-        setLastError("unsupported IFC schema \"{s}{s}\": subtype queries need a supported schema; query exact types instead", .{
-            name[0..end], if (end < name.len) "..." else "",
-        });
+        var buf: [260]u8 = undefined;
+        const shown = record_store.sanitizeSchemaName(&buf, f.store.schema());
+        setLastError("unsupported IFC schema \"{s}\": subtype queries need a supported schema; query exact types instead", .{shown});
         return error.UnsupportedSchema;
     };
 }
@@ -841,6 +862,7 @@ comptime {
     _ = slopifc_last_error;
     _ = slopifc_file_count;
     _ = slopifc_file_schema;
+    _ = slopifc_python_file_schema_bytes;
     _ = slopifc_file_validate_json;
     _ = slopifc_file_georeferencing_json;
     _ = slopifc_file_by_id;
@@ -962,4 +984,14 @@ test "c_abi: an oversized schema name keeps the subtype query message" {
         "unsupported IFC schema \"" ++ repeat("X", 63) ++ "...\": subtype queries need a supported schema; query exact types instead",
         std.mem.span(slopifc_last_error()),
     );
+}
+
+test "c_abi: slopifc_python_file_schema_bytes preserves embedded NUL bytes" {
+    const src = "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4\\X\\00XYZ'));ENDSEC;DATA;#5=IFCWALL('w',$,$,$,$,$,$,$,$);ENDSEC;END-ISO-10303-21;";
+    const f = slopifc_open_bytes(src.ptr, src.len) orelse return error.AbiOpenFailed;
+    defer slopifc_close(f);
+    var len: usize = 0;
+    const ptr = slopifc_python_file_schema_bytes(f, &len) orelse return error.MissingSchema;
+    try std.testing.expectEqual(@as(usize, 8), len);
+    try std.testing.expectEqualStrings("IFC4\x00XYZ", ptr[0..len]);
 }

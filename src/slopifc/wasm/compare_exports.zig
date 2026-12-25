@@ -366,7 +366,7 @@ fn failure(err: anyerror) i32 {
         error.InvalidArgument, error.InvalidCursor, error.UnsupportedVersion, error.MissingEntropy, error.MissingAttribute => .invalid_argument,
         error.UnknownEntity => .range,
         error.CapacityExceeded, error.PinCapacity, error.ResourceLimit => .out_of_memory,
-        error.UnknownEntityType, error.UnknownSchema, error.DuplicateId => .parse,
+        error.UnknownEntityType, error.UnknownSchema, error.DuplicateId, error.NotStep, error.MissingSection, error.MalformedToken, error.UnexpectedEof, error.UnsupportedFeature, error.InvalidEncoding => .parse,
         else => .invalid_state,
     };
     if (err == error.CapacityExceeded or err == error.PinCapacity) registry.refused_capacity += 1;
@@ -416,8 +416,10 @@ pub export fn slopifc_wasm_edit_compare_store_open(ptr: ?[*]u8, len: u32, nonce:
         return failure(error.MissingEntropy);
     }
     const started = clockNs();
-    const store = openStore(region, len, nonce, limit_bytes) catch |err| {
+    var detail: @import("../parser/record_store.zig").OpenErrorDetail = .{};
+    const store = openStore(region, len, nonce, limit_bytes, &detail) catch |err| {
         allocator.free(region);
+        if (detail.slice()) |msg| return fail(.parse, "compare: {s}: {s}", .{ @errorName(err), msg });
         return failure(err);
     };
     store.open_ns = clockNs() -| started;
@@ -427,15 +429,19 @@ pub export fn slopifc_wasm_edit_compare_store_open(ptr: ?[*]u8, len: u32, nonce:
     return ok;
 }
 
-fn openStore(region: []u8, len: u32, nonce: u64, limit: u64) !*Store {
+fn openStore(region: []u8, len: u32, nonce: u64, limit: u64, detail: *@import("../parser/record_store.zig").OpenErrorDetail) !*Store {
     if (registry.next_store == std.math.maxInt(u32)) return error.ResourceLimit;
     try registry.stores.ensureUnusedCapacity(allocator, 1);
     const store = try allocator.create(Store);
     errdefer allocator.destroy(store);
     store.* = .{ .id = 0, .region = region, .len = len, .counter = .{ .child = allocator, .limit = limit }, .identity = identityFrom(nonce) };
     const source = region.ptr[0..len];
-    const name = @import("../parser/record_store.zig").schemaNameFromSource(source) orelse return error.UnknownSchema;
-    const schema = Schema.forName(name) orelse return error.UnknownSchema;
+    const records = @import("../parser/record_store.zig");
+    const name = try records.schemaNameFromSourceWithDetail(source, detail);
+    const schema = Schema.forName(name) orelse {
+        records.formatUnsupportedSchemaDetail(detail, name);
+        return error.UnknownSchema;
+    };
     const lookup = TypeLookup{
         .context = schemaContext(schema),
         .entityIndex = schemaEntityIndex,

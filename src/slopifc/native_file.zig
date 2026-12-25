@@ -78,11 +78,19 @@ pub const NativeFile = struct {
 
     /// Copies `bytes`.
     pub fn openBytes(allocator: std.mem.Allocator, bytes: []const u8) Error!*NativeFile {
-        return openOwned(allocator, try allocator.dupe(u8, bytes));
+        return openBytesWithDetail(allocator, bytes, null);
+    }
+
+    pub fn openBytesWithDetail(allocator: std.mem.Allocator, bytes: []const u8, detail: ?*record_store.OpenErrorDetail) Error!*NativeFile {
+        return openOwnedWithDetail(allocator, try allocator.dupe(u8, bytes), detail);
     }
 
     /// Takes `source`, on failure too.
     pub fn openOwned(allocator: std.mem.Allocator, source: []u8) Error!*NativeFile {
+        return openOwnedWithDetail(allocator, source, null);
+    }
+
+    pub fn openOwnedWithDetail(allocator: std.mem.Allocator, source: []u8, detail: ?*record_store.OpenErrorDetail) Error!*NativeFile {
         const self = allocator.create(NativeFile) catch |err| {
             allocator.free(source);
             return err;
@@ -93,7 +101,7 @@ pub const NativeFile = struct {
             allocator.free(source);
             return error.FileTooBig;
         }
-        var store = RecordStore.initReader(allocator, source) catch |err| return openError(err);
+        var store = RecordStore.initReaderWithDetail(allocator, source, detail) catch |err| return openError(err);
         errdefer store.deinit();
         const schema = Schema.forName(store.schema());
         var names: std.heap.ArenaAllocator = .init(allocator);
@@ -585,18 +593,23 @@ fn markers(block: Block) BlockMask {
     return maskOf(found);
 }
 
-/// The string at `start` if one search shows that it has no escape. Null sends
-/// the caller to the tokenizer.
+/// The string at `start` if one search shows that it has no escape or raw line
+/// break. Null sends the caller to the tokenizer and strict decoder.
 fn plainString(source: []const u8, start: u32) ?[]const u8 {
     if (source[start] != '\'') return null;
     const text = source[start + 1 ..];
     var pos: usize = 0;
     while (pos < text.len) : (pos += block_bytes) {
         const block = blockAt(text[pos..]);
-        const marks: BlockMask = @bitCast((block == @as(Block, @splat('\''))) | (block == @as(Block, @splat('\\'))));
+        const marks: BlockMask = @bitCast(
+            (block == @as(Block, @splat('\''))) |
+                (block == @as(Block, @splat('\\'))) |
+                (block == @as(Block, @splat('\n'))) |
+                (block == @as(Block, @splat('\r'))),
+        );
         if (marks == 0) continue;
         const end = pos + @ctz(marks);
-        if (text[end] != '\'' or end + 1 == text.len or text[end + 1] == '\'') return null;
+        if (text[end] != '\'' or end + 1 == text.len or step_tokenizer.doubledQuoteEnd(text, end) != null) return null;
         return text[0..end];
     }
     return null;
@@ -826,6 +839,7 @@ test "open still refuses what the index cannot hold" {
         start ++ "#1=IFCWALL('\\X2\\00');" ++ end,
         start ++ "#1=IFCWALL(\"5F\");" ++ end,
         start ++ "#1=IFCWALL($);",
+        start ++ "#1=IFCWALL($);" ++ end ++ "\n#9=IFCWALL('c');",
         "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;" ++ end,
         "",
     }) |source| {
@@ -837,9 +851,9 @@ test "open still refuses what the index cannot hold" {
     }
 }
 
-test "open keeps names, order and what follows the end marker as authored" {
+test "open keeps names, order, and ignores trailing comments and zero bytes after end marker" {
     const file = try openTest("ISO-10303-21;HEADER;FILE_SCHEMA(('Ifc4x2'));ENDSEC;DATA;\n" ++
-        "/* first */ #20 = IfcWall ( 'a' ) ; #3=IFCWALL('b');#18446744073709551615=ifcSlab();ENDSEC;END-ISO-10303-21;\n#9=IFCWALL('c');");
+        "/* first */ #20 = IfcWall ( 'a' ) ; #3=IFCWALL('b');#18446744073709551615=ifcSlab();ENDSEC;END-ISO-10303-21;\n/* trailing */\x00\x00");
     defer file.close();
     try testing.expectEqualStrings("Ifc4x2", file.store.schema());
     try testing.expectEqual(null, file.schema);
@@ -849,7 +863,6 @@ test "open keeps names, order and what follows the end marker as authored" {
         try testing.expectEqualStrings(name, file.typeName(@intCast(row)));
         try testing.expectEqual(null, file.schemaType(@intCast(row)));
     }
-    try testing.expectEqual(null, file.rowById(9));
     try testing.expectEqualSlices(u32, &.{ 0, 1 }, file.rowsOfType(file.typeByName("IFCWALL").?));
     try testing.expectEqual(@as(u32, 0), try file.attributeCount(2));
     // Without schema tables no attribute is known to be a GlobalId.

@@ -10,6 +10,7 @@ comptime {
 }
 const LazyFile = @import("../parser/lazy_file.zig").LazyFile;
 const TypeLookup = @import("../parser/lazy_file.zig").TypeLookup;
+const record_store = @import("../parser/record_store.zig");
 const parser = @import("../parser/parser.zig");
 const schema_metadata = @import("../schema/metadata.zig");
 const Schema = schema_metadata.Schema;
@@ -32,7 +33,6 @@ const noteWasmPages = @import("memory.zig").noteWasmPages;
 const offsetOf = @import("memory.zig").offsetOf;
 const ok = @import("types.zig").ok;
 const outOfMemory = @import("memory.zig").outOfMemory;
-const peekSchemaName = @import("model.zig").peekSchemaName;
 const requireReadModel = @import("model.zig").requireReadModel;
 const requireRawModel = @import("model.zig").requireRawModel;
 const resolve = @import("model.zig").resolve;
@@ -159,10 +159,12 @@ pub export fn slopifc_wasm_open(ptr: ?[*]u8, len: u32, out_handle: *align(1) u32
 
     // Peek the schema name without consuming the buffer, then index with
     // generated type IDs in one pass.
-    const schema_name = peekSchemaName(source) orelse {
+    var detail: record_store.OpenErrorDetail = .{};
+    const schema_name = record_store.schemaNameFromSourceWithDetail(source, &detail) catch |err| {
         abi_allocator.free(source);
         abi_allocator.destroy(model);
-        return fail(.parse, "could not index the IFC source: UnknownSchema", .{});
+        if (detail.slice()) |msg| return fail(.parse, "{s}", .{msg});
+        return fail(.parse, "could not index the IFC source: {s}", .{@errorName(err)});
     };
     const schema = Schema.forName(schema_name);
     // The extension index already handles exact type selection, local IDs
