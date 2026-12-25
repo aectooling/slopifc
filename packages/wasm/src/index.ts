@@ -172,7 +172,7 @@ export type { IfcViewStamp, IfcReadViewInfo, IfcReadViewStats, IfcReadViewMode, 
 // M6 A1b live validation and diagnostic-delta preflight over revision pins.
 export type { IfcLiveValidationOptions, IfcPreflightOptions, IfcPreflightResult, IfcValidationReportV2, IfcValidationDiagnosticV2, IfcValidationDelta, IfcValidationDeltaRow, IfcValidationDeltaSide, IfcValidationDeltaStatus, IfcValidationDeltaReason, IfcValidationKind, IfcValidationPass, IfcValidationStopReason, IfcValidationStamp } from './core/validation.js'
 export { IfcTransformError } from './core/transform.js'
-export type { IfcTransformMethods, IfcTransformRequest, IfcTransformPolicy, IfcTransformConflict, IfcTransformExpansion, IfcTransformMapping, IfcTransformGuidChange, IfcTransformPlan, IfcTransformPlanOptions, IfcTransformWriteOptions, IfcTransformSink, IfcTransformResult } from './core/transform.js'
+export type { IfcTransformMethods, IfcTransformRequest, IfcTransformPolicy, IfcTransformConflict, IfcTransformExpansion, IfcTransformOmission, IfcTransformMapping, IfcTransformGuidChange, IfcTransformPlan, IfcTransformPlanOptions, IfcTransformWriteOptions, IfcTransformSink, IfcTransformResult } from './core/transform.js'
 
 export type { IfcRoomSnapshot } from './snapshot/grid-axes.js'
 
