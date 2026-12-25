@@ -527,6 +527,81 @@ it('nests cross-instance stitched holes, keeps overlapping wall SVG fills solid,
     expect(tinyVoidCrop.elements).toHaveLength(0)
   }
 
+  // 1b3. Variant A: 4m, 1m, and 0.5m in one closed mesh + stitched 2m ring (both orders).
+  //      Variant B: 4m and 0.5m in one closed mesh + separate closed 1m island + stitched 2m ring (both orders).
+  const ringOf = (lo: number, hi: number): readonly (readonly [PlanPoint, PlanPoint])[] => [
+    [[lo, lo], [hi, lo]], [[hi, lo], [hi, hi]], [[hi, hi], [lo, hi]], [[lo, hi], [lo, lo]],
+  ]
+  const closed4And1And05 = verticalRibbonMesh([...ringOf(0, 4), ...ringOf(1.5, 2.5), ...ringOf(1.75, 2.25)])
+  const closed1Island = verticalRibbonMesh(ringOf(1.5, 2.5))
+  for (const order of [
+    [closed4And1And05, holeHalfA, holeHalfB],
+    [holeHalfB, holeHalfA, closed4And1And05],
+    [outerWithTinyHole, closed1Island, holeHalfA, holeHalfB],
+    [holeHalfB, holeHalfA, closed1Island, outerWithTinyHole],
+  ]) {
+    const data = makeWallRenderData(order)
+    const plan = slicePlanCut({ renderData: data, typeNames: wallTypeNames, absoluteElevationMetres: 1.0 })
+    expect(plan.elements).toHaveLength(1)
+    expect(plan.elements[0]!.segments).toHaveLength(0)
+    expect(plan.elements[0]!.polygons.map(p => [signedArea(p.outer), ...p.holes.map(signedArea)])).toEqual([
+      [16, -4],
+      [1, -0.25],
+    ])
+    const voidCropMixed = slicePlanCut({
+      renderData: data,
+      typeNames: wallTypeNames,
+      absoluteElevationMetres: 1.0,
+      cropEngineeringXY: [1.85, 1.85, 2.15, 2.15],
+    })
+    expect(voidCropMixed.elements).toHaveLength(0)
+  }
+
+  // 1b4. 5-level concentric (8m, 4m, 2m, 1m, 0.5m): closed [8m, 2m, 0.5m] + stitched [4m, 1m].
+  const closed8And2And05 = verticalRibbonMesh([...ringOf(-2, 6), ...ringOf(1, 3), ...ringOf(1.75, 2.25)])
+  const ring4HalfA = verticalRibbonMesh([[[0, 0], [4, 0]], [[4, 0], [4, 4]]])
+  const ring4HalfB = verticalRibbonMesh([[[4, 4], [0, 4]], [[0, 4], [0, 0]]])
+  const fiveLevelPlan = slicePlanCut({
+    renderData: makeWallRenderData([closed8And2And05, ring4HalfA, ring4HalfB, islandHalfA, islandHalfB]),
+    typeNames: wallTypeNames,
+    absoluteElevationMetres: 1.0,
+  })
+  expect(fiveLevelPlan.elements).toHaveLength(1)
+  expect(fiveLevelPlan.elements[0]!.polygons.map(p => [signedArea(p.outer), ...p.holes.map(signedArea)])).toEqual([
+    [64, -16],
+    [4, -1],
+    [0.25],
+  ])
+
+  // 1b5. Variant E: overlapping solids where BoxA has an existing hole inside the overlap
+  //      and BoxB has a separate stitched cutout; BoxA's existing hole must NOT carve BoxB.
+  const boxAWithOverlapHole = verticalRibbonMesh([...ringOf(0, 4), ...ringOf(2, 2.5)])
+  const boxBPlain = verticalRibbonMesh([[[1, 0], [5, 0]], [[5, 0], [5, 4]], [[5, 4], [1, 4]], [[1, 4], [1, 0]]])
+  const cutB1Only = verticalRibbonMesh([[[4.25, 1.75], [4.75, 1.75]], [[4.75, 1.75], [4.75, 2.25]]])
+  const cutB2Only = verticalRibbonMesh([[[4.75, 2.25], [4.25, 2.25]], [[4.25, 2.25], [4.25, 1.75]]])
+  for (const order of [
+    [boxAWithOverlapHole, boxBPlain, cutB1Only, cutB2Only],
+    [boxBPlain, boxAWithOverlapHole, cutB2Only, cutB1Only],
+  ]) {
+    const data = makeWallRenderData(order)
+    const plan = slicePlanCut({ renderData: data, typeNames: wallTypeNames, absoluteElevationMetres: 1.0 })
+    expect(plan.elements).toHaveLength(1)
+    expect(plan.elements[0]!.polygons).toHaveLength(2)
+    expect(plan.elements[0]!.polygons.map(p => [signedArea(p.outer), ...p.holes.map(signedArea)])).toEqual([
+      [16, -0.25],
+      [16, -0.25],
+    ])
+    // Cropping inside BoxA's existing hole (which lies inside solid BoxB) still yields BoxB's 1 solid polygon.
+    const holeCrop = slicePlanCut({
+      renderData: data,
+      typeNames: wallTypeNames,
+      absoluteElevationMetres: 1.0,
+      cropEngineeringXY: [2.1, 2.1, 2.4, 2.4],
+    })
+    expect(holeCrop.elements).toHaveLength(1)
+    expect(holeCrop.elements[0]!.polygons).toHaveLength(1)
+  }
+
   // 1c. Two overlapping 4x4 watertight boxes offset by 1 m, each with its own stitched 0.5x0.5 cutout,
   //     must never nest one box into the other (in either instance order).
   const boxA = verticalRibbonMesh([[[0, 0], [4, 0]], [[4, 0], [4, 4]], [[4, 4], [0, 4]], [[0, 4], [0, 0]]])
