@@ -485,9 +485,12 @@ const FullRows = struct {
     patched: ?*const roles.LiveMap(u32, u32) = null,
     /// Window mode: the window row of base slot 0 (`Window.leading_row`).
     leading_row: u32 = 0,
+    /// Full geometry projections skip non-geometric types, matching `loadFromRecordStore`.
+    skip_omitted: bool = false,
 
     pub fn next(self: *FullRows) !?parser_file.LiveRow {
         const store = self.borrow.snapshot.reader.file;
+        const schema = self.borrow.schema();
         // Untouched base rows read straight from the base store (or its
         // identity-numbered block in the window).
         if (self.rows.slot < self.rows.base_rows and Topology.unedited(self.borrow, self.rows.slot)) {
@@ -497,12 +500,13 @@ const FullRows = struct {
             if (self.rows.scanned & 65535 == 0) try self.borrow.check();
             const type_id = store.type_ids[slot];
             const backed = isBacked(self.source_backed, type_id);
+            const skipped = backed or (self.skip_omitted and omitFromFull(schema, type_id, store.recordAt(slot).?));
             return .{
                 .id = store.express_ids.at(slot),
                 .type_id = type_id,
-                .type_name = self.borrow.schema().entityName(type_id),
-                .source_backed = backed,
-                .record = if (backed) "" else store.recordAt(slot).?,
+                .type_name = schema.entityName(type_id),
+                .source_backed = skipped,
+                .record = if (skipped) "" else store.recordAt(slot).?,
                 .base_row = self.leading_row + slot,
             };
         }
@@ -511,9 +515,21 @@ const FullRows = struct {
         if (live.source_backed and live.base_row == null) if (self.patched) |map| {
             live.base_row = map.get(row.slot);
         };
+        if (!live.source_backed and self.skip_omitted and omitFromFull(schema, row.type_id, live.record)) {
+            live.source_backed = true;
+            live.record = "";
+        }
         return live;
     }
 };
+
+fn omitFromFull(schema: cold_host.schema_metadata.Schema, type_id: u16, record: []const u8) bool {
+    return switch (parser_file.geometryRowKindById(schema, type_id)) {
+        .omitted => true,
+        .structural_activity => parser_file.hasOmittedRepresentation(record),
+        .semantic, .source_backed => false,
+    };
+}
 
 fn liveRow(borrow: *const pin.Borrow, source_backed: []const bool, row: pin.Row) parser_file.LiveRow {
     const backed = isBacked(source_backed, row.type_id);
@@ -567,7 +583,21 @@ fn semanticCount(a: std.mem.Allocator, borrow: *const pin.Borrow) !usize {
     borrow.snapshot.reader.fillTypeCounts(counts);
     var total: usize = 0;
     for (counts, 0..) |n, t| {
-        if (n == 0 or t >= schema.entityCount() or parser_file.isSourceBackedTopologyName(schema.entityName(@intCast(t)))) continue;
+        if (n == 0 or t >= schema.entityCount() or parser_file.geometryRowKindById(schema, @intCast(t)) != .semantic) continue;
+        total += @intCast(n);
+    }
+    return total;
+}
+
+/// Live source-backed topology count for sizing sparse ID tables.
+fn topologyCount(a: std.mem.Allocator, borrow: *const pin.Borrow) !usize {
+    const schema = borrow.schema();
+    const counts = try a.alloc(u64, borrow.snapshot.reader.type_instance_counts.len);
+    defer a.free(counts);
+    borrow.snapshot.reader.fillTypeCounts(counts);
+    var total: usize = 0;
+    for (counts, 0..) |n, t| {
+        if (n == 0 or t >= schema.entityCount() or !parser_file.isSourceBackedTopologyName(schema.entityName(@intCast(t)))) continue;
         total += @intCast(n);
     }
     return total;
@@ -602,6 +632,7 @@ pub fn projectFull(a: std.mem.Allocator, file: *IfcFile, borrow: *const pin.Borr
     var setup = try FullSetup.init(a, borrow, mode, window);
     defer setup.deinit(a);
     var rows = setup.rows(borrow);
+    rows.skip_omitted = true;
     const semantic = try semanticCount(a, borrow);
     try file.loadFromLiveRows(setup.store, borrow.schemaName(), &rows, .{
         .max_id = maxLiveId(borrow),
@@ -697,7 +728,7 @@ const TableRows = struct {
 pub fn projectRowTable(a: std.mem.Allocator, file: *IfcFile, borrow: *const pin.Borrow, mode: TopologyMode, window: *?Window, topology_only: bool) !void {
     var setup = try FullSetup.init(a, borrow, mode, window);
     defer setup.deinit(a);
-    const semantic = try semanticCount(a, borrow);
+    const topology = try topologyCount(a, borrow);
     const max_id = maxLiveId(borrow);
     const count: usize = borrow.count();
     // The same density decision `loadFromLiveRows` takes for these bounds.
@@ -705,7 +736,7 @@ pub fn projectRowTable(a: std.mem.Allocator, file: *IfcFile, borrow: *const pin.
     const dense = max_id < std.math.maxInt(usize) and @as(usize, @intCast(max_id)) <= limit;
     if (!dense) {
         var rows: TableRows = .{ .full = setup.rows(borrow), .dense = false, .topology_only = topology_only };
-        return file.loadFromLiveRows(setup.store, borrow.schemaName(), &rows, .{ .max_id = max_id, .rows = count, .semantic_hint = 0, .topology_hint = count -| semantic, .dense_rows = true, .type_capacity = setup.table.len });
+        return file.loadFromLiveRows(setup.store, borrow.schemaName(), &rows, .{ .max_id = max_id, .rows = count, .semantic_hint = 0, .topology_hint = topology, .dense_rows = true, .type_capacity = setup.table.len });
     }
     // Dense: the touched and appended rows through the projection loader,
     // then the unedited base rows straight from the store's columns (the
@@ -716,7 +747,7 @@ pub fn projectRowTable(a: std.mem.Allocator, file: *IfcFile, borrow: *const pin.
     };
     changed.appended = borrow.rows();
     changed.appended.slot = changed.appended.base_rows;
-    try file.loadFromLiveRows(setup.store, borrow.schemaName(), &changed, .{ .max_id = max_id, .rows = count, .semantic_hint = 0, .topology_hint = count -| semantic, .dense_rows = true, .type_capacity = setup.table.len });
+    try file.loadFromLiveRows(setup.store, borrow.schemaName(), &changed, .{ .max_id = max_id, .rows = count, .semantic_hint = 0, .topology_hint = topology, .dense_rows = true, .type_capacity = setup.table.len });
     std.debug.assert(file.record_rows.len == @as(usize, @intCast(max_id)) + 1);
     const store = borrow.snapshot.reader.file;
     const base_rows = changed.appended.base_rows;

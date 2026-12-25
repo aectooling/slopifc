@@ -118,6 +118,144 @@ pub fn isSourceBackedTopologyName(type_name: []const u8) bool {
     return isSourceBackedTopology(type_name);
 }
 
+/// How geometry projections (`loadFromRecordStore` and full live projections)
+/// handle an IFC entity type.
+pub const GeometryRowKind = enum(u8) {
+    /// Decoded into `IfcFile`'s semantic SoA columns and argument arena.
+    semantic = 0,
+    /// Dense mesh/point topology: stays in `RecordStore`, read via `EntityCursor`.
+    source_backed = 1,
+    /// Non-geometric entity (properties, quantities, structural loads, tasks,
+    /// documents, unrelated relationships, etc.): stays unread in `RecordStore`,
+    /// validated for `Damage`, never decoded into `IfcFile` columns or arena.
+    omitted = 2,
+    /// `IfcStructuralActivity` (structural actions/reactions): omitted when
+    /// `Representation` (attribute 6) is `$`, decoded when present.
+    structural_activity = 3,
+};
+
+const geometry_projection_roots = [_][]const u8{
+    // Products (elements, spatial structures, openings, grids, annotations, alignments)
+    "IFCPRODUCT",
+    // Project & context
+    "IFCCONTEXT",
+    "IFCPROJECT",
+    // Type products (material inheritance via IfcRelDefinesByType, clash ProvisionForVoid)
+    "IFCTYPEPRODUCT",
+    // Geometry, placements, representations & profiles
+    "IFCREPRESENTATIONITEM",
+    "IFCREPRESENTATION",
+    "IFCPRODUCTREPRESENTATION",
+    "IFCREPRESENTATIONCONTEXT",
+    "IFCOBJECTPLACEMENT",
+    "IFCPROFILEDEF",
+    "IFCREPRESENTATIONMAP",
+    "IFCSHAPEASPECT",
+    "IFCGRIDAXIS",
+    "IFCVIRTUALGRIDINTERSECTION",
+    "IFCALIGNMENTPARAMETERSEGMENT",
+    // Units
+    "IFCNAMEDUNIT",
+    "IFCDERIVEDUNIT",
+    "IFCDERIVEDUNITELEMENT",
+    "IFCMEASUREWITHUNIT",
+    "IFCUNITASSIGNMENT",
+    "IFCDIMENSIONALEXPONENTS",
+    "IFCMONETARYUNIT",
+    // Georeferencing
+    "IFCCOORDINATEOPERATION",
+    "IFCCOORDINATEREFERENCESYSTEM",
+    // Presentation, colours, styles & materials
+    "IFCPRESENTATIONITEM",
+    "IFCPRESENTATIONLAYERASSIGNMENT",
+    "IFCINDEXEDCOLOURMAP",
+    "IFCCOLOURRGBLIST",
+    "IFCCOLOURSPECIFICATION",
+    "IFCSURFACESTYLESHADING",
+    "IFCPREDEFINEDCOLOUR",
+    "IFCPRESENTATIONSTYLE",
+    "IFCPRESENTATIONSTYLEASSIGNMENT",
+    "IFCMATERIALDEFINITION",
+    "IFCMATERIALUSAGEDEFINITION",
+    "IFCMATERIAL",
+    "IFCMATERIALLIST",
+    "IFCMATERIALLAYER",
+    "IFCMATERIALLAYERSET",
+    "IFCMATERIALLAYERSETUSAGE",
+    // Relationships followed by geometry, openings, colours, skip tally & clash metadata
+    "IFCRELVOIDSELEMENT",
+    "IFCRELPROJECTSELEMENT",
+    "IFCRELFILLSELEMENT",
+    "IFCRELASSOCIATESMATERIAL",
+    "IFCRELAGGREGATES",
+    "IFCRELNESTS",
+    "IFCRELCONTAINEDINSPATIALSTRUCTURE",
+    "IFCRELDEFINESBYTYPE",
+    "IFCRELCONNECTSELEMENTS",
+    "IFCRELCONNECTSPATHELEMENTS",
+    "IFCRELPOSITIONS",
+};
+
+fn geometryKindTable(comptime schema: Schema) [schema.entityCount()]GeometryRowKind {
+    @setEvalBranchQuota(500_000);
+    var included: [schema.entityCount()]bool = @splat(false);
+    for (geometry_projection_roots) |root_name| {
+        if (schema.entityIndex(root_name)) |root| included[root] = true;
+    }
+    const structural_activity = schema.entityIndex("IFCSTRUCTURALACTIVITY");
+    var table: [schema.entityCount()]GeometryRowKind = undefined;
+    for (&table, 0..) |*slot, t| {
+        const idx: u16 = @intCast(t);
+        if (isSourceBackedTopology(schema.entityName(idx))) {
+            slot.* = .source_backed;
+            continue;
+        }
+        var is_structural_activity = false;
+        var is_included = false;
+        var current: ?u16 = idx;
+        while (current) |c| : (current = schema.supertypeIndex(c)) {
+            if (structural_activity) |sa| if (c == sa) {
+                is_structural_activity = true;
+            };
+            if (included[c]) is_included = true;
+        }
+        slot.* = if (is_structural_activity)
+            .structural_activity
+        else if (is_included)
+            .semantic
+        else
+            .omitted;
+    }
+    return table;
+}
+
+pub fn geometryRowKindById(schema: Schema, type_id: u16) GeometryRowKind {
+    const table: []const GeometryRowKind = switch (schema) {
+        inline else => |s| &comptime geometryKindTable(s),
+    };
+    return if (type_id < table.len) table[type_id] else .semantic;
+}
+
+pub fn geometryRowKind(schema: ?Schema, type_name: []const u8) GeometryRowKind {
+    if (type_name.len == 0 or isSourceBackedTopology(type_name)) return .source_backed;
+    const s = schema orelse return .semantic;
+    const idx = s.entityIndex(type_name) orelse return .semantic;
+    return geometryRowKindById(s, idx);
+}
+
+/// True when an `IfcProduct` record has an omitted `Representation` (attribute 6 is `$` or absent).
+pub fn hasOmittedRepresentation(record: []const u8) bool {
+    var it = record_store_mod.AttrIterator.init(record);
+    var i: usize = 0;
+    while (it.next()) |raw| : (i += 1) {
+        if (i == 6) {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            return std.mem.eql(u8, trimmed, "$");
+        }
+    }
+    return true;
+}
+
 pub const IfcFile = struct {
     allocator: std.mem.Allocator,
     /// Original allocation when `source` is a suffix view (UTF-8 BOM strip).
@@ -250,13 +388,30 @@ pub const IfcFile = struct {
     pub fn byId(self: *const IfcFile, id: u64) ?EntityInstance {
         if (self.rowById(id)) |v| return self.instanceAt(v);
         const cursor = self.cursorById(id) orelse return null;
-        if (!isSourceBackedTopology(cursor.typeName())) return null;
+        if (!isSourceBackedTopology(cursor.typeName())) return self.omittedInstance(id, cursor);
         return .{
             .id = id,
             .type_name = cursor.typeName(),
             .args = &.{},
             .source = cursor.record(),
         };
+    }
+
+    noinline fn omittedInstance(self: *const IfcFile, id: u64, cursor: EntityCursor) ?EntityInstance {
+        @branchHint(.cold);
+        const type_name = cursor.typeName();
+        if (type_name.len == 0) return null;
+        const schema = Schema.forName(self.header.schemaName() orelse "") orelse return null;
+        const kind = geometryRowKind(schema, type_name);
+        if (kind == .omitted or (kind == .structural_activity and hasOmittedRepresentation(cursor.record()))) {
+            return .{
+                .id = id,
+                .type_name = type_name,
+                .args = &.{},
+                .source = cursor.record(),
+            };
+        }
+        return null;
     }
 
     /// Resolve a positional entity reference without materializing typed args.
@@ -664,8 +819,9 @@ pub const IfcFile = struct {
         const count = store.count();
         if (count > std.math.maxInt(u32)) return Error.ResourceLimit;
         const max_id = store.maxExpressId();
+        const schema_meta = Schema.forName(schema);
         const TypeProjection = struct {
-            source_backed: bool = false,
+            kind: GeometryRowKind = .semantic,
             geometry_id: ?u16 = null,
         };
         const projected_types = try self.allocator.alloc(TypeProjection, store.typeIdCapacity());
@@ -680,10 +836,10 @@ pub const IfcFile = struct {
             const type_name = store.typeNameAt(type_index) orelse return Error.MalformedToken;
             // A complex instance has no type name and no argument list to
             // project. Its row resolves, and no reader asks for its values.
-            const source_backed = type_name.len == 0 or isSourceBackedTopology(type_name);
-            projected_types[type_id].source_backed = source_backed;
+            const kind = geometryRowKind(schema_meta, type_name);
+            projected_types[type_id].kind = kind;
             if (type_name.len == 0) complex_type = type_id;
-            if (!source_backed) {
+            if (kind == .semantic) {
                 semantic_count = std.math.add(
                     usize,
                     semantic_count,
@@ -693,19 +849,23 @@ pub const IfcFile = struct {
         }
 
         // Dense IDs are the common IFC encoding and give topology traversal an
-        // O(1), 4-byte lookup. Sparse files retain entries only for source-
-        // backed topology; semantic records already live in `by_id`.
+        // O(1), 4-byte lookup. Sparse files retain entries only for skipped
+        // records; semantic records already live in `by_id`.
         const dense_limit = std.math.mul(usize, count, 2) catch std.math.maxInt(usize);
         const dense_ids = max_id < std.math.maxInt(usize) and @as(usize, @intCast(max_id)) <= dense_limit;
         if (dense_ids) {
             self.record_rows = try self.allocator.alloc(u32, @as(usize, @intCast(max_id)) + 1);
             @memset(self.record_rows, std.math.maxInt(u32));
         } else {
-            const source_backed_count = count - semantic_count;
-            try self.record_rows_sparse.ensureTotalCapacity(self.allocator, try capacity32(source_backed_count));
+            const skipped_count = count - semantic_count;
+            try self.record_rows_sparse.ensureTotalCapacity(self.allocator, try capacity32(skipped_count));
         }
 
-        const dense_semantic_ids = dense_ids;
+        // Only allocate a dense semantic ID table when semantic rows cover a
+        // reasonable fraction of the ID space; otherwise a model with one wall
+        // and millions of omitted properties would waste 4 bytes per omitted ID.
+        const dense_semantic_limit = std.math.mul(usize, semantic_count, 3) catch std.math.maxInt(usize);
+        const dense_semantic_ids = dense_ids and semantic_count != 0 and @as(usize, @intCast(max_id)) <= dense_semantic_limit;
         if (semantic_count != 0) {
             if (dense_semantic_ids) {
                 self.id_rows = try self.allocator.alloc(u32, @as(usize, @intCast(max_id)) + 1);
@@ -725,6 +885,8 @@ pub const IfcFile = struct {
         var type_rows = TypeRowCache.init(self);
         var unreadable: std.ArrayListUnmanaged(record_store_mod.Unreadable) = .empty;
         defer unreadable.deinit(self.allocator);
+        var check_arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer check_arena.deinit();
         const ProjectState = struct {
             file: *IfcFile,
             store: *const RecordStore,
@@ -734,6 +896,7 @@ pub const IfcFile = struct {
             dense_semantic_ids: bool,
             type_rows: *TypeRowCache,
             unreadable: *std.ArrayListUnmanaged(record_store_mod.Unreadable),
+            check_arena: *std.heap.ArenaAllocator,
 
             // Chunk into bounded noinline activations so V8 tiers this projection
             // loop up from Liftoff to TurboFan within a single prepare().
@@ -744,7 +907,12 @@ pub const IfcFile = struct {
                     const record_type_id = s.store.typeIdAt(row) orelse return Error.MalformedToken;
                     if (record_type_id >= s.projected_types.len) return Error.MalformedToken;
                     const projection = &s.projected_types[record_type_id];
-                    const source_backed = projection.source_backed;
+                    const record = s.store.recordAt(row) orelse return Error.MalformedToken;
+                    const skip_decode = switch (projection.kind) {
+                        .semantic => false,
+                        .source_backed, .omitted => true,
+                        .structural_activity => hasOmittedRepresentation(record),
+                    };
 
                     if (s.dense_ids) {
                         if (s.file.record_rows[@intCast(id)] != std.math.maxInt(u32)) return Error.DuplicateId;
@@ -753,13 +921,12 @@ pub const IfcFile = struct {
                         if (s.file.by_id.contains(id) or s.file.record_rows_sparse.contains(id)) {
                             return Error.DuplicateId;
                         }
-                        if (source_backed) {
+                        if (skip_decode) {
                             try s.file.record_rows_sparse.put(s.file.allocator, id, @intCast(row));
                         }
                     }
-                    const record = s.store.recordAt(row) orelse return Error.MalformedToken;
-                    if (source_backed) {
-                        if (record_type_id != s.complex_type) checkRecord(s.file.allocator, record) catch |err| try s.note(row, err);
+                    if (skip_decode) {
+                        if (record_type_id != s.complex_type) s.checkSkipped(record) catch |err| try s.note(row, err);
                         continue;
                     }
 
@@ -795,6 +962,22 @@ pub const IfcFile = struct {
                 }
             }
 
+            fn checkSkipped(s: *@This(), record: []const u8) Error!void {
+                const args_open = findArgsOpen(record) orelse return Error.MalformedToken;
+                if (isPlainArguments(record[args_open..])) return;
+                return s.checkSlow(record[args_open..]);
+            }
+
+            noinline fn checkSlow(s: *@This(), text: []const u8) Error!void {
+                @branchHint(.cold);
+                defer _ = s.check_arena.reset(.{ .retain_with_limit = 64 * 1024 });
+                var args: std.ArrayListUnmanaged(Argument) = .empty;
+                var nested: std.ArrayListUnmanaged(Argument) = .empty;
+                var tk = Tokenizer.init(text);
+                _ = try entity.parseArgsInto(&tk, s.check_arena.allocator(), &args, &nested);
+                if (try tk.next() != .semicolon) return Error.MalformedToken;
+            }
+
             fn note(s: *@This(), row: usize, reason: Error) Error!void {
                 @branchHint(.cold);
                 if (reason == error.OutOfMemory) return reason;
@@ -810,6 +993,7 @@ pub const IfcFile = struct {
             .dense_semantic_ids = dense_semantic_ids,
             .type_rows = &type_rows,
             .unreadable = &unreadable,
+            .check_arena = &check_arena,
         };
         var row: usize = 0;
         while (row < count) {
@@ -1744,6 +1928,17 @@ fn isPlainArguments(text: []const u8) bool {
                 if (text[i] != '\'') return false;
                 i += 1;
             },
+            'A'...'Z' => {
+                // Simple typed wrappers such as IFCLABEL('x') or IFCREAL(1.5).
+                const start = i;
+                while (i < text.len and ((text[i] >= 'A' and text[i] <= 'Z') or (text[i] >= '0' and text[i] <= '9') or text[i] == '_')) i += 1;
+                if (i >= text.len or text[i] != '(') return false;
+                if (Tokenizer_.isExchangeMarker(text[start..i])) return false;
+                depth += 1;
+                if (depth > 8) return false;
+                i += 1;
+                continue;
+            },
             else => return false,
         }
         while (true) : (i += 1) {
@@ -1961,7 +2156,7 @@ test "a point with more than three coordinates is its first three, parsed or in 
 }
 
 test "the quick check accepts nothing that the parser refuses" {
-    const pieces = [_][]const u8{ "(", ")", ",", "1", "-", "+", ".", "2.5", "E", "e", "#", "7", "$", "*", ".T.", ".x.", " ", "\n", ";", "'a'", "'b;,'", "''", "\\", "/**/", "1.E400", "123456789012345678", "0" };
+    const pieces = [_][]const u8{ "(", ")", ",", "1", "-", "+", ".", "2.5", "E", "e", "#", "7", "$", "*", ".T.", ".x.", " ", "\n", ";", "'a'", "'b;,'", "''", "\\", "/**/", "1.E400", "123456789012345678", "0", "IFCLABEL(", "ENDSEC(" };
     var random: std.Random.DefaultPrng = .init(7);
     var accepted: usize = 0;
     for (0..200_000) |_| {
@@ -1987,4 +2182,123 @@ test "the quick check accepts nothing that the parser refuses" {
         try std.testing.expectEqual(.semicolon, std.meta.activeTag(try tk.next()));
     }
     try std.testing.expect(accepted > 1000);
+}
+
+test "loadFromRecordStore omits non-geometric entities and keeps projection memory bounded (#299)" {
+    const a = std.testing.allocator;
+    const LimitedAllocator = @import("../limited_allocator.zig").LimitedAllocator;
+
+    const buildDoc = struct {
+        fn run(allocator: std.mem.Allocator, extra_per_kind: usize) ![]u8 {
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            errdefer out.deinit();
+            const w = &out.writer;
+            try w.writeAll(
+                \\ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+                \\#1=IFCPROJECT('0000000000000000000001',#2,'P',$,$,$,$,(#8),#5);
+                \\#2=IFCOWNERHISTORY(#3,#4,$,.ADDED.,$,$,$,0);
+                \\#3=IFCPERSONANDORGANIZATION(#11,#12,$);
+                \\#4=IFCAPPLICATION(#12,'1.0','app','app');
+                \\#5=IFCUNITASSIGNMENT((#6));
+                \\#6=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+                \\#7=IFCCARTESIANPOINT((0.,0.,0.));
+                \\#8=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#9,$);
+                \\#9=IFCAXIS2PLACEMENT3D(#7,$,$);
+                \\#10=IFCLOCALPLACEMENT($,#9);
+                \\#11=IFCPERSON($,'Doe','Jane',$,$,$,$,$);
+                \\#12=IFCORGANIZATION($,'Org',$,$,$);
+                \\#13=IFCBLOCK(#9,4.,0.2,3.);
+                \\#14=IFCSHAPEREPRESENTATION(#8,'Body','CSG',(#13));
+                \\#15=IFCPRODUCTDEFINITIONSHAPE($,$,(#14));
+                \\#16=IFCWALL('0000000000000000000016',#2,'Wall',$,$,#10,#15,$,$);
+                \\#17=IFCSTRUCTURALPOINTACTION('0000000000000000000017',#2,'WithRep',$,$,#10,#15,#18,.GLOBAL_COORDS.,.F.);
+                \\#18=IFCSTRUCTURALLOADSINGLEFORCE('F0',1.,2.,3.,4.,5.,6.);
+                \\
+            );
+            var next_id: usize = 100;
+            for (0..extra_per_kind) |i| {
+                const prop_id = next_id;
+                next_id += 1;
+                const pset_id = next_id;
+                next_id += 1;
+                const rel_id = next_id;
+                next_id += 1;
+                const load_id = next_id;
+                next_id += 1;
+                const act_id = next_id;
+                next_id += 1;
+                const conn_id = next_id;
+                next_id += 1;
+                try w.print(
+                    "#{d}=IFCPROPERTYSINGLEVALUE('P{d}',$,IFCLABEL('V{d}'),$);\n" ++
+                        "#{d}=IFCPROPERTYSET('0000000000000000000002',#2,'Pset',$,(#{d}));\n" ++
+                        "#{d}=IFCRELDEFINESBYPROPERTIES('0000000000000000000003',#2,$,$,(#16),#{d});\n" ++
+                        "#{d}=IFCSTRUCTURALLOADSINGLEFORCE($,{d}.,0.,-10.,$,$,$);\n" ++
+                        "#{d}=IFCSTRUCTURALPOINTACTION('0000000000000000000004',#2,'Load',$,$,#10,$,#{d},.GLOBAL_COORDS.,.F.);\n" ++
+                        "#{d}=IFCRELCONNECTSSTRUCTURALACTIVITY('0000000000000000000005',#2,$,$,#16,#{d});\n",
+                    .{ prop_id, i, i, pset_id, prop_id, rel_id, pset_id, load_id, i, act_id, load_id, conn_id, act_id },
+                );
+            }
+            try w.writeAll("ENDSEC;END-ISO-10303-21;\n");
+            return out.toOwnedSlice();
+        }
+    }.run;
+
+    const small_bytes = try buildDoc(a, 0);
+    defer a.free(small_bytes);
+    const large_bytes = try buildDoc(a, 5000); // 30,000 non-geometric records
+    defer a.free(large_bytes);
+
+    var small_store = try RecordStore.initOwned(a, try a.dupe(u8, small_bytes));
+    defer small_store.deinit();
+    var small_limited = LimitedAllocator.init(a, 4 * 1024 * 1024);
+    var small_file = IfcFile.init(small_limited.allocator(), "small.ifc");
+    defer small_file.deinit();
+    try small_file.loadFromRecordStore(&small_store);
+
+    var large_store = try RecordStore.initOwned(a, try a.dupe(u8, large_bytes));
+    defer large_store.deinit();
+    var large_limited = LimitedAllocator.init(a, 4 * 1024 * 1024);
+    var large_file = IfcFile.init(large_limited.allocator(), "large.ifc");
+    defer large_file.deinit();
+    try large_file.loadFromRecordStore(&large_store);
+
+    // Exact same semantic entity count and decoded argument count regardless of 30,000 omitted records.
+    try std.testing.expectEqual(small_file.instanceCount(), large_file.instanceCount());
+    try std.testing.expectEqual(small_file.args_data.items.len, large_file.args_data.items.len);
+    // Wall and the structural activity WITH a Representation are decoded; omitted ones are not.
+    try std.testing.expect(large_file.rowById(16) != null);
+    try std.testing.expect(large_file.rowById(17) != null);
+    try std.testing.expectEqual(@as(?u32, null), large_file.rowById(2)); // IfcOwnerHistory
+    try std.testing.expectEqual(@as(?u32, null), large_file.rowById(18)); // IfcStructuralLoadSingleForce
+    try std.testing.expectEqual(@as(?u32, null), large_file.rowById(100)); // IfcPropertySingleValue
+    try std.testing.expectEqual(@as(?u32, null), large_file.rowById(104)); // IfcStructuralPointAction with $ rep
+    // Sparse semantic rows must not allocate a dense id_rows table spanning omitted IDs.
+    try std.testing.expectEqual(@as(usize, 0), large_file.id_rows.len);
+    // Omitted records still report their type through byId (for analytic wrong_type & damage lookup).
+    const omitted_prop = large_file.byId(100).?;
+    try std.testing.expectEqualStrings("IFCPROPERTYSINGLEVALUE", omitted_prop.type_name);
+    try std.testing.expectEqual(@as(usize, 0), omitted_prop.args.len);
+    // Peak memory delta for 30,000 omitted records is bounded by record_rows (~120 KiB) rather than decoded args (~10+ MiB).
+    try std.testing.expect(large_limited.high_water_bytes -| small_limited.high_water_bytes < 256 * 1024);
+}
+
+test "loadFromRecordStore still reports unreadable omitted records in damage" {
+    const a = std.testing.allocator;
+    const src =
+        \\ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+        \\#1=IFCWALL('0000000000000000000001',$,'Wall',$,$,$,$,$,$);
+        \\#2=IFCPROPERTYSINGLEVALUE('Bad',$,nan,$);
+        \\ENDSEC;END-ISO-10303-21;
+    ;
+    var store = try RecordStore.initOwned(a, try a.dupe(u8, src));
+    defer store.deinit();
+    var file = IfcFile.init(a, "damaged-prop.ifc");
+    defer file.deinit();
+    try file.loadFromRecordStore(&store);
+    try std.testing.expectEqual(@as(usize, 1), file.instanceCount());
+    try std.testing.expectError(Error.MalformedToken, file.usable(false));
+    try file.usable(true);
+    try std.testing.expectEqual(@as(u64, 2), file.damage.?.id);
+    try std.testing.expectEqual(@as(u64, 0), try file.damage.?.neededBy(file.byId(1).?));
 }

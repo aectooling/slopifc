@@ -474,3 +474,44 @@ test "selected and full preparation of edited revisions equal save/reopen" {
     while (o.redo()) |_| {} else |_| {}
     try expectRevisionMatches(&owner);
 }
+
+test "full live projection omits non-geometric records and matches oracle (#299)" {
+    var base_owner = try Owner.open(document("IFC4", &base_rows));
+    defer base_owner.deinit();
+    var base_rev = try Revision.acquire(&base_owner);
+    defer base_rev.release();
+    var base_full = try base_rev.prepare(&base_owner, .full, null, 0);
+    defer base_full.result.render_storage.deinit(a);
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('t.ifc','2026',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;DATA;\n");
+    for (base_rows) |row| {
+        try w.writeAll(row);
+        try w.writeByte('\n');
+    }
+    for (0..500) |i| {
+        const prop_id = 1000 + i * 3;
+        const load_id = prop_id + 1;
+        const act_id = prop_id + 2;
+        try w.print(
+            "#{d}=IFCPROPERTYSINGLEVALUE('P{d}',$,IFCLABEL('V{d}'),$);\n" ++
+                "#{d}=IFCSTRUCTURALLOADSINGLEFORCE($,{d}.,0.,-10.,$,$,$);\n" ++
+                "#{d}=IFCSTRUCTURALPOINTACTION('0000000000000000000001',$,'Act',$,$,#22,$,#{d},.GLOBAL_COORDS.,.F.);\n",
+            .{ prop_id, i, i, load_id, i, act_id, load_id },
+        );
+    }
+    try w.writeAll("ENDSEC;END-ISO-10303-21;\n");
+
+    var bloated_owner = try Owner.open(out.written());
+    defer bloated_owner.deinit();
+    var bloated_rev = try Revision.acquire(&bloated_owner);
+    defer bloated_rev.release();
+    var bloated_full = try bloated_rev.prepare(&bloated_owner, .full, null, 0);
+    defer bloated_full.result.render_storage.deinit(a);
+
+    // Same projected row count and byte-identical render output as the clean baseline.
+    try t.expectEqual(base_full.stats.projected_rows, bloated_full.stats.projected_rows);
+    try expectRevisionMatches(&bloated_owner);
+}
