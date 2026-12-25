@@ -1002,9 +1002,17 @@ test "open surface flush on bent block has no hard clash, while piercing sheet d
         const b_boxes = try a.alloc(t.Box, strip_m.indices.len / 3);
         for (b_boxes, 0..) |*bx, ti_i| bx.* = t.Box.triangle(sb.tri(@intCast(ti_i)));
         sb.tree = try @import("bvh.zig").Tree.build(a, b_boxes, &c_cache);
+        // With a BVH, open-sheet traversal prunes the 1,999 exterior triangles in O(log N)
+        // while matching exact depth; without a BVH, linear scan accounts for >= n_tris ticks.
+        var c_work_bvh = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.001 } };
+        const h_bvh = try narrow.inspect(std.testing.allocator, sa, sb, &c_work_bvh);
+        try std.testing.expect(c_work_bvh.work > 0 and c_work_bvh.work < n_tris);
+        var sb_no_tree = sb;
+        sb_no_tree.tree = null;
         var c_work = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.001 } };
-        _ = try narrow.inspect(std.testing.allocator, sa, sb, &c_work);
+        const h_linear = try narrow.inspect(std.testing.allocator, sa, sb_no_tree, &c_work);
         try std.testing.expect(c_work.work >= n_tris);
+        try std.testing.expectApproxEqAbs(h_linear.depth, h_bvh.depth, 1e-6);
 
         // Disconnected alternating triangles at x=-2 and x=2 under flags=1: must tick per component.
         const n_disc: usize = 1000;
@@ -4476,6 +4484,260 @@ test "PR #340 review regressions: point-length chord depth, hasOppositeTwin span
                     try std.testing.expect(!r.rows[0].containment);
                 }
             }
+        }
+    }
+}
+
+test "curved open sheet on curved vault, doubly-curved dome, and cladding rails stay fast and exact (#332)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ident = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+    const rot = t.Transform{ .cols = .{ .{ 0.8, -0.6, 0 }, .{ 0.48, 0.64, -0.6 }, .{ 0.36, 0.48, 0.8 } }, .offset = .{ 12.5, -4.25, 3.0 } };
+
+    const buildVault = struct {
+        fn run(al: std.mem.Allocator, n: usize, rise: f64, lift: f64, thick: f64, dome: bool) !t.Mesh {
+            var b = MeshBuilder{ .a = al };
+            const k: u32 = @intCast((n + 1) * (n + 1));
+            const at = struct {
+                fn idx(nn: usize, i: usize, j: usize) u32 {
+                    return @intCast(i * (nn + 1) + j);
+                }
+            }.idx;
+            const layers: []const f64 = if (thick > 0) &.{ 0.0, thick } else &.{0.0};
+            for (layers) |low| {
+                for (0..n + 1) |i| {
+                    for (0..n + 1) |j| {
+                        const x: f64 = 10.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n));
+                        const y: f64 = 10.0 * @as(f64, @floatFromInt(j)) / @as(f64, @floatFromInt(n));
+                        const sx = @sin(std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n)));
+                        const sy = if (dome) @sin(std.math.pi * @as(f64, @floatFromInt(j)) / @as(f64, @floatFromInt(n))) else 1.0;
+                        try b.vertex(.{ x, y, rise * sx * sy + lift - low });
+                    }
+                }
+            }
+            for (0..n) |i| {
+                for (0..n) |j| {
+                    const v0 = at(n, i, j);
+                    const v1 = at(n, i + 1, j);
+                    const v2 = at(n, i + 1, j + 1);
+                    const v3 = at(n, i, j + 1);
+                    try b.tri(v0, v1, v2);
+                    try b.tri(v0, v2, v3);
+                }
+            }
+            if (thick > 0) {
+                const top_tris = b.indices.items.len / 3;
+                for (0..top_tris) |ti| {
+                    const v0 = b.indices.items[ti * 3 + 0] + k;
+                    const v1 = b.indices.items[ti * 3 + 1] + k;
+                    const v2 = b.indices.items[ti * 3 + 2] + k;
+                    try b.tri(v2, v1, v0);
+                }
+                var rim: std.ArrayList(u32) = .empty;
+                defer rim.deinit(al);
+                for (0..n) |i| try rim.append(al, at(n, i, 0));
+                for (0..n) |j| try rim.append(al, at(n, n, j));
+                for (0..n) |i| try rim.append(al, at(n, n - i, n));
+                for (0..n) |j| try rim.append(al, at(n, 0, n - j));
+                for (0..rim.items.len) |ri| {
+                    const va = rim.items[ri];
+                    const vb = rim.items[(ri + 1) % rim.items.len];
+                    try b.tri(va, va + k, vb + k);
+                    try b.tri(va, vb + k, vb);
+                }
+            }
+            return b.mesh();
+        }
+    }.run;
+
+    const makeBox = struct {
+        fn run(al: std.mem.Allocator, lo: [3]f64, hi: [3]f64) !t.Mesh {
+            var b = MeshBuilder{ .a = al };
+            const pts = [8]t.V{
+                .{ lo[0], lo[1], lo[2] }, .{ hi[0], lo[1], lo[2] }, .{ hi[0], hi[1], lo[2] }, .{ lo[0], hi[1], lo[2] },
+                .{ lo[0], lo[1], hi[2] }, .{ hi[0], lo[1], hi[2] }, .{ hi[0], hi[1], hi[2] }, .{ lo[0], hi[1], hi[2] },
+            };
+            for (pts) |p| try b.vertex(p);
+            try b.quad(0, 3, 2, 1);
+            try b.quad(4, 5, 6, 7);
+            try b.quad(0, 1, 5, 4);
+            try b.quad(1, 2, 6, 5);
+            try b.quad(2, 3, 7, 6);
+            try b.quad(3, 0, 4, 7);
+            return b.mesh();
+        }
+    }.run;
+
+    // 1. Exact #332 reproducer: curved 10x10 m vault (rise=2 m, thick=100 mm, n=7 -> 252 tris)
+    //    vs curved open sheet (lift=-4 mm, n=10/14/20 -> 200/392/800 tris) at 5 mm and 0 mm tol.
+    const slab = try buildVault(a, 7, 2.0, 0.0, 0.1, false);
+    const cases = [_]struct { n: usize, expect_5mm: usize, exact_depth_m: f64, work_cap: u64 }{
+        .{ .n = 10, .expect_5mm = 1, .exact_depth_m = 0.0234700, .work_cap = 500_000 },
+        .{ .n = 14, .expect_5mm = 0, .exact_depth_m = 0.0039630, .work_cap = 400_000 },
+        .{ .n = 20, .expect_5mm = 1, .exact_depth_m = 0.0096894, .work_cap = 700_000 },
+    };
+    for (cases) |tc| {
+        const sheet = try buildVault(a, tc.n, 2.0, -0.004, 0.0, false);
+        const prods = [_]t.Product{
+            .{ .id = 1, .model = 0, .geometry = 0, .set = 3, .origin = @splat(0), .matrix = ident },
+            .{ .id = 2, .model = 0, .geometry = 1, .set = 3, .origin = @splat(0), .matrix = ident },
+        };
+        var c5 = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.005 } };
+        const r5 = try engine.run(a, std.testing.allocator, .{ .meshes = &.{ sheet, slab }, .products = &prods, .excluded = .{} }, &c5);
+        try std.testing.expectEqual(tc.expect_5mm, r5.rows.len);
+        try std.testing.expect(r5.work < tc.work_cap);
+        if (tc.expect_5mm == 1) {
+            try std.testing.expectApproxEqAbs(tc.exact_depth_m, r5.rows[0].penetration_depth_m, 1e-5);
+        }
+
+        var c0 = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.0 } };
+        const r0 = try engine.run(a, std.testing.allocator, .{ .meshes = &.{ sheet, slab }, .products = &prods, .excluded = .{} }, &c0);
+        try std.testing.expectEqual(@as(usize, 1), r0.rows.len);
+        try std.testing.expectApproxEqAbs(tc.exact_depth_m, r0.rows[0].penetration_depth_m, 1e-5);
+        try std.testing.expect(r0.work < tc.work_cap);
+    }
+
+    // 2. Deeper penetration positive control: n=14 at lift=-12 mm MUST detect at 5 mm tol
+    //    with exact depth ~11.889 mm, invariant to argument order and rigid rotation.
+    {
+        const deep_sheet = try buildVault(a, 14, 2.0, -0.012, 0.0, false);
+        var ref_depth: ?f64 = null;
+        for ([_]t.Transform{ ident, rot }) |xf| {
+            var order_depth: [2]f64 = undefined;
+            var order_cp: [2]t.V = undefined;
+            for ([_]bool{ false, true }, 0..) |sw, oi| {
+                const prods = [_]t.Product{
+                    .{ .id = if (sw) 2 else 1, .model = 0, .geometry = 0, .set = 3, .origin = @splat(0), .matrix = xf },
+                    .{ .id = if (sw) 1 else 2, .model = 0, .geometry = 1, .set = 3, .origin = @splat(0), .matrix = xf },
+                };
+                var ctrl = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.005 } };
+                const res = try engine.run(a, std.testing.allocator, .{ .meshes = &.{ deep_sheet, slab }, .products = &prods, .excluded = .{} }, &ctrl);
+                try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+                try std.testing.expect(res.rows[0].penetration_depth_m > 0.0115 and res.rows[0].penetration_depth_m < 0.0125);
+                try std.testing.expect(res.work < 500_000);
+                order_depth[oi] = res.rows[0].penetration_depth_m;
+                order_cp[oi] = res.rows[0].contact_point;
+            }
+            try std.testing.expectApproxEqAbs(order_depth[0], order_depth[1], 1e-9);
+            try std.testing.expectApproxEqAbs(order_cp[0][0], order_cp[1][0], 1e-9);
+            try std.testing.expectApproxEqAbs(order_cp[0][1], order_cp[1][1], 1e-9);
+            try std.testing.expectApproxEqAbs(order_cp[0][2], order_cp[1][2], 1e-9);
+            if (ref_depth) |rd| {
+                try std.testing.expectApproxEqAbs(rd, order_depth[0], 1e-5);
+            } else {
+                ref_depth = order_depth[0];
+            }
+        }
+    }
+
+    // 3. Doubly-curved dome (no coplanar adjacent faces): 14x14 open sheet 4 mm and 12 mm
+    //    inside a 14x14 dome stays fast and exact across tolerances.
+    {
+        const dome_slab = try buildVault(a, 14, 2.0, 0.0, 0.1, true);
+        const dome_4mm = try buildVault(a, 14, 2.0, -0.004, 0.0, true);
+        const dome_12mm = try buildVault(a, 14, 2.0, -0.012, 0.0, true);
+        const prods = [_]t.Product{
+            .{ .id = 1, .model = 0, .geometry = 0, .set = 3, .origin = @splat(0), .matrix = ident },
+            .{ .id = 2, .model = 0, .geometry = 1, .set = 3, .origin = @splat(0), .matrix = ident },
+        };
+        var c4_5 = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.005 } };
+        const r4_5 = try engine.run(a, std.testing.allocator, .{ .meshes = &.{ dome_4mm, dome_slab }, .products = &prods, .excluded = .{} }, &c4_5);
+        try std.testing.expectEqual(@as(usize, 0), r4_5.rows.len);
+        try std.testing.expect(r4_5.work < 500_000);
+
+        var c4_0 = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.0 } };
+        const r4_0 = try engine.run(a, std.testing.allocator, .{ .meshes = &.{ dome_4mm, dome_slab }, .products = &prods, .excluded = .{} }, &c4_0);
+        try std.testing.expectEqual(@as(usize, 1), r4_0.rows.len);
+        try std.testing.expect(r4_0.rows[0].penetration_depth_m > 0.0035 and r4_0.rows[0].penetration_depth_m <= 0.0041);
+
+        var c12_5 = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.005 } };
+        const r12_5 = try engine.run(a, std.testing.allocator, .{ .meshes = &.{ dome_12mm, dome_slab }, .products = &prods, .excluded = .{} }, &c12_5);
+        try std.testing.expectEqual(@as(usize, 1), r12_5.rows.len);
+        try std.testing.expect(r12_5.rows[0].penetration_depth_m > 0.0115 and r12_5.rows[0].penetration_depth_m <= 0.0121);
+        try std.testing.expect(r12_5.work < 500_000);
+    }
+
+    // 4. Localized cladding rail touching a large curved membrane (40x40 = 3,200 tris):
+    //    3 mm penetration rejects at 5 mm tol, 12 mm detects with exact depth, both O(log N) work.
+    {
+        const membrane = try buildVault(a, 40, 2.0, -0.004, 0.0, false);
+        const rail_3mm = try makeBox(a, .{ 4.95, 4.95, 1.0 }, .{ 5.05, 5.05, 1.999 });
+        const rail_12mm = try makeBox(a, .{ 4.95, 4.95, 1.0 }, .{ 5.05, 5.05, 2.008 });
+        const prods = [_]t.Product{
+            .{ .id = 1, .model = 0, .geometry = 0, .set = 3, .origin = @splat(0), .matrix = ident },
+            .{ .id = 2, .model = 0, .geometry = 1, .set = 3, .origin = @splat(0), .matrix = ident },
+        };
+        var c3 = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.005 } };
+        const r3 = try engine.run(a, std.testing.allocator, .{ .meshes = &.{ membrane, rail_3mm }, .products = &prods, .excluded = .{} }, &c3);
+        try std.testing.expectEqual(@as(usize, 0), r3.rows.len);
+        try std.testing.expect(r3.work < 150_000);
+
+        var c12 = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.005 } };
+        const r12 = try engine.run(a, std.testing.allocator, .{ .meshes = &.{ membrane, rail_12mm }, .products = &prods, .excluded = .{} }, &c12);
+        try std.testing.expectEqual(@as(usize, 1), r12.rows.len);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.012914), r12.rows[0].penetration_depth_m, 1e-4);
+        try std.testing.expect(r12.work < 150_000);
+    }
+
+    // 5. Cold vs warm component cache invariance and direct narrow.inspect A/B symmetry.
+    {
+        const bvh = @import("bvh.zig");
+        const sheet = try buildVault(a, 10, 2.0, -0.004, 0.0, false);
+        var c_bld = t.Control{ .req = .{} };
+        const t_sheet = try bvh.Tree.buildTriangles(a, sheet, &c_bld);
+        const t_slab = try bvh.Tree.buildTriangles(a, slab, &c_bld);
+        var c_cold = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.005 } };
+        const h_cold = try narrow.inspect(
+            std.testing.allocator,
+            .{ .mesh = sheet, .m = ident, .tree = t_sheet },
+            .{ .mesh = slab, .m = ident, .tree = t_slab },
+            &c_cold,
+        );
+        var s_slot: ?narrow.Components = try narrow.buildComponents(a, std.testing.allocator, sheet, &c_bld);
+        var b_slot: ?narrow.Components = try narrow.buildComponents(a, std.testing.allocator, slab, &c_bld);
+        var c_warm = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.005 } };
+        const h_warm = try narrow.inspect(
+            std.testing.allocator,
+            .{ .mesh = sheet, .m = ident, .tree = t_sheet, .comps_slot = &s_slot },
+            .{ .mesh = slab, .m = ident, .tree = t_slab, .comps_slot = &b_slot },
+            &c_warm,
+        );
+        var c_rev = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = 0.005 } };
+        const h_rev = try narrow.inspect(
+            std.testing.allocator,
+            .{ .mesh = slab, .m = ident, .tree = t_slab, .comps_slot = &b_slot },
+            .{ .mesh = sheet, .m = ident, .tree = t_sheet, .comps_slot = &s_slot },
+            &c_rev,
+        );
+        try std.testing.expectApproxEqAbs(h_cold.depth, h_warm.depth, 1e-12);
+        try std.testing.expectApproxEqAbs(h_cold.depth, h_rev.depth, 1e-12);
+        try std.testing.expectApproxEqAbs(h_cold.box.center()[0], h_warm.box.center()[0], 1e-12);
+        try std.testing.expectApproxEqAbs(h_cold.box.center()[0], h_rev.box.center()[0], 1e-12);
+    }
+
+    // 6. OOM / FailingAllocator safety on curved open sheet vs curved vault (tol=5 mm and tol=0).
+    {
+        const bvh = @import("bvh.zig");
+        const small_slab = try buildVault(a, 3, 2.0, 0.0, 0.1, false);
+        const small_sheet = try buildVault(a, 4, 2.0, -0.004, 0.0, false);
+        var c_bld = t.Control{ .req = .{} };
+        const t_sh = try bvh.Tree.buildTriangles(a, small_sheet, &c_bld);
+        const t_sl = try bvh.Tree.buildTriangles(a, small_slab, &c_bld);
+        var s_slot: ?narrow.Components = try narrow.buildComponents(a, std.testing.allocator, small_sheet, &c_bld);
+        var b_slot: ?narrow.Components = try narrow.buildComponents(a, std.testing.allocator, small_slab, &c_bld);
+        const Ctx = struct { sa: narrow.Shape, sb: narrow.Shape, tol: f64 };
+        for ([_]f64{ 0.005, 0.0 }) |tol| {
+            try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+                fn run(alloc: std.mem.Allocator, ctx: Ctx) !void {
+                    var ctrl = t.Control{ .req = .{ .flags = 1, .hard_tolerance_m = ctx.tol } };
+                    _ = try narrow.inspect(alloc, ctx.sa, ctx.sb, &ctrl);
+                }
+            }.run, .{Ctx{
+                .sa = .{ .mesh = small_sheet, .m = ident, .tree = t_sh, .comps_slot = &s_slot },
+                .sb = .{ .mesh = small_slab, .m = ident, .tree = t_sl, .comps_slot = &b_slot },
+                .tol = tol,
+            }});
         }
     }
 }
