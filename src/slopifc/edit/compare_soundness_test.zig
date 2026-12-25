@@ -576,8 +576,28 @@ test "compare (#296): zero-hashing census and O(affected) delta parity on scaled
 
 test "compare (#239): tolerance limits name the exhausted limit in coverage.reason" {
     const defaults: compare.types.Limits = .{};
-    try t.expect(defaults.tolerance_visits >= 4_194_304);
-    try t.expect(defaults.tolerance_payload_bytes >= 128 << 20);
+    try t.expect(defaults.effectiveToleranceVisits(0) >= 4_194_304);
+    try t.expect(defaults.effectiveTolerancePayloadBytes(0) >= 128 << 20);
+    // Omitted (0) limits scale with paired root count; explicit values matching the
+    // default numeric floor are preserved verbatim and never inflated.
+    try t.expectEqual(@as(u64, 300_000 * 32), defaults.effectiveToleranceVisits(300_000));
+    try t.expectEqual(@as(u64, 300_000 * 512), defaults.effectiveTolerancePayloadBytes(300_000));
+    const explicit_direct: compare.types.Limits = .{
+        .tolerance_visits = compare.types.default_tolerance_visits,
+        .tolerance_payload_bytes = compare.types.default_tolerance_payload_bytes,
+    };
+    try t.expectEqual(compare.types.default_tolerance_visits, explicit_direct.effectiveToleranceVisits(300_000));
+    try t.expectEqual(compare.types.default_tolerance_payload_bytes, explicit_direct.effectiveTolerancePayloadBytes(300_000));
+    const wire = @import("compare/wire.zig");
+    const explicit_wire = wire.limits(.{
+        .tolerance_visits = compare.types.default_tolerance_visits,
+        .tolerance_payload_bytes = compare.types.default_tolerance_payload_bytes,
+    });
+    try t.expectEqual(compare.types.default_tolerance_visits, explicit_wire.effectiveToleranceVisits(300_000));
+    try t.expectEqual(compare.types.default_tolerance_payload_bytes, explicit_wire.effectiveTolerancePayloadBytes(300_000));
+    const omitted_wire = wire.limits(.{});
+    try t.expectEqual(@as(u64, 300_000 * 32), omitted_wire.effectiveToleranceVisits(300_000));
+    try t.expectEqual(@as(u64, 300_000 * 512), omitted_wire.effectiveTolerancePayloadBytes(300_000));
 
     const before = try ct.Fixture.source(a, .{ .walls = 20 });
     defer a.free(before);
@@ -615,4 +635,201 @@ test "compare (#239): tolerance limits name the exhausted limit in coverage.reas
     const rep_b = by_bytes.coverage[@backingInt(compare.types.Category.representation)];
     try t.expectEqual(compare.types.CoverageState.partial, rep_b.state);
     try t.expectEqualStrings("tolerance_payload_bytes", rep_b.reason);
+}
+
+test "compare review: buildCensus cancellation and allocation failure safety (no double free or leak)" {
+    const control_mod = @import("compare/control.zig");
+    const sources = [_][]const u8{
+        // Ordinary fixture (exercises Census.buildFast).
+        try ct.Fixture.source(a, .{ .material = "Concrete" }),
+        // Anonymous cycle fixture (exercises Census.indexFromAudit fallback).
+        try ct.Fixture.source(a, .{
+            .extra_records = "#950=IFCSHAPEREPRESENTATION(#20,'Body','SweptSolid',(#951));\n#951=IFCMAPPEDITEM(#952,#951);\n#952=IFCREPRESENTATIONMAP(#21,#950);\n",
+        }),
+    };
+    defer for (sources) |s| a.free(s);
+
+    const ProbeCtx = struct {
+        token: std.atomic.Value(u32) = .init(0),
+        target: control_mod.Phase,
+
+        fn observe(ctx: *anyopaque, phase: control_mod.Phase, _: usize, after: bool) void {
+            if (after) return;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (phase == self.target) self.token.store(1, .release);
+        }
+    };
+
+    const CheckAlloc = struct {
+        fn run(alloc: std.mem.Allocator, borrow: *const pin.Borrow, table: *const compare.evidence.TypeTable) !void {
+            var census = try compare.engine.buildCensus(alloc, borrow, table, .{}, null);
+            census.deinit(alloc);
+        }
+    };
+
+    for (sources, 0..) |src, idx| {
+        const model = try Model.open(a, src, 400 + idx);
+        defer model.deinit();
+        const snap = try model.acquire();
+        defer snap.releaseLocked();
+        var borrow = try pin.Borrow.begin(snap);
+        defer borrow.end();
+        var table = try compare.evidence.TypeTable.init(a, borrow.schema());
+        defer table.deinit(a);
+
+        // 1. Cancellation on the very first `.walk` (and `.traversal`) check must not double-free or leak.
+        for ([_]control_mod.Phase{ .walk, .traversal }) |phase| {
+            var probe_ctx: ProbeCtx = .{ .target = phase };
+            const ctrl: control_mod.Control = .{
+                .cancellation = &probe_ctx.token,
+                .probe = .{ .context = &probe_ctx, .observe = ProbeCtx.observe },
+            };
+            try t.expectError(error.Cancelled, compare.engine.buildCensus(a, &borrow, &table, ctrl, null));
+        }
+
+        // 2. Exhaustive OOM injection across every allocation in buildCensus (both fast and audit fallback).
+        try t.checkAllAllocationFailures(a, CheckAlloc.run, .{ &borrow, &table });
+    }
+}
+
+test "compare review: sparse product selection is linear when many touched walls share one containment" {
+    const control_mod = @import("compare/control.zig");
+    const CountProbe = struct {
+        checks: usize = 0,
+        fn observe(ctx: *anyopaque, phase: control_mod.Phase, _: usize, after: bool) void {
+            if (!after and phase == .traversal) {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.checks += 1;
+            }
+        }
+    };
+
+    var counts: [2]usize = undefined;
+    for ([_]u32{ 1000, 4000 }, 0..) |n, idx| {
+        const contained = try a.alloc(u32, n);
+        defer a.free(contained);
+        for (contained, 0..) |*slot, i| slot.* = @intCast(i + 1);
+        const src = try ct.Fixture.source(a, .{ .walls = n, .contained_walls = contained });
+        defer a.free(src);
+        const model = try Model.open(a, src, 410 + idx);
+        defer model.deinit();
+        const base = try model.acquire();
+        defer base.releaseLocked();
+
+        // Build census once before editing.
+        var base_borrow = try pin.Borrow.begin(base);
+        var table = try compare.evidence.TypeTable.init(a, base_borrow.schema());
+        defer table.deinit(a);
+        var census = try compare.engine.buildCensus(a, &base_borrow, &table, .{}, null);
+        defer census.deinit(a);
+        base_borrow.end();
+
+        try model.overlay.begin();
+        var buf: [256]u8 = undefined;
+        var g: [22]u8 = undefined;
+        for (1..n + 1) |k| {
+            const b: u64 = 100 + 10 * @as(u64, @intCast(k));
+            const stmt = try std.fmt.bufPrint(&buf, "#{d}=IFCWALL('{s}',#2,'Edited {d}',$,$,#{d},#{d},$,$);", .{ b, ct.Fixture.guid(&g, @intCast(b)), k, b + 1, b + 2 });
+            try model.replace(b, stmt);
+        }
+        _ = try model.overlay.commit(model.base());
+        const head = try model.acquire();
+        defer head.releaseLocked();
+
+        var pair = try ct.Pair.initSnapshots(base, head);
+        defer pair.deinit();
+        var probe: CountProbe = .{};
+        const Cache = struct {
+            c: *const compare.engine.Census,
+            fn get(ctx: *anyopaque, _: *const pin.Borrow, _: *const compare.evidence.TypeTable, _: control_mod.Control, _: ?compare.engine.AbortEndpoints) !*const compare.engine.Census {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                return self.c;
+            }
+        };
+        var cache: Cache = .{ .c = &census };
+        const res = try compare.compare(
+            a,
+            .{ .borrow = &pair.borrows[0], .census = .{ .context = &cache, .get = Cache.get } },
+            .{ .borrow = &pair.borrows[1] },
+            .{ .control = .{ .probe = .{ .context = &probe, .observe = CountProbe.observe } } },
+        );
+        defer res.destroy();
+        try t.expect(res.execution.fast_path);
+        try t.expectEqual(@as(usize, n), res.products.items.len);
+        counts[idx] = probe.checks;
+    }
+    // Scaling 4x walls (500 -> 2000) must stay linear (< 6x traversal checks; quadratic would be ~16x).
+    try t.expect(counts[1] < counts[0] * 6);
+}
+
+test "compare review: over_budget entry detail names depth_limit and multi-category coverage shares limit reason" {
+    // Reproducer A: profile width change with depth = 1 -> over_budget entry detail names depth_limit.
+    {
+        const before = try ct.Fixture.source(a, .{ .walls = 1, .contained_walls = &.{1}, .xdim = "4." });
+        defer a.free(before);
+        const after = try ct.Fixture.source(a, .{ .walls = 1, .contained_walls = &.{1}, .xdim = "6." });
+        defer a.free(after);
+        const res = try ct.compareSources(before, after, .{ .limits = .{ .depth = 1 } });
+        defer res.destroy();
+        try t.expectEqual(compare.result.Status.partial, res.status);
+        const rep = res.coverage[@backingInt(compare.types.Category.representation)];
+        try t.expectEqual(compare.types.CoverageState.partial, rep.state);
+        try t.expectEqualStrings("depth_limit", rep.reason);
+        var found_detail = false;
+        for (res.allEntries()) |entry| {
+            if (entry.section == .unresolved and entry.kind == .over_budget) {
+                try t.expect(std.mem.indexOf(u8, entry.detail, "depth_limit") != null);
+                found_detail = true;
+            }
+        }
+        try t.expect(found_detail);
+    }
+
+    // Reproducer B: material name change with tolerance_visits = 1 -> both attributes and relationships
+    // coverage are partial AND both report reason "tolerance_visits".
+    {
+        const before = try ct.Fixture.source(a, .{ .walls = 1, .contained_walls = &.{1}, .material = "one" });
+        defer a.free(before);
+        const after = try ct.Fixture.source(a, .{ .walls = 1, .contained_walls = &.{1}, .material = "two" });
+        defer a.free(after);
+        const res = try ct.compareSources(before, after, .{ .limits = .{ .tolerance_visits = 1 } });
+        defer res.destroy();
+        try t.expectEqual(compare.result.Status.partial, res.status);
+        const attr_cov = res.coverage[@backingInt(compare.types.Category.attributes)];
+        const rel_cov = res.coverage[@backingInt(compare.types.Category.relationships)];
+        try t.expectEqual(compare.types.CoverageState.partial, attr_cov.state);
+        try t.expectEqual(compare.types.CoverageState.partial, rel_cov.state);
+        try t.expectEqualStrings("tolerance_visits", attr_cov.reason);
+        try t.expectEqualStrings("tolerance_visits", rel_cov.reason);
+    }
+}
+
+test "compare review: commented STEP placement attributes produce zero unresolved census roots" {
+    const plain = try ct.Fixture.source(a, .{});
+    defer a.free(plain);
+    const commented = try replaceOnce(a, plain, "#21=IFCAXIS2PLACEMENT3D(#22,$,$);", "#21=IFCAXIS2PLACEMENT3D(#22,/*ok*/$,$);");
+    defer a.free(commented);
+
+    const model = try Model.open(a, commented, 420);
+    defer model.deinit();
+    const base = try model.acquire();
+    defer base.releaseLocked();
+    {
+        var borrow = try pin.Borrow.begin(base);
+        defer borrow.end();
+        var table = try compare.evidence.TypeTable.init(a, borrow.schema());
+        defer table.deinit(a);
+        var census = try compare.engine.buildCensus(a, &borrow, &table, .{}, null);
+        defer census.deinit(a);
+        try t.expectEqual(@as(usize, 0), census.unresolved.len);
+    }
+
+    try edit(model, &.{"#110=IFCWALL('0Cmp000000000000000110',#2,'CommentedOK',$,$,#111,#112,$,$);"});
+    const head = try model.acquire();
+    defer head.releaseLocked();
+    const fast = try expectParity(base, head, .{});
+    defer fast.destroy();
+    try t.expect(fast.execution.fast_path);
+    try t.expectEqual(compare.result.Status.complete, fast.status);
+    try t.expectEqual(@as(usize, 1), fast.products.items.len);
 }

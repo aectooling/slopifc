@@ -164,6 +164,27 @@ fn refsOf(borrow: *const pin.Borrow, resolver: *Resolver, row: pin.Row, index: u
     }
 }
 
+/// True when `row`'s attribute `index` references any slot present in `want_slots`.
+pub fn attributeHitsAnySlot(borrow: *const pin.Borrow, row: pin.Row, index: u16, want_slots: *const std.AutoHashMapUnmanaged(u32, void), control: Control) !bool {
+    const raw = borrow.attribute(row, index) orelse return false;
+    const value = lazy.scan(raw) orelse return false;
+    var resolver: Resolver = .{};
+    if (value.kind == .ref) {
+        const r = resolver.row(borrow, value.ref) orelse return false;
+        return want_slots.contains(r.slot);
+    }
+    if (value.kind != .list) return false;
+    var elements = lazy.ElementIterator.init(value.inner);
+    var i: usize = 0;
+    while (elements.next()) |element| : (i += 1) {
+        try control.rows(.traversal, i);
+        const member = lazy.scan(element) orelse continue;
+        if (member.kind != .ref) continue;
+        if (resolver.row(borrow, member.ref)) |r| if (want_slots.contains(r.slot)) return true;
+    }
+    return false;
+}
+
 /// True when `row`'s attribute `index` references `want_slot`.
 pub fn attributeHasSlot(borrow: *const pin.Borrow, row: pin.Row, index: u16, want_slot: u32, control: Control) !bool {
     const raw = borrow.attribute(row, index) orelse return false;

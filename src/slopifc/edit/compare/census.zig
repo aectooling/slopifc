@@ -92,8 +92,8 @@ pub const Census = struct {
         try roots.ensureTotalCapacityPrecise(a, root_cap);
 
         const table_len: usize = if (root_cap == 0) 0 else try std.math.ceilPowerOfTwo(usize, @max(16, root_cap * 2));
-        const guid_table = try a.alloc(u32, table_len);
-        errdefer a.free(guid_table);
+        self.guid_table = try a.alloc(u32, table_len);
+        const guid_table = self.guid_table;
         @memset(guid_table, empty_rank);
         const mask = if (table_len == 0) 0 else table_len - 1;
 
@@ -155,7 +155,6 @@ pub const Census = struct {
         }
 
         self.roots = try roots.toOwnedSlice(a);
-        self.guid_table = guid_table;
         self.irregular = try irregular.toOwnedSlice(a);
 
         // Phase 2: Build routing directly from relationship slots.
@@ -300,8 +299,8 @@ pub const Census = struct {
 
         const root_count = census.roots.len;
         const table_len: usize = if (root_count == 0) 0 else try std.math.ceilPowerOfTwo(usize, @max(16, root_count * 2));
-        const guid_table = try a.alloc(u32, table_len);
-        errdefer a.free(guid_table);
+        census.guid_table = try a.alloc(u32, table_len);
+        const guid_table = census.guid_table;
         @memset(guid_table, empty_rank);
         const mask = if (table_len == 0) 0 else table_len - 1;
 
@@ -335,7 +334,6 @@ pub const Census = struct {
             try control.rows(.traversal, k);
             irregular.appendAssumeCapacity(@intCast(rank));
         }
-        census.guid_table = guid_table;
         census.irregular = try irregular.toOwnedSlice(a);
         try census.indexHolders(a, base, table, control);
     }
@@ -711,7 +709,10 @@ fn validAxisPlacementRaw(base: *const pin.Borrow, table: *const ev.TypeTable, re
 
 inline fn isOmitted(raw: []const u8) bool {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    return trimmed.len == 0 or (trimmed.len == 1 and trimmed[0] == '$');
+    if (trimmed.len == 0 or (trimmed.len == 1 and trimmed[0] == '$')) return true;
+    if (trimmed[0] == '#') return false;
+    const value = lazy.scan(trimmed) orelse return true;
+    return value.kind == .omitted;
 }
 
 fn readPointRaw(base: *const pin.Borrow, table: *const ev.TypeTable, resolver: *Resolver, raw: []const u8) ?[3]f64 {

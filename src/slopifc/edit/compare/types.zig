@@ -154,9 +154,11 @@ pub const Limits = struct {
     /// Retained unresolved entries; further issues are counted only.
     issues: u32 = 10_000,
     /// Paired node/edge or leaf visits for tolerance and mismatch descent.
-    tolerance_visits: u64 = default_tolerance_visits,
+    /// 0 selects the engine default (`default_tolerance_visits`, scaling with paired roots).
+    tolerance_visits: u64 = 0,
     /// Typed tolerance-path payload bytes (charged encoded size on native).
-    tolerance_payload_bytes: u64 = default_tolerance_payload_bytes,
+    /// 0 selects the engine default (`default_tolerance_payload_bytes`, scaling with paired roots).
+    tolerance_payload_bytes: u64 = 0,
     /// Recursion bound for anonymous subgraphs; deeper scopes are over_budget.
     depth: u32 = 192,
     /// Default and maximum page size.
@@ -169,6 +171,20 @@ pub const Limits = struct {
     walk_rows: u64 = 1 << 20,
     /// Same-base fast path: upward walk passes before overflow.
     walk_passes: u32 = 16,
+
+    /// Effective tolerance visit budget for `paired` root pairs. Nonzero values
+    /// are explicit overrides and are never scaled upward.
+    pub fn effectiveToleranceVisits(self: Limits, paired: u64) u64 {
+        if (self.tolerance_visits != 0) return self.tolerance_visits;
+        return @max(default_tolerance_visits, paired *| tolerance_visits_per_pair);
+    }
+
+    /// Effective tolerance payload byte budget for `paired` root pairs. Nonzero
+    /// values are explicit overrides and are never scaled upward.
+    pub fn effectiveTolerancePayloadBytes(self: Limits, paired: u64) u64 {
+        if (self.tolerance_payload_bytes != 0) return self.tolerance_payload_bytes;
+        return @max(default_tolerance_payload_bytes, paired *| tolerance_payload_bytes_per_pair);
+    }
 };
 
 pub const max_page_rows: u32 = 500;

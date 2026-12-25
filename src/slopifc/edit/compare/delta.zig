@@ -389,6 +389,12 @@ pub const Delta = struct {
         const base = baseBorrow(self.borrows[0], &snapshot);
         var affected_rels: Slots = .empty;
         defer affected_rels.deinit(a);
+        // Check each candidate relationship/type at most once so N touched members
+        // sharing one large relationship never rescan its attributes quadratically.
+        var checked_rels: Slots = .empty;
+        defer checked_rels.deinit(a);
+        var checked_types: Slots = .empty;
+        defer checked_types.deinit(a);
 
         // 1. Relationships directly in affected_slots (including dangling ones),
         //    plus base relationships whose target_attr (or inverse member_attr)
@@ -404,18 +410,20 @@ pub const Delta = struct {
             if (flags.relationship and routing.spec(self.table, row.type_id) != null) {
                 try affected_rels.put(a, slot, {});
             }
-            // Any base relationship referencing `slot` as its routing target.
+            // Any base relationship referencing an affected slot as its routing target.
             for (self.census.holdersOf(slot), 0..) |edge, j| {
                 try self.control.rows(.traversal, j);
                 const hrow = base.rowAt(edge.slot) orelse continue;
                 const hflags = self.table.flagsOf(hrow.type_id);
                 if (hflags.relationship) {
-                    if (affected_rels.contains(edge.slot)) continue;
+                    if (affected_rels.contains(edge.slot) or checked_rels.contains(edge.slot)) continue;
+                    try checked_rels.put(a, edge.slot, {});
                     const s = routing.spec(self.table, hrow.type_id) orelse continue;
-                    const as_target = try routing.attributeHasSlot(&base, hrow, s.target_attr, slot, self.control) or
-                        (s.inverse != null and try routing.attributeHasSlot(&base, hrow, s.member_attr, slot, self.control));
+                    const as_target = try routing.attributeHitsAnySlot(&base, hrow, s.target_attr, &self.affected_slots, self.control) or
+                        (s.inverse != null and try routing.attributeHitsAnySlot(&base, hrow, s.member_attr, &self.affected_slots, self.control));
                     if (as_target) try affected_rels.put(a, edge.slot, {});
                 } else if (flags.pset_definition and hflags.type_object) {
+                    if ((try checked_types.getOrPut(a, edge.slot)).found_existing) continue;
                     // Affected property set referenced by a type object: find
                     // IfcRelDefinesByType relationships targeting that type.
                     for (self.census.holdersOf(edge.slot), 0..) |type_edge, k| {

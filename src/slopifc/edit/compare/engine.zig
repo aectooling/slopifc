@@ -920,16 +920,9 @@ fn prepare(run: *Run) !void {
             s.placements = .{ .evidence = &s.evidence };
             s.placements_ready = true;
         }
-        const defaults: types.Limits = .{};
         const paired = result.counts.paired;
-        const visit_limit = if (run.request.limits.tolerance_visits == defaults.tolerance_visits)
-            @max(defaults.tolerance_visits, paired *| types.tolerance_visits_per_pair)
-        else
-            run.request.limits.tolerance_visits;
-        const payload_limit = if (run.request.limits.tolerance_payload_bytes == defaults.tolerance_payload_bytes)
-            @max(defaults.tolerance_payload_bytes, paired *| types.tolerance_payload_bytes_per_pair)
-        else
-            run.request.limits.tolerance_payload_bytes;
+        const visit_limit = run.request.limits.effectiveToleranceVisits(paired);
+        const payload_limit = run.request.limits.effectiveTolerancePayloadBytes(paired);
         run.descent = .{
             .left = &run.sides[0].evidence,
             .right = &run.sides[1].evidence,
@@ -1328,8 +1321,7 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
                         .subkey = index,
                         .products = if (product) |p| try result.arena().dupe(u32, &.{p}) else &.{},
                     });
-                    try unresolvedIn(run, product, outcome.reason, .attributes, also, e);
-                    setCoverageReason(result, .attributes, limit_reason);
+                    try unresolvedIn(run, product, outcome.reason, .attributes, also, e, limit_reason);
                     continue;
                 },
             }
@@ -1353,8 +1345,7 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
         };
         const e = try result.add(entry);
         if (incomplete) {
-            try unresolvedIn(run, product, reason, .attributes, also, e);
-            if (reason == .over_budget) setCoverageReason(result, .attributes, "depth_limit");
+            try unresolvedIn(run, product, reason, .attributes, also, e, if (reason == .over_budget) "depth_limit" else "");
         } else if (product) |p| try result.attribute(p, .attributes, index, e);
     }
 }
@@ -1374,9 +1365,13 @@ fn outcomeCoverageReason(outcome: descent.Outcome) []const u8 {
 /// Record an unresolved check on its product, or on the category coverage
 /// when no product owns it. `also` names a second category it leaves
 /// unproved (a relationship root's members).
-fn unresolvedIn(run: *Run, product: ?u32, reason: types.Reason, category: types.Category, also: ?types.Category, entry: ?u32) !void {
+fn unresolvedIn(run: *Run, product: ?u32, reason: types.Reason, category: types.Category, also: ?types.Category, entry: ?u32, coverage_reason: []const u8) !void {
     if (product) |p| try run.result.markUnresolved(p, reason, category, entry) else partialCoverage(run.result, category);
-    if (also) |c| partialCoverage(run.result, c);
+    setCoverageReason(run.result, category, coverage_reason);
+    if (also) |c| {
+        partialCoverage(run.result, c);
+        setCoverageReason(run.result, c, coverage_reason);
+    }
 }
 
 fn partialCoverage(result: *Result, category: types.Category) void {
@@ -1402,7 +1397,7 @@ fn representation(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: ty
     if (index == ev.none16 or rindex != index) return;
     if (!hasValue(ls.borrow, l, index) and !hasValue(rs.borrow, r, rindex)) return;
     const is_type = ls.table.flagsOf(l.type_id).type_product;
-    if (!run.length_ok or !run.angle_ok) return unresolvedIn(run, product, .unit_mismatch, .representation, null, null);
+    if (!run.length_ok or !run.angle_ok) return unresolvedIn(run, product, .unit_mismatch, .representation, null, null, "");
     const s = try representationSame(run, pe, l, r);
     if (s.equal and !s.flags.incomplete()) return;
     // Equal but incomplete digests prove nothing; differing ones descend.
@@ -1437,7 +1432,7 @@ fn representation(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: ty
         .unresolved => {
             if (outcome.reason == .tolerance_unresolved) result.execution.unverified_scopes += 1;
             const limit_reason = outcomeCoverageReason(outcome);
-            const detail = if (outcome.reason == .tolerance_unresolved and limit_reason.len != 0)
+            const detail = if (limit_reason.len != 0)
                 try std.fmt.allocPrint(result.arena(), "representation: {s}", .{limit_reason})
             else
                 "representation";
@@ -1453,8 +1448,7 @@ fn representation(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: ty
                 .detail = detail,
                 .products = products,
             });
-            try unresolvedIn(run, product, outcome.reason, .representation, null, e);
-            setCoverageReason(result, .representation, limit_reason);
+            try unresolvedIn(run, product, outcome.reason, .representation, null, e, limit_reason);
             if (is_type) try run.type_representation.put(run.a, l.slot, .{ .outcome = outcome, .entry = e });
         },
     }
