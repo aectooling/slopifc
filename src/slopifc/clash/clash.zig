@@ -14,18 +14,27 @@ noinline fn shape(s: Scene, p: types.Product, origin: types.V, trees: []?Tree, c
     const mesh = s.meshes[p.geometry];
     const n = mesh.indices.len / 3;
     if (n >= 16 and trees[p.geometry] == null) {
-        const boxes = try scratch.alloc(Box, n);
-        defer scratch.free(boxes);
-        for (boxes, 0..) |*b, i| {
-            try c.tick();
-            b.* = Box.triangle(mesh.triangle(@intCast(i)));
+        if (n <= 8192) {
+            const raw = try Tree.buildTriangles(scratch, mesh, c);
+            defer raw.deinit(scratch);
+            const nodes = try arena.dupe(bvh.Node, raw.nodes);
+            errdefer arena.free(nodes);
+            const ids = try arena.dupe(u32, raw.ids);
+            trees[p.geometry] = .{ .nodes = nodes, .ids = ids, .has_dups = raw.has_dups };
+        } else {
+            const boxes = try scratch.alloc(Box, n);
+            defer scratch.free(boxes);
+            for (boxes, 0..) |*b, i| {
+                try c.tick();
+                b.* = Box.triangle(mesh.triangle(@intCast(i)));
+            }
+            const raw = try Tree.build(scratch, boxes, c);
+            defer raw.deinit(scratch);
+            const nodes = try arena.dupe(bvh.Node, raw.nodes);
+            errdefer arena.free(nodes);
+            const ids = try arena.dupe(u32, raw.ids);
+            trees[p.geometry] = .{ .nodes = nodes, .ids = ids };
         }
-        const raw = try Tree.build(scratch, boxes, c);
-        defer raw.deinit(scratch);
-        const nodes = try arena.dupe(bvh.Node, raw.nodes);
-        errdefer arena.free(nodes);
-        const ids = try arena.dupe(u32, raw.ids);
-        trees[p.geometry] = .{ .nodes = nodes, .ids = ids };
     }
     var matrix = p.matrix;
     matrix.offset += p.origin - origin;

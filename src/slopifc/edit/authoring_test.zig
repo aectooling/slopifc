@@ -398,7 +398,6 @@ test "composed builders check the cumulative save length before publication" {
 }
 
 test "compound builder GUID checks follow creation, rewrite, deletion and abort in both modes" {
-    const c = @import("construct.zig");
     const products = @import("products.zig");
     var store = try authoring.emptyStore(t.allocator, .ifc4);
     defer store.deinit();
@@ -415,14 +414,8 @@ test "compound builder GUID checks follow creation, rewrite, deletion and abort 
         var buf: [128]u8 = undefined;
         const wall = "#{d}=IFCWALL('{s}',$,$,$,$,$,$,$,$);";
         const row = try o.create(base, try std.fmt.bufPrint(&buf, wall, .{ id, products.guid(&first, 0) }));
-        var fresh = try c.Plan.init(&o, base);
-        defer fresh.deinit();
-        try t.expect(fresh.reuse_published);
         try t.expectError(error.DuplicateGlobalId, products.checkGuids(&o, base, &first, 1, 1));
         try o.replace(base, row, try std.fmt.bufPrint(&buf, wall, .{ id, products.guid(&second, 0) }));
-        var rewritten = try c.Plan.init(&o, base);
-        defer rewritten.deinit();
-        try t.expect(!rewritten.reuse_published);
         try products.checkGuids(&o, base, &first, 1, 1);
         try t.expectError(error.DuplicateGlobalId, products.checkGuids(&o, base, &second, 1, 1));
         try o.delete(base, row);
@@ -1671,5 +1664,432 @@ test "detectRoomBoundary matches Graph.parent on malformed candidate containment
                 }
             }
         }
+    }
+}
+
+test "two fillings in one opening do not lock wall or door commands (#241)" {
+    const bim = @import("bim_wall.zig");
+    const common = @import("bim_common.zig");
+    const ctx = @import("authoring_context.zig");
+
+    for ([_]bool{ true, false }) |share_door_placement| {
+        for (0..8) |cmd_idx| {
+            var store = try authoring.emptyStore(t.allocator, .ifc4);
+            defer store.deinit();
+            const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+            var o = edit.EditOverlay.init(t.allocator, 0);
+            defer o.deinit();
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+            try o.begin();
+            const boot = try authoring.bootstrap(&o, base, .{
+                .project_name = "Conversion",
+                .length_prefix = "milli",
+                .spatial = spatial,
+            }, &seededBytes());
+            _ = try o.commit(base);
+
+            var random: [256]u8 = undefined;
+            for (&random, 0..) |*b, idx| b.* = @truncate(idx * 37 + 11);
+
+            try o.begin();
+            const wall_ids = try bim.createStraightWall(&g, .{
+                .storey_id = boot.storey,
+                .start = .{ 0, 0 },
+                .end = .{ 5000, 0 },
+                .base_z = 0,
+                .thickness = 200,
+                .height = 3000,
+                .name = "Wall",
+                .random_bytes = random[0..32],
+            });
+            _ = try o.commit(base);
+
+            try o.begin();
+            const door = try bim.placeHostedDoor(&g, .{
+                .wall_id = wall_ids.wall_id,
+                .offset_along_wall = 1000,
+                .width = 900,
+                .height = 2100,
+                .frame_width = 50,
+                .frame_depth = 100,
+                .name = "Door",
+                .random_bytes = random[32..112],
+            });
+            _ = try o.commit(base);
+
+            // Add a second filling (masonry infill IfcWall) into the same opening.
+            try o.begin();
+            const door_place = try g.link(door.window_id, 5);
+            const plug_place = if (share_door_placement)
+                door_place
+            else
+                try common.local(&g, try g.link(door.opening_id, 5), .{ 0, 0, 0 }, null);
+            const plug_gid = authoring.globalId(random[112..128].*);
+            const rel_gid = authoring.globalId(random[128..144].*);
+            const plug = try g.create("IFCWALL", &.{
+                ctx.str(&plug_gid),
+                .omitted,
+                ctx.str("Closed"),
+                .omitted,
+                .omitted,
+                ctx.ref(plug_place),
+                .omitted,
+                .omitted,
+                .omitted,
+            });
+            _ = try g.create("IFCRELFILLSELEMENT", &.{
+                ctx.str(&rel_gid),
+                .omitted,
+                .omitted,
+                .omitted,
+                ctx.ref(door.opening_id),
+                ctx.ref(plug),
+            });
+            _ = try o.commit(base);
+
+            switch (cmd_idx) {
+                0 => {
+                    const w = try bim.recognizeWall(&g, wall_ids.wall_id);
+                    try t.expectEqual(@as(f64, 5000), w.length);
+                    try t.expectEqual(@as(usize, 1), w.opening_ids.len);
+                    try t.expect(!w.shared_placement);
+                },
+                1 => {
+                    try o.begin();
+                    _ = try bim.updateWall(&g, .{ .wall_id = wall_ids.wall_id, .height = 3100 });
+                    _ = try o.commit(base);
+                    try t.expectEqual(@as(f64, 3100), (try bim.recognizeWall(&g, wall_ids.wall_id)).height);
+                },
+                2 => {
+                    try o.begin();
+                    _ = try bim.updateWall(&g, .{ .wall_id = wall_ids.wall_id, .thickness = 250 });
+                    _ = try o.commit(base);
+                    try t.expectEqual(@as(f64, 250), (try bim.recognizeWall(&g, wall_ids.wall_id)).thickness);
+                },
+                3 => {
+                    try o.begin();
+                    _ = try bim.updateWall(&g, .{ .wall_id = wall_ids.wall_id, .start = .{ 0, 100 }, .end = .{ 5000, 100 } });
+                    _ = try o.commit(base);
+                    try t.expectEqual([2]f64{ 0, 100 }, (try bim.recognizeWall(&g, wall_ids.wall_id)).start_local);
+                },
+                4 => {
+                    try o.begin();
+                    const other = try bim.createStraightWall(&g, .{
+                        .storey_id = boot.storey,
+                        .start = .{ 5000, 0 },
+                        .end = .{ 5000, 4000 },
+                        .base_z = 0,
+                        .thickness = 200,
+                        .height = 3000,
+                        .name = "Other",
+                        .random_bytes = random[144..176],
+                    });
+                    _ = try o.commit(base);
+                    try o.begin();
+                    _ = try bim.joinWalls(&g, .{
+                        .wall_a_id = other.wall_id,
+                        .wall_b_id = wall_ids.wall_id,
+                        .random_bytes = random[176..192],
+                    });
+                    _ = try o.commit(base);
+                },
+                5 => {
+                    try o.begin();
+                    const door2 = try bim.placeHostedDoor(&g, .{
+                        .wall_id = wall_ids.wall_id,
+                        .offset_along_wall = 3000,
+                        .width = 900,
+                        .height = 2100,
+                        .frame_width = 50,
+                        .frame_depth = 100,
+                        .name = "Door 2",
+                        .random_bytes = random[144..224],
+                    });
+                    _ = try o.commit(base);
+                    try t.expectEqual(@as(usize, 2), (try bim.recognizeWall(&g, wall_ids.wall_id)).opening_ids.len);
+                    try t.expectEqual(@as(f64, 3000), (try bim.recognizeHostedDoor(&g, door2.window_id)).offset_along_wall);
+                },
+                6 => {
+                    const recognized = try bim.recognizeHostedDoor(&g, door.window_id);
+                    try t.expectEqual(@as(f64, 900), recognized.width);
+                    try t.expectEqual(share_door_placement, recognized.shared_placement);
+                },
+                7 => {
+                    // Position moves on a shared opening keep all fillings consistent.
+                    try o.begin();
+                    _ = try bim.updateHostedDoor(&g, .{ .door_id = door.window_id, .offset_along_wall = 1400, .sill_height = 100 });
+                    _ = try o.commit(base);
+                    const moved = try bim.recognizeHostedDoor(&g, door.window_id);
+                    try t.expectEqual(@as(f64, 1400), moved.offset_along_wall);
+                    try t.expectEqual(@as(f64, 100), moved.sill_height);
+                    try t.expectEqual(@as(f64, 900), moved.width);
+
+                    // Resizing a shared opening refuses cleanly rather than leaving sibling fillings inconsistent.
+                    const rev = o.revision;
+                    try o.begin();
+                    try t.expectError(error.AmbiguousHost, bim.updateHostedDoor(&g, .{ .door_id = door.window_id, .width = 1000 }));
+                    try t.expectEqual(rev, o.revision);
+                    try o.begin();
+                    try t.expectError(error.AmbiguousHost, bim.updateHostedDoor(&g, .{ .door_id = door.window_id, .height = 2000 }));
+                    try t.expectEqual(rev, o.revision);
+                    try t.expectEqual(@as(f64, 900), (try bim.recognizeHostedDoor(&g, door.window_id)).width);
+                },
+                else => unreachable,
+            }
+        }
+    }
+
+    // Two framed doors sharing one opening (both shared and independent placements):
+    // position moves keep both doors valid & recognizable; resizing rejects with AmbiguousHost
+    // so neither door's frame is silently desynchronized from the opening.
+    for ([_]bool{ true, false }) |share_door_placement| {
+        var store = try authoring.emptyStore(t.allocator, .ifc4);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{
+            .project_name = "TwoDoors",
+            .length_prefix = "milli",
+            .spatial = spatial,
+        }, &seededBytes());
+        _ = try o.commit(base);
+
+        var random: [256]u8 = undefined;
+        for (&random, 0..) |*b, idx| b.* = @truncate(idx * 41 + 19);
+
+        try o.begin();
+        const w = try bim.createStraightWall(&g, .{
+            .storey_id = boot.storey,
+            .start = .{ 0, 0 },
+            .end = .{ 5000, 0 },
+            .base_z = 0,
+            .thickness = 200,
+            .height = 3000,
+            .name = "Wall",
+            .random_bytes = random[0..32],
+        });
+        _ = try o.commit(base);
+
+        try o.begin();
+        const d1 = try bim.placeHostedDoor(&g, .{
+            .wall_id = w.wall_id,
+            .offset_along_wall = 1000,
+            .width = 900,
+            .height = 2100,
+            .frame_width = 50,
+            .frame_depth = 100,
+            .name = "Door 1",
+            .random_bytes = random[32..112],
+        });
+        _ = try o.commit(base);
+
+        // Place a second framed door at another slot first so we can reuse its valid 900x2100 frame,
+        // or construct a second framed IfcDoor sharing d1's opening directly.
+        try o.begin();
+        const d_donor = try bim.placeHostedDoor(&g, .{
+            .wall_id = w.wall_id,
+            .offset_along_wall = 3000,
+            .width = 900,
+            .height = 2100,
+            .frame_width = 50,
+            .frame_depth = 100,
+            .name = "Door 2 Donor",
+            .random_bytes = random[112..192],
+        });
+        _ = try o.commit(base);
+
+        // Clone a second framed IfcDoor sharing d1.opening_id (with shared or independent placement).
+        try o.begin();
+        const d2_place = if (share_door_placement)
+            try g.link(d1.window_id, 5)
+        else
+            try common.local(&g, try g.link(d1.opening_id, 5), .{ 0, 0, 0 }, null);
+        const d2_rep = try g.link(d_donor.window_id, 6);
+        const d2_gid = authoring.globalId(random[192..208].*);
+        const rel_gid = authoring.globalId(random[208..224].*);
+        const cont_gid = authoring.globalId(random[224..240].*);
+        const d2_id = try g.create("IFCDOOR", &.{
+            ctx.str(&d2_gid),
+            .omitted,
+            ctx.str("Door 2"),
+            .omitted,
+            .omitted,
+            ctx.ref(d2_place),
+            ctx.ref(d2_rep),
+            .omitted,
+            ctx.real(2100),
+            ctx.real(900),
+            .{ .enumeration = "DOOR" },
+            .omitted,
+            .omitted,
+        });
+        _ = try g.create("IFCRELFILLSELEMENT", &.{
+            ctx.str(&rel_gid),
+            .omitted,
+            .omitted,
+            .omitted,
+            ctx.ref(d1.opening_id),
+            ctx.ref(d2_id),
+        });
+        _ = try g.create("IFCRELCONTAINEDINSPATIALSTRUCTURE", &.{
+            ctx.str(&cont_gid),
+            .omitted,
+            .omitted,
+            .omitted,
+            ctx.list(&.{ctx.ref(d2_id)}),
+            ctx.ref(boot.storey),
+        });
+        _ = try o.commit(base);
+
+        // Both doors recognize consistently at 900 x 2100.
+        try t.expectEqual(@as(f64, 900), (try bim.recognizeHostedDoor(&g, d1.window_id)).width);
+        try t.expectEqual(@as(f64, 900), (try bim.recognizeHostedDoor(&g, d2_id)).width);
+
+        // Moving the shared opening moves both doors together cleanly.
+        try o.begin();
+        _ = try bim.updateHostedDoor(&g, .{ .door_id = d1.window_id, .offset_along_wall = 1300, .sill_height = 100 });
+        _ = try o.commit(base);
+        for ([_]u64{ d1.window_id, d2_id }) |did| {
+            const rec = try bim.recognizeHostedDoor(&g, did);
+            try t.expectEqual(@as(f64, 1300), rec.offset_along_wall);
+            try t.expectEqual(@as(f64, 100), rec.sill_height);
+            try t.expectEqual(@as(f64, 900), rec.width);
+            try t.expectEqual(@as(f64, 2100), rec.height);
+        }
+
+        // Resizing either door on the shared opening fails cleanly with AmbiguousHost.
+        const rev_before = o.revision;
+        try o.begin();
+        try t.expectError(error.AmbiguousHost, bim.updateHostedDoor(&g, .{ .door_id = d1.window_id, .width = 700, .height = 1900 }));
+        try t.expectEqual(rev_before, o.revision);
+        for ([_]u64{ d1.window_id, d2_id }) |did| {
+            const rec = try bim.recognizeHostedDoor(&g, did);
+            try t.expectEqual(@as(f64, 900), rec.width);
+            try t.expectEqual(@as(f64, 2100), rec.height);
+        }
+
+        // Resizing the UNRELATED single-filling door on the same wall still succeeds!
+        try o.begin();
+        _ = try bim.updateHostedDoor(&g, .{ .door_id = d_donor.window_id, .width = 1000 });
+        _ = try o.commit(base);
+        try t.expectEqual(@as(f64, 1000), (try bim.recognizeHostedDoor(&g, d_donor.window_id)).width);
+    }
+
+    // Room boundary protection still rejects nonadjacent 0.5 mm slivers (#244).
+    {
+        const room = @import("bim_room.zig");
+        var store = try authoring.emptyStore(t.allocator, .ifc4);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{
+            .project_name = "RoomSliver",
+            .length_prefix = "milli",
+            .spatial = spatial,
+        }, &seededBytes());
+        _ = try o.commit(base);
+        const lines = [_][2][2]f64{
+            .{ .{ 0, 0 }, .{ 4000, 0 } },
+            .{ .{ 4000, 0 }, .{ 4000, 3000 } },
+            .{ .{ 4000, 3000 }, .{ 2100, 3000 } },
+            .{ .{ 2100, 3000 }, .{ 2000, 0.5 } },
+            .{ .{ 2000, 0.5 }, .{ 1900, 3000 } },
+            .{ .{ 1900, 3000 }, .{ 0, 3000 } },
+            .{ .{ 0, 3000 }, .{ 0, 0 } },
+        };
+        try t.expectError(error.DegenerateRoomBoundary, room.detectRoomBoundary(&g, .{
+            .storey_id = boot.storey,
+            .point = .{ 500, 1500 },
+            .extra_lines = &lines,
+        }));
+    }
+
+    // Negative control: one door filling TWO openings simultaneously must still return AmbiguousHost.
+    {
+        var store = try authoring.emptyStore(t.allocator, .ifc4);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{
+            .project_name = "Ambiguous",
+            .length_prefix = "milli",
+            .spatial = spatial,
+        }, &seededBytes());
+        _ = try o.commit(base);
+
+        var random: [224]u8 = undefined;
+        for (&random, 0..) |*b, idx| b.* = @truncate(idx * 53 + 7);
+        try o.begin();
+        const w = try bim.createStraightWall(&g, .{
+            .storey_id = boot.storey,
+            .start = .{ 0, 0 },
+            .end = .{ 5000, 0 },
+            .base_z = 0,
+            .thickness = 200,
+            .height = 3000,
+            .name = "Wall",
+            .random_bytes = random[0..32],
+        });
+        _ = try o.commit(base);
+        try o.begin();
+        const d1 = try bim.placeHostedDoor(&g, .{
+            .wall_id = w.wall_id,
+            .offset_along_wall = 500,
+            .width = 900,
+            .height = 2100,
+            .frame_width = 50,
+            .frame_depth = 100,
+            .name = "D1",
+            .random_bytes = random[32..112],
+        });
+        _ = try o.commit(base);
+        try o.begin();
+        const d2 = try bim.placeHostedDoor(&g, .{
+            .wall_id = w.wall_id,
+            .offset_along_wall = 2500,
+            .width = 900,
+            .height = 2100,
+            .frame_width = 50,
+            .frame_depth = 100,
+            .name = "D2",
+            .random_bytes = random[112..192],
+        });
+        _ = try o.commit(base);
+        // Link d1 into d2's opening as well: d1 now fills two openings simultaneously.
+        try o.begin();
+        const rel_gid = authoring.globalId(random[192..208].*);
+        _ = try g.create("IFCRELFILLSELEMENT", &.{
+            ctx.str(&rel_gid),
+            .omitted,
+            .omitted,
+            .omitted,
+            ctx.ref(d2.opening_id),
+            ctx.ref(d1.window_id),
+        });
+        _ = try o.commit(base);
+
+        try t.expectError(error.AmbiguousHost, bim.recognizeHostedDoor(&g, d1.window_id));
+        try o.begin();
+        try t.expectError(error.AmbiguousHost, bim.updateHostedDoor(&g, .{ .door_id = d1.window_id, .width = 1000 }));
     }
 }

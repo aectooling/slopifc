@@ -282,7 +282,25 @@ pub noinline fn singleBox(g: *const Graph, id: u64, allow_axis: bool) !Rect {
     if (items.len != 1) return error.UnsupportedBody;
     return rect(g, items[0]);
 }
+/// All building elements filling `opening` via `IfcRelFillsElement`.
+/// IFC allows `IfcOpeningElement.HasFillings` to hold zero, one, or many
+/// fillings (e.g. an old door and a masonry infill sharing one opening).
+pub noinline fn openingFillings(g: *const Graph, opening: u64) ![]const u64 {
+    @branchHint(.cold);
+    var out: std.ArrayList(u64) = .empty;
+    for (try g.related(opening, "IFCRELFILLSELEMENT")) |r| if (try g.link(r, 4) == opening) {
+        const fill = try g.link(r, 5);
+        if (fill == 0) continue;
+        if (!g.isA(fill, "IFCELEMENT") or g.isA(fill, "IFCOPENINGELEMENT")) return error.AmbiguousHost;
+        if (std.mem.indexOfScalar(u64, out.items, fill) == null) try out.append(g.a, fill);
+    };
+    return out.items;
+}
 pub fn shared(g: *const Graph, id: u64, slot: usize, owned: []const u64) anyerror!bool {
+    @branchHint(.cold);
+    return sharedExcept(g, id, slot, owned, &.{});
+}
+pub fn sharedExcept(g: *const Graph, id: u64, slot: usize, owned: []const u64, allowed_products: []const u64) anyerror!bool {
     @branchHint(.cold);
     const target = try g.link(id, slot);
     if (target == 0) return false;
@@ -294,12 +312,17 @@ pub fn shared(g: *const Graph, id: u64, slot: usize, owned: []const u64) anyerro
             for (owned) |child| {
                 if (child == 0 or try g.link(child, 5) != h) continue;
                 // An owned branch can itself carry an unrelated occurrence.
-                const fill = if (g.isA(child, "IFCOPENINGELEMENT")) try inverse(g, child, "IFCRELFILLSELEMENT", 4, 5) else 0;
-                if (fill != 0 and (!g.isA(fill, "IFCELEMENT") or g.isA(fill, "IFCOPENINGELEMENT"))) return error.AmbiguousHost;
-                if (try shared(g, child, 5, if (fill == 0) &.{} else &.{fill})) return true;
+                const is_opening = g.isA(child, "IFCOPENINGELEMENT");
+                const fills = if (is_opening) try openingFillings(g, child) else &.{};
+                const sibling_allowed: []const u64 = if (is_opening) &.{} else owned;
+                if (try sharedExcept(g, child, 5, fills, sibling_allowed)) return true;
                 break;
             } else return true;
-        } else if (try g.link(h, slot) == target) return true;
+        } else if (try g.link(h, slot) == target) {
+            if (std.mem.indexOfScalar(u64, allowed_products, h) != null) continue;
+            if (slot == 5 and std.mem.indexOfScalar(u64, owned, h) != null) continue;
+            return true;
+        }
     }
     return false;
 }

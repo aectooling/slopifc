@@ -430,19 +430,27 @@ pub const WindowUpdate = struct { window_id: u64, offset_along_wall: ?f64 = null
 fn moveOpening(g: *const Graph, opening: u64, parent: u64, origin: Vec3) !void {
     @branchHint(.cold);
     const old = try g.link(opening, 5);
-    const fill = try inverse(g, opening, "IFCRELFILLSELEMENT", 4, 5);
-    if (fill != 0) {
+    const fills = try common.openingFillings(g, opening);
+    for (fills) |fill| {
         const win_at = try g.link(fill, 5);
+        if (win_at == old) continue;
         if (!g.is(win_at, "IFCLOCALPLACEMENT") or try g.link(win_at, 0) != old) return error.UnsupportedPlacement;
     }
     if (try g.link(old, 0) == parent) {
         const frame = try g.axis(try g.link(old, 1));
         if (near(frame.origin[0], origin[0]) and near(frame.origin[1], origin[1]) and near(frame.origin[2], origin[2])) return;
     }
-    const at = try changePlacement(g, opening, parent, try axis3(g, origin, null), try shared(g, opening, 5, &.{fill}));
-    if (fill != 0 and at != old) {
-        const win_at = try g.link(fill, 5);
-        _ = try changePlacement(g, fill, at, try g.link(win_at, 1), try shared(g, fill, 5, &.{}));
+    const at = try changePlacement(g, opening, parent, try axis3(g, origin, null), try shared(g, opening, 5, fills));
+    if (at != old) {
+        for (fills) |fill| {
+            const win_at = try g.link(fill, 5);
+            if (win_at == old) {
+                try g.set(fill, 5, ref(at));
+                continue;
+            }
+            if (try g.link(win_at, 0) == at) continue;
+            _ = try changePlacement(g, fill, at, try g.link(win_at, 1), try common.sharedExcept(g, fill, 5, &.{}, fills));
+        }
     }
 }
 pub fn updateWall(g: *const Graph, i: WallUpdate) !Ids {
@@ -569,6 +577,7 @@ fn updateHostedOpening(g: *const Graph, i: WindowUpdate, door: bool) !Ids {
     const b: Bounds = .{ .offset = i.offset_along_wall orelse win.offset_along_wall, .sill = i.sill_height orelse win.sill_height, .w = i.width orelse win.width, .h = i.height orelse win.height };
     try validateOpening(g, wall, win.wall_id, win.opening_id, b);
     const resize = b.w != win.width or b.h != win.height;
+    if (resize and (try common.openingFillings(g, win.opening_id)).len > 1) return error.AmbiguousHost;
     const frame = if (resize) (readFrame(g, win, door) catch |err| return if (door and err != error.OutOfMemory) error.UnsupportedDoorFrame else err) else null;
     const ob = try singleBox(g, win.opening_id, false);
     var origin = openingOrigin(wall, b);
