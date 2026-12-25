@@ -602,6 +602,63 @@ it('nests cross-instance stitched holes, keeps overlapping wall SVG fills solid,
     expect(holeCrop.elements[0]!.polygons).toHaveLength(1)
   }
 
+  // 1b6. Coincident holes reparenting onto the same receiving polygon are deduplicated:
+  //      closed [4m, 0.5m] + closed [1m, 0.5m] + stitched 2m ring (in both orders).
+  const closed1WithTinyHole = verticalRibbonMesh([...ringOf(1.5, 2.5), ...ringOf(1.75, 2.25)])
+  for (const order of [
+    [outerWithTinyHole, closed1WithTinyHole, holeHalfA, holeHalfB],
+    [holeHalfB, holeHalfA, closed1WithTinyHole, outerWithTinyHole],
+  ]) {
+    const data = makeWallRenderData(order)
+    const plan = slicePlanCut({ renderData: data, typeNames: wallTypeNames, absoluteElevationMetres: 1.0 })
+    expect(plan.elements).toHaveLength(1)
+    expect(plan.elements[0]!.segments).toHaveLength(0)
+    expect(plan.elements[0]!.polygons.map(p => [signedArea(p.outer), ...p.holes.map(signedArea)])).toEqual([
+      [16, -4],
+      [1, -0.25],
+    ])
+    const voidCropDedup = slicePlanCut({
+      renderData: data,
+      typeNames: wallTypeNames,
+      absoluteElevationMetres: 1.0,
+      cropEngineeringXY: [1.85, 1.85, 2.15, 2.15],
+    })
+    expect(voidCropDedup.elements).toHaveLength(0)
+    const dedupDxf = emitPlanDxf(plan, { includeHatches: true })
+    expect(dedupDxf.match(/\nLWPOLYLINE\n/g)?.length).toBe(4) // 2 outers + 2 unique holes (not 3)
+  }
+
+  // 1b7. Depth-30 overlapping-nested DAG stays fast (O(1) ancestor lookup, no exponential recursion).
+  const deepMeshes: { vertices: Float32Array; indices: Uint32Array }[] = []
+  for (let d = 0; d < 30; d++) {
+    const r = 100 - d * 2
+    // Two overlapping squares at each depth level sharing a stitched inner hole at the next depth.
+    // Put a tiny existing hole inside the outermost mesh (d=0) so existing_hole ancestorSources lookup runs at full depth 30.
+    const leftOuter: (readonly [PlanPoint, PlanPoint])[] = [
+      [[-r - 0.5, -r], [r - 0.5, -r]], [[r - 0.5, -r], [r - 0.5, r]],
+      [[r - 0.5, r], [-r - 0.5, r]], [[-r - 0.5, r], [-r - 0.5, -r]],
+    ]
+    if (d === 0) leftOuter.push(...ringOf(-1, 1))
+    deepMeshes.push(verticalRibbonMesh(leftOuter))
+    deepMeshes.push(verticalRibbonMesh([
+      [[-r + 0.5, -r], [r + 0.5, -r]], [[r + 0.5, -r], [r + 0.5, r]],
+      [[r + 0.5, r], [-r + 0.5, r]], [[-r + 0.5, r], [-r + 0.5, -r]],
+    ]))
+    const h = r - 1
+    deepMeshes.push(verticalRibbonMesh([[[-h, -h], [h, -h]], [[h, -h], [h, h]]]))
+    deepMeshes.push(verticalRibbonMesh([[[h, h], [-h, h]], [[-h, h], [-h, -h]]]))
+  }
+  const deepT0 = performance.now()
+  const deepPlan = slicePlanCut({
+    renderData: makeWallRenderData(deepMeshes),
+    typeNames: wallTypeNames,
+    absoluteElevationMetres: 1.0,
+  })
+  const deepMs = performance.now() - deepT0
+  expect(deepPlan.elements).toHaveLength(1)
+  expect(deepPlan.elements[0]!.polygons.length).toBe(61) // 60 overlapping squares + innermost 2x2 solid inside depth-29 hole
+  expect(deepMs).toBeLessThan(1000)
+
   // 1c. Two overlapping 4x4 watertight boxes offset by 1 m, each with its own stitched 0.5x0.5 cutout,
   //     must never nest one box into the other (in either instance order).
   const boxA = verticalRibbonMesh([[[0, 0], [4, 0]], [[4, 0], [4, 4]], [[4, 4], [0, 4]], [[0, 4], [0, 0]]])

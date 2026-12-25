@@ -187,12 +187,36 @@ function pointOnSegment(p: PlanPoint, a: PlanPoint, b: PlanPoint): boolean {
   return straight(a, p, b)
 }
 
-function pointOnOrInside(ring: readonly PlanPoint[], p: PlanPoint): boolean {
-  if (contains(ring as PlanPoint[], p)) return true
+function pointOnRing(ring: readonly PlanPoint[], p: PlanPoint): boolean {
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
     if (pointOnSegment(p, ring[j]!, ring[i]!)) return true
   }
   return false
+}
+
+function pointOnOrInside(ring: readonly PlanPoint[], p: PlanPoint): boolean {
+  return contains(ring as PlanPoint[], p) || pointOnRing(ring, p)
+}
+
+function ringBoundaryOn(a: readonly PlanPoint[], b: readonly PlanPoint[]): boolean {
+  for (let i = 0; i < a.length; i++) {
+    const u = a[i]!, v = a[(i + 1) % a.length]!
+    if (!pointOnRing(b, u)) return false
+    if (!pointOnRing(b, [(u[0] + v[0]) * 0.5, (u[1] + v[1]) * 0.5])) return false
+  }
+  return true
+}
+
+/** True when two simple closed rings trace the same boundary within `weld`. */
+function ringsCoincident(a: readonly PlanPoint[], b: readonly PlanPoint[]): boolean {
+  return ringBoundaryOn(a, b) && ringBoundaryOn(b, a)
+}
+
+function addUniqueHole(polygon: PlanPolygon, ring: PlanPoint[]): void {
+  const hole = canonicalRing(ring, false)
+  if (!polygon.holes.some(existing => ringsCoincident(existing, hole))) {
+    polygon.holes.push(hole)
+  }
 }
 
 function segmentsProperlyCross(a: PlanPoint, b: PlanPoint, c: PlanPoint, d: PlanPoint): boolean {
@@ -249,15 +273,13 @@ export function mergeStitchedPolygons(existing: readonly PlanSourcedPolygon[], s
     kind: RingKind
     sourceId: number
     solid: PlanPolygon | undefined
-    parents: RingNode[]
+    ancestorSources: Set<number>
   }
 
-  const hasAncestorSource = (node: RingNode, sourceId: number): boolean => {
-    if (node.sourceId === sourceId) return true
-    for (const parent of node.parents) {
-      if (hasAncestorSource(parent, sourceId)) return true
+  const recordParents = (node: RingNode, parents: readonly RingNode[]) => {
+    for (const parent of parents) {
+      for (const id of parent.ancestorSources) node.ancestorSources.add(id)
     }
-    return false
   }
 
   const minimalContaining = (candidates: readonly RingNode[]): RingNode[] =>
@@ -265,15 +287,15 @@ export function mergeStitchedPolygons(existing: readonly PlanSourcedPolygon[], s
 
   const nodes: RingNode[] = []
   for (const { polygon: p, sourceId } of existing) {
-    nodes.push({ ring: p.outer, area: Math.abs(signedArea(p.outer)), kind: 'existing_outer', sourceId, solid: undefined, parents: [] })
+    nodes.push({ ring: p.outer, area: Math.abs(signedArea(p.outer)), kind: 'existing_outer', sourceId, solid: undefined, ancestorSources: new Set([sourceId]) })
     for (const h of p.holes) {
-      nodes.push({ ring: h, area: Math.abs(signedArea(h)), kind: 'existing_hole', sourceId, solid: undefined, parents: [] })
+      nodes.push({ ring: h, area: Math.abs(signedArea(h)), kind: 'existing_hole', sourceId, solid: undefined, ancestorSources: new Set([sourceId]) })
     }
   }
   for (const p of stitched) {
-    nodes.push({ ring: p.outer, area: Math.abs(signedArea(p.outer)), kind: 'stitched', sourceId: -1, solid: undefined, parents: [] })
+    nodes.push({ ring: p.outer, area: Math.abs(signedArea(p.outer)), kind: 'stitched', sourceId: -1, solid: undefined, ancestorSources: new Set() })
     for (const h of p.holes) {
-      nodes.push({ ring: h, area: Math.abs(signedArea(h)), kind: 'stitched', sourceId: -1, solid: undefined, parents: [] })
+      nodes.push({ ring: h, area: Math.abs(signedArea(h)), kind: 'stitched', sourceId: -1, solid: undefined, ancestorSources: new Set() })
     }
   }
   nodes.sort((a, b) => b.area - a.area)
@@ -292,32 +314,30 @@ export function mergeStitchedPolygons(existing: readonly PlanSourcedPolygon[], s
         c => c.solid !== undefined && (c.kind === 'stitched' || c.sourceId === node.sourceId),
       )
       if (allowedSolids.length) {
-        const hole = canonicalRing(node.ring, false)
-        for (const parent of allowedSolids) parent.solid!.holes.push(hole)
-        node.parents = allowedSolids
+        for (const parent of allowedSolids) addUniqueHole(parent.solid!, node.ring)
+        recordParents(node, allowedSolids)
       } else {
         const poly: PlanPolygon = { outer: canonicalRing(node.ring, true), holes: [] }
         node.solid = poly
-        node.parents = minimal.filter(c => c.solid === undefined)
+        recordParents(node, minimal.filter(c => c.solid === undefined))
         result.push(poly)
       }
     } else if (node.kind === 'existing_hole') {
       const containing: RingNode[] = []
       for (const candidate of placed) {
-        if ((candidate.kind === 'stitched' || hasAncestorSource(candidate, node.sourceId)) && ringContainsRing(candidate.ring, node.ring)) {
+        if ((candidate.kind === 'stitched' || candidate.ancestorSources.has(node.sourceId)) && ringContainsRing(candidate.ring, node.ring)) {
           containing.push(candidate)
         }
       }
       const minimal = minimalContaining(containing)
       const solidParents = minimal.filter(c => c.solid !== undefined)
       if (solidParents.length) {
-        const hole = canonicalRing(node.ring, false)
-        for (const parent of solidParents) parent.solid!.holes.push(hole)
-        node.parents = solidParents
+        for (const parent of solidParents) addUniqueHole(parent.solid!, node.ring)
+        recordParents(node, solidParents)
       } else {
         const poly: PlanPolygon = { outer: canonicalRing(node.ring, true), holes: [] }
         node.solid = poly
-        node.parents = minimal
+        recordParents(node, minimal)
         result.push(poly)
       }
     } else {
@@ -328,13 +348,12 @@ export function mergeStitchedPolygons(existing: readonly PlanSourcedPolygon[], s
       const minimal = minimalContaining(containing)
       const solidParents = minimal.filter(c => c.solid !== undefined)
       if (solidParents.length) {
-        const hole = canonicalRing(node.ring, false)
-        for (const parent of solidParents) parent.solid!.holes.push(hole)
-        node.parents = solidParents
+        for (const parent of solidParents) addUniqueHole(parent.solid!, node.ring)
+        recordParents(node, solidParents)
       } else {
         const poly: PlanPolygon = { outer: canonicalRing(node.ring, true), holes: [] }
         node.solid = poly
-        node.parents = minimal
+        recordParents(node, minimal)
         result.push(poly)
       }
     }
