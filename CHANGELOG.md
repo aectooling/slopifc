@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Localized planar CSG cuts, multi-level spatial plane-hash indexing, windowed plane-pair tracing, and face-backed opening intersection pre-checks allow large triangulated ground meshes and thin curved plates with hundreds of openings to cut cleanly within the per-product work budget (#133, #148).
 - `IfcAdvancedBrep` faces on an `IfcSphericalSurface` or an `IfcToroidalSurface` are drawn, with or without a seam and with any holes. A record for a face that cannot be drawn names its surface or curve (#255).
 - `IfcSweptDiskSolidPolygonal` rounds its corners with a `FilletRadius` (#125).
 - A solid with several large curved faces is drawn coarser instead of left out when it exceeds its limits, and one large face no longer depends on how late it does (#122).
