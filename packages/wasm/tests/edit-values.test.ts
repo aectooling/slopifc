@@ -799,3 +799,59 @@ it('uninstalls oom_reclaim on slopifc_wasm_close and handles OOM pressure and re
     raw.close(second.handle)
   }
 })
+
+it('honors typed scalar wrapper on empty properties in setProperty and accepts plain values in setPropertyValues (#139)', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const runtime = await createSlopIfc({ wasmBinary })
+  const source = new TextEncoder().encode([
+    'ISO-10303-21;',
+    'HEADER;',
+    "FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');",
+    "FILE_NAME('p139.ifc','2026-01-01T00:00:00',(''),(''),'','','');",
+    "FILE_SCHEMA(('IFC4'));",
+    'ENDSEC;',
+    'DATA;',
+    "#10=IFCPUMP('0000000000000000000010',$,'Pump',$,$,$,$,$,$);",
+    "#20=IFCPROPERTYSINGLEVALUE('Full',$,IFCIDENTIFIER('A'),$);",
+    "#21=IFCPROPERTYSINGLEVALUE('Empty',$,$,$);",
+    "#30=IFCPROPERTYSET('0000000000000000000030',$,'Set',$,(#20,#21));",
+    "#40=IFCRELDEFINESBYPROPERTIES('0000000000000000000040',$,$,$,(#10),#30);",
+    'ENDSEC;',
+    'END-ISO-10303-21;',
+    '',
+  ].join('\n'))
+  const model = await runtime.open(source)
+  try {
+    // Plain value on empty property still requires explicit valueType.
+    expect(() => model.edit.setProperty(10n, 'Set', 'Empty', 'B')).toThrow(/property_type_change|explicit valueType/i)
+    // Typed scalar on empty property honors its explicit wrapper type.
+    model.edit.setProperty(10n, 'Set', 'Empty', {
+      kind: 'typed',
+      name: 'IfcIdentifier',
+      value: { kind: 'string', value: 'B' },
+    })
+    const emptyNominal = model.getEntities().get(21n)!.get('NominalValue')
+    expect(emptyNominal).toMatchObject({ kind: 'typed', typeName: 'IFCIDENTIFIER' })
+    expect(emptyNominal.kind === 'typed' && emptyNominal.values[0]).toMatchObject({ kind: 'string', value: 'B' })
+
+    // Wrong typed wrapper on populated property is still refused without convert: true.
+    expect(() => model.edit.setProperty(10n, 'Set', 'Full', {
+      kind: 'typed',
+      name: 'IfcLabel',
+      value: { kind: 'string', value: 'D' },
+    })).toThrow(/IFCIDENTIFIER/i)
+
+    // Plain value in setPropertyValues preserves existing wrapper.
+    model.edit.setPropertyValues([{
+      products: [10n],
+      propertySet: 30n,
+      property: 20n,
+      value: { kind: 'string', value: 'E' },
+    }])
+    const fullNominal = model.getEntities().get(20n)!.get('NominalValue')
+    expect(fullNominal).toMatchObject({ kind: 'typed', typeName: 'IFCIDENTIFIER' })
+    expect(fullNominal.kind === 'typed' && fullNominal.values[0]).toMatchObject({ kind: 'string', value: 'E' })
+  } finally {
+    model.close()
+  }
+})

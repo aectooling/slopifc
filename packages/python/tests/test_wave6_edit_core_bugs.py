@@ -171,6 +171,129 @@ def test_issue_168_purge_unreferenced_styled_items_and_boolean_operands():
         _validate_ifcopenshell(model.save_buffered().bytes)
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+def test_issue_168_mapped_replacement_reclaims_unshared_map_and_preserves_shared_map(indexed: bool):
+    """#168 (round-1 finding 1): repeated mapped replacement keeps entity count flat while preserving shared maps."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        boot = model.bootstrap(
+            "P",
+            spatial={"site": "S", "building": "B", "storey": "G"},
+            owner={
+                "person": "Test",
+                "organization": "Org",
+                "application": "App",
+                "application_identifier": "app",
+                "application_version": "1",
+                "timestamp": 0,
+            },
+        ).created_ids.bootstrap
+        placed = model.place_geometry(
+            _tetra_asset(1.0),
+            storey_id=boot.storey,
+            name="Desk",
+            ifc_class="IfcFurniture",
+        )
+        desk_id = placed.created_ids.row_ids[0]
+        if indexed:
+            model.prepare_reference_index()
+        else:
+            model.release_reference_index()
+
+        count_after_first = None
+        for height in (2.0, 3.0, 4.0):
+            model.replace_product_geometry(
+                desk_id,
+                _tetra_asset(height),
+                local_placement={"position": [1.0, 0.0, 0.0]},
+            )
+            if count_after_first is None:
+                count_after_first = model.get_state().entity_count
+            assert model.get_state().entity_count == count_after_first
+            assert len(model.by_type("IfcTriangulatedFaceSet")) == 1
+            assert len(model.by_type("IfcStyledItem")) == 1
+            assert len(model.by_type("IfcSurfaceStyle")) == 1
+            assert len(model.by_type("IfcRepresentationMap")) == 1
+
+        assert model.purge_unreferenced().removed_ids == ()
+        _validate_ifcopenshell(model.save_buffered().bytes)
+
+        # Shared IfcRepresentationMap negative control: add a second product referencing the same map.
+        rep_map = model.by_type("IfcRepresentationMap")[0]
+        guid = slopifc.generate_global_id
+        with model.transaction() as tx:
+            new = lambda kind, **values: Ref(tx.create_typed(kind, **values))
+            pt = new("IfcCartesianPoint", Coordinates=[0.0, 0.0, 0.0])
+            ax = new("IfcAxis2Placement3D", Location=pt)
+            lp = new("IfcLocalPlacement", RelativePlacement=ax)
+            op = new("IfcCartesianTransformationOperator3D", LocalOrigin=pt)
+            mi = new("IfcMappedItem", MappingSource=Ref(rep_map.id), MappingTarget=op)
+            rep = new("IfcShapeRepresentation", ContextOfItems=Ref(boot.body_context), RepresentationIdentifier="Body", RepresentationType="MappedRepresentation", Items=[mi])
+            pds = new("IfcProductDefinitionShape", Representations=[rep])
+            other = new("IfcFurniture", GlobalId=guid(), Name="DeskCopy", ObjectPlacement=lp, Representation=pds)
+            new("IfcRelContainedInSpatialStructure", GlobalId=guid(), RelatedElements=[other], RelatingStructure=Ref(boot.storey))
+
+        model.replace_product_geometry(desk_id, _tetra_asset(5.0))
+        # Shared map + its mesh + its styled item MUST survive for DeskCopy.
+        assert model.by_id(rep_map.id) is not None
+        assert len(model.by_type("IfcRepresentationMap")) == 1
+        assert len(model.by_type("IfcTriangulatedFaceSet")) == 2
+        assert len(model.by_type("IfcStyledItem")) == 2
+        _validate_ifcopenshell(model.save_buffered().bytes)
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_issue_168_externally_referenced_styled_item_preserved_on_replacement(indexed: bool):
+    """#168 (round-1 finding 3): replacement succeeds and preserves an externally referenced IfcStyledItem."""
+    with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
+        boot = model.bootstrap(
+            "P",
+            spatial={"site": "S", "building": "B", "storey": "G"},
+            owner={
+                "person": "Test",
+                "organization": "Org",
+                "application": "App",
+                "application_identifier": "app",
+                "application_version": "1",
+                "timestamp": 0,
+            },
+        ).created_ids.bootstrap
+        placed = model.place_geometry(
+            _tetra_asset(1.0),
+            storey_id=boot.storey,
+            name="Desk",
+            ifc_class="IfcFurniture",
+        )
+        desk_id = placed.created_ids.row_ids[0]
+        styled_item = model.by_type("IfcStyledItem")[0]
+        old_mesh_id = styled_item.Item.id
+
+        with model.transaction() as tx:
+            new = lambda kind, **values: Ref(tx.create_typed(kind, **values))
+            mat = new("IfcMaterial", Name="Wood")
+            srep = new("IfcStyledRepresentation", ContextOfItems=Ref(boot.model_context), RepresentationIdentifier="Style", RepresentationType="Style", Items=[Ref(styled_item.id)])
+            new("IfcMaterialDefinitionRepresentation", Representations=[srep], RepresentedMaterial=mat)
+
+        if indexed:
+            model.prepare_reference_index()
+        else:
+            model.release_reference_index()
+
+        before = model.save_buffered().bytes
+        model.replace_product_geometry(desk_id, _tetra_asset(2.0, rgba=None))
+        after = model.save_buffered().bytes
+
+        assert model.by_id(styled_item.id) is not None
+        assert model.by_id(old_mesh_id) is not None
+        assert len(model.by_type("IfcTriangulatedFaceSet")) == 2
+        assert len(model.by_type("IfcStyledItem")) == 1
+        _validate_ifcopenshell(after)
+
+        model.undo()
+        assert model.save_buffered().bytes == before
+        model.redo()
+        assert model.save_buffered().bytes == after
+
+
 # ------------------------------------------------------------------ #151
 
 

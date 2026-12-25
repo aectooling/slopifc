@@ -735,3 +735,231 @@ test "removeRelationshipMember handles IfcExternalReferenceRelationship (#139)" 
     defer r2.deinit(a);
     try t.expectEqualSlices(u64, &.{20}, r2.removed_ids);
 }
+
+test "byog.replaceProductGeometry reclaims unshared mapped geometry and preserves shared maps (#168)" {
+    const authoring = @import("authoring.zig");
+    const byog = @import("byog.zig");
+    const ctx = @import("authoring_context.zig");
+
+    var store = try authoring.emptyStore(a, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(a, 0);
+    defer o.deinit();
+
+    var rand_boot: [256]u8 = @splat(0);
+    for (0..16) |k| std.mem.writeInt(u64, rand_boot[k * 16 + 8 ..][0..8], 300 + k, .big);
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{
+        .project_name = "P",
+        .spatial = .{ .site = "S", .building = "B", .storey = "G" },
+        .owner = .{ .person = "T", .organization = "O", .application = "A", .application_identifier = "id", .application_version = "1", .timestamp = 0 },
+    }, rand_boot[0..authoring.requiredRandomBytes(true)]);
+    _ = try o.commit(base);
+
+    const idx = [_]u32{ 0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3 };
+    const mkAsset = struct {
+        fn make(pos: []const f64) byog.Asset {
+            return .{
+                .mesh = .{ .positions = .{ .f64 = pos }, .indices = &idx, .offsets = &.{ 0, 0 }, .closed = &.{1} },
+                .materials = &.{0},
+                .rgba = &.{.{ 0.6, 0.5, 0.4, 1.0 }},
+                .flags = &.{1},
+                .names = &.{},
+                .name_offsets = &.{ 0, 0 },
+                .parts = &.{0},
+                .groups = &.{ 0, 1 },
+                .nodes = &.{},
+                .frames = .{ .positions = &.{} },
+                .scales = &.{},
+                .mirrored = &.{},
+            };
+        }
+    }.make;
+
+    // Place one furniture product, then replace 3 times with non-identity local_placement (mapped geometry).
+    var rand_place: [32]u8 = @splat(0);
+    std.mem.writeInt(u64, rand_place[8..16], 9101, .big);
+    std.mem.writeInt(u64, rand_place[24..32], 9102, .big);
+    const pos1 = [_]f64{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    var desk_ids: [1]u64 = undefined;
+    var map_ids: [1]u64 = undefined;
+    {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        try o.begin();
+        o.composeBuilders();
+        const row = ctx.list(&.{
+            ctx.ref(boot.storey),
+            .omitted,
+            ctx.str("IfcFurniture"),
+            ctx.str("Desk"),
+            .omitted,
+            .omitted,
+            .omitted,
+            .omitted,
+            .{ .binary = .{ .bit_length = rand_place.len * 8, .data = &rand_place } },
+            ctx.list(&.{}),
+        });
+        try byog.placeOccurrences(&.{ .o = &o, .base = base, .a = scratch.allocator() }, mkAsset(&pos1), &.{row}, &desk_ids, &map_ids);
+        _ = try o.commit(base);
+    }
+
+    var count_after_first: usize = 0;
+    for ([_]f64{ 2, 3, 4 }, 0..) |h, step| {
+        const pos_h = [_]f64{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, h };
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        try o.begin();
+        o.composeBuilders();
+        var out_id: [1]u64 = undefined;
+        var out_map: [1]u64 = undefined;
+        const origin = ctx.list(&.{ ctx.real(1.0), ctx.real(0.0), ctx.real(0.0) });
+        const frame = ctx.list(&.{ origin, .omitted, .omitted });
+        const payload = ctx.list(&.{ ctx.ref(desk_ids[0]), frame, .omitted });
+        try byog.replaceProductGeometry(&.{ .o = &o, .base = base, .a = scratch.allocator() }, mkAsset(&pos_h), payload, 8, &out_id, &out_map);
+        _ = try o.commit(base);
+        if (step == 0) count_after_first = o.live_count;
+        try t.expectEqual(count_after_first, o.live_count);
+        try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCTRIANGULATEDFACESET"));
+        try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCSTYLEDITEM"));
+        try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCSURFACESTYLE"));
+        try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCREPRESENTATIONMAP"));
+    }
+    const purged = try safe.purgeUnreferenced(&o, base, .{}, a);
+    defer purged.deinit(a);
+    try t.expectEqual(@as(usize, 0), purged.removed_ids.len);
+
+    // Negative control: two occurrences sharing one IfcRepresentationMap; replacing one preserves the shared map.
+    var rand_shared: [64]u8 = @splat(0);
+    for (0..4) |k| std.mem.writeInt(u64, rand_shared[k * 16 + 8 ..][0..8], 9200 + k, .big);
+    var shared_ids: [2]u64 = undefined;
+    var shared_maps: [1]u64 = undefined;
+    {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        try o.begin();
+        o.composeBuilders();
+        const row0 = ctx.list(&.{ ctx.ref(boot.storey), .omitted, ctx.str("IfcFurniture"), ctx.str("Chair1"), .omitted, .omitted, .omitted, .omitted, .{ .binary = .{ .bit_length = 256, .data = rand_shared[0..32] } }, ctx.list(&.{}) });
+        const row1 = ctx.list(&.{ ctx.ref(boot.storey), .omitted, ctx.str("IfcFurniture"), ctx.str("Chair2"), .omitted, .omitted, .omitted, .omitted, .{ .binary = .{ .bit_length = 256, .data = rand_shared[32..64] } }, ctx.list(&.{}) });
+        try byog.placeOccurrences(&.{ .o = &o, .base = base, .a = scratch.allocator() }, mkAsset(&pos1), &.{ row0, row1 }, &shared_ids, &shared_maps);
+        _ = try o.commit(base);
+    }
+    try t.expect(shared_maps[0] != 0);
+    {
+        const pos5 = [_]f64{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 5 };
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        try o.begin();
+        o.composeBuilders();
+        var out_id: [1]u64 = undefined;
+        var out_map: [1]u64 = undefined;
+        const payload = ctx.list(&.{ ctx.ref(shared_ids[0]), .omitted, .omitted });
+        try byog.replaceProductGeometry(&.{ .o = &o, .base = base, .a = scratch.allocator() }, mkAsset(&pos5), payload, 8, &out_id, &out_map);
+        _ = try o.commit(base);
+    }
+    // Shared map still exists for Chair2!
+    _ = try props.record(&o, base, shared_maps[0]);
+}
+
+test "byog.replaceProductGeometry preserves externally referenced IfcStyledItem (#168)" {
+    const authoring = @import("authoring.zig");
+    const byog = @import("byog.zig");
+    const ctx = @import("authoring_context.zig");
+
+    var store = try authoring.emptyStore(a, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(a, 0);
+    defer o.deinit();
+
+    var rand_boot: [256]u8 = @splat(0);
+    for (0..16) |k| std.mem.writeInt(u64, rand_boot[k * 16 + 8 ..][0..8], 400 + k, .big);
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{
+        .project_name = "P",
+        .spatial = .{ .site = "S", .building = "B", .storey = "G" },
+        .owner = .{ .person = "T", .organization = "O", .application = "A", .application_identifier = "id", .application_version = "1", .timestamp = 0 },
+    }, rand_boot[0..authoring.requiredRandomBytes(true)]);
+    _ = try o.commit(base);
+
+    const idx = [_]u32{ 0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3 };
+    const pos1 = [_]f64{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    const pos2 = [_]f64{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2 };
+    const asset1: byog.Asset = .{
+        .mesh = .{ .positions = .{ .f64 = &pos1 }, .indices = &idx, .offsets = &.{ 0, 0 }, .closed = &.{1} },
+        .materials = &.{0},
+        .rgba = &.{.{ 0.6, 0.5, 0.4, 1.0 }},
+        .flags = &.{1},
+        .names = &.{},
+        .name_offsets = &.{ 0, 0 },
+        .parts = &.{0},
+        .groups = &.{ 0, 1 },
+        .nodes = &.{},
+        .frames = .{ .positions = &.{} },
+        .scales = &.{},
+        .mirrored = &.{},
+    };
+    const asset2: byog.Asset = .{
+        .mesh = .{ .positions = .{ .f64 = &pos2 }, .indices = &idx, .offsets = &.{ 0, 0 }, .closed = &.{1} },
+        .materials = &.{-1},
+        .rgba = &.{},
+        .flags = &.{},
+        .names = &.{},
+        .name_offsets = &.{0},
+        .parts = &.{0},
+        .groups = &.{ 0, 1 },
+        .nodes = &.{},
+        .frames = .{ .positions = &.{} },
+        .scales = &.{},
+        .mirrored = &.{},
+    };
+
+    var rand_place: [32]u8 = @splat(0);
+    std.mem.writeInt(u64, rand_place[8..16], 9301, .big);
+    std.mem.writeInt(u64, rand_place[24..32], 9302, .big);
+    var desk_ids: [1]u64 = undefined;
+    var map_ids: [1]u64 = undefined;
+    {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        try o.begin();
+        o.composeBuilders();
+        const row = ctx.list(&.{ ctx.ref(boot.storey), .omitted, ctx.str("IfcFurniture"), ctx.str("Desk"), .omitted, .omitted, .omitted, .omitted, .{ .binary = .{ .bit_length = 256, .data = &rand_place } }, ctx.list(&.{}) });
+        try byog.placeOccurrences(&.{ .o = &o, .base = base, .a = scratch.allocator() }, asset1, &.{row}, &desk_ids, &map_ids);
+        _ = try o.commit(base);
+    }
+
+    // Find the placed IfcStyledItem and reference it from an IfcStyledRepresentation + IfcMaterialDefinitionRepresentation.
+    const styled_type = base.schema.entityIndex("IFCSTYLEDITEM").?;
+    var styled_id: u64 = 0;
+    for (0..o.slotHighWater()) |i| {
+        const state = o.state(base, @intCast(i));
+        if (state == .record and state.record.type_id == styled_type) {
+            styled_id = o.idAt(base, @intCast(i));
+            break;
+        }
+    }
+    try t.expect(styled_id != 0);
+    try o.begin();
+    const mat = try o.createTyped(base, "IFCMATERIAL", &.{ .{ .string = "Oak" }, .omitted, .omitted });
+    const styled_rep = try o.createTyped(base, "IFCSTYLEDREPRESENTATION", &.{ .{ .ref = boot.model_context }, .{ .string = "Style" }, .{ .string = "Style" }, .{ .list = &.{.{ .ref = styled_id }} } });
+    _ = try o.createTyped(base, "IFCMATERIALDEFINITIONREPRESENTATION", &.{ .omitted, .omitted, .{ .list = &.{.{ .ref = styled_rep }} }, .{ .ref = mat } });
+    _ = try o.commit(base);
+
+    // Replace geometry: must succeed and keep the externally referenced styled item + old mesh alive.
+    {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        try o.begin();
+        o.composeBuilders();
+        var out_id: [1]u64 = undefined;
+        var out_map: [1]u64 = undefined;
+        const payload = ctx.list(&.{ ctx.ref(desk_ids[0]), .omitted, .omitted });
+        try byog.replaceProductGeometry(&.{ .o = &o, .base = base, .a = scratch.allocator() }, asset2, payload, 8, &out_id, &out_map);
+        _ = try o.commit(base);
+    }
+    _ = try props.record(&o, base, styled_id);
+    try t.expectEqual(@as(usize, 2), countLiveType(&o, base, "IFCTRIANGULATEDFACESET"));
+    try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCSTYLEDITEM"));
+}
