@@ -1558,12 +1558,19 @@ pub fn close(a: A, budget: *Budget, solid: Solid, faces: Faces) Error!Solid {
 /// Neither the material between two of its faces nor the space between them may
 /// lose all its thickness, nor a triangle its area.
 pub fn storable(a: A, budget: *Budget, solid: Solid) Error!bool {
-    if (!budget.narrow or solid.tris.len == 0) return true;
-    const stored = try narrowed(a, solid);
-    for (stored.tris) |t| {
-        const n = vec.cross(vec.sub(stored.verts[t[1]], stored.verts[t[0]]), vec.sub(stored.verts[t[2]], stored.verts[t[0]]));
+    if (solid.tris.len == 0) return true;
+    for (solid.tris) |t| {
+        const p0 = solid.verts[t[0]];
+        const p1 = solid.verts[t[1]];
+        const p2 = solid.verts[t[2]];
+        const s0 = V{ @as(f32, @floatCast(p0[0])), @as(f32, @floatCast(p0[1])), @as(f32, @floatCast(p0[2])) };
+        const s1 = V{ @as(f32, @floatCast(p1[0])), @as(f32, @floatCast(p1[1])), @as(f32, @floatCast(p1[2])) };
+        const s2 = V{ @as(f32, @floatCast(p2[0])), @as(f32, @floatCast(p2[1])), @as(f32, @floatCast(p2[2])) };
+        const n = vec.cross(vec.sub(s1, s0), vec.sub(s2, s0));
         if (magnitude(n) == 0) return false;
     }
+    if (!budget.narrow) return true;
+    const stored = try narrowed(a, solid);
     const checked = check: {
         const joined = inspect(budget, .finest, stored) catch |err| break :check err;
         _ = arrange(a, budget, .finest, &.{stored}, &.{}, .join, if (joined) .contact else .check, .apart, null) catch |err| break :check err;
@@ -1572,15 +1579,38 @@ pub fn storable(a: A, budget: *Budget, solid: Solid) Error!bool {
     return true;
 }
 
+/// Volume of a 1-ULP f32 boundary shell around `solid`, scaled by 6.
+fn f32FilmVolume6(solid: Solid) f64 {
+    var film6: f64 = 0;
+    for (solid.tris) |t| {
+        const p0 = solid.verts[t[0]];
+        const p1 = solid.verts[t[1]];
+        const p2 = solid.verts[t[2]];
+        const area2 = vec.length(vec.cross(vec.sub(p1, p0), vec.sub(p2, p0)));
+        const max_coord = greater(magnitude(p0), greater(magnitude(p1), magnitude(p2)));
+        const ulp = greater(max_coord * std.math.floatEps(f32), std.math.floatTrueMin(f32));
+        film6 += 3.0 * area2 * ulp;
+    }
+    return film6;
+}
+
 /// What a solid encloses once its corners are stored as f32. Only faces that then
 /// lie on each other or change places are lost, and those that come as close to
 /// that as it takes to get a solid which can be stored. Without one it fails.
 pub fn collapsed(a: A, budget: *Budget, solid: Solid) Error!Solid {
     const stored = try narrowed(a, solid);
+    budget.narrow = true;
+    const orig_vol6 = volume6(solid);
+    const film6 = f32FilmVolume6(solid);
+    // A macroscopic solid far thicker than f32 quantization across its surface
+    // must never silently collapse to empty; treat that as arrangement failure
+    // so callers can try coarser tolerances or fall back to the uncut host.
+    const must_remain_nonempty = orig_vol6 > 8.0 * film6;
     var tolerance: Tolerance = .finest;
     for ([_]f64{ tolerance.share, 0x1p-24, 0x1p-23, 0x1p-22, 0x1p-21, 0x1p-20, 0x1p-19 }) |share| {
         tolerance.share = share;
         const rest = (arrange(a, budget, tolerance, &.{stored}, &.{}, .join, .result, .outlined, null) catch |err| if (err == error.BooleanOperationFailed) continue else return err).?;
+        if (must_remain_nonempty and rest.tris.len == 0) continue;
         if (try storable(a, budget, rest)) return rest;
     }
     return error.BooleanOperationFailed;

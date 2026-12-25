@@ -9,6 +9,7 @@ const diag = @import("diagnostics.zig");
 const quality_mod = @import("curve_quality.zig");
 const absolute = @import("faceted_error.zig");
 const Mesh = @import("mesh.zig").Mesh;
+const Faceted = @import("taxonomy.zig").Faceted;
 const V = [3]f64;
 const File = parser.IfcFile;
 const Entity = entity.EntityInstance;
@@ -372,6 +373,20 @@ pub fn build(file: *const File, alloc: std.mem.Allocator, scratch: std.mem.Alloc
     };
 }
 
+/// Collect an exact f64 closed polyhedron for Boolean and opening evaluation.
+pub fn collect(file: *const File, alloc: std.mem.Allocator, scratch: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, quality: ?quality_mod.Resolved, issues: ?*diag.Issues) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!?Faceted {
+    var reader = Reader{ .file = file, .alloc = scratch, .curve_arena = std.heap.ArenaAllocator.init(scratch), .issues = issues };
+    defer reader.deinit();
+    return collectImpl(&reader, alloc, solid, transform, quality) catch |err| switch (err) {
+        error.OutOfMemory, error.GeometryTooLarge, error.IncompleteGeometry => return @errorCast(err),
+        else => {
+            const reason: diag.Reason = if (err == error.MissingReference) .missing_reference else if (err == error.UnsupportedEntity) .unsupported_item else .invalid_geometry;
+            if (issues == null or !issues.?.has(reason)) diag.noteDetail(issues, reason, if (err == error.MissingReference) .missing_reference else if (err == error.UnsupportedEntity) .unsupported_curve else .invalid_attribute, solid.id);
+            return null;
+        },
+    };
+}
+
 /// Without a plane-angle unit an arc counts radians. Some writers count
 /// degrees all the same. Only one such trim is certain: an end past the rail in
 /// radians that is exactly its full length in degrees.
@@ -387,8 +402,9 @@ fn wholeRailInDegrees(r: *Reader, solid: Entity, domain: f64) bool {
 }
 
 const Station = struct { point: V, incoming: V, outgoing: V };
+const PreparedRail = struct { radius: f64, inner: ?f64, closed: bool, sides: usize };
 
-fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, quality: ?quality_mod.Resolved, localize: bool) Error!Result {
+fn prepareRail(r: *Reader, solid: Entity, quality: ?quality_mod.Resolved, stations: *std.ArrayListUnmanaged(Station)) Error!PreparedRail {
     const polygonal = solid.isType("IFCSWEPTDISKSOLIDPOLYGONAL");
     if (solid.args.len != @as(usize, if (polygonal) 6 else 5)) return r.bad(solid.id, .invalid_attribute);
     var bend: f64 = 0;
@@ -411,16 +427,80 @@ fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: map
         const is_plain_indexed = rail.isType("IFCINDEXEDPOLYCURVE") and rail.valueAt(1) != null and rail.valueAt(1).? == .omitted;
         if (!is_polyline and !is_plain_indexed) return r.bad(solid.id, .invalid_attribute);
     }
-    var stations: std.ArrayListUnmanaged(Station) = .empty;
-    defer stations.deinit(r.alloc);
     if (!polygonal and (rail.isType("IFCBSPLINECURVEWITHKNOTS") or rail.isType("IFCRATIONALBSPLINECURVEWITHKNOTS"))) {
-        try splineStations(r, solid, rail, radius, quality, &stations);
+        try splineStations(r, solid, rail, radius, quality, stations);
     } else {
         try r.curve(rail, 0);
         if (bend > 0) try fillet(r, solid, bend, radius);
-        try segmentStations(r, solid, radius, quality, &stations);
+        try segmentStations(r, solid, radius, quality, stations);
     }
-    return sweep(r, alloc, solid, transform, quality, localize, radius, inner, &stations);
+    // Collapse strictly interior redundant sub-tolerance collinear stations
+    // after trimming so tiny collinear steps cannot make surrounding straight
+    // segments appear non-adjacent to checkIntersections (tolerance 1e-9).
+    // Always preserve both endpoints (first and last) and every real bend.
+    if (stations.items.len > 2) {
+        const collapse_tol = @max(r.join_tolerance, 2e-9);
+        const last_index = stations.items.len - 1;
+        var write: usize = 1;
+        for (1..last_index) |idx| {
+            const prev = stations.items[write - 1];
+            const cur = stations.items[idx];
+            const next = stations.items[idx + 1];
+            const close_leg = vec.distance(prev.point, cur.point) <= collapse_tol or vec.distance(cur.point, next.point) <= collapse_tol;
+            if (close_leg and
+                vec.dot(prev.outgoing, cur.incoming) >= 1 - 1e-8 and
+                vec.dot(cur.incoming, cur.outgoing) >= 1 - 1e-8 and
+                vec.dot(cur.outgoing, next.incoming) >= 1 - 1e-8)
+            {
+                if (unit(vec.sub(next.point, prev.point))) |chord| {
+                    if (vec.dot(chord, cur.incoming) >= 1 - 1e-8 and
+                        vec.dot(vec.sub(cur.point, prev.point), chord) >= 0 and
+                        vec.dot(vec.sub(next.point, cur.point), chord) >= 0)
+                    {
+                        continue;
+                    }
+                }
+            }
+            stations.items[write] = cur;
+            write += 1;
+        }
+        stations.items[write] = stations.items[last_index];
+        write += 1;
+        stations.shrinkRetainingCapacity(write);
+    }
+    const closed = stations.items.len > 2 and vec.distance(stations.items[0].point, stations.items[stations.items.len - 1].point) <= r.join_tolerance;
+    if (closed) {
+        stations.items[0].incoming = stations.items[stations.items.len - 1].incoming;
+        _ = stations.pop();
+    }
+    if (stations.items.len < 2) return r.bad(solid.id, .too_few_points);
+    try checkIntersections(r, stations.items, closed, solid.id);
+    var section_radius = radius;
+    for (stations.items) |station| {
+        const bisector = unit(vec.add(station.incoming, station.outgoing)) orelse return r.bad(solid.id, .invalid_direction);
+        const cosine = vec.dot(station.incoming, bisector);
+        if (cosine <= 1e-6) return r.bad(solid.id, .invalid_direction);
+        section_radius = @max(section_radius, radius / cosine);
+    }
+    // A mitre stretches the circular section into an ellipse. Its largest
+    // radius, rather than the uncut disk radius, bounds section chord sampling.
+    if (!std.math.isFinite(section_radius)) return error.GeometryTooLarge;
+    const sides: usize = if (quality) |q| try q.segments(section_radius, 2 * std.math.pi, 3) else 64;
+    return .{ .radius = radius, .inner = inner, .closed = closed, .sides = sides };
+}
+
+fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, quality: ?quality_mod.Resolved, localize: bool) Error!Result {
+    var stations: std.ArrayListUnmanaged(Station) = .empty;
+    defer stations.deinit(r.alloc);
+    const prepared = try prepareRail(r, solid, quality, &stations);
+    return sweep(r, alloc, solid, transform, localize, prepared, stations.items);
+}
+
+fn collectImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, quality: ?quality_mod.Resolved) Error!Faceted {
+    var stations: std.ArrayListUnmanaged(Station) = .empty;
+    defer stations.deinit(r.alloc);
+    const prepared = try prepareRail(r, solid, quality, &stations);
+    return collectSweep(r, alloc, solid, transform, prepared, stations.items);
 }
 
 /// Round the corners of a polyline with arcs of one radius, tangent to both
@@ -702,62 +782,14 @@ fn segmentStations(r: *Reader, solid: Entity, radius: f64, quality: ?quality_mod
     }
 }
 
-fn sweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, quality: ?quality_mod.Resolved, localize: bool, radius: f64, inner: ?f64, stations: *std.ArrayListUnmanaged(Station)) Error!Result {
-    // Collapse strictly interior redundant sub-tolerance collinear stations
-    // after trimming so tiny collinear steps cannot make surrounding straight
-    // segments appear non-adjacent to checkIntersections (tolerance 1e-9).
-    // Always preserve both endpoints (first and last) and every real bend.
-    if (stations.items.len > 2) {
-        const collapse_tol = @max(r.join_tolerance, 2e-9);
-        const last_index = stations.items.len - 1;
-        var write: usize = 1;
-        for (1..last_index) |idx| {
-            const prev = stations.items[write - 1];
-            const cur = stations.items[idx];
-            const next = stations.items[idx + 1];
-            const close_leg = vec.distance(prev.point, cur.point) <= collapse_tol or vec.distance(cur.point, next.point) <= collapse_tol;
-            if (close_leg and
-                vec.dot(prev.outgoing, cur.incoming) >= 1 - 1e-8 and
-                vec.dot(cur.incoming, cur.outgoing) >= 1 - 1e-8 and
-                vec.dot(cur.outgoing, next.incoming) >= 1 - 1e-8)
-            {
-                if (unit(vec.sub(next.point, prev.point))) |chord| {
-                    if (vec.dot(chord, cur.incoming) >= 1 - 1e-8 and
-                        vec.dot(vec.sub(cur.point, prev.point), chord) >= 0 and
-                        vec.dot(vec.sub(next.point, cur.point), chord) >= 0)
-                    {
-                        continue;
-                    }
-                }
-            }
-            stations.items[write] = cur;
-            write += 1;
-        }
-        stations.items[write] = stations.items[last_index];
-        write += 1;
-        stations.shrinkRetainingCapacity(write);
-    }
-    const closed = stations.items.len > 2 and vec.distance(stations.items[0].point, stations.items[stations.items.len - 1].point) <= r.join_tolerance;
-    if (closed) {
-        stations.items[0].incoming = stations.items[stations.items.len - 1].incoming;
-        _ = stations.pop();
-    }
-    const rings = stations.items.len;
-    if (rings < 2) return r.bad(solid.id, .too_few_points);
-    try checkIntersections(r, stations.items, closed, solid.id);
-    var section_radius = radius;
-    for (stations.items) |station| {
-        const bisector = unit(vec.add(station.incoming, station.outgoing)) orelse return r.bad(solid.id, .invalid_direction);
-        const cosine = vec.dot(station.incoming, bisector);
-        if (cosine <= 1e-6) return r.bad(solid.id, .invalid_direction);
-        section_radius = @max(section_radius, radius / cosine);
-    }
-    // A mitre stretches the circular section into an ellipse. Its largest
-    // radius, rather than the uncut disk radius, bounds section chord sampling.
-    if (!std.math.isFinite(section_radius)) return error.GeometryTooLarge;
-    const sides: usize = if (quality) |q| try q.segments(section_radius, 2 * std.math.pi, 3) else 64;
+fn sweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, localize: bool, prepared: PreparedRail, station_items: []const Station) Error!Result {
+    const radius = prepared.radius;
+    const inner = prepared.inner;
+    const closed = prepared.closed;
+    const sides = prepared.sides;
+    const rings = station_items.len;
     const layers: usize = if (inner != null) 2 else 1;
-    const origin = if (localize) stations.items[0].point else V{ 0, 0, 0 };
+    const origin = if (localize) station_items[0].point else V{ 0, 0, 0 };
     // A perimeter fan on an open solid cap has ear height r*(1 - cos(2*pi/sides))
     // in transformed coordinates. On a long thin cable (including scaled mapped
     // cables) with 64 legacy sides, that height can fall below binary32 precision
@@ -766,7 +798,7 @@ fn sweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping
         const sagitta_ratio = 1.0 - @cos(2.0 * std.math.pi / @as(f64, @floatFromInt(sides)));
         var needs_centers = false;
         for ([_]usize{ 0, rings - 1 }) |end_ring| {
-            const station = stations.items[end_ring];
+            const station = station_items[end_ring];
             const rel = vec.sub(station.point, origin);
             const p = if (localize) transform.transformVec(rel) else transform.transformPoint(rel);
             var max_coord: f64 = 0;
@@ -801,7 +833,7 @@ fn sweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping
     mesh.tris = try alloc.alloc(u32, triangles * 3);
     const anchor = if (localize) transform.transformPoint(origin) else V{ 0, 0, 0 };
     var bound: absolute.Bound = .{ 0, 0, 0 };
-    const first_tangent = stations.items[0].outgoing;
+    const first_tangent = station_items[0].outgoing;
     const reference: V = if (@abs(first_tangent[2]) < 0.9) .{ 0, 0, 1 } else .{ 0, 1, 0 };
     var x = unit(vec.cross(reference, first_tangent)).?;
     var previous_tangent = first_tangent;
@@ -811,22 +843,22 @@ fn sweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping
         var probe = x;
         var previous = first_tangent;
         var first_frame: V = undefined;
-        for (stations.items, 0..) |station, i| {
+        for (station_items, 0..) |station, i| {
             probe = transport(probe, previous, station.incoming) orelse return r.bad(solid.id, .invalid_direction);
             if (i == 0) first_frame = probe;
             probe = transport(probe, station.incoming, station.outgoing) orelse return r.bad(solid.id, .invalid_direction);
             previous = station.outgoing;
-            rail_length += vec.distance(station.point, stations.items[(i + 1) % rings].point);
+            rail_length += vec.distance(station.point, station_items[(i + 1) % rings].point);
         }
-        probe = transport(probe, previous, stations.items[0].incoming) orelse return r.bad(solid.id, .invalid_direction);
-        seam_roll = std.math.atan2(vec.dot(vec.cross(probe, first_frame), stations.items[0].incoming), vec.dot(probe, first_frame));
+        probe = transport(probe, previous, station_items[0].incoming) orelse return r.bad(solid.id, .invalid_direction);
+        seam_roll = std.math.atan2(vec.dot(vec.cross(probe, first_frame), station_items[0].incoming), vec.dot(probe, first_frame));
     }
     var travelled: f64 = 0;
     // Parallel transport section frames, using analytic tangents on bends.
-    for (stations.items, 0..) |station, ring| {
+    for (station_items, 0..) |station, ring| {
         const tangent = station.incoming;
         x = transport(x, previous_tangent, tangent) orelse return r.bad(solid.id, .invalid_direction);
-        if (ring > 0) travelled += vec.distance(stations.items[ring - 1].point, station.point);
+        if (ring > 0) travelled += vec.distance(station_items[ring - 1].point, station.point);
         // A closed spatial rail can have transport holonomy. Spread the seam
         // roll along it instead of twisting the final strip onto the first ring.
         const roll = if (closed) seam_roll * travelled / rail_length else 0;
@@ -855,7 +887,7 @@ fn sweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping
         previous_tangent = station.outgoing;
     }
     if (cap_centers != 0) for (0..2) |end| {
-        const station = stations.items[if (end == 0) 0 else rings - 1];
+        const station = station_items[if (end == 0) 0 else rings - 1];
         const relative = vec.sub(station.point, origin);
         const p = if (localize) transform.transformVec(relative) else transform.transformPoint(relative);
         const index = ring_vertices + end;
@@ -873,7 +905,7 @@ fn sweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping
         const b = (ring * layers + layer) * sides + (side + 1) % sides;
         const c = (((ring + 1) % rings) * layers + layer) * sides + side;
         const d = (((ring + 1) % rings) * layers + layer) * sides + (side + 1) % sides;
-        const forward = vec.sub(stations.items[(ring + 1) % rings].point, stations.items[ring].point);
+        const forward = vec.sub(station_items[(ring + 1) % rings].point, station_items[ring].point);
         const along = transform.transformVec(forward);
         const edge = V{ @as(f64, mesh.verts[c * 3]) - mesh.verts[a * 3], @as(f64, mesh.verts[c * 3 + 1]) - mesh.verts[a * 3 + 1], @as(f64, mesh.verts[c * 3 + 2]) - mesh.verts[a * 3 + 2] };
         if (vec.dot(edge, along) <= 0) return r.bad(solid.id, .precision_loss);
@@ -915,6 +947,104 @@ fn sweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping
         for (0..3) |axis| mesh.norms[i * 3 + axis] = @floatCast(normal[axis]);
     }
     return .{ .mesh = mesh, .anchor = anchor, .error_bound = bound };
+}
+
+fn collectSweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, prepared: PreparedRail, station_items: []const Station) Error!Faceted {
+    const radius = prepared.radius;
+    const inner = prepared.inner;
+    const closed = prepared.closed;
+    const sides = prepared.sides;
+    const rings = station_items.len;
+    const layers: usize = if (inner != null) 2 else 1;
+    const vertices = std.math.mul(usize, rings * layers, sides) catch return error.GeometryTooLarge;
+    const joins = if (closed) rings else rings - 1;
+    const caps = if (closed) 0 else std.math.mul(usize, if (inner != null) 4 else 2, if (inner != null) sides else sides - 2) catch return error.GeometryTooLarge;
+    const triangles = std.math.add(usize, std.math.mul(usize, joins * layers * 2, sides) catch return error.GeometryTooLarge, caps) catch return error.GeometryTooLarge;
+    Mesh.checkCounts(vertices, triangles) catch return error.GeometryTooLarge;
+    const verts = try alloc.alloc(V, vertices);
+    errdefer alloc.free(verts);
+    const tris = try alloc.alloc([3]u32, triangles);
+    errdefer alloc.free(tris);
+    const first_tangent = station_items[0].outgoing;
+    const reference: V = if (@abs(first_tangent[2]) < 0.9) .{ 0, 0, 1 } else .{ 0, 1, 0 };
+    var x = unit(vec.cross(reference, first_tangent)).?;
+    var previous_tangent = first_tangent;
+    var seam_roll: f64 = 0;
+    var rail_length: f64 = 0;
+    if (closed) {
+        var probe = x;
+        var previous = first_tangent;
+        var first_frame: V = undefined;
+        for (station_items, 0..) |station, i| {
+            probe = transport(probe, previous, station.incoming) orelse return r.bad(solid.id, .invalid_direction);
+            if (i == 0) first_frame = probe;
+            probe = transport(probe, station.incoming, station.outgoing) orelse return r.bad(solid.id, .invalid_direction);
+            previous = station.outgoing;
+            rail_length += vec.distance(station.point, station_items[(i + 1) % rings].point);
+        }
+        probe = transport(probe, previous, station_items[0].incoming) orelse return r.bad(solid.id, .invalid_direction);
+        seam_roll = std.math.atan2(vec.dot(vec.cross(probe, first_frame), station_items[0].incoming), vec.dot(probe, first_frame));
+    }
+    var travelled: f64 = 0;
+    for (station_items, 0..) |station, ring| {
+        const tangent = station.incoming;
+        x = transport(x, previous_tangent, tangent) orelse return r.bad(solid.id, .invalid_direction);
+        if (ring > 0) travelled += vec.distance(station_items[ring - 1].point, station.point);
+        const roll = if (closed) seam_roll * travelled / rail_length else 0;
+        const section_x = vec.add(vec.scale(x, @cos(roll)), vec.scale(vec.cross(tangent, x), @sin(roll)));
+        const y = vec.cross(tangent, section_x);
+        const bisector = unit(vec.add(tangent, station.outgoing)) orelse return r.bad(solid.id, .invalid_direction);
+        const denominator = vec.dot(tangent, bisector);
+        if (denominator <= 1e-6) return r.bad(solid.id, .invalid_direction);
+        for (0..layers) |layer| for (0..sides) |side| {
+            const angle = 2 * std.math.pi * @as(f64, @floatFromInt(side)) / @as(f64, @floatFromInt(sides));
+            const radial = vec.scale(vec.add(vec.scale(section_x, @cos(angle)), vec.scale(y, @sin(angle))), if (layer == 0) radius else inner.?);
+            const mitred = vec.sub(radial, vec.scale(tangent, vec.dot(radial, bisector) / denominator));
+            const p = transform.transformPoint(vec.add(station.point, mitred));
+            for (p) |coord| if (!std.math.isFinite(coord)) return error.GeometryTooLarge;
+            verts[(ring * layers + layer) * sides + side] = p;
+        };
+        x = transport(x, tangent, station.outgoing) orelse return r.bad(solid.id, .invalid_direction);
+        previous_tangent = station.outgoing;
+    }
+    var ti: usize = 0;
+    const emit = struct {
+        fn push(out: [][3]u32, cursor: *usize, a: usize, b: usize, c: usize, reverse: bool) void {
+            out[cursor.*] = .{ @intCast(a), @intCast(if (reverse) c else b), @intCast(if (reverse) b else c) };
+            cursor.* += 1;
+        }
+    }.push;
+    for (0..joins) |ring| for (0..layers) |layer| for (0..sides) |side| {
+        const a = (ring * layers + layer) * sides + side;
+        const b = (ring * layers + layer) * sides + (side + 1) % sides;
+        const c = (((ring + 1) % rings) * layers + layer) * sides + side;
+        const d = (((ring + 1) % rings) * layers + layer) * sides + (side + 1) % sides;
+        const forward = vec.sub(station_items[(ring + 1) % rings].point, station_items[ring].point);
+        const along = transform.transformVec(forward);
+        if (vec.dot(vec.sub(verts[c], verts[a]), along) <= 0) return r.bad(solid.id, .precision_loss);
+        emit(tris, &ti, a, b, d, layer != 0);
+        emit(tris, &ti, a, d, c, layer != 0);
+    };
+    if (!closed) for (0..2) |end| {
+        const offset = end * (rings - 1) * layers * sides;
+        if (inner != null) {
+            for (0..sides) |side| {
+                const next = (side + 1) % sides;
+                emit(tris, &ti, offset + side, offset + sides + side, offset + sides + next, end == 1);
+                emit(tris, &ti, offset + side, offset + sides + next, offset + next, end == 1);
+            }
+        } else for (1..sides - 1) |side| emit(tris, &ti, offset, offset + side, offset + side + 1, end == 0);
+    };
+    std.debug.assert(ti == tris.len);
+    const det = vec.dot(transform.transformVec(.{ 1, 0, 0 }), vec.cross(transform.transformVec(.{ 0, 1, 0 }), transform.transformVec(.{ 0, 0, 1 })));
+    for (tris) |*t| {
+        if (det < 0) std.mem.swap(u32, &t[1], &t[2]);
+        const p0 = verts[t[0]];
+        const p1 = verts[t[1]];
+        const p2 = verts[t[2]];
+        if (unit(vec.cross(vec.sub(p1, p0), vec.sub(p2, p0))) == null) return r.bad(solid.id, .precision_loss);
+    }
+    return .{ .verts = verts, .tris = tris, .verts_are_welded = true };
 }
 
 fn transport(x: V, from: V, to: V) ?V {

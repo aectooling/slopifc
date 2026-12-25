@@ -2023,3 +2023,86 @@ test "surface model honours caller CurveQuality, reports coarsening, rejects cyc
         try std.testing.expectApproxEqAbs(exp_bounds[5] - exp_bounds[2], cut_bounds[5] - cut_bounds[2], 1e-4);
     }
 }
+
+test "large-coordinate faceted slab with pre-cut hole and 0.01 mm offset opening stays drawn (#235)" {
+    const prepared = @import("prepared_geometry.zig");
+    const unit_decl = "#900=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#901=IFCUNITASSIGNMENT((#900));#902=IFCPROJECT('P',$,$,$,$,$,$,$,#901);";
+    // Slab #457 geometry from the #235 reproducer at distance = 5,000,000 m, plus 100,000 m and 0 m.
+    for ([_]f64{ 0.0, 100_000.0, 5_000_000.0 }) |dist| {
+        var buf: std.Io.Writer.Allocating = .init(a);
+        defer buf.deinit();
+        const w = &buf.writer;
+        try w.writeAll("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n");
+        try w.writeAll(unit_decl ++ "\n");
+        try w.writeAll("#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCAXIS2PLACEMENT3D(#1,$,$);\n#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,$,#2,$);\n#4=IFCLOCALPLACEMENT($,#2);\n");
+        const dy: f64 = 780.0;
+        const slab_pts = [_][3]f64{
+            .{ 0.0, 0.0, 0.0 },
+            .{ 8.00001, 5.99999, 0.0 },
+            .{ 3.20001, 12.4, 0.0 },
+            .{ -4.79999, 6.40001, 0.0 },
+            .{ -0.68878, 6.10651, 1e-5 },
+            .{ -0.39092, 6.37348, 0.0 },
+            .{ -0.55777, 6.55966, 0.0 },
+            .{ -0.85564, 6.29268, -1e-5 },
+            .{ 0.0, 0.0, 0.3 },
+            .{ 8.00001, 5.99999, 0.3 },
+            .{ 3.20001, 12.4, 0.3 },
+            .{ -4.79999, 6.40001, 0.3 },
+            .{ -0.68877, 6.10652, 0.29999 },
+            .{ -0.39091, 6.37348, 0.30001 },
+            .{ -0.55776, 6.55966, 0.3 },
+            .{ -0.85564, 6.29267, 0.30001 },
+        };
+        const op_pts = [_][3]f64{
+            .{ -0.68878, 6.10651, -0.1 },
+            .{ -0.39091, 6.37348, -0.1 },
+            .{ -0.55776, 6.55965, -0.1 },
+            .{ -0.85563, 6.29268, -0.1 },
+            .{ -0.68878, 6.10651, 0.4 },
+            .{ -0.39091, 6.37348, 0.4 },
+            .{ -0.55776, 6.55965, 0.4 },
+            .{ -0.85563, 6.29268, 0.4 },
+        };
+        try w.writeAll("#10=IFCCARTESIANPOINTLIST3D((");
+        for (slab_pts, 0..) |p, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.print("({d:.5},{d:.5},{d:.5})", .{ dist + p[0], dist + dy + p[1], p[2] });
+        }
+        try w.writeAll("));\n");
+        try w.writeAll("#11=IFCTRIANGULATEDFACESET(#10,$,.T.,((5,6,2),(5,2,1),(6,7,3),(6,3,2),(7,8,4),(7,4,3),(8,5,1),(8,1,4),(9,10,14),(9,14,13),(10,11,15),(10,15,14),(11,12,16),(11,16,15),(12,9,13),(12,13,16),(1,2,10),(1,10,9),(6,5,13),(6,13,14),(2,3,11),(2,11,10),(7,6,14),(7,14,15),(3,4,12),(3,12,11),(8,7,15),(8,15,16),(4,1,9),(4,9,12),(5,8,16),(5,16,13)),$);\n");
+        try w.writeAll("#12=IFCSHAPEREPRESENTATION(#3,'Body','Tessellation',(#11));\n#13=IFCPRODUCTDEFINITIONSHAPE($,$,(#12));\n");
+        try w.writeAll("#14=IFCSLAB('000000000000000000235A',$,'slab',$,$,#4,#13,$,$);\n");
+        try w.writeAll("#20=IFCCARTESIANPOINTLIST3D((");
+        for (op_pts, 0..) |p, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.print("({d:.5},{d:.5},{d:.5})", .{ dist + p[0], dist + dy + p[1], p[2] });
+        }
+        try w.writeAll("));\n");
+        try w.writeAll("#21=IFCTRIANGULATEDFACESET(#20,$,.T.,((4,3,2),(4,2,1),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)),$);\n");
+        try w.writeAll("#22=IFCSHAPEREPRESENTATION(#3,'Body','Tessellation',(#21));\n#23=IFCPRODUCTDEFINITIONSHAPE($,$,(#22));\n");
+        try w.writeAll("#24=IFCOPENINGELEMENT('000000000000000000235B',$,'op',$,$,#4,#23,$,.OPENING.);\n");
+        try w.writeAll("#25=IFCRELVOIDSELEMENT('000000000000000000235C',$,$,$,#14,#24);\n");
+        try w.writeAll("ENDSEC;\nEND-ISO-10303-21;\n");
+
+        // Verify both eager parseBytes and lazy loadFromBytes (used by Python/WASM/.NET).
+        for ([_]bool{ false, true }) |lazy| {
+            var file = if (lazy) blk: {
+                var f = @import("../parser/ifc_file.zig").IfcFile.init(a, "slab235.ifc");
+                errdefer f.deinit();
+                try f.loadFromBytes(buf.written());
+                break :blk f;
+            } else try parser.parseBytes(a, buf.written(), "slab235.ifc");
+            defer file.deinit();
+            const void_flags = flags | prepared.prepare_flag_coordinate_to_origin | prepared.prepare_flag_include_bounds | prepared.prepare_flag_include_normals | prepared.prepare_flag_subtract_openings;
+            var records: [16]diag.Record = undefined;
+            var report: diag.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+            var res = try native.buildSelectedReported(a, &file, void_flags, null, null, &report);
+            defer res.render_storage.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), res.render.instance_count);
+            for (records[0..report.stored_count]) |rec| {
+                try std.testing.expect(rec.detail != .render_precision);
+            }
+        }
+    }
+}

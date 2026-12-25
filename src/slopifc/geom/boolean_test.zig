@@ -1813,3 +1813,121 @@ test "intersection resource_limit blames the boolean node regardless of operand 
         try testing.expectApproxEqRel(expected, res.volume, 2e-2);
     }
 }
+
+test "Reference-only opening is not subtracted and emits zero diagnostics (#236)" {
+    const Case = struct { reps: []const []const u8, volume: f64, detail: ?Detail, strict_ok: bool };
+    for ([_]Case{
+        .{ .reps = &.{"Body"}, .volume = 2.2, .detail = null, .strict_ok = true },
+        .{ .reps = &.{"Reference"}, .volume = 2.4, .detail = null, .strict_ok = true },
+        .{ .reps = &.{"reference"}, .volume = 2.4, .detail = null, .strict_ok = true },
+        .{ .reps = &.{ "Reference", "Body" }, .volume = 2.2, .detail = null, .strict_ok = true },
+        .{ .reps = &.{"Box"}, .volume = 2.2, .detail = .alternate_representation, .strict_ok = false },
+    }) |case| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const wall_solid = try m.box(.{ 0, 0, 0 }, .{ 4, 0.2, 3 });
+        const host = try m.wall(wall_solid, &.{});
+        const cut_solid = try m.box(.{ 1, -0.1, 1 }, .{ 2, 0.3, 2 });
+        var rep_ids: [2]u32 = undefined;
+        for (case.reps, 0..) |ident, i| {
+            rep_ids[i] = try m.add("IFCSHAPEREPRESENTATION(#5,'{s}','SweptSolid',(#{d}))", .{ ident, cut_solid });
+        }
+        const shape = if (case.reps.len == 1)
+            try m.add("IFCPRODUCTDEFINITIONSHAPE($,$,(#{d}))", .{rep_ids[0]})
+        else
+            try m.add("IFCPRODUCTDEFINITIONSHAPE($,$,(#{d},#{d}))", .{ rep_ids[0], rep_ids[1] });
+        const opening = try m.add("IFCOPENINGELEMENT('op',$,$,$,$,#4,#{d},$,.OPENING.)", .{shape});
+        _ = try m.add("IFCRELVOIDSELEMENT('v',$,$,$,#{d},#{d})", .{ host, opening });
+        const res = try m.prepare(host, .best_effort);
+        try testing.expectApproxEqAbs(case.volume, res.volume, 1e-3);
+        try testing.expectEqual(case.detail, res.detail);
+        if (case.strict_ok) {
+            const strict = try m.prepare(host, .strict);
+            try testing.expectApproxEqAbs(case.volume, strict.volume, 1e-3);
+            try testing.expectEqual(@as(?Detail, null), strict.detail);
+        } else {
+            try testing.expectError(error.IncompleteGeometry, m.prepare(host, .strict));
+        }
+    }
+}
+
+test "openings cut straight and bent IfcSweptDiskSolid and report opening_no_intersection when disjoint (#188)" {
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 4096,
+    };
+    const Kind = enum { straight, bent, polygonal };
+    for ([_]Kind{ .straight, .bent, .polygonal }) |kind| {
+        for ([_]bool{ false, true }) |far| {
+            var m = try Model.init(testing.allocator);
+            defer m.text.deinit();
+            try m.declare(1e-5);
+            const solid = switch (kind) {
+                .straight => try m.rod(.{ 0, 0, 0 }, .{ 2, 0, 0 }, 0.01),
+                .bent => blk: {
+                    const line = try m.polyline(&.{
+                        try m.point(.{ 0, 0, 0 }),
+                        try m.point(.{ 1, 0, 0 }),
+                        try m.point(.{ 2, 0, 0.3 }),
+                    });
+                    break :blk try m.add("IFCSWEPTDISKSOLID(#{d},0.01,$,$,$)", .{line});
+                },
+                .polygonal => blk: {
+                    const line = try m.polyline(&.{
+                        try m.point(.{ 0, 0, 0 }),
+                        try m.point(.{ 1, 0, 0 }),
+                        try m.point(.{ 2, 0, 0.3 }),
+                    });
+                    break :blk try m.add("IFCSWEPTDISKSOLIDPOLYGONAL(#{d},0.01,$,$,$,0.05)", .{line});
+                },
+            };
+            const x0: f64 = if (far) 3.9 else 0.4;
+            const cutter = try m.box(.{ x0, -0.1, -0.1 }, .{ x0 + 0.2, 0.1, 0.1 });
+            const host = try m.wall(solid, &.{cutter});
+            const res = try prepareWithCurveQualityMode(&m, host, quality, .best_effort);
+            const cm3 = res.volume * 1e6;
+            if (far) {
+                try testing.expect(cm3 > 610.0);
+                try testing.expectEqual(@as(?Detail, .opening_no_intersection), res.detail);
+            } else {
+                try testing.expect(cm3 > 550.0 and cm3 < 575.0);
+                try testing.expectEqual(@as(?Detail, null), res.detail);
+                try testing.expectEqual(geom.diagnostic.Outcome.complete, res.outcome);
+                const strict = try prepareWithCurveQuality(&m, host, quality);
+                try testing.expectApproxEqRel(res.volume, strict.volume, 1e-4);
+            }
+        }
+    }
+}
+
+test "unsupported open host checks opening bounding box before reporting unsupported_opening (#188)" {
+    const full = @import("geom.zig");
+    for ([_]bool{ true, false }) |disjoint| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        // An open single-triangle sheet cannot be admitted as a closed solid for Boolean cutting.
+        const pts = try m.add("IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(2.,0.,0.),(0.,2.,0.)))", .{});
+        const sheet = try m.add("IFCTRIANGULATEDFACESET(#{d},$,.F.,((1,2,3)),$)", .{pts});
+        const cutter = if (disjoint)
+            try m.box(.{ 10, 10, -1 }, .{ 11, 11, 1 })
+        else
+            try m.box(.{ 0.2, 0.2, -1 }, .{ 0.8, 0.8, 1 });
+        const host = try m.wall(sheet, &.{cutter});
+        var file = try m.parse();
+        defer file.deinit();
+        var ctx = try full.PreparationContext.init(testing.allocator, &file);
+        defer ctx.deinit();
+        var records: [8]geom.diagnostic.Record = undefined;
+        var report: geom.diagnostic.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+        const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+        defer {
+            for (groups) |*g| g.mesh.deinit();
+            testing.allocator.free(groups);
+        }
+        try testing.expectEqual(@as(usize, 1), report.details().len);
+        try testing.expectEqual(if (disjoint) Detail.opening_no_intersection else Detail.unsupported_opening, report.details()[0].detail);
+    }
+}

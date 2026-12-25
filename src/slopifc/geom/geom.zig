@@ -778,6 +778,10 @@ fn tessellateCompatibleHostVoidsMeasured(
     }
     try holes.appendSlice(alloc, existing_holes);
     for (openings.items, missed) |opening, *miss| {
+        if (isReferenceOnlyOpening(file, opening)) {
+            miss.* = false;
+            continue;
+        }
         const sweep = (mapping_mod.mapOpeningExtrude(file, alloc, opening, &observed, quality) catch |err| {
             try errors.propagateResource(err);
             return null;
@@ -3400,6 +3404,7 @@ fn localSweep(mesh_alloc: std.mem.Allocator, scratch: std.mem.Allocator, file: *
         var related: std.ArrayListUnmanaged(EntityInstance) = .empty;
         _ = try void_graph_mod.openingsForHostIndexed(a, openings, h.id, &related);
         for (related.items) |opening| {
+            if (isReferenceOnlyOpening(file, opening)) continue;
             const world = (try mapping_mod.mapOpeningExtrude(file, a, opening, &observed, quality)) orelse return null;
             if (observed.incomplete()) return null;
             const ex = try transformExtrude(a, world, placement.invertOrthonormal());
@@ -3503,7 +3508,7 @@ fn anchoredMesh(
 /// A solid's Position belongs to the product frame. Its profile and axis
 /// belong to the solid frame, so walking the first profile point instead can
 /// miss the entire translation. For a difference, follow the host operand.
-fn distantSolidOrigin(file: *const IfcFile, root: EntityInstance, strict_unit_scale: ?f64) ?taxonomy_mod.Point3 {
+fn distantSolidOrigin(file: *const IfcFile, root: EntityInstance, strict_unit_scale: ?f64, allow_faceted: bool, has_openings: bool) ?taxonomy_mod.Point3 {
     const tolerance = @import("render_tolerance.zig");
     var solid = root;
     if (solid.isType("IFCCSGSOLID")) solid = file.refAt(solid, 0) orelse return null;
@@ -3515,14 +3520,20 @@ fn distantSolidOrigin(file: *const IfcFile, root: EntityInstance, strict_unit_sc
     }
     const swept = solid.isType("IFCEXTRUDEDAREASOLID") or solid.isType("IFCREVOLVEDAREASOLID") or
         mapping_mod.sameType(solid.type_name, "IFCEXTRUDEDAREASOLIDTAPERED");
-    if (!swept and primitives.kind(solid) == null) return null;
-    const position = file.refAt(solid, if (swept) 1 else 0) orelse return null;
-    const location = file.refAt(position, 0) orelse return null;
-    const point = (file.cartesianPointAt(location.id) orelse return null).c;
+    const faceted = !swept and primitives.kind(solid) == null and allow_faceted and ordinaryFacetedItem(solid);
+    const point: taxonomy_mod.Point3 = if (swept or primitives.kind(solid) != null) blk: {
+        const position = file.refAt(solid, if (swept) 1 else 0) orelse return null;
+        const location = file.refAt(position, 0) orelse return null;
+        break :blk (file.cartesianPointAt(location.id) orelse return null).c;
+    } else if (faceted) blk: {
+        break :blk sourcePoint(file, solid) orelse return null;
+    } else return null;
+    if (!std.math.isFinite(point[0]) or !std.math.isFinite(point[1]) or !std.math.isFinite(point[2])) return null;
     const magnitude = @max(@abs(point[0]), @abs(point[1]), @abs(point[2]));
     if (!std.math.isFinite(magnitude) or magnitude == 0) return null;
     const scale = strict_unit_scale orelse return null;
-    return if (tolerance.step(magnitude) * scale > tolerance.displacement_metres) point else null;
+    const threshold = if (faceted) (if (has_openings) tolerance.displacement_metres / 32 else tolerance.displacement_metres / 8) else tolerance.displacement_metres;
+    return if (tolerance.step(magnitude) * scale > threshold) point else null;
 }
 
 /// Some f64 source point of a faceted or swept item, in the item's own frame.
@@ -3545,8 +3556,22 @@ fn firstPoint(file: *const IfcFile, e: EntityInstance, budget: *usize) ?taxonomy
     budget.* -= 1;
     if (e.isType("IFCCARTESIANPOINT")) return (file.cartesianPointAt(e.id) orelse return null).c;
     if (e.isType("IFCCARTESIANPOINTLIST3D")) {
-        var points = (file.cursorById(e.id) orelse return null).cartesianPointList3DCoordinates() orelse return null;
-        return points.next();
+        if (file.cursorById(e.id)) |cursor| {
+            var points = cursor.cartesianPointList3DCoordinates() orelse return null;
+            return points.next();
+        }
+        const rows = e.listAt(0) orelse return null;
+        if (rows.len == 0) return null;
+        const coords = switch (rows[0].value) {
+            .list => |l| l,
+            else => return null,
+        };
+        if (coords.len != 3) return null;
+        return .{
+            coords[0].value.asReal() orelse return null,
+            coords[1].value.asReal() orelse return null,
+            coords[2].value.asReal() orelse return null,
+        };
     }
     if (e.isType("IFCGRADIENTCURVE") or e.isType("IFCSEGMENTEDREFERENCECURVE")) {
         if (file.refAt(e, 2)) |base| {
@@ -3560,6 +3585,27 @@ fn firstPoint(file: *const IfcFile, e: EntityInstance, budget: *usize) ?taxonomy
                 }
                 return point;
             }
+        }
+    }
+    if (e.args.len == 0) {
+        if (file.cursorById(e.id)) |cursor| {
+            const count = cursor.attrCount();
+            for (0..count) |i| {
+                const idx: u16 = std.math.cast(u16, i) orelse break;
+                if (cursor.refAt(idx)) |ref_id| {
+                    if (file.byId(ref_id)) |child| {
+                        if (firstPoint(file, child, budget)) |point| return point;
+                    }
+                } else if (cursor.refListAt(idx) catch null) |refs_init| {
+                    var refs = refs_init;
+                    while (refs.next() catch null) |ref_id| {
+                        if (file.byId(ref_id)) |child| {
+                            if (firstPoint(file, child, budget)) |point| return point;
+                        }
+                    }
+                }
+            }
+            return null;
         }
     }
     for (0..e.args.len) |i| {
@@ -4053,6 +4099,8 @@ pub const PolyContext = struct {
     pub const errors_mod = errors;
     pub const MeshType = Mesh;
     pub const tapered = @import("tapered_extrude.zig");
+    pub const swept_disk = @import("swept_disk.zig");
+    pub const is_reference_opening = isReferenceOnlyOpening;
     pub const limit = @import("../limited_allocator.zig");
 };
 const poly = @import("poly_csg.zig");
@@ -4522,6 +4570,29 @@ fn hasInvalidMappedTransform(file: *const IfcFile, alloc: std.mem.Allocator, pro
     return (try mappedTransformIssues(file, alloc, product, analytical)).bits != 0;
 }
 
+/// Per IFC4/4X3 IfcOpeningElement, a Reference shape representation documents
+/// an opening already cut into the voided host's Body and is not subtracted.
+/// Only skip when the opening has a Reference representation and no Body.
+fn isReferenceOnlyOpening(file: *const IfcFile, opening: EntityInstance) bool {
+    const pds = file.refAt(opening, 6) orelse return false;
+    const reps = pds.listAt(2) orelse return false;
+    var has_body = false;
+    var has_reference = false;
+    for (reps) |arg| {
+        const rep = file.byId(arg.value.asRef() orelse continue) orelse continue;
+        if (!rep.isType("IFCSHAPEREPRESENTATION")) continue;
+        const name = rep.stringAt(1) orelse continue;
+        if (std.ascii.eqlIgnoreCase(name, "Body")) {
+            has_body = true;
+            break;
+        }
+        if (std.ascii.eqlIgnoreCase(name, "Reference")) {
+            has_reference = true;
+        }
+    }
+    return has_reference and !has_body;
+}
+
 /// Opening mapping has its own representation and placement. Check those
 /// before cutting the host, so a fallback transform cannot cut the wrong area.
 /// A host gets a private view of its openings, which follows what they do.
@@ -4539,6 +4610,20 @@ fn validatedOpeningIndex(
     defer openings.deinit(alloc);
     var direct_count = try void_graph_mod.openingsForHostIndexed(alloc, index, host.id, &openings);
     var kept: usize = 0;
+    {
+        const direct = direct_count;
+        for (openings.items, 0..) |opening, i| {
+            if (isReferenceOnlyOpening(file, opening)) {
+                if (i < direct) direct_count -= 1;
+                continue;
+            }
+            openings.items[kept] = opening;
+            kept += 1;
+        }
+        openings.shrinkRetainingCapacity(kept);
+        kept = 0;
+        if (openings.items.len == 0) return filtered;
+    }
     if (file.damage) |damage| {
         // One that cannot be read cuts nothing. The host stays, and says so.
         const direct = direct_count;
@@ -4557,6 +4642,7 @@ fn validatedOpeningIndex(
         openings.shrinkRetainingCapacity(kept);
         kept = 0;
     }
+    const direct_after_damage = direct_count;
     for (openings.items, 0..) |opening, i| {
         var issues = try mappedTransformIssues(file, alloc, opening, false);
         _ = mapping_mod.productPlacementReported(file, opening, &issues);
@@ -4564,7 +4650,7 @@ fn validatedOpeningIndex(
             issues.addDetail(.opening_fallback, .invalid_placement, opening.id);
             // The relationship belongs to an ancestor. Its broken placement
             // cannot establish a cut on this part or invalidate the part.
-            if (i >= direct_count) {
+            if (i >= direct_after_damage) {
                 if (observer) |observed| observed.record(opening.id, issues);
                 continue;
             }
@@ -4951,10 +5037,6 @@ fn walkElementGroupedCore(
                 if (observer) |observed| observed.item(bi.item.id, .failed, sweep_issues);
                 continue;
             }
-            if (subtract_voids and openings_index.contains(inst.id)) {
-                @memset(progress.met, true);
-                sweep_issues.addDetail(.opening_fallback, .unsupported_opening, firstOpeningId(openings_index, inst.id));
-            }
             const sweep_quality = transformedQuality(context.curve_quality, placement, bi.transform, &sweep_issues) catch |err| {
                 try errors.propagateResource(err);
                 if (observer) |observed| observed.item(bi.item.id, .failed, sweep_issues);
@@ -4967,28 +5049,48 @@ fn walkElementGroupedCore(
                 }
                 return err;
             };
-            if (observer) |observed| observed.item(bi.item.id, if (built != null) (if (sweep_issues.incomplete()) .partial else .complete) else if (sweep_issues.has(.unsupported_item)) .unsupported else .failed, sweep_issues);
             if (built) |value| {
-                var owned = value.mesh;
-                errdefer owned.deinit();
+                var owned: ?Mesh = value.mesh;
+                errdefer if (owned) |*m| m.deinit();
                 var remaining = mapping_mod.Mat4.identity();
                 remaining.m[3] = value.anchor[0];
                 remaining.m[7] = value.anchor[1];
                 remaining.m[11] = value.anchor[2];
                 if (retain_linear) remaining = mapping_mod.Mat4.mul(bi.transform, remaining);
-                try measurements.?.values.append(measurements.?.allocator, .{ .source = value.error_bound });
-                try groups.append(alloc, .{
-                    .mesh = owned,
-                    .source_issues = sweep_issues,
-                    .representation_map_id = if (retain_linear) bi.representation_map_id else null,
-                    .source_ordinal = body_ordinal,
-                    .mapped_style_id = bi.mapped_style_id,
-                    .item_id = bi.item.id,
-                    .diagnostic_location = .{ .item_id = if (bi.first_item_id == 0) bi.item.id else bi.first_item_id, .source_id = bi.representation_map_id orelse bi.item.id },
-                    .map_transform = remaining,
-                    .map_transform_baked = false,
-                    .placement_transform = placement,
-                });
+                var bound: ?absolute.Bound = value.error_bound;
+                var cut_any = false;
+                if (subtract_voids and openings_index.contains(inst.id)) {
+                    const item_to_local = if (retain_linear)
+                        translationBy(vec.scale(value.anchor, -1))
+                    else
+                        mapping_mod.Mat4.mul(translationBy(vec.scale(value.anchor, -1)), bi.transform);
+                    const local_to_world = mapping_mod.Mat4.mul(placement, remaining);
+                    const sub = try poly.subtractOpenings(mesh_alloc, openings_index, file, inst, bi.item, item_to_local, &owned, local_to_world, if (observer != null) &sweep_issues else null, context.curve_quality, &bound);
+                    cut_any = sub.cut_any;
+                    if (sub.incomplete and observer == null) return error.IncompleteGeometry;
+                }
+                if (observer) |observed| {
+                    const outcome: diagnostics.Outcome = if (owned == null or owned.?.nt == 0 or owned.?.nv == 0) .empty else if (sweep_issues.incomplete()) .partial else .complete;
+                    observed.item(bi.item.id, outcome, sweep_issues);
+                }
+                if (owned) |m| {
+                    try measurements.?.values.append(measurements.?.allocator, .{ .source = bound orelse value.error_bound });
+                    try groups.append(alloc, .{
+                        .mesh = m,
+                        .faceted = progress.faceted != null,
+                        .source_issues = sweep_issues,
+                        .representation_map_id = if (retain_linear and !cut_any) bi.representation_map_id else null,
+                        .source_ordinal = body_ordinal,
+                        .mapped_style_id = bi.mapped_style_id,
+                        .item_id = bi.item.id,
+                        .diagnostic_location = .{ .item_id = if (bi.first_item_id == 0) bi.item.id else bi.first_item_id, .source_id = bi.representation_map_id orelse bi.item.id },
+                        .map_transform = remaining,
+                        .map_transform_baked = false,
+                        .placement_transform = placement,
+                    });
+                }
+            } else {
+                if (observer) |observed| observed.item(bi.item.id, if (sweep_issues.has(.unsupported_item)) .unsupported else .failed, sweep_issues);
             }
             continue;
         }
@@ -5032,10 +5134,12 @@ fn walkElementGroupedCore(
         var anchor: ?taxonomy_mod.Point3 = null;
         var master_auto_origin: ?taxonomy_mod.Point3 = null;
         var master_meta: mesh_cache_mod.MasterMeta = .{};
+        const anchorable = ordinary_faceted and measurements != null and !bake_product_placement and !want_analytic and
+            if (ordinaryProductPrecision(alloc, file, inst, bi.item, analytical)) |_| true else |err| if (err == error.OutOfMemory) return error.OutOfMemory else false;
         // Use the source position as a common origin for rigid occurrences.
         // The occurrence carries its transformed origin in f64.
         const solid_origin = if (measurements != null and !bake_product_placement and !want_analytic and !placement_issues.incomplete())
-            distantSolidOrigin(file, bi.item, context.strict_unit_scale)
+            distantSolidOrigin(file, bi.item, context.strict_unit_scale, anchorable, subtract_voids and openings_index.contains(inst.id))
         else
             null;
         if (markers != null and !bake_product_placement and !want_analytic and bi.via_map and
@@ -5058,8 +5162,6 @@ fn walkElementGroupedCore(
                 }
             }
         }
-        const anchorable = ordinary_faceted and measurements != null and !bake_product_placement and !want_analytic and
-            if (ordinaryProductPrecision(alloc, file, inst, bi.item, analytical)) |_| true else |err| if (err == error.OutOfMemory) return error.OutOfMemory else false;
         // No ordinary/cache mesh is built first, and no pending mesh is cached.
         // The witness covers a narrow set of sources. Failing to bind one says
         // nothing about validity, so the item then takes the ordinary route.
