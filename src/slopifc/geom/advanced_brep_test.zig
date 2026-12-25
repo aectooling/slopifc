@@ -1275,4 +1275,36 @@ test "torus grid rejects meridian sweeps past one revolution and reversed contra
         try testing.expectError(error.UnsupportedEntity, brep.collectForDisplay(&file, a, file.byId(combined).?, .identity(), quality, &work, &culprit));
         try testing.expectEqual(surf, culprit);
     }
+    // 3) A right-side meridian polyline that bulges past 2*pi between generated
+    //    grid rows must still be rejected at side breakpoints as MalformedGeometry.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const major = Round.major;
+        const minor = Round.minor;
+        const end_u = std.math.tau - 0.005;
+        const p00 = try t.vertex(.{ major + minor, 0, 0 });
+        const p10 = try t.vertex(.{ (major + minor) * @cos(end_u), (major + minor) * @sin(end_u), 0 });
+        const p11 = try t.vertex(.{ major * @cos(end_u), major * @sin(end_u), minor });
+        const p01 = try t.vertex(.{ major, 0, minor });
+        const e_bot = try t.arc(p00, p10, @splat(0), up, ahead, major + minor);
+        const e_top = try t.arc(p01, p11, .{ 0, 0, minor }, up, ahead, major);
+        const e_left = try t.arc(p00, p01, .{ major, 0, 0 }, .{ 0, -1, 0 }, ahead, minor);
+        var pts: [13]V = undefined;
+        for (&pts, 0..) |*p, i| {
+            const v = @as(f64, @floatFromInt(i)) * pi / 24.0;
+            const u: f64 = if (i == 6) 0.003 else -0.005;
+            const rad = major + minor * @cos(v);
+            p.* = Turned.place(.{ rad * @cos(u), rad * @sin(u), minor * @sin(v) });
+        }
+        const e_right = try t.w.edge(p10, p11, try t.w.polyline(&pts), true);
+        const surf = try t.torus(major, minor);
+        const item = try t.w.brep(&.{try t.w.face(surf, true, &.{&.{ e_bot, e_right, -e_top, -e_left }})});
+        var file = try t.w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        try testing.expectError(error.MalformedGeometry, brep.collectOpen(&file, a, file.byId(item).?, .identity(), quality, &work));
+    }
 }

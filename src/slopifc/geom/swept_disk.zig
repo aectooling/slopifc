@@ -703,28 +703,38 @@ fn segmentStations(r: *Reader, solid: Entity, radius: f64, quality: ?quality_mod
 }
 
 fn sweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: mapping.Mat4, quality: ?quality_mod.Resolved, localize: bool, radius: f64, inner: ?f64, stations: *std.ArrayListUnmanaged(Station)) Error!Result {
-    // Collapse redundant sub-tolerance collinear interior steps after trimming
-    // so they cannot make surrounding straight segments appear non-adjacent to
-    // the intersection check, while leaving 2-station trimmed rails untouched.
+    // Collapse strictly interior redundant sub-tolerance collinear stations
+    // after trimming so tiny collinear steps cannot make surrounding straight
+    // segments appear non-adjacent to checkIntersections (tolerance 1e-9).
+    // Always preserve both endpoints (first and last) and every real bend.
     if (stations.items.len > 2) {
-        const last = stations.items[stations.items.len - 1];
+        const collapse_tol = @max(r.join_tolerance, 2e-9);
+        const last_index = stations.items.len - 1;
         var write: usize = 1;
-        for (stations.items[1..]) |st| {
-            const prev = &stations.items[write - 1];
-            if (vec.distance(prev.point, st.point) <= r.join_tolerance and
-                vec.dot(prev.outgoing, st.incoming) >= 1 - 1e-8 and
-                (vec.dot(prev.incoming, prev.outgoing) >= 1 - 1e-8 or vec.dot(st.incoming, st.outgoing) >= 1 - 1e-8))
+        for (1..last_index) |idx| {
+            const prev = stations.items[write - 1];
+            const cur = stations.items[idx];
+            const next = stations.items[idx + 1];
+            const close_leg = vec.distance(prev.point, cur.point) <= collapse_tol or vec.distance(cur.point, next.point) <= collapse_tol;
+            if (close_leg and
+                vec.dot(prev.outgoing, cur.incoming) >= 1 - 1e-8 and
+                vec.dot(cur.incoming, cur.outgoing) >= 1 - 1e-8 and
+                vec.dot(cur.outgoing, next.incoming) >= 1 - 1e-8)
             {
-                prev.outgoing = st.outgoing;
-                continue;
+                if (unit(vec.sub(next.point, prev.point))) |chord| {
+                    if (vec.dot(chord, cur.incoming) >= 1 - 1e-8 and
+                        vec.dot(vec.sub(cur.point, prev.point), chord) >= 0 and
+                        vec.dot(vec.sub(next.point, cur.point), chord) >= 0)
+                    {
+                        continue;
+                    }
+                }
             }
-            stations.items[write] = st;
+            stations.items[write] = cur;
             write += 1;
         }
-        if (write == 1) {
-            stations.items[1] = last;
-            write = 2;
-        }
+        stations.items[write] = stations.items[last_index];
+        write += 1;
         stations.shrinkRetainingCapacity(write);
     }
     const closed = stations.items.len > 2 and vec.distance(stations.items[0].point, stations.items[stations.items.len - 1].point) <= r.join_tolerance;
@@ -1069,6 +1079,55 @@ test "polygonal disk mitres a corner or rounds it with its fillet" {
         var max_x0: f32 = -std.math.inf(f32);
         for (0..built0.mesh.nv) |vi| max_x0 = @max(max_x0, built0.mesh.verts[vi * 3]);
         try std.testing.expect(max_x0 <= 1e-6);
+    }
+    // Station compaction preserves trimmed endpoints under declared precision,
+    // keeps non-collinear tiny end bends failing with precision_loss, and
+    // avoids false self_intersecting_loop even for smaller disk radii.
+    {
+        const Model = @import("boolean_model.zig").Model;
+        var model = try Model.init(a);
+        defer model.text.deinit();
+        _ = try model.add("IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#3,$)", .{});
+        const rail = try model.polyline(&.{
+            try model.point(.{ -1, 0, 0 }),
+            try model.point(.{ 0, 0, 0 }),
+            try model.point(.{ 1, 0, 0 }),
+        });
+        const id = try model.add("IFCSWEPTDISKSOLIDPOLYGONAL(#{d},0.02,$,0.999985,1.000009,0.2)", .{rail});
+        var file = try model.parse();
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        const built = (try build(&file, a, a, file.byId(id).?, .identity(), quality, false, &issues)).?;
+        try std.testing.expect(!issues.incomplete());
+        var min_x: f32 = std.math.inf(f32);
+        var max_x: f32 = -std.math.inf(f32);
+        for (0..built.mesh.nv) |vi| {
+            const x = built.mesh.verts[vi * 3];
+            min_x = @min(min_x, x);
+            max_x = @max(max_x, x);
+        }
+        try std.testing.expectApproxEqAbs(@as(f64, 2.4e-5), @as(f64, max_x) - @as(f64, min_x), 1e-7);
+    }
+    {
+        var w = @import("../testing/brep_writer.zig").Writer{ .a = a };
+        const id = try w.put("IFCSWEPTDISKSOLIDPOLYGONAL(#{d},0.02,$,$,$,$)", .{try w.polyline(&.{ .{ -1, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 1e-12, 0 } })});
+        var file = try w.parse();
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        const built = try build(&file, a, a, file.byId(id).?, .identity(), quality, false, &issues);
+        try std.testing.expect(built == null);
+        try std.testing.expectEqual(diag.Detail.precision_loss, issues.cause_details[0]);
+    }
+    {
+        var w = @import("../testing/brep_writer.zig").Writer{ .a = a };
+        const id = try w.put("IFCSWEPTDISKSOLIDPOLYGONAL(#{d},0.005,$,$,$,0.2)", .{try w.polyline(&.{ .{ -1, 0, 0 }, .{ 0, 0, 0 }, .{ 7.5e-10, 0, 0 }, .{ 2, 0, 0 } })});
+        var file = try w.parse();
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        const built = (try build(&file, a, a, file.byId(id).?, .identity(), quality, false, &issues)).?;
+        try std.testing.expect(!issues.incomplete());
+        const volume = try closedVolume(a, built.mesh);
+        try std.testing.expectApproxEqRel(pi * 0.005 * 0.005 * 3.0, volume, 2e-3);
     }
     // Plain IfcIndexedPolyCurve (omitted Segments) also rounds corners with FilletRadius.
     {

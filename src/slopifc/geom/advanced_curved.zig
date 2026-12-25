@@ -439,6 +439,22 @@ const Tube = struct {
             @abs(sweep) <= std.math.tau + 1e-7 and @abs(end_sweep) <= std.math.tau + 1e-7 and
             @abs(arc - (r[r.len - 1].angle - r[0].angle)) < 1e-5 and
             @abs(end_sweep - sweep - r[r.len - 1].azimuth + l[l.len - 1].azimuth) < 1e-5)) return unsupported;
+        // Both side azimuths are piecewise linear in meridian angle, so the
+        // exact extrema of the longitude span occur at the breakpoints of `l`
+        // and `r`, not only at the generated grid rows.
+        const r_arc = r[r.len - 1].angle - r[0].angle;
+        var lc_check: usize = 0;
+        var rc_check: usize = 0;
+        for (l) |pt| {
+            const t = std.math.clamp((pt.angle - l[0].angle) / arc, 0, 1);
+            const span = sweep + longitude(r, t, &rc_check) - pt.azimuth;
+            if (!(span * sweep > 0 and @abs(span) <= std.math.tau + 1e-7)) return unsupported;
+        }
+        for (r) |pt| {
+            const t = std.math.clamp((pt.angle - r[0].angle) / r_arc, 0, 1);
+            const span = sweep + pt.azimuth - longitude(l, t, &lc_check);
+            if (!(span * sweep > 0 and @abs(span) <= std.math.tau + 1e-7)) return unsupported;
+        }
         const x = vec.normalize(self.axis.split(ctx.verts.items[top[0]]).radial) orelse return invalid;
         const y = vec.cross(self.axis.normal, x);
         const rim_segments = @max(top.len, bottom.len) - 1;
