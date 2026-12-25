@@ -1946,4 +1946,80 @@ test "surface model honours caller CurveQuality, reports coarsening, rejects cyc
             native.buildSelectedReportedQuality(a, &file, void_flags, null, null, &strict_report, q),
         );
     }
+
+    // 9) 100x mapped closed 10 mm-rise B-spline dome with off-centre rectangular opening
+    //    under omitted (null) CurveQuality must retain ~10 mm peak height (never flatten
+    //    to 0 mm during opening subtraction) for both IfcShellBasedSurfaceModel and
+    //    IfcFaceBasedSurfaceModel.
+    inline for (.{
+        "#50=IFCCLOSEDSHELL((#48,#102,#105,#108,#111,#114));\n#51=IFCSHELLBASEDSURFACEMODEL((#50));",
+        "#50=IFCCONNECTEDFACESET((#48,#102,#105,#108,#111,#114));\n#51=IFCFACEBASEDSURFACEMODEL((#50));",
+    }) |model_decl| {
+        const mapped_dome_cut_src = comptime step.document("IFC4", &.{
+            metres,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+            "#4=IFCLOCALPLACEMENT($,#2);",
+            "#20=IFCCARTESIANPOINT((0.,0.,0.));#21=IFCCARTESIANPOINT((0.,0.05,0.));#22=IFCCARTESIANPOINT((0.,0.1,0.));",
+            "#23=IFCCARTESIANPOINT((0.05,0.,0.));#24=IFCCARTESIANPOINT((0.05,0.05,0.0004));#25=IFCCARTESIANPOINT((0.05,0.1,0.));",
+            "#26=IFCCARTESIANPOINT((0.1,0.,0.));#27=IFCCARTESIANPOINT((0.1,0.05,0.));#28=IFCCARTESIANPOINT((0.1,0.1,0.));",
+            "#30=IFCVERTEXPOINT(#20);#31=IFCVERTEXPOINT(#26);#32=IFCVERTEXPOINT(#28);#33=IFCVERTEXPOINT(#22);",
+            "#34=IFCPOLYLINE((#20,#26));#35=IFCPOLYLINE((#26,#28));#36=IFCPOLYLINE((#28,#22));#37=IFCPOLYLINE((#22,#20));",
+            "#38=IFCEDGECURVE(#30,#31,#34,.T.);#39=IFCEDGECURVE(#31,#32,#35,.T.);#40=IFCEDGECURVE(#32,#33,#36,.T.);#41=IFCEDGECURVE(#33,#30,#37,.T.);",
+            "#42=IFCORIENTEDEDGE(*,*,#38,.T.);#43=IFCORIENTEDEDGE(*,*,#39,.T.);#44=IFCORIENTEDEDGE(*,*,#40,.T.);#45=IFCORIENTEDEDGE(*,*,#41,.T.);",
+            "#46=IFCEDGELOOP((#42,#43,#44,#45));",
+            "#47=IFCFACEOUTERBOUND(#46,.T.);",
+            "#49=IFCBSPLINESURFACEWITHKNOTS(2,2,((#20,#21,#22),(#23,#24,#25),(#26,#27,#28)),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+            "#48=IFCADVANCEDFACE((#47),#49,.T.);",
+            "#80=IFCCARTESIANPOINT((0.,0.,-0.01));",
+            "#81=IFCCARTESIANPOINT((0.1,0.,-0.01));",
+            "#82=IFCCARTESIANPOINT((0.1,0.1,-0.01));",
+            "#83=IFCCARTESIANPOINT((0.,0.1,-0.01));",
+            "#100=IFCPOLYLOOP((#80,#83,#82,#81));#101=IFCFACEOUTERBOUND(#100,.T.);#102=IFCFACE((#101));",
+            "#103=IFCPOLYLOOP((#80,#81,#26,#20));#104=IFCFACEOUTERBOUND(#103,.T.);#105=IFCFACE((#104));",
+            "#106=IFCPOLYLOOP((#81,#82,#28,#26));#107=IFCFACEOUTERBOUND(#106,.T.);#108=IFCFACE((#107));",
+            "#109=IFCPOLYLOOP((#82,#83,#22,#28));#110=IFCFACEOUTERBOUND(#109,.T.);#111=IFCFACE((#110));",
+            "#112=IFCPOLYLOOP((#83,#80,#20,#22));#113=IFCFACEOUTERBOUND(#112,.T.);#114=IFCFACE((#113));",
+            "#60=IFCCARTESIANPOINT((2.,2.,-2.));",
+            "#61=IFCAXIS2PLACEMENT3D(#60,$,$);",
+            "#62=IFCDIRECTION((0.,0.,1.));",
+            "#63=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);",
+            "#64=IFCEXTRUDEDAREASOLID(#63,#61,#62,3.);",
+            "#65=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#64));",
+            "#66=IFCPRODUCTDEFINITIONSHAPE($,$,(#65));",
+            "#67=IFCOPENINGELEMENT('000000000000000000293E',$,'slot',$,$,#4,#66,$,$);",
+            "#68=IFCRELVOIDSELEMENT('000000000000000000293F',$,$,$,#54,#67);",
+            model_decl,
+            "#52=IFCSHAPEREPRESENTATION(#3,'Body','SurfaceModel',(#51));",
+            "#70=IFCREPRESENTATIONMAP(#2,#52);",
+            "#71=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,100.,$);",
+            "#72=IFCMAPPEDITEM(#70,#71);",
+            "#73=IFCSHAPEREPRESENTATION(#3,'Body','MappedRepresentation',(#72));",
+            "#53=IFCPRODUCTDEFINITIONSHAPE($,$,(#73));",
+            "#54=IFCWALL('0000000000000000002940',$,'mapped-shallow-dome',$,$,#4,#53,$,$);",
+        });
+        var file = try parser.parseBytes(a, mapped_dome_cut_src, "mapped-dome-cut293.ifc");
+        defer file.deinit();
+        const void_flags = prep_flags | prepared.prepare_flag_subtract_openings;
+        var cut_report: diag.Report = .{ .mode = .strict };
+        var cut = try native.buildSelectedReportedQuality(a, &file, void_flags, null, null, &cut_report, null);
+        defer cut.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), cut_report.observed_count);
+        try std.testing.expectEqual(@as(usize, 1), cut.render.instance_count);
+        const g = cut.render_storage.instance_geometry_indices[0];
+        const cut_tris = cut.render_storage.geometry_index_counts[g] / 3;
+        try std.testing.expect(cut_tris >= 80);
+        const cut_bounds = cut.render_storage.geometry_bounds[g * 6 ..][0..6];
+        // Box bottom is at Z=-1.0 m and dome crown rises +0.01 m above Z=0.0 m.
+        try std.testing.expectApproxEqAbs(@as(f32, 1.01), cut_bounds[5] - cut_bounds[2], 0.002);
+
+        // Compare against explicit 0.5 mm CurveQuality — peak rise must match.
+        var explicit_report: diag.Report = .{ .mode = .strict };
+        var explicit = try native.buildSelectedReportedQuality(a, &file, void_flags, null, null, &explicit_report, cq.Options{ .chord_error_metres = 0.0005, .max_angle_radians = 0.35, .max_segments = 4096 });
+        defer explicit.render_storage.deinit(a);
+        const eg = explicit.render_storage.instance_geometry_indices[0];
+        const exp_bounds = explicit.render_storage.geometry_bounds[eg * 6 ..][0..6];
+        try std.testing.expectApproxEqAbs(exp_bounds[5] - exp_bounds[2], cut_bounds[5] - cut_bounds[2], 1e-4);
+    }
 }

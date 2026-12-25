@@ -3915,9 +3915,19 @@ fn mapBodyItemMeshWithBooleans(
         const observed: ?*diagnostics.Issues = if (track_unreported) &local_issues else issues;
         const surface_model = std.ascii.eqlIgnoreCase(tn, "IFCSHELLBASEDSURFACEMODEL") or
             std.ascii.eqlIgnoreCase(tn, "IFCFACEBASEDSURFACEMODEL");
-        const local_quality = if (surface_model) transformedQuality(quality, placement, accum, issues) catch |err| {
-            try errors.propagateResource(err);
-            return null;
+        const local_quality = if (surface_model) blk: {
+            const base_quality: ?curve_quality.Resolved = quality orelse (curve_quality.Resolved.init(file, .{
+                .chord_error_metres = 0.0005,
+                .max_angle_radians = 0.35,
+                .max_segments = 4096,
+            }) catch |err| switch (err) {
+                error.GeometryTooLarge => return error.GeometryTooLarge,
+                error.InvalidOptions => return null,
+            });
+            break :blk transformedQuality(base_quality, placement, accum, issues) catch |err| {
+                try errors.propagateResource(err);
+                return null;
+            };
         } else null;
         var reduced_surface: ?u64 = null;
         const f = mapping_mod.collectFacetedWithQuality(file, alloc, item, accum, observed, false, local_quality, true, &reduced_surface, cancellation) catch |err| {
