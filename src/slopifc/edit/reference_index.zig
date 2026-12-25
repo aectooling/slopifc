@@ -148,6 +148,7 @@ pub const Shared = struct {
         }
         defer self.mutex.unlock();
         if (self.template == null) {
+            errdefer self.arena.reclaimFreeIndexRuns();
             self.template = (try Index.buildImpl(false, self.allocator, &self.arena, base, cap, cancellation)).?;
             self.builds += 1;
         }

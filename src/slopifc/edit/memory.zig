@@ -274,6 +274,36 @@ pub fn prepareCost(rows: usize) usize {
     }
     return bytes;
 }
+/// Return untouched pre-funded small-class pages and free large-class runs
+/// back to the shared WASM page heap so general allocations (such as
+/// `editSchema`) and tight-memory retries can reuse them. Never touches any
+/// page that holds a live allocation.
+pub fn reclaimUnusedPages() bool {
+    if (!is_wasm) return false;
+    var reclaimed = false;
+    for (0..next.len) |c| {
+        const addr = next[c];
+        if (addr != 0 and addr % page == 0) {
+            next[c] = 0;
+            releasePages(@as([*]u8, @ptrFromInt(addr))[0..@intCast(page)]);
+            reclaimed = true;
+        }
+    }
+    for (small_class_count..class_count) |c| {
+        const size: usize = @as(usize, 8) << @intCast(c);
+        var released_any = false;
+        while (freeHead(c) != 0) {
+            const addr = freeHead(c);
+            setFreeHead(c, nextFree(addr));
+            releasePages(@as([*]u8, @ptrFromInt(addr))[0..size]);
+            released_any = true;
+            reclaimed = true;
+        }
+        if (released_any) funded_large.unset(c - small_class_count);
+    }
+    return reclaimed;
+}
+
 pub fn prepareForEdit(rows: usize) !void {
     if (!is_wasm) return;
     const size = prepareCost(rows);

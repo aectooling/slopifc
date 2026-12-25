@@ -279,13 +279,16 @@ pub const EditOverlay = struct {
             self.reclaimReferenceIndexForRetry();
         };
     }
-    /// Drop a lazily built reference index and free its index-pool pages so an
-    /// edit that hit OutOfMemory under a tight budget can retry on the scan path.
+    /// Drop a reference index and free its index-pool pages so an edit that
+    /// hit OutOfMemory under a tight budget can retry on the scan path.
+    /// Preserves an explicit caller-selected scan mode across clearHistory().
     pub fn reclaimReferenceIndexForRetry(self: *EditOverlay) void {
+        const explicit_scan_mode = self.reference_scan_mode and !self.reference_retry_after_clear;
         self.releaseReferenceIndex();
-        self.arena.reclaimFreeIndexRuns();
-        self.reference_retry_after_clear = true;
-        self.reference_build_fallbacks +|= 1;
+        if (!explicit_scan_mode) {
+            self.reference_retry_after_clear = true;
+            self.reference_build_fallbacks +|= 1;
+        }
         memory.noteRequest(0);
     }
     pub fn referenceInfo(self: *const EditOverlay) reference.Info {
@@ -345,6 +348,7 @@ pub const EditOverlay = struct {
     pub fn releaseReferenceIndex(self: *EditOverlay) void {
         if (self.reference_index) |*index| index.deinit(&self.arena);
         self.reference_index = null;
+        self.arena.reclaimFreeIndexRuns();
         self.reference_dirty.deinit(self.allocator);
         self.reference_dirty = .empty;
         self.reference_dirty_rows.deinit(self.allocator);

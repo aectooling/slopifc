@@ -277,6 +277,8 @@ pub const Model = struct {
                     overlay.reference_index = prepared.index;
                     if (prepared.index) |index| overlay.highest_base_reference = index.highest;
                     overlay.reference_scan_mode = prepared.scan_mode;
+                    overlay.reference_retry_after_clear = prepared.retry_after_clear;
+                    overlay.reference_build_fallbacks = prepared.build_fallbacks;
                     state.prepared_index = null;
                 }
                 overlay.delete_cache = state.prepared_delete_index;
@@ -288,6 +290,26 @@ pub const Model = struct {
             self.overlay = overlay;
         }
         try self.overlay.?.begin();
+    }
+    /// Evict a resident or pooled reference index (and any untouched pre-funded
+    /// edit-memory pages) on OutOfMemory so affordable WASM edits/schema reads
+    /// can retry once without losing explicit scanMode.
+    pub fn reclaimReferenceIndexForOom(self: *Model) bool {
+        const edit_memory = @import("../edit/memory.zig");
+        var reclaimed = false;
+        if (self.overlay) |o| {
+            if (o.reference_index != null or o.arena.hasFreeIndexRuns()) {
+                o.reclaimReferenceIndexForRetry();
+                reclaimed = true;
+            }
+        } else if (self.edit_abi) |state| {
+            if (state.prepared_index) |*prepared| {
+                if (prepared.reclaimForOom()) reclaimed = true;
+            }
+        }
+        if (edit_memory.reclaimUnusedPages()) reclaimed = true;
+        if (reclaimed) edit_memory.noteRequest(0);
+        return reclaimed;
     }
     fn invalidateEditedCaches(self: *Model) void {
         if (self.semantic_queries) |context| {

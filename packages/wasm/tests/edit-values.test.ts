@@ -345,3 +345,78 @@ it('reports actionable transaction and bulk-builder error messages and accepts n
     m43.close()
   }
 })
+
+const tightFixture = new TextEncoder().encode([
+  'ISO-10303-21;',
+  'HEADER;',
+  "FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');",
+  "FILE_NAME('tight.ifc','2026-01-01T00:00:00',('A'),('O'),'S','S','');",
+  "FILE_SCHEMA(('IFC4'));",
+  'ENDSEC;',
+  'DATA;',
+  "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,$,$);",
+  "#10=IFCWALL('0000000000000000000010',$,'W',$,$,$,$,$,$);",
+  "#20=IFCPROPERTYSINGLEVALUE('Old',$,IFCLABEL('x'),$);",
+  "#30=IFCPROPERTYSET('0000000000000000000030',$,'Existing',$,(#20));",
+  'ENDSEC;',
+  'END-ISO-10303-21;',
+  '',
+].join('\n'))
+
+it('reclaims prepared and released reference indexes so affordable WASM edits succeed at 58 pages', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const randomBytes = Uint8Array.from({ length: 32 }, (_, i) => i + 1)
+  for (const mode of ['fresh', 'prepared', 'prepared-and-released'] as const) {
+    const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 58 })
+    const model = await runtime.open(tightFixture)
+    try {
+      if (mode === 'prepared' || mode === 'prepared-and-released') model.edit.prepareReferenceIndex()
+      if (mode === 'prepared-and-released') model.edit.releaseReferenceIndex()
+      const setId = model.edit.addPropertySet({
+        products: [10n],
+        name: 'Added',
+        properties: [{ name: 'P', value: { kind: 'typed', name: 'IFCLABEL', value: { kind: 'string', value: 'v' } } }],
+        randomBytes,
+      })
+      expect(setId).toBe(32n)
+      expect(model.edit.getRevision()).toBe(1n)
+    } finally {
+      model.close()
+    }
+  }
+})
+
+it('preserves explicit scanMode across tight-memory edits, undo, redo, and clearHistory at 60 pages', async () => {
+  const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+  const runtime = await createSlopIfc({ wasmBinary, maximumMemoryPages: 60 })
+  const model = await runtime.open(tightFixture)
+  try {
+    model.edit.prepareReferenceIndex()
+    model.edit.releaseReferenceIndex()
+    expect(model.edit.getReferenceIndexInfo().scanMode).toBe(true)
+    expect(model.edit.getReferenceIndexInfo().lazyBuildDeferred).toBe(false)
+
+    const properties = Array.from({ length: 500 }, (_, i) => ({
+      name: `P${i}`,
+      value: { kind: 'typed' as const, name: 'IFCLABEL', value: { kind: 'string' as const, value: `v${i}` } },
+    }))
+    const setId = model.edit.addPropertySet({
+      products: [10n],
+      name: 'Bulk500',
+      properties,
+      randomBytes: Uint8Array.from({ length: 32 }, (_, i) => i + 17),
+    })
+    expect(setId).toBeGreaterThan(30n)
+
+    model.edit.undo()
+    model.edit.redo()
+    model.edit.clearHistory()
+
+    const info = model.edit.getReferenceIndexInfo()
+    expect(info.present).toBe(false)
+    expect(info.scanMode).toBe(true)
+    expect(info.lazyBuildDeferred).toBe(false)
+  } finally {
+    model.close()
+  }
+})

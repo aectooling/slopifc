@@ -823,7 +823,13 @@ fn inspect(model: *Owner, query: Query) !*Result {
     // A head snapshot that only the cache holds must not hide reclaimable
     // bodies. One that other pins hold stays, so they keep sharing it.
     if (query == .preflight) model.pins.invalidateUnshared();
-    const preflight: overlay.EditOverlay.ClearPreflight = if (query == .preflight) try model.overlay.nativeClearPreflight(model.budget.headroom()) else .{};
+    const preflight: overlay.EditOverlay.ClearPreflight = if (query == .preflight) preflight: {
+        const first = try model.overlay.nativeClearPreflight(model.budget.headroom());
+        if (first.fits == 0 and model.budget.cap != 0 and model.reclaimCachesForRetry()) {
+            break :preflight try model.overlay.nativeClearPreflight(model.budget.headroom());
+        }
+        break :preflight first;
+    } else .{};
     const result = try Result.create(if (query == .state) 1 else 4, 0);
     result.view.state = model.state();
     if (query == .state) result.view.history_bytes = model.overlay.nativeHistoryBytes();
@@ -1142,14 +1148,8 @@ fn history(model: *Owner, operation: History, options: Options) !*Result {
             .redo => o.redo(),
             .clear => o.nativeClearHistory(model.budget.headroom()),
         }) catch |err| {
-            if (attempt == 0) {
-                if (err == error.OutOfMemory and model.recoverFromOom(retry_mark)) continue;
-                if (operation == .clear and err == error.ClearHistoryHeadroom and (model.property_index != null or model.prepared_semantics != null)) {
-                    model.invalidatePropertyIndex();
-                    if (model.prepared_semantics) |*prepared| prepared.deinit();
-                    model.prepared_semantics = null;
-                    continue;
-                }
+            if (attempt == 0 and (err == error.OutOfMemory or (operation == .clear and err == error.ClearHistoryHeadroom))) {
+                if (model.recoverFromOom(retry_mark)) continue;
             }
             return err;
         };

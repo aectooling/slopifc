@@ -219,9 +219,18 @@ pub export fn slopifc_wasm_edit_begin(handle: u32) i32 {
         .status => |s| return s,
         .model => |m| m,
     };
-    ensureState(model) catch |err| return failure(err);
-    model.beginTransaction(overlay_allocator) catch |err| return failure(err);
-    return ok;
+    var attempt: u8 = 0;
+    while (true) : (attempt += 1) {
+        ensureState(model) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and model.reclaimReferenceIndexForOom()) continue;
+            return failure(err);
+        };
+        model.beginTransaction(overlay_allocator) catch |err| {
+            if (err == error.OutOfMemory and attempt == 0 and model.reclaimReferenceIndexForOom()) continue;
+            return failure(err);
+        };
+        return ok;
+    }
 }
 /// Opt in explicitly so v1 callers retain the TransactionActive refusal.
 pub export fn slopifc_wasm_edit_compose_builders(handle: u32) i32 {
@@ -260,9 +269,14 @@ pub fn finishBuilder(model: *Model) !edit.Summary {
 /// copies (including change summaries) use ids_alloc and leave staging intact.
 pub export fn slopifc_wasm_edit_input_alloc(count: u32, out: *align(1) u32) i32 {
     edit_memory.last_request = 0;
-    const status = @import("session_exports.zig").slopifc_wasm_ids_alloc(count, out);
+    var status = @import("session_exports.zig").slopifc_wasm_ids_alloc(count, out);
     if (status == @backingInt(types.Status.out_of_memory)) {
-        if (models.active) |model| model.abortTransaction();
+        if (models.active) |model| {
+            if (model.reclaimReferenceIndexForOom()) {
+                status = @import("session_exports.zig").slopifc_wasm_ids_alloc(count, out);
+            }
+            if (status == @backingInt(types.Status.out_of_memory)) model.abortTransaction();
+        }
     }
     return status;
 }
@@ -935,16 +949,11 @@ fn helperRequest(model: *Model, operation: u32, decoded: values.Value, entropy_r
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
         return helperRequestImpl(model, operation, decoded, entropy_required, context, output) catch |err| {
-            if (err == error.OutOfMemory and attempt == 0) {
-                if (model.overlay) |o| {
-                    if (o.reference_index != null or o.arena.hasFreeIndexRuns()) {
-                        o.reclaimReferenceIndexForRetry();
-                        o.restoreIdCursor(id_mark);
-                        context.* = .{};
-                        entropy_required.* = 0;
-                        continue;
-                    }
-                }
+            if (err == error.OutOfMemory and attempt == 0 and model.reclaimReferenceIndexForOom()) {
+                if (model.overlay) |o| o.restoreIdCursor(id_mark);
+                context.* = .{};
+                entropy_required.* = 0;
+                continue;
             }
             return err;
         };
@@ -1048,7 +1057,12 @@ pub export fn slopifc_wasm_edit_properties(handle: u32, operation: u32, version:
         output = rows[0..capacity];
         revision_out = @ptrFromInt(address + 8);
     }
-    var decoded = values.decode(mem.abi_allocator, ptr[0..len]) catch |err| return failure(err);
+    var decoded = values.decode(mem.abi_allocator, ptr[0..len]) catch |err| blk: {
+        if (err == error.OutOfMemory and model.reclaimReferenceIndexForOom()) {
+            break :blk values.decode(mem.abi_allocator, ptr[0..len]) catch |retry_err| return failure(retry_err);
+        }
+        return failure(err);
+    };
     defer decoded.deinit();
     var entropy_required: usize = 0;
     var context: HelperFailure = .{};
@@ -1121,8 +1135,12 @@ pub export fn slopifc_wasm_edit_prepare(handle: u32, cap_bytes: u64) i32 {
         const state = model.edit_abi.?;
         if (state.prepared_index == null) state.prepared_index = .{ .arena = .{ .allocator = overlay_allocator } };
         const prepared = &state.prepared_index.?;
-        if (prepared.index == null) prepared.index = edit.reference.Index.build(overlay_allocator, &prepared.arena, model.editBase(), cap) catch |err| return failure(err);
+        if (prepared.index == null) {
+            errdefer prepared.arena.reclaimFreeIndexRuns();
+            prepared.index = edit.reference.Index.build(overlay_allocator, &prepared.arena, model.editBase(), cap) catch |err| return failure(err);
+        }
         prepared.scan_mode = false;
+        prepared.retry_after_clear = false;
     }
     return ok;
 }
@@ -1138,13 +1156,13 @@ pub export fn slopifc_wasm_edit_index_info(handle: u32, out: *align(1) edit.refe
     } else if (model.edit_abi) |state| {
         if (state.prepared_index) |*prepared| {
             if (prepared.index) |*index| out.* = index.stats(0);
-            out.flags = @intFromBool(prepared.scan_mode);
+            out.flags = prepared.flags();
         }
     }
     return ok;
 }
-/// Releases feature storage into a dedicated exact-size index run pool.
-/// Helpers use exact scan mode until an explicit prepare opts back in.
+/// Releases reference-index storage back to the page pool and switches helpers
+/// to exact scan mode until an explicit prepare opts back in.
 pub export fn slopifc_wasm_edit_index_release(handle: u32) i32 {
     edit_memory.last_request = 0;
     const model = switch (models.requireModel(handle, &.{ .open, .editing })) {
@@ -1156,12 +1174,9 @@ pub export fn slopifc_wasm_edit_index_release(handle: u32) i32 {
         o.releaseReferenceIndex();
     } else if (model.edit_abi) |state| {
         if (state.prepared_index == null) state.prepared_index = .{ .arena = .{ .allocator = overlay_allocator } };
-        if (state.prepared_index) |*prepared| {
-            if (prepared.index) |*index| index.deinit(&prepared.arena);
-            prepared.index = null;
-            prepared.scan_mode = true;
-        }
+        if (state.prepared_index) |*prepared| prepared.release();
     }
+    _ = edit_memory.reclaimUnusedPages();
     return ok;
 }
 

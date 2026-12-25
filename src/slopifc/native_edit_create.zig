@@ -383,7 +383,7 @@ pub export fn slopifc_native_edit_begin_transaction(owner: ?*Owner, input: ?*con
     const context: Context = .{ .expected = abi.expected(options), .current = model.overlay.revision };
     admit(model, options) catch |err| return abi.fail(err_out, err, context);
     const token = std.math.add(u64, model.transaction_counter, 1) catch return abi.fail(err_out, error.RevisionOverflow, context);
-    if (model.budget.cap != 0) model.invalidatePropertyIndex();
+    if (model.budget.cap != 0) _ = model.reclaimCachesForRetry();
     model.overlay.begin() catch |err| return abi.fail(err_out, err, context);
     model.transaction_counter = token;
     model.transaction = token;
@@ -411,6 +411,7 @@ pub export fn slopifc_native_edit_reserve_ids(owner: ?*Owner, token: u64, count:
     model.lock();
     defer model.unlock();
     staged(model, token) catch |err| return abi.fail(err_out, err, .{});
+    if (model.budget.cap != 0 and model.hasReclaimableCaches()) _ = model.reclaimCachesForRetry();
     target.* = model.overlay.reserveIds(model.base(), count) catch |err| {
         abortActive(model);
         return abi.fail(err_out, err, .{});
@@ -469,6 +470,7 @@ fn createAbi(owner: ?*Owner, token: u64, rows_ptr: ?[*]const TypedCreate, count:
     model.lock();
     defer model.unlock();
     staged(model, token) catch |err| return abi.fail(err_out, err, .{});
+    if (model.budget.cap != 0 and model.hasReclaimableCaches()) _ = model.reclaimCachesForRetry();
     var context: Context = .{};
     const allocator = model.budget.allocator();
     const ids = allocator.alloc(u64, n) catch |err| {
@@ -507,6 +509,7 @@ pub export fn slopifc_native_edit_stage_attributes(owner: ?*Owner, token: u64, a
     model.lock();
     defer model.unlock();
     staged(model, token) catch |err| return abi.fail(err_out, err, .{});
+    if (model.budget.cap != 0 and model.hasReclaimableCaches()) _ = model.reclaimCachesForRetry();
     for (rows, 0..) |attr, i| {
         abi.stage(model, attr) catch |err| {
             const detail = model.overlay.last_write_failure;
@@ -522,6 +525,7 @@ fn publishTransaction(model: *Owner, token: u64, options: Options, context: *Con
     // A stale expected revision is a caller error, like a wrong token: it
     // leaves the transaction active. Later failures abort it.
     try model.checkRevision(abi.expected(options));
+    if (model.budget.cap != 0 and model.hasReclaimableCaches()) _ = model.reclaimCachesForRetry();
     errdefer abortActive(model);
     const result = try Result.create(2, model.overlay.pending.?.ids.items.len);
     errdefer result.release();

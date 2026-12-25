@@ -6,9 +6,33 @@ pub const PreparedIndex = struct {
     arena: @import("../edit/arena.zig").Arena,
     index: ?edit.reference.Index = null,
     scan_mode: bool = false,
+    retry_after_clear: bool = false,
+    build_fallbacks: u30 = 0,
     pub fn deinit(self: *PreparedIndex) void {
         if (self.index) |*index| index.deinit(&self.arena);
         self.arena.deinit();
+    }
+    pub fn release(self: *PreparedIndex) void {
+        if (self.index) |*index| index.deinit(&self.arena);
+        self.index = null;
+        self.arena.reclaimFreeIndexRuns();
+        self.scan_mode = true;
+        self.retry_after_clear = false;
+    }
+    pub fn reclaimForOom(self: *PreparedIndex) bool {
+        if (self.index == null and !self.arena.hasFreeIndexRuns()) return false;
+        const explicit_scan_mode = self.scan_mode and !self.retry_after_clear;
+        self.release();
+        if (!explicit_scan_mode) {
+            self.retry_after_clear = true;
+            self.build_fallbacks +|= 1;
+        }
+        return true;
+    }
+    pub fn flags(self: *const PreparedIndex) u32 {
+        return @as(u32, @intFromBool(self.scan_mode)) |
+            (@as(u32, @intFromBool(self.retry_after_clear)) << 1) |
+            (@as(u32, self.build_fallbacks) << 2);
     }
 };
 pub const BufferedSave = struct {

@@ -660,3 +660,205 @@ test "internal OOM retry does not burn Express IDs near u64 max" {
         try expect(owner.?.overlay.ids_exhausted);
     }
 }
+
+test "retained reference index does not starve explicit transactions at 170 KB cap" {
+    const helpers = @import("native_edit_helpers.zig");
+    const values = @import("edit/value.zig");
+    const fixture = @import("testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,$,$);",
+        "#10=IFCWALL('0000000000000000000010',$,'W',$,$,$,$,$,$);",
+        "#20=IFCPROPERTYSINGLEVALUE('Old',$,IFCLABEL('x'),$);",
+        "#30=IFCPROPERTYSET('0000000000000000000030',$,'Existing',$,(#20));",
+    });
+    const encoded = try values.encode(t.allocator, .{ .typed = .{ .name = "IFCLABEL", .value = &.{ .string = "v" } } });
+    defer t.allocator.free(encoded);
+    const props = [_]helpers.SingleValue{.{ .name = .from("P"), .value = .from(encoded) }};
+    const products = [_]u64{10};
+    const rand = fixedEntropy(32, 41);
+    const bad_req: helpers.AddPropertySet = .{
+        .flags = helpers.flag_random_bytes,
+        .products = &products,
+        .product_count = products.len,
+        .name = .from("Bad"),
+        .properties = &props,
+        .property_count = props.len,
+        .owner_history = .{ .kind = 1, .id = 999 },
+        .random_bytes = .from(&rand),
+    };
+
+    var opts: native.Options = .{ .memory_cap_bytes = 170_000 };
+    var owner: ?*Owner = null;
+    try eq(Status.ok, native.slopifc_native_edit_open_bytes(fixture.ptr, fixture.len, &opts, &owner, null));
+    defer close(owner.?);
+
+    var bad_res: ?*Result = null;
+    try eq(Status.unknown_entity, helpers.slopifc_native_edit_add_property_set(owner, &bad_req, null, &bad_res, null));
+    try expect(bad_res == null);
+    try expect(owner.?.overlay.reference_index != null);
+
+    var token: u64 = 0;
+    try eq(Status.ok, create.slopifc_native_edit_begin_transaction(owner, null, &token, null));
+    try expect(owner.?.overlay.reference_index == null);
+
+    const updated = try values.encode(t.allocator, .{ .string = "Updated" });
+    defer t.allocator.free(updated);
+    const attrs = [_]native.testing.AttributeEdit{.{
+        .entity_id = 10,
+        .attribute_index = 2,
+        .value = .from(updated),
+    }};
+    try eq(Status.ok, create.slopifc_native_edit_stage_attributes(owner, token, &attrs, attrs.len, null));
+    var pub_res: ?*Result = null;
+    try eq(Status.ok, create.slopifc_native_edit_publish_transaction(owner, token, null, &pub_res, null));
+    defer pub_res.?.release();
+
+    const st = try state(owner.?);
+    try eq(@as(u64, 1), st.revision);
+    try expect(st.requested_bytes <= 170_000);
+    try expect(st.peak_requested_bytes <= 170_000);
+}
+
+test "property table read during a capped transaction does not starve staged writes at 100 KB cap" {
+    const tables = @import("native_edit_tables.zig");
+    const table_abi = @import("semantic/table_abi.zig");
+    const values = @import("edit/value.zig");
+    const fixture = @import("testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,$,$);",
+        "#10=IFCWALL('0000000000000000000010',$,'W',$,$,$,$,$,$);",
+        "#20=IFCPROPERTYSINGLEVALUE('Old',$,IFCLABEL('x'),$);",
+        "#30=IFCPROPERTYSET('0000000000000000000030',$,'Existing',$,(#20));",
+    });
+
+    var opts: native.Options = .{ .memory_cap_bytes = 100_000 };
+    var owner: ?*Owner = null;
+    try eq(Status.ok, native.slopifc_native_edit_open_bytes(fixture.ptr, fixture.len, &opts, &owner, null));
+    defer close(owner.?);
+
+    var token: u64 = 0;
+    try eq(Status.ok, create.slopifc_native_edit_begin_transaction(owner, null, &token, null));
+
+    const products = [_]u64{10};
+    var prop_table: ?*table_abi.PropertyTable = null;
+    try eq(Status.ok, tables.slopifc_native_edit_property_table(owner, &products, products.len, 0, 1, null, &prop_table, null));
+    table_abi.slopifc_property_table_close(prop_table);
+    // Must not allocate/retain property_index while an explicit transaction is open under a cap.
+    try expect(owner.?.property_index == null);
+
+    const updated = try values.encode(t.allocator, .{ .string = "Updated" });
+    defer t.allocator.free(updated);
+    const attrs = [_]native.testing.AttributeEdit{.{
+        .entity_id = 10,
+        .attribute_index = 2,
+        .value = .from(updated),
+    }};
+    try eq(Status.ok, create.slopifc_native_edit_stage_attributes(owner, token, &attrs, attrs.len, null));
+    var pub_res: ?*Result = null;
+    try eq(Status.ok, create.slopifc_native_edit_publish_transaction(owner, token, null, &pub_res, null));
+    defer pub_res.?.release();
+
+    const st = try state(owner.?);
+    try eq(@as(u64, 1), st.revision);
+    try expect(st.requested_bytes <= 100_000);
+    try expect(st.peak_requested_bytes <= 100_000);
+}
+
+test "clear_history and can_clear_history reclaim retained reference index at 235 KB cap" {
+    const helpers = @import("native_edit_helpers.zig");
+    const values = @import("edit/value.zig");
+    const fixture = @import("testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,$,$);",
+        "#10=IFCWALL('0000000000000000000010',$,'W',$,$,$,$,$,$);",
+        "#20=IFCPROPERTYSINGLEVALUE('Old',$,IFCLABEL('x'),$);",
+        "#30=IFCPROPERTYSET('0000000000000000000030',$,'Existing',$,(#20));",
+    });
+    const encoded = try values.encode(t.allocator, .{ .typed = .{ .name = "IFCLABEL", .value = &.{ .string = "v" } } });
+    defer t.allocator.free(encoded);
+    const props = [_]helpers.SingleValue{.{ .name = .from("P"), .value = .from(encoded) }};
+    const products = [_]u64{10};
+    const rand = fixedEntropy(32, 43);
+    const bad_req: helpers.AddPropertySet = .{
+        .flags = helpers.flag_random_bytes,
+        .products = &products,
+        .product_count = products.len,
+        .name = .from("Bad"),
+        .properties = &props,
+        .property_count = props.len,
+        .owner_history = .{ .kind = 1, .id = 999 },
+        .random_bytes = .from(&rand),
+    };
+    const updated = try values.encode(t.allocator, .{ .string = "Updated" });
+    defer t.allocator.free(updated);
+    const attrs = [_]native.testing.AttributeEdit{.{
+        .entity_id = 10,
+        .attribute_index = 2,
+        .value = .from(updated),
+    }};
+
+    for ([_]bool{ false, true }) |check_preflight| {
+        var opts: native.Options = .{ .memory_cap_bytes = 235_000 };
+        var owner: ?*Owner = null;
+        try eq(Status.ok, native.slopifc_native_edit_open_bytes(fixture.ptr, fixture.len, &opts, &owner, null));
+        defer close(owner.?);
+
+        var bad_res: ?*Result = null;
+        try eq(Status.unknown_entity, helpers.slopifc_native_edit_add_property_set(owner, &bad_req, null, &bad_res, null));
+        try expect(bad_res == null);
+        try expect(owner.?.overlay.reference_index != null);
+
+        var commit_res: ?*Result = null;
+        try eq(Status.ok, native.slopifc_native_edit_commit(owner, &attrs, attrs.len, null, &commit_res, null));
+        commit_res.?.release();
+
+        var undo_res: ?*Result = null;
+        try eq(Status.ok, native.slopifc_native_edit_undo(owner, null, &undo_res, null));
+        undo_res.?.release();
+
+        var redo_res: ?*Result = null;
+        try eq(Status.ok, native.slopifc_native_edit_redo(owner, null, &redo_res, null));
+        redo_res.?.release();
+
+        if (check_preflight) {
+            var pre_res: ?*Result = null;
+            try eq(Status.ok, native.slopifc_native_edit_can_clear_history(owner, &pre_res, null));
+            defer pre_res.?.release();
+            var view: session.ResultView = undefined;
+            try eq(Status.ok, native.slopifc_native_edit_result_view(pre_res, &view, @sizeOf(session.ResultView)));
+            try eq(@as(u32, 1), view.preflight.fits);
+        }
+
+        var clear_res: ?*Result = null;
+        try eq(Status.ok, native.slopifc_native_edit_clear_history(owner, null, &clear_res, null));
+        defer clear_res.?.release();
+
+        const st = try state(owner.?);
+        try eq(@as(u64, 0), st.undo_count);
+        try eq(@as(u64, 0), st.redo_count);
+        try expect(st.requested_bytes <= 235_000);
+        try expect(st.peak_requested_bytes <= 235_000);
+    }
+}
+
+test "cancelled shared frozen-base reference index build reclaims unpublished header run" {
+    const ref_index = @import("edit/reference_index.zig");
+    const fixture = @import("testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,$,$);",
+        "#10=IFCWALL('0000000000000000000010',$,'W',$,$,$,$,$,$);",
+        "#20=IFCPROPERTYSINGLEVALUE('Old',$,IFCLABEL('x'),$);",
+        "#30=IFCPROPERTYSET('0000000000000000000030',$,'Existing',$,(#20));",
+    });
+    var owner: ?*Owner = null;
+    try eq(Status.ok, native.slopifc_native_edit_open_bytes(fixture.ptr, fixture.len, null, &owner, null));
+    defer close(owner.?);
+
+    var token: ?*session.Cancellation = null;
+    try eq(Status.ok, native.slopifc_native_edit_cancel_create(&token));
+    defer native.slopifc_native_edit_cancel_release(token);
+    native.slopifc_native_edit_cancel_request(token);
+
+    var shared = ref_index.Shared.init(t.allocator);
+    defer shared.deinit();
+    try t.expectError(error.Cancelled, shared.segment(owner.?.base(), std.math.maxInt(u64), token.?.asPoller()));
+    try expect(shared.template == null);
+    try eq(@as(usize, 0), shared.arena.chunks.items.len);
+    try eq(@as(usize, 0), shared.arena.retainedBytes());
+}
