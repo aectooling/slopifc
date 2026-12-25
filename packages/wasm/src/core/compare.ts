@@ -218,7 +218,17 @@ const DEFAULT_CATEGORIES = 0xffffffff
 
 function count(value: unknown, what: string, max = Number.MAX_SAFE_INTEGER): number {
   if (value === undefined) return 0
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > max) throw new IfcInvalidArgumentError(`${what} must be a non-negative integer`)
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > max) {
+    throw new IfcInvalidArgumentError(max < Number.MAX_SAFE_INTEGER ? `${what} must be an integer from 0 to ${max}` : `${what} must be a non-negative integer`)
+  }
+  return value
+}
+
+function pageRowsOption(value: unknown): number {
+  if (value === undefined) return 0
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > COMPARE_MAX_PAGE_ROWS) {
+    throw new IfcInvalidArgumentError(`rows must be 1 to ${COMPARE_MAX_PAGE_ROWS}`)
+  }
   return value
 }
 
@@ -335,7 +345,7 @@ export interface ComparePageWire {
   readonly id: bigint
 }
 
-export function encodePageOptions(kind: 'entries' | 'products', filter: IfcComparePageFilter = {}, rows = 0): ComparePageWire {
+export function encodePageOptions(kind: 'entries' | 'products', filter: IfcComparePageFilter = {}, rows?: number): ComparePageWire {
   if (kind !== 'entries' && kind !== 'products') throw new IfcInvalidArgumentError('page kind must be entries or products')
   const index = <T extends string>(values: readonly T[], value: T | undefined, what: string) => {
     if (value === undefined) return -1
@@ -353,7 +363,7 @@ export function encodePageOptions(kind: 'entries' | 'products', filter: IfcCompa
   }
   return {
     kind: kind === 'entries' ? 1 : 2,
-    rows: count(rows, 'rows', COMPARE_MAX_PAGE_ROWS),
+    rows: pageRowsOption(rows),
     section: index(SECTIONS, filter.section, 'section'),
     entryKind: index(KINDS, filter.kind, 'entry kind'),
     product,
@@ -774,11 +784,22 @@ export interface IfcCompareReport extends AsyncDisposable {
   /** The summary without endpoint identity and execution (golden form). */
   contentSummary(): Promise<string>
   /** One page; pass the previous page's `next` to continue. One page request is in flight per report. */
-  page(kind: 'entries' | 'products', options?: { filter?: IfcComparePageFilter; rows?: number; cursor?: string }): Promise<IfcComparePage>
-  pages(kind: 'entries' | 'products', options?: { filter?: IfcComparePageFilter; rows?: number; signal?: AbortSignal }): AsyncGenerator<IfcComparePage, void, undefined>
+  page(kind: 'entries' | 'products', options?: {
+    filter?: IfcComparePageFilter
+    /** Rows per page (1 to 500); omitted uses the report default. Head reports additionally cap `rows` at `limits.pageRows`. */
+    rows?: number
+    cursor?: string
+  }): Promise<IfcComparePage>
+  /** Iterate through pages of entries or products until complete. */
+  pages(kind: 'entries' | 'products', options?: {
+    filter?: IfcComparePageFilter
+    /** Rows per page (1 to 500); omitted uses the report default. Head reports additionally cap `rows` at `limits.pageRows`. */
+    rows?: number
+    signal?: AbortSignal
+  }): AsyncGenerator<IfcComparePage, void, undefined>
   /** Raw STEP bytes of one attribute, at most 64 KiB per call. */
   value(side: 'from' | 'to', id: bigint | number, attribute: number, options?: { offset?: number; length?: number }): Promise<Uint8Array>
-  /** Content summary and pages. Defaults to the report's page size for a head, or two rows otherwise. */
+  /** Content summary and pages. Defaults to the report's page size for a head, or two rows otherwise (1 to 500 when given; head reports additionally cap `rows` at `limits.pageRows`). */
   content(rows?: number): Promise<string>
   /** Owner Compare counters and committed memory. */
   ownerStats(): Promise<IfcCompareOwnerStats>
@@ -1015,7 +1036,7 @@ function createReport(
       })
     },
     async page(kind, options = {}) {
-      const request = encodePageOptions(kind, options.filter, options.rows ?? 0)
+      const request = encodePageOptions(kind, options.filter, options.rows)
       const cursor = options.cursor
       if (cursor !== undefined && (typeof cursor !== 'string' || !/^[0-9a-f]{1,256}$/.test(cursor))) throw new IfcInvalidArgumentError('cursor must be a page cursor')
       return call(async () => {
@@ -1048,10 +1069,11 @@ function createReport(
         return result.bytes
       })
     },
-    async content(rows = info.status === 'head' ? 0 : 2) {
+    async content(rows?: number) {
+      const pageRows = rows !== undefined ? rows : (info.status === 'head' ? undefined : 2)
       let out = await report.contentSummary()
       for (const kind of ['entries', 'products'] as const) {
-        for await (const page of report.pages(kind, { rows })) {
+        for await (const page of report.pages(kind, pageRows === undefined ? {} : { rows: pageRows })) {
           out += '\n' + page.json.slice(0, page.json.lastIndexOf(',"next":'))
         }
       }
