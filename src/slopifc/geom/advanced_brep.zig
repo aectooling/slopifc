@@ -76,7 +76,7 @@ pub const Context = struct {
 
     /// Start again with fresh work, but in the same memory: the arena below
     /// may not take any back.
-    fn coarsen(ctx: *Context) bool {
+    pub fn coarsen(ctx: *Context) bool {
         const q = ctx.quality orelse return false;
         const chord = q.chord_error orelse return false;
         if (!std.math.isFinite(4 * chord) or ctx.work.cancelled()) return false;
@@ -750,7 +750,7 @@ fn collectSurfaceFaceIds(ctx: *Context, faces: []const u64) Error!void {
     ctx.at = 0;
 }
 
-fn finishFaceted(ctx: *Context, alloc: A, transform: mapping.Mat4) Error!tax.Faceted {
+pub fn finishFaceted(ctx: *Context, alloc: A, transform: mapping.Mat4) Error!tax.Faceted {
     // Compact away any unreferenced vertices (for example interior samples of
     // dropped sphere seam edges) so exported bounds and vertex tables stay exact.
     const unused = std.math.maxInt(u32);

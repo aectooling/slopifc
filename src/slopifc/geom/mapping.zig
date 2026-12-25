@@ -2239,9 +2239,13 @@ pub const LinearPlacementCache = struct {
     last: ?struct { id: u64, frame: Mat4 } = null,
     identity_parent: ?u64 = null,
     // A bounded working set accommodates interleaved placement chains from
-    // several workers. Eviction and lock contention only cost another walk.
-    chains: [128]?Entry = @splat(null),
-    hints: [128]std.atomic.Value(usize) = @splat(.init(0)),
+    // several workers. Single-threaded WASM needs fewer slots, avoiding two
+    // 36 KiB static init templates in linear memory. Eviction only costs another walk.
+    chains: [chain_count]?Entry = @splat(null),
+    hints: [chain_count]std.atomic.Value(usize) = @splat(.init(0)),
+
+    const chain_count: usize = if (@import("builtin").single_threaded) 16 else 128;
+    const slot_shift: u6 = if (@import("builtin").single_threaded) 60 else 57;
 
     const Chain = union(enum) {
         translation: ExactTranslation,
@@ -2251,7 +2255,7 @@ pub const LinearPlacementCache = struct {
     // IFC generators often allocate IDs at a fixed stride. Mix the high
     // bits into the index so the same stride does not evict every entry.
     fn slot(id: u64) usize {
-        return @intCast((id *% 0x9e3779b97f4a7c15) >> 57);
+        return @intCast((id *% 0x9e3779b97f4a7c15) >> slot_shift);
     }
 
     fn chain(self: *LinearPlacementCache, id: u64) ?Chain {
@@ -2325,6 +2329,914 @@ pub const LinearPlacementCache = struct {
     }
 };
 
+const LinearMeasure = union(enum) {
+    length: f64,
+    parameter: f64,
+};
+
+fn parseLinearMeasure(e: EntityInstance, index: usize) ?LinearMeasure {
+    const value = e.valueAt(index) orelse return null;
+    if (value != .typed_wrapper) return null;
+    const wrapper = value.typed_wrapper;
+    if (wrapper.inner.len != 1) return null;
+    const x = wrapper.inner[0].value.asReal() orelse return null;
+    if (!std.math.isFinite(x)) return null;
+    if (std.ascii.eqlIgnoreCase(wrapper.name, "IFCLENGTHMEASURE")) return .{ .length = x };
+    if (std.ascii.eqlIgnoreCase(wrapper.name, "IFCNONNEGATIVELENGTHMEASURE")) {
+        return if (x >= 0) .{ .length = x } else null;
+    }
+    if (std.ascii.eqlIgnoreCase(wrapper.name, "IFCPARAMETERVALUE")) return .{ .parameter = x };
+    return null;
+}
+
+fn parseLinearOffset(e: EntityInstance, index: usize) ?f64 {
+    const value = e.valueAt(index) orelse return null;
+    if (value == .omitted) return 0;
+    const x = value.asReal() orelse return null;
+    return if (std.math.isFinite(x)) x else null;
+}
+
+fn tangentFrame(point: V3, raw_tangent: V3) ?Mat4 {
+    const x = scaledNormalize(raw_tangent) orelse return null;
+    // Horizontal left-normal cross((0,0,1), x) = (-x[1], x[0], 0), matching linear_axis.zig.
+    // Fall back safely when the tangent is vertical or nearly vertical (never force-unwrap).
+    const y: V3 = if (scaledNormalize(.{ -x[1], x[0], 0 })) |horiz|
+        horiz
+    else blk: {
+        const perp = vec.sub(.{ 0, 1, 0 }, vec.scale(x, x[1]));
+        break :blk scaledNormalize(perp) orelse .{ 0, 1, 0 };
+    };
+    const z = scaledNormalize(vec.cross(x, y)) orelse return null;
+    for (point ++ x ++ y ++ z) |v| if (!std.math.isFinite(v)) return null;
+    return Mat4.fromBasis(.{ .origin = point, .x = x, .y = y, .z = z });
+}
+
+/// Overflow/underflow-safe normalization for tangents on arbitrarily scaled knot domains.
+fn scaledNormalize(v: V3) ?V3 {
+    const m = @max(@abs(v[0]), @max(@abs(v[1]), @abs(v[2])));
+    if (!(m > 0) or !std.math.isFinite(m)) return null;
+    const s = V3{ v[0] / m, v[1] / m, v[2] / m };
+    const len = vec.length(s);
+    if (!(len > 0) or !std.math.isFinite(len)) return null;
+    return .{ s[0] / len, s[1] / len, s[2] / len };
+}
+
+fn gl8ArcLength(curve: @import("nurbs.zig").Curve, span: usize, a: f64, b: f64) f64 {
+    const nodes = [_]f64{ 0.1834346424956498, 0.525532409916329, 0.7966664774136267, 0.9602898564975363 };
+    const weights = [_]f64{ 0.362683783378362, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763 };
+    const mid = 0.5 * (a + b);
+    const half = 0.5 * (b - a);
+    var sum: f64 = 0;
+    for (nodes, weights) |x, w| {
+        const s0 = vec.length(curve.on(span, mid - half * x).tangent);
+        const s1 = vec.length(curve.on(span, mid + half * x).tangent);
+        sum += w * (s0 + s1);
+    }
+    return half * sum;
+}
+
+const RebasedBSpline = struct {
+    curve: @import("nurbs.zig").Curve,
+    u_origin: f64,
+    orig_domain: [2]f64,
+    p_origin: V3,
+};
+
+/// Read a B-spline curve and rebase both its knot vector (domain starting at 0)
+/// and its Cartesian control points (starting at the origin). Preserves full
+/// 53-bit f64 precision on both large shifted knot domains (e.g. `[1e15, 1e15+1]`)
+/// and large world-coordinate translations (e.g. `1e4..1e8` m).
+fn readRebasedBSplineCurve(file: *const IfcFile, alloc: std.mem.Allocator, curve_ent: EntityInstance) ?RebasedBSpline {
+    const nurbs = @import("nurbs.zig");
+    var curve = nurbs.Curve.read(file, alloc, curve_ent) catch return null;
+    const orig_dom = curve.basis.domain();
+    const u_origin = orig_dom[0];
+    if (u_origin != 0.0) {
+        const shifted_knots = alloc.alloc(f64, curve.basis.knots.len) catch return null;
+        for (curve.basis.knots, shifted_knots) |k, *dst| {
+            dst.* = k - u_origin;
+            if (!std.math.isFinite(dst.*)) return null;
+        }
+        curve.basis = nurbs.Basis.init(curve.basis.degree, shifted_knots) catch return null;
+    }
+    var p_origin: V3 = .{ 0, 0, 0 };
+    if (curve.cartesian) |pts| {
+        if (pts.len > 0) {
+            p_origin = pts[0];
+            if (p_origin[0] != 0.0 or p_origin[1] != 0.0 or p_origin[2] != 0.0) {
+                const shifted_pts = alloc.alloc(V3, pts.len) catch return null;
+                for (pts, shifted_pts) |pt, *dst| {
+                    dst.* = vec.sub(pt, p_origin);
+                    for (dst.*) |c| if (!std.math.isFinite(c)) return null;
+                }
+                curve.cartesian = shifted_pts;
+            }
+        }
+    }
+    return .{ .curve = curve, .u_origin = u_origin, .orig_domain = orig_dom, .p_origin = p_origin };
+}
+
+/// Adaptive GL8 integration of ||C'(t)|| over [a, b] on a single knot span.
+/// Enforces the exact geometric chord lower bound `len >= |P(b) - P(a)|` on
+/// every sub-interval so ultra-narrow rational spikes cannot be silently skipped,
+/// and fails closed (returns null) if convergence is not reached within budget.
+fn integrateBSplineInterval(curve: @import("nurbs.zig").Curve, span: usize, a: f64, b: f64, scale_ref: f64, sub_budget: *usize) ?f64 {
+    if (!(b > a)) return 0.0;
+    const Interval = struct { a: f64, b: f64, len: f64, pa: V3, pb: V3, depth: u8 };
+    var stack: [80]Interval = undefined;
+    const full_len = gl8ArcLength(curve, span, a, b);
+    if (!std.math.isFinite(full_len)) return null;
+    const pa0 = curve.on(span, a).point;
+    const pb0 = curve.on(span, b).point;
+    stack[0] = .{ .a = a, .b = b, .len = full_len, .pa = pa0, .pb = pb0, .depth = 0 };
+    var top: usize = 1;
+    var total: f64 = 0;
+    const span_chord = vec.distance(pa0, pb0);
+    if (!std.math.isFinite(span_chord)) return null;
+    const ref_scale = @max(scale_ref, @max(full_len, span_chord));
+    while (top > 0) {
+        top -= 1;
+        const cur = stack[top];
+        const mid = 0.5 * (cur.a + cur.b);
+        const pm = curve.on(span, mid).point;
+        const left_len = gl8ArcLength(curve, span, cur.a, mid);
+        const right_len = gl8ArcLength(curve, span, mid, cur.b);
+        if (!std.math.isFinite(left_len) or !std.math.isFinite(right_len)) return null;
+        const left_chord = vec.distance(cur.pa, pm);
+        const right_chord = vec.distance(pm, cur.pb);
+        if (!std.math.isFinite(left_chord + right_chord)) return null;
+        const broken_chord = left_chord + right_chord;
+        const refined = left_len + right_len;
+        const err = @abs(refined - cur.len);
+        const local_scale = @max(refined, broken_chord);
+        const tol = @max(1e-13 * @max(1e-12, local_scale), 1e-14 * @max(1.0, @max(ref_scale, broken_chord)));
+        const max_coord = @max(
+            @max(@abs(cur.pa[0]), @max(@abs(cur.pa[1]), @abs(cur.pa[2]))),
+            @max(
+                @max(@abs(pm[0]), @max(@abs(pm[1]), @abs(pm[2]))),
+                @max(@abs(cur.pb[0]), @max(@abs(cur.pb[1]), @abs(cur.pb[2]))),
+            ),
+        );
+        const chord_tol = tol + 64.0 * std.math.floatEps(f64) * max_coord;
+        const missed_spike = (left_len + chord_tol < left_chord) or (right_len + chord_tol < right_chord) or (refined + chord_tol < broken_chord);
+        if (err > tol or missed_spike) {
+            if (cur.depth >= 56 or top + 2 > stack.len or sub_budget.* == 0 or mid == cur.a or mid == cur.b) {
+                return null;
+            }
+            sub_budget.* -= 1;
+            stack[top] = .{ .a = mid, .b = cur.b, .len = right_len, .pa = pm, .pb = cur.pb, .depth = cur.depth + 1 };
+            stack[top + 1] = .{ .a = cur.a, .b = mid, .len = left_len, .pa = cur.pa, .pb = pm, .depth = cur.depth + 1 };
+            top += 2;
+            continue;
+        }
+        total += refined;
+    }
+    return total;
+}
+
+fn invertBSplineArcLength(curve: @import("nurbs.zig").Curve, span: usize, a: f64, b: f64, rem: f64) ?f64 {
+    if (!(rem > 0)) return a;
+    var budget: usize = 8192;
+    const total = integrateBSplineInterval(curve, span, a, b, rem, &budget) orelse return null;
+    if (!std.math.isFinite(total)) return null;
+    const len_tol = 1e-11 * @max(total, 1e-12);
+    if (rem >= total - len_tol) {
+        return if (rem <= total + len_tol) b else null;
+    }
+    var lo = a;
+    var hi = b;
+    var u = a + (b - a) * (rem / total);
+    const param_tol = 1e-14 * (b - a);
+    for (0..64) |_| {
+        var iter_budget: usize = 4096;
+        const s_u = integrateBSplineInterval(curve, span, a, u, total, &iter_budget) orelse return null;
+        const f = s_u - rem;
+        if (!std.math.isFinite(f)) return null;
+        if (@abs(f) <= len_tol) return u;
+        if (f < 0) lo = u else hi = u;
+        const mid = 0.5 * (lo + hi);
+        if (hi - lo <= param_tol or mid == lo or mid == hi) {
+            var chk_budget: usize = 4096;
+            const s_mid = integrateBSplineInterval(curve, span, a, mid, total, &chk_budget) orelse return null;
+            return if (std.math.isFinite(s_mid) and @abs(s_mid - rem) <= len_tol) mid else null;
+        }
+        const speed = vec.length(curve.on(span, u).tangent);
+        const cand = if (speed > 0 and std.math.isFinite(speed)) u - f / speed else mid;
+        u = if (cand > lo and cand < hi) cand else mid;
+    }
+    const mid = 0.5 * (lo + hi);
+    var final_budget: usize = 4096;
+    const s_mid = integrateBSplineInterval(curve, span, a, mid, total, &final_budget) orelse return null;
+    return if (std.math.isFinite(s_mid) and @abs(s_mid - rem) <= len_tol) mid else null;
+}
+
+fn evalBSplineTangent(curve: @import("nurbs.zig").Curve, span: usize, u: f64, span_lo: f64, span_hi: f64) ?V3 {
+    const sample = curve.on(span, u);
+    if (scaledNormalize(sample.tangent)) |t| return t;
+    // Stationary endpoint/point fallback: probe slightly inside the span.
+    const width = span_hi - span_lo;
+    if (!(width > 0)) return null;
+    for ([_]f64{ 1e-6, 1e-4, 1e-2 }) |frac| {
+        const eps = width * frac;
+        const probe_u = if (u - span_lo < span_hi - u) @min(span_hi, u + eps) else @max(span_lo, u - eps);
+        if (scaledNormalize(curve.on(span, probe_u).tangent)) |t| return t;
+    }
+    return null;
+}
+
+/// Left-sided span lookup for IFC4.3 `IfcPointByDistanceExpression`: at an
+/// interior knot `u > domain[0]`, choose the preceding non-empty span so the
+/// tangent agrees with `IfcLengthMeasure`; only at `u == domain[0]` choose the
+/// right-sided starting span.
+fn findLeftBSplineSpan(basis: @import("nurbs.zig").Basis, u: f64) usize {
+    const p = basis.degree;
+    const k = basis.knots;
+    var lo = p;
+    var hi = k.len - 1 - p;
+    while (k[lo] == k[lo + 1]) lo += 1;
+    while (k[hi - 1] == k[hi]) hi -= 1;
+    if (u <= k[lo]) return lo;
+    while (hi - lo > 1) {
+        const mid = lo + (hi - lo) / 2;
+        if (k[mid] < u) lo = mid else hi = mid;
+    }
+    while (lo > p and k[lo] == k[lo + 1]) lo -= 1;
+    return lo;
+}
+
+fn bsplineArcLengthAtParam(file: *const IfcFile, curve_ent: EntityInstance, u: f64) ?f64 {
+    const fallback = if (@import("builtin").target.cpu.arch == .wasm32) @import("../wasm/page_heap.zig").allocator else std.heap.page_allocator;
+    var arena = std.heap.ArenaAllocator.init(fallback);
+    defer arena.deinit();
+    const rebased = readRebasedBSplineCurve(file, arena.allocator(), curve_ent) orelse return null;
+    const curve = rebased.curve;
+    const orig_dom = rebased.orig_domain;
+    const tol = 1e-12 * (orig_dom[1] - orig_dom[0]);
+    if (u < orig_dom[0] - tol or u > orig_dom[1] + tol) return null;
+    const dom = curve.basis.domain();
+    const uc = std.math.clamp(u - rebased.u_origin, dom[0], dom[1]);
+    var s_acc: f64 = 0;
+    var sub_budget: usize = 65536;
+    var has_nonconstant = false;
+    var spans = curve.basis.spans();
+    while (spans.next()) |sp| {
+        const span = curve.basis.find(0.5 * (sp[0] + sp[1]));
+        if (curve.constantSpan(span)) continue;
+        has_nonconstant = true;
+        if (uc <= sp[0]) break;
+        const hi = @min(sp[1], uc);
+        if (hi > sp[0]) {
+            const seg_len = integrateBSplineInterval(curve, span, sp[0], hi, s_acc, &sub_budget) orelse return null;
+            s_acc += seg_len;
+        }
+        if (uc <= sp[1]) break;
+    }
+    if (!has_nonconstant) return null;
+    return s_acc;
+}
+
+const LinearFrameSpan = struct {
+    frame: Mat4,
+    /// Smooth basis segment [seg_lo, seg_hi] containing the evaluated station.
+    seg_lo: f64,
+    seg_hi: f64,
+};
+
+fn linearBSplineFrameSpan(file: *const IfcFile, curve_ent: EntityInstance, measure: LinearMeasure) ?LinearFrameSpan {
+    const fallback = if (@import("builtin").target.cpu.arch == .wasm32) @import("../wasm/page_heap.zig").allocator else std.heap.page_allocator;
+    var arena = std.heap.ArenaAllocator.init(fallback);
+    defer arena.deinit();
+    const rebased = readRebasedBSplineCurve(file, arena.allocator(), curve_ent) orelse return null;
+    const curve = rebased.curve;
+
+    switch (measure) {
+        .parameter => |u| {
+            const orig_dom = rebased.orig_domain;
+            const tol = 1e-12 * (orig_dom[1] - orig_dom[0]);
+            if (u < orig_dom[0] - tol or u > orig_dom[1] + tol) return null;
+            const dom = curve.basis.domain();
+            const uc = std.math.clamp(u - rebased.u_origin, dom[0], dom[1]);
+            const span = findLeftBSplineSpan(curve.basis, uc);
+            const k = curve.basis.knots;
+            const pt = vec.add(rebased.p_origin, curve.on(span, uc).point);
+            const tan = evalBSplineTangent(curve, span, uc, k[span], k[span + 1]) orelse return null;
+            return .{ .frame = tangentFrame(pt, tan) orelse return null, .seg_lo = 0, .seg_hi = std.math.inf(f64) };
+        },
+        .length => |target| {
+            if (!(target >= 0) or !std.math.isFinite(target)) return null;
+            const slack = 1e-10 * @max(1.0, target);
+            var s_acc: f64 = 0;
+            const SpanInfo = struct { span: usize, lo: f64, hi: f64, s_lo: f64, s_hi: f64 };
+            var last_valid: ?SpanInfo = null;
+            var sub_budget: usize = 65536;
+            var spans = curve.basis.spans();
+            while (spans.next()) |sp| {
+                const span = curve.basis.find(0.5 * (sp[0] + sp[1]));
+                if (curve.constantSpan(span)) continue;
+                const span_len = integrateBSplineInterval(curve, span, sp[0], sp[1], @max(target, s_acc), &sub_budget) orelse return null;
+                const s_next = s_acc + span_len;
+                last_valid = .{ .span = span, .lo = sp[0], .hi = sp[1], .s_lo = s_acc, .s_hi = s_next };
+                if (target == 0) {
+                    const pt = vec.add(rebased.p_origin, curve.on(span, sp[0]).point);
+                    const tan = evalBSplineTangent(curve, span, sp[0], sp[0], sp[1]) orelse return null;
+                    return .{ .frame = tangentFrame(pt, tan) orelse return null, .seg_lo = 0, .seg_hi = span_len };
+                }
+                // Snap stations within length tolerance of a knot boundary onto
+                // the preceding span's end (left-sided tangent per IFC4.3).
+                const boundary_tol = 1e-10 * @max(1.0, @max(target, s_next));
+                if (target <= s_next + boundary_tol) {
+                    const u_star = if (target >= s_next - boundary_tol)
+                        sp[1]
+                    else
+                        invertBSplineArcLength(curve, span, sp[0], sp[1], @max(0.0, target - s_acc)) orelse return null;
+                    const pt = vec.add(rebased.p_origin, curve.on(span, u_star).point);
+                    const tan = evalBSplineTangent(curve, span, u_star, sp[0], sp[1]) orelse return null;
+                    return .{ .frame = tangentFrame(pt, tan) orelse return null, .seg_lo = s_acc, .seg_hi = s_next };
+                }
+                s_acc = s_next;
+            }
+            const last = last_valid orelse return null;
+            if (target <= s_acc + slack) {
+                const pt = vec.add(rebased.p_origin, curve.on(last.span, last.hi).point);
+                const tan = evalBSplineTangent(curve, last.span, last.hi, last.lo, last.hi) orelse return null;
+                return .{ .frame = tangentFrame(pt, tan) orelse return null, .seg_lo = last.s_lo, .seg_hi = last.s_hi };
+            }
+            return null;
+        },
+    }
+}
+
+/// Single-pass O(N) decode of `IfcCartesianPointList2D` / `IfcCartesianPointList3D`.
+fn decodePointListLinear(file: *const IfcFile, alloc: std.mem.Allocator, points: EntityInstance, max_points: usize) ?[]V3 {
+    const dim: usize = if (points.isType("IFCCARTESIANPOINTLIST3D")) 3 else if (points.isType("IFCCARTESIANPOINTLIST2D")) 2 else return null;
+    if (file.cursorById(points.id)) |cursor| {
+        const list = cursor.attribute(0) orelse return null;
+        if (list.kind != .list) return null;
+        const lazy_val = @import("../parser/lazy_value.zig");
+        var out: std.ArrayListUnmanaged(V3) = .empty;
+        var rows = lazy_val.ElementIterator.init(list.inner);
+        while (rows.nextChecked() catch return null) |row_raw| {
+            if (out.items.len >= max_points) return null;
+            const row = lazy_val.scan(row_raw) orelse return null;
+            if (row.kind != .list) return null;
+            var p: V3 = .{ 0, 0, 0 };
+            var cols = lazy_val.ElementIterator.init(row.inner);
+            var axis: usize = 0;
+            while (cols.nextChecked() catch return null) |col_raw| : (axis += 1) {
+                if (axis >= dim) return null;
+                const c = lazy_val.scan(col_raw) orelse return null;
+                p[axis] = switch (c.kind) {
+                    .integer => @floatFromInt(c.integer),
+                    .real => c.real,
+                    else => return null,
+                };
+                if (!std.math.isFinite(p[axis])) return null;
+            }
+            if (axis != dim) return null;
+            out.append(alloc, p) catch return null;
+        }
+        return out.items;
+    }
+    const list = points.listAt(0) orelse return null;
+    if (list.len > max_points) return null;
+    const out = alloc.alloc(V3, list.len) catch return null;
+    for (list, out) |entry, *p| {
+        const row = switch (entry.value) {
+            .list => |l| l,
+            else => return null,
+        };
+        if (row.len != dim) return null;
+        p.* = .{ 0, 0, 0 };
+        for (0..dim) |axis| {
+            p.*[axis] = row[axis].value.asReal() orelse return null;
+            if (!std.math.isFinite(p.*[axis])) return null;
+        }
+    }
+    return out;
+}
+
+const SegmentEval = union(enum) {
+    hit: struct { frame: Mat4, len: f64 },
+    advance: struct { len: f64, end_frame: Mat4 },
+};
+
+fn evalLinearLineSegment(a: V3, b: V3, d: f64) ?SegmentEval {
+    const delta = vec.sub(b, a);
+    const span = vec.length(delta);
+    if (!(span > 0) or !std.math.isFinite(span)) return null;
+    const snap = 1e-12 * @max(1.0, span);
+    if (d <= span + snap) {
+        const dc = @min(d, span);
+        const p = if (dc <= 0) a else if (span - dc <= 1e-15 * span) b else vec.add(a, vec.scale(delta, dc / span));
+        return .{ .hit = .{ .frame = tangentFrame(p, delta) orelse return null, .len = span } };
+    }
+    return .{ .advance = .{ .len = span, .end_frame = tangentFrame(b, delta) orelse return null } };
+}
+
+/// Cancellation-free 3-point circular arc evaluation anchored at `p0` via the
+/// inscribed-angle and tangent-chord theorems. Maintains full `f64` precision
+/// even for near-collinear arcs with huge radii (e.g. R > 1e14 m).
+fn evalLinearArcSegment(p0: V3, pm: V3, p1: V3, d: f64) ?SegmentEval {
+    const e1 = vec.sub(pm, p0);
+    const e2 = vec.sub(p1, pm);
+    const chord = vec.sub(p1, p0);
+    const len1 = vec.length(e1);
+    const len2 = vec.length(e2);
+    const len_c = vec.length(chord);
+    if (!(len1 > 0 and len2 > 0) or !std.math.isFinite(len1 + len2 + len_c)) return null;
+    const cross_12 = vec.cross(e1, e2);
+    const area2 = vec.length(cross_12);
+    if (!std.math.isFinite(area2)) return null;
+    // Exact collinearity: valid only when pm lies strictly between p0 and p1.
+    if (area2 == 0) {
+        if (!(len_c > 0 and vec.dot(e1, e2) > 0)) return null;
+        return evalLinearLineSegment(p0, p1, d);
+    }
+    // Inscribed-angle theorem: exterior turning angle at pm is alpha, so the
+    // central sweep angle from p0 through pm to p1 is strictly 2 * alpha.
+    const alpha = std.math.atan2(area2, vec.dot(e1, e2));
+    const span = 2.0 * alpha;
+    if (!(span > 0 and span < std.math.tau) or !std.math.isFinite(span)) return null;
+    // Exact circumradius: R = |e1| * |e2| * |chord| / (2 * |e1 x e2|).
+    const r = (len1 * len2 * len_c) / (2.0 * area2);
+    if (!(r > 0) or !std.math.isFinite(r)) {
+        if (!(len_c > 0 and vec.dot(e1, e2) > 0)) return null;
+        return evalLinearLineSegment(p0, p1, d);
+    }
+    const arc_len = r * span;
+    if (!(arc_len > 0) or !std.math.isFinite(arc_len)) return null;
+
+    // Local orthonormal frame (u_hat along p0->pm, v_hat toward the arc interior).
+    const n_hat = vec.scale(cross_12, 1.0 / area2);
+    const u_hat = vec.scale(e1, 1.0 / len1);
+    const v_hat = vec.cross(n_hat, u_hat);
+    // Tangent-chord theorem: inscribed angle gamma = angle(p0, p1, pm) equals
+    // the angle from start tangent t0 to chord u_hat (so t0 is rotated -gamma from u_hat).
+    const gamma = std.math.atan2(area2, vec.dot(chord, e2));
+    const cg = @cos(gamma);
+    const sg = @sin(gamma);
+    const t0 = vec.sub(vec.scale(u_hat, cg), vec.scale(v_hat, sg));
+    const n0 = vec.add(vec.scale(u_hat, sg), vec.scale(v_hat, cg));
+
+    const snap = 1e-12 * @max(1.0, arc_len);
+    if (d <= arc_len + snap) {
+        const dc = @min(d, arc_len);
+        const phi = dc / r;
+        const pt = if (dc <= 0)
+            p0
+        else if (arc_len - dc <= 1e-15 * arc_len)
+            p1
+        else blk: {
+            // Displacement from p0: R*sin(phi)*t0 + 2*R*sin^2(phi/2)*n0.
+            // Uses sinc for tiny phi so R*sin(d/R) -> d with zero cancellation.
+            const sin_half = @sin(0.5 * phi);
+            const along = if (@abs(phi) < 1e-6) dc * (1.0 - phi * phi / 6.0) else r * @sin(phi);
+            const inward = 2.0 * r * sin_half * sin_half;
+            break :blk vec.add(p0, vec.add(vec.scale(t0, along), vec.scale(n0, inward)));
+        };
+        const tan = vec.add(vec.scale(t0, @cos(phi)), vec.scale(n0, @sin(phi)));
+        return .{ .hit = .{ .frame = tangentFrame(pt, tan) orelse return null, .len = arc_len } };
+    }
+    const end_tan = vec.add(vec.scale(t0, @cos(span)), vec.scale(n0, @sin(span)));
+    return .{ .advance = .{ .len = arc_len, .end_frame = tangentFrame(p1, end_tan) orelse return null } };
+}
+
+fn linearIndexedPolyCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measure: LinearMeasure) ?LinearFrameSpan {
+    const target = switch (measure) {
+        .length => |l| l,
+        .parameter => return null,
+    };
+    if (!(target >= 0) or !std.math.isFinite(target)) return null;
+    const points_ent = file.refAt(curve, 0) orelse return null;
+    const max_linear_segments = 65536;
+    const max_points = max_linear_segments + 1;
+    const fallback = if (@import("builtin").target.cpu.arch == .wasm32) @import("../wasm/page_heap.zig").allocator else std.heap.page_allocator;
+    var arena = std.heap.ArenaAllocator.init(fallback);
+    defer arena.deinit();
+    const points = decodePointListLinear(file, arena.allocator(), points_ent, max_points) orelse return null;
+    if (points.len < 2) return null;
+
+    const slack = 1e-11 * @max(1.0, target);
+    var d = target;
+    var s_acc: f64 = 0;
+    var last_span: ?LinearFrameSpan = null;
+
+    const segments_val = curve.valueAt(1) orelse return null;
+    if (segments_val == .omitted) {
+        if (points.len - 1 > max_linear_segments) return null;
+        var prev = points[0];
+        for (points[1..]) |cur| {
+            switch (evalLinearLineSegment(prev, cur, d) orelse return null) {
+                .hit => |h| return .{ .frame = h.frame, .seg_lo = s_acc, .seg_hi = s_acc + h.len },
+                .advance => |adv| {
+                    d -= adv.len;
+                    last_span = .{ .frame = adv.end_frame, .seg_lo = s_acc, .seg_hi = s_acc + adv.len };
+                    s_acc += adv.len;
+                },
+            }
+            prev = cur;
+        }
+    } else {
+        const segs = switch (segments_val) {
+            .list => |l| l,
+            else => return null,
+        };
+        if (consecutiveSegments(segs) == null) return null;
+        // Validate ALL segment indices and segment count up front before any early hit return.
+        var total_segs: usize = 0;
+        for (segs) |seg| {
+            const wrapper = seg.value.typed_wrapper;
+            const idxs = wrapper.inner[0].value.asList().?;
+            for (idxs) |idx_arg| {
+                const one_based = positiveStepIndex(idx_arg) orelse return null;
+                if (one_based > points.len) return null;
+            }
+            const seg_n = if (std.ascii.eqlIgnoreCase(wrapper.name, "IFCLINEINDEX")) idxs.len - 1 else 1;
+            total_segs += seg_n;
+            if (total_segs > max_linear_segments) return null;
+        }
+        for (segs) |seg| {
+            const wrapper = seg.value.typed_wrapper;
+            const idxs = wrapper.inner[0].value.asList().?;
+            if (std.ascii.eqlIgnoreCase(wrapper.name, "IFCLINEINDEX")) {
+                var prev = points[positiveStepIndex(idxs[0]).? - 1];
+                for (idxs[1..]) |idx_arg| {
+                    const cur = points[positiveStepIndex(idx_arg).? - 1];
+                    switch (evalLinearLineSegment(prev, cur, d) orelse return null) {
+                        .hit => |h| return .{ .frame = h.frame, .seg_lo = s_acc, .seg_hi = s_acc + h.len },
+                        .advance => |adv| {
+                            d -= adv.len;
+                            last_span = .{ .frame = adv.end_frame, .seg_lo = s_acc, .seg_hi = s_acc + adv.len };
+                            s_acc += adv.len;
+                        },
+                    }
+                    prev = cur;
+                }
+            } else {
+                const p0 = points[positiveStepIndex(idxs[0]).? - 1];
+                const pm = points[positiveStepIndex(idxs[1]).? - 1];
+                const p1 = points[positiveStepIndex(idxs[2]).? - 1];
+                switch (evalLinearArcSegment(p0, pm, p1, d) orelse return null) {
+                    .hit => |h| return .{ .frame = h.frame, .seg_lo = s_acc, .seg_hi = s_acc + h.len },
+                    .advance => |adv| {
+                        d -= adv.len;
+                        last_span = .{ .frame = adv.end_frame, .seg_lo = s_acc, .seg_hi = s_acc + adv.len };
+                        s_acc += adv.len;
+                    },
+                }
+            }
+        }
+    }
+    if (d <= slack) return last_span;
+    return null;
+}
+
+/// Evaluate a polyline or alignment curve via `linear_axis.zig` and compute
+/// the smooth basis segment interval `[seg_lo, seg_hi]` containing `station`
+/// so offset-curve differentiation never crosses a basis corner or join.
+fn linearAxisCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, station: f64) ?LinearFrameSpan {
+    const linear_axis = @import("linear_axis.zig");
+    const frame = linear_axis.curveFrame(file, curve, station) orelse return null;
+    const slack = 1e-11 * @max(1.0, station);
+    if (curve.isType("IFCPOLYLINE")) {
+        const refs = curve.listAt(0) orelse return null;
+        if (refs.len < 2) return null;
+        if (refs.len == 2) return .{ .frame = frame, .seg_lo = 0, .seg_hi = std.math.inf(f64) };
+        const curves = @import("../analytic/curves.zig");
+        var a = curves.point(file, refs[0].value.asRef() orelse return null) catch return null;
+        var s_acc: f64 = 0;
+        for (refs[1..]) |ref| {
+            const b = curves.point(file, ref.value.asRef() orelse return null) catch return null;
+            const span = vec.length(vec.sub(b, a));
+            if (!(span > 0) or !std.math.isFinite(span)) return null;
+            if (station <= s_acc + span + slack) {
+                return .{ .frame = frame, .seg_lo = s_acc, .seg_hi = s_acc + span };
+            }
+            s_acc += span;
+            a = b;
+        }
+        return .{ .frame = frame, .seg_lo = 0, .seg_hi = s_acc };
+    }
+    var lo: f64 = 0;
+    var hi: f64 = std.math.inf(f64);
+    const rolled = curve.isType("IFCSEGMENTEDREFERENCECURVE");
+    const grade = if (rolled) file.refAt(curve, 2) orelse return null else curve;
+    const gradient = grade.isType("IFCGRADIENTCURVE");
+    const base = if (gradient) file.refAt(grade, 2) orelse return null else grade;
+    if (base.isType("IFCCOMPOSITECURVE")) {
+        if (base.listAt(0)) |refs| {
+            var s_acc: f64 = 0;
+            for (refs) |ref| {
+                const seg = file.byId(ref.value.asRef() orelse break) orelse break;
+                const span_len = @abs(linear_axis.length(seg, 3) orelse break);
+                if (station <= s_acc + span_len + slack) {
+                    lo = @max(lo, s_acc);
+                    hi = @min(hi, s_acc + span_len);
+                    break;
+                }
+                s_acc += span_len;
+            }
+        }
+    }
+    inline for (.{ .{ gradient, grade }, .{ rolled, curve } }) |pair| {
+        if (pair[0]) {
+            if (pair[1].listAt(0)) |refs| {
+                var prev_s: ?f64 = null;
+                for (refs) |ref| {
+                    const seg = file.byId(ref.value.asRef() orelse break) orelse break;
+                    const ax = file.refAt(seg, 1) orelse break;
+                    const m = strictAxisPlacementTransform(file, ax.id) orelse break;
+                    const s_k = m.m[3];
+                    if (s_k > station) {
+                        hi = @min(hi, s_k);
+                        break;
+                    }
+                    prev_s = s_k;
+                }
+                if (prev_s) |ps| lo = @max(lo, ps);
+            }
+        }
+    }
+    return .{ .frame = frame, .seg_lo = lo, .seg_hi = hi };
+}
+
+const OffsetPiece = struct {
+    /// Offset vector in basis frame `.{ long, lat, vert }` at `s_ref`.
+    s_ref: f64,
+    o_ref: V3,
+    /// Linear slope d(long, lat, vert)/ds on the active segment.
+    slope: V3,
+    seg_lo: f64,
+    seg_hi: f64,
+    right_sided: bool,
+
+    fn at(self: OffsetPiece, s: f64) V3 {
+        return vec.add(self.o_ref, vec.scale(self.slope, s - self.s_ref));
+    }
+};
+
+fn resolveOffsetEntryStation(file: *const IfcFile, basis: EntityInstance, e: EntityInstance) ?f64 {
+    return switch (parseLinearMeasure(e, 0) orelse return null) {
+        .length => |l| l,
+        .parameter => |u| if (basis.isType("IFCBSPLINECURVEWITHKNOTS") or basis.isType("IFCRATIONALBSPLINECURVEWITHKNOTS"))
+            bsplineArcLengthAtParam(file, basis, u)
+        else
+            null,
+    };
+}
+
+fn resolveOffsetPiece(file: *const IfcFile, basis: EntityInstance, vals: []const entity_mod.Argument, station: f64) ?OffsetPiece {
+    const Entry = struct { s: f64, o: V3 };
+    var prev: ?Entry = null;
+    var first: ?Entry = null;
+    var last: ?Entry = null;
+    // Active interval:
+    // - When station == 0 (start of curve), use right-sided interval [s_k, s_{k+1}] with s_k <= 0 < s_{k+1}.
+    // - When station > 0, use left-sided interval [s_k, s_{k+1}] with s_k < station <= s_{k+1}.
+    var active_a: ?Entry = null;
+    var active_b: ?Entry = null;
+    for (vals) |arg| {
+        const e = file.byId(arg.value.asRef() orelse return null) orelse return null;
+        if (!e.isType("IFCPOINTBYDISTANCEEXPRESSION")) return null;
+        if (e.valueAt(4)) |basis_val| {
+            if (basis_val != .omitted) {
+                if ((basis_val.asRef() orelse return null) != basis.id) return null;
+            }
+        }
+        const cur = Entry{
+            .s = resolveOffsetEntryStation(file, basis, e) orelse return null,
+            .o = .{
+                parseLinearOffset(e, 3) orelse return null, // longitudinal -> X
+                parseLinearOffset(e, 1) orelse return null, // lateral -> Y
+                parseLinearOffset(e, 2) orelse return null, // vertical -> Z
+            },
+        };
+        if (prev) |p| {
+            if (cur.s < p.s) return null;
+            // Reject duplicate offset stations with conflicting offsets cleanly.
+            if (cur.s - p.s <= 1e-12 * @max(1.0, @abs(p.s))) {
+                const o_tol = 1e-9 * @max(1.0, @max(vec.length(cur.o), vec.length(p.o)));
+                if (vec.distance(cur.o, p.o) > o_tol) return null;
+                continue;
+            }
+            if (station == 0) {
+                if (active_b == null and p.s <= 0 and cur.s > 0) {
+                    active_a = p;
+                    active_b = cur;
+                }
+            } else {
+                if (p.s < station and station <= cur.s) {
+                    active_a = p;
+                    active_b = cur;
+                }
+            }
+        }
+        if (first == null) first = cur;
+        last = cur;
+        prev = cur;
+    }
+    const f = first orelse return null;
+    const l = last.?;
+    if (active_a != null and active_b != null) {
+        const a = active_a.?;
+        const b = active_b.?;
+        const ds = b.s - a.s;
+        const slope = vec.scale(vec.sub(b.o, a.o), 1.0 / ds);
+        const o_at = vec.add(a.o, vec.scale(slope, station - a.s));
+        return .{
+            .s_ref = station,
+            .o_ref = o_at,
+            .slope = slope,
+            .seg_lo = a.s,
+            .seg_hi = b.s,
+            .right_sided = station == 0,
+        };
+    }
+    if (station == 0) {
+        if (0 < f.s) {
+            return .{ .s_ref = 0, .o_ref = f.o, .slope = .{ 0, 0, 0 }, .seg_lo = 0, .seg_hi = f.s, .right_sided = true };
+        }
+        return .{ .s_ref = 0, .o_ref = l.o, .slope = .{ 0, 0, 0 }, .seg_lo = l.s, .seg_hi = std.math.inf(f64), .right_sided = true };
+    }
+    if (station <= f.s) {
+        return .{ .s_ref = station, .o_ref = f.o, .slope = .{ 0, 0, 0 }, .seg_lo = 0, .seg_hi = f.s, .right_sided = false };
+    }
+    return .{ .s_ref = station, .o_ref = l.o, .slope = .{ 0, 0, 0 }, .seg_lo = l.s, .seg_hi = std.math.inf(f64), .right_sided = false };
+}
+
+fn sameFrameRotation(a: Mat4, b: Mat4, tol: f64) bool {
+    inline for (0..3) |r| {
+        inline for (0..3) |c| {
+            if (@abs(a.m[4 * r + c] - b.m[4 * r + c]) > tol) return false;
+        }
+    }
+    return true;
+}
+
+fn linearOffsetCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measure: LinearMeasure, ancestors: *[8]u64, depth: usize) ?LinearFrameSpan {
+    const basis = file.refAt(curve, 0) orelse return null;
+    const station = switch (measure) {
+        .length => |l| l,
+        .parameter => |u| if (basis.isType("IFCBSPLINECURVEWITHKNOTS") or basis.isType("IFCRATIONALBSPLINECURVEWITHKNOTS"))
+            (bsplineArcLengthAtParam(file, basis, u) orelse return null)
+        else
+            return null,
+    };
+    if (!(station >= 0) or !std.math.isFinite(station)) return null;
+    const vals = curve.listAt(1) orelse return null;
+    if (vals.len == 0 or vals.len > 65536) return null;
+    const piece = resolveOffsetPiece(file, basis, vals, station) orelse return null;
+    const base_span = linearCurveFrameSpan(file, basis, .{ .length = station }, ancestors, depth + 1) orelse return null;
+    const base = base_span.frame;
+    const p = base.transformPoint(piece.o_ref);
+    for (p) |c| if (!std.math.isFinite(c)) return null;
+
+    // Intersect the active offset-table segment and the smooth basis-curve
+    // segment so differentiation never crosses a basis corner or knot join.
+    const smooth_lo = @max(piece.seg_lo, base_span.seg_lo);
+    const smooth_hi = @min(piece.seg_hi, base_span.seg_hi);
+
+    // Zero offset and zero slope coincides identically with the basis curve.
+    if (piece.o_ref[0] == 0 and piece.o_ref[1] == 0 and piece.o_ref[2] == 0 and
+        piece.slope[0] == 0 and piece.slope[1] == 0 and piece.slope[2] == 0)
+    {
+        return .{ .frame = base, .seg_lo = smooth_lo, .seg_hi = smooth_hi };
+    }
+
+    const avail_left = @max(0.0, station - smooth_lo);
+    const avail_right = if (std.math.isFinite(smooth_hi)) @max(0.0, smooth_hi - station) else @max(1.0, station);
+    const eps_bound = 1e-14 * @max(1.0, station);
+    const step_right = if (piece.right_sided)
+        true
+    else if (avail_right <= eps_bound)
+        false
+    else if (avail_left <= eps_bound)
+        true
+    else
+        (avail_left < 1e-4 * @max(1.0, station) and avail_right > avail_left);
+
+    const avail = if (step_right) avail_right else avail_left;
+    const sign: f64 = if (step_right) 1.0 else -1.0;
+    var h = @min(1e-4 * @max(1.0, station), 0.1 * avail);
+    if (!(h > 0) or !std.math.isFinite(h)) h = 0;
+
+    // Check if the basis curve has constant orientation and linear velocity on
+    // the active smooth segment (straight line, straight B-spline, or nested
+    // straight offset). Measuring over a macroscopic step avoids amplifying
+    // arc-length inversion residuals while preserving true basis speed (e.g.
+    // speed != 1 on nested straight offsets). Curved bases always use BDF2.
+    const step_macro = @min(1.0, 0.5 * avail);
+    if (step_macro > 1e-12 * @max(1.0, station)) {
+        const s_mid = station + sign * 0.5 * step_macro;
+        const s_far = station + sign * step_macro;
+        if (s_mid >= smooth_lo and s_mid <= smooth_hi and s_mid >= 0 and
+            s_far >= smooth_lo and s_far <= smooth_hi and s_far >= 0)
+        {
+            if (linearCurveFrameSpan(file, basis, .{ .length = s_mid }, ancestors, depth + 1)) |sp_mid| {
+                if (linearCurveFrameSpan(file, basis, .{ .length = s_far }, ancestors, depth + 1)) |sp_far| {
+                    if (sameFrameRotation(base, sp_mid.frame, 1e-11) and sameFrameRotation(base, sp_far.frame, 1e-11)) {
+                        const b0 = base.transformPoint(.{ 0, 0, 0 });
+                        const bm = sp_mid.frame.transformPoint(.{ 0, 0, 0 });
+                        const bf = sp_far.frame.transformPoint(.{ 0, 0, 0 });
+                        const v_mid = vec.scale(vec.sub(bm, b0), sign / (0.5 * step_macro));
+                        const v_far = vec.scale(vec.sub(bf, b0), sign / step_macro);
+                        const v_scale = @max(1.0, vec.length(v_far));
+                        if (vec.distance(v_mid, v_far) <= 1e-7 * v_scale) {
+                            const dp_ds = vec.add(v_far, base.transformVec(piece.slope));
+                            const slope_scale = v_scale + vec.length(piece.slope);
+                            const inv_noise = 1e-10 * @max(1.0, station) / step_macro;
+                            const min_speed = @max(1e-7, 1e-9 * slope_scale + inv_noise);
+                            if (!(vec.length(dp_ds) > min_speed)) return null;
+                            const frame = tangentFrame(p, dp_ds) orelse return null;
+                            return .{ .frame = frame, .seg_lo = smooth_lo, .seg_hi = smooth_hi };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    var dp_ds_opt: ?V3 = null;
+    var used_h: f64 = h;
+    if (h > 0) {
+        for (0..6) |_| {
+            const s1 = station + sign * h;
+            const s2 = station + sign * 2.0 * h;
+            const in_bounds_1 = s1 >= smooth_lo and s1 <= smooth_hi and s1 >= 0;
+            const in_bounds_2 = s2 >= smooth_lo and s2 <= smooth_hi and s2 >= 0;
+            if (in_bounds_1) {
+                if (linearCurveFrameSpan(file, basis, .{ .length = s1 }, ancestors, depth + 1)) |sp1| {
+                    const p1 = sp1.frame.transformPoint(piece.at(s1));
+                    if (in_bounds_2) {
+                        if (linearCurveFrameSpan(file, basis, .{ .length = s2 }, ancestors, depth + 1)) |sp2| {
+                            const p2 = sp2.frame.transformPoint(piece.at(s2));
+                            // BDF2: sign * (-3*p + 4*p1 - p2) / (2*h)
+                            const raw = vec.add(vec.scale(p, -3.0), vec.sub(vec.scale(p1, 4.0), p2));
+                            dp_ds_opt = vec.scale(raw, sign / (2.0 * h));
+                            used_h = h;
+                            break;
+                        }
+                    }
+                    dp_ds_opt = vec.scale(vec.sub(p1, p), sign / h);
+                    used_h = h;
+                    break;
+                }
+            }
+            h *= 0.25;
+            if (!(h > 1e-12 * @max(1.0, station))) break;
+        }
+    }
+    const coord_scale = @max(1.0, @max(@abs(p[0]), @max(@abs(p[1]), @abs(p[2]))));
+    const slope_scale = 1.0 + vec.length(piece.slope);
+    const inv_noise = if (used_h > 0) 1e-10 * @max(1.0, station) / used_h else 0.0;
+    const min_speed = @max(1e-6, 1e-9 * slope_scale + inv_noise + (if (used_h > 0) 1e-11 * coord_scale / used_h else 0.0));
+    const dp_ds = dp_ds_opt orelse base.transformVec(.{ 1.0 + piece.slope[0], piece.slope[1], piece.slope[2] });
+    // Fail closed on collapsed / stationary offset curves instead of normalizing roundoff noise.
+    if (!(vec.length(dp_ds) > min_speed)) return null;
+    const frame = tangentFrame(p, dp_ds) orelse return null;
+    return .{ .frame = frame, .seg_lo = smooth_lo, .seg_hi = smooth_hi };
+}
+
+fn linearCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measure: LinearMeasure, ancestors: *[8]u64, depth: usize) ?LinearFrameSpan {
+    if (depth >= ancestors.len) return null;
+    for (ancestors[0..depth]) |id| if (id == curve.id) return null;
+    ancestors[depth] = curve.id;
+    if (curve.isType("IFCOFFSETCURVEBYDISTANCES")) {
+        return linearOffsetCurveFrameSpan(file, curve, measure, ancestors, depth);
+    }
+    if (curve.isType("IFCBSPLINECURVEWITHKNOTS") or curve.isType("IFCRATIONALBSPLINECURVEWITHKNOTS")) {
+        return linearBSplineFrameSpan(file, curve, measure);
+    }
+    if (curve.isType("IFCINDEXEDPOLYCURVE")) {
+        return linearIndexedPolyCurveFrameSpan(file, curve, measure);
+    }
+    return switch (measure) {
+        .length => |l| linearAxisCurveFrameSpan(file, curve, l),
+        .parameter => null,
+    };
+}
+
+fn linearCurveFrame(file: *const IfcFile, curve: EntityInstance, measure: LinearMeasure, ancestors: *[8]u64, depth: usize) ?Mat4 {
+    return (linearCurveFrameSpan(file, curve, measure, ancestors, depth) orelse return null).frame;
+}
+
+fn linearPointFrame(file: *const IfcFile, expr: EntityInstance) ?Mat4 {
+    if (!expr.isType("IFCPOINTBYDISTANCEEXPRESSION")) return null;
+    const measure = parseLinearMeasure(expr, 0) orelse return null;
+    const curve = file.refAt(expr, 4) orelse return null;
+    const off_lat = parseLinearOffset(expr, 1) orelse return null;
+    const off_vert = parseLinearOffset(expr, 2) orelse return null;
+    const off_long = parseLinearOffset(expr, 3) orelse return null;
+    var ancestors: [8]u64 = undefined;
+    var frame = linearCurveFrame(file, curve, measure, &ancestors, 0) orelse return null;
+    const p = frame.transformPoint(.{ off_long, off_lat, off_vert });
+    for (p, 0..) |x, i| {
+        if (!std.math.isFinite(x)) return null;
+        frame.m[4 * i + 3] = x;
+    }
+    return frame;
+}
+
 noinline fn linearRelative(file: *const IfcFile, placement: EntityInstance, cache: ?*LinearPlacementCache) ?Mat4 {
     if (cache) |c| if (c.get(placement.id)) |hit| return hit;
     const position = file.refAt(placement, 1) orelse return null;
@@ -2333,13 +3245,17 @@ noinline fn linearRelative(file: *const IfcFile, placement: EntityInstance, cach
     if (!point.isType("IFCPOINTBYDISTANCEEXPRESSION")) return null;
     const axis = position.valueAt(1) orelse return null;
     const reference = position.valueAt(2) orelse return null;
-    const frame = if (@import("linear_axis.zig").pointFrame(file, point)) |station| oriented: {
+    const frame = if (linearPointFrame(file, point)) |station| oriented: {
         // Axis and RefDirection are relative to the moving curve frame.
         if (axis == .omitted and reference == .omitted) break :oriented station;
         var basis = defaultBasis3();
         basis.z = strictPlacementDirection(file, position, 1, 3, basis.z) orelse return null;
         const x = strictPlacementDirection(file, position, 2, 3, basis.x) orelse return null;
-        basis.y = strictNormalize(vec.cross(basis.z, x)) orelse return null;
+        var cross = vec.cross(basis.z, x);
+        if (reference == .omitted and vec.length(cross) <= 1e-12) {
+            cross = vec.cross(basis.z, .{ 0, 1, 0 });
+        }
+        basis.y = strictNormalize(cross) orelse return null;
         basis.x = vec.cross(basis.y, basis.z);
         break :oriented Mat4.mul(station, Mat4.fromBasis(basis));
     } else fallback: {
@@ -2943,6 +3859,7 @@ fn isGeometryItem(item: EntityInstance) bool {
         item.isType("IFCBOOLEANCLIPPINGRESULT") or
         @import("sectioned_solid.zig").supports(item) or
         @import("swept_surface.zig").supports(item) or
+        @import("trimmed_surface.zig").supportsStandalone(item) or
         swept_area_solid.supports(item) or
         solidTail(item, "IFCBOOLEANRESULT", "IFCSWEPTDISKSOLID");
 }
@@ -6344,6 +7261,703 @@ test "linear placement composes offsets, direction overrides and local parents w
     issues = .{};
     try std.testing.expect(productPlacementCached(&file, file.byId(23).?, &issues, &cache) == null);
     try std.testing.expect(issues.has(.unsupported_placement));
+}
+
+test "linear placement evaluates B-splines, rational B-splines, indexed arcs and offset curves (#283)" {
+    const R: f64 = 10.0;
+    const S: f64 = 7.5;
+    const expected_x = R * @sin(S / R);
+    const expected_z = R - R * @cos(S / R);
+    const k = 4.0 / 3.0 * (@sqrt(2.0) - 1.0) * R;
+    const w_mid = @sqrt(0.5);
+    const mid_x = R * @sin(std.math.pi * 0.25);
+    const mid_z = R - R * @cos(std.math.pi * 0.25);
+
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    const a = std.testing.allocator;
+    const text = try std.fmt.allocPrint(a,
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');
+        \\FILE_NAME('linear283.ifc','2026-01-01T00:00:00',(''),(''),'','','');
+        \\FILE_SCHEMA(('IFC4X3_ADD2'));
+        \\ENDSEC;
+        \\DATA;
+        \\#1=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#2=IFCCARTESIANPOINT(({e},0.,0.));
+        \\#3=IFCCARTESIANPOINT((10.,0.,{e}));
+        \\#4=IFCCARTESIANPOINT((10.,0.,10.));
+        \\#5=IFCBSPLINECURVEWITHKNOTS(3,(#1,#2,#3,#4),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);
+        \\#6=IFCCARTESIANPOINT((10.,0.,0.));
+        \\#7=IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#1,#6,#4),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.,(1.,{e},1.));
+        \\#8=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),({e},0.,{e}),(10.,0.,10.)));
+        \\#9=IFCINDEXEDPOLYCURVE(#8,(IFCARCINDEX((1,2,3))),.F.);
+        \\#10=IFCCARTESIANPOINTLIST2D(((0.,0.),(5.,0.),(5.,5.)));
+        \\#11=IFCINDEXEDPOLYCURVE(#10,(IFCLINEINDEX((1,2)),IFCLINEINDEX((2,3))),.F.);
+        \\#12=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(7.5),$,$,$,#5);
+        \\#13=IFCAXIS2PLACEMENTLINEAR(#12,$,$);
+        \\#14=IFCLINEARPLACEMENT($,#13,$);
+        \\#15=IFCBUILDINGELEMENTPROXY('p1',$,$,$,$,#14,$,$,$);
+        \\#16=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(7.5),$,$,$,#7);
+        \\#17=IFCAXIS2PLACEMENTLINEAR(#16,$,$);
+        \\#18=IFCLINEARPLACEMENT($,#17,$);
+        \\#19=IFCBUILDINGELEMENTPROXY('p2',$,$,$,$,#18,$,$,$);
+        \\#20=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(7.5),$,$,$,#9);
+        \\#21=IFCAXIS2PLACEMENTLINEAR(#20,$,$);
+        \\#22=IFCLINEARPLACEMENT($,#21,$);
+        \\#23=IFCBUILDINGELEMENTPROXY('p3',$,$,$,$,#22,$,$,$);
+        \\#24=IFCPOINTBYDISTANCEEXPRESSION(IFCNONNEGATIVELENGTHMEASURE(7.5),$,$,$,#11);
+        \\#25=IFCAXIS2PLACEMENTLINEAR(#24,$,$);
+        \\#26=IFCLINEARPLACEMENT($,#25,$);
+        \\#27=IFCBUILDINGELEMENTPROXY('p4',$,$,$,$,#26,$,$,$);
+        \\#28=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),2.,1.,$,#7);
+        \\#29=IFCOFFSETCURVEBYDISTANCES(#7,(#28),$);
+        \\#30=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(7.5),$,$,$,#29);
+        \\#31=IFCAXIS2PLACEMENTLINEAR(#30,$,$);
+        \\#32=IFCLINEARPLACEMENT($,#31,$);
+        \\#33=IFCBUILDINGELEMENTPROXY('p5',$,$,$,$,#32,$,$,$);
+        \\#34=IFCPOINTBYDISTANCEEXPRESSION(IFCPARAMETERVALUE(0.5),$,$,$,#7);
+        \\#35=IFCAXIS2PLACEMENTLINEAR(#34,$,$);
+        \\#36=IFCLINEARPLACEMENT($,#35,$);
+        \\#37=IFCBUILDINGELEMENTPROXY('p6',$,$,$,$,#36,$,$,$);
+        \\#38=IFCOFFSETCURVEBYDISTANCES(#38,(#28),$);
+        \\#39=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(1.),$,$,$,#38);
+        \\#40=IFCAXIS2PLACEMENTLINEAR(#39,$,$);
+        \\#41=IFCLINEARPLACEMENT($,#40,$);
+        \\#42=IFCBUILDINGELEMENTPROXY('cycle',$,$,$,$,#41,$,$,$);
+        \\#43=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(999.),$,$,$,#7);
+        \\#44=IFCAXIS2PLACEMENTLINEAR(#43,$,$);
+        \\#45=IFCLINEARPLACEMENT($,#44,$);
+        \\#46=IFCBUILDINGELEMENTPROXY('oob',$,$,$,$,#45,$,$,$);
+        \\ENDSEC;
+        \\END-ISO-10303-21;
+    , .{ k, R - k, w_mid, mid_x, mid_z });
+    defer a.free(text);
+
+    var file = try parser.parseBytes(a, text, "linear283.ifc");
+    defer file.deinit();
+
+    // 1. Cubic Bezier approximation to quarter circle (within 1 mm).
+    {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(15).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const p = m.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(expected_x, p[0], 1e-3);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), p[1], 1e-10);
+        try std.testing.expectApproxEqAbs(expected_z, p[2], 1e-3);
+    }
+    // 2. Exact rational quadratic NURBS quarter circle (sub-nanometre!).
+    {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(19).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const p = m.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(expected_x, p[0], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), p[1], 1e-12);
+        try std.testing.expectApproxEqAbs(expected_z, p[2], 1e-9);
+        const tan = m.transformVec(.{ 1, 0, 0 });
+        try std.testing.expectApproxEqAbs(@cos(S / R), tan[0], 1e-9);
+        try std.testing.expectApproxEqAbs(@sin(S / R), tan[2], 1e-9);
+    }
+    // 3. Exact 3D IfcIndexedPolyCurve with IfcArcIndex.
+    {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(23).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const p = m.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(expected_x, p[0], 1e-10);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), p[1], 1e-12);
+        try std.testing.expectApproxEqAbs(expected_z, p[2], 1e-10);
+    }
+    // 4. 2D IfcIndexedPolyCurve with IfcNonNegativeLengthMeasure.
+    {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(27).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const p = m.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(@as(f64, 5.0), p[0], 1e-12);
+        try std.testing.expectApproxEqAbs(@as(f64, 2.5), p[1], 1e-12);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), p[2], 1e-12);
+    }
+    // 5. IfcOffsetCurveByDistances on rational B-spline (+2 lateral, +1 vertical).
+    {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(33).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const p = m.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(expected_x - @sin(S / R), p[0], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 2.0), p[1], 1e-9);
+        try std.testing.expectApproxEqAbs(expected_z + @cos(S / R), p[2], 1e-9);
+    }
+    // 6. IfcParameterValue(0.5) on rational quarter circle hits exact midpoint.
+    {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(37).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const p = m.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(mid_x, p[0], 1e-10);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), p[1], 1e-12);
+        try std.testing.expectApproxEqAbs(mid_z, p[2], 1e-10);
+    }
+    // 7. Self-cyclic IfcOffsetCurveByDistances and out-of-range DistanceAlong fail cleanly.
+    for ([_]u64{ 42, 46 }) |bad_id| {
+        var issues: diagnostics.Issues = .{};
+        try std.testing.expect(productPlacementCached(&file, file.byId(bad_id).?, &issues, null) == null);
+        try std.testing.expect(issues.has(.unsupported_placement));
+    }
+}
+
+test "linear placement edge cases: vertical tangents, knot discontinuities, offsets, quadrature, near-collinear arcs, trailing indices, O(N) decode" {
+    const a = std.testing.allocator;
+    const text =
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');
+        \\FILE_NAME('linear_round1.ifc','2026-01-01T00:00:00',(''),(''),'','','');
+        \\FILE_SCHEMA(('IFC4X3_ADD2'));
+        \\ENDSEC;
+        \\DATA;
+        \\/* #1: Nearly vertical tangents (1e-10, 1e-11, 0) */
+        \\#1=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#2=IFCCARTESIANPOINT((1.E-10,0.,10.));
+        \\#3=IFCCARTESIANPOINT((1.E-11,0.,10.));
+        \\#4=IFCCARTESIANPOINT((0.,0.,10.));
+        \\#5=IFCBSPLINECURVEWITHKNOTS(1,(#1,#2),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+        \\#6=IFCBSPLINECURVEWITHKNOTS(1,(#1,#3),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+        \\#7=IFCBSPLINECURVEWITHKNOTS(1,(#1,#4),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+        \\#10=IFCLINEARPLACEMENT($,#11,$);#11=IFCAXIS2PLACEMENTLINEAR(#12,$,$);#12=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#5);#13=IFCBUILDINGELEMENTPROXY('v1',$,$,$,$,#10,$,$,$);
+        \\#14=IFCLINEARPLACEMENT($,#15,$);#15=IFCAXIS2PLACEMENTLINEAR(#16,$,$);#16=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#6);#17=IFCBUILDINGELEMENTPROXY('v2',$,$,$,$,#14,$,$,$);
+        \\#18=IFCLINEARPLACEMENT($,#19,$);#19=IFCAXIS2PLACEMENTLINEAR(#20,$,$);#20=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#7);#21=IFCBUILDINGELEMENTPROXY('v3',$,$,$,$,#18,$,$,$);
+        \\/* #2: B-spline knot discontinuity left-sided tangent */
+        \\#30=IFCCARTESIANPOINT((5.,0.,0.));
+        \\#31=IFCCARTESIANPOINT((10.,0.,0.));
+        \\#32=IFCCARTESIANPOINT((10.,5.,0.));
+        \\#33=IFCCARTESIANPOINT((10.,10.,0.));
+        \\#34=IFCBSPLINECURVEWITHKNOTS(2,(#1,#30,#31,#32,#33),.UNSPECIFIED.,.F.,.F.,(3,2,3),(0.,1.,2.),.UNSPECIFIED.);
+        \\#35=IFCLINEARPLACEMENT($,#36,$);#36=IFCAXIS2PLACEMENTLINEAR(#37,$,$);#37=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),2.,$,$,#34);#38=IFCBUILDINGELEMENTPROXY('k_len',$,$,$,$,#35,$,$,$);
+        \\#39=IFCLINEARPLACEMENT($,#40,$);#40=IFCAXIS2PLACEMENTLINEAR(#41,$,$);#41=IFCPOINTBYDISTANCEEXPRESSION(IFCPARAMETERVALUE(1.),2.,$,$,#34);#42=IFCBUILDINGELEMENTPROXY('k_par',$,$,$,$,#39,$,$,$);
+        \\/* #3A: Offset curve straight 10m ramp 0->10 at endpoints + extra 1m lateral offset */
+        \\#50=IFCBSPLINECURVEWITHKNOTS(1,(#1,#31),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+        \\#51=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,0.,0.,#50);
+        \\#52=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),10.,0.,0.,#50);
+        \\#53=IFCOFFSETCURVEBYDISTANCES(#50,(#51,#52),$);
+        \\#54=IFCLINEARPLACEMENT($,#55,$);#55=IFCAXIS2PLACEMENTLINEAR(#56,$,$);#56=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#53);#57=IFCBUILDINGELEMENTPROXY('ramp0',$,$,$,$,#54,$,$,$);
+        \\#58=IFCLINEARPLACEMENT($,#59,$);#59=IFCAXIS2PLACEMENTLINEAR(#60,$,$);#60=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),1.,$,$,#53);#61=IFCBUILDINGELEMENTPROXY('ramp10',$,$,$,$,#58,$,$,$);
+        \\/* #3B: Piecewise offset breakpoint (0,0),(5,5),(10,0) at s=5 */
+        \\#62=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),5.,0.,0.,#50);
+        \\#63=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),0.,0.,0.,#50);
+        \\#64=IFCOFFSETCURVEBYDISTANCES(#50,(#51,#62,#63),$);
+        \\#65=IFCLINEARPLACEMENT($,#66,$);#66=IFCAXIS2PLACEMENTLINEAR(#67,$,$);#67=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#64);#68=IFCBUILDINGELEMENTPROXY('bp5',$,$,$,$,#65,$,$,$);
+        \\/* #3C: Circular arc R=10 in XY with constant longitudinal offset g=2 */
+        \\#70=IFCCARTESIANPOINTLIST2D(((10.,0.),(7.0710678118654755,7.0710678118654755),(0.,10.)));
+        \\#71=IFCINDEXEDPOLYCURVE(#70,(IFCARCINDEX((1,2,3))),.F.);
+        \\#72=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,0.,2.,#71);
+        \\#73=IFCOFFSETCURVEBYDISTANCES(#71,(#72),$);
+        \\#74=IFCLINEARPLACEMENT($,#75,$);#75=IFCAXIS2PLACEMENTLINEAR(#76,$,$);#76=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#73);#77=IFCBUILDINGELEMENTPROXY('circ_long',$,$,$,$,#74,$,$,$);
+        \\/* #4A: Rational quadratic X=[0,5,10], weights=[1,100000,1] */
+        \\#80=IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#1,#30,#31),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.,(1.,100000.,1.));
+        \\#81=IFCLINEARPLACEMENT($,#82,$);#82=IFCAXIS2PLACEMENTLINEAR(#83,$,$);#83=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#80);#84=IFCBUILDINGELEMENTPROXY('w5',$,$,$,$,#81,$,$,$);
+        \\#85=IFCLINEARPLACEMENT($,#86,$);#86=IFCAXIS2PLACEMENTLINEAR(#87,$,$);#87=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(8.),$,$,$,#80);#88=IFCBUILDINGELEMENTPROXY('w8',$,$,$,$,#85,$,$,$);
+        \\#89=IFCLINEARPLACEMENT($,#90,$);#90=IFCAXIS2PLACEMENTLINEAR(#91,$,$);#91=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(9.),$,$,$,#80);#92=IFCBUILDINGELEMENTPROXY('w9',$,$,$,$,#89,$,$,$);
+        \\#93=IFCLINEARPLACEMENT($,#94,$);#94=IFCAXIS2PLACEMENTLINEAR(#95,$,$);#95=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),$,$,$,#80);#96=IFCBUILDINGELEMENTPROXY('w10',$,$,$,$,#93,$,$,$);
+        \\/* #4B: Ordinary quadratic X=[0,2,10] with tiny knot domain [0, 1e-16] */
+        \\#100=IFCCARTESIANPOINT((2.,0.,0.));
+        \\#101=IFCBSPLINECURVEWITHKNOTS(2,(#1,#100,#31),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.E-16),.UNSPECIFIED.);
+        \\#102=IFCLINEARPLACEMENT($,#103,$);#103=IFCAXIS2PLACEMENTLINEAR(#104,$,$);#104=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(1.),$,$,$,#101);#105=IFCBUILDINGELEMENTPROXY('tiny_dom',$,$,$,$,#102,$,$,$);
+        \\/* #5: Near-collinear indexed arc (0,0),(500,1e-9),(1000,0) */
+        \\#110=IFCCARTESIANPOINTLIST2D(((0.,0.),(500.,1.E-9),(1000.,0.)));
+        \\#111=IFCINDEXEDPOLYCURVE(#110,(IFCARCINDEX((1,2,3))),.F.);
+        \\#112=IFCLINEARPLACEMENT($,#113,$);#113=IFCAXIS2PLACEMENTLINEAR(#114,$,$);#114=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#111);#115=IFCBUILDINGELEMENTPROXY('nc0',$,$,$,$,#112,$,$,$);
+        \\#116=IFCLINEARPLACEMENT($,#117,$);#117=IFCAXIS2PLACEMENTLINEAR(#118,$,$);#118=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(500.),$,$,$,#111);#119=IFCBUILDINGELEMENTPROXY('nc500',$,$,$,$,#116,$,$,$);
+        \\#120=IFCLINEARPLACEMENT($,#121,$);#121=IFCAXIS2PLACEMENTLINEAR(#122,$,$);#122=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(1000.),$,$,$,#111);#123=IFCBUILDINGELEMENTPROXY('nc1000',$,$,$,$,#120,$,$,$);
+        \\/* #9: Invalid trailing indices in LineIndex and ArcIndex */
+        \\#130=IFCCARTESIANPOINTLIST2D(((0.,0.),(10.,0.)));
+        \\#131=IFCINDEXEDPOLYCURVE(#130,(IFCLINEINDEX((1,2,99))),.F.);
+        \\#132=IFCLINEARPLACEMENT($,#133,$);#133=IFCAXIS2PLACEMENTLINEAR(#134,$,$);#134=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(2.),$,$,$,#131);#135=IFCBUILDINGELEMENTPROXY('bad_line',$,$,$,$,#132,$,$,$);
+        \\#136=IFCINDEXEDPOLYCURVE(#130,(IFCLINEINDEX((1,2)),IFCARCINDEX((2,3,99))),.F.);
+        \\#137=IFCLINEARPLACEMENT($,#138,$);#138=IFCAXIS2PLACEMENTLINEAR(#139,$,$);#139=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(2.),$,$,$,#136);#140=IFCBUILDINGELEMENTPROXY('bad_arc',$,$,$,$,#137,$,$,$);
+        \\/* #10: Parameter-valued offset entries on B-spline */
+        \\#150=IFCPOINTBYDISTANCEEXPRESSION(IFCPARAMETERVALUE(0.),3.,1.,0.,#50);
+        \\#151=IFCOFFSETCURVEBYDISTANCES(#50,(#150),$);
+        \\#152=IFCLINEARPLACEMENT($,#153,$);#153=IFCAXIS2PLACEMENTLINEAR(#154,$,$);#154=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(4.),$,$,$,#151);#155=IFCBUILDINGELEMENTPROXY('param_off',$,$,$,$,#152,$,$,$);
+        \\ENDSEC;
+        \\END-ISO-10303-21;
+    ;
+
+    var file = try parser.parseBytes(a, text, "linear_round1.ifc");
+    defer file.deinit();
+
+    // #1: Nearly vertical tangents do not panic and produce valid orthonormal frames.
+    for ([_]u64{ 13, 17, 21 }) |id| {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(id).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const p = m.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(@as(f64, 5.0), p[2], 1e-9);
+        const x = m.transformVec(.{ 1, 0, 0 });
+        const y = m.transformVec(.{ 0, 1, 0 });
+        const z = m.transformVec(.{ 0, 0, 1 });
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), vec.length(x), 1e-12);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), vec.length(y), 1e-12);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), vec.length(z), 1e-12);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), vec.dot(x, y), 1e-12);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), x[2], 1e-9);
+    }
+
+    // #2: Knot discontinuity at u=1 / s=10 agrees identically on left-sided tangent +X -> (10, 2, 0).
+    for ([_]u64{ 38, 42 }) |id| {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(id).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const p = m.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(@as(f64, 10.0), p[0], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 2.0), p[1], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), p[2], 1e-9);
+        const tan = m.transformVec(.{ 1, 0, 0 });
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), tan[0], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), tan[1], 1e-9);
+    }
+
+    // #3A: Linear lateral ramp 0->10 has 45 deg tangent at BOTH endpoints.
+    const inv_sqrt2 = 1.0 / @sqrt(2.0);
+    {
+        var issues: diagnostics.Issues = .{};
+        const m0 = productPlacementCached(&file, file.byId(57).?, &issues, null).?;
+        const t0 = m0.transformVec(.{ 1, 0, 0 });
+        try std.testing.expectApproxEqAbs(inv_sqrt2, t0[0], 1e-7);
+        try std.testing.expectApproxEqAbs(inv_sqrt2, t0[1], 1e-7);
+
+        const m10 = productPlacementCached(&file, file.byId(61).?, &issues, null).?;
+        const t10 = m10.transformVec(.{ 1, 0, 0 });
+        try std.testing.expectApproxEqAbs(inv_sqrt2, t10[0], 1e-7);
+        try std.testing.expectApproxEqAbs(inv_sqrt2, t10[1], 1e-7);
+        const p10 = m10.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(10.0 - inv_sqrt2, p10[0], 1e-6);
+        try std.testing.expectApproxEqAbs(10.0 + inv_sqrt2, p10[1], 1e-6);
+    }
+
+    // #3B: Piecewise offset breakpoint at s=5 uses left-sided +45 deg derivative.
+    {
+        var issues: diagnostics.Issues = .{};
+        const mb = productPlacementCached(&file, file.byId(68).?, &issues, null).?;
+        const tb = mb.transformVec(.{ 1, 0, 0 });
+        try std.testing.expectApproxEqAbs(inv_sqrt2, tb[0], 1e-7);
+        try std.testing.expectApproxEqAbs(inv_sqrt2, tb[1], 1e-7);
+    }
+
+    // #3C: Constant longitudinal offset g=2 on R=10 circle rotates tangent by atan(2/10).
+    {
+        var issues: diagnostics.Issues = .{};
+        const mc = productPlacementCached(&file, file.byId(77).?, &issues, null).?;
+        const phi = 5.0 / 10.0;
+        const base_t = V3{ -@sin(phi), @cos(phi), 0 };
+        const base_n = V3{ -@cos(phi), -@sin(phi), 0 };
+        const expected_tan = vec.normalize(vec.add(base_t, vec.scale(base_n, 2.0 / 10.0))).?;
+        const tc = mc.transformVec(.{ 1, 0, 0 });
+        try std.testing.expectApproxEqAbs(expected_tan[0], tc[0], 1e-6);
+        try std.testing.expectApproxEqAbs(expected_tan[1], tc[1], 1e-6);
+    }
+
+    // #4A: Sharp rational weight spike [1, 100000, 1] converges accurately at 5, 8, 9, 10.
+    for ([_]struct { id: u64, x: f64 }{
+        .{ .id = 84, .x = 5.0 },
+        .{ .id = 88, .x = 8.0 },
+        .{ .id = 92, .x = 9.0 },
+        .{ .id = 96, .x = 10.0 },
+    }) |tc| {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(tc.id).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        try std.testing.expectApproxEqAbs(tc.x, m.transformPoint(.{ 0, 0, 0 })[0], 1e-6);
+    }
+
+    // #4B: Tiny knot domain [0, 1e-16] evaluates station 1 to exact X=1.0.
+    {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(105).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), m.transformPoint(.{ 0, 0, 0 })[0], 1e-9);
+    }
+
+    // #5: Near-collinear indexed arc (0,0),(500,1e-9),(1000,0) retains sub-micrometre accuracy.
+    for ([_]struct { id: u64, x: f64, y: f64 }{
+        .{ .id = 115, .x = 0.0, .y = 0.0 },
+        .{ .id = 119, .x = 500.0, .y = 1e-9 },
+        .{ .id = 123, .x = 1000.0, .y = 0.0 },
+    }) |tc| {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(tc.id).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const p = m.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(tc.x, p[0], 1e-7);
+        try std.testing.expectApproxEqAbs(tc.y, p[1], 1e-7);
+    }
+
+    // #9: Invalid trailing indices rejected even when station lands on valid first segment.
+    for ([_]u64{ 135, 140 }) |bad_id| {
+        var issues: diagnostics.Issues = .{};
+        try std.testing.expect(productPlacementCached(&file, file.byId(bad_id).?, &issues, null) == null);
+        try std.testing.expect(issues.has(.unsupported_placement));
+    }
+
+    // #10: Parameter-valued offset entry succeeds on B-spline basis.
+    {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(155).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const p = m.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(@as(f64, 4.0), p[0], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 3.0), p[1], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), p[2], 1e-9);
+    }
+
+    // #8: 4000-point IfcIndexedPolyCurve evaluates in linear O(N) time.
+    var big: std.ArrayListUnmanaged(u8) = .empty;
+    defer big.deinit(a);
+    try big.appendSlice(a,
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');
+        \\FILE_NAME('big_ipc.ifc','2026-01-01T00:00:00',(''),(''),'','','');
+        \\FILE_SCHEMA(('IFC4X3_ADD2'));
+        \\ENDSEC;
+        \\DATA;
+        \\#1=IFCCARTESIANPOINTLIST2D((
+    );
+    const n_pts: usize = 4000;
+    for (0..n_pts) |i| {
+        if (i > 0) try big.append(a, ',');
+        var tmp: [32]u8 = undefined;
+        try big.appendSlice(a, std.fmt.bufPrint(&tmp, "({d}.,0.)", .{i}) catch unreachable);
+    }
+    try big.appendSlice(a,
+        \\));
+        \\#2=IFCINDEXEDPOLYCURVE(#1,$,.F.);
+        \\#3=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(3500.25),$,$,$,#2);
+        \\#4=IFCAXIS2PLACEMENTLINEAR(#3,$,$);
+        \\#5=IFCLINEARPLACEMENT($,#4,$);
+        \\#6=IFCBUILDINGELEMENTPROXY('big',$,$,$,$,#5,$,$,$);
+        \\ENDSEC;
+        \\END-ISO-10303-21;
+    );
+    var big_file = try parser.parseBytes(a, big.items, "big_ipc.ifc");
+    defer big_file.deinit();
+    var big_issues: diagnostics.Issues = .{};
+    const big_m = productPlacementCached(&big_file, big_file.byId(6).?, &big_issues, null).?;
+    try std.testing.expect(!big_issues.incomplete());
+    try std.testing.expectApproxEqAbs(@as(f64, 3500.25), big_m.transformPoint(.{ 0, 0, 0 })[0], 1e-9);
+}
+
+test "linear placement Round-2 edge cases: rational kinks, basis-corner offsets, collapsed offsets, 1e20 spike, shifted knots" {
+    const a = std.testing.allocator;
+    const text =
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');
+        \\FILE_NAME('linear_round2.ifc','2026-01-01T00:00:00',(''),(''),'','','');
+        \\FILE_SCHEMA(('IFC4X3_ADD2'));
+        \\ENDSEC;
+        \\DATA;
+        \\/* #2: Rational quadratic kink with weights [1, 50/100/1000, 1, 1, 1] */
+        \\#1=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#2=IFCCARTESIANPOINT((5.,0.,0.));
+        \\#3=IFCCARTESIANPOINT((10.,0.,0.));
+        \\#4=IFCCARTESIANPOINT((10.,5.,0.));
+        \\#5=IFCCARTESIANPOINT((10.,10.,0.));
+        \\#10=IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#1,#2,#3,#4,#5),.UNSPECIFIED.,.F.,.F.,(3,2,3),(0.,1.,2.),.UNSPECIFIED.,(1.,50.,1.,1.,1.));
+        \\#11=IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#1,#2,#3,#4,#5),.UNSPECIFIED.,.F.,.F.,(3,2,3),(0.,1.,2.),.UNSPECIFIED.,(1.,100.,1.,1.,1.));
+        \\#12=IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#1,#2,#3,#4,#5),.UNSPECIFIED.,.F.,.F.,(3,2,3),(0.,1.,2.),.UNSPECIFIED.,(1.,1000.,1.,1.,1.));
+        \\#20=IFCLINEARPLACEMENT($,#21,$);#21=IFCAXIS2PLACEMENTLINEAR(#22,$,$);#22=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),2.,$,$,#10);#23=IFCBUILDINGELEMENTPROXY('rk50_l',$,$,$,$,#20,$,$,$);
+        \\#24=IFCLINEARPLACEMENT($,#25,$);#25=IFCAXIS2PLACEMENTLINEAR(#26,$,$);#26=IFCPOINTBYDISTANCEEXPRESSION(IFCPARAMETERVALUE(1.),2.,$,$,#10);#27=IFCBUILDINGELEMENTPROXY('rk50_p',$,$,$,$,#24,$,$,$);
+        \\#28=IFCLINEARPLACEMENT($,#29,$);#29=IFCAXIS2PLACEMENTLINEAR(#30,$,$);#30=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),2.,$,$,#11);#31=IFCBUILDINGELEMENTPROXY('rk100_l',$,$,$,$,#28,$,$,$);
+        \\#32=IFCLINEARPLACEMENT($,#33,$);#33=IFCAXIS2PLACEMENTLINEAR(#34,$,$);#34=IFCPOINTBYDISTANCEEXPRESSION(IFCPARAMETERVALUE(1.),2.,$,$,#11);#35=IFCBUILDINGELEMENTPROXY('rk100_p',$,$,$,$,#32,$,$,$);
+        \\#36=IFCLINEARPLACEMENT($,#37,$);#37=IFCAXIS2PLACEMENTLINEAR(#38,$,$);#38=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),2.,$,$,#12);#39=IFCBUILDINGELEMENTPROXY('rk1000_l',$,$,$,$,#36,$,$,$);
+        \\#40=IFCLINEARPLACEMENT($,#41,$);#41=IFCAXIS2PLACEMENTLINEAR(#42,$,$);#42=IFCPOINTBYDISTANCEEXPRESSION(IFCPARAMETERVALUE(1.),2.,$,$,#12);#43=IFCBUILDINGELEMENTPROXY('rk1000_p',$,$,$,$,#40,$,$,$);
+        \\/* #3A: Offset curve across polyline basis corner (0,0)->(5,0)->(5,5) */
+        \\#50=IFCCARTESIANPOINT((5.,5.,0.));
+        \\#51=IFCPOLYLINE((#1,#2,#50));
+        \\#52=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,1.,0.,#51);
+        \\#53=IFCOFFSETCURVEBYDISTANCES(#51,(#52),$);
+        \\#54=IFCLINEARPLACEMENT($,#55,$);#55=IFCAXIS2PLACEMENTLINEAR(#56,$,$);#56=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.000001),1.,$,$,#53);#57=IFCBUILDINGELEMENTPROXY('corner_past',$,$,$,$,#54,$,$,$);
+        \\#58=IFCLINEARPLACEMENT($,#59,$);#59=IFCAXIS2PLACEMENTLINEAR(#60,$,$);#60=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),1.,$,$,#53);#61=IFCBUILDINGELEMENTPROXY('corner_at',$,$,$,$,#58,$,$,$);
+        \\/* #3B: Collapsed offset curves (circle inward by R, and ramp cancelling motion) */
+        \\#70=IFCCARTESIANPOINTLIST2D(((10.,0.),(7.0710678118654755,7.0710678118654755),(0.,10.)));
+        \\#71=IFCINDEXEDPOLYCURVE(#70,(IFCARCINDEX((1,2,3))),.F.);
+        \\#72=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),10.,0.,0.,#71);
+        \\#73=IFCOFFSETCURVEBYDISTANCES(#71,(#72),$);
+        \\#74=IFCLINEARPLACEMENT($,#75,$);#75=IFCAXIS2PLACEMENTLINEAR(#76,$,$);#76=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#73);#77=IFCBUILDINGELEMENTPROXY('col_arc',$,$,$,$,#74,$,$,$);
+        \\#78=IFCBSPLINECURVEWITHKNOTS(1,(#1,#3),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+        \\#79=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,0.,0.,#78);
+        \\#80=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),0.,0.,-10.,#78);
+        \\#81=IFCOFFSETCURVEBYDISTANCES(#78,(#79,#80),$);
+        \\#82=IFCLINEARPLACEMENT($,#83,$);#83=IFCAXIS2PLACEMENTLINEAR(#84,$,$);#84=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#81);#85=IFCBUILDINGELEMENTPROXY('col_ramp',$,$,$,$,#82,$,$,$);
+        \\/* #3C: Duplicate conflicting offset stations vs duplicate identical stations */
+        \\#86=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),1.,0.,0.,#78);
+        \\#87=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),3.,0.,0.,#78);
+        \\#88=IFCOFFSETCURVEBYDISTANCES(#78,(#86,#87),$);
+        \\#89=IFCLINEARPLACEMENT($,#90,$);#90=IFCAXIS2PLACEMENTLINEAR(#91,$,$);#91=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#88);#92=IFCBUILDINGELEMENTPROXY('dup_bad',$,$,$,$,#89,$,$,$);
+        \\#93=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),1.,0.,0.,#78);
+        \\#94=IFCOFFSETCURVEBYDISTANCES(#78,(#86,#93),$);
+        \\#95=IFCLINEARPLACEMENT($,#96,$);#96=IFCAXIS2PLACEMENTLINEAR(#97,$,$);#97=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#94);#98=IFCBUILDINGELEMENTPROXY('dup_ok',$,$,$,$,#95,$,$,$);
+        \\/* #4: Extreme 1e20 rational spike fails closed instead of skipping span 0 */
+        \\#100=IFCCARTESIANPOINT((15.,0.,0.));
+        \\#101=IFCCARTESIANPOINT((20.,0.,0.));
+        \\#102=IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#1,#2,#3,#100,#101),.UNSPECIFIED.,.F.,.F.,(3,2,3),(0.,1.,2.),.UNSPECIFIED.,(1.,1.E20,1.,1.,1.));
+        \\#103=IFCLINEARPLACEMENT($,#104,$);#104=IFCAXIS2PLACEMENTLINEAR(#105,$,$);#105=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(1.),$,$,$,#102);#106=IFCBUILDINGELEMENTPROXY('spike20_1',$,$,$,$,#103,$,$,$);
+        \\#107=IFCLINEARPLACEMENT($,#108,$);#108=IFCAXIS2PLACEMENTLINEAR(#109,$,$);#109=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#102);#110=IFCBUILDINGELEMENTPROXY('spike20_5',$,$,$,$,#107,$,$,$);
+        \\/* #5: Large shifted knot domain [1e15, 1e15 + 1] */
+        \\#120=IFCCARTESIANPOINT((2.,0.,0.));
+        \\#121=IFCBSPLINECURVEWITHKNOTS(2,(#1,#120,#3),.UNSPECIFIED.,.F.,.F.,(3,3),(1000000000000000.,1000000000000001.),.UNSPECIFIED.);
+        \\#122=IFCLINEARPLACEMENT($,#123,$);#123=IFCAXIS2PLACEMENTLINEAR(#124,$,$);#124=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(1.),$,$,$,#121);#125=IFCBUILDINGELEMENTPROXY('shift_len',$,$,$,$,#122,$,$,$);
+        \\#126=IFCLINEARPLACEMENT($,#127,$);#127=IFCAXIS2PLACEMENTLINEAR(#128,$,$);#128=IFCPOINTBYDISTANCEEXPRESSION(IFCPARAMETERVALUE(1000000000000000.5),$,$,$,#121);#129=IFCBUILDINGELEMENTPROXY('shift_par',$,$,$,$,#126,$,$,$);
+        \\/* #5B: Multi-span un-shiftable second span [0, 1e15, 1e15 + 1] fails closed on unconverged inversion */
+        \\#130=IFCBSPLINECURVEWITHKNOTS(2,(#1,#2,#3,#100,#101),.UNSPECIFIED.,.F.,.F.,(3,2,3),(0.,1000000000000000.,1000000000000001.),.UNSPECIFIED.);
+        \\#131=IFCLINEARPLACEMENT($,#132,$);#132=IFCAXIS2PLACEMENTLINEAR(#133,$,$);#133=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(11.),$,$,$,#130);#134=IFCBUILDINGELEMENTPROXY('unshift_fail',$,$,$,$,#131,$,$,$);
+        \\ENDSEC;
+        \\END-ISO-10303-21;
+    ;
+
+    var file = try parser.parseBytes(a, text, "linear_round2.ifc");
+    defer file.deinit();
+
+    // #2: Rational knot discontinuities agree identically for weights 50, 100, 1000.
+    for ([_]u64{ 23, 27, 31, 35, 39, 43 }) |id| {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(id).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const p = m.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(@as(f64, 10.0), p[0], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 2.0), p[1], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), p[2], 1e-9);
+        const tan = m.transformVec(.{ 1, 0, 0 });
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), tan[0], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), tan[1], 1e-9);
+    }
+
+    // #3A: Polyline basis corner at s=5.000001 stays in +Y segment -> (4, 0.000001, 1); at s=5.0 uses +X -> (5, 1, 1).
+    {
+        var issues: diagnostics.Issues = .{};
+        const m_past = productPlacementCached(&file, file.byId(57).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const p = m_past.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(@as(f64, 4.0), p[0], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.000001), p[1], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), p[2], 1e-9);
+        const t_past = m_past.transformVec(.{ 1, 0, 0 });
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), t_past[0], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), t_past[1], 1e-9);
+
+        const m_at = productPlacementCached(&file, file.byId(61).?, &issues, null).?;
+        const p_at = m_at.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(@as(f64, 5.0), p_at[0], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), p_at[1], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), p_at[2], 1e-9);
+        const t_at = m_at.transformVec(.{ 1, 0, 0 });
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), t_at[0], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), t_at[1], 1e-9);
+    }
+
+    // #3B & #3C: Collapsed offset curves and conflicting duplicate stations fail closed.
+    for ([_]u64{ 77, 85, 92 }) |bad_id| {
+        var issues: diagnostics.Issues = .{};
+        try std.testing.expect(productPlacementCached(&file, file.byId(bad_id).?, &issues, null) == null);
+        try std.testing.expect(issues.has(.unsupported_placement));
+    }
+    // Identical duplicate offset station succeeds cleanly.
+    {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(98).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const p = m.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(@as(f64, 5.0), p[0], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), p[1], 1e-9);
+    }
+
+    // #4: 1e20 rational spike fails closed instead of skipping span 0.
+    for ([_]u64{ 106, 110 }) |bad_id| {
+        var issues: diagnostics.Issues = .{};
+        try std.testing.expect(productPlacementCached(&file, file.byId(bad_id).?, &issues, null) == null);
+        try std.testing.expect(issues.has(.unsupported_placement));
+    }
+
+    // #5: Shifted knot domain [1e15, 1e15 + 1] retains full f64 precision.
+    {
+        var issues: diagnostics.Issues = .{};
+        const m_len = productPlacementCached(&file, file.byId(125).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), m_len.transformPoint(.{ 0, 0, 0 })[0], 1e-9);
+
+        const m_par = productPlacementCached(&file, file.byId(129).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        // Quadratic Bezier (0, 2, 10) at t=0.5: 0.25*0 + 0.5*2 + 0.25*10 = 3.5.
+        try std.testing.expectApproxEqAbs(@as(f64, 3.5), m_par.transformPoint(.{ 0, 0, 0 })[0], 1e-9);
+    }
+    // #5B: Un-shiftable coarse-ULP second span fails closed when residual exceeds len_tol.
+    {
+        var issues: diagnostics.Issues = .{};
+        try std.testing.expect(productPlacementCached(&file, file.byId(134).?, &issues, null) == null);
+        try std.testing.expect(issues.has(.unsupported_placement));
+    }
+}
+
+test "linear placement Round-3 edge cases: translated B-splines (1e4..1e8 m) and collapsed longitudinal ramps" {
+    const a = std.testing.allocator;
+    const text =
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');
+        \\FILE_NAME('linear_round3.ifc','2026-01-01T00:00:00',(''),(''),'','','');
+        \\FILE_SCHEMA(('IFC4X3_ADD2'));
+        \\ENDSEC;
+        \\DATA;
+        \\/* #1: Translated ordinary and rational quadratics at 1e4, 1e6, 1e8 m */
+        \\#1=IFCCARTESIANPOINT((10000.,0.,0.));
+        \\#2=IFCCARTESIANPOINT((10002.,0.,0.));
+        \\#3=IFCCARTESIANPOINT((10010.,0.,0.));
+        \\#4=IFCBSPLINECURVEWITHKNOTS(2,(#1,#2,#3),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);
+        \\#5=IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#1,#2,#3),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.,(1.,50.,1.));
+        \\#10=IFCCARTESIANPOINT((1000000.,0.,0.));
+        \\#11=IFCCARTESIANPOINT((1000002.,0.,0.));
+        \\#12=IFCCARTESIANPOINT((1000010.,0.,0.));
+        \\#13=IFCBSPLINECURVEWITHKNOTS(2,(#10,#11,#12),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);
+        \\#14=IFCCARTESIANPOINT((100000000.,0.,0.));
+        \\#15=IFCCARTESIANPOINT((100000002.,0.,0.));
+        \\#16=IFCCARTESIANPOINT((100000010.,0.,0.));
+        \\#17=IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#14,#15,#16),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.,(1.,50.,1.));
+        \\#20=IFCLINEARPLACEMENT($,#21,$);#21=IFCAXIS2PLACEMENTLINEAR(#22,$,$);#22=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(1.),$,$,$,#4);#23=IFCBUILDINGELEMENTPROXY('t4_1',$,$,$,$,#20,$,$,$);
+        \\#24=IFCLINEARPLACEMENT($,#25,$);#25=IFCAXIS2PLACEMENTLINEAR(#26,$,$);#26=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#4);#27=IFCBUILDINGELEMENTPROXY('t4_5',$,$,$,$,#24,$,$,$);
+        \\#28=IFCLINEARPLACEMENT($,#29,$);#29=IFCAXIS2PLACEMENTLINEAR(#30,$,$);#30=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#5);#31=IFCBUILDINGELEMENTPROXY('tr4_5',$,$,$,$,#28,$,$,$);
+        \\#32=IFCLINEARPLACEMENT($,#33,$);#33=IFCAXIS2PLACEMENTLINEAR(#34,$,$);#34=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#13);#35=IFCBUILDINGELEMENTPROXY('t6_5',$,$,$,$,#32,$,$,$);
+        \\#36=IFCLINEARPLACEMENT($,#37,$);#37=IFCAXIS2PLACEMENTLINEAR(#38,$,$);#38=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#17);#39=IFCBUILDINGELEMENTPROXY('tr8_5',$,$,$,$,#36,$,$,$);
+        \\/* #2: Collapsed longitudinal ramps (0,0)->(10,-10) on ordinary & rational [1,50,1] quadratics */
+        \\#50=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#51=IFCCARTESIANPOINT((2.,0.,0.));
+        \\#52=IFCCARTESIANPOINT((10.,0.,0.));
+        \\#53=IFCBSPLINECURVEWITHKNOTS(2,(#50,#51,#52),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);
+        \\#54=IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#50,#51,#52),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.,(1.,50.,1.));
+        \\#55=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,0.,0.,#53);
+        \\#56=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),0.,0.,-10.,#53);
+        \\#57=IFCOFFSETCURVEBYDISTANCES(#53,(#55,#56),$);
+        \\#58=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,0.,0.,#54);
+        \\#59=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),0.,0.,-10.,#54);
+        \\#60=IFCOFFSETCURVEBYDISTANCES(#54,(#58,#59),$);
+        \\#61=IFCLINEARPLACEMENT($,#62,$);#62=IFCAXIS2PLACEMENTLINEAR(#63,$,$);#63=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#57);#64=IFCBUILDINGELEMENTPROXY('co_0',$,$,$,$,#61,$,$,$);
+        \\#65=IFCLINEARPLACEMENT($,#66,$);#66=IFCAXIS2PLACEMENTLINEAR(#67,$,$);#67=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#57);#68=IFCBUILDINGELEMENTPROXY('co_5',$,$,$,$,#65,$,$,$);
+        \\#69=IFCLINEARPLACEMENT($,#70,$);#70=IFCAXIS2PLACEMENTLINEAR(#71,$,$);#71=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),$,$,$,#57);#72=IFCBUILDINGELEMENTPROXY('co_10',$,$,$,$,#69,$,$,$);
+        \\#73=IFCLINEARPLACEMENT($,#74,$);#74=IFCAXIS2PLACEMENTLINEAR(#75,$,$);#75=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#60);#76=IFCBUILDINGELEMENTPROXY('cr_0',$,$,$,$,#73,$,$,$);
+        \\#77=IFCLINEARPLACEMENT($,#78,$);#78=IFCAXIS2PLACEMENTLINEAR(#79,$,$);#79=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#60);#80=IFCBUILDINGELEMENTPROXY('cr_5',$,$,$,$,#77,$,$,$);
+        \\#81=IFCLINEARPLACEMENT($,#82,$);#82=IFCAXIS2PLACEMENTLINEAR(#83,$,$);#83=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),$,$,$,#60);#84=IFCBUILDINGELEMENTPROXY('cr_10',$,$,$,$,#81,$,$,$);
+        \\/* #2B: Cancelling longitudinal ramp WITH nonzero lateral ramp yields exact +Y tangent */
+        \\#90=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),5.,0.,-10.,#54);
+        \\#91=IFCOFFSETCURVEBYDISTANCES(#54,(#58,#90),$);
+        \\#92=IFCLINEARPLACEMENT($,#93,$);#93=IFCAXIS2PLACEMENTLINEAR(#94,$,$);#94=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),$,$,$,#91);#95=IFCBUILDINGELEMENTPROXY('lat_only',$,$,$,$,#92,$,$,$);
+        \\ENDSEC;
+        \\END-ISO-10303-21;
+    ;
+
+    var file = try parser.parseBytes(a, text, "linear_round3.ifc");
+    defer file.deinit();
+
+    // #1: Translated quadratics at 1e4, 1e6, 1e8 m evaluate exact coordinates.
+    for ([_]struct { id: u64, x: f64 }{
+        .{ .id = 23, .x = 10001.0 },
+        .{ .id = 27, .x = 10005.0 },
+        .{ .id = 31, .x = 10005.0 },
+        .{ .id = 35, .x = 1000005.0 },
+        .{ .id = 39, .x = 100000005.0 },
+    }) |tc| {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(tc.id).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        try std.testing.expectApproxEqAbs(tc.x, m.transformPoint(.{ 0, 0, 0 })[0], 1e-6);
+    }
+
+    // #2: Collapsed longitudinal ramps on ordinary & rational quadratics fail closed at s=0, 5, 10.
+    for ([_]u64{ 64, 68, 72, 76, 80, 84 }) |bad_id| {
+        var issues: diagnostics.Issues = .{};
+        try std.testing.expect(productPlacementCached(&file, file.byId(bad_id).?, &issues, null) == null);
+        try std.testing.expect(issues.has(.unsupported_placement));
+    }
+
+    // #2B: Cancelling longitudinal ramp with nonzero lateral ramp yields exact +Y tangent at (0, 5, 0).
+    {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(95).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const p = m.transformPoint(.{ 0, 0, 0 });
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), p[0], 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 5.0), p[1], 1e-9);
+        const tan = m.transformVec(.{ 1, 0, 0 });
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), tan[0], 1e-12);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), tan[1], 1e-12);
+    }
+}
+
+test "linear placement Round-4 edge cases: curved d_long=-1 ramps and nested straight collapsed offsets" {
+    const a = std.testing.allocator;
+    const text =
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_DESCRIPTION(('ViewDefinition [ReferenceView]'),'2;1');
+        \\FILE_NAME('linear_round4.ifc','2026-01-01T00:00:00',(''),(''),'','','');
+        \\FILE_SCHEMA(('IFC4X3_ADD2'));
+        \\ENDSEC;
+        \\DATA;
+        \\/* #1: Radius-10 quarter circle (indexed arc & rational B-spline) with d_long=-1, d_lat=+0.5 at s=5 */
+        \\#1=IFCCARTESIANPOINTLIST2D(((10.,0.),(7.0710678118654755,7.0710678118654755),(0.,10.)));
+        \\#2=IFCINDEXEDPOLYCURVE(#1,(IFCARCINDEX((1,2,3))),.F.);
+        \\#3=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,0.,0.,#2);
+        \\#4=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),5.,0.,-10.,#2);
+        \\#5=IFCOFFSETCURVEBYDISTANCES(#2,(#3,#4),$);
+        \\#6=IFCLINEARPLACEMENT($,#7,$);#7=IFCAXIS2PLACEMENTLINEAR(#8,$,$);#8=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#5);#9=IFCBUILDINGELEMENTPROXY('arc_curved',$,$,$,$,#6,$,$,$);
+        \\#10=IFCCARTESIANPOINT((10.,0.,0.));
+        \\#11=IFCCARTESIANPOINT((10.,10.,0.));
+        \\#12=IFCCARTESIANPOINT((0.,10.,0.));
+        \\#13=IFCRATIONALBSPLINECURVEWITHKNOTS(2,(#10,#11,#12),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.,(1.,0.7071067811865476,1.));
+        \\#14=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,0.,0.,#13);
+        \\#15=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),5.,0.,-10.,#13);
+        \\#16=IFCOFFSETCURVEBYDISTANCES(#13,(#14,#15),$);
+        \\#17=IFCLINEARPLACEMENT($,#18,$);#18=IFCAXIS2PLACEMENTLINEAR(#19,$,$);#19=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#16);#20=IFCBUILDINGELEMENTPROXY('rat_curved',$,$,$,$,#17,$,$,$);
+        \\/* #2: Nested straight 10m basis: inner +10 ramp (speed 2.0), outer -20 ramp (collapsed identically) */
+        \\#30=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#31=IFCBSPLINECURVEWITHKNOTS(1,(#30,#10),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);
+        \\#32=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,0.,0.,#31);
+        \\#33=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),0.,0.,10.,#31);
+        \\#34=IFCOFFSETCURVEBYDISTANCES(#31,(#32,#33),$);
+        \\#35=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,0.,0.,#34);
+        \\#36=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),0.,0.,-20.,#34);
+        \\#37=IFCOFFSETCURVEBYDISTANCES(#34,(#35,#36),$);
+        \\#38=IFCLINEARPLACEMENT($,#39,$);#39=IFCAXIS2PLACEMENTLINEAR(#40,$,$);#40=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#37);#41=IFCBUILDINGELEMENTPROXY('nest_0',$,$,$,$,#38,$,$,$);
+        \\#42=IFCLINEARPLACEMENT($,#43,$);#43=IFCAXIS2PLACEMENTLINEAR(#44,$,$);#44=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#37);#45=IFCBUILDINGELEMENTPROXY('nest_5',$,$,$,$,#42,$,$,$);
+        \\#46=IFCLINEARPLACEMENT($,#47,$);#47=IFCAXIS2PLACEMENTLINEAR(#48,$,$);#48=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),$,$,$,#37);#49=IFCBUILDINGELEMENTPROXY('nest_10',$,$,$,$,#46,$,$,$);
+        \\ENDSEC;
+        \\END-ISO-10303-21;
+    ;
+
+    var file = try parser.parseBytes(a, text, "linear_round4.ifc");
+    defer file.deinit();
+
+    // #1: At s=5 on R=10 circle (phi=0.5), P'(5) = (1 - 1 - 0.1*2.5)*T + (0.1*(-5) + 0.5)*N = -0.25*T -> unit tangent -T(5)!
+    const phi: f64 = 0.5;
+    const expected_tan = V3{ @sin(phi), -@cos(phi), 0.0 };
+    for ([_]u64{ 9, 20 }) |id| {
+        var issues: diagnostics.Issues = .{};
+        const m = productPlacementCached(&file, file.byId(id).?, &issues, null).?;
+        try std.testing.expect(!issues.incomplete());
+        const tan = m.transformVec(.{ 1, 0, 0 });
+        try std.testing.expectApproxEqAbs(expected_tan[0], tan[0], 1e-6);
+        try std.testing.expectApproxEqAbs(expected_tan[1], tan[1], 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), tan[2], 1e-9);
+    }
+
+    // #2: Nested straight +10 inner / -20 outer collapsed offset fails closed at stations 0, 5, 10.
+    for ([_]u64{ 41, 45, 49 }) |bad_id| {
+        var issues: diagnostics.Issues = .{};
+        try std.testing.expect(productPlacementCached(&file, file.byId(bad_id).?, &issues, null) == null);
+        try std.testing.expect(issues.has(.unsupported_placement));
+    }
 }
 
 test "profile arcs respect unordered Cartesian and parameter trims" {

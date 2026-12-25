@@ -1078,7 +1078,7 @@ fn minimumMeshAltitude(mesh: Mesh) ?f64 {
 
 /// These producers measure every f64 vertex as their indexed triangles are cast.
 pub fn ordinaryFacetedItem(item: EntityInstance) bool {
-    if (@import("sectioned_solid.zig").supports(item) or @import("swept_surface.zig").supports(item)) return true;
+    if (@import("sectioned_solid.zig").supports(item) or @import("swept_surface.zig").supports(item) or @import("trimmed_surface.zig").supportsStandalone(item)) return true;
     if (item.isType("IFCFACETEDBREPWITHVOIDS") or item.isType("IFCADVANCEDBREPWITHVOIDS")) return true;
     return switch (item.type_name.len) {
         "IFCFACETEDBREP".len => mapping_mod.isFacetedBrep(item),
@@ -3946,6 +3946,46 @@ fn mapBodyItemMeshWithBooleans(
         var mesh = (try buildMeshFromFaceted(mesh_alloc, alloc, ff, error_out)) orelse return null;
         if (affine.reflected) reverseMeshOrientation(&mesh);
         if (surface_model) if (cut_host) |h| return finishHostMesh(mesh_alloc, openings_index, file, h, item, accum, mesh, placement, issues, quality, error_out, reduced_surface);
+        return mesh;
+    }
+
+    const bounded_surface = @import("trimmed_surface.zig").supportsStandalone(item);
+    if (bounded_surface) {
+        const base_quality: ?curve_quality.Resolved = quality orelse (curve_quality.Resolved.init(file, .{
+            .chord_error_metres = 0.0005,
+            .max_angle_radians = 0.35,
+            .max_segments = 4096,
+        }) catch |err| switch (err) {
+            error.GeometryTooLarge => return error.GeometryTooLarge,
+            error.InvalidOptions => return null,
+        });
+        const local_quality = transformedQuality(base_quality, placement, accum, issues) catch |err| {
+            try errors.propagateResource(err);
+            return null;
+        };
+        var work = Work{ .cancellation = cancellation };
+        var reduced_surface: ?u64 = null;
+        const faces = @import("trimmed_surface.zig").collectStandalone(file, alloc, item, accum, local_quality, &work, &reduced_surface, issues != null) catch |err| {
+            const culprit = reduced_surface orelse item.id;
+            if (err == error.GeometryTooLarge) diagnostics.noteDetail(issues, .resource_limit, .resource_limit, culprit);
+            try errors.propagateResource(err);
+            if (err == error.UnsupportedEntity) {
+                diagnostics.noteDetail(issues, .unsupported_item, .unsupported_type, culprit);
+                return null;
+            }
+            diagnostics.noteDetail(issues, .invalid_geometry, .invalid_attribute, item.id);
+            return error.IncompleteGeometry;
+        };
+        defer alloc.free(faces.verts);
+        defer alloc.free(faces.tris);
+        if (reduced_surface) |id| diagnostics.noteDetail(issues, .resource_limit, .resource_limit, id);
+        var mesh = (try buildMeshFromIndexedFaceted(mesh_alloc, faces, error_out)) orelse return null;
+        if (affine.reflected) reverseMeshOrientation(&mesh);
+        if (!nondegenerateMeshTriangles(mesh)) {
+            mesh.deinit();
+            diagnostics.noteDetail(issues, .invalid_geometry, .precision_loss, item.id);
+            return error.IncompleteGeometry;
+        }
         return mesh;
     }
 
