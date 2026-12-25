@@ -288,29 +288,46 @@ pub noinline fn detectRoomBoundary(g: *const Graph, i: RoomDetectInput) !Result 
     if (!(tol >= 0 and tol <= 0.05 / scale)) return error.InvalidDimensions;
     // Scan containment relationships once to gather candidate walls/curtain walls
     // on this storey AND preserve Graph.parent()'s AmbiguousParent validation
-    // when any candidate is contained in more than one spatial-structure relation.
+    // when any candidate is contained in more than one spatial-structure relation,
+    // without touching unrelated malformed containment rows.
     const Candidate = struct { rel: u64, ambiguous: bool };
     var candidates: std.AutoHashMapUnmanaged(u64, Candidate) = .empty;
     var ids: std.ArrayList(u64) = .empty;
     const containment_rels = try g.scanRows(0, 0, &.{"IFCRELCONTAINEDINSPATIALSTRUCTURE"});
-    for (containment_rels) |r| if (try g.link(r, 5) == i.storey_id) {
-        for (try g.refs(r, 4)) |id| if (g.isA(id, "IFCWALL") or i.include_curtain_walls and g.isA(id, "IFCCURTAINWALL")) {
-            const gop = try candidates.getOrPut(g.a, id);
-            if (gop.found_existing) {
-                if (gop.value_ptr.rel != r) gop.value_ptr.ambiguous = true;
-            } else {
-                gop.value_ptr.* = .{ .rel = r, .ambiguous = false };
-                try ids.append(g.a, id);
-            }
-        };
-    };
+    for (containment_rels) |r| {
+        const record = g.lookup(r) orelse continue;
+        if (!c.deps.ref_scan.contains(g.bytes(record), i.storey_id)) continue;
+        if (try g.link(r, 5) == i.storey_id) {
+            for (try g.refs(r, 4)) |id| if (g.isA(id, "IFCWALL") or i.include_curtain_walls and g.isA(id, "IFCCURTAINWALL")) {
+                const gop = try candidates.getOrPut(g.a, id);
+                if (gop.found_existing) {
+                    if (gop.value_ptr.rel != r) gop.value_ptr.ambiguous = true;
+                } else {
+                    gop.value_ptr.* = .{ .rel = r, .ambiguous = false };
+                    try ids.append(g.a, id);
+                }
+            };
+        }
+    }
     if (candidates.count() > 0) {
         for (containment_rels) |r| {
-            const parent_id = try g.link(r, 5);
-            if (parent_id == 0 or parent_id == i.storey_id) continue;
-            var scan = c.deps.ref_scan.Scanner.initFragment((try g.attr(r, 4)).text);
+            const attr4 = g.attr(r, 4) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                const record = g.lookup(r) orelse continue;
+                var raw_scan = c.deps.ref_scan.Scanner.init(g.bytes(record));
+                while (raw_scan.next()) |member| if (candidates.contains(member)) return err;
+                continue;
+            };
+            var matched = false;
+            var parent_id: u64 = 0;
+            var scan = c.deps.ref_scan.Scanner.initFragment(attr4.text);
             while (scan.next()) |member| if (candidates.getPtr(member)) |entry| {
-                if (entry.rel != r) entry.ambiguous = true;
+                if (entry.rel == r) continue;
+                if (!matched) {
+                    parent_id = try g.link(r, 5);
+                    matched = true;
+                }
+                if (parent_id != 0) entry.ambiguous = true;
             };
         }
     }

@@ -249,10 +249,12 @@ pub const EditOverlay = struct {
     reference_build_fallbacks: u30 = 0,
     /// Cached dominant newline of the immutable base store: 0 = unknown, 1 = LF, 2 = CRLF.
     dominant_newline: u8 = 0,
-    /// Small direct-mapped cache of comment-aware attribute spans for large
-    /// committed 6-attribute relationship records (avoids O(N^2) scans in
-    /// `properties.referenceOwners`). Keyed by `(revision, storage_generation, row)`.
-    rel6_cache: [32]Rel6CacheEntry = @splat(.{}),
+    /// Small 4-way set-associative cache (16 sets x 4 ways) of comment-aware
+    /// attribute spans for large committed 6-attribute relationship records
+    /// (avoids O(N^2) scans and stride-32/64 thrashing in `properties.referenceOwners`).
+    /// Keyed by `(revision, storage_generation, row)`.
+    rel6_cache: [16][4]Rel6CacheEntry = @splat(@splat(.{})),
+    rel6_cache_rr: [16]u8 = @splat(0),
 
     pub const Rel6CacheEntry = struct {
         revision: u64 = std.math.maxInt(u64),

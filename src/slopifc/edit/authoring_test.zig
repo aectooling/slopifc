@@ -1416,3 +1416,85 @@ test "detectRoomBoundary enforces AmbiguousParent and indexes IfcShapeAspect tar
         try t.expectError(error.AmbiguousParent, room.detectRoomBoundary(&g, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 }, .include_curtain_walls = true }));
     }
 }
+
+test "detectRoomBoundary ignores unrelated malformed containment relations (#230)" {
+    const ctx = @import("authoring_context.zig");
+    const wall = @import("bim_wall.zig");
+    const room = @import("bim_room.zig");
+    const records = @import("../parser/record_store.zig");
+
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g: ctx.Graph = .{ .o = &o, .base = base, .a = arena.allocator() };
+
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{ .project_name = "MalformedRel", .spatial = spatial }, &seededBytes());
+    _ = try o.commit(base);
+
+    const wall_specs = [_][2][2]f64{
+        .{ .{ 0, 0 }, .{ 4, 0 } },
+        .{ .{ 4, 0 }, .{ 4, 5 } },
+        .{ .{ 4, 5 }, .{ 0, 5 } },
+        .{ .{ 0, 5 }, .{ 0, 0 } },
+    };
+    for (wall_specs, 0..) |seg, idx| {
+        var rand: [32]u8 = undefined;
+        for (&rand, 0..) |*b, j| b.* = @truncate((idx + 1) * 67 + j);
+        try o.begin();
+        _ = try wall.createStraightWall(&g, .{
+            .storey_id = boot.storey,
+            .start = seg[0],
+            .end = seg[1],
+            .base_z = 0,
+            .thickness = 0.2,
+            .height = 2.8,
+            .name = "W",
+            .random_bytes = &rand,
+        });
+        _ = try o.commit(base);
+    }
+
+    const saved = try writer.buffered(t.allocator, base, &o);
+    defer t.allocator.free(saved.bytes);
+
+    // Inject unrelated furniture containment records missing attribute 5 (and another missing attribute 4)
+    // right before ENDSEC;, mimicking a malformed reopened file.
+    const marker = "ENDSEC;\nEND-ISO-10303-21;";
+    const pos = std.mem.indexOf(u8, saved.bytes, marker) orelse return error.TestUnexpectedResult;
+    const injected =
+        "#9000=IFCFURNISHINGELEMENT('0000000000000000009000',$,'Chair',$,$,$,$,$);\n" ++
+        "#9001=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000009001',$,$,$,(#9000));\n" ++
+        "#9002=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000009002',$,$,$);\n";
+    const patched = try std.mem.concat(t.allocator, u8, &.{ saved.bytes[0..pos], injected, saved.bytes[pos..] });
+    defer t.allocator.free(patched);
+
+    const schema_ifc4: Schema = .ifc4;
+    const lookup: records.TypeLookup = .{
+        .context = &schema_ifc4,
+        .entityIndex = struct {
+            fn f(c_: *const anyopaque, name: []const u8) ?u16 {
+                return @as(*const Schema, @ptrCast(@alignCast(c_))).entityIndex(name);
+            }
+        }.f,
+        .entityName = struct {
+            fn f(c_: *const anyopaque, id: u16) []const u8 {
+                return @as(*const Schema, @ptrCast(@alignCast(c_))).entityName(id);
+            }
+        }.f,
+        .entityCount = schema_ifc4.entityCount(),
+    };
+    var reopened = try records.RecordStore.initEditable(t.allocator, try t.allocator.dupe(u8, patched), lookup, null);
+    defer reopened.deinit();
+    var o2 = edit.EditOverlay.init(t.allocator, @intCast(reopened.count()));
+    defer o2.deinit();
+    const g2: ctx.Graph = .{ .o = &o2, .base = .{ .store = &reopened, .schema = .ifc4 }, .a = arena.allocator() };
+
+    const detected = try room.detectRoomBoundary(&g2, .{ .storey_id = boot.storey, .point = .{ 2.0, 2.5 } });
+    try t.expectEqual(@as(usize, 4), detected.wall_ids.len);
+    try t.expect(detected.area > 15.0);
+}

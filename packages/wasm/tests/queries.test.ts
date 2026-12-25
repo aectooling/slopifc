@@ -522,4 +522,58 @@ describe('entity queries', () => {
       } finally { model.close() }
     }
   })
+
+  it('setProperty avoids rel6_cache thrashing when shared property and type relations are 32 or 64 rows apart (#184)', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const n = 4_000
+    for (const stride of [32, 64] as const) {
+      const lines: string[] = [
+        'ISO-10303-21;',
+        'HEADER;',
+        "FILE_DESCRIPTION((''),'2;1');",
+        "FILE_NAME('t','2026-01-01T00:00:00Z',('a'),('a'),'a','a','');",
+        "FILE_SCHEMA(('IFC4'));",
+        'ENDSEC;',
+        'DATA;',
+        "#1=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('EI 30'),$);",
+        "#2=IFCPROPERTYSET('0000000000000000000002',$,'Pset_WallCommon',$,(#1));",
+        "#3=IFCPROPERTYSINGLEVALUE('TypeCode',$,IFCLABEL('T1'),$);",
+        "#4=IFCPROPERTYSET('0000000000000000000004',$,'Pset_Type',$,(#3));",
+        "#5=IFCWALLTYPE('0000000000000000000005',$,'WType',$,$,(#4),$,$,$,.NOTDEFINED.);",
+        "#6=IFCPROPERTYSET('0000000000000000000006',$,'Pset_Other',$,(#3));",
+      ]
+      const walls: bigint[] = []
+      for (let i = 0; i < n; i++) walls.push(BigInt(100 + i))
+      const wallRefs = walls.map(id => `#${id}`).join(',')
+      // Place shared property relation and shared type relation exactly `stride` rows apart.
+      lines.push(`#10=IFCRELDEFINESBYPROPERTIES('0000000000000000000010',$,$,$,(${wallRefs}),#2);`)
+      for (let i = 0; i < stride - 1; i++) {
+        const wallId = 100 + i
+        lines.push(`#${wallId}=IFCWALL('${String(wallId).padStart(22, '0')}',$,'W${i}',$,$,$,$,$);`)
+      }
+      lines.push(`#11=IFCRELDEFINESBYTYPE('0000000000000000000011',$,$,$,(${wallRefs}),#5);`)
+      for (let i = stride - 1; i < n; i++) {
+        const wallId = 100 + i
+        lines.push(`#${wallId}=IFCWALL('${String(wallId).padStart(22, '0')}',$,'W${i}',$,$,$,$,$);`)
+      }
+      // Add N + 50 unrelated relationships so property-lookup takes the indexed `owners` path.
+      for (let i = 0; i < n + 50; i++) {
+        const dummyId = 10_000 + i
+        const relId = 20_000 + i
+        lines.push(`#${dummyId}=IFCWALL('${String(dummyId).padStart(22, '0')}',$,'U${i}',$,$,$,$,$);`)
+        lines.push(`#${relId}=IFCRELDEFINESBYPROPERTIES('${String(relId).padStart(22, '0')}',$,$,$,(#${dummyId}),#6);`)
+      }
+      lines.push('ENDSEC;', 'END-ISO-10303-21;', '')
+      const model = await runtime.open(new TextEncoder().encode(lines.join('\n')))
+      try {
+        const t0 = performance.now()
+        const res = model.edit.setProperty({ products: walls }, 'Pset_WallCommon', 'FireRating', 'EI 90')
+        const elapsedMs = performance.now() - t0
+        expect(res.products).toHaveLength(n)
+        expect(model.getEntities().get(1n)!.get('NominalValue')).toMatchObject({ kind: 'typed', typeName: 'IFCLABEL', values: [{ kind: 'string', value: 'EI 90' }] })
+        // Previously direct-mapped stride-32 thrashing took ~840 ms; 4-way associative + split passes stay O(N) (< 300 ms).
+        expect(elapsedMs).toBeLessThan(300)
+      } finally { model.close() }
+    }
+  })
 })

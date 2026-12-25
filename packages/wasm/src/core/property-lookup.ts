@@ -47,9 +47,9 @@ export function createPropertyNameLookup(entities: IfcEntityStore, products: rea
   const propRels = entities.byType('IfcRelDefinesByProperties', { includeSubtypes: true })
   const typeRels = entities.byType('IfcRelDefinesByType', { includeSubtypes: true })
   const useScan = !owners || (requested.size > 1 && requested.size >= propRels.getCount() + typeRels.getCount())
-  if (!useScan && owners) for (const id of requested) {
-    for (const relationId of owners(id, 'product')) append(direct, id, setsOfRelation(relationId))
-    for (const type of owners(id, 'assigned-type')) append(inherited, id, typeSets(type))
+  if (!useScan && owners) {
+    for (const id of requested) for (const relationId of owners(id, 'product')) append(direct, id, setsOfRelation(relationId))
+    for (const id of requested) for (const type of owners(id, 'assigned-type')) append(inherited, id, typeSets(type))
   }
   else {
     for (const relation of propRels) {

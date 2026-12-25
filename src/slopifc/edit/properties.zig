@@ -449,20 +449,36 @@ const Rel6Parts = struct {
 };
 
 /// Comment-aware, arity-safe extraction of attributes 0..5 for large
-/// relationship records, cached per `(revision, storage_generation, row)` on
-/// the overlay so shared relationships (including those with STEP comments or
-/// IFCPROPERTYSETDEFINITIONSET) are scanned at most once per revision.
+/// relationship records, cached per `(revision, storage_generation, row)` in
+/// the overlay's 4-way set-associative cache so shared relationships (including
+/// those with STEP comments, IFCPROPERTYSETDEFINITIONSET, or power-of-2 row
+/// strides) are scanned at most once per revision.
 fn rel6Parts(o: *edit.EditOverlay, row: u32, text: []const u8) ?Rel6Parts {
     if (text.len < 64) return null;
     const is_staged_override = if (o.pending) |p| p.latest.contains(row) else false;
-    const slot = if (!is_staged_override) &o.rel6_cache[row & (o.rel6_cache.len - 1)] else null;
-    if (slot) |s| {
-        if (s.row == row and s.revision == o.revision and s.storage_generation == o.storage_generation) {
-            if (!s.valid) return null;
-            return Rel6Parts.fromSpans(text, s.spans, s.exact_6);
+    var slot: ?*edit.EditOverlay.Rel6CacheEntry = null;
+    if (!is_staged_override) {
+        const set_idx: usize = @intCast((row *% 0x9e3779b1) >> 28);
+        const ways = &o.rel6_cache[set_idx];
+        var free_way: ?usize = null;
+        for (ways, 0..) |*entry, w| {
+            if (entry.row == row and entry.revision == o.revision and entry.storage_generation == o.storage_generation) {
+                if (!entry.valid) return null;
+                return Rel6Parts.fromSpans(text, entry.spans, entry.exact_6);
+            }
+            if (free_way == null and (entry.revision != o.revision or entry.storage_generation != o.storage_generation)) {
+                free_way = w;
+            }
         }
+        const chosen = free_way orelse blk: {
+            const rr = o.rel6_cache_rr[set_idx] & 3;
+            o.rel6_cache_rr[set_idx] = (rr + 1) & 3;
+            break :blk @as(usize, rr);
+        };
+        slot = &ways[chosen];
     }
     var iter = cold_host.parser_record_store.AttrIterator.init(text);
+    const prefix_end = @min(iter.pos, text.len);
     var spans: [6][2]u32 = undefined;
     const base_ptr = @intFromPtr(text.ptr);
     for (0..6) |idx| {
@@ -477,8 +493,9 @@ fn rel6Parts(o: *edit.EditOverlay, row: u32, text: []const u8) ?Rel6Parts {
         };
         spans[idx] = .{ @intCast(@intFromPtr(attr.ptr) - base_ptr), @intCast(attr.len) };
     }
+    var prefix_scan = cold_host.ref_scan.Scanner.init(text[0..prefix_end]);
     var tail_scan = cold_host.ref_scan.Scanner.initFragment(text[iter.pos..]);
-    const exact_6 = iter.done and tail_scan.next() == null;
+    const exact_6 = iter.done and prefix_scan.next() == null and tail_scan.next() == null;
     if (slot) |s| s.* = .{
         .revision = o.revision,
         .storage_generation = o.storage_generation,

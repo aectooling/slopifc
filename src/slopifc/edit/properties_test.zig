@@ -567,3 +567,82 @@ test "referenceOwners caches large shared relations with trailing comments or IF
         try t.expectEqualSlices(u64, &.{41}, try p.referenceOwners(&o, base, 5, 1, tmp));
     }
 }
+
+test "referenceOwners rejects refs in malformed nested-comment prefix before '(' (#184)" {
+    const doc = fixture.document("IFC4", &.{
+        "#4=IFCPROPERTYSET('0000000000000000000004',$,'Set',$,(#20));",
+        "#20=IFCPROPERTYSINGLEVALUE('P',$,IFCLABEL('old'),$);",
+        "#50=IFCWALLTYPE('0000000000000000000050',$,'Type',$,$,(#4),$,$,$,.NOTDEFINED.);",
+        "#100=IFCWALL('0000000000000000000100',$,'W1',$,$,$,$,$);",
+        "#102=IFCWALL('0000000000000000000102',$,'W2',$,$,$,$,$);",
+        // STEP comments do not nest: `#102` sits outside the closed comment before `(`.
+        "#5=IFCRELDEFINESBYPROPERTIES/* outer /* inner */ #102 */('0000000000000000000005',$,$,$,(#100),#4);",
+        "#6=IFCRELDEFINESBYTYPE/* outer /* inner */ #102 */('0000000000000000000006',$,$,$,(#100),#50);",
+    });
+    var s = try open(&schemas[1], doc);
+    defer s.deinit();
+    const base: edit.Base = .{ .store = &s, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(a, @intCast(s.count()));
+    defer o.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+
+    // #100 is in RelatedObjects; #102 appears only in the malformed prefix before `(`.
+    try t.expectEqualSlices(u64, &.{5}, try p.referenceOwners(&o, base, 100, 3, tmp));
+    try t.expectEqualSlices(u64, &.{50}, try p.referenceOwners(&o, base, 100, 4, tmp));
+    try t.expectEqualSlices(u64, &.{}, try p.referenceOwners(&o, base, 102, 3, tmp));
+    try t.expectEqualSlices(u64, &.{}, try p.referenceOwners(&o, base, 102, 4, tmp));
+}
+
+test "rel6_cache keeps stride-32 and stride-64 alternating property/type relations resident (#184)" {
+    for ([_]usize{ 32, 64 }) |stride| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('t','2026',('a'),('a'),'a','a','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n");
+        try buf.appendSlice(a, "#1=IFCPROPERTYSINGLEVALUE('P',$,IFCLABEL('old'),$);\n");
+        try buf.appendSlice(a, "#2=IFCPROPERTYSET('0000000000000000000002',$,'Set',$,(#1));\n");
+        try buf.appendSlice(a, "#3=IFCWALLTYPE('0000000000000000000003',$,'T',$,$,(#2),$,$,$,.NOTDEFINED.);\n");
+        // Put prop rel at row 3, then `stride - 1` walls/points, then type rel at row `3 + stride`.
+        try buf.appendSlice(a, "#4=IFCRELDEFINESBYPROPERTIES('0000000000000000000004',$,$,$,(#100,#101,#102,#103),#2);\n");
+        for (0..stride - 1) |k| {
+            var line_buf: [96]u8 = undefined;
+            const id = 100 + k;
+            const line = try std.fmt.bufPrint(&line_buf, "#{d}=IFCWALL('{d:0>22}',$,'W{d}',$,$,$,$,$);\n", .{ id, id, k });
+            try buf.appendSlice(a, line);
+        }
+        try buf.appendSlice(a, "#5=IFCRELDEFINESBYTYPE('0000000000000000000005',$,$,$,(#100,#101,#102,#103),#3);\n");
+        try buf.appendSlice(a, "ENDSEC;\nEND-ISO-10303-21;\n");
+
+        var s = try open(&schemas[1], buf.items);
+        defer s.deinit();
+        const base: edit.Base = .{ .store = &s, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(a, @intCast(s.count()));
+        defer o.deinit();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+
+        const row_prop = try p.rowFor(&o, base, 4);
+        const row_type = try p.rowFor(&o, base, 5);
+        try t.expectEqual(stride, row_type - row_prop);
+
+        // Alternate product and assigned-type lookups; both rows must remain cached simultaneously.
+        for ([_]u64{ 100, 101, 102, 103 }) |wid| {
+            try t.expectEqualSlices(u64, &.{4}, try p.referenceOwners(&o, base, wid, 3, tmp));
+            try t.expectEqualSlices(u64, &.{3}, try p.referenceOwners(&o, base, wid, 4, tmp));
+        }
+        var cached_prop = false;
+        var cached_type = false;
+        for (o.rel6_cache) |set| {
+            for (set) |entry| {
+                if (entry.revision == o.revision and entry.storage_generation == o.storage_generation and entry.valid) {
+                    if (entry.row == row_prop) cached_prop = true;
+                    if (entry.row == row_type) cached_type = true;
+                }
+            }
+        }
+        try t.expect(cached_prop);
+        try t.expect(cached_type);
+    }
+}
