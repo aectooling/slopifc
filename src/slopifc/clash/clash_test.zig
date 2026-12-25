@@ -2929,3 +2929,354 @@ test "review regressions: component-local cancellation, large-offset cap, OOM sa
         try std.testing.expect(ctrl.work < 5_000_000);
     }
 }
+
+test "scratch memory is reclaimed across stacked touching plates and OOM-safe (#319)" {
+    const Counter = @import("../edit/compare/counter.zig").Counter;
+    var data = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer data.deinit();
+    const da = data.allocator();
+
+    // Build 200 distinct round plates (each with its own >= 16-triangle mesh, stacked touching
+    // at 0.05 m spacing, mirroring the issue #319 reproducer on a fast unit-test scale).
+    const n_plates: usize = 200;
+    const segs: usize = 32;
+    const meshes = try da.alloc(t.Mesh, n_plates);
+    const prods = try da.alloc(t.Product, n_plates);
+    const id_m = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+    const plate_template = try buildPipeMesh(da, segs, 1.0, 0.025, id_m);
+    for (0..n_plates) |i| {
+        // Distinct geometry index per plate forces `shape()` to build a BVH and components per mesh.
+        meshes[i] = plate_template;
+        prods[i] = product(i + 1, 0);
+        prods[i].geometry = @intCast(i);
+        prods[i].origin = @splat(0);
+        prods[i].matrix.offset = .{ 0, 0, @as(f64, @floatFromInt(i)) * 0.05 };
+    }
+
+    // Measure peak bytes when scratch is a real freeing allocator (Counter) vs arena-trapped scratch.
+    var free_counter = Counter{ .child = std.testing.allocator };
+    {
+        var result_arena = std.heap.ArenaAllocator.init(free_counter.interface());
+        defer result_arena.deinit();
+        var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.001 } };
+        const res = try engine.run(result_arena.allocator(), free_counter.interface(), .{
+            .meshes = meshes,
+            .products = prods,
+            .excluded = .{},
+        }, &ctrl);
+        try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+    }
+    try std.testing.expectEqual(@as(u64, 0), free_counter.live);
+
+    var arena_counter = Counter{ .child = std.testing.allocator };
+    {
+        var result_arena = std.heap.ArenaAllocator.init(arena_counter.interface());
+        defer result_arena.deinit();
+        var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.001 } };
+        const res = try engine.run(result_arena.allocator(), result_arena.allocator(), .{
+            .meshes = meshes,
+            .products = prods,
+            .excluded = .{},
+        }, &ctrl);
+        try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+    }
+    try std.testing.expectEqual(@as(u64, 0), arena_counter.live);
+    // Reclaiming scratch per pair + freeing temporary BVH build boxes/excess nodes must cut peak
+    // memory substantially compared to retaining all scratch in the job arena.
+    try std.testing.expect(free_counter.peak * 2 < arena_counter.peak);
+
+    // Exhaustive OOM / FailingAllocator test on `engine.run` with >= 16-triangle meshes
+    // (verifies `Tree.build` / `Tree.deinit`, `shape()` boxes + dupes, and narrow-phase scratch
+    // never leak, double-free, or mismatch slice lengths on any allocation failure).
+    {
+        const p_a = try buildHollowCircleMesh(da, 16, 0.0572, 0.0036, 1.0, id_m);
+        const rot_x = t.Transform{ .cols = .{ .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ -1, 0, 0 } }, .offset = @splat(0) };
+        var pa = product(1, 0);
+        pa.origin = @splat(0);
+        pa.geometry = 0;
+        var pb = product(2, 0);
+        pb.origin = @splat(0);
+        pb.geometry = 0;
+        pb.matrix = rot_x;
+        const oomRun = struct {
+            fn run(alloc: std.mem.Allocator, ms: []const t.Mesh, ps: []const t.Product) !void {
+                var res_arena = std.heap.ArenaAllocator.init(alloc);
+                defer res_arena.deinit();
+                var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005 } };
+                _ = try engine.run(res_arena.allocator(), alloc, .{
+                    .meshes = ms,
+                    .products = ps,
+                    .excluded = .{},
+                }, &ctrl);
+            }
+        }.run;
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, oomRun, .{ &[_]t.Mesh{p_a}, &[_]t.Product{ pa, pb } });
+    }
+}
+
+test "hollow pipes crossing or overlapping measure outer-envelope depth with sleeve and channel controls (#300)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id_m = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+    const across_m = t.Transform{ .cols = .{ .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ -1, 0, 0 } }, .offset = @splat(0) };
+
+    const rotZ = struct {
+        fn make(deg: f64) t.Transform {
+            const rad = deg * std.math.pi / 180.0;
+            const cs = @cos(rad);
+            const sn = @sin(rad);
+            return .{ .cols = .{ .{ cs, sn, 0 }, .{ -sn, cs, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+        }
+    }.make;
+    const compose = struct {
+        fn run(outer: t.Transform, inner: t.Transform) t.Transform {
+            return .{
+                .cols = .{
+                    t.scale(outer.cols[0], inner.cols[0][0]) + t.scale(outer.cols[1], inner.cols[0][1]) + t.scale(outer.cols[2], inner.cols[0][2]),
+                    t.scale(outer.cols[0], inner.cols[1][0]) + t.scale(outer.cols[1], inner.cols[1][1]) + t.scale(outer.cols[2], inner.cols[1][2]),
+                    t.scale(outer.cols[0], inner.cols[2][0]) + t.scale(outer.cols[1], inner.cols[2][1]) + t.scale(outer.cols[2], inner.cols[2][2]),
+                },
+                .offset = outer.apply(inner.offset),
+            };
+        }
+    }.run;
+
+    // 1. All 6 exact reproducer cases from issue #300 across tolerances 0, 1, and 5 mm,
+    //    both flags 1 & 33, and reversed product order (A, B) == (B, A).
+    const Case = struct {
+        ra: f64,
+        wa: f64,
+        rb: f64,
+        wb: f64,
+        off: f64,
+        across: bool,
+        min_depth: f64,
+        max_depth: f64,
+    };
+    const cases = [_]Case{
+        // 1. DN50 across DN150 through middle -> ~60.4 mm
+        .{ .ra = 0.0841, .wa = 0.0045, .rb = 0.0302, .wb = 0.0029, .off = 0.0, .across = true, .min_depth = 0.058, .max_depth = 0.061 },
+        // 2. Two DN100 across each other -> ~114.4 mm
+        .{ .ra = 0.0572, .wa = 0.0036, .rb = 0.0572, .wb = 0.0036, .off = 0.0, .across = true, .min_depth = 0.111, .max_depth = 0.115 },
+        // 3. DN50 across 250 mm duct (0.6 mm sheet) -> ~60.4 mm
+        .{ .ra = 0.125, .wa = 0.0006, .rb = 0.0302, .wb = 0.0029, .off = 0.0, .across = true, .min_depth = 0.058, .max_depth = 0.061 },
+        // 4. DN100 beside DN100, 19 mm too close -> ~19.0 mm
+        .{ .ra = 0.0572, .wa = 0.0036, .rb = 0.0572, .wb = 0.0036, .off = 0.0954, .across = false, .min_depth = 0.0175, .max_depth = 0.0195 },
+        // 5. DN100 beside DN100, touching -> NO CLASH
+        .{ .ra = 0.0572, .wa = 0.0036, .rb = 0.0572, .wb = 0.0036, .off = 0.1144, .across = false, .min_depth = 0.0, .max_depth = 0.0 },
+        // 6. DN50 lying on DN150, across -> NO CLASH
+        .{ .ra = 0.0841, .wa = 0.0045, .rb = 0.0302, .wb = 0.0029, .off = 0.1143, .across = true, .min_depth = 0.0, .max_depth = 0.0 },
+    };
+    for (cases) |tc| {
+        const ma = try buildHollowCircleMesh(a, 32, tc.ra, tc.wa, 1.0, id_m);
+        const mb = try buildHollowCircleMesh(a, 32, tc.rb, tc.wb, 1.0, id_m);
+        var pa = product(1, 0);
+        pa.origin = @splat(0);
+        pa.geometry = 0;
+        var pb = product(2, 0);
+        pb.origin = @splat(0);
+        pb.geometry = 1;
+        pb.matrix = if (tc.across) across_m else id_m;
+        // For exact touching controls, match the f32-rounded vertex radii stored in Mesh.vertices.
+        const off_use = if (tc.max_depth == 0.0)
+            @as(f64, @as(f32, @floatCast(tc.ra))) + @as(f64, @as(f32, @floatCast(tc.rb)))
+        else
+            tc.off;
+        pb.matrix.offset = .{ 0, off_use, 0 };
+
+        for ([_]f64{ 0.0, 0.001, 0.005 }) |tol| {
+            for ([_]u32{ 1, 33 }) |flags| {
+                var c_ab = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = tol } };
+                const r_ab = try engine.run(a, std.testing.allocator, .{ .products = &.{ pa, pb }, .meshes = &.{ ma, mb }, .excluded = .{} }, &c_ab);
+                var c_ba = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = tol } };
+                const r_ba = try engine.run(a, std.testing.allocator, .{ .products = &.{ pb, pa }, .meshes = &.{ ma, mb }, .excluded = .{} }, &c_ba);
+
+                if (tc.max_depth == 0.0) {
+                    try std.testing.expectEqual(@as(usize, 0), r_ab.rows.len);
+                    try std.testing.expectEqual(@as(usize, 0), r_ba.rows.len);
+                } else {
+                    try std.testing.expectEqual(@as(usize, 1), r_ab.rows.len);
+                    try std.testing.expectEqual(@as(usize, 1), r_ba.rows.len);
+                    try std.testing.expect(r_ab.rows[0].penetration_depth_m >= tc.min_depth);
+                    try std.testing.expect(r_ab.rows[0].penetration_depth_m <= tc.max_depth);
+                    try std.testing.expectApproxEqAbs(r_ab.rows[0].penetration_depth_m, r_ba.rows[0].penetration_depth_m, 1e-9);
+                }
+            }
+        }
+    }
+
+    // 2. Rotation invariance (0, 15, 30, 45, 90 deg) + oblique crossing (30 deg) + symmetry.
+    {
+        const dn150 = try buildHollowCircleMesh(a, 32, 0.0841, 0.0045, 1.0, id_m);
+        const dn50 = try buildHollowCircleMesh(a, 32, 0.0302, 0.0029, 1.0, id_m);
+        const dn100 = try buildHollowCircleMesh(a, 32, 0.0572, 0.0036, 1.0, id_m);
+
+        var ref_across: ?f64 = null;
+        var ref_beside: ?f64 = null;
+        for ([_]f64{ 0.0, 15.0, 30.0, 45.0, 90.0 }) |deg| {
+            const grot = rotZ(deg);
+            // DN50 across DN150 rotated globally
+            var p0 = product(1, 0);
+            p0.origin = @splat(0);
+            p0.geometry = 0;
+            p0.matrix = grot;
+            var p1 = product(2, 0);
+            p1.origin = @splat(0);
+            p1.geometry = 1;
+            p1.matrix = compose(grot, across_m);
+            var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005 } };
+            const r = try engine.run(a, std.testing.allocator, .{ .products = &.{ p0, p1 }, .meshes = &.{ dn150, dn50 }, .excluded = .{} }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 1), r.rows.len);
+            if (ref_across) |v| try std.testing.expectApproxEqAbs(v, r.rows[0].penetration_depth_m, 1e-4) else ref_across = r.rows[0].penetration_depth_m;
+
+            // DN100 beside DN100 (19 mm overlap) rotated globally
+            var s0 = product(1, 0);
+            s0.origin = @splat(0);
+            s0.geometry = 0;
+            s0.matrix = grot;
+            var s1 = product(2, 0);
+            s1.origin = @splat(0);
+            s1.geometry = 0;
+            var beside_rel = id_m;
+            beside_rel.offset = .{ 0, 0.0954, 0 };
+            s1.matrix = compose(grot, beside_rel);
+            var ctrl2 = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005 } };
+            const r2 = try engine.run(a, std.testing.allocator, .{ .products = &.{ s0, s1 }, .meshes = &.{dn100}, .excluded = .{} }, &ctrl2);
+            try std.testing.expectEqual(@as(usize, 1), r2.rows.len);
+            try std.testing.expect(r2.rows[0].penetration_depth_m >= 0.0175 and r2.rows[0].penetration_depth_m <= 0.0195);
+            if (ref_beside) |v| try std.testing.expectApproxEqAbs(v, r2.rows[0].penetration_depth_m, 1e-4) else ref_beside = r2.rows[0].penetration_depth_m;
+        }
+
+        // Oblique 30° crossing between DN50 and DN150 (axis tilted 30° from Z in XZ plane)
+        const rad30 = 30.0 * std.math.pi / 180.0;
+        const tilt30 = t.Transform{
+            .cols = .{ .{ @cos(rad30), 0, -@sin(rad30) }, .{ 0, 1, 0 }, .{ @sin(rad30), 0, @cos(rad30) } },
+            .offset = @splat(0),
+        };
+        var po0 = product(1, 0);
+        po0.origin = @splat(0);
+        po0.geometry = 0;
+        var po1 = product(2, 0);
+        po1.origin = @splat(0);
+        po1.geometry = 1;
+        po1.matrix = tilt30;
+        var ctrl_ob = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005 } };
+        const r_ob = try engine.run(a, std.testing.allocator, .{ .products = &.{ po0, po1 }, .meshes = &.{ dn150, dn50 }, .excluded = .{} }, &ctrl_ob);
+        try std.testing.expectEqual(@as(usize, 1), r_ob.rows.len);
+        try std.testing.expect(r_ob.rows[0].penetration_depth_m >= 0.058 and r_ob.rows[0].penetration_depth_m <= 0.061);
+    }
+
+    // 3. CRITICAL NEGATIVE CONTROLS: Pipe inside a sleeve / cable in a conduit
+    //    (concentric, offset without contact, and offset slightly nicking inner sleeve wall by 0.5 mm).
+    {
+        const sleeve = try buildHollowCircleMesh(a, 32, 0.0841, 0.0045, 0.5, id_m); // inner radius 0.0796
+        const inner_pipe = try buildHollowCircleMesh(a, 32, 0.0302, 0.0029, 1.5, id_m);
+        var p_sl = product(1, 0);
+        p_sl.origin = @splat(0);
+        p_sl.geometry = 0;
+        var p_in = product(2, 0);
+        p_in.origin = @splat(0);
+        p_in.geometry = 1;
+
+        // 3a. Concentric (off=0) and offset (off=0.04, clear of inner wall 0.0796) -> NO CLASH at 0, 1, 5 mm
+        for ([_]f64{ 0.0, 0.04 }) |off| {
+            p_in.matrix.offset = .{ 0, off, 0 };
+            for ([_]f64{ 0.0, 0.001, 0.005 }) |tol| {
+                for ([_]u32{ 1, 33 }) |flags| {
+                    var ctrl = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = tol } };
+                    try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ p_sl, p_in }, .meshes = &.{ sleeve, inner_pipe }, .excluded = .{} }, &ctrl)).rows.len);
+                }
+            }
+        }
+
+        // 3b. Offset pipe inside sleeve nicking inner wall by 0.5 mm (r_in + off = 0.0302 + 0.0499 = 0.0801 > 0.0796,
+        //     still strictly inside sleeve outer radius 0.0841) -> must NOT inflate to 60 mm (0 clashes at 5 mm tol).
+        p_in.matrix.offset = .{ 0, 0.0499, 0 };
+        var c5 = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005 } };
+        try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ p_sl, p_in }, .meshes = &.{ sleeve, inner_pipe }, .excluded = .{} }, &c5)).rows.len);
+    }
+
+    // 4. Open U-channel and C-channel crossing a hollow pipe must NOT manufacture a cavity on the channel.
+    {
+        const u_outline = [_][2]f64{
+            .{ -0.25, -0.125 }, .{ -0.249, -0.125 }, .{ -0.249, 0.124 }, .{ 0.249, 0.124 },
+            .{ 0.249, -0.125 }, .{ 0.25, -0.125 },   .{ 0.25, 0.125 },   .{ -0.25, 0.125 },
+        };
+        const u_caps = [_][4]u32{ .{ 0, 1, 2, 7 }, .{ 2, 3, 6, 7 }, .{ 4, 5, 6, 3 } };
+        const u_chan = try buildExtrudedRectsMesh(a, &u_outline, &u_caps, 2.0, id_m);
+        const pipe_m = try buildHollowCircleMesh(a, 32, 0.0572, 0.001, 1.0, id_m);
+        var p_u = product(1, 0);
+        p_u.origin = @splat(0);
+        p_u.geometry = 0;
+        var p_p = product(2, 0);
+        p_p.origin = @splat(0);
+        p_p.geometry = 1;
+        p_p.matrix = across_m;
+        // Shift pipe to cross only the top 1 mm web of the U-channel (not enclosed by a closed hollow cavity)
+        p_p.matrix.offset = .{ 0, 0.125, 0 };
+        var c5 = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005 } };
+        try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ p_u, p_p }, .meshes = &.{ u_chan, pipe_m }, .excluded = .{} }, &c5)).rows.len);
+    }
+
+    // 5. Rectangular hollow ducts: rect-vs-rect crossing, rect-vs-rect parallel 19 mm overlap,
+    //    and circular pipe crossing rectangular hollow duct, plus retriangulated wall invariance.
+    {
+        const rect_a = try buildBoxOrDuctMesh(a, 0.20, 0.10, 1.5, 0.001, id_m);
+        const rect_b = try buildBoxOrDuctMesh(a, 0.08, 0.06, 1.5, 0.001, id_m);
+        var p0 = product(1, 0);
+        p0.origin = @splat(0);
+        p0.geometry = 0;
+        var p1 = product(2, 0);
+        p1.origin = @splat(0);
+        p1.geometry = 1;
+        p1.matrix = across_m;
+        var c5 = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005 } };
+        const r_cross = try engine.run(a, std.testing.allocator, .{ .products = &.{ p0, p1 }, .meshes = &.{ rect_a, rect_b }, .excluded = .{} }, &c5);
+        try std.testing.expectEqual(@as(usize, 1), r_cross.rows.len);
+        // rect_b has 0.16 x 0.12 outer dimensions -> depth ~0.12 m
+        try std.testing.expectApproxEqAbs(@as(f64, 0.12), r_cross.rows[0].penetration_depth_m, 2e-3);
+
+        // Parallel rectangular ducts overlapping by 19 mm in Y (0.10 + 0.06 - 0.141 = 0.019 m)
+        p1.matrix = id_m;
+        p1.matrix.offset = .{ 0, 0.141, 0 };
+        var c_par = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005 } };
+        const r_par = try engine.run(a, std.testing.allocator, .{ .products = &.{ p0, p1 }, .meshes = &.{ rect_a, rect_b }, .excluded = .{} }, &c_par);
+        try std.testing.expectEqual(@as(usize, 1), r_par.rows.len);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.019), r_par.rows[0].penetration_depth_m, 1e-3);
+
+        // Retriangulated / subdivided pipe wall (splitting wall triangles) gives identical depth
+        const base_pipe = try buildHollowCircleMesh(a, 32, 0.0572, 0.0036, 1.0, id_m);
+        var verts: std.ArrayList(f32) = .empty;
+        try verts.appendSlice(a, base_pipe.vertices);
+        var idxs: std.ArrayList(u32) = .empty;
+        var ti: usize = 0;
+        while (ti < base_pipe.indices.len) : (ti += 3) {
+            const t0 = base_pipe.indices[ti + 0];
+            const t1 = base_pipe.indices[ti + 1];
+            const t2 = base_pipe.indices[ti + 2];
+            if (ti < 12) {
+                const v_new: u32 = @intCast(verts.items.len / 3);
+                const cx = (base_pipe.vertices[t0 * 3 + 0] + base_pipe.vertices[t1 * 3 + 0] + base_pipe.vertices[t2 * 3 + 0]) / 3.0;
+                const cy = (base_pipe.vertices[t0 * 3 + 1] + base_pipe.vertices[t1 * 3 + 1] + base_pipe.vertices[t2 * 3 + 1]) / 3.0;
+                const cz = (base_pipe.vertices[t0 * 3 + 2] + base_pipe.vertices[t1 * 3 + 2] + base_pipe.vertices[t2 * 3 + 2]) / 3.0;
+                try verts.appendSlice(a, &.{ cx, cy, cz });
+                try idxs.appendSlice(a, &.{ t0, t1, v_new, t1, t2, v_new, t2, t0, v_new });
+            } else {
+                try idxs.appendSlice(a, &.{ t0, t1, t2 });
+            }
+        }
+        const sub_pipe = t.Mesh{ .vertices = verts.items, .indices = idxs.items, .stride = 3, .bounds = base_pipe.bounds };
+        var ps0 = product(1, 0);
+        ps0.origin = @splat(0);
+        ps0.geometry = 0;
+        var ps1 = product(2, 0);
+        ps1.origin = @splat(0);
+        ps1.geometry = 1;
+        ps1.matrix = across_m;
+        var c_sub = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005 } };
+        const r_sub = try engine.run(a, std.testing.allocator, .{ .products = &.{ ps0, ps1 }, .meshes = &.{ sub_pipe, base_pipe }, .excluded = .{} }, &c_sub);
+        try std.testing.expectEqual(@as(usize, 1), r_sub.rows.len);
+        try std.testing.expect(r_sub.rows[0].penetration_depth_m >= 0.111 and r_sub.rows[0].penetration_depth_m <= 0.115);
+    }
+}

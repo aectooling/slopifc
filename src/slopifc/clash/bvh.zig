@@ -28,9 +28,15 @@ comptime {
 pub const Tree = struct {
     nodes: []Node,
     ids: []u32,
-    // Storage belongs to the run arena. Children are adjacent.
+    cap: usize = 0,
+    pub fn deinit(self: Tree, a: std.mem.Allocator) void {
+        if (self.cap != 0) a.free(self.nodes.ptr[0..self.cap]) else if (self.nodes.len != 0) a.free(self.nodes);
+        if (self.ids.len != 0) a.free(self.ids);
+    }
+    // Children are adjacent. `cap` tracks the exact allocated `nodes` capacity
+    // so callers building in a general-purpose scratch allocator can free cleanly.
     pub fn build(a: std.mem.Allocator, boxes: []const Box, control: *t.Control) !Tree {
-        if (boxes.len == 0) return .{ .nodes = &.{}, .ids = &.{} };
+        if (boxes.len == 0) return .{ .nodes = &.{}, .ids = &.{}, .cap = 0 };
         const nodes = try a.alloc(Node, boxes.len * 2);
         errdefer a.free(nodes);
         const ids = try a.alloc(u32, boxes.len);
@@ -104,6 +110,6 @@ pub const Tree = struct {
             used += 2;
             sp += 2;
         }
-        return .{ .nodes = nodes[0..used], .ids = ids };
+        return .{ .nodes = nodes[0..used], .ids = ids, .cap = nodes.len };
     }
 };
