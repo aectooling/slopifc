@@ -1618,47 +1618,56 @@ test "detectRoomBoundary matches Graph.parent on malformed candidate containment
             );
             defer t.allocator.free(extra_line);
 
-            // Order A: extra malformed row AFTER the valid containment row.
-            {
-                const patched = try std.mem.concat(t.allocator, u8, &.{ saved.bytes[0..end_pos], extra_line, saved.bytes[end_pos..] });
-                defer t.allocator.free(patched);
-                var reopened = try records.RecordStore.initEditable(t.allocator, try t.allocator.dupe(u8, patched), lookup, null);
-                defer reopened.deinit();
-                var o2 = edit.EditOverlay.init(t.allocator, @intCast(reopened.count()));
-                defer o2.deinit();
-                const g2: ctx.Graph = .{ .o = &o2, .base = .{ .store = &reopened, .schema = .ifc4 }, .a = arena.allocator() };
-                try t.expectError(tc.after_err, g2.parent(target_id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5));
-                try t.expectError(tc.after_err, room.detectRoomBoundary(&g2, .{
-                    .storey_id = boot.storey,
-                    .point = .{ 2.0, 2.5 },
-                    .include_curtain_walls = use_curtain_wall,
-                }));
-            }
-
-            // Order B: extra malformed row BEFORE the valid containment row.
-            {
-                const patched = try std.mem.concat(t.allocator, u8, &.{ saved.bytes[0..data_pos], extra_line, saved.bytes[data_pos..] });
-                defer t.allocator.free(patched);
-                var reopened = try records.RecordStore.initEditable(t.allocator, try t.allocator.dupe(u8, patched), lookup, null);
-                defer reopened.deinit();
-                var o2 = edit.EditOverlay.init(t.allocator, @intCast(reopened.count()));
-                defer o2.deinit();
-                const g2: ctx.Graph = .{ .o = &o2, .base = .{ .store = &reopened, .schema = .ifc4 }, .a = arena.allocator() };
-                if (tc.before_err) |expected_err| {
-                    try t.expectError(expected_err, g2.parent(target_id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5));
-                    try t.expectError(expected_err, room.detectRoomBoundary(&g2, .{
+            // Test both unindexed (file order) and prepared overlay reference index (ascending ID order).
+            for ([_]bool{ false, true }) |prepare_index| {
+                // Order A: extra malformed row #9500 AFTER the valid containment row in file order.
+                {
+                    const patched = try std.mem.concat(t.allocator, u8, &.{ saved.bytes[0..end_pos], extra_line, saved.bytes[end_pos..] });
+                    defer t.allocator.free(patched);
+                    var reopened = try records.RecordStore.initEditable(t.allocator, try t.allocator.dupe(u8, patched), lookup, null);
+                    defer reopened.deinit();
+                    const base2: edit.Base = .{ .store = &reopened, .schema = .ifc4 };
+                    var o2 = edit.EditOverlay.init(t.allocator, @intCast(reopened.count()));
+                    defer o2.deinit();
+                    if (prepare_index) try o2.prepareReferenceIndex(base2, std.math.maxInt(u64));
+                    const g2: ctx.Graph = .{ .o = &o2, .base = base2, .a = arena.allocator() };
+                    try t.expectError(tc.after_err, g2.parent(target_id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5));
+                    try t.expectError(tc.after_err, room.detectRoomBoundary(&g2, .{
                         .storey_id = boot.storey,
                         .point = .{ 2.0, 2.5 },
                         .include_curtain_walls = use_curtain_wall,
                     }));
-                } else {
-                    try t.expectEqual(boot.storey, try g2.parent(target_id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5));
-                    const ok = try room.detectRoomBoundary(&g2, .{
-                        .storey_id = boot.storey,
-                        .point = .{ 2.0, 2.5 },
-                        .include_curtain_walls = use_curtain_wall,
-                    });
-                    try t.expectEqual(@as(usize, 4), ok.wall_ids.len);
+                }
+
+                // Order B: extra malformed row #9500 BEFORE the valid lower-ID containment row in file order.
+                // When prepared_index is active, Graph.parent walks ascending ID order so valid < #9500 comes first.
+                {
+                    const patched = try std.mem.concat(t.allocator, u8, &.{ saved.bytes[0..data_pos], extra_line, saved.bytes[data_pos..] });
+                    defer t.allocator.free(patched);
+                    var reopened = try records.RecordStore.initEditable(t.allocator, try t.allocator.dupe(u8, patched), lookup, null);
+                    defer reopened.deinit();
+                    const base2: edit.Base = .{ .store = &reopened, .schema = .ifc4 };
+                    var o2 = edit.EditOverlay.init(t.allocator, @intCast(reopened.count()));
+                    defer o2.deinit();
+                    if (prepare_index) try o2.prepareReferenceIndex(base2, std.math.maxInt(u64));
+                    const g2: ctx.Graph = .{ .o = &o2, .base = base2, .a = arena.allocator() };
+                    const expected_before: ?anyerror = if (prepare_index) tc.after_err else tc.before_err;
+                    if (expected_before) |expected_err| {
+                        try t.expectError(expected_err, g2.parent(target_id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5));
+                        try t.expectError(expected_err, room.detectRoomBoundary(&g2, .{
+                            .storey_id = boot.storey,
+                            .point = .{ 2.0, 2.5 },
+                            .include_curtain_walls = use_curtain_wall,
+                        }));
+                    } else {
+                        try t.expectEqual(boot.storey, try g2.parent(target_id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5));
+                        const ok = try room.detectRoomBoundary(&g2, .{
+                            .storey_id = boot.storey,
+                            .point = .{ 2.0, 2.5 },
+                            .include_curtain_walls = use_curtain_wall,
+                        });
+                        try t.expectEqual(@as(usize, 4), ok.wall_ids.len);
+                    }
                 }
             }
         }
