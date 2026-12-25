@@ -778,7 +778,7 @@ fn tessellateCompatibleHostVoidsMeasured(
     }
     try holes.appendSlice(alloc, existing_holes);
     for (openings.items, missed) |opening, *miss| {
-        if (isReferenceOnlyOpening(file, opening)) {
+        if (isNonCuttingOpening(file, opening)) {
             miss.* = false;
             continue;
         }
@@ -3404,7 +3404,7 @@ fn localSweep(mesh_alloc: std.mem.Allocator, scratch: std.mem.Allocator, file: *
         var related: std.ArrayListUnmanaged(EntityInstance) = .empty;
         _ = try void_graph_mod.openingsForHostIndexed(a, openings, h.id, &related);
         for (related.items) |opening| {
-            if (isReferenceOnlyOpening(file, opening)) continue;
+            if (isNonCuttingOpening(file, opening)) continue;
             const world = (try mapping_mod.mapOpeningExtrude(file, a, opening, &observed, quality)) orelse return null;
             if (observed.incomplete()) return null;
             const ex = try transformExtrude(a, world, placement.invertOrthonormal());
@@ -4324,7 +4324,7 @@ pub const PolyContext = struct {
     pub const MeshType = Mesh;
     pub const tapered = @import("tapered_extrude.zig");
     pub const swept_disk = @import("swept_disk.zig");
-    pub const is_reference_opening = isReferenceOnlyOpening;
+    pub const is_non_cutting_opening = isNonCuttingOpening;
     pub const source_point = sourcePoint;
     pub const limit = @import("../limited_allocator.zig");
 };
@@ -4795,12 +4795,22 @@ fn hasInvalidMappedTransform(file: *const IfcFile, alloc: std.mem.Allocator, pro
     return (try mappedTransformIssues(file, alloc, product, analytical)).bits != 0;
 }
 
-/// Per IFC4/4X3 IfcOpeningElement, a Reference shape representation documents
-/// an opening already cut into the voided host's Body and is not subtracted.
-/// Only skip when the opening has a Reference representation and no Body.
-fn isReferenceOnlyOpening(file: *const IfcFile, opening: EntityInstance) bool {
-    const pds = file.refAt(opening, 6) orelse return false;
+/// Openings that carry no cutting geometry:
+/// - `Representation` omitted (`$`), e.g. quantity-only `IfcOpeningElement` or
+///   `IfcEarthworksCut`,
+/// - an `IfcProductDefinitionShape` whose `Representations` list is empty `()`,
+/// - per IFC4/4X3, a `Reference` shape representation with no `Body` (which
+///   documents an opening already cut into the voided host's `Body`).
+/// Dangling references, wrong entity types, and malformed attributes return
+/// `false` so callers still record `opening_fallback`.
+fn isNonCuttingOpening(file: *const IfcFile, opening: EntityInstance) bool {
+    const rep_value = opening.valueAt(6) orelse return false;
+    if (rep_value == .omitted) return true;
+    const pds_id = rep_value.asRef() orelse return false;
+    const pds = file.byId(pds_id) orelse return false;
+    if (!pds.isType("IFCPRODUCTDEFINITIONSHAPE")) return false;
     const reps = pds.listAt(2) orelse return false;
+    if (reps.len == 0) return true;
     var has_body = false;
     var has_reference = false;
     for (reps) |arg| {
@@ -4838,7 +4848,7 @@ fn validatedOpeningIndex(
     {
         const direct = direct_count;
         for (openings.items, 0..) |opening, i| {
-            if (isReferenceOnlyOpening(file, opening)) {
+            if (isNonCuttingOpening(file, opening)) {
                 if (i < direct) direct_count -= 1;
                 continue;
             }

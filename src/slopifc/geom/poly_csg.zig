@@ -1247,7 +1247,7 @@ const Cutting = struct {
         var probe = std.heap.ArenaAllocator.init(self.budget.scratch);
         defer probe.deinit();
         for (openings.items, 0..) |opening, i| {
-            if (geom.is_reference_opening(self.file, opening)) {
+            if (geom.is_non_cutting_opening(self.file, opening)) {
                 if (i < met.len) met[i] = true;
                 continue;
             }
@@ -1610,7 +1610,7 @@ const Cutting = struct {
         var probe = std.heap.ArenaAllocator.init(self.budget.scratch);
         defer probe.deinit();
         for (openings.items, 0..) |opening, i| {
-            if (geom.is_reference_opening(file, opening)) {
+            if (geom.is_non_cutting_opening(file, opening)) {
                 if (i < met.len) met[i] = true;
                 continue;
             }

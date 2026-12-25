@@ -2,8 +2,8 @@
 //!
 //! Complete IFC models name their units through `IfcProject.UnitsInContext`.
 //! Small focused fixtures sometimes omit the project, so a lone declared
-//! assignment remains a documented fallback. Once a project names an
-//! assignment, unrelated declarations are never consulted.
+//! assignment remains a documented fallback. Once a project is present,
+//! unrelated declarations are never consulted.
 
 const std = @import("std");
 const parser = @import("parser/parser.zig");
@@ -162,25 +162,21 @@ fn boundedNumericMeasure(value: ArgumentValue, depth: usize) ?f64 {
 
 /// Resolve the file's effective length unit without allocating.
 pub fn resolveLength(file: *const IfcFile) LengthUnit {
-    var saw_project_assignment = false;
+    var saw_project = false;
     var projects = file.byType("IFCPROJECT");
     while (projects.next()) |project| {
+        saw_project = true;
         // UnitsInContext is attribute 8 in all bundled IFC schemas.
-        if (project.args.len <= 8) continue;
-        const assignment_id = switch (project.args[8].value) {
-            .ref_ => |id| id,
-            else => continue,
-        };
-        saw_project_assignment = true;
-        const assignment = file.byId(assignment_id) orelse continue;
-        return resolveAssignment(file, assignment) orelse continue;
+        const value = project.valueAt(8) orelse continue;
+        if (value == .omitted) continue;
+        const assignment_id = value.asRef() orelse return .{};
+        const assignment = file.byId(assignment_id) orelse return .{};
+        return resolveAssignment(file, assignment) orelse .{};
     }
-    if (saw_project_assignment) return .{};
+    if (saw_project) return .{};
 
     var assignments = file.byType("IFCUNITASSIGNMENT");
-    while (assignments.next()) |assignment| {
-        return resolveAssignment(file, assignment) orelse continue;
-    }
+    if (assignments.next()) |assignment| return resolveAssignment(file, assignment) orelse .{};
     return .{};
 }
 
@@ -398,5 +394,83 @@ test "plane angles use assigned SI prefixes and nested conversion scales in each
             try std.testing.expect(unit == .scale_to_radians);
             try std.testing.expectApproxEqAbs(case[1], unit.factor().?, 1e-15);
         }
+    }
+}
+
+test "project with omitted UnitsInContext ignores unused and library assignments (#162)" {
+    const units_mm =
+        "#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);\n" ++
+        "#2=IFCUNITASSIGNMENT((#1));\n";
+    const library_m =
+        "#21=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n" ++
+        "#22=IFCUNITASSIGNMENT((#21));\n" ++
+        "#23=IFCPROJECTLIBRARY('lib',$,'Library',$,$,$,$,$,#22);\n";
+    const library_mm =
+        "#21=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);\n" ++
+        "#22=IFCUNITASSIGNMENT((#21));\n" ++
+        "#23=IFCPROJECTLIBRARY('lib',$,'Library',$,$,$,$,$,#22);\n";
+
+    // Project assigns millimetres: library before or after must not override.
+    inline for (.{
+        units_mm ++ "#3=IFCPROJECT('p',$,$,$,$,$,$,$,#2);",
+        units_mm ++ "#3=IFCPROJECT('p',$,$,$,$,$,$,$,#2);\n" ++ library_m,
+        library_m ++ units_mm ++ "#3=IFCPROJECT('p',$,$,$,$,$,$,$,#2);",
+    }) |body| {
+        var file = try parseFixture(body);
+        defer file.deinit();
+        try std.testing.expectEqual(@as(f64, 0.001), resolveLength(&file).scale_to_metres);
+        try std.testing.expectEqual(@as(?f64, 0.001), resolveLengthStrict(&file));
+    }
+
+    // Project omits UnitsInContext ($): unused or library units must not win,
+    // and resolveLength / resolveLengthStrict must agree on metres.
+    inline for (.{
+        units_mm ++ "#3=IFCPROJECT('p',$,$,$,$,$,$,$,$);",
+        "#3=IFCPROJECT('p',$,$,$,$,$,$,$,$);",
+        library_mm ++ "#3=IFCPROJECT('p',$,$,$,$,$,$,$,$);",
+        "#3=IFCPROJECT('p',$,$,$,$,$,$,$,$);\n" ++ library_mm,
+        // Truncated project with fewer than 9 attributes also prevents fallback.
+        units_mm ++ "#3=IFCPROJECT('p');",
+    }) |body| {
+        var file = try parseFixture(body);
+        defer file.deinit();
+        try std.testing.expectEqual(@as(f64, 1.0), resolveLength(&file).scale_to_metres);
+        try std.testing.expectEqual(@as(?f64, 1.0), resolveLengthStrict(&file));
+    }
+
+    // Project with invalid, dangling, or conflicting UnitsInContext must not
+    // silently pick up an unrelated assignment, and strict must still reject it.
+    inline for (.{
+        units_mm ++ "#3=IFCPROJECT('p',$,$,$,$,$,$,$,#999);",
+        units_mm ++ "#3=IFCPROJECT('p',$,$,$,$,$,$,$,'bad');",
+        units_mm ++ "#10=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n#11=IFCUNITASSIGNMENT((#1,#10));\n#3=IFCPROJECT('p',$,$,$,$,$,$,$,#11);",
+    }) |body| {
+        var file = try parseFixture(body);
+        defer file.deinit();
+        try std.testing.expectEqual(@as(?f64, null), resolveLengthStrict(&file));
+    }
+    {
+        var file = try parseFixture(units_mm ++ "#3=IFCPROJECT('p',$,$,$,$,$,$,$,#999);");
+        defer file.deinit();
+        try std.testing.expectEqual(@as(f64, 1.0), resolveLength(&file).scale_to_metres);
+    }
+
+    // Project-less fixtures keep the lone-assignment fallback and stay consistent
+    // when multiple assignments exist.
+    {
+        var file = try parseFixture(units_mm);
+        defer file.deinit();
+        try std.testing.expectEqual(@as(f64, 0.001), resolveLength(&file).scale_to_metres);
+        try std.testing.expectEqual(@as(?f64, 0.001), resolveLengthStrict(&file));
+    }
+    {
+        var file = try parseFixture(
+            "#10=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);\n" ++
+                "#11=IFCUNITASSIGNMENT((#10));\n" ++
+                units_mm,
+        );
+        defer file.deinit();
+        try std.testing.expectEqual(@as(f64, 1.0), resolveLength(&file).scale_to_metres);
+        try std.testing.expectEqual(@as(?f64, 1.0), resolveLengthStrict(&file));
     }
 }
