@@ -65,13 +65,26 @@ class Ref:
     def __post_init__(self):
         if isinstance(self.express_id, bool) or not isinstance(self.express_id, Integral) or not 0 < self.express_id < 2**64:
             raise ValueError("Ref express_id must be a positive unsigned 64-bit integer")
+        if type(self.express_id) is not int:
+            object.__setattr__(self, "express_id", int(self.express_id))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Enumeration:
     """An enumeration literal without dots, such as ``Enumeration("ELEMENT")``."""
 
     value: str
+
+    def __eq__(self, other) -> bool:
+        if not isinstance(other, Enumeration):
+            return NotImplemented
+        left = self.value.upper() if isinstance(self.value, str) else self.value
+        right = other.value.upper() if isinstance(other.value, str) else other.value
+        return left == right
+
+    def __hash__(self) -> int:
+        value = self.value.upper() if isinstance(self.value, str) else self.value
+        return hash(("Enumeration", value))
 
 
 @dataclass(frozen=True)
@@ -93,7 +106,9 @@ class Logical:
         self.value = value
 
     def __eq__(self, other):
-        return isinstance(other, Logical) and other.value == self.value
+        if not isinstance(other, Logical):
+            return NotImplemented
+        return other.value == self.value
 
     def __hash__(self):
         return hash(("Logical", self.value))

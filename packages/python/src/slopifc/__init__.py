@@ -9,12 +9,14 @@ import ctypes
 import builtins
 import functools
 import json
+import math
 import os
 import platform
 import stat
+import struct
 from array import array
 from dataclasses import dataclass
-from numbers import Integral
+from numbers import Integral, Real
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Iterator, List, Mapping, Optional, Union
 
@@ -299,12 +301,197 @@ _BINARY = 9
 _LOGICAL = {"T": True, "F": False, "U": "UNKNOWN"}
 
 
-@dataclass(frozen=True)
+_TYPED_TAG_BOOL = 0
+_TYPED_TAG_NUM = 1
+_TYPED_TAG_SEQ = 2
+_TYPED_TAG_OTHER = 3
+_TYPED_TAG_NAN = 4
+_PACK_F32 = struct.Struct("<f").pack
+_UNPACK_F32 = struct.Struct("<f").unpack
+_UNPACK_U32 = struct.Struct("<I").unpack
+
+
+def _f32_roundtrip_float(value):
+    """Canonical Python float produced by STEP f32 serialization of ``value``.
+
+    Mirrors ``real.encode(f32, ...)`` (Ryu shortest decimal with the single
+    binary64 double-rounding exception ``0x15ae43fd``) without raising on
+    out-of-range values during ``__eq__`` / ``__hash__``.
+    """
+    try:
+        num = float(value)
+    except OverflowError:
+        return int(value) if isinstance(value, Integral) and not isinstance(value, bool) else value
+    except (TypeError, ValueError):
+        return value
+    if not math.isfinite(num) or num == 0.0:
+        return num
+    try:
+        raw = _PACK_F32(num)
+    except OverflowError:
+        return num
+    bits = _UNPACK_U32(raw)[0]
+    mag = bits & 0x7FFF_FFFF
+    if mag == 0:
+        return -0.0 if (bits >> 31) else 0.0
+    f32 = _UNPACK_F32(raw)[0]
+    abs_f32 = abs(f32)
+    if 1.0 <= abs_f32 < 1_000_000.0 and f32.is_integer():
+        return f32
+    if mag == 0x15AE43FD:
+        for digits in range(1, 10):
+            candidate = float(f"{f32:.{digits}g}")
+            try:
+                if _PACK_F32(candidate) == raw:
+                    return candidate
+            except OverflowError:
+                continue
+        return f32
+    neg = (bits >> 31) != 0
+    ieee_exp = (bits >> 23) & 0xFF
+    ieee_mant = bits & 0x7F_FFFF
+    if ieee_exp == 0:
+        e2 = 1 - 127 - 23 - 2
+        m2 = ieee_mant
+    else:
+        e2 = ieee_exp - 127 - 23 - 2
+        m2 = (1 << 23) | ieee_mant
+    accept_bounds = (m2 & 1) == 0
+    mv = 4 * m2
+    mm_shift = 1 if (ieee_mant != 0 or ieee_exp == 0) else 0
+    if e2 >= 0:
+        vr = mv << e2
+        vp = (mv + 2) << e2
+        vm = (mv - 1 - mm_shift) << e2
+        e10 = 0
+    else:
+        p5 = 5 ** (-e2)
+        vr = mv * p5
+        vp = (mv + 2) * p5
+        vm = (mv - 1 - mm_shift) * p5
+        e10 = e2
+    if not accept_bounds:
+        vp -= 1
+    vm_tz = accept_bounds
+    vr_tz = True
+    last_digit = 0
+    while True:
+        vp10 = vp // 10
+        vm10 = vm // 10
+        if vp10 <= vm10:
+            break
+        vm_tz = vm_tz and (vm % 10 == 0)
+        vr_tz = vr_tz and (last_digit == 0)
+        vr, last_digit = divmod(vr, 10)
+        vp = vp10
+        vm = vm10
+        e10 += 1
+    if vm_tz:
+        while vm % 10 == 0:
+            vr_tz = vr_tz and (last_digit == 0)
+            vr, last_digit = divmod(vr, 10)
+            vp //= 10
+            vm //= 10
+            e10 += 1
+    if vr_tz and last_digit == 5 and (vr & 1) == 0:
+        last_digit = 4
+    mant = vr + (1 if ((vr == vm and (not accept_bounds or not vm_tz)) or last_digit >= 5) else 0)
+    while mant and mant % 10 == 0:
+        mant //= 10
+        e10 += 1
+    return float(f"{'-' if neg else ''}{mant}e{e10}")
+
+
+def _num_key(num, *, for_hash: bool):
+    if isinstance(num, float) and math.isnan(num):
+        return (_TYPED_TAG_NAN,) if for_hash else (_TYPED_TAG_NUM, float("nan"))
+    return (_TYPED_TAG_NUM, num)
+
+
+def _typed_value_key(value, *, for_hash: bool, is_logical: bool):
+    """Canonical comparison/hash key for an item inside ``TypedValue.values``.
+
+    Canonicalizes non-bool numeric scalars (including NumPy scalars) to plain
+    Python ``int`` / ``float``, quantizes ``Real32`` and ``numpy.float32`` to
+    their STEP f32 round-trip float, stabilizes ``NaN`` hashing, separates
+    booleans from numbers, aligns ``Logical`` with read-back values on
+    ``IfcLogical``, and compares ``list`` and ``tuple`` aggregates structurally
+    while keeping lists unhashable.
+    """
+    t = type(value)
+    if t is bool:
+        return (_TYPED_TAG_BOOL, value)
+    if t is int:
+        return (_TYPED_TAG_NUM, value)
+    if t is float:
+        return _num_key(value, for_hash=for_hash)
+    if t is str or value is None:
+        return (_TYPED_TAG_OTHER, value)
+    if t is tuple:
+        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=for_hash, is_logical=False) for item in value))
+    if t is list:
+        if for_hash:
+            raise TypeError("unhashable type: 'list'")
+        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=False, is_logical=False) for item in value))
+    if is_logical and isinstance(value, Logical):
+        if value.value == "unknown":
+            return (_TYPED_TAG_OTHER, "UNKNOWN")
+        return (_TYPED_TAG_BOOL, value.value)
+    if isinstance(value, Real32):
+        return _num_key(_f32_roundtrip_float(value.value), for_hash=for_hash)
+    if _NUMPY is not None:
+        if isinstance(value, _NUMPY.bool_):
+            return (_TYPED_TAG_BOOL, bool(value))
+        if isinstance(value, _NUMPY.float32):
+            return _num_key(_f32_roundtrip_float(value), for_hash=for_hash)
+    if isinstance(value, bool):
+        return (_TYPED_TAG_BOOL, bool(value))
+    if isinstance(value, Integral):
+        return (_TYPED_TAG_NUM, int(value))
+    if isinstance(value, Real):
+        try:
+            num = float(value)
+        except OverflowError:
+            num = value
+        return _num_key(num, for_hash=for_hash)
+    if isinstance(value, tuple):
+        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=for_hash, is_logical=False) for item in value))
+    if isinstance(value, list):
+        if for_hash:
+            raise TypeError("unhashable type: 'list'")
+        return (_TYPED_TAG_SEQ, tuple(_typed_value_key(item, for_hash=False, is_logical=False) for item in value))
+    return (_TYPED_TAG_OTHER, value)
+
+
+@dataclass(frozen=True, eq=False)
 class TypedValue:
     """An EXPRESS typed wrapper such as ``IFCLENGTHMEASURE(2.5)``."""
 
     type_name: str
     values: tuple
+
+    def __post_init__(self):
+        if not isinstance(self.values, tuple):
+            object.__setattr__(self, "values", (self.values,))
+
+    def __eq__(self, other) -> bool:
+        if not isinstance(other, TypedValue):
+            return NotImplemented
+        left = self.type_name.upper() if isinstance(self.type_name, str) else self.type_name
+        right = other.type_name.upper() if isinstance(other.type_name, str) else other.type_name
+        if left != right or len(self.values) != len(other.values):
+            return False
+        is_logical = left == "IFCLOGICAL"
+        return (
+            tuple(_typed_value_key(item, for_hash=False, is_logical=is_logical) for item in self.values)
+            == tuple(_typed_value_key(item, for_hash=False, is_logical=is_logical) for item in other.values)
+        )
+
+    def __hash__(self) -> int:
+        name = self.type_name.upper() if isinstance(self.type_name, str) else self.type_name
+        is_logical = name == "IFCLOGICAL"
+        key = tuple(_typed_value_key(item, for_hash=True, is_logical=is_logical) for item in self.values)
+        return hash(("TypedValue", name, key))
 
 
 @dataclass(frozen=True)
