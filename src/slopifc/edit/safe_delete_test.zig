@@ -963,3 +963,157 @@ test "byog.replaceProductGeometry preserves externally referenced IfcStyledItem 
     try t.expectEqual(@as(usize, 2), countLiveType(&o, base, "IFCTRIANGULATEDFACESET"));
     try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCSTYLEDITEM"));
 }
+
+test "byog.replaceProductGeometry unindexed in-memory bulk batch reclaims unshared and preserves shared (#168)" {
+    const authoring = @import("authoring.zig");
+    const byog = @import("byog.zig");
+    const ctx = @import("authoring_context.zig");
+    const meshes = @import("meshes.zig");
+
+    var store = try authoring.emptyStore(a, .ifc2x3);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc2x3 };
+    var o = edit.EditOverlay.init(a, 0);
+    defer o.deinit();
+
+    var rand_boot: [256]u8 = @splat(0);
+    for (0..16) |k| std.mem.writeInt(u64, rand_boot[k * 16 + 8 ..][0..8], 500 + k, .big);
+    try o.begin();
+    const boot = try authoring.bootstrap(&o, base, .{
+        .project_name = "P",
+        .spatial = .{ .site = "S", .building = "B", .storey = "G" },
+        .owner = .{ .person = "T", .organization = "O", .application = "A", .application_identifier = "id", .application_version = "1", .timestamp = 0 },
+    }, rand_boot[0..authoring.requiredRandomBytes(true)]);
+    _ = try o.commit(base);
+
+    const idx = [_]u32{ 0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3 };
+    const pos1 = [_]f64{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    const pos2 = [_]f64{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2 };
+    const pos3 = [_]f64{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 3 };
+    const mkAsset = struct {
+        fn make(pos: []const f64) byog.Asset {
+            return .{
+                .mesh = .{ .positions = .{ .f64 = pos }, .indices = &idx, .offsets = &.{ 0, 0 }, .closed = &.{1} },
+                .materials = &.{0},
+                .rgba = &.{.{ 0.6, 0.5, 0.4, 1.0 }},
+                .flags = &.{1},
+                .names = &.{},
+                .name_offsets = &.{ 0, 0 },
+                .parts = &.{0},
+                .groups = &.{ 0, 1 },
+                .nodes = &.{},
+                .frames = .{ .positions = &.{} },
+                .scales = &.{},
+                .mirrored = &.{},
+            };
+        }
+    }.make;
+
+    // 1. Single product owning an in-memory bulk mesh batch (IFC2X3 IfcFacetedBrep).
+    var mesh_ids: [1]u64 = undefined;
+    var mesh_metrics: meshes.Metrics = .{};
+    try o.begin();
+    try meshes.stage(&o, base, .{
+        .positions = .{ .f64 = &pos1 },
+        .indices = &idx,
+        .offsets = &.{ 0, 0 },
+        .closed = &.{1},
+    }, &mesh_ids, &mesh_metrics, null);
+    _ = try o.commit(base);
+
+    var prod_rand: [64]u8 = @splat(0);
+    for (0..4) |k| std.mem.writeInt(u64, prod_rand[k * 16 + 8 ..][0..8], 600 + k, .big);
+    var prod_ids: [1]u64 = undefined;
+    var prod_metrics: authoring.BulkMetrics = .{};
+    try o.begin();
+    try authoring.addProducts(&o, base, .{
+        .kinds = &.{.building_element_proxy},
+        .placements = .{ .positions = &.{.{ 0, 0, 0 }} },
+        .containers = &.{boot.storey},
+        .body_context = boot.body_context,
+        .owner_history = boot.owner_history,
+        .items = &.{mesh_ids[0]},
+        .item_offsets = &.{ 0, 1 },
+        .names = "Chair",
+        .name_offsets = &.{ 0, 5 },
+        .random_bytes = prod_rand[0..32],
+    }, &prod_ids, &prod_metrics, null);
+    _ = try o.commit(base);
+
+    // Release reference index so reclamation uses DeleteCacheBatch over live bulk batches.
+    o.releaseReferenceIndex();
+    try t.expect(o.reference_index == null);
+    try t.expectEqual(@as(usize, 2), o.bulk_batches.items.len);
+
+    {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        try o.begin();
+        o.composeBuilders();
+        var out_id: [1]u64 = undefined;
+        var out_map: [1]u64 = undefined;
+        const payload = ctx.list(&.{ ctx.ref(prod_ids[0]), .omitted, .omitted });
+        try byog.replaceProductGeometry(&.{ .o = &o, .base = base, .a = scratch.allocator() }, mkAsset(&pos2), payload, 8, &out_id, &out_map);
+        _ = try o.commit(base);
+    }
+    try t.expectEqual(@as(u64, 0), o.delete_fallback_scans);
+    try t.expectError(error.UnknownEntity, props.record(&o, base, mesh_ids[0]));
+    try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCFACETEDBREP"));
+    try t.expectEqual(@as(usize, 4), countLiveType(&o, base, "IFCFACE"));
+
+    // Undo / redo round-trip.
+    _ = try o.undo();
+    _ = try props.record(&o, base, mesh_ids[0]);
+    try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCFACETEDBREP"));
+    try t.expectEqual(@as(usize, 4), countLiveType(&o, base, "IFCFACE"));
+    _ = try o.redo();
+    try t.expectError(error.UnknownEntity, props.record(&o, base, mesh_ids[0]));
+    try t.expectEqual(@as(usize, 1), countLiveType(&o, base, "IFCFACETEDBREP"));
+    try t.expectEqual(@as(usize, 4), countLiveType(&o, base, "IFCFACE"));
+
+    // 2. Shared bulk mesh negative control: two products sharing one bulk brep.
+    var shared_mesh_ids: [1]u64 = undefined;
+    try o.begin();
+    try meshes.stage(&o, base, .{
+        .positions = .{ .f64 = &pos1 },
+        .indices = &idx,
+        .offsets = &.{ 0, 0 },
+        .closed = &.{1},
+    }, &shared_mesh_ids, &mesh_metrics, null);
+    _ = try o.commit(base);
+
+    var shared_rand: [64]u8 = @splat(0);
+    for (0..4) |k| std.mem.writeInt(u64, shared_rand[k * 16 + 8 ..][0..8], 700 + k, .big);
+    var shared_prods: [2]u64 = undefined;
+    try o.begin();
+    try authoring.addProducts(&o, base, .{
+        .kinds = &.{ .building_element_proxy, .building_element_proxy },
+        .placements = .{ .positions = &.{ .{ 0, 0, 0 }, .{ 2, 0, 0 } } },
+        .containers = &.{ boot.storey, boot.storey },
+        .body_context = boot.body_context,
+        .owner_history = boot.owner_history,
+        .items = &.{ shared_mesh_ids[0], shared_mesh_ids[0] },
+        .item_offsets = &.{ 0, 1, 2 },
+        .names = "S1S2",
+        .name_offsets = &.{ 0, 2, 4 },
+        .random_bytes = shared_rand[0..48],
+    }, &shared_prods, &prod_metrics, null);
+    _ = try o.commit(base);
+
+    o.releaseReferenceIndex();
+    {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        try o.begin();
+        o.composeBuilders();
+        var out_id: [1]u64 = undefined;
+        var out_map: [1]u64 = undefined;
+        const payload = ctx.list(&.{ ctx.ref(shared_prods[0]), .omitted, .omitted });
+        try byog.replaceProductGeometry(&.{ .o = &o, .base = base, .a = scratch.allocator() }, mkAsset(&pos3), payload, 8, &out_id, &out_map);
+        _ = try o.commit(base);
+    }
+    // Shared bulk brep is still referenced by shared_prods[1], so it must survive.
+    _ = try props.record(&o, base, shared_mesh_ids[0]);
+    try t.expectEqual(@as(usize, 3), countLiveType(&o, base, "IFCFACETEDBREP"));
+    try t.expectEqual(@as(usize, 12), countLiveType(&o, base, "IFCFACE"));
+}

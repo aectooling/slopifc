@@ -583,15 +583,27 @@ const Owned = struct {
     }
 };
 
-/// One-pass reverse index over dynamic overlay layers (`delete_cache.delta`
-/// and `o.pending.latest`) restricted to a queried target set, so checking
-/// holders for N uncovered base targets via `delete_cache` stays O(N) total
-/// instead of O(N * (|delta| + |pending|)).
+/// One-pass reverse index over dynamic overlay layers (`delete_cache.delta`,
+/// `o.pending.latest`, and hit live bulk batches' intra-batch edges) restricted
+/// to a queried target set, so checking holders for N uncovered targets via
+/// `delete_cache` stays O(N) total instead of O(N * (|delta| + |pending| + |bulk|)).
 const DeleteCacheBatch = struct {
     cache: *delete_index.Cache,
     index: *const delete_index.Index,
     dynamic: Map(u64, std.ArrayList(u32)) = .empty,
     scratch_rows: std.ArrayList(u32) = .empty,
+
+    fn bulkIndexForId(o: *const edit.EditOverlay, id: u64) ?usize {
+        var lo: usize = 0;
+        var hi = o.bulk_batches.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (o.bulk_batches.items[mid].ids.first <= id) lo = mid + 1 else hi = mid;
+        }
+        if (lo == 0) return null;
+        const batch = o.bulk_batches.items[lo - 1];
+        return if (id - batch.ids.first < batch.ids.count) lo - 1 else null;
+    }
 
     fn init(o: *edit.EditOverlay, base: edit.Base, targets: *const IdSet, a: std.mem.Allocator) !?DeleteCacheBatch {
         const cache = if (o.delete_cache) |*c| c else return null;
@@ -625,6 +637,30 @@ const DeleteCacheBatch = struct {
                 }
             }
         }
+        if (o.bulk_batches.items.len != 0) {
+            const hit = try a.alloc(bool, o.bulk_batches.items.len);
+            @memset(hit, false);
+            var target_it = targets.keyIterator();
+            while (target_it.next()) |id_ptr| {
+                if (bulkIndexForId(o, id_ptr.*)) |batch_index| hit[batch_index] = true;
+            }
+            for (o.bulk_batches.items, hit) |batch, is_hit| {
+                if (!is_hit or !batch.live) continue;
+                for (0..batch.ids.count) |offset| {
+                    const row = batch.first_row + @as(u32, @intCast(offset));
+                    const state = o.stagedState(base, row);
+                    if (state != .record or !o.isBulkConstructed(row, state)) continue;
+                    var refs = Scanner.init(o.bytes(base, state.record));
+                    while (refs.next()) |ref_id| {
+                        if (ref_id < batch.ids.first or ref_id - batch.ids.first >= batch.ids.count) continue;
+                        if (!targets.contains(ref_id)) continue;
+                        const list = try self.dynamic.getOrPut(a, ref_id);
+                        if (!list.found_existing) list.value_ptr.* = .empty;
+                        if (list.value_ptr.getLastOrNull() != row) try list.value_ptr.append(a, row);
+                    }
+                }
+            }
+        }
         return self;
     }
 
@@ -648,19 +684,13 @@ const DeleteCacheBatch = struct {
             try self.scratch_rows.appendSlice(scratch_alloc, dyn_rows.items);
         }
         for (o.bulk_batches.items, 0..) |batch, i| {
-            if (!batch.live) continue;
-            if (target >= batch.ids.first and target - batch.ids.first < batch.ids.count) {
-                for (0..batch.ids.count) |offset| {
-                    const row = batch.first_row + @as(u32, @intCast(offset));
-                    const state = o.stagedState(base, row);
-                    if (state == .record and o.isBulkConstructed(row, state) and ref_scan.contains(o.bytes(base, state.record), target))
-                        try self.scratch_rows.append(scratch_alloc, row);
-                }
-            }
+            if (!batch.live or !batch.cross_range_refs) continue;
+            if (target >= batch.ids.first and target - batch.ids.first < batch.ids.count) continue;
             const edges = if (o.reference_index) |*reference|
                 try reference.bulkEdges(o, batch, i)
             else
                 try self.cache.bulkEdges(o, batch, i);
+            if (edges.len == 0 or target < edges[0].target or target > edges[edges.len - 1].target) continue;
             const start = std.sort.lowerBound(edit.reference.BulkEdge, edges, target, struct {
                 fn order(key: u64, edge: edit.reference.BulkEdge) std.math.Order {
                     return std.math.order(key, edge.target);
