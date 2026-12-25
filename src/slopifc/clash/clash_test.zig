@@ -2013,4 +2013,72 @@ test "hollow-duct adversarial checks: 65-seg wall, single-wall octagon, 512 duct
         try std.testing.expectEqual(@as(usize, 1), r5.rows.len);
         try std.testing.expectApproxEqAbs(@as(f64, 0.248), r5.rows[0].penetration_depth_m, 1e-4);
     }
+
+    // Reproducer 6 (rotation invariance): 500x250 mm duct + (1, 0.05, 0.16) beam rotated 30°
+    // around Z and offset 80 mm along its local Y axis must report ~100 mm identically across
+    // global rotations 0°, -30°, and +15° under both flags 1 and 33.
+    {
+        const rect_duct = try buildBoxOrDuctMesh(a, 0.25, 0.125, 2.0, 0.001, id_m);
+        const narrow_beam = try buildBoxOrDuctMesh(a, 1.0, 0.05, 0.16, 0.0, id_m);
+        const rotZ = struct {
+            fn make(deg: f64) t.Transform {
+                const rad = deg * std.math.pi / 180.0;
+                const cs = @cos(rad);
+                const sn = @sin(rad);
+                return .{ .cols = .{ .{ cs, sn, 0 }, .{ -sn, cs, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+            }
+        }.make;
+        const compose = struct {
+            fn run(outer: t.Transform, inner: t.Transform) t.Transform {
+                return .{
+                    .cols = .{
+                        t.scale(outer.cols[0], inner.cols[0][0]) + t.scale(outer.cols[1], inner.cols[0][1]) + t.scale(outer.cols[2], inner.cols[0][2]),
+                        t.scale(outer.cols[0], inner.cols[1][0]) + t.scale(outer.cols[1], inner.cols[1][1]) + t.scale(outer.cols[2], inner.cols[1][2]),
+                        t.scale(outer.cols[0], inner.cols[2][0]) + t.scale(outer.cols[1], inner.cols[2][1]) + t.scale(outer.cols[2], inner.cols[2][2]),
+                    },
+                    .offset = outer.apply(inner.offset),
+                };
+            }
+        }.run;
+        var beam_rel = rotZ(30.0);
+        beam_rel.offset = t.scale(beam_rel.cols[1], 0.08);
+        for ([_]f64{ 0.0, -30.0, 15.0 }) |gdeg| {
+            const grot = rotZ(gdeg);
+            var p0 = product(1, 0);
+            p0.geometry = 0;
+            p0.matrix = grot;
+            var p1 = product(2, 0);
+            p1.geometry = 1;
+            p1.matrix = compose(grot, beam_rel);
+            for ([_]u32{ 1, 33 }) |flags| {
+                var c5 = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = 0.005 } };
+                const r5 = try engine.run(a, std.testing.allocator, .{ .products = &.{ p0, p1 }, .meshes = &.{ rect_duct, narrow_beam }, .excluded = .{} }, &c5);
+                try std.testing.expectEqual(@as(usize, 1), r5.rows.len);
+                try std.testing.expectApproxEqAbs(@as(f64, 0.100), r5.rows[0].penetration_depth_m, 1e-3);
+            }
+        }
+    }
+
+    // Reproducer 7 (multi-component parallel offset beams): two 45°-rotated (1, 0.05, 0.16) beams
+    // baked with ±60 mm local-Y offsets and merged with `mergeMeshes` must report ~100 mm
+    // (never centering the probe in the empty 20 mm gap between them) under flags 1 and 33.
+    {
+        const rect_duct = try buildBoxOrDuctMesh(a, 0.25, 0.125, 2.0, 0.001, id_m);
+        const c45 = @cos(std.math.pi / 4.0);
+        const s45 = @sin(std.math.pi / 4.0);
+        const cols45 = [3]t.V{ .{ c45, s45, 0 }, .{ -s45, c45, 0 }, .{ 0, 0, 1 } };
+        const beam_pos = try buildBoxOrDuctMesh(a, 1.0, 0.05, 0.16, 0.0, .{ .cols = cols45, .offset = t.scale(cols45[1], 0.06) });
+        const beam_neg = try buildBoxOrDuctMesh(a, 1.0, 0.05, 0.16, 0.0, .{ .cols = cols45, .offset = t.scale(cols45[1], -0.06) });
+        const twin_beams = try mergeMeshes(a, beam_pos, beam_neg);
+        var p0 = product(1, 0);
+        p0.geometry = 0;
+        var p1 = product(2, 0);
+        p1.geometry = 1;
+        for ([_]u32{ 1, 33 }) |flags| {
+            var c5 = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = 0.005 } };
+            const r5 = try engine.run(a, std.testing.allocator, .{ .products = &.{ p0, p1 }, .meshes = &.{ rect_duct, twin_beams }, .excluded = .{} }, &c5);
+            try std.testing.expectEqual(@as(usize, 1), r5.rows.len);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.100), r5.rows[0].penetration_depth_m, 1e-3);
+        }
+    }
 }

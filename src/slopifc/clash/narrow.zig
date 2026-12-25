@@ -1114,6 +1114,23 @@ noinline fn ray(s_in: Shape, p: V, c: *t.Control) !RayParity {
     return .{ .inside = st[0].count % 2 == 1, .exit = st[0].near, .grazed = true, .allowed_odd = false };
 }
 const CrossPair = struct { a: u32, b: u32 };
+const CrossWitness = struct {
+    /// Length-weighted sum of confirmed crossing chord midpoints for this
+    /// specific `(a_comp, b_comp)` component pair (100% rotation-invariant and
+    /// invariant to subdividing triangles along the intersection chord).
+    sum: V = @splat(0),
+    weight: f64 = 0,
+    fn add(self: *CrossWitness, seg: [2]V) void {
+        const m = scale(seg[0] + seg[1], 0.5);
+        const d = seg[1] - seg[0];
+        const w = @max(@sqrt(dot(d, d)), eps);
+        self.sum += scale(m, w);
+        self.weight += w;
+    }
+    fn mean(self: CrossWitness) ?V {
+        return if (self.weight > 0) scale(self.sum, 1.0 / self.weight) else null;
+    }
+};
 /// Record every closed shell of `s` (other than `skip_cid`) that strictly
 /// contains the crossing midpoint `p` (odd ray parity) into `cross_pairs`.
 /// Uses the same 3-axis orthogonal lockstep traversal on large BVHs so distant
@@ -1125,7 +1142,7 @@ noinline fn recordContainingShells(
     skip_cid: u32,
     other_cid: u32,
     swap_pair: bool,
-    cross_pairs: *std.AutoHashMapUnmanaged(CrossPair, void),
+    cross_pairs: *std.AutoHashMapUnmanaged(CrossPair, CrossWitness),
     c: *t.Control,
 ) !void {
     var s = s_in;
@@ -1217,14 +1234,16 @@ noinline fn recordContainingShells(
     for (0..st[win_ax].len) |oi| {
         if (st[win_ax].par[oi] == 1) {
             const key: CrossPair = if (swap_pair) .{ .a = st[win_ax].ids[oi], .b = other_cid } else .{ .a = other_cid, .b = st[win_ax].ids[oi] };
-            try cross_pairs.put(alloc, key, {});
+            const gop = try cross_pairs.getOrPut(alloc, key);
+            if (!gop.found_existing) gop.value_ptr.* = .{};
         }
     }
     var it = st[win_ax].extra.iterator();
     while (it.next()) |e| {
         if (e.value_ptr.* == 1) {
             const key: CrossPair = if (swap_pair) .{ .a = e.key_ptr.*, .b = other_cid } else .{ .a = other_cid, .b = e.key_ptr.* };
-            try cross_pairs.put(alloc, key, {});
+            const gop = try cross_pairs.getOrPut(alloc, key);
+            if (!gop.found_existing) gop.value_ptr.* = .{};
         }
     }
 }
@@ -1495,7 +1514,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
     defer if (b_crossed_heap) |s| alloc.free(s);
     const a_crossed: []bool = if (hard) (a_crossed_heap orelse a_crossed_stack[0..a_comps.items.len]) else &.{};
     const b_crossed: []bool = if (hard) (b_crossed_heap orelse b_crossed_stack[0..b_comps.items.len]) else &.{};
-    var cross_pairs: std.AutoHashMapUnmanaged(CrossPair, void) = .{};
+    var cross_pairs: std.AutoHashMapUnmanaged(CrossPair, CrossWitness) = .{};
     defer cross_pairs.deinit(alloc);
     const bvh_a_from_b = a.treeTransform().relative(b.treeTransform());
     const bvh_b_from_a = b.treeTransform().relative(a.treeTransform());
@@ -1544,7 +1563,8 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                 const cb_comp = b_comps.componentOf(pb_idx);
                 a_crossed[ca_comp] = true;
                 b_crossed[cb_comp] = true;
-                try cross_pairs.put(alloc, .{ .a = ca_comp, .b = cb_comp }, {});
+                const cp_gop = try cross_pairs.getOrPut(alloc, .{ .a = ca_comp, .b = cb_comp });
+                if (!cp_gop.found_existing) cp_gop.value_ptr.* = .{};
                 const m = t.scale(seg[0] + seg[1], 0.5);
                 if (c.req.flags & 32 == 0) {
                     if (tb_closed and b_comps.closed_count > 1) {
@@ -1588,6 +1608,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                     // so `hit.box` and contact points do not depend on triangle order.
                     if (bound <= hit.depth) {
                         hit.box = hit.box.join(Box.point(seg[0])).join(Box.point(seg[1]));
+                        if (cross_pairs.getPtr(.{ .a = ca_comp, .b = cb_comp })) |w| w.add(seg);
                         continue;
                     }
                     const da = 2 * try surfaceDistance(a, center, c);
@@ -1598,6 +1619,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                     if (depth > eps) {
                         hit.depth = @max(hit.depth, depth);
                         hit.box = hit.box.join(Box.point(seg[0])).join(Box.point(seg[1]));
+                        if (cross_pairs.getPtr(.{ .a = ca_comp, .b = cb_comp })) |w| w.add(seg);
                     }
                 } else if (ta_closed != tb_closed) {
                     // An open surface has no interior; test only whether the open
@@ -2608,6 +2630,7 @@ noinline fn componentObstruction(
     host_frame: ComponentFrame,
     comp_ov: Box,
     hit_box: Box,
+    pair_witness: CrossWitness,
     c: *t.Control,
 ) !f64 {
     if (!shell_frame.valid or comp.vert_count < 6) return 0;
@@ -2615,7 +2638,7 @@ noinline fn componentObstruction(
     const ov_center = comp_ov.center();
     const local_hit = Box{ .lo = @max(hit_box.lo, comp_ov.lo), .hi = @min(hit_box.hi, comp_ov.hi) };
     const has_local_hit = local_hit.lo[0] <= local_hit.hi[0] and local_hit.lo[1] <= local_hit.hi[1] and local_hit.lo[2] <= local_hit.hi[2];
-    const ref = if (has_local_hit) local_hit.center() else ov_center;
+    const ref = pair_witness.mean() orelse (if (has_local_hit) local_hit.center() else ov_center);
 
     var shell_comp = shell;
     shell_comp.only_comp = cid;
@@ -2629,9 +2652,9 @@ noinline fn componentObstruction(
     defer loops.deinit(alloc);
 
     // Cache candidate-point 3D parity across all 3 candidate sweep axes so
-    // duplicate points (e.g. `c_axis == ref == ov_plane`) are ray-tested once.
-    var tested_pts: [9]V = undefined;
-    var tested_ok: [9]bool = undefined;
+    // duplicate points (e.g. `c_axis == c_host == ref == ov_plane`) are ray-tested once.
+    var tested_pts: [12]V = undefined;
+    var tested_ok: [12]bool = undefined;
     var n_tested: usize = 0;
 
     var best: f64 = 0;
@@ -2641,10 +2664,16 @@ noinline fn componentObstruction(
         const u = shell_frame.basis[(k_sw + 1) % 3];
         const v = shell_frame.basis[(k_sw + 2) % 3];
         const c_axis = shell_frame.base + scale(sweep, dot(ref - shell_frame.base, sweep));
+        const host_sw = host_frame.basis[host_frame.order[0]];
+        const host_axis_pt = if (host_frame.valid)
+            host_frame.base + scale(host_sw, dot(ref - host_frame.base, host_sw))
+        else
+            ref;
+        const c_host = host_axis_pt + scale(sweep, dot(ref - host_axis_pt, sweep));
         const ov_plane = ov_center + scale(sweep, dot(ref - ov_center, sweep));
 
-        const cands: [3]V = .{ c_axis, ref, ov_plane };
-        var valid_cands: [3]V = undefined;
+        const cands: [4]V = .{ c_axis, c_host, ref, ov_plane };
+        var valid_cands: [4]V = undefined;
         var n_valid: usize = 0;
         for (cands) |cand| {
             var dup_valid = false;
@@ -2712,7 +2741,7 @@ noinline fn measureThroughObstruction(
     a_comps: Components,
     b: Shape,
     b_comps: Components,
-    cross_pairs: *const std.AutoHashMapUnmanaged(CrossPair, void),
+    cross_pairs: *const std.AutoHashMapUnmanaged(CrossPair, CrossWitness),
     a_from_b: ?t.Transform,
     b_from_a: ?t.Transform,
     hit: *Hit,
@@ -2729,9 +2758,11 @@ noinline fn measureThroughObstruction(
     defer alloc.free(b_frames);
     @memset(b_frames, null);
 
-    var it = cross_pairs.keyIterator();
-    while (it.next()) |pair| {
+    var it = cross_pairs.iterator();
+    while (it.next()) |entry| {
         try c.tick();
+        const pair = entry.key_ptr.*;
+        const witness = entry.value_ptr.*;
         const ca = a_comps.items[pair.a];
         const cb = b_comps.items[pair.b];
         if (!ca.closed or !cb.closed) continue;
@@ -2750,8 +2781,8 @@ noinline fn measureThroughObstruction(
         if (b_frames[pair.b] == null) b_frames[pair.b] = try computeComponentFrame(b, b_comps, pair.b, cb, c);
         const fa = a_frames[pair.a].?;
         const fb = b_frames[pair.b].?;
-        const span_ab = try componentObstruction(alloc, a, a_comps, pair.a, ca, fa, b, fb, comp_ov, hit.box, c);
-        const span_ba = try componentObstruction(alloc, b, b_comps, pair.b, cb, fb, a, fa, comp_ov, hit.box, c);
+        const span_ab = try componentObstruction(alloc, a, a_comps, pair.a, ca, fa, b, fb, comp_ov, hit.box, witness, c);
+        const span_ba = try componentObstruction(alloc, b, b_comps, pair.b, cb, fb, a, fa, comp_ov, hit.box, witness, c);
         const span = @min(@max(span_ab, span_ba), comp_cap);
         if (span > hit.depth) hit.depth = span;
     }
