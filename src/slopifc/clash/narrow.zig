@@ -759,6 +759,7 @@ pub const Shape = struct {
     /// Optional single-component filter used by hollow-duct through-obstruction
     /// probes so rays only intersect triangles belonging to the crossed shell.
     only_comp: ?u32 = null,
+    only_comp_box: ?Box = null,
     /// Optional per-component stamp filter used when containment is disabled:
     /// rays always run unmasked across all closed shells for exact odd-even
     /// parity, and an interior point qualifies iff an allowed shell had odd
@@ -939,6 +940,7 @@ noinline fn raySingle(s_in: Shape, p: V, d: V, c: *t.Control) !RayParity {
         sp -= 1;
         const i = stack[sp];
         try c.tick();
+        if (s.only_comp_box) |ocb| if (s.bounds(i).distance(ocb) > eps * eps) continue;
         const hit_node = if (p_loc) |pl| rayBox(pl, d_loc, s.local(i)) else rayBox(p, d, s.bounds(i));
         if (!hit_node) continue;
         const n = s.count(i);
@@ -1042,7 +1044,8 @@ noinline fn ray(s_in: Shape, p: V, c: *t.Control) !RayParity {
                 st[ax].sp -= 1;
                 const i = st[ax].stack[st[ax].sp];
                 try c.tick();
-                const hit_node = if (p_loc) |pl| rayBox(pl, d_locs[ax], s.local(i)) else rayBox(p, d, s.bounds(i));
+                const in_comp = if (s.only_comp_box) |ocb| s.bounds(i).distance(ocb) <= eps * eps else true;
+                const hit_node = in_comp and (if (p_loc) |pl| rayBox(pl, d_locs[ax], s.local(i)) else rayBox(p, d, s.bounds(i)));
                 if (hit_node) {
                     const n = s.count(i);
                     if (n == 0) {
@@ -1250,6 +1253,7 @@ noinline fn rayExit(s: Shape, p: V, d: V, c: *t.Control) !struct { exit: f64, gr
         if (entry.dist >= near) continue;
         try c.tick();
         const i = entry.id;
+        if (s.only_comp_box) |ocb| if (s.bounds(i).distance(ocb) > eps * eps) continue;
         const n = s.count(i);
         if (n == 0) {
             const tr = s.tree orelse continue;
@@ -1331,6 +1335,7 @@ noinline fn surfaceDistanceWithFace(s: Shape, p: V, c: *t.Control) !struct { dis
         if (entry.dist >= best) continue;
         try c.tick();
         const i = entry.id;
+        if (s.only_comp_box) |ocb| if (s.bounds(i).distance(ocb) > eps * eps) continue;
         const n = s.count(i);
         if (n == 0) {
             const tr = s.tree orelse continue;
@@ -2162,6 +2167,36 @@ noinline fn chainSliceLoops(
                 loop_pts.items.len -= 1;
             } else break;
         }
+        // Merge consecutive collinear flat-wall segments so subdividing one wall
+        // into many segments collapses cleanly back to a single polygon edge.
+        var pass: usize = 0;
+        while (pass < 2) : (pass += 1) {
+            const cur_len = loop_pts.items.len - loop_start;
+            if (cur_len < 3) break;
+            var write: usize = loop_start;
+            var removed = false;
+            for (0..cur_len) |k| {
+                const prev = if (write > loop_start) loop_pts.items[write - 1] else loop_pts.items[loop_start + cur_len - 1];
+                const cur = loop_pts.items[loop_start + k];
+                const next = loop_pts.items[loop_start + ((k + 1) % cur_len)];
+                const e1x = cur[0] - prev[0];
+                const e1y = cur[1] - prev[1];
+                const e2x = next[0] - cur[0];
+                const e2y = next[1] - cur[1];
+                const l1 = @sqrt(e1x * e1x + e1y * e1y);
+                const l2 = @sqrt(e2x * e2x + e2y * e2y);
+                const cr = @abs(e1x * e2y - e1y * e2x);
+                const dt = e1x * e2x + e1y * e2y;
+                if (l1 > 1e-12 and l2 > 1e-12 and dt > 0 and cr <= 1e-6 * l1 * l2) {
+                    removed = true;
+                    continue;
+                }
+                loop_pts.items[write] = cur;
+                write += 1;
+            }
+            loop_pts.items.len = write;
+            if (!removed) break;
+        }
         const len = loop_pts.items.len - loop_start;
         if (len >= 3) {
             const pts = loop_pts.items[loop_start..][0..len];
@@ -2227,201 +2262,31 @@ fn rayLoop2D(origin: [2]f64, dir: [2]f64, pts: []const [2]f64, min_t: f64) f64 {
     return best;
 }
 
-/// Evaluate a candidate cavity point `center` (lying on the already-sliced plane
-/// `(plane_origin, sweep)`) against `shell_comp`'s exact closed 2D cross-section
-/// loops and `host`. Uses the inner loop's own edge normals for 100% rotation-
-/// invariant clear-span measurement.
-noinline fn probeSliceCavity(
-    shell_comp: Shape,
-    host: Shape,
-    center: V,
-    plane_origin: V,
-    sweep: V,
-    u: V,
-    v: V,
-    loop_pts: []const [2]f64,
-    loops: []const Loop2D,
-    c: *t.Control,
-) !f64 {
-    const c2 = slicePoint2D(center, plane_origin, u, v);
-    var enc_count: usize = 0;
-    var inner_idx: ?usize = null;
-    var outer_idx: ?usize = null;
-    for (loops, 0..) |lp, li| {
-        const pts = loop_pts[lp.start..][0..lp.len];
-        switch (pointInLoop2D(c2, pts)) {
-            .on_edge => return 0,
-            .outside => {},
-            .inside => {
-                enc_count += 1;
-                if (inner_idx == null or lp.abs_area < loops[inner_idx.?].abs_area) {
-                    outer_idx = inner_idx;
-                    inner_idx = li;
-                } else if (outer_idx == null or lp.abs_area < loops[outer_idx.?].abs_area) {
-                    outer_idx = li;
-                }
-            },
-        }
-    }
-    // Must lie strictly inside an enclosed void: even non-zero loop nesting (>= 2).
-    if (enc_count < 2 or enc_count % 2 != 0) return 0;
-    const inner_lp = loops[inner_idx.?];
-    const outer_lp = loops[outer_idx.?];
-    if (inner_lp.abs_area <= 0.25 * outer_lp.abs_area) return 0;
+const ComponentFrame = struct {
+    basis: [3]V,
+    order: [3]usize,
+    base: V,
+    valid: bool,
+};
 
-    // Confirm 3D parity: `center` is strictly outside `shell_comp` and strictly inside `host`.
-    const cavity = try ray(shell_comp, center, c);
-    if (cavity.inside or cavity.grazed) return 0;
-    const solid = try ray(host, center, c);
-    if (!solid.inside or solid.grazed) return 0;
-
-    const inner_pts = loop_pts[inner_lp.start..][0..inner_lp.len];
-    const outer_pts = loop_pts[outer_lp.start..][0..outer_lp.len];
-
-    // Collect distinct edge normals of `inner_pts` (deduplicating collinear/antiparallel
-    // faces so rectangular/square ducts yield their exact 2 face normals regardless of
-    // rotation or subdivision; circular ducts test up to 8 evenly spaced diameters).
-    var all_normals: [64][2]f64 = undefined;
-    var all_widths: [64]f64 = undefined;
-    var n_all: usize = 0;
-    const n_edges = inner_pts.len;
-    const edge_step = @max(@as(usize, 1), n_edges / 64);
-    var ei: usize = 0;
-    while (ei < n_edges and n_all < all_normals.len) : (ei += edge_step) {
-        const p0 = inner_pts[ei];
-        const p1 = inner_pts[(ei + 1) % n_edges];
-        const dx = p1[0] - p0[0];
-        const dy = p1[1] - p0[1];
-        const l = @sqrt(dx * dx + dy * dy);
-        if (l <= 1e-12) continue;
-        const nx = -dy / l;
-        const ny = dx / l;
-        var dup = false;
-        for (all_normals[0..n_all]) |prev| {
-            if (@abs(prev[0] * nx + prev[1] * ny) > 1.0 - 1e-6) {
-                dup = true;
-                break;
-            }
-        }
-        if (dup) continue;
-        var p_lo = t.inf;
-        var p_hi = -t.inf;
-        for (inner_pts) |pt| {
-            const proj = pt[0] * nx + pt[1] * ny;
-            p_lo = @min(p_lo, proj);
-            p_hi = @max(p_hi, proj);
-        }
-        all_normals[n_all] = .{ nx, ny };
-        all_widths[n_all] = p_hi - p_lo;
-        n_all += 1;
-    }
-    if (n_all == 0) return 0;
-
-    // Pick up to 8 normals: always include the narrowest inner-loop caliper widths first.
-    var sel_normals: [8][2]f64 = undefined;
-    var n_sel: usize = 0;
-    if (n_all <= sel_normals.len) {
-        for (0..n_all) |k| sel_normals[k] = all_normals[k];
-        n_sel = n_all;
-    } else {
-        // Put the minimum-width normal first, then evenly spaced normals around the rest.
-        var min_k: usize = 0;
-        for (1..n_all) |k| if (all_widths[k] < all_widths[min_k]) {
-            min_k = k;
-        };
-        sel_normals[0] = all_normals[min_k];
-        n_sel = 1;
-        for (1..sel_normals.len) |s_idx| {
-            const idx = (min_k + (s_idx * n_all) / sel_normals.len) % n_all;
-            sel_normals[n_sel] = all_normals[idx];
-            n_sel += 1;
-        }
-    }
-
-    const step = eps * 32;
-    var span = t.inf;
-    var min_chord = t.inf;
-    var pierced_walls: u32 = 0;
-
-    for (sel_normals[0..n_sel]) |n2| {
-        const ax3 = scale(u, n2[0]) + scale(v, n2[1]);
-        const dirs2 = [2][2]f64{ n2, .{ -n2[0], -n2[1] } };
-        const dirs3 = [2]V{ ax3, -ax3 };
-        var inner_d: [2]f64 = undefined;
-        var outer_d: [2]f64 = undefined;
-        var thickness: [2]f64 = undefined;
-        var across_d: [2]f64 = undefined;
-
-        for (0..2) |si| {
-            const id = rayLoop2D(c2, dirs2[si], inner_pts, step);
-            if (!std.math.isFinite(id) or id <= step) return 0;
-            const od = rayLoop2D(c2, dirs2[si], outer_pts, id + step);
-            if (!std.math.isFinite(od) or od <= id + step) return 0;
-            const thick = od - id;
-            const probe_wall = center + scale(dirs3[si], id + 0.5 * thick);
-            const in_wall = try ray(shell_comp, probe_wall, c);
-            if (!in_wall.inside or in_wall.grazed) return 0;
-            const probe_out = center + scale(dirs3[si], od + step);
-            const out_shell = try ray(shell_comp, probe_out, c);
-            if (out_shell.inside or out_shell.grazed) return 0;
-            const across = try rayExit(host, center, dirs3[si], c);
-            if (across.grazed or !std.math.isFinite(across.exit) or across.exit <= step) return 0;
-            inner_d[si] = id;
-            outer_d[si] = od;
-            thickness[si] = thick;
-            across_d[si] = across.exit;
-        }
-        const cavity_w = inner_d[0] + inner_d[1];
-        if (thickness[0] >= cavity_w * 0.25 or thickness[1] >= cavity_w * 0.25) return 0;
-
-        var blocked_w: f64 = 0;
-        for (0..2) |si| {
-            blocked_w += @min(inner_d[si], across_d[si]);
-            if (across_d[si] > outer_d[si] + step) {
-                const witness = center + scale(dirs3[si], inner_d[si] + 0.5 * thickness[si]);
-                const hw = try ray(host, witness, c);
-                if (!hw.inside or hw.grazed) return 0;
-                var chord_length: f64 = 0;
-                for ([_]V{ sweep, -sweep }) |along| {
-                    const beam = try rayExit(host, witness, along, c);
-                    const duct = try rayExit(shell_comp, witness, along, c);
-                    if (beam.grazed or duct.grazed or
-                        !std.math.isFinite(beam.exit) or !std.math.isFinite(duct.exit) or
-                        duct.exit <= beam.exit + step) return 0;
-                    chord_length += beam.exit;
-                }
-                pierced_walls += 1;
-                min_chord = @min(min_chord, chord_length);
-            }
-        }
-        span = @min(span, blocked_w);
-    }
-    if (pierced_walls < 2) return 0;
-    span = @min(span, min_chord);
-    return if (std.math.isFinite(span) and span > eps) span else 0;
-}
-
-/// Measure through-obstruction span for one closed shell component (`cid`)
-/// against a crossed closed `host`. Computes the sweep axis from area-weighted
-/// face-normal covariance over ONLY `cid`'s triangles (100% invariant to
-/// retriangulation and rotation), then verifies exact 2D manifold cavity
-/// enclosure on `cid`'s transverse cross-section slice.
-noinline fn componentObstruction(
-    alloc: std.mem.Allocator,
+/// Compute area-weighted face-normal PCA basis and min/max bounding center
+/// ONCE per closed component `cid` (100% invariant to retriangulation).
+noinline fn computeComponentFrame(
     shell: Shape,
     shell_comps: Components,
     cid: u32,
     comp: Component,
-    host: Shape,
-    comp_ov: Box,
-    hit_box: Box,
     c: *t.Control,
-) !f64 {
-    if (comp.vert_count < 6 or comp.vert_count > 16384) return 0;
+) !ComponentFrame {
+    const invalid = ComponentFrame{
+        .basis = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
+        .order = .{ 0, 1, 2 },
+        .base = @splat(0),
+        .valid = false,
+    };
+    if (comp.vert_count < 4) return invalid;
     const comp_world_box = shell.m.bounds(comp.bounds);
 
-    // 1. Area-weighted face-normal covariance over ONLY `cid`'s triangles.
-    // Subdividing any triangle preserves total area * (n n^T) identically.
     var ncov = [3][3]f64{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
     var total_area2: f64 = 0;
     const accumTri = struct {
@@ -2467,7 +2332,7 @@ noinline fn componentObstruction(
             accumTri(shell, shell_comps, cid, @intCast(ti), &ncov, &total_area2);
         }
     }
-    if (total_area2 <= 1e-18) return 0;
+    if (total_area2 <= 1e-18) return invalid;
 
     const raw_basis = jacobiBasis(ncov);
     var eig_vals: [3]f64 = undefined;
@@ -2479,17 +2344,15 @@ noinline fn componentObstruction(
         }
         eig_vals[k] = sum;
     }
-    // Sort candidate sweep axes by ASCENDING face-normal variance: for any straight
-    // extrusion, side walls are perpendicular to the sweep axis so it has minimal eigenvalue.
     var order = [3]usize{ 0, 1, 2 };
     if (eig_vals[order[0]] > eig_vals[order[1]]) std.mem.swap(usize, &order[0], &order[1]);
     if (eig_vals[order[1]] > eig_vals[order[2]]) std.mem.swap(usize, &order[1], &order[2]);
     if (eig_vals[order[0]] > eig_vals[order[1]]) std.mem.swap(usize, &order[0], &order[1]);
 
-    // Compute retriangulation-invariant component bounding center in `raw_basis`.
     var lo = [3]f64{ t.inf, t.inf, t.inf };
     var hi = [3]f64{ -t.inf, -t.inf, -t.inf };
-    for (shell_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
+    for (shell_comps.unique_verts[comp.first_vert..][0..comp.vert_count], 0..) |lv, vi| {
+        if (vi % 64 == 0) try c.tick();
         const w = shell.m.apply(lv);
         inline for (0..3) |k| {
             const p = dot(w, raw_basis[k]);
@@ -2500,7 +2363,255 @@ noinline fn componentObstruction(
     const base = scale(raw_basis[0], 0.5 * (lo[0] + hi[0])) +
         scale(raw_basis[1], 0.5 * (lo[1] + hi[1])) +
         scale(raw_basis[2], 0.5 * (lo[2] + hi[2]));
+    return .{ .basis = raw_basis, .order = order, .base = base, .valid = true };
+}
 
+/// Evaluate a candidate cavity point `center` (already confirmed outside
+/// `shell_comp` and inside `host`) on the sliced plane `(plane_origin, sweep)`
+/// against `shell_comp`'s exact closed 2D cross-section loops. Tests both
+/// `inner_loop` edge normals (all edges visited, collinear walls merged, angle-
+/// bucketed without skipping any wall) and `host`'s principal axes projected into
+/// the slice plane, requiring an opposing-wall through crossing (`+d` and `-d`).
+noinline fn probeSliceCavity(
+    shell_comp: Shape,
+    host: Shape,
+    host_frame: ComponentFrame,
+    center: V,
+    plane_origin: V,
+    sweep: V,
+    u: V,
+    v: V,
+    loop_pts: []const [2]f64,
+    loops: []const Loop2D,
+    c: *t.Control,
+) !f64 {
+    const c2 = slicePoint2D(center, plane_origin, u, v);
+    var enc_count: usize = 0;
+    var inner_idx: ?usize = null;
+    var outer_idx: ?usize = null;
+    for (loops, 0..) |lp, li| {
+        const pts = loop_pts[lp.start..][0..lp.len];
+        switch (pointInLoop2D(c2, pts)) {
+            .on_edge => return 0,
+            .outside => {},
+            .inside => {
+                enc_count += 1;
+                if (inner_idx == null or lp.abs_area < loops[inner_idx.?].abs_area) {
+                    outer_idx = inner_idx;
+                    inner_idx = li;
+                } else if (outer_idx == null or lp.abs_area < loops[outer_idx.?].abs_area) {
+                    outer_idx = li;
+                }
+            },
+        }
+    }
+    // Must lie strictly inside an enclosed void: even non-zero loop nesting (>= 2).
+    if (enc_count < 2 or enc_count % 2 != 0) return 0;
+    const inner_lp = loops[inner_idx.?];
+    const outer_lp = loops[outer_idx.?];
+    if (inner_lp.abs_area <= 0.25 * outer_lp.abs_area) return 0;
+
+    const inner_pts = loop_pts[inner_lp.start..][0..inner_lp.len];
+    const outer_pts = loop_pts[outer_lp.start..][0..outer_lp.len];
+
+    // Visit EVERY edge of `inner_pts` (zero stride skipping) and bin distinct edge
+    // normals into 32 angular buckets across [0, pi) so flat walls can never be
+    // crowded out by finely tessellated curves or subdivided adjacent sides.
+    const num_bins: usize = 32;
+    var bin_valid: [num_bins]bool = @splat(false);
+    var bin_norm: [num_bins][2]f64 = undefined;
+    var bin_len: [num_bins]f64 = @splat(0);
+    const n_edges = inner_pts.len;
+    for (0..n_edges) |ei| {
+        try c.tick();
+        const p0 = inner_pts[ei];
+        const p1 = inner_pts[(ei + 1) % n_edges];
+        const dx = p1[0] - p0[0];
+        const dy = p1[1] - p0[1];
+        const l = @sqrt(dx * dx + dy * dy);
+        if (l <= 1e-12) continue;
+        var nx = -dy / l;
+        var ny = dx / l;
+        if (ny < 0 or (ny == 0 and nx < 0)) {
+            nx = -nx;
+            ny = -ny;
+        }
+        const ang = std.math.atan2(ny, nx);
+        const bi = @min(num_bins - 1, @as(usize, @intFromFloat(@max(0.0, ang / std.math.pi * @as(f64, @floatFromInt(num_bins))))));
+        if (!bin_valid[bi] or l > bin_len[bi]) {
+            bin_valid[bi] = true;
+            bin_norm[bi] = .{ nx, ny };
+            bin_len[bi] = l;
+        }
+    }
+
+    var all_normals: [num_bins][2]f64 = undefined;
+    var all_widths: [num_bins]f64 = undefined;
+    var n_all: usize = 0;
+    for (0..num_bins) |bi| {
+        if (!bin_valid[bi]) continue;
+        const n2 = bin_norm[bi];
+        var dup = false;
+        for (all_normals[0..n_all]) |prev| {
+            if (@abs(prev[0] * n2[0] + prev[1] * n2[1]) > 1.0 - 1e-6) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        var p_lo = t.inf;
+        var p_hi = -t.inf;
+        for (inner_pts) |pt| {
+            const proj = pt[0] * n2[0] + pt[1] * n2[1];
+            p_lo = @min(p_lo, proj);
+            p_hi = @max(p_hi, proj);
+        }
+        all_normals[n_all] = n2;
+        all_widths[n_all] = p_hi - p_lo;
+        n_all += 1;
+    }
+    if (n_all == 0) return 0;
+
+    // Pick up to 8 loop normals (always including the narrowest caliper width) plus
+    // up to 3 host principal axes projected onto plane P (handles diagonal beams).
+    var sel_normals: [11][2]f64 = undefined;
+    var n_sel: usize = 0;
+    if (n_all <= 8) {
+        for (0..n_all) |k| sel_normals[k] = all_normals[k];
+        n_sel = n_all;
+    } else {
+        var min_k: usize = 0;
+        for (1..n_all) |k| if (all_widths[k] < all_widths[min_k]) {
+            min_k = k;
+        };
+        sel_normals[0] = all_normals[min_k];
+        n_sel = 1;
+        for (1..8) |s_idx| {
+            const idx = (min_k + (s_idx * n_all) / 8) % n_all;
+            sel_normals[n_sel] = all_normals[idx];
+            n_sel += 1;
+        }
+    }
+    if (host_frame.valid) {
+        for (host_frame.basis) |hb| {
+            const hx = dot(hb, u);
+            const hy = dot(hb, v);
+            const hl = @sqrt(hx * hx + hy * hy);
+            if (hl <= 1e-6) continue;
+            const n2 = [2]f64{ hx / hl, hy / hl };
+            var dup = false;
+            for (sel_normals[0..n_sel]) |prev| {
+                if (@abs(prev[0] * n2[0] + prev[1] * n2[1]) > 1.0 - 1e-6) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup and n_sel < sel_normals.len) {
+                sel_normals[n_sel] = n2;
+                n_sel += 1;
+            }
+        }
+    }
+
+    const step = eps * 32;
+    var span = t.inf;
+    var min_chord = t.inf;
+    var has_opposing_pair = false;
+
+    for (sel_normals[0..n_sel]) |n2| {
+        const ax3 = scale(u, n2[0]) + scale(v, n2[1]);
+        const dirs2 = [2][2]f64{ n2, .{ -n2[0], -n2[1] } };
+        const dirs3 = [2]V{ ax3, -ax3 };
+        var inner_d: [2]f64 = undefined;
+        var outer_d: [2]f64 = undefined;
+        var thickness: [2]f64 = undefined;
+        var across_d: [2]f64 = undefined;
+
+        for (0..2) |si| {
+            const id = rayLoop2D(c2, dirs2[si], inner_pts, step);
+            if (!std.math.isFinite(id) or id <= step) return 0;
+            const od = rayLoop2D(c2, dirs2[si], outer_pts, id + step);
+            if (!std.math.isFinite(od) or od <= id + step) return 0;
+            const thick = od - id;
+            const probe_wall = center + scale(dirs3[si], id + 0.5 * thick);
+            const in_wall = try ray(shell_comp, probe_wall, c);
+            if (!in_wall.inside or in_wall.grazed) return 0;
+            const probe_out = center + scale(dirs3[si], od + step);
+            const out_shell = try ray(shell_comp, probe_out, c);
+            if (out_shell.inside or out_shell.grazed) return 0;
+            const across = try rayExit(host, center, dirs3[si], c);
+            if (across.grazed or !std.math.isFinite(across.exit) or across.exit <= step) return 0;
+            inner_d[si] = id;
+            outer_d[si] = od;
+            thickness[si] = thick;
+            across_d[si] = across.exit;
+        }
+        const cavity_w = inner_d[0] + inner_d[1];
+        if (thickness[0] >= cavity_w * 0.25 or thickness[1] >= cavity_w * 0.25) return 0;
+
+        var blocked_w: f64 = 0;
+        var side_pierced = [2]bool{ false, false };
+        var side_chord = [2]f64{ t.inf, t.inf };
+        for (0..2) |si| {
+            blocked_w += @min(inner_d[si], across_d[si]);
+            if (across_d[si] > outer_d[si] + step) {
+                const witness = center + scale(dirs3[si], inner_d[si] + 0.5 * thickness[si]);
+                const hw = try ray(host, witness, c);
+                if (!hw.inside or hw.grazed) continue;
+                var chord_length: f64 = 0;
+                var axial_ok = true;
+                for ([_]V{ sweep, -sweep }) |along| {
+                    const beam = try rayExit(host, witness, along, c);
+                    const duct = try rayExit(shell_comp, witness, along, c);
+                    if (beam.grazed or duct.grazed or
+                        !std.math.isFinite(beam.exit) or !std.math.isFinite(duct.exit))
+                    {
+                        axial_ok = false;
+                        break;
+                    }
+                    // If the shell terminates inside the host along the sweep axis,
+                    // this is a stubbing end-cap clash rather than a through-duct.
+                    if (duct.exit <= beam.exit + step) return 0;
+                    chord_length += beam.exit;
+                }
+                if (axial_ok) {
+                    side_pierced[si] = true;
+                    side_chord[si] = chord_length;
+                }
+            }
+        }
+        // A true through-obstruction must pierce opposing walls (+d and -d) across
+        // the cavity continuously so single-wall penetrations can never spoof it.
+        if (side_pierced[0] and side_pierced[1]) {
+            has_opposing_pair = true;
+            min_chord = @min(min_chord, @min(side_chord[0], side_chord[1]));
+        }
+        span = @min(span, blocked_w);
+    }
+    if (!has_opposing_pair) return 0;
+    span = @min(span, min_chord);
+    return if (std.math.isFinite(span) and span > eps) span else 0;
+}
+
+/// Measure through-obstruction span for one closed shell component (`cid`)
+/// against a crossed closed `host`. Reuses cached area-weighted normal-PCA
+/// frames and fast-rejects solid candidates before slicing `shell` so large
+/// multi-duct × subdivided-beam scenes stay linear in work.
+noinline fn componentObstruction(
+    alloc: std.mem.Allocator,
+    shell: Shape,
+    shell_comps: Components,
+    cid: u32,
+    comp: Component,
+    shell_frame: ComponentFrame,
+    host: Shape,
+    host_frame: ComponentFrame,
+    comp_ov: Box,
+    hit_box: Box,
+    c: *t.Control,
+) !f64 {
+    if (!shell_frame.valid or comp.vert_count < 6) return 0;
+    const comp_world_box = shell.m.bounds(comp.bounds);
     const ov_center = comp_ov.center();
     const local_hit = Box{ .lo = @max(hit_box.lo, comp_ov.lo), .hi = @min(hit_box.hi, comp_ov.hi) };
     const has_local_hit = local_hit.lo[0] <= local_hit.hi[0] and local_hit.lo[1] <= local_hit.hi[1] and local_hit.lo[2] <= local_hit.hi[2];
@@ -2508,6 +2619,7 @@ noinline fn componentObstruction(
 
     var shell_comp = shell;
     shell_comp.only_comp = cid;
+    shell_comp.only_comp_box = comp_world_box;
 
     var segs: std.ArrayList(SliceSeg2) = .empty;
     defer segs.deinit(alloc);
@@ -2516,14 +2628,63 @@ noinline fn componentObstruction(
     var loops: std.ArrayList(Loop2D) = .empty;
     defer loops.deinit(alloc);
 
+    // Cache candidate-point 3D parity across all 3 candidate sweep axes so
+    // duplicate points (e.g. `c_axis == ref == ov_plane`) are ray-tested once.
+    var tested_pts: [9]V = undefined;
+    var tested_ok: [9]bool = undefined;
+    var n_tested: usize = 0;
+
     var best: f64 = 0;
     for (0..3) |zi| {
-        const k_sw = order[zi];
-        const sweep = raw_basis[k_sw];
-        const u = raw_basis[(k_sw + 1) % 3];
-        const v = raw_basis[(k_sw + 2) % 3];
-        const c_axis = base + scale(sweep, dot(ref - base, sweep));
+        const k_sw = shell_frame.order[zi];
+        const sweep = shell_frame.basis[k_sw];
+        const u = shell_frame.basis[(k_sw + 1) % 3];
+        const v = shell_frame.basis[(k_sw + 2) % 3];
+        const c_axis = shell_frame.base + scale(sweep, dot(ref - shell_frame.base, sweep));
         const ov_plane = ov_center + scale(sweep, dot(ref - ov_center, sweep));
+
+        const cands: [3]V = .{ c_axis, ref, ov_plane };
+        var valid_cands: [3]V = undefined;
+        var n_valid: usize = 0;
+        for (cands) |cand| {
+            var dup_valid = false;
+            for (valid_cands[0..n_valid]) |prev| {
+                const diff = cand - prev;
+                if (dot(diff, diff) <= (eps * 16) * (eps * 16)) {
+                    dup_valid = true;
+                    break;
+                }
+            }
+            if (dup_valid) continue;
+            var cached_ok: ?bool = null;
+            for (0..n_tested) |ti| {
+                const diff = cand - tested_pts[ti];
+                if (dot(diff, diff) <= (eps * 16) * (eps * 16)) {
+                    cached_ok = tested_ok[ti];
+                    break;
+                }
+            }
+            const ok = if (cached_ok) |prev_ok| prev_ok else blk: {
+                // Fast 3D parity pre-check before slicing: skip slicing completely
+                // when `shell_comp` is solid (or `host` does not fill the cavity).
+                const cav = try ray(shell_comp, cand, c);
+                const res_ok = if (cav.inside or cav.grazed) false else blk2: {
+                    const sol = try ray(host, cand, c);
+                    break :blk2 sol.inside and !sol.grazed;
+                };
+                if (n_tested < tested_pts.len) {
+                    tested_pts[n_tested] = cand;
+                    tested_ok[n_tested] = res_ok;
+                    n_tested += 1;
+                }
+                break :blk res_ok;
+            };
+            if (ok) {
+                valid_cands[n_valid] = cand;
+                n_valid += 1;
+            }
+        }
+        if (n_valid == 0) continue;
 
         segs.clearRetainingCapacity();
         loop_pts.clearRetainingCapacity();
@@ -2531,25 +2692,8 @@ noinline fn componentObstruction(
         try sliceComponent2D(alloc, shell, shell_comps, cid, comp_world_box, c_axis, sweep, u, v, &segs, c);
         if (!(try chainSliceLoops(alloc, segs.items, &loop_pts, &loops))) continue;
 
-        const cands: [3]V = .{ c_axis, ref, ov_plane };
-        var n_cands: usize = 0;
-        var uniq: [3]V = undefined;
-        for (cands) |cand| {
-            var dup = false;
-            for (uniq[0..n_cands]) |prev| {
-                const diff = cand - prev;
-                if (dot(diff, diff) <= (eps * 16) * (eps * 16)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) {
-                uniq[n_cands] = cand;
-                n_cands += 1;
-            }
-        }
-        for (uniq[0..n_cands]) |center| {
-            const span = try probeSliceCavity(shell_comp, host, center, c_axis, sweep, u, v, loop_pts.items, loops.items, c);
+        for (valid_cands[0..n_valid]) |center| {
+            const span = try probeSliceCavity(shell_comp, host, host_frame, center, c_axis, sweep, u, v, loop_pts.items, loops.items, c);
             if (span > best) best = span;
             if (best > eps) break;
         }
@@ -2575,6 +2719,16 @@ noinline fn measureThroughObstruction(
     c: *t.Control,
 ) !void {
     if (!a_comps.any_closed or !b_comps.any_closed) return;
+    // Cache normal-PCA frames per component for this pair inspection so shared
+    // multi-crossing hosts (e.g. 512 ducts crossing one subdivided beam) are
+    // analyzed once instead of once per crossing pair.
+    const a_frames = try alloc.alloc(?ComponentFrame, a_comps.items.len);
+    defer alloc.free(a_frames);
+    @memset(a_frames, null);
+    const b_frames = try alloc.alloc(?ComponentFrame, b_comps.items.len);
+    defer alloc.free(b_frames);
+    @memset(b_frames, null);
+
     var it = cross_pairs.keyIterator();
     while (it.next()) |pair| {
         try c.tick();
@@ -2592,8 +2746,12 @@ noinline fn measureThroughObstruction(
             boxOverlapDepth(cb.bounds, b.m, ca.bounds, b_from_a),
         );
         if (comp_cap <= hit.depth + eps) continue;
-        const span_ab = try componentObstruction(alloc, a, a_comps, pair.a, ca, b, comp_ov, hit.box, c);
-        const span_ba = try componentObstruction(alloc, b, b_comps, pair.b, cb, a, comp_ov, hit.box, c);
+        if (a_frames[pair.a] == null) a_frames[pair.a] = try computeComponentFrame(a, a_comps, pair.a, ca, c);
+        if (b_frames[pair.b] == null) b_frames[pair.b] = try computeComponentFrame(b, b_comps, pair.b, cb, c);
+        const fa = a_frames[pair.a].?;
+        const fb = b_frames[pair.b].?;
+        const span_ab = try componentObstruction(alloc, a, a_comps, pair.a, ca, fa, b, fb, comp_ov, hit.box, c);
+        const span_ba = try componentObstruction(alloc, b, b_comps, pair.b, cb, fb, a, fa, comp_ov, hit.box, c);
         const span = @min(@max(span_ab, span_ba), comp_cap);
         if (span > hit.depth) hit.depth = span;
     }
