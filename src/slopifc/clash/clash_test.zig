@@ -3087,10 +3087,14 @@ test "hollow pipes crossing or overlapping measure outer-envelope depth with sle
 
         for ([_]f64{ 0.0, 0.001, 0.005 }) |tol| {
             for ([_]u32{ 1, 33 }) |flags| {
+                var pa_sw = pa;
+                pa_sw.id = 2;
+                var pb_sw = pb;
+                pb_sw.id = 1;
                 var c_ab = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = tol } };
                 const r_ab = try engine.run(a, std.testing.allocator, .{ .products = &.{ pa, pb }, .meshes = &.{ ma, mb }, .excluded = .{} }, &c_ab);
                 var c_ba = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = tol } };
-                const r_ba = try engine.run(a, std.testing.allocator, .{ .products = &.{ pb, pa }, .meshes = &.{ ma, mb }, .excluded = .{} }, &c_ba);
+                const r_ba = try engine.run(a, std.testing.allocator, .{ .products = &.{ pb_sw, pa_sw }, .meshes = &.{ ma, mb }, .excluded = .{} }, &c_ba);
 
                 if (tc.max_depth == 0.0) {
                     try std.testing.expectEqual(@as(usize, 0), r_ab.rows.len);
@@ -3278,5 +3282,223 @@ test "hollow pipes crossing or overlapping measure outer-envelope depth with sle
         const r_sub = try engine.run(a, std.testing.allocator, .{ .products = &.{ ps0, ps1 }, .meshes = &.{ sub_pipe, base_pipe }, .excluded = .{} }, &c_sub);
         try std.testing.expectEqual(@as(usize, 1), r_sub.rows.len);
         try std.testing.expect(r_sub.rows[0].penetration_depth_m >= 0.111 and r_sub.rows[0].penetration_depth_m <= 0.115);
+    }
+}
+
+test "hollow pipe-vs-pipe review regressions: tapered sleeve nick, external rib, finite duct, reducer, dumbbell lobes, 1e9 offset, 1024-gon budget (#300)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ident = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+    const across = t.Transform{ .cols = .{ .{ 0, 0, -1 }, .{ 0, 1, 0 }, .{ 1, 0, 0 } }, .offset = @splat(0) };
+    const rot = t.Transform{ .cols = .{ .{ 0.8, -0.6, 0 }, .{ 0.48, 0.64, -0.6 }, .{ 0.36, 0.48, 0.8 } }, .offset = @splat(0) };
+
+    const shiftM = struct {
+        fn run(m: t.Transform, x: f64, y: f64, z: f64) t.Transform {
+            var n = m;
+            n.offset = .{ x, y, z };
+            return n;
+        }
+    }.run;
+    const yrotM = struct {
+        fn run(r: f64) t.Transform {
+            const s = @sin(r);
+            const c = @cos(r);
+            return .{ .cols = .{ .{ c, 0, -s }, .{ 0, 1, 0 }, .{ s, 0, c } }, .offset = @splat(0) };
+        }
+    }.run;
+    const mulM = struct {
+        fn run(lhs: t.Transform, rhs: t.Transform) t.Transform {
+            var m = rhs;
+            for (rhs.cols, 0..) |v, i| m.cols[i] = lhs.apply(v) - lhs.offset;
+            m.offset = lhs.apply(rhs.offset);
+            return m;
+        }
+    }.run;
+    const runDepth = struct {
+        fn run(al: std.mem.Allocator, ms: []const t.Mesh, ma: t.Transform, mb: t.Transform, swap_ids: bool, tol: f64) !f64 {
+            var p = product(if (swap_ids) 2 else 1, 0);
+            var q = product(if (swap_ids) 1 else 2, 0);
+            p.matrix = ma;
+            q.matrix = mb;
+            q.geometry = @intFromBool(ms.len > 1);
+            p.origin = .{ 1e11, -2e11, 3e11 };
+            q.origin = p.origin;
+            var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = tol } };
+            const r = try engine.run(al, std.testing.allocator, .{ .meshes = ms, .products = &.{ p, q }, .excluded = .{} }, &ctrl);
+            return if (r.rows.len == 0) 0 else r.rows[0].penetration_depth_m;
+        }
+    }.run;
+
+    const small = try buildHollowCircleMesh(a, 32, 0.0302, 0.0029, 1.0, ident);
+    const big = try buildHollowCircleMesh(a, 32, 0.0841, 0.0045, 1.0, ident);
+
+    // 1. Finding 1: Inclined tapered reducer staying inside sleeve outer surface (0.2..0.55 mm clearance)
+    //    must stay a tiny wall nick (< 0.6 mm, 0 clashes at 5 mm) in both orientations and ID orders.
+    {
+        const duct = try buildHollowCircleMesh(a, 32, 0.125, 0.0006, 1.0, ident);
+        const tube = try buildSplitEdgeTubeMesh(a, 32, 0.04, 0.02, 0.0029, 1.0, false, ident);
+        for ([_]f64{ 0.08445, 0.0845, 0.0846, 0.0848 }) |x| {
+            const m = shiftM(yrotM(std.math.atan(@as(f64, 0.02))), x, 0, -0.5);
+            for ([2][2]t.Transform{ .{ ident, m }, .{ rot, mulM(rot, m) } }) |pair_m| {
+                const d_ab = try runDepth(a, &.{ duct, tube }, pair_m[0], pair_m[1], false, 0.0);
+                const d_ba = try runDepth(a, &.{ duct, tube }, pair_m[0], pair_m[1], true, 0.0);
+                try std.testing.expect(d_ab > 0 and d_ab < 0.0006);
+                try std.testing.expectApproxEqAbs(d_ab, d_ba, 1e-6);
+                try std.testing.expectEqual(@as(f64, 0), try runDepth(a, &.{ duct, tube }, pair_m[0], pair_m[1], false, 0.005));
+            }
+        }
+    }
+
+    // 2. Finding 2: External 1 mm rib on hollow rectangular duct cleared by DN50 pipe
+    //    must stay ~1.0-1.2 mm (0 clashes at 5 mm) for both parallel and crossing orientations.
+    {
+        var rb = MeshBuilder{ .a = a };
+        for ([_]f64{ -1, -0.0006, -0.0005, 0.0005, 0.0006, 1 }, 0..) |z, i| {
+            const top: f64 = if (i == 2 or i == 3) 0.115 else 0.1;
+            try rb.vertex(.{ -0.2, -0.1, z });
+            try rb.vertex(.{ 0.2, -0.1, z });
+            try rb.vertex(.{ 0.2, top, z });
+            try rb.vertex(.{ -0.2, top, z });
+        }
+        for ([_]f64{ -1, 1 }) |z| {
+            try rb.vertex(.{ -0.199, -0.099, z });
+            try rb.vertex(.{ 0.199, -0.099, z });
+            try rb.vertex(.{ 0.199, 0.099, z });
+            try rb.vertex(.{ -0.199, 0.099, z });
+        }
+        for (0..4) |k| {
+            const i: u32 = @intCast(k);
+            const j = (i + 1) % 4;
+            for (0..5) |l| {
+                const s: u32 = @intCast(l * 4);
+                try rb.quad(i + s, j + s, j + s + 4, i + s + 4);
+            }
+            try rb.quad(i + 24, i + 28, j + 28, j + 24);
+            try rb.quad(i, i + 24, j + 24, j);
+            try rb.quad(i + 20, j + 20, j + 28, i + 28);
+        }
+        const host = rb.mesh();
+        for ([_]f64{ 0.131, 0.136, 0.141 }) |y| {
+            for ([2]t.Transform{ shiftM(ident, 0, y, 0), shiftM(across, 0, y, 0) }) |mb| {
+                const d_ab = try runDepth(a, &.{ host, small }, ident, mb, false, 0.0);
+                const d_ba = try runDepth(a, &.{ host, small }, ident, mb, true, 0.0);
+                try std.testing.expect(d_ab > 0.0005 and d_ab < 0.0015);
+                try std.testing.expectApproxEqAbs(d_ab, d_ba, 1e-6);
+                try std.testing.expectEqual(@as(f64, 0), try runDepth(a, &.{ host, small }, ident, mb, false, 0.005));
+            }
+        }
+    }
+
+    // 3. Finding 3: Finite rectangular host duct shorter than crossing duct height (h = 0.02..0.11,
+    //    specifically h = 0.079 vs 0.081) must preserve full min(2*h, 120 mm) overlap unrotated & rotated.
+    {
+        const rect = try buildBoxOrDuctMesh(a, 0.08, 0.06, 1.0, 0.001, ident);
+        for ([_]struct { h: f64, expected: f64 }{
+            .{ .h = 0.02, .expected = 0.04 },
+            .{ .h = 0.04, .expected = 0.08 },
+            .{ .h = 0.06, .expected = 0.12 },
+            .{ .h = 0.079, .expected = 0.12 },
+            .{ .h = 0.081, .expected = 0.12 },
+            .{ .h = 0.11, .expected = 0.12 },
+        }) |tc| {
+            const host = try buildBoxOrDuctMesh(a, 0.2, 0.1, tc.h, 0.001, ident);
+            for ([2][2]t.Transform{ .{ ident, across }, .{ rot, mulM(rot, across) } }) |pair_m| {
+                const d_ab = try runDepth(a, &.{ host, rect }, pair_m[0], pair_m[1], false, 0.005);
+                const d_ba = try runDepth(a, &.{ host, rect }, pair_m[0], pair_m[1], true, 0.005);
+                try std.testing.expectApproxEqAbs(tc.expected, d_ab, 2e-3);
+                try std.testing.expectApproxEqAbs(d_ab, d_ba, 1e-6);
+            }
+        }
+    }
+
+    // 4. Finding 4: DN50 crossing a 200 mm tapered reducer (r=100..150 mm, 0.6 mm walls)
+    //    must report ~60 mm (not 2.4 mm wall-ray exit).
+    {
+        const red = try buildSplitEdgeTubeMesh(a, 32, 0.1, 0.15, 0.0006, 0.2, false, shiftM(ident, 0, 0, -0.1));
+        const d_ab = try runDepth(a, &.{ red, small }, ident, across, false, 0.005);
+        const d_ba = try runDepth(a, &.{ red, small }, ident, across, true, 0.005);
+        try std.testing.expect(d_ab >= 0.058 and d_ab <= 0.061);
+        try std.testing.expectApproxEqAbs(d_ab, d_ba, 1e-6);
+    }
+
+    // 5. Finding 5: Non-convex dumbbell duct (wide 160 mm lobes joined by a 4 mm throat)
+    //    and L-shaped hollow duct must find the ~60 mm wide-lobe overlap unrotated & rotated.
+    {
+        for ([_]f64{ 0.002, 0.003, 0.02 }) |h| {
+            var db = MeshBuilder{ .a = a };
+            for ([_]f64{ 0, 0.0006 }) |d| {
+                for ([_]f64{ -1, 1 }) |z| {
+                    const x = 0.3 - d;
+                    const w = 0.1 + d;
+                    const y = 0.08 - d;
+                    const k = h - d;
+                    for ([_][2]f64{ .{ -x, -y }, .{ -w, -y }, .{ -w, -k }, .{ w, -k }, .{ w, -y }, .{ x, -y }, .{ x, y }, .{ w, y }, .{ w, k }, .{ -w, k }, .{ -w, y }, .{ -x, y } }) |v| try db.vertex(.{ v[0], v[1], z });
+                }
+            }
+            for (0..12) |k| {
+                const i: u32 = @intCast(k);
+                const j = (i + 1) % 12;
+                try db.quad(i, j, j + 12, i + 12);
+                try db.quad(i + 24, i + 36, j + 36, j + 24);
+                try db.quad(i, i + 24, j + 24, j);
+                try db.quad(i + 12, j + 12, j + 36, i + 36);
+            }
+            const dumbbell = db.mesh();
+            for ([2][2]t.Transform{ .{ ident, across }, .{ rot, mulM(rot, across) } }) |pair_m| {
+                const d_ab = try runDepth(a, &.{ dumbbell, small }, pair_m[0], pair_m[1], false, 0.005);
+                const d_ba = try runDepth(a, &.{ dumbbell, small }, pair_m[0], pair_m[1], true, 0.005);
+                try std.testing.expect(d_ab >= 0.058 and d_ab <= 0.061);
+                try std.testing.expectApproxEqAbs(d_ab, d_ba, 1e-6);
+            }
+        }
+    }
+
+    // 6. Inner sleeve continuity (gap = 0..1e-4) and sloped sleeve threshold (theta <= 0.106 vs 0.108).
+    {
+        for ([_]f64{ 0.0, 2e-8, 1e-6, 1e-4 }) |gap| {
+            const off = @as(f64, big.vertices[0]) - @as(f64, small.vertices[0]) - gap;
+            try std.testing.expectEqual(@as(f64, 0), try runDepth(a, &.{ big, small }, ident, shiftM(ident, 0, off, 0), false, 0.005));
+        }
+        const short_sl = try buildHollowCircleMesh(a, 32, 0.0841, 0.0045, 0.5, ident);
+        const long_p = try buildHollowCircleMesh(a, 32, 0.0302, 0.0029, 1.5, ident);
+        for ([_]f64{ 0.01, 0.098, 0.102, 0.106 }) |theta| {
+            try std.testing.expectEqual(@as(f64, 0), try runDepth(a, &.{ short_sl, long_p }, ident, yrotM(theta), false, 0.005));
+        }
+        try std.testing.expect((try runDepth(a, &.{ short_sl, long_p }, ident, yrotM(0.108), false, 0.005)) >= 0.058);
+    }
+
+    // 7. Large direct transform translation (up to 1e9) keeps full ~60 mm outer-envelope depth.
+    {
+        for ([_]f64{ 0, 1e6, 1e8, 1e9 }) |off| {
+            const m = shiftM(rot, off, off, off);
+            const d_ab = try runDepth(a, &.{ big, small }, m, mulM(m, across), false, 0.005);
+            const d_ba = try runDepth(a, &.{ big, small }, m, mulM(m, across), true, 0.005);
+            try std.testing.expect(d_ab >= 0.058 and d_ab <= 0.061);
+            try std.testing.expectApproxEqAbs(d_ab, d_ba, 1e-5);
+        }
+    }
+
+    // 8. Finding 6: 1,024-sided hollow pipe nicking inside 1,024-sided sleeve stays fast,
+    //    strictly work-budgeted (no unbudgeted O(N*M) loop), and honours cancellation.
+    {
+        const sleeve_hi = try buildHollowCircleMesh(a, 1024, 0.0841, 0.0045, 1.0, ident);
+        const inner_hi = try buildHollowCircleMesh(a, 1024, 0.0302, 0.0029, 1.0, ident);
+        var p0 = product(1, 0);
+        p0.origin = @splat(0);
+        p0.geometry = 0;
+        var p1 = product(2, 0);
+        p1.origin = @splat(0);
+        p1.geometry = 1;
+        p1.matrix.offset = .{ 0, 0.050, 0 }; // 0.6 mm nick into inner sleeve wall (stays inside outer wall)
+        var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005, .work_budget = 2_000_000 } };
+        const res = try engine.run(a, std.testing.allocator, .{ .meshes = &.{ sleeve_hi, inner_hi }, .products = &.{ p0, p1 }, .excluded = .{} }, &ctrl);
+        try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+        try std.testing.expect(res.work < 2_000_000);
+        // Tighter work budget and late cancellation must trip promptly inside hollow checks.
+        var tight = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005, .work_budget = res.work - 10 } };
+        try std.testing.expectError(error.WorkBudget, engine.run(a, std.testing.allocator, .{ .meshes = &.{ sleeve_hi, inner_hi }, .products = &.{ p0, p1 }, .excluded = .{} }, &tight));
+        var cancel = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005, .cancel_at_work = res.work - 10 } };
+        try std.testing.expectError(error.Cancelled, engine.run(a, std.testing.allocator, .{ .meshes = &.{ sleeve_hi, inner_hi }, .products = &.{ p0, p1 }, .excluded = .{} }, &cancel));
     }
 }
