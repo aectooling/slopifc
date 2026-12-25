@@ -3607,13 +3607,32 @@ fn firstTriangulatedFaceSetPoint(file: *const IfcFile, e: EntityInstance) ?taxon
         const cpl_id = cursor.refAt(0) orelse return null;
         const pn_attr = cursor.attribute(4);
         const flags_attr = if (is_tin) cursor.attribute(5) else null;
-        var coord_indices = cursor.triangulatedFaceCoordIndices() orelse return null;
+        if (cursor.triangulatedFaceCoordIndices()) |coord_init| {
+            var coord_indices = coord_init;
+            var face_i: u32 = 0;
+            while (coord_indices.next()) |tri| : (face_i += 1) {
+                if (flags_attr) |fa| if (fa.kind == .list) {
+                    if (fa.child(face_i)) |fv| if (fv.kind == .integer and fv.integer < 0) continue;
+                };
+                for (tri) |one_based| {
+                    const target = resolveLazyPnIndex(pn_attr, one_based) orelse continue;
+                    if (pointAtIndex3D(file, cpl_id, target)) |pt| return pt;
+                }
+            }
+            return null;
+        }
+        const coord_attr = cursor.attribute(3) orelse return null;
+        if (coord_attr.kind != .list) return null;
         var face_i: u32 = 0;
-        while (coord_indices.next()) |tri| : (face_i += 1) {
+        while (coord_attr.child(face_i)) |tri_attr| : (face_i += 1) {
             if (flags_attr) |fa| if (fa.kind == .list) {
                 if (fa.child(face_i)) |fv| if (fv.kind == .integer and fv.integer < 0) continue;
             };
-            for (tri) |one_based| {
+            if (tri_attr.kind != .list) continue;
+            var vi: u32 = 0;
+            while (tri_attr.child(vi)) |entry| : (vi += 1) {
+                if (entry.kind != .integer or entry.integer <= 0) continue;
+                const one_based = std.math.cast(u32, entry.integer) orelse continue;
                 const target = resolveLazyPnIndex(pn_attr, one_based) orelse continue;
                 if (pointAtIndex3D(file, cpl_id, target)) |pt| return pt;
             }
@@ -3641,38 +3660,61 @@ fn firstTriangulatedFaceSetPoint(file: *const IfcFile, e: EntityInstance) ?taxon
     return null;
 }
 
+fn firstPolygonalFacePoint(
+    file: *const IfcFile,
+    cpl_id: u64,
+    face_id: u64,
+    pn_lazy: ?@import("../parser/lazy_value.zig").Value,
+    pn_decoded: ?[]const entity_mod.Argument,
+) ?taxonomy_mod.Point3 {
+    // Handle both cursor-backed and decoded IfcIndexedPolygonalFace /
+    // IfcIndexedPolygonalFaceWithVoids children regardless of whether the
+    // parent IfcPolygonalFaceSet is cursor-backed or decoded.
+    if (file.cursorById(face_id)) |face_cursor| {
+        if (face_cursor.indexedPolygonalFaceCoordIndices()) |idx_init| {
+            var idx_it = idx_init;
+            while (idx_it.next()) |one_based| {
+                const target = if (pn_lazy != null)
+                    resolveLazyPnIndex(pn_lazy, one_based)
+                else
+                    resolveDecodedPnIndex(pn_decoded, @intCast(one_based));
+                if (pointAtIndex3D(file, cpl_id, target orelse continue)) |pt| return pt;
+            }
+            return null;
+        }
+        const coord_attr = face_cursor.attribute(0) orelse return null;
+        if (coord_attr.kind != .list) return null;
+        var ci: u32 = 0;
+        while (coord_attr.child(ci)) |entry| : (ci += 1) {
+            if (entry.kind != .integer or entry.integer <= 0) continue;
+            const target = if (pn_lazy != null) blk: {
+                const one_based = std.math.cast(u32, entry.integer) orelse continue;
+                break :blk resolveLazyPnIndex(pn_lazy, one_based);
+            } else resolveDecodedPnIndex(pn_decoded, entry.integer);
+            if (pointAtIndex3D(file, cpl_id, target orelse continue)) |pt| return pt;
+        }
+        return null;
+    }
+    const face = file.byId(face_id) orelse return null;
+    const coord_idx = face.listAt(0) orelse return null;
+    for (coord_idx) |arg| {
+        const one_based_i = argInt(arg.value) orelse continue;
+        const target = if (pn_lazy != null) blk: {
+            const one_based = std.math.cast(u32, one_based_i) orelse continue;
+            break :blk resolveLazyPnIndex(pn_lazy, one_based);
+        } else resolveDecodedPnIndex(pn_decoded, one_based_i);
+        if (pointAtIndex3D(file, cpl_id, target orelse continue)) |pt| return pt;
+    }
+    return null;
+}
+
 fn firstPolygonalFaceSetPoint(file: *const IfcFile, e: EntityInstance) ?taxonomy_mod.Point3 {
     if (file.cursorById(e.id)) |cursor| {
         const cpl_id = cursor.refAt(0) orelse return null;
         const pn_attr = cursor.attribute(3);
         var faces = cursor.refListAt(2) catch return null;
         while (faces.next() catch null) |face_id| {
-            if (file.cursorById(face_id)) |face_cursor| {
-                if (face_cursor.indexedPolygonalFaceCoordIndices()) |idx_init| {
-                    var idx_it = idx_init;
-                    while (idx_it.next()) |one_based| {
-                        const target = resolveLazyPnIndex(pn_attr, one_based) orelse continue;
-                        if (pointAtIndex3D(file, cpl_id, target)) |pt| return pt;
-                    }
-                    continue;
-                }
-                const coord_attr = face_cursor.attribute(0) orelse continue;
-                if (coord_attr.kind != .list) continue;
-                var ci: u32 = 0;
-                while (coord_attr.child(ci)) |entry| : (ci += 1) {
-                    if (entry.kind != .integer or entry.integer <= 0) continue;
-                    const one_based = std.math.cast(u32, entry.integer) orelse continue;
-                    const target = resolveLazyPnIndex(pn_attr, one_based) orelse continue;
-                    if (pointAtIndex3D(file, cpl_id, target)) |pt| return pt;
-                }
-            } else if (file.byId(face_id)) |face| {
-                const coord_idx = face.listAt(0) orelse continue;
-                for (coord_idx) |arg| {
-                    const one_based = std.math.cast(u32, argInt(arg.value) orelse continue) orelse continue;
-                    const target = resolveLazyPnIndex(pn_attr, one_based) orelse continue;
-                    if (pointAtIndex3D(file, cpl_id, target)) |pt| return pt;
-                }
-            }
+            if (firstPolygonalFacePoint(file, cpl_id, face_id, pn_attr, null)) |pt| return pt;
         }
         return null;
     }
@@ -3680,13 +3722,8 @@ fn firstPolygonalFaceSetPoint(file: *const IfcFile, e: EntityInstance) ?taxonomy
     const faces = e.listAt(2) orelse return null;
     const pn_list = e.listAt(3);
     for (faces) |face_arg| {
-        const face = file.byId(face_arg.value.asRef() orelse continue) orelse continue;
-        const coord_idx = face.listAt(0) orelse continue;
-        for (coord_idx) |arg| {
-            const one_based = argInt(arg.value) orelse continue;
-            const target = resolveDecodedPnIndex(pn_list, one_based) orelse continue;
-            if (pointAtIndex3D(file, cpl_id, target)) |pt| return pt;
-        }
+        const face_id = face_arg.value.asRef() orelse continue;
+        if (firstPolygonalFacePoint(file, cpl_id, face_id, null, pn_list)) |pt| return pt;
     }
     return null;
 }

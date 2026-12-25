@@ -1320,14 +1320,9 @@ const Cutting = struct {
         return curve_pad + tol_slack;
     }
 
-    fn openingItemMissesBox(self: *Cutting, probe_a: A, host_box: planar.Box, item: Entity, transform: Mat4, nodes: *usize) geom.GeomError!bool {
-        const frame = geom.affine(transform) orelse return false;
-        // Sampling limits (GeometryTooLarge) on an opening must never drop an
-        // otherwise renderable host; conservatively treat the opening as reaching.
-        const local_quality = geom.transform_quality(self.quality, self.placement, transform, null) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return false;
-        };
+    const BoundsProbe = enum { misses, hits, retry_coarse, failed };
+
+    fn openingItemMissesBoxWithQuality(self: *Cutting, probe_a: A, host_box: planar.Box, item: Entity, transform: Mat4, reflected: bool, local_quality: Quality, nodes: *usize) geom.GeomError!BoundsProbe {
         var ignored: Issues = .{};
         var item_curved = false;
         var tree: Tree = .{
@@ -1336,7 +1331,7 @@ const Cutting = struct {
             .openings = self.index,
             .placement = self.placement,
             .transform = transform,
-            .reflected = frame.reflected,
+            .reflected = reflected,
             .sizes = sizesOf(transform),
             .issues = &ignored,
             .quality = local_quality,
@@ -1347,20 +1342,43 @@ const Cutting = struct {
             var there: planar.Box = .{};
             for (bounds.verts) |p| there.add(transform.transformPoint(p));
             const pad: f64 = if (item_curved) self.curvedBoundsPad(item, there, local_quality, transform) else 0.0;
-            return boxesDisjoint(host_box, there, pad);
+            return if (boxesDisjoint(host_box, there, pad)) .misses else .hits;
         } else |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err == error.GeometryTooLarge and local_quality != null and self.budget.work > 0) return .retry_coarse;
         }
         const value = tree.operand(item) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            return false;
+            if (err == error.GeometryTooLarge and local_quality != null and self.budget.work > 0) return .retry_coarse;
+            return .failed;
         };
         for (value.add.items) |s| {
             const there = planar.Box.of(s.verts);
             const pad: f64 = if (tree.curved) self.curvedBoundsPad(item, there, local_quality, transform) else 0.0;
-            if (!boxesDisjoint(host_box, there, pad)) return false;
+            if (!boxesDisjoint(host_box, there, pad)) return .hits;
         }
-        return true;
+        return .misses;
+    }
+
+    fn openingItemMissesBox(self: *Cutting, probe_a: A, host_box: planar.Box, item: Entity, transform: Mat4, nodes: *usize) geom.GeomError!bool {
+        const frame = geom.affine(transform) orelse return false;
+        // Sampling limits (GeometryTooLarge) on an opening must never drop an
+        // otherwise renderable host or misclassify a clearly distant opening:
+        // fall back to a coarse bounds-only probe with conservative sagitta
+        // padding before treating the opening as reaching.
+        const local_quality: Quality = geom.transform_quality(self.quality, self.placement, transform, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.GeometryTooLarge => null,
+            else => return false,
+        };
+        return switch (try self.openingItemMissesBoxWithQuality(probe_a, host_box, item, transform, frame.reflected, local_quality, nodes)) {
+            .misses => true,
+            .hits, .failed => false,
+            .retry_coarse => switch (try self.openingItemMissesBoxWithQuality(probe_a, host_box, item, transform, frame.reflected, null, nodes)) {
+                .misses => true,
+                .hits, .retry_coarse, .failed => false,
+            },
+        };
     }
 
     /// The item as a closed solid, or the mesh in its place.
@@ -1721,6 +1739,10 @@ const Cutting = struct {
                 if (!std.math.isFinite(next_vol6) or next_vol6 > orig_vol6 + @max(orig_vol6 * 1e-5, 6e-6)) {
                     break :blk error.BooleanOperationFailed;
                 }
+                // If subtraction removed no net volume (e.g. re-cutting an already
+                // cut hole with sub-tolerance plane refitting), leave the host
+                // solid unmodified instead of introducing re-triangulation drift.
+                if (next_vol6 >= orig_vol6) break :blk null;
             }
             break :blk candidate;
         } catch |err| {

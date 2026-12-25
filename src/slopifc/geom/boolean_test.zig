@@ -1986,33 +1986,44 @@ test "opening curve limits preserve renderable open host (#188)" {
         .max_segments = 8,
     };
     for ([_]bool{ false, true }) |inherited| {
-        var m = try Model.init(testing.allocator);
-        defer m.text.deinit();
-        try m.declare(1e-5);
-        const pts = try m.add("IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)))", .{});
-        const sheet = try m.add("IFCTRIANGULATEDFACESET(#{d},$,.F.,((1,2,3)),$)", .{pts});
-        const cutter = try m.rod(.{ 50, 0, 0 }, .{ 52, 0, 0 }, 0.05);
-        const host = if (inherited) blk: {
-            const part = try m.wall(sheet, &.{});
-            const parent = try m.add("IFCELEMENTASSEMBLY('asm',$,$,$,$,#4,$,$,$,$)", .{});
-            _ = try m.add("IFCRELAGGREGATES('agg',$,$,$,#{d},(#{d}))", .{ parent, part });
-            try m.open(parent, cutter);
-            break :blk part;
-        } else try m.wall(sheet, &.{cutter});
-        var file = try m.parse();
-        defer file.deinit();
-        var ctx = try full.PreparationContext.initWithQuality(testing.allocator, &file, 0, quality);
-        defer ctx.deinit();
-        var records: [8]geom.diagnostic.Record = undefined;
-        var report: geom.diagnostic.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
-        const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
-        defer {
-            for (groups) |*g| g.mesh.deinit();
-            testing.allocator.free(groups);
-        }
-        try testing.expectEqual(@as(usize, 1), groups.len);
-        for (report.details()) |rec| {
-            try testing.expect(rec.reason != .resource_limit);
+        for ([_]bool{ true, false }) |far| {
+            var m = try Model.init(testing.allocator);
+            defer m.text.deinit();
+            try m.declare(1e-5);
+            const pts = try m.add("IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)))", .{});
+            const sheet = try m.add("IFCTRIANGULATEDFACESET(#{d},$,.F.,((1,2,3)),$)", .{pts});
+            const cutter = if (far)
+                try m.rod(.{ 50, 0, 0 }, .{ 52, 0, 0 }, 0.05)
+            else
+                try m.rod(.{ 0, 0, 0 }, .{ 2, 0, 0 }, 0.05);
+            const host = if (inherited) blk: {
+                const part = try m.wall(sheet, &.{});
+                const parent = try m.add("IFCELEMENTASSEMBLY('asm',$,$,$,$,#4,$,$,$,$)", .{});
+                _ = try m.add("IFCRELAGGREGATES('agg',$,$,$,#{d},(#{d}))", .{ parent, part });
+                try m.open(parent, cutter);
+                break :blk part;
+            } else try m.wall(sheet, &.{cutter});
+            var file = try m.parse();
+            defer file.deinit();
+            var ctx = try full.PreparationContext.initWithQuality(testing.allocator, &file, 0, quality);
+            defer ctx.deinit();
+            var records: [8]geom.diagnostic.Record = undefined;
+            var report: geom.diagnostic.Report = .{ .mode = if (far and inherited) .strict else .best_effort, .capture_details = true, .records = &records };
+            const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+            defer {
+                for (groups) |*g| g.mesh.deinit();
+                testing.allocator.free(groups);
+            }
+            try testing.expectEqual(@as(usize, 1), groups.len);
+            if (far and inherited) {
+                try testing.expectEqual(@as(usize, 0), report.details().len);
+            } else if (far) {
+                try testing.expectEqual(@as(usize, 1), report.details().len);
+                try testing.expectEqual(Detail.opening_no_intersection, report.details()[0].detail);
+            } else {
+                try testing.expectEqual(@as(usize, 1), report.details().len);
+                try testing.expectEqual(Detail.unsupported_opening, report.details()[0].detail);
+            }
         }
     }
 }

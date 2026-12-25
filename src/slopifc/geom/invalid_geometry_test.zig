@@ -2244,3 +2244,79 @@ test "large-coordinate IfcFacetedBrep wall with opening renders across parseByte
         }
     }
 }
+
+test "large-coordinate IfcPolygonalFaceSet wall with opening renders across parseBytes, loadFromBytes, and loadFromRecordStore (#235)" {
+    const prepared = @import("prepared_geometry.zig");
+    const IfcFile = @import("../parser/ifc_file.zig").IfcFile;
+    const unit_decl = "#900=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#901=IFCUNITASSIGNMENT((#900));#902=IFCPROJECT('P',$,$,$,$,$,$,$,#901);";
+    const dist: f64 = 5_000_000.0;
+    for ([_]bool{ false, true }) |rotated_mapped| {
+        var buf: std.Io.Writer.Allocating = .init(a);
+        defer buf.deinit();
+        const w = &buf.writer;
+        try w.writeAll("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n");
+        try w.writeAll(unit_decl ++ "\n");
+        try w.writeAll("#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCAXIS2PLACEMENT3D(#1,$,$);\n#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);\n");
+        if (rotated_mapped) {
+            try w.writeAll("#5=IFCDIRECTION((0.,0.,1.));\n#6=IFCDIRECTION((0.6,0.8,0.));\n#7=IFCAXIS2PLACEMENT3D(#1,#5,#6);\n#4=IFCLOCALPLACEMENT($,#7);\n");
+        } else {
+            try w.writeAll("#4=IFCLOCALPLACEMENT($,#2);\n");
+        }
+        const scale: f64 = if (rotated_mapped) 0.5 else 1.0;
+        try w.print("#10=IFCCARTESIANPOINTLIST3D((({d:.3},{d:.3},0.),({d:.3},{d:.3},0.),({d:.3},{d:.3},0.),({d:.3},{d:.3},0.),({d:.3},{d:.3},{d:.3}),({d:.3},{d:.3},{d:.3}),({d:.3},{d:.3},{d:.3}),({d:.3},{d:.3},{d:.3})));\n", .{
+            (dist + 0.0) * scale, (dist + 0.0) * scale,
+            (dist + 4.0) * scale, (dist + 0.0) * scale,
+            (dist + 4.0) * scale, (dist + 0.2) * scale,
+            (dist + 0.0) * scale, (dist + 0.2) * scale,
+            (dist + 0.0) * scale, (dist + 0.0) * scale, 3.0 * scale,
+            (dist + 4.0) * scale, (dist + 0.0) * scale, 3.0 * scale,
+            (dist + 4.0) * scale, (dist + 0.2) * scale, 3.0 * scale,
+            (dist + 0.0) * scale, (dist + 0.2) * scale, 3.0 * scale,
+        });
+        try w.writeAll(
+            "#31=IFCINDEXEDPOLYGONALFACE((4,3,2,1));\n#32=IFCINDEXEDPOLYGONALFACE((5,6,7,8));\n" ++
+                "#33=IFCINDEXEDPOLYGONALFACE((1,2,6,5));\n#34=IFCINDEXEDPOLYGONALFACE((2,3,7,6));\n" ++
+                "#35=IFCINDEXEDPOLYGONALFACE((3,4,8,7));\n#36=IFCINDEXEDPOLYGONALFACE((4,1,5,8));\n" ++
+                "#40=IFCPOLYGONALFACESET(#10,.T.,(#31,#32,#33,#34,#35,#36),$);\n",
+        );
+        if (rotated_mapped) {
+            try w.writeAll("#41=IFCSHAPEREPRESENTATION(#3,'Body','Tessellation',(#40));\n#42=IFCREPRESENTATIONMAP(#2,#41);\n#43=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,2.,$);\n#44=IFCMAPPEDITEM(#42,#43);\n#45=IFCSHAPEREPRESENTATION(#3,'Body','MappedRepresentation',(#44));\n#46=IFCPRODUCTDEFINITIONSHAPE($,$,(#45));\n");
+        } else {
+            try w.writeAll("#45=IFCSHAPEREPRESENTATION(#3,'Body','Tessellation',(#40));\n#46=IFCPRODUCTDEFINITIONSHAPE($,$,(#45));\n");
+        }
+        try w.writeAll("#50=IFCWALL('000000000000000000235J',$,'pfs-wall',$,$,#4,#46,$,$);\n");
+        try w.print("#60=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.4);\n#61=IFCCARTESIANPOINT(({d:.3},{d:.3},1.));\n#62=IFCAXIS2PLACEMENT3D(#61,$,$);\n#63=IFCDIRECTION((0.,0.,1.));\n#64=IFCEXTRUDEDAREASOLID(#60,#62,#63,1.);\n", .{ dist + 2.0, dist + 0.1 });
+        try w.writeAll("#65=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#64));\n#66=IFCPRODUCTDEFINITIONSHAPE($,$,(#65));\n");
+        try w.writeAll("#67=IFCOPENINGELEMENT('000000000000000000235K',$,'op',$,$,#4,#66,$,.OPENING.);\n");
+        try w.writeAll("#68=IFCRELVOIDSELEMENT('000000000000000000235L',$,$,$,#50,#67);\n");
+        try w.writeAll("ENDSEC;\nEND-ISO-10303-21;\n");
+
+        const void_flags = flags | prepared.prepare_flag_coordinate_to_origin | prepared.prepare_flag_include_bounds | prepared.prepare_flag_include_normals | prepared.prepare_flag_subtract_openings;
+        for ([_]u8{ 0, 1, 2 }) |loader| {
+            var store: ?parser.RecordStore = null;
+            defer if (store) |*s| s.deinit();
+            var file = switch (loader) {
+                0 => try parser.parseBytes(a, buf.written(), "pfs-far.ifc"),
+                1 => blk: {
+                    var f = IfcFile.init(a, "pfs-far-bytes.ifc");
+                    errdefer f.deinit();
+                    try f.loadFromBytes(buf.written());
+                    break :blk f;
+                },
+                else => blk: {
+                    store = try parser.RecordStore.initOwned(a, try a.dupe(u8, buf.written()));
+                    var f = IfcFile.init(a, "pfs-far-store.ifc");
+                    errdefer f.deinit();
+                    try f.loadFromRecordStore(&store.?);
+                    break :blk f;
+                },
+            };
+            defer file.deinit();
+            var report: diag.Report = .{ .mode = .strict };
+            var res = try native.buildSelectedReported(a, &file, void_flags, null, null, &report);
+            defer res.render_storage.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), report.observed_count);
+            try std.testing.expectEqual(@as(usize, 1), res.render.instance_count);
+        }
+    }
+}

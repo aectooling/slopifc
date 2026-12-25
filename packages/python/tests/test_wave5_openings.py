@@ -247,9 +247,10 @@ def test_issue_235_large_coordinate_slabs_all_drawn(tmp_path, distance):
     assert ("invalid_geometry", "render_precision") not in reasons
     assert min(cut_vols.values()) >= 23.95 and max(cut_vols.values()) <= 23.99
     # Subtraction must never add material or create faces across an open through-hole.
-    # Anchored slabs (distance >= 10 km) stay within 1e-4 m^3 (0.1 L); unanchored
-    # slabs up to 5 km still stay well within binary32 quantization (< 5e-4 m^3).
-    vol_tol = 1e-4 if distance >= 10_000 else 5e-4
+    # Distant anchored slabs (distance >= 100 km) satisfy exact monotonicity
+    # (vol_after <= vol_before); 10 km stays within 1e-6 m^3; unanchored slabs
+    # up to 5 km stay within binary32 quantization (< 5e-4 m^3).
+    vol_tol = 0.0 if distance >= 100_000 else (1e-6 if distance >= 10_000 else 5e-4)
     open_hole_count = 0
     for eid, vol_after in cut_vols.items():
         vol_before = uncut_vols[eid]
@@ -434,6 +435,96 @@ def test_issue_235_large_coordinate_faceted_brep_wall(tmp_path, distance):
         new("IfcRelContainedInSpatialStructure", slopifc.generate_global_id(), None, None, None, [wall], Ref(boot.site))
 
     path = tmp_path / f"brep_wall_{int(distance)}.ifc"
+    model.save(path)
+    model.close()
+    with slopifc.open(path) as file:
+        g = file.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict", diagnostic_capacity=16))
+        assert len(g.instances.entity_indices) == 1
+        assert g.report["records"] == []
+        vol = _mesh_volume(g.instance_mesh(0))
+        assert math.isclose(vol, 2.20, abs_tol=1e-3)
+
+
+@pytest.mark.parametrize("rotated_mapped", [False, True])
+def test_issue_235_large_coordinate_polygonal_face_set_wall(tmp_path, rotated_mapped):
+    """A 4x0.2x3 m IfcPolygonalFaceSet wall at 5,000 km with an opening renders cleanly in strict mode."""
+    distance = 5_000_000.0
+    model = slopifc.create("IFC4")
+    boot = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+    with model.transaction() as tx:
+        new = lambda kind, *a: Ref(tx.create_typed(kind, a))
+        origin = new("IfcCartesianPoint", [0.0, 0.0, 0.0])
+        axis_id = new("IfcAxis2Placement3D", origin, None, None)
+        if rotated_mapped:
+            place = new(
+                "IfcLocalPlacement",
+                None,
+                new(
+                    "IfcAxis2Placement3D",
+                    origin,
+                    new("IfcDirection", [0.0, 0.0, 1.0]),
+                    new("IfcDirection", [0.6, 0.8, 0.0]),
+                ),
+            )
+        else:
+            place = new("IfcLocalPlacement", None, axis_id)
+        scale = 0.5 if rotated_mapped else 1.0
+        pts = [
+            [(distance + x) * scale, (distance + y) * scale, z * scale]
+            for z in (0.0, 3.0)
+            for x, y in ((0.0, 0.0), (4.0, 0.0), (4.0, 0.2), (0.0, 0.2))
+        ]
+        cpl = new("IfcCartesianPointList3D", pts)
+        quads = [
+            [4, 3, 2, 1],
+            [5, 6, 7, 8],
+            [1, 2, 6, 5],
+            [2, 3, 7, 6],
+            [3, 4, 8, 7],
+            [4, 1, 5, 8],
+        ]
+        faces = [new("IfcIndexedPolygonalFace", q) for q in quads]
+        pfs = new("IfcPolygonalFaceSet", cpl, True, faces, None)
+        if rotated_mapped:
+            src_rep = new("IfcShapeRepresentation", Ref(boot.body_context), "Body", "Tessellation", [pfs])
+            rep_map = new("IfcRepresentationMap", axis_id, src_rep)
+            op_xform = new("IfcCartesianTransformationOperator3D", None, None, origin, 2.0, None)
+            mapped = new("IfcMappedItem", rep_map, op_xform)
+            wall_rep = new("IfcShapeRepresentation", Ref(boot.body_context), "Body", "MappedRepresentation", [mapped])
+        else:
+            wall_rep = new("IfcShapeRepresentation", Ref(boot.body_context), "Body", "Tessellation", [pfs])
+        wall_shape = new("IfcProductDefinitionShape", None, None, [wall_rep])
+        wall = new("IfcWall", slopifc.generate_global_id(), None, None, None, None, place, wall_shape, None, None)
+
+        cut_solid = new(
+            "IfcExtrudedAreaSolid",
+            new("IfcRectangleProfileDef", E("AREA"), None, None, 1.0, 0.4),
+            new("IfcAxis2Placement3D", new("IfcCartesianPoint", [distance + 2.0, distance + 0.1, 1.0]), None, None),
+            new("IfcDirection", [0.0, 0.0, 1.0]),
+            1.0,
+        )
+        op_shape = new(
+            "IfcProductDefinitionShape",
+            None,
+            None,
+            [new("IfcShapeRepresentation", Ref(boot.body_context), "Body", "SweptSolid", [cut_solid])],
+        )
+        opening = new(
+            "IfcOpeningElement",
+            slopifc.generate_global_id(),
+            None,
+            None,
+            None,
+            None,
+            place,
+            op_shape,
+            None,
+            E("OPENING"),
+        )
+        new("IfcRelVoidsElement", slopifc.generate_global_id(), None, None, None, wall, opening)
+        new("IfcRelContainedInSpatialStructure", slopifc.generate_global_id(), None, None, None, [wall], Ref(boot.site))
+
+    path = tmp_path / f"pfs_wall_{'rot' if rotated_mapped else 'aligned'}.ifc"
     model.save(path)
     model.close()
     with slopifc.open(path) as file:
@@ -692,8 +783,9 @@ def test_issue_188_curved_opening_bounds_not_falsely_disjoint(tmp_path, inherite
 
 
 @pytest.mark.parametrize("inherited", [False, True])
-def test_issue_188_opening_curve_limit_preserves_renderable_host(tmp_path, inherited):
-    """CurveQuality limits hit while probing a distant opening must never drop an otherwise renderable host."""
+@pytest.mark.parametrize("far", [True, False])
+def test_issue_188_opening_curve_limit_preserves_renderable_host(tmp_path, inherited, far):
+    """CurveQuality limits hit while probing a distant opening must preserve the host and classify disjointness cleanly."""
     model = slopifc.create("IFC4")
     at = model.bootstrap("LimitProbe", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
     with model.transaction() as tx:
@@ -711,15 +803,16 @@ def test_issue_188_opening_curve_limit_preserves_renderable_host(tmp_path, inher
         sheet_item = new("IfcTriangulatedFaceSet", sheet_pts, None, False, [[1, 2, 3]], None)
         sheet = root("IfcPlate", "Open sheet", None, None, place, shape(sheet_item, "Tessellation"), None, None)
 
+        x0 = 50.0 if far else 0.0
         rod_item = new(
             "IfcSweptDiskSolid",
-            new("IfcPolyline", [point(50.0, 0.0, 0.0), point(52.0, 0.0, 0.0)]),
+            new("IfcPolyline", [point(x0, 0.0, 0.0), point(x0 + 2.0, 0.0, 0.0)]),
             0.05,
             None,
             None,
             None,
         )
-        opening = root("IfcOpeningElement", "Far rod opening", None, None, place, shape(rod_item, "AdvancedSweptSolid"), None, E("OPENING"))
+        opening = root("IfcOpeningElement", "Rod opening", None, None, place, shape(rod_item, "AdvancedSweptSolid"), None, E("OPENING"))
 
         if inherited:
             parent = root("IfcElementAssembly", "Assembly", None, None, place, None, None, None, None)
@@ -730,16 +823,24 @@ def test_issue_188_opening_curve_limit_preserves_renderable_host(tmp_path, inher
             root("IfcRelVoidsElement", None, None, sheet, opening)
             root("IfcRelContainedInSpatialStructure", None, None, [sheet], Ref(at.storey))
 
-    path = tmp_path / f"curve_limit_{'inh' if inherited else 'dir'}.ifc"
+    path = tmp_path / f"curve_limit_{'inh' if inherited else 'dir'}_{'far' if far else 'hit'}.ifc"
     model.save(path)
     model.close()
     with slopifc.open(path) as file:
+        mode = "strict" if (far and inherited) else "best_effort"
         g = file.prepare_geometry(
             slopifc.GeometryOptions(
-                diagnostics="best_effort",
+                diagnostics=mode,
                 diagnostic_capacity=16,
                 curve_quality=slopifc.CurveQuality(0.0005, 0.35, 8),
             )
         )
         assert len(g.instances.entity_indices) == 1
-        assert all(r["reason"] != "resource_limit" for r in g.report["records"])
+        details = [(r["reason"], r["detail"]) for r in g.report["records"] if r["reason"] != "absent_representation"]
+        assert all(reason != "resource_limit" for reason, _ in details)
+        if far and inherited:
+            assert details == []
+        elif far:
+            assert details == [("opening_fallback", "opening_no_intersection")]
+        else:
+            assert ("opening_fallback", "unsupported_opening") in details
