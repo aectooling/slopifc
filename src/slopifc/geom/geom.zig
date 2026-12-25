@@ -16,6 +16,8 @@ const mapping_mod = @import("mapping.zig");
 const scope_mod = @import("scope.zig");
 const void_graph_mod = @import("void_graph.zig");
 const mesh_cache_mod = @import("mesh_cache.zig");
+const structural_cache_mod = @import("structural_cache.zig");
+const spatial_holes_mod = @import("spatial_holes.zig");
 const preparation_context_mod = @import("preparation_context.zig");
 const mesh_mod = @import("mesh.zig");
 const pure_mesh_mod = @import("pure_mesh.zig");
@@ -78,6 +80,8 @@ test {
     _ = @import("profile_test.zig");
     _ = @import("profile_sections.zig");
     _ = @import("sectioned_solid.zig");
+    _ = @import("spatial_holes.zig");
+    _ = @import("structural_cache.zig");
     _ = @import("swept_area_solid.zig");
     _ = @import("trimmed_surface.zig");
     _ = @import("nurbs.zig");
@@ -427,76 +431,288 @@ fn checkExtrudeCoordinatesWithPrecision(alloc: std.mem.Allocator, points: []cons
     if (!try sourceRingResolvesRounding(alloc, points, sweep, normal, tolerance, precision, used_precision, samples)) return error.IncompleteGeometry;
 }
 
-/// Edges are paired along one axis only, so a slab with 1,000 round holes
-/// compares some 5,000,000 pairs, nearly all of them far apart.
+/// 2D-BVH accelerated hole-separation proof: checks only ring/edge pairs whose
+/// projected 2D bounding boxes overlap within `tolerance`, keeping multi-thousand
+/// hole slabs O(N log N) regardless of aspect ratio.
 const max_hole_edge_pairs = 1 << 26;
 
 pub fn checkExtrudeHoleSeparation(alloc: std.mem.Allocator, outer: []const taxonomy_mod.Point3, holes: []const []const taxonomy_mod.Point3, dir: taxonomy_mod.Vec3, depth: f64) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!void {
     if (holes.len == 0) return;
+    if (@import("planar_boolean.zig").cancellation) |token| if (token.load(.monotonic) != 0) return error.OutOfMemory;
     const unit = vec.normalize(dir) orelse return;
     const sweep = vec.scale(unit, depth);
     var count = outer.len;
     for (holes) |hole| count = std.math.add(usize, count, hole.len) catch return error.GeometryTooLarge;
-    if (count > 100_000) return error.GeometryTooLarge;
+    if (count > 250_000) return error.GeometryTooLarge;
     var max_error: f64 = 0;
+    var max_coord: f64 = 1;
     var reference: ?taxonomy_mod.Point3 = null;
-    var low: [3]f64 = @splat(std.math.inf(f64));
-    var high: [3]f64 = @splat(-std.math.inf(f64));
     for (0..holes.len + 1) |ring| {
         const points = if (ring == 0) outer else holes[ring - 1];
         for (points) |point| {
             updateRoundingVariation(point, &reference, &max_error) catch return error.IncompleteGeometry;
             updateRoundingVariation(vec.add(point, sweep), &reference, &max_error) catch return error.IncompleteGeometry;
-            for (0..3) |axis| {
-                low[axis] = @min(low[axis], point[axis]);
-                high[axis] = @max(high[axis], point[axis]);
-            }
+            for (point) |c| max_coord = @max(max_coord, @abs(c));
         }
     }
     if (max_error == 0) return;
     const tolerance = 1024 * max_error;
     const normal = vec.newellUnitNormal(outer) orelse return error.IncompleteGeometry;
-    var axis: usize = 0;
-    if (high[1] - low[1] > high[axis] - low[axis]) axis = 1;
-    if (high[2] - low[2] > high[axis] - low[axis]) axis = 2;
-    const Segment = struct { ring: usize, index: usize, low: f64, high: f64 };
-    const segments = try alloc.alloc(Segment, count);
-    defer alloc.free(segments);
-    var offset: usize = 0;
-    for (0..holes.len + 1) |ring| {
-        const points = if (ring == 0) outer else holes[ring - 1];
-        for (points, 0..) |point, i| {
-            const next = points[(i + 1) % points.len];
-            segments[offset] = .{ .ring = ring, .index = i, .low = @min(point[axis], next[axis]), .high = @max(point[axis], next[axis]) };
-            offset += 1;
+    const ref_axis: taxonomy_mod.Vec3 = if (@abs(normal[0]) < 0.9) .{ 1, 0, 0 } else .{ 0, 1, 0 };
+    const u = vec.normalize(vec.cross(ref_axis, normal)) orelse return error.IncompleteGeometry;
+    const v = vec.cross(normal, u);
+    const origin = outer[0];
+    // Orthonormal projection onto (u, v) is a contraction (dist_2d <= dist_3d);
+    // add a small projection-rounding margin so no 3D pair within `tolerance`
+    // can ever be culled.
+    const proj_tol = tolerance + 16 * std.math.floatEps(f64) * max_coord;
+
+    const project2 = struct {
+        inline fn pt(p: taxonomy_mod.Point3, orig: taxonomy_mod.Point3, bu: taxonomy_mod.Vec3, bv: taxonomy_mod.Vec3) [2]f64 {
+            const rel = vec.sub(p, orig);
+            return .{ vec.dot(rel, bu), vec.dot(rel, bv) };
+        }
+    }.pt;
+
+    const hole_boxes = try alloc.alloc(spatial_holes_mod.Bounds, holes.len);
+    defer alloc.free(hole_boxes);
+    const hole_items = try alloc.alloc(spatial_holes_mod.Bvh2D.Item, holes.len);
+    defer alloc.free(hole_items);
+    for (holes, 0..) |hole, h| {
+        var box: spatial_holes_mod.Bounds = .{};
+        for (hole) |p| box.include(project2(p, origin, u, v));
+        hole_boxes[h] = box;
+        hole_items[h] = .{
+            .bounds = box,
+            .id = @intCast(h),
+            .centroid = .{ (box.lo[0] + box.hi[0]) * 0.5, (box.lo[1] + box.hi[1]) * 0.5 },
+        };
+    }
+
+    var comparisons: usize = 0;
+    const checkPair = struct {
+        fn check(
+            a0: taxonomy_mod.Point3,
+            a1: taxonomy_mod.Point3,
+            b0: taxonomy_mod.Point3,
+            b1: taxonomy_mod.Point3,
+            tol: f64,
+            sw: taxonomy_mod.Vec3,
+            n: taxonomy_mod.Vec3,
+            cmp: *usize,
+        ) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!void {
+            cmp.* += 1;
+            if (cmp.* > max_hole_edge_pairs) return error.GeometryTooLarge;
+            if (cmp.* % 4096 == 0) if (@import("planar_boolean.zig").cancellation) |token| if (token.load(.monotonic) != 0) return error.OutOfMemory;
+            for (0..3) |dimension| {
+                if (@min(a0[dimension], a1[dimension]) - @max(b0[dimension], b1[dimension]) > tol or
+                    @min(b0[dimension], b1[dimension]) - @max(a0[dimension], a1[dimension]) > tol) return;
+            }
+            if (sourceSegmentDistance(a0, a1, b0, b1) <= tol and
+                !roundedExtrudeSeparationPreserved(a0, a1, b0, b1, sw, n)) return error.IncompleteGeometry;
+        }
+    }.check;
+
+    const checkRings = struct {
+        fn rings(
+            a_alloc: std.mem.Allocator,
+            ring_a: []const taxonomy_mod.Point3,
+            ring_b: []const taxonomy_mod.Point3,
+            orig: taxonomy_mod.Point3,
+            bu: taxonomy_mod.Vec3,
+            bv: taxonomy_mod.Vec3,
+            ptol: f64,
+            tol: f64,
+            sw: taxonomy_mod.Vec3,
+            n: taxonomy_mod.Vec3,
+            cmp: *usize,
+        ) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!void {
+            if ((ring_a.len *| ring_b.len) <= 256) {
+                for (ring_a, 0..) |a0, ai| {
+                    const a1 = ring_a[(ai + 1) % ring_a.len];
+                    for (ring_b, 0..) |b0, bi| {
+                        const b1 = ring_b[(bi + 1) % ring_b.len];
+                        try checkPair(a0, a1, b0, b1, tol, sw, n, cmp);
+                    }
+                }
+                return;
+            }
+            const small = if (ring_a.len <= ring_b.len) ring_a else ring_b;
+            const large = if (ring_a.len <= ring_b.len) ring_b else ring_a;
+            const eitems = try a_alloc.alloc(spatial_holes_mod.Bvh2D.Item, small.len);
+            defer a_alloc.free(eitems);
+            for (small, 0..) |p0, i| {
+                const p1 = small[(i + 1) % small.len];
+                const q0 = project2(p0, orig, bu, bv);
+                const q1 = project2(p1, orig, bu, bv);
+                var eb: spatial_holes_mod.Bounds = .{};
+                eb.include(q0);
+                eb.include(q1);
+                eitems[i] = .{ .bounds = eb, .id = @intCast(i), .centroid = .{ (q0[0] + q1[0]) * 0.5, (q0[1] + q1[1]) * 0.5 } };
+            }
+            var ebvh = try spatial_holes_mod.Bvh2D.build(a_alloc, eitems);
+            defer ebvh.deinit(a_alloc);
+
+            const EdgeCtx = struct {
+                small: []const taxonomy_mod.Point3,
+                b0: taxonomy_mod.Point3,
+                b1: taxonomy_mod.Point3,
+                tol: f64,
+                sw: taxonomy_mod.Vec3,
+                n: taxonomy_mod.Vec3,
+                cmp: *usize,
+                err: ?error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry } = null,
+            };
+            for (large, 0..) |b0, i| {
+                const b1 = large[(i + 1) % large.len];
+                const q0 = project2(b0, orig, bu, bv);
+                const q1 = project2(b1, orig, bu, bv);
+                var qbox: spatial_holes_mod.Bounds = .{};
+                qbox.include(q0);
+                qbox.include(q1);
+                var ectx: EdgeCtx = .{ .small = small, .b0 = b0, .b1 = b1, .tol = tol, .sw = sw, .n = n, .cmp = cmp };
+                ebvh.queryBounds(qbox, ptol, &ectx, struct {
+                    fn visit(c: *EdgeCtx, idx: u32) bool {
+                        const a0 = c.small[idx];
+                        const a1 = c.small[(idx + 1) % c.small.len];
+                        checkPair(a0, a1, c.b0, c.b1, c.tol, c.sw, c.n, c.cmp) catch |err| {
+                            c.err = err;
+                            return false;
+                        };
+                        return true;
+                    }
+                }.visit);
+                if (ectx.err) |err| return err;
+            }
+        }
+    }.rings;
+
+    // 1. Check outer-vs-hole only for outer edges whose 2D AABB overlaps each hole.
+    if (outer.len > 16) {
+        const oitems = try alloc.alloc(spatial_holes_mod.Bvh2D.Item, outer.len);
+        defer alloc.free(oitems);
+        for (outer, 0..) |p0, i| {
+            const p1 = outer[(i + 1) % outer.len];
+            const q0 = project2(p0, origin, u, v);
+            const q1 = project2(p1, origin, u, v);
+            var eb: spatial_holes_mod.Bounds = .{};
+            eb.include(q0);
+            eb.include(q1);
+            oitems[i] = .{ .bounds = eb, .id = @intCast(i), .centroid = .{ (q0[0] + q1[0]) * 0.5, (q0[1] + q1[1]) * 0.5 } };
+        }
+        var outer_bvh = try spatial_holes_mod.Bvh2D.build(alloc, oitems);
+        defer outer_bvh.deinit(alloc);
+
+        const OuterCtx = struct {
+            outer: []const taxonomy_mod.Point3,
+            hole: []const taxonomy_mod.Point3,
+            orig: taxonomy_mod.Point3,
+            bu: taxonomy_mod.Vec3,
+            bv: taxonomy_mod.Vec3,
+            ptol: f64,
+            tol: f64,
+            sw: taxonomy_mod.Vec3,
+            n: taxonomy_mod.Vec3,
+            cmp: *usize,
+            err: ?error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry } = null,
+        };
+        for (holes, 0..) |hole, h| {
+            if (h % 64 == 0) if (@import("planar_boolean.zig").cancellation) |token| if (token.load(.monotonic) != 0) return error.OutOfMemory;
+            var octx: OuterCtx = .{ .outer = outer, .hole = hole, .orig = origin, .bu = u, .bv = v, .ptol = proj_tol, .tol = tolerance, .sw = sweep, .n = normal, .cmp = &comparisons };
+            outer_bvh.queryBounds(hole_boxes[h], proj_tol, &octx, struct {
+                fn visit(c: *OuterCtx, idx: u32) bool {
+                    const a0 = c.outer[idx];
+                    const a1 = c.outer[(idx + 1) % c.outer.len];
+                    var ebox: spatial_holes_mod.Bounds = .{};
+                    ebox.include(project2(a0, c.orig, c.bu, c.bv));
+                    ebox.include(project2(a1, c.orig, c.bu, c.bv));
+                    for (c.hole, 0..) |b0, bi| {
+                        const b1 = c.hole[(bi + 1) % c.hole.len];
+                        var hbox: spatial_holes_mod.Bounds = .{};
+                        hbox.include(project2(b0, c.orig, c.bu, c.bv));
+                        hbox.include(project2(b1, c.orig, c.bu, c.bv));
+                        if (!ebox.overlaps(hbox, c.ptol)) continue;
+                        checkPair(a0, a1, b0, b1, c.tol, c.sw, c.n, c.cmp) catch |err| {
+                            c.err = err;
+                            return false;
+                        };
+                    }
+                    return true;
+                }
+            }.visit);
+            if (octx.err) |err| return err;
+        }
+    } else {
+        var outer_edge_boxes: [16]spatial_holes_mod.Bounds = undefined;
+        for (outer, 0..) |p0, i| {
+            const p1 = outer[(i + 1) % outer.len];
+            var eb: spatial_holes_mod.Bounds = .{};
+            eb.include(project2(p0, origin, u, v));
+            eb.include(project2(p1, origin, u, v));
+            outer_edge_boxes[i] = eb;
+        }
+        for (holes, 0..) |hole, h| {
+            if (h % 64 == 0) if (@import("planar_boolean.zig").cancellation) |token| if (token.load(.monotonic) != 0) return error.OutOfMemory;
+            for (outer, 0..) |a0, oi| {
+                if (!outer_edge_boxes[oi].overlaps(hole_boxes[h], proj_tol)) continue;
+                const a1 = outer[(oi + 1) % outer.len];
+                for (hole, 0..) |b0, bi| {
+                    const b1 = hole[(bi + 1) % hole.len];
+                    try checkPair(a0, a1, b0, b1, tolerance, sweep, normal, &comparisons);
+                }
+            }
         }
     }
-    std.sort.pdq(Segment, segments, {}, struct {
-        fn less(_: void, a: Segment, b: Segment) bool {
-            return a.low < b.low;
-        }
-    }.less);
-    var comparisons: usize = 0;
-    for (segments, 0..) |segment, i| {
-        for (segments[i + 1 ..]) |other| {
-            if (other.low - segment.high > tolerance) break;
-            comparisons += 1;
-            if (comparisons > max_hole_edge_pairs) return error.GeometryTooLarge;
-            if (comparisons % 4096 == 0) if (@import("planar_boolean.zig").cancellation) |token| if (token.load(.monotonic) != 0) return error.OutOfMemory;
-            if (segment.ring == other.ring) continue;
-            const ring_a = if (segment.ring == 0) outer else holes[segment.ring - 1];
-            const ring_b = if (other.ring == 0) outer else holes[other.ring - 1];
-            const a0 = ring_a[segment.index];
-            const a1 = ring_a[(segment.index + 1) % ring_a.len];
-            const b0 = ring_b[other.index];
-            const b1 = ring_b[(other.index + 1) % ring_b.len];
-            var separated = false;
-            for (0..3) |dimension| {
-                if (@min(a0[dimension], a1[dimension]) - @max(b0[dimension], b1[dimension]) > tolerance or
-                    @min(b0[dimension], b1[dimension]) - @max(a0[dimension], a1[dimension]) > tolerance) separated = true;
-            }
-            if (!separated and sourceSegmentDistance(a0, a1, b0, b1) <= tolerance and
-                !roundedExtrudeSeparationPreserved(a0, a1, b0, b1, sweep, normal)) return error.IncompleteGeometry;
+
+    // 2. Check hole-vs-hole via 2D ring BVH.
+    if (holes.len > 1) {
+        var hole_bvh = try spatial_holes_mod.Bvh2D.build(alloc, hole_items);
+        defer hole_bvh.deinit(alloc);
+
+        const HoleCtx = struct {
+            alloc: std.mem.Allocator,
+            holes: []const []const taxonomy_mod.Point3,
+            hole_boxes: []const spatial_holes_mod.Bounds,
+            current: usize,
+            orig: taxonomy_mod.Point3,
+            bu: taxonomy_mod.Vec3,
+            bv: taxonomy_mod.Vec3,
+            ptol: f64,
+            tol: f64,
+            sw: taxonomy_mod.Vec3,
+            n: taxonomy_mod.Vec3,
+            cmp: *usize,
+            err: ?error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry } = null,
+        };
+        for (holes, 0..) |_, h| {
+            if (h % 64 == 0) if (@import("planar_boolean.zig").cancellation) |token| if (token.load(.monotonic) != 0) return error.OutOfMemory;
+            var hctx: HoleCtx = .{
+                .alloc = alloc,
+                .holes = holes,
+                .hole_boxes = hole_boxes,
+                .current = h,
+                .orig = origin,
+                .bu = u,
+                .bv = v,
+                .ptol = proj_tol,
+                .tol = tolerance,
+                .sw = sweep,
+                .n = normal,
+                .cmp = &comparisons,
+            };
+            hole_bvh.queryBounds(hole_boxes[h], proj_tol, &hctx, struct {
+                fn visit(c: *HoleCtx, other_u32: u32) bool {
+                    const other: usize = other_u32;
+                    if (other <= c.current) return true;
+                    if (!c.hole_boxes[c.current].overlaps(c.hole_boxes[other], c.ptol)) return true;
+                    checkRings(c.alloc, c.holes[c.current], c.holes[other], c.orig, c.bu, c.bv, c.ptol, c.tol, c.sw, c.n, c.cmp) catch |err| {
+                        c.err = err;
+                        return false;
+                    };
+                    return true;
+                }
+            }.visit);
+            if (hctx.err) |err| return err;
         }
     }
 }
@@ -4082,6 +4298,8 @@ pub const ItemMesh = struct {
     placement_transform: mapping_mod.Mat4 = mapping_mod.Mat4.identity(),
     /// Set when `want_analytic` and the profile has arcs; context-owned.
     analytic_extrude: ?AnalyticExtrude = null,
+    /// Non-null when this unmapped solid reused a content-addressed canonical master.
+    structural_master: ?*const structural_cache_mod.Master = null,
     pub fn diagnosticLocation(self: ItemMesh) diagnostics.Location {
         return if (self.diagnostic_location.item_id != 0) self.diagnostic_location else .{ .item_id = self.item_id, .source_id = self.item_id };
     }
@@ -4515,6 +4733,116 @@ fn walkElementGroupedCore(
         progress.cut = false;
         progress.faceted = null;
         if (observer) |observed| observed.beginSource(if (bi.first_item_id == 0) bi.item.id else bi.first_item_id, bi.representation_map_id orelse bi.item.id);
+        // Content-addressed structural instancing for unmapped IfcExtrudedAreaSolid:
+        // factor out rigid Position into f64 map_transform and share one validated,
+        // canonicalized local-frame master mesh + absolute error bound across all
+        // structurally identical occurrences.
+        if (context.structural_meshes.enabled.load(.acquire) and
+            !bi.via_map and bi.transform.isIdentity() and placement.isRigid() and
+            !bake_product_placement and !want_analytic and
+            measurements != null and !placement_issues.incomplete() and
+            !(subtract_voids and openings_index.contains(inst.id)) and
+            bi.item.isType("IFCEXTRUDEDAREASOLID") and !hasVoidedProfile(file, bi.item))
+        structural: {
+            var key_buf: [4096]u8 = undefined;
+            const extracted = structural_cache_mod.tryExtractExtruded(file, bi.item, &key_buf) orelse break :structural;
+            if (!qualityCacheEligible(context, placement, extracted.position)) break :structural;
+            var local_solid = bi.item;
+            const local_args = [4]entity_mod.Argument{
+                bi.item.args[0],
+                .{ .value = .omitted },
+                bi.item.args[2],
+                bi.item.args[3],
+            };
+            local_solid.args = &local_args;
+            const fixed_quality = if (context.curve_quality) |q| q.withStretch(quality_cache_stretch) catch return error.GeometryTooLarge else null;
+            const build_alloc = if (!builtin.single_threaded) (if (opts.internal_masters) |m| m.scratch() else alloc) else alloc;
+            const buildStructural = struct {
+                fn build(
+                    f: *const IfcFile,
+                    output_alloc: std.mem.Allocator,
+                    scratch_alloc: std.mem.Allocator,
+                    solid: EntityInstance,
+                    q: ?curve_quality.Resolved,
+                    out_bound: *?absolute.Bound,
+                ) Error!?Mesh {
+                    var local_issues: diagnostics.Issues = .{};
+                    var m = (try buildCacheMaster(f, output_alloc, scratch_alloc, solid, q, &local_issues, out_bound, null, null)) orelse return null;
+                    errdefer m.deinit();
+                    if (local_issues.bits != 0 or m.nv == 0 or m.nt == 0) {
+                        m.deinit();
+                        return null;
+                    }
+                    m.validateForExport() catch {
+                        m.deinit();
+                        return null;
+                    };
+                    if (m.oblique and !try @import("slab_source.zig").boundsStoredPrism(scratch_alloc, m.verts, m.tris)) {
+                        m.deinit();
+                        return null;
+                    }
+                    for (m.norms) |c| if (!std.math.isFinite(c)) {
+                        m.deinit();
+                        return null;
+                    };
+                    if (!nondegenerateMeshTriangles(m) or !closedMeshHasVolume(m)) {
+                        m.deinit();
+                        return null;
+                    }
+                    return m;
+                }
+            }.build;
+            var lookup = (try context.structural_meshes.getOrBuild(
+                file,
+                local_solid,
+                extracted.key_hash,
+                key_buf[0..extracted.key_len],
+                mesh_alloc,
+                build_alloc,
+                fixed_quality,
+                buildStructural,
+            )) orelse break :structural;
+            var adopted = false;
+            defer if (!adopted) lookup.mesh.deinit();
+            var deferred_structural = false;
+            if (unrebased_unit_scale) |unit_scale| {
+                const world = mapping_mod.Mat4.mul(placement, extracted.position);
+                const ok = if (lookup.error_bound) |bound|
+                    (measuredExtrudeRenderAccurate(alloc, file, inst, bi.item, product_analytical, lookup.mesh, bound, world, unit_scale) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        break :structural;
+                    })
+                else blk: {
+                    checkUnrebasedRenderMesh(lookup.mesh, world, unit_scale) catch break :blk false;
+                    break :blk true;
+                };
+                if (!ok) {
+                    if (observer != null and observer.?.report.mode == .best_effort) {
+                        _ = ordinaryProductPrecision(alloc, file, inst, bi.item, product_analytical) catch |err| {
+                            if (err == error.OutOfMemory) return error.OutOfMemory;
+                            break :structural;
+                        };
+                        deferred_structural = true;
+                    } else break :structural;
+                }
+            }
+            try groups.append(alloc, .{
+                .mesh = lookup.mesh,
+                .deferred_render = deferred_structural,
+                .source_ordinal = body_ordinal,
+                .mapped_style_id = bi.mapped_style_id,
+                .item_id = bi.item.id,
+                .diagnostic_location = .{ .item_id = bi.item.id, .source_id = bi.item.id },
+                .map_transform = extracted.position,
+                .map_transform_baked = false,
+                .placement_transform = placement,
+                .structural_master = lookup.master,
+            });
+            adopted = true;
+            try measurements.?.values.append(measurements.?.allocator, if (lookup.error_bound) |b| .{ .source = b } else .none);
+            if (observer) |observed| observed.item(bi.item.id, .complete, .{});
+            continue;
+        }
         // Retain the rail anchor in f64 until render rebasing. Quantizing the
         // section at kilometre-sized coordinates loses thin reinforcement.
         if (mapping_mod.isSweptDisk(bi.item) and !bake_product_placement and measurements != null and !want_analytic) {

@@ -7,6 +7,7 @@ const mesh_mod = @import("mesh.zig");
 const taxonomy = @import("taxonomy.zig");
 const vec = @import("vec.zig");
 const bridge_holes = @import("bridge_holes.zig");
+const spatial_holes = @import("spatial_holes.zig");
 const triangulateRings = @import("face_triangulation.zig").triangulateRings;
 const absolute = @import("faceted_error.zig");
 const render_rounding = @import("render_rounding.zig");
@@ -1037,11 +1038,29 @@ fn triangulateWithHolesPolicy(
         const rounded = RoundedCaps{ .base = base, .top = top, .normal = normal };
         return earClipRingBudgeted(allocator, points, ring, &work_left, &rounded);
     }
+    if (!reference and holes.len >= 16) {
+        const spatial_tris = spatial_holes.triangulateSpatial(epsilon, allocator, points, outer.len, hole_lens) catch |err| switch (err) {
+            error.MeshTooLarge => return triangulateRings(allocator, outer, holes, .{ 0, 0, 0 }, normal),
+            else => return err,
+        };
+        errdefer allocator.free(spatial_tris);
+        try relaxDiagonals(allocator, points, spatial_tris);
+        return spatial_tris;
+    }
     const built = if (reference)
         bridge_holes.buildUnvalidatedReference(epsilon, allocator, points, outer.len, hole_lens, diverged)
     else
         bridge_holes.build(epsilon, allocator, points, outer.len, hole_lens);
-    const ring = built catch |err| return if (reference or err != error.MeshTooLarge) err else triangulateRings(allocator, outer, holes, .{ 0, 0, 0 }, normal);
+    const ring = built catch |err| {
+        if (reference or err != error.MeshTooLarge) return err;
+        const spatial_tris = spatial_holes.triangulateSpatial(epsilon, allocator, points, outer.len, hole_lens) catch |serr| switch (serr) {
+            error.MeshTooLarge => return triangulateRings(allocator, outer, holes, .{ 0, 0, 0 }, normal),
+            else => return serr,
+        };
+        errdefer allocator.free(spatial_tris);
+        try relaxDiagonals(allocator, points, spatial_tris);
+        return spatial_tris;
+    };
     defer allocator.free(ring);
     const tris = earClipRingPolicy(reference, allocator, points, ring, &work_left, null, diverged) catch |err|
         return if (reference or err != error.MeshTooLarge) err else triangulateRings(allocator, outer, holes, .{ 0, 0, 0 }, normal);
