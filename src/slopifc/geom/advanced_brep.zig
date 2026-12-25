@@ -128,17 +128,15 @@ pub const Context = struct {
             return slot.value_ptr.*;
         }
         const e = ctx.file.byId(id) orelse return malformed;
-        if (!e.isType("IFCEDGECURVE")) {
-            ctx.at = e.id;
-            return error.UnsupportedEntity;
-        }
+        const surface = ctx.at;
+        ctx.at = e.id;
+        if (!e.isType("IFCEDGECURVE")) return error.UnsupportedEntity;
         const start_id = e.refIdAt(0) orelse return malformed;
         const end_id = e.refIdAt(1) orelse return malformed;
         const start = try ctx.vertex(start_id);
         const end = try ctx.vertex(end_id);
         const curve = ctx.file.refAt(e, 2) orelse return malformed;
         const first = ctx.verts.items.len;
-        const surface = ctx.at;
         ctx.at = curve.id;
         try ctx.sample(curve, try ctx.endAt(start_id, start), try ctx.endAt(end_id, end), try flag(e, 3), start == end);
         ctx.at = surface;
@@ -316,10 +314,14 @@ pub const Context = struct {
         for (0..refs.len) |k| {
             const oe = ctx.file.byId(refs[if (positive) k else refs.len - 1 - k].value.asRef() orelse return malformed) orelse return malformed;
             if (!oe.isType("IFCORIENTEDEDGE")) return malformed;
-            const e = try ctx.edge(oe.refIdAt(2) orelse return malformed);
+            const e_id = oe.refIdAt(2) orelse return malformed;
+            const e = try ctx.edge(e_id);
             const forward = positive == try flag(oe, 3);
             const begin = if (forward) e.start else e.end;
-            if (previous != null and previous.? != begin) return malformed;
+            if (previous != null and previous.? != begin) {
+                ctx.at = e_id;
+                return malformed;
+            }
             previous = if (forward) e.end else e.start;
             if (e.count + 1 > max_samples - indices.items.len) return error.GeometryTooLarge;
             try ctx.work.spend(8 * @as(u64, e.count + 1));

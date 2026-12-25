@@ -164,7 +164,7 @@ pub const Spline = struct {
     pub fn read(file: *const IfcFile, alloc: A, work: *Work, e: Entity) Error!Spline {
         if (e.isType("IFCSURFACEOFLINEAREXTRUSION")) {
             const profile = file.refAt(e, 0) orelse return invalid;
-            if (!profile.isType("IFCARBITRARYOPENPROFILEDEF")) return unsupported;
+            if (!profile.isType("IFCARBITRARYOPENPROFILEDEF") and !profile.isType("IFCARBITRARYCLOSEDPROFILEDEF")) return unsupported;
             const curve = try nurbs.Curve.read(file, alloc, file.refAt(profile, 2) orelse return invalid);
             const direction = mapping.strictPlacementDirection(file, e, 2, 3, @splat(0)) orelse return invalid;
             const depth = try number(e, 3);
@@ -277,6 +277,221 @@ pub const Spline = struct {
     }
 };
 
+/// A surface of revolution whose generator is a B-spline or NURBS curve.
+/// U is the revolution angle around `axis_dir` (periodic with period tau)
+/// and V is the curve parameter along `curve` (periodic when the curve closes).
+pub const Revolution = struct {
+    curve: nurbs.Curve,
+    axis_origin: V,
+    axis_dir: V,
+    v_closed: bool,
+    v_domain: UV,
+    max_radius: f64,
+    work: *Work,
+
+    pub const Hit = struct { uv: UV, distance: f64 };
+
+    pub fn read(file: *const IfcFile, alloc: A, work: *Work, e: Entity) Error!Revolution {
+        if (!e.isType("IFCSURFACEOFREVOLUTION")) return unsupported;
+        const profile = file.refAt(e, 0) orelse return invalid;
+        if (!profile.isType("IFCARBITRARYOPENPROFILEDEF") and !profile.isType("IFCARBITRARYCLOSEDPROFILEDEF")) return unsupported;
+        const curve_ent = file.refAt(profile, 2) orelse return invalid;
+        const local_curve = try nurbs.Curve.read(file, alloc, curve_ent);
+        const frame = if ((e.valueAt(1) orelse return invalid) == .omitted) mapping.Mat4.identity() else try placement(file, e, 1);
+        const axis_ent = file.refAt(e, 2) orelse return invalid;
+        if (!axis_ent.isType("IFCAXIS1PLACEMENT")) return invalid;
+        const local_origin = try mapping.curvePoint(file, axis_ent.valueAt(0) orelse return invalid);
+        const local_dir = mapping.strictPlacementDirection(file, axis_ent, 1, 3, .{ 0, 0, 1 }) orelse return invalid;
+
+        const curve = try local_curve.transformed(alloc, frame);
+        const axis_origin = frame.transformPoint(local_origin);
+        const axis_dir = vec.normalize(frame.transformVec(local_dir)) orelse return invalid;
+        const v_domain = curve.basis.domain();
+        const p0 = curve.at(v_domain[0]).point;
+        const p1 = curve.at(v_domain[1]).point;
+        const v_closed = vec.distance(p0, p1) <= 1e-9 * @max(1.0, vec.length(p0));
+
+        var max_radius: f64 = 0;
+        var has_active_span = false;
+        var spans = curve.basis.spans();
+        const steps = curve.basis.degree + 2;
+        while (spans.next()) |span| {
+            if (!curve.constantSpan(curve.basis.find(0.5 * (span[0] + span[1])))) has_active_span = true;
+            for (0..steps + 1) |i| {
+                try work.spend(32 + 3 * (curve.basis.degree + 1));
+                const v = lerp(span, ratio(i, steps));
+                const rel = vec.sub(curve.at(v).point, axis_origin);
+                const h = vec.dot(rel, axis_dir);
+                const r = vec.length(vec.sub(rel, vec.scale(axis_dir, h)));
+                if (!std.math.isFinite(r)) return invalid;
+                max_radius = @max(max_radius, r);
+            }
+        }
+        if (!has_active_span or !(max_radius > 0)) return invalid;
+        return .{
+            .curve = curve,
+            .axis_origin = axis_origin,
+            .axis_dir = axis_dir,
+            .v_closed = v_closed,
+            .v_domain = v_domain,
+            .max_radius = max_radius,
+            .work = work,
+        };
+    }
+
+    pub fn cost(self: Revolution) u64 {
+        return 32 + 3 * (self.curve.basis.degree + 1);
+    }
+
+    pub fn wrapV(self: Revolution, v: f64) f64 {
+        return if (self.v_closed)
+            self.v_domain[0] + @mod(v - self.v_domain[0], self.v_domain[1] - self.v_domain[0])
+        else
+            std.math.clamp(v, self.v_domain[0], self.v_domain[1]);
+    }
+
+    pub fn wrap(self: Revolution, uv: UV) UV {
+        return .{ @mod(uv[0], std.math.tau), self.wrapV(uv[1]) };
+    }
+
+    pub fn profileRH(self: Revolution, v: f64) struct { height: f64, radius: f64, radial: V, dh: f64, dradial: V } {
+        const s = self.curve.at(self.wrapV(v));
+        const rel = vec.sub(s.point, self.axis_origin);
+        const h = vec.dot(rel, self.axis_dir);
+        const radial = vec.sub(rel, vec.scale(self.axis_dir, h));
+        const dh = vec.dot(s.tangent, self.axis_dir);
+        const dradial = vec.sub(s.tangent, vec.scale(self.axis_dir, dh));
+        return .{ .height = h, .radius = vec.length(radial), .radial = radial, .dh = dh, .dradial = dradial };
+    }
+
+    pub fn at(self: Revolution, uv: UV) nurbs.Surface.Sample {
+        const q = self.wrap(uv);
+        const prof = self.profileRH(q[1]);
+        const perp = vec.cross(self.axis_dir, prof.radial);
+        const cu = @cos(q[0]);
+        const su = @sin(q[0]);
+        const rot_radial = vec.add(vec.scale(prof.radial, cu), vec.scale(perp, su));
+        const point = vec.add(self.axis_origin, vec.add(vec.scale(self.axis_dir, prof.height), rot_radial));
+        const du = vec.cross(self.axis_dir, rot_radial);
+        const dperp = vec.cross(self.axis_dir, prof.dradial);
+        const dv = vec.add(vec.scale(self.axis_dir, prof.dh), vec.add(vec.scale(prof.dradial, cu), vec.scale(dperp, su)));
+        return .{ .point = point, .du = du, .dv = dv };
+    }
+
+    pub fn metric(self: Revolution) UV {
+        var sum_u: f64 = 0;
+        var sum_v: f64 = 0;
+        for (0..25) |i| {
+            const v = lerp(self.v_domain, (ratio(i, 25) + 0.02));
+            const s = self.at(.{ 0, v });
+            sum_u += vec.length(s.du) / 25.0;
+            sum_v += vec.length(s.dv) / 25.0;
+        }
+        return .{ @max(sum_u, 0.1 * self.max_radius), sum_v };
+    }
+
+    pub fn betweenV(self: Revolution, lo: f64, hi: f64) Knots {
+        const basis = self.curve.basis;
+        const range = self.v_domain;
+        const period = if (self.v_closed) range[1] - range[0] else 0;
+        const shift = if (period > 0) period * @floor((lo - range[0]) / period) else 0;
+        return .{ .basis = basis, .period = period, .shift = shift, .index = basis.find(lo - shift) + 1, .last = lo, .end = hi };
+    }
+
+    fn meridianDist(self: Revolution, v: f64, rp: f64, hp: f64) f64 {
+        const prof = self.profileRH(v);
+        return vec.length2(.{ prof.radius - rp, prof.height - hp });
+    }
+
+    fn descendV(self: Revolution, rp: f64, hp: f64, start_v: f64) Error!struct { v: f64, dist: f64 } {
+        var best_v = self.wrapV(start_v);
+        var best_d = self.meridianDist(best_v, rp, hp);
+        const pole_eps = 1e-12 * @max(1.0, self.max_radius, rp);
+        for (0..32) |_| {
+            try self.work.spend(4 * self.cost());
+            const prof = self.profileRH(best_v);
+            const er = rp - prof.radius;
+            const eh = hp - prof.height;
+            var step: f64 = 0;
+            if (prof.radius > pole_eps) {
+                const drv = vec.dot(prof.radial, prof.dradial) / prof.radius;
+                const denom = drv * drv + prof.dh * prof.dh;
+                if (denom > 0) step = (er * drv + eh * prof.dh) / denom;
+            } else {
+                const dr_len = vec.length(prof.dradial);
+                const denom = dr_len * dr_len + prof.dh * prof.dh;
+                if (denom > 0) {
+                    const s_pos = (rp * dr_len + eh * prof.dh) / denom;
+                    const s_neg = (-rp * dr_len + eh * prof.dh) / denom;
+                    if (s_pos > 0) step = s_pos else if (s_neg < 0) step = s_neg;
+                }
+            }
+            if (!std.math.isFinite(step) or step == 0) break;
+            if (!self.v_closed) step = std.math.clamp(best_v + step, self.v_domain[0], self.v_domain[1]) - best_v;
+            if (step == 0) break;
+            var improved = false;
+            for (0..12) |_| {
+                const cand = self.wrapV(best_v + step);
+                const d = self.meridianDist(cand, rp, hp);
+                if (d < best_d) {
+                    best_v = cand;
+                    best_d = d;
+                    improved = true;
+                    break;
+                }
+                step *= 0.5;
+            }
+            if (!improved) break;
+        }
+        return .{ .v = best_v, .dist = best_d };
+    }
+
+    fn hitAtV(self: Revolution, p: V, rad_p: V, rp: f64, v: f64, previous: ?UV) Hit {
+        const prof = self.profileRH(v);
+        const pole_eps = 1e-12 * @max(1.0, self.max_radius, rp);
+        const u = if (prof.radius > pole_eps and rp > pole_eps)
+            std.math.atan2(vec.dot(self.axis_dir, vec.cross(prof.radial, rad_p)), vec.dot(prof.radial, rad_p))
+        else if (previous) |prev|
+            prev[0]
+        else
+            0.0;
+        const uv = UV{ u, v };
+        return .{ .uv = uv, .distance = vec.distance(self.at(uv).point, p) };
+    }
+
+    /// Nearest surface point via 1D projection in the meridian (r, h) half-plane
+    /// followed by exact analytic azimuth recovery.
+    pub fn locate(self: Revolution, p: V, previous: ?UV, tolerance: f64) Error!Hit {
+        const rel_p = vec.sub(p, self.axis_origin);
+        const hp = vec.dot(rel_p, self.axis_dir);
+        const rad_p = vec.sub(rel_p, vec.scale(self.axis_dir, hp));
+        const rp = vec.length(rad_p);
+        if (previous) |start| {
+            const res = try self.descendV(rp, hp, start[1]);
+            const hit = self.hitAtV(p, rad_p, rp, res.v, previous);
+            if (hit.distance <= tolerance) return hit;
+        }
+        var best_v = self.v_domain[0];
+        var best_d = std.math.inf(f64);
+        var spans = self.curve.basis.spans();
+        const steps = self.curve.basis.degree + 2;
+        while (spans.next()) |span| {
+            for (0..steps + 1) |i| {
+                try self.work.spend(self.cost());
+                const v = lerp(span, ratio(i, steps));
+                const d = self.meridianDist(v, rp, hp);
+                if (d < best_d) {
+                    best_d = d;
+                    best_v = v;
+                }
+            }
+        }
+        if (!std.math.isFinite(best_d)) return .{ .uv = .{ 0, self.v_domain[0] }, .distance = std.math.inf(f64) };
+        const res = try self.descendV(rp, hp, best_v);
+        return self.hitAtV(p, rad_p, rp, res.v, previous);
+    }
+};
+
 /// Every distinct knot of an axis in order, over and over around a closed one.
 const Knots = struct {
     basis: nurbs.Basis,
@@ -316,7 +531,11 @@ const Samples = struct {
     i: usize = 0,
 
     fn init(spline: ?Spline, axis: usize, range: UV, parts: usize) Samples {
-        var self = Samples{ .knots = if (spline) |s| s.between(axis, range[0], range[1]) else null, .parts = parts, .from = range[0], .to = range[0], .end = range[1] };
+        return initKnots(if (spline) |s| s.between(axis, range[0], range[1]) else null, range, parts);
+    }
+
+    fn initKnots(knots: ?Knots, range: UV, parts: usize) Samples {
+        var self = Samples{ .knots = knots, .parts = parts, .from = range[0], .to = range[0], .end = range[1] };
         self.advance();
         return self;
     }
@@ -342,6 +561,7 @@ const Surface = union(enum) {
     sphere: Sphere,
     torus: Torus,
     spline: Spline,
+    revolution: Revolution,
 
     fn read(ctx: *Context, e: Entity) Error!Surface {
         if (e.isType("IFCCYLINDRICALSURFACE")) {
@@ -360,6 +580,9 @@ const Surface = union(enum) {
             if (!(torus.minor > 0 and torus.minor < torus.major)) return invalid;
             return .{ .torus = torus };
         }
+        if (e.isType("IFCSURFACEOFREVOLUTION")) {
+            return .{ .revolution = try Revolution.read(ctx.file, ctx.alloc, ctx.work, e) };
+        }
         return .{ .spline = try Spline.read(ctx.file, ctx.alloc, ctx.work, e) };
     }
 
@@ -367,6 +590,7 @@ const Surface = union(enum) {
         return switch (self) {
             .cylinder => |c| c.frame.transformPoint(.{ c.radius * @cos(uv[0]), c.radius * @sin(uv[0]), uv[1] }),
             .spline => |s| s.at(uv).point,
+            .revolution => |r| r.at(uv).point,
             inline .sphere, .torus => |s| s.at(uv),
         };
     }
@@ -384,6 +608,7 @@ const Surface = union(enum) {
                 };
                 return result;
             },
+            .revolution => |r| return .{ std.math.tau, if (r.v_closed) r.v_domain[1] - r.v_domain[0] else 0 },
         }
     }
 
@@ -404,6 +629,7 @@ const Surface = union(enum) {
                 }
                 return sum;
             },
+            .revolution => |r| return r.metric(),
         }
     }
 
@@ -415,7 +641,7 @@ const Surface = union(enum) {
         const tolerance = switch (self) {
             inline .cylinder, .sphere => |c| ctx.roundTolerance(loop, c.radius),
             .torus => |t| ctx.roundTolerance(loop, t.minor),
-            .spline => spline: {
+            .spline, .revolution => spline: {
                 const box = ctx.corners(loop);
                 const diameter = vec.distance(box[0], box[1]);
                 break :spline if (ctx.approximate) diameter * 0.002 else mapping.sourceTolerance(ctx.file, &box, diameter);
@@ -436,6 +662,11 @@ const Surface = union(enum) {
                 },
                 .spline => |s| hit: {
                     const hit = try s.locate(p, previous, tolerance);
+                    uv.* = hit.uv;
+                    break :hit hit.distance;
+                },
+                .revolution => |r| hit: {
+                    const hit = try r.locate(p, previous, tolerance);
                     uv.* = hit.uv;
                     break :hit hit.distance;
                 },
@@ -475,6 +706,20 @@ const Surface = union(enum) {
                         }
                     }
                     out[i] = best_uv;
+                }
+            }
+        } else if (self == .revolution and out.len >= 3) {
+            const probe = nearest(out[0], out[out.len - 1], wraps);
+            const is_wrapping = @abs(probe[0] - out[0][0]) > wraps[0] / 2 or @abs(probe[1] - out[0][1]) > wraps[1] / 2;
+            if (!is_wrapping) {
+                const r = self.revolution;
+                const pole_tol = 1e-9 * @max(1.0, r.max_radius);
+                for (0..out.len) |i| {
+                    if (r.profileRH(out[i][1]).radius > pole_tol) continue;
+                    const prev = (i + out.len - 1) % out.len;
+                    const next = (i + 1) % out.len;
+                    if (r.profileRH(out[prev][1]).radius <= pole_tol or r.profileRH(out[next][1]).radius <= pole_tol) continue;
+                    out[i][0] = 0.5 * (out[prev][0] + out[next][0]);
                 }
             }
         }
@@ -1149,9 +1394,17 @@ pub const Face = struct {
     init_edges: std.ArrayListUnmanaged(InitEdge) = .empty,
     /// Where the side at hand crosses knot lines.
     cuts: std.ArrayListUnmanaged(f64) = .empty,
+    /// Unsplittable boundary edges whose UV chords exceed the surface tolerance.
+    coarse_edges: std.ArrayListUnmanaged(CoarseEdge) = .empty,
+
+    const CoarseEdge = struct {
+        a: UV,
+        dir: UV,
+        len: f64,
+    };
 
     fn reuse(self: *Face, spare: Face) void {
-        inline for (.{ "vertices", "triangles", "twins", "flat_edges", "flip_queued", "check_queued", "unflipped", "unchecked", "uninspected", "waiting", "init_edges", "cuts" }) |name| {
+        inline for (.{ "vertices", "triangles", "twins", "flat_edges", "flip_queued", "check_queued", "unflipped", "unchecked", "uninspected", "waiting", "init_edges", "cuts", "coarse_edges" }) |name| {
             @field(self, name) = @field(spare, name);
             @field(self, name).clearRetainingCapacity();
         }
@@ -1199,7 +1452,7 @@ pub const Face = struct {
     }
 
     fn queueTriangle(self: *Face, index: u32) Error!void {
-        if (self.surface != .spline or self.waiting.items[index]) return;
+        if ((self.surface != .spline and self.surface != .revolution) or self.waiting.items[index]) return;
         self.waiting.items[index] = true;
         try self.uninspected.append(self.alloc, index);
     }
@@ -1259,7 +1512,20 @@ pub const Face = struct {
             try self.queueFlip(e);
             try self.queueCheck(e);
         }
-        if (self.surface == .spline) {
+        self.coarse_edges.clearRetainingCapacity();
+        for (self.twins.items, 0..) |twin, ei| {
+            if (twin != none) continue;
+            const t = self.triangles.items[ei / 3];
+            const ek = ei % 3;
+            const va = self.vertices.items[t[ek]];
+            const vb = self.vertices.items[t[(ek + 1) % 3]];
+            const off = (try self.bow(va, vb)).off;
+            if (off <= (self.rim orelse self.chord) and self.gentle(off, vec.distance(va.point, vb.point))) continue;
+            const d = UV{ vb.uv[0] - va.uv[0], vb.uv[1] - va.uv[1] };
+            const len = vec.length2(d);
+            if (len > 0) try self.coarse_edges.append(self.alloc, .{ .a = va.uv, .dir = .{ d[0] / len, d[1] / len }, .len = len });
+        }
+        if (self.surface == .spline or self.surface == .revolution) {
             for (0..nt) |ti| try self.queueTriangle(@intCast(ti));
         }
     }
@@ -1334,6 +1600,7 @@ pub const Face = struct {
         return self.work.spend(evaluations * switch (self.surface) {
             .cylinder, .sphere, .torus => 32,
             .spline => |s| s.net.cost(),
+            .revolution => |r| r.cost(),
         });
     }
 
@@ -1357,6 +1624,12 @@ pub const Face = struct {
                     var knots = s.between(k, @min(p[k], q[k]), @max(p[k], q[k]));
                     while (knots.next()) |x| try self.cuts.append(self.alloc, (x - p[k]) / (q[k] - p[k]));
                 }
+                std.mem.sort(f64, self.cuts.items, {}, std.sort.asc(f64));
+            },
+            .revolution => |r| {
+                parts = @max(@as(usize, 4), r.curve.basis.degree + 1);
+                var knots = r.betweenV(@min(p[1], q[1]), @max(p[1], q[1]));
+                while (knots.next()) |x| try self.cuts.append(self.alloc, (x - p[1]) / (q[1] - p[1]));
                 std.mem.sort(f64, self.cuts.items, {}, std.sort.asc(f64));
             },
         }
@@ -1388,7 +1661,7 @@ pub const Face = struct {
     fn gentle(self: Face, sagitta: f64, chord: f64) bool {
         // A crease or an apex keeps its angle at any scale. Stop once it is
         // too small to see.
-        if (sagitta <= self.extent * @as(f64, if (self.surface == .spline) 1e-5 else 1e-9)) return true;
+        if (sagitta <= self.extent * @as(f64, if (self.surface == .spline or self.surface == .revolution) 1e-5 else 1e-9)) return true;
         return 4 * std.math.atan2(sagitta, chord / 2) <= self.turn;
     }
 
@@ -1404,7 +1677,6 @@ pub const Face = struct {
     /// triangle, and lines between them.
     fn bulge(self: *Face, index: u32) Error!?Vertex {
         const t = self.triangles.items[index];
-        const spline = self.surface.spline;
         var v: [3]Vertex = undefined;
         var p: [3]UV = undefined;
         for (t, &v, &p) |id, *corner, *uv| {
@@ -1412,18 +1684,25 @@ pub const Face = struct {
             uv.* = self.parameters(corner.*);
         }
         var longest: f64 = 0;
+        var longest_uv: f64 = 0;
         // The boundary keeps the chords of the neighbouring face. Beside a
         // coarse one, no interior vertex can bring the triangle any closer.
         var allowed: f64 = 0;
         for (0..3) |i| {
             const j = (i + 1) % 3;
             longest = @max(longest, vec.distance(v[i].point, v[j].point));
+            longest_uv = @max(longest_uv, vec.distance2(v[i].uv, v[j].uv));
             if (self.twins.items[3 * index + i] == none) allowed = @max(allowed, (try self.bow(v[i], v[j])).off);
         }
         const normal = vec.normalize(vec.cross(vec.sub(v[1].point, v[0].point), vec.sub(v[2].point, v[0].point)));
         var worst: f64 = 0;
         var found: ?Vertex = null;
-        var rows = Samples.init(spline, 0, .{ @min(p[0][0], p[1][0], p[2][0]), @max(p[0][0], p[1][0], p[2][0]) }, spline.net.u.degree + 1);
+        const u_span = UV{ @min(p[0][0], p[1][0], p[2][0]), @max(p[0][0], p[1][0], p[2][0]) };
+        var rows = switch (self.surface) {
+            .spline => |spline| Samples.init(spline, 0, u_span, spline.net.u.degree + 1),
+            .revolution => Samples.initKnots(null, u_span, 4),
+            else => return null,
+        };
         while (rows.next()) |u| {
             // The part of this line inside the triangle.
             var range = UV{ std.math.inf(f64), -std.math.inf(f64) };
@@ -1434,7 +1713,11 @@ pub const Face = struct {
                 range = .{ @min(range[0], x), @max(range[1], x) };
             }
             if (!(range[0] < range[1])) continue;
-            var columns = Samples.init(spline, 1, range, spline.net.v.degree + 1);
+            var columns = switch (self.surface) {
+                .spline => |spline| Samples.init(spline, 1, range, spline.net.v.degree + 1),
+                .revolution => |rev| Samples.initKnots(rev.betweenV(range[0], range[1]), range, rev.curve.basis.degree + 1),
+                else => return null,
+            };
             while (columns.next()) |x| {
                 try self.charge(1);
                 const inside = self.vertex(.{ u, x });
@@ -1444,11 +1727,31 @@ pub const Face = struct {
                 if (off <= worst) continue;
                 // The sides answer for a place that rounding puts on them.
                 if (!(proper(v[0].uv, v[1].uv, inside.uv) and proper(v[1].uv, v[2].uv, inside.uv) and proper(v[2].uv, v[0].uv, inside.uv))) continue;
+                if (self.shadowedByCoarseEdge(inside.uv, longest_uv)) continue;
                 worst = off;
                 found = inside;
             }
         }
         return if (worst <= allowed or self.flat(worst, longest)) null else found;
+    }
+
+    // True when inserting `pt` for a split of UV length `edge_len` would
+    // encroach tightly alongside an unsplittable coarse boundary edge (such as
+    // a straight or nearly straight 3D ruling that curves in parameter space).
+    // Without this guard, Delaunay flips repeatedly pull newly inserted
+    // midpoints into the boundary triangle and halve their distance to the
+    // boundary edge until UV orientation collapses.
+    fn shadowedByCoarseEdge(self: *const Face, pt: UV, edge_len: f64) bool {
+        for (self.coarse_edges.items) |ce| {
+            if (edge_len > ce.len) continue;
+            const dx = pt[0] - ce.a[0];
+            const dy = pt[1] - ce.a[1];
+            const along = dx * ce.dir[0] + dy * ce.dir[1];
+            if (along <= 0 or along >= ce.len) continue;
+            const perp = @abs(dx * ce.dir[1] - dy * ce.dir[0]);
+            if (perp < 0.05 * edge_len) return true;
+        }
+        return false;
     }
 
     // The boundary stays as the neighbouring face sampled it. Next to a side
@@ -1522,6 +1825,7 @@ pub const Face = struct {
                 const c = self.triangles.items[left][(ek + 2) % 3];
                 const d = self.triangles.items[right][(fk + 2) % 3];
                 const mid = self.between(a, b, at);
+                if (self.shadowedByCoarseEdge(mid.uv, length)) continue;
                 const v = self.vertices.items;
                 // Never mark an out-of-tolerance edge flat when UV precision
                 // collapses the split triangles; fail refinement instead.
@@ -2420,7 +2724,7 @@ fn sampleTrimmedProfileCurve(ctx: *Context, curve: Entity, t1: f64, t2: f64, sen
 
 fn tessellateTrimmedExtrusion(ctx: *Context, basis: Entity, u_start: f64, v_start: f64, u_end: f64, v_end: f64, usense: bool, vsense: bool, same_sense: bool) StandaloneError!void {
     const profile = ctx.file.refAt(basis, 0) orelse return invalid;
-    if (!profile.isType("IFCARBITRARYOPENPROFILEDEF")) return unsupported;
+    if (!profile.isType("IFCARBITRARYOPENPROFILEDEF") and !profile.isType("IFCARBITRARYCLOSEDPROFILEDEF")) return unsupported;
     const curve = ctx.file.refAt(profile, 2) orelse return invalid;
     const direction = mapping.strictPlacementDirection(ctx.file, basis, 2, 3, @splat(0)) orelse return invalid;
     const depth = try number(basis, 3);
@@ -2465,7 +2769,7 @@ fn rotateAroundAxis(radial: V, axis_dir: V, angle: f64) V {
 
 fn tessellateTrimmedRevolution(ctx: *Context, basis: Entity, u_start: f64, v_start: f64, u_end: f64, v_end: f64, usense: bool, vsense: bool, same_sense: bool) StandaloneError!void {
     const profile = ctx.file.refAt(basis, 0) orelse return invalid;
-    if (!profile.isType("IFCARBITRARYOPENPROFILEDEF")) return unsupported;
+    if (!profile.isType("IFCARBITRARYOPENPROFILEDEF") and !profile.isType("IFCARBITRARYCLOSEDPROFILEDEF")) return unsupported;
     const curve = ctx.file.refAt(profile, 2) orelse return invalid;
     const frame = if ((basis.valueAt(1) orelse return invalid) == .omitted) mapping.Mat4.identity() else try placement(ctx.file, basis, 1);
     const axis_ent = ctx.file.refAt(basis, 2) orelse return invalid;

@@ -4,6 +4,7 @@ const std = @import("std");
 const mapping = @import("mapping.zig");
 const vec = @import("vec.zig");
 const nurbs = @import("nurbs.zig");
+const trimmed = @import("trimmed_surface.zig");
 const Context = @import("advanced_brep.zig").Context;
 const End = @import("advanced_brep.zig").End;
 const Entity = @import("../parser/entity_instance.zig").EntityInstance;
@@ -147,7 +148,7 @@ fn general(ctx: *Context, e: Entity) Error![2]V {
     const limit = nurbs.Curve.Limit{
         .turn = if (q) |v| v.max_angle else std.math.pi / 16.0,
         .sagitta = if (q) |v| v.chord_error orelse return invalid else std.math.inf(f64),
-        .count = @as(usize, if (q) |v| @min(v.max_segments, 65536) else 4096) - 1,
+        .count = @max(@as(usize, 1), @as(usize, if (q) |v| @min(v.max_segments, 65536) else 4096)) - 1,
     };
     var parameters: std.ArrayListUnmanaged(f64) = .empty;
     var spans = curve.basis.spans();
@@ -189,7 +190,8 @@ fn cubic(ctx: *Context, curve: Entity) Error![2]V {
 }
 
 pub fn append(ctx: *Context, surface: Entity, same_sense: bool, loops: []const []const u32, edge_sizes: []const usize) Error!void {
-    if (loops.len != 1 or (edge_sizes.len != 3 and edge_sizes.len != 4)) return unsupported;
+    const is_rev = surface.isType("IFCSURFACEOFREVOLUTION");
+    if (loops.len != 1 or (edge_sizes.len != 3 and edge_sizes.len != 4 and !(is_rev and edge_sizes.len == 1))) return unsupported;
     const ring = loops[0];
     var edges: [4][]u32 = undefined;
     var offset: usize = 0;
@@ -201,7 +203,7 @@ pub fn append(ctx: *Context, surface: Entity, same_sense: bool, loops: []const [
         edges[i][n] = ring[offset % ring.len];
     }
     if (offset != ring.len) return invalid;
-    if (surface.isType("IFCSURFACEOFREVOLUTION")) return revolve(ctx, surface, edges[0..edge_sizes.len]);
+    if (is_rev) return revolve(ctx, surface, same_sense, edges[0..edge_sizes.len]);
     if (surface.isType("IFCSPHERICALSURFACE") or surface.isType("IFCTOROIDALSURFACE")) return round(ctx, surface, same_sense, edges[0..edge_sizes.len]);
     if (surface.isType("IFCRATIONALBSPLINESURFACEWITHKNOTS") and edge_sizes.len == 4) return ruled(ctx, surface, edges);
     return unsupported;
@@ -340,7 +342,15 @@ fn round(ctx: *Context, surface: Entity, same_sense: bool, edges: []const []u32)
     }
 }
 
-fn revolve(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {
+fn revolve(ctx: *Context, surface: Entity, same_sense: bool, edges: []const []u32) Error!void {
+    const profile = ctx.file.refAt(surface, 0) orelse return invalid;
+    if (profile.isType("IFCARBITRARYOPENPROFILEDEF") or profile.isType("IFCARBITRARYCLOSEDPROFILEDEF")) {
+        const prof_curve = ctx.file.refAt(profile, 2) orelse return invalid;
+        if (prof_curve.isType("IFCBSPLINECURVEWITHKNOTS") or prof_curve.isType("IFCRATIONALBSPLINECURVEWITHKNOTS")) {
+            return revolveBSpline(ctx, surface, same_sense, edges);
+        }
+    }
+    if (edges.len == 1) return unsupported;
     // Position carries both the generator and its axis into the shell.
     // Compare heights and radii in their respective frames.
     const position: mapping.Mat4 = if ((surface.valueAt(1) orelse return invalid) == .omitted) .identity() else blk: {
@@ -352,7 +362,6 @@ fn revolve(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {
     if (!placement.isType("IFCAXIS1PLACEMENT")) return invalid;
     const local = Axis{ .origin = try location(ctx, placement, 0), .normal = mapping.strictPlacementDirection(ctx.file, placement, 1, 3, .{ 0, 0, 1 }) orelse return invalid };
     const axis = Axis{ .origin = position.transformPoint(local.origin), .normal = position.transformVec(local.normal) };
-    const profile = ctx.file.refAt(surface, 0) orelse return invalid;
     if (!profile.isType("IFCARBITRARYOPENPROFILEDEF")) return unsupported;
     const curve = ctx.file.refAt(profile, 2) orelse return invalid;
     const basis = if (curve.isType("IFCTRIMMEDCURVE"))
@@ -396,6 +405,237 @@ fn revolve(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {
     if (offset[1] < offset[0]) major = -major;
     const tube = Tube{ .axis = axis, .major = major, .height = centre.height, .minor = radius };
     try tube.fill(ctx, .{ top, right, bottom, left }, sweep, end_sweep);
+}
+
+const RevSample = struct { v: f64, u: f64 };
+
+fn revSampleInterval(ctx: *Context, curve: nurbs.Curve, from: f64, to: f64, out: *std.ArrayListUnmanaged(f64)) Error!void {
+    const q = ctx.quality;
+    const limit = nurbs.Curve.Limit{
+        .turn = if (q) |v| v.max_angle else std.math.pi / 16.0,
+        .sagitta = if (q) |v| v.chord_error orelse return invalid else std.math.inf(f64),
+        .count = @max(@as(usize, 1), @as(usize, if (q) |v| @min(v.max_segments, 65536) else 4096)) - 1,
+    };
+    const lo_all = @min(from, to);
+    const hi_all = @max(from, to);
+    var active: std.ArrayListUnmanaged([2]f64) = .empty;
+    var spans = curve.basis.spans();
+    while (spans.next()) |sp| {
+        const lo = @max(sp[0], lo_all);
+        const hi = @min(sp[1], hi_all);
+        if (!(hi > lo)) continue;
+        try active.append(ctx.alloc, .{ lo, hi });
+    }
+    const forward = to >= from;
+    for (0..active.items.len) |idx| {
+        const k = if (forward) idx else active.items.len - 1 - idx;
+        const sp = active.items[k];
+        const a = if (forward) sp[0] else sp[1];
+        const b = if (forward) sp[1] else sp[0];
+        if (idx > 0) try nurbs.Curve.put(ctx.alloc, out, a, limit);
+        if (!curve.constantSpan(curve.basis.find(0.5 * (sp[0] + sp[1])))) {
+            try curve.divide(ctx.alloc, ctx.work, out, a, b, limit);
+        }
+    }
+}
+
+fn revLongitude(side: []const RevSample, v: f64, cursor: *usize) f64 {
+    while (cursor.* + 1 < side.len - 1 and (side[cursor.* + 1].v - v) * (side[0].v - v) > 0) cursor.* += 1;
+    const a = side[cursor.*];
+    const b = side[cursor.* + 1];
+    const t = if (a.v == b.v) 0.0 else (v - a.v) / (b.v - a.v);
+    return a.u + t * (b.u - a.u);
+}
+
+fn revSideParameters(ctx: *Context, rev: trimmed.Revolution, edge: []const u32, start_u: ?f64) Error![]RevSample {
+    const samples = try ctx.alloc.alloc(RevSample, edge.len);
+    const box = ctx.corners(edge);
+    const diameter = vec.distance(box[0], box[1]);
+    const tol = if (ctx.approximate) diameter * 0.002 else mapping.sourceTolerance(ctx.file, &box, diameter);
+    const pole_tol = @max(1e-7 * @max(1.0, rev.max_radius), tol);
+    var prev_uv: ?[2]f64 = null;
+    for (edge, 0..) |id, i| {
+        const p = ctx.verts.items[id];
+        const hit = try rev.locate(p, prev_uv, tol);
+        if (!(hit.distance <= tol)) return invalid;
+        var u = hit.uv[0];
+        const v = hit.uv[1];
+        const prof = rev.profileRH(v);
+        if (i == 0) {
+            if (start_u) |base_u| u += std.math.tau * @round((base_u - u) / std.math.tau);
+        } else {
+            if (prof.radius <= pole_tol) {
+                if (i != edge.len - 1) return unsupported;
+                u = samples[i - 1].u;
+            } else {
+                u += std.math.tau * @round((samples[i - 1].u - u) / std.math.tau);
+            }
+            const dv = v - samples[i - 1].v;
+            if (dv == 0 or dv * (samples[i - 1].v - samples[0].v) < 0) return unsupported;
+        }
+        samples[i] = .{ .v = v, .u = u };
+        prev_uv = .{ u, v };
+    }
+    return samples;
+}
+
+fn revolveBSpline(ctx: *Context, surface: Entity, same_sense: bool, edges: []const []u32) Error!void {
+    const rev = try trimmed.Revolution.read(ctx.file, ctx.alloc, ctx.work, surface);
+    const axis = Axis{ .origin = rev.axis_origin, .normal = rev.axis_dir };
+    const expected: f64 = if (same_sense) 1.0 else -1.0;
+    const domain_span = rev.v_domain[1] - rev.v_domain[0];
+
+    // 1-edge seamless dome/cap bounded by a single full circle closing at a pole.
+    if (edges.len == 1) {
+        const top = edges[0];
+        const sweep = axis.rim(ctx, top) orelse return unsupported;
+        if (@abs(@abs(sweep) - std.math.tau) > 1e-5) return unsupported;
+        const box = ctx.corners(top);
+        const diameter = vec.distance(box[0], box[1]);
+        const tol = if (ctx.approximate) diameter * 0.002 else mapping.sourceTolerance(ctx.file, &box, diameter);
+        for (top) |id| {
+            const hit = try rev.locate(ctx.verts.items[id], null, tol);
+            if (!(hit.distance <= tol)) return invalid;
+        }
+        const hit0 = try rev.locate(ctx.verts.items[top[0]], null, tol);
+        const v_rim = hit0.uv[1];
+        const base_u = hit0.uv[0];
+        const pole_tol = @max(1e-7 * @max(1.0, rev.max_radius), tol);
+        const s_u: f64 = if (sweep > 0) 1.0 else -1.0;
+        var v_pole: ?f64 = null;
+        for ([_]f64{ rev.v_domain[0], rev.v_domain[1] }) |end_v| {
+            if (@abs(end_v - v_rim) <= 1e-9 * domain_span) continue;
+            if (rev.profileRH(end_v).radius > pole_tol) continue;
+            const s_v: f64 = if (end_v > v_rim) 1.0 else -1.0;
+            if (s_u * s_v * expected > 0) {
+                v_pole = end_v;
+                break;
+            }
+        }
+        const target_v = v_pole orelse return unsupported;
+        var v_rows: std.ArrayListUnmanaged(f64) = .empty;
+        try revSampleInterval(ctx, rev.curve, v_rim, target_v, &v_rows);
+        const rim_segments = top.len - 1;
+        if (rim_segments < 3) return invalid;
+        var remaining: usize = 65536 -| rim_segments;
+        var prev: []const u32 = top;
+        for (v_rows.items) |v| {
+            const prof = rev.profileRH(v);
+            if (!(prof.radius > pole_tol)) return unsupported;
+            var nu = rim_segments;
+            if (ctx.quality) |q| nu = @max(nu, try q.segments(prof.radius, @abs(sweep), 3));
+            if (nu > remaining) return error.GeometryTooLarge;
+            remaining -= nu;
+            try ctx.work.spend(16 * nu);
+            const row = try ctx.alloc.alloc(u32, nu + 1);
+            for (0..nu) |i| {
+                const u = base_u + sweep * fraction(i, nu);
+                row[i] = @intCast(ctx.verts.items.len);
+                try ctx.verts.append(ctx.alloc, rev.at(.{ u, v }).point);
+            }
+            row[nu] = row[0];
+            try strip(ctx, prev, row);
+            prev = row;
+        }
+        const pole_id: u32 = @intCast(ctx.verts.items.len);
+        try ctx.verts.append(ctx.alloc, rev.at(.{ base_u, target_v }).point);
+        try strip(ctx, prev, &.{pole_id});
+        return;
+    }
+
+    const top, const right, const bottom, const left, const sweep, const end_sweep = try sides(ctx, axis, edges);
+    const a_split = axis.split(ctx.verts.items[top[0]]);
+    const b_split = axis.split(ctx.verts.items[bottom[0]]);
+    const pole_tol = 1e-7 * @max(1.0, a_split.radius, b_split.radius, rev.max_radius);
+    if (bottom.len == 1 and b_split.radius > pole_tol) return unsupported;
+    // Validate top and bottom rims against the surface.
+    for ([_][]const u32{ top, bottom }) |rim_edge| {
+        const box = ctx.corners(rim_edge);
+        const diameter = vec.distance(box[0], box[1]);
+        const tol = if (ctx.approximate) diameter * 0.002 else mapping.sourceTolerance(ctx.file, &box, diameter);
+        var prev_uv: ?[2]f64 = null;
+        for (rim_edge) |id| {
+            const hit = try rev.locate(ctx.verts.items[id], prev_uv, tol);
+            if (!(hit.distance <= tol)) return invalid;
+            prev_uv = hit.uv;
+        }
+    }
+
+    const l = try revSideParameters(ctx, rev, left, null);
+    const r = try revSideParameters(ctx, rev, right, l[0].u + sweep);
+    const v_start = l[0].v;
+    const v_end = l[l.len - 1].v;
+    const v_span = v_end - v_start;
+    if (!(@abs(v_span) > 1e-9 * domain_span and
+        @abs(r[0].v - v_start) <= 1e-5 * domain_span and
+        @abs(r[r.len - 1].v - v_end) <= 1e-5 * domain_span and
+        @abs(r[0].u - (l[0].u + sweep)) <= 1e-5 and
+        @abs(sweep) <= std.math.tau + 1e-7 and
+        @abs(end_sweep) <= std.math.tau + 1e-7)) return unsupported;
+    if (bottom.len > 1 and @abs((r[r.len - 1].u - l[l.len - 1].u) - end_sweep) > 1e-5) return unsupported;
+
+    const s_u: f64 = if (sweep > 0) 1.0 else -1.0;
+    const s_v: f64 = if (v_span > 0) 1.0 else -1.0;
+    if (!(s_u * s_v * expected > 0)) return unsupported;
+
+    // Verify longitude span stays strictly within (0, tau] at every side breakpoint.
+    var lc_check: usize = 0;
+    var rc_check: usize = 0;
+    for (l) |pt| {
+        const span = revLongitude(r, pt.v, &rc_check) - pt.u;
+        if (!(span * sweep > 0 and @abs(span) <= std.math.tau + 1e-7)) return unsupported;
+    }
+    for (r) |pt| {
+        const span = pt.u - revLongitude(l, pt.v, &lc_check);
+        if (!(span * sweep > 0 and @abs(span) <= std.math.tau + 1e-7)) return unsupported;
+    }
+
+    var v_rows: std.ArrayListUnmanaged(f64) = .empty;
+    try revSampleInterval(ctx, rev.curve, v_start, v_end, &v_rows);
+    if (v_rows.items.len == 0) {
+        if (left.len == 2 and right.len == 2) {
+            return strip(ctx, top, bottom);
+        }
+        // Degree-1 / flat profile whose meridian edges carry interior samples:
+        // adopt the interior V parameters from the denser side so shared samples match.
+        const denser = if (left.len >= right.len) l else r;
+        for (denser[1 .. denser.len - 1]) |pt| try v_rows.append(ctx.alloc, pt.v);
+    }
+
+    const rim_segments = @max(top.len, bottom.len) - 1;
+    const nv = v_rows.items.len + 1;
+    if (rim_segments < 2 or rim_segments > 65536 / nv) return error.GeometryTooLarge;
+    var remaining: usize = 65536 - rim_segments;
+    var prev: []const u32 = top;
+    const near_left = try ctx.alloc.alloc(u32, v_rows.items.len);
+    const near_right = try ctx.alloc.alloc(u32, v_rows.items.len);
+    var lc: usize = 0;
+    var rc: usize = 0;
+    for (v_rows.items, 0..) |v, j| {
+        const prof = rev.profileRH(v);
+        if (!(prof.radius > pole_tol)) return unsupported;
+        const from = revLongitude(l, v, &lc);
+        const span = revLongitude(r, v, &rc) - from;
+        if (!(span * sweep > 0 and @abs(span) <= std.math.tau + 1e-7)) return unsupported;
+        var nu = rim_segments;
+        if (ctx.quality) |q| nu = @max(nu, try q.segments(prof.radius, @abs(span), 2));
+        if (nu > remaining) return error.GeometryTooLarge;
+        remaining -= nu;
+        try ctx.work.spend(16 * nu);
+        const row = try ctx.alloc.alloc(u32, nu - 1);
+        for (1..nu) |i| {
+            const u = from + span * fraction(i, nu);
+            row[i - 1] = @intCast(ctx.verts.items.len);
+            try ctx.verts.append(ctx.alloc, rev.at(.{ u, v }).point);
+        }
+        near_left[j] = row[0];
+        near_right[j] = row[row.len - 1];
+        try strip(ctx, prev, row);
+        prev = row;
+    }
+    try strip(ctx, prev, bottom);
+    try strip(ctx, right, near_right);
+    try strip(ctx, near_left, left);
 }
 
 const Tube = struct {
