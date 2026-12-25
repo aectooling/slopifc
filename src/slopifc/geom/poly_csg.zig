@@ -1631,7 +1631,14 @@ const Cutting = struct {
                     continue;
                 };
                 if (try self.misses(box, item.item, transform)) continue;
+                const saved_observed = observed;
                 const local_quality = geom.transform_quality(self.quality, self.placement, transform, null) catch |err| {
+                    if (err == error.GeometryTooLarge and self.budget.work > 0) {
+                        if (try self.openingItemMissesBox(probe_a, box, item.item, transform, &nodes)) {
+                            observed = saved_observed;
+                            continue;
+                        }
+                    }
                     try geom.errors_mod.propagateResource(err);
                     observed.addDetail(.opening_fallback, .invalid_placement, opening.id);
                     continue;
@@ -1656,21 +1663,35 @@ const Cutting = struct {
                     break :solve tree.solids(value);
                 } catch |err| {
                     if (err == error.OutOfMemory or self.budget.work == 0) return err;
+                    if (err == error.GeometryTooLarge) {
+                        // A tight curve-sampling cap on a distant opening must not
+                        // drop a closed host; probe coarse padded bounds first.
+                        if (try self.openingItemMissesBox(probe_a, box, item.item, transform, &nodes)) {
+                            observed = saved_observed;
+                            continue;
+                        }
+                        return error.GeometryTooLarge;
+                    }
                     // The bounds of a shell with gaps still tell where it is.
-                    var ignored_curved = false;
-                    if (tree.source(item.item, tree.issues, &ignored_curved)) |bounds| {
-                        var there: planar.Box = .{};
-                        for (bounds.verts) |p| there.add(transform.transformPoint(p));
-                        if (!box.overlaps(there)) continue;
-                    } else |reason| try geom.errors_mod.propagateResource(reason);
+                    if (try self.openingItemMissesBox(probe_a, box, item.item, transform, &nodes)) {
+                        observed = saved_observed;
+                        continue;
+                    }
                     reaches = true;
                     if (!observed.has(.opening_fallback)) observed.addDetail(.opening_fallback, if (err == error.BooleanDepthExceeded) .resource_limit else .unsupported_opening, item.item.id);
                     continue;
                 };
                 // One that takes nothing from this item asks nothing of it.
-                for (solids) |cutter| if (try planar.removes(probe_a, self.budget, solid, cutter)) {
-                    reaches = true;
-                    try cutters.append(a, .{ .solid = try cloneSolid(a, cutter), .opening = opening.id, .faceted = tree.faceted });
+                // A sub-tolerance film (e.g. re-cutting an already-cut hole
+                // whose corners jitter within model precision) counts as reaching
+                // without re-triangulating the host.
+                for (solids) |cutter| switch (try planar.classifyRemoval(probe_a, self.budget, solid, cutter)) {
+                    .none => {},
+                    .film => reaches = true,
+                    .cut => {
+                        reaches = true;
+                        try cutters.append(a, .{ .solid = try cloneSolid(a, cutter), .opening = opening.id, .faceted = tree.faceted });
+                    },
                 };
             }
             // It is reported when no item of the product loses anything.
@@ -1733,16 +1754,12 @@ const Cutting = struct {
         const orig_vol6 = planar.volume6(solid);
         const rest: ?PolySolid = blk: {
             const candidate = (planar.subtract(self.a, self.budget, solid, try self.solidsOf(cutters)) catch |err| break :blk err) orelse break :blk null;
-            // Regularized subtraction cannot add material to the host solid.
+            // Regularized subtraction cannot add macroscopic material to the host solid.
             if (orig_vol6 > 0 and candidate.tris.len > 0) {
                 const next_vol6 = planar.volume6(candidate);
                 if (!std.math.isFinite(next_vol6) or next_vol6 > orig_vol6 + @max(orig_vol6 * 1e-5, 6e-6)) {
                     break :blk error.BooleanOperationFailed;
                 }
-                // If subtraction removed no net volume (e.g. re-cutting an already
-                // cut hole with sub-tolerance plane refitting), leave the host
-                // solid unmodified instead of introducing re-triangulation drift.
-                if (next_vol6 >= orig_vol6) break :blk null;
             }
             break :blk candidate;
         } catch |err| {

@@ -85,6 +85,9 @@ pub const Budget = struct {
     /// Whether some faces came so close that storing them as f32 could join
     /// them or make them change places.
     narrow: bool = false,
+    /// Set by `subtract` when the arranged subtraction removed only a
+    /// sub-tolerance film (characteristic thickness <= 2 * tolerance).
+    last_cut_film: bool = false,
 
     pub const max_work = 400_000_000;
 
@@ -1636,12 +1639,15 @@ fn maxDrift(budget: *Budget, solid: Solid) Error!f64 {
     return furthest;
 }
 
-/// Whether the cutter takes more than a film from the solid. Their boxes may
-/// overlap without that. One that cannot be cut may do so.
-pub fn removes(a: A, budget: *Budget, solid: Solid, cutter: Solid) Error!bool {
+pub const Removal = enum { none, film, cut };
+
+/// Whether the cutter removes nothing, only a sub-tolerance film (e.g. re-cutting
+/// an already-cut hole whose walls jitter within model precision), or genuine solid
+/// volume. One that cannot be cut is classified as `.cut`.
+pub fn classifyRemoval(a: A, budget: *Budget, solid: Solid, cutter: Solid) Error!Removal {
     const box: Box = .of(solid.verts);
     const other: Box = .of(cutter.verts);
-    if (!box.overlaps(other)) return false;
+    if (!box.overlaps(other)) return .none;
     // The middle of what the boxes share is mostly well inside both.
     var middle: V = undefined;
     for (&middle, 0..) |*x, i| x.* = (greater(box.lo[i], other.lo[i]) + lesser(box.hi[i], other.hi[i])) / 2;
@@ -1649,7 +1655,7 @@ pub fn removes(a: A, budget: *Budget, solid: Solid, cutter: Solid) Error!bool {
     // Require strict clearance past any coordinate movement `focus()` could
     // apply to f32-rounded operands before declaring a definite intersection.
     const clearance = depth + try maxDrift(budget, solid) + try maxDrift(budget, cutter);
-    if (contains(cutter, middle, clearance) and contains(solid, middle, clearance)) return true;
+    if (contains(cutter, middle, clearance) and contains(solid, middle, clearance)) return .cut;
     // A thin or bent solid is elsewhere. Look right behind its faces.
     try budget.charge(solid.tris.len);
     var tries: usize = 32;
@@ -1661,13 +1667,21 @@ pub fn removes(a: A, budget: *Budget, solid: Solid, cutter: Solid) Error!bool {
         try budget.charge(cutter.tris.len);
         if (contains(cutter, p, clearance)) {
             try budget.charge(solid.tris.len);
-            if (contains(solid, p, clearance)) return true;
+            if (contains(solid, p, clearance)) return .cut;
         }
         tries -= 1;
         if (tries == 0) break;
     }
-    const rest = subtract(a, budget, solid, &.{cutter}) catch |err| return if (err == error.BooleanOperationFailed) true else err;
-    return rest != null;
+    budget.last_cut_film = false;
+    const rest = subtract(a, budget, solid, &.{cutter}) catch |err| return if (err == error.BooleanOperationFailed) .cut else err;
+    if (rest == null) return .none;
+    return if (budget.last_cut_film) .film else .cut;
+}
+
+/// Whether the cutter takes more than a film from the solid. Their boxes may
+/// overlap without that. One that cannot be cut may do so.
+pub fn removes(a: A, budget: *Budget, solid: Solid, cutter: Solid) Error!bool {
+    return (try classifyRemoval(a, budget, solid, cutter)) != .none;
 }
 
 /// The middle of the corners of what a box leaves of a triangle.
@@ -2004,6 +2018,7 @@ const Region = struct {
     front: [2]i32 = .{ 0, 0 },
     area: f64 = 0,
     known: bool = false,
+    counted: bool = false,
     /// How it bounds the left side, the right side and the result: 1 as a face
     /// along the plane normal, -1 against it.
     bounds: [3]i32 = @splat(0),
@@ -2066,6 +2081,9 @@ const Arrangement = struct {
     contact: bool = false,
     /// Whether the right side changes any face of the left.
     changed: bool = false,
+    /// Divergence-theorem volume*3 and boundary area of `left \cap right` during subtraction.
+    removed_vol3: f64 = 0,
+    removed_area: f64 = 0,
     /// Size of the welding grid.
     cell: f64 = 0,
     points: std.ArrayList(V) = .empty,
@@ -2138,6 +2156,10 @@ const Arrangement = struct {
         }
         if (!try self.consistent()) return error.BooleanOperationFailed;
         if (self.purpose == .cut and !self.changed) return null;
+        if (self.op == .subtract and self.purpose == .cut) {
+            const vol3 = greater(self.removed_vol3, 0);
+            self.budget.last_cut_film = self.removed_area > 0 and (2.0 / 3.0) * vol3 <= 2.0 * self.tolerance.everywhere * self.removed_area;
+        }
         // The final sort is complete. Reuse its budget for triangulation.
         self.spare.deinit(self.budget.scratch);
         self.spare = .empty;
@@ -2964,7 +2986,8 @@ const Arrangement = struct {
         }
         for (uses) |use| for (use.regions) |id| {
             const r = &regions[id];
-            if (!r.covered()) continue;
+            if (!r.covered() or r.counted) continue;
+            r.counted = true;
             var winding = [2][2]i32{ r.front, .{ r.front[0] + r.cover[0], r.front[1] + r.cover[1] } };
             if (self.layers()) {
                 if (self.boundary == .apart and r.cover[0] != 0 and r.cover[1] != 0) return error.BooleanOperationFailed;
@@ -2979,7 +3002,19 @@ const Arrangement = struct {
             for (&r.bounds, [_]bool{ front[0], front[1], self.op.keeps(front[0], front[1]) }, [_]bool{ back[0], back[1], self.op.keeps(back[0], back[1]) }) |*bound, before, behind| {
                 bound.* = @as(i32, @intFromBool(behind)) - @intFromBool(before);
             }
-            if (r.bounds[2] != r.bounds[0]) self.changed = true;
+            if (r.bounds[2] != r.bounds[0]) {
+                self.changed = true;
+                if (self.op == .subtract and self.points.items.len > 0) {
+                    const plane = &self.planes.items[index];
+                    const axis_n = @abs(plane.normal[plane.axis()]);
+                    if (axis_n > 0) {
+                        const area3d = 0.5 * @abs(r.area) / axis_n;
+                        const h = vec.dot(vec.sub(plane.origin, self.points.items[0]), plane.normal);
+                        self.removed_vol3 += @as(f64, @floatFromInt(r.bounds[0] - r.bounds[2])) * area3d * h;
+                        self.removed_area += area3d;
+                    }
+                }
+            }
         };
     }
 

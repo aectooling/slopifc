@@ -2320,3 +2320,46 @@ test "large-coordinate IfcPolygonalFaceSet wall with opening renders across pars
         }
     }
 }
+
+test "slab #875 with real 2x2 mm through-opening cuts cleanly as second or sole cutter (#235)" {
+    const prepared = @import("prepared_geometry.zig");
+    const IfcFile = @import("../parser/ifc_file.zig").IfcFile;
+    const base_header =
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n" ++
+        "#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n#5=IFCUNITASSIGNMENT((#1));\n#6=IFCCARTESIANPOINT((0.,0.,0.));\n#7=IFCAXIS2PLACEMENT3D(#6,$,$);\n" ++
+        "#8=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#7,$);\n#9=IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Body','Model',*,*,*,*,#8,$,.MODEL_VIEW.,$);\n" ++
+        "#11=IFCPROJECT('P',$,'P',$,$,$,$,(#8),#5);\n#23=IFCLOCALPLACEMENT($,#7);\n" ++
+        "#871=IFCCARTESIANPOINTLIST3D(((5.E6,5001540.,0.),(5000008.00001,5001545.99999,0.),(5000003.20001,5001552.4,0.),(4999995.20001,5001546.40001,0.),(5000000.70636,5001542.45405,0.),(5000000.88088,5001542.81397,1.E-5),(5000000.65593,5001542.92304,1.E-5),(5000000.48139,5001542.56314,-1.E-5),(5.E6,5001540.,0.3),(5000008.00001,5001545.99999,0.3),(5000003.20001,5001552.4,0.3),(4999995.20001,5001546.40001,0.3),(5000000.70635,5001542.45405,0.30001),(5000000.88088,5001542.81398,0.30001),(5000000.65592,5001542.92304,0.30001),(5000000.48139,5001542.56313,0.3)));\n" ++
+        "#872=IFCTRIANGULATEDFACESET(#871,$,.T.,((5,6,2),(5,2,1),(6,7,3),(6,3,2),(7,8,4),(7,4,3),(8,5,1),(8,1,4),(9,10,14),(9,14,13),(10,11,15),(10,15,14),(11,12,16),(11,16,15),(12,9,13),(12,13,16),(1,2,10),(1,10,9),(6,5,13),(6,13,14),(2,3,11),(2,11,10),(7,6,14),(7,14,15),(3,4,12),(3,12,11),(8,7,15),(8,15,16),(4,1,9),(4,9,12),(5,8,16),(5,16,13)),$);\n" ++
+        "#873=IFCSHAPEREPRESENTATION(#9,'Body','Tessellation',(#872));\n#874=IFCPRODUCTDEFINITIONSHAPE($,$,(#873));\n#875=IFCSLAB('2fNtea2hWBweBZPSyFUNuX',$,$,$,$,#23,#874,$,$);\n";
+    const first_op =
+        "#876=IFCCARTESIANPOINTLIST3D(((5000000.70635,5001542.45405,-0.1),(5000000.88088,5001542.81397,-0.1),(5000000.65593,5001542.92305,-0.1),(5000000.4814,5001542.56313,-0.1),(5000000.70635,5001542.45405,0.4),(5000000.88088,5001542.81397,0.4),(5000000.65593,5001542.92305,0.4),(5000000.4814,5001542.56313,0.4)));\n" ++
+        "#877=IFCTRIANGULATEDFACESET(#876,$,.T.,((4,3,2),(4,2,1),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)),$);\n" ++
+        "#878=IFCSHAPEREPRESENTATION(#9,'Body','Tessellation',(#877));\n#879=IFCPRODUCTDEFINITIONSHAPE($,$,(#878));\n" ++
+        "#880=IFCOPENINGELEMENT('0C2GqTcYt1QYNnDrLJnl4d',$,$,$,$,#23,#879,$,.OPENING.);\n#881=IFCRELVOIDSELEMENT('1NHjVGFm_BJC2dCI0DFd2B',$,$,$,#875,#880);\n";
+    const second_op =
+        "#3001=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.002,0.002);\n#3002=IFCCARTESIANPOINT((5000001.6,5001546.2,-0.1));\n#3003=IFCAXIS2PLACEMENT3D(#3002,$,$);\n" ++
+        "#3004=IFCDIRECTION((0.,0.,1.));\n#3005=IFCEXTRUDEDAREASOLID(#3001,#3003,#3004,0.5);\n" ++
+        "#3006=IFCSHAPEREPRESENTATION(#9,'Body','SweptSolid',(#3005));\n#3007=IFCPRODUCTDEFINITIONSHAPE($,$,(#3006));\n" ++
+        "#3008=IFCOPENINGELEMENT('000000000000000000235E',$,'op',$,$,#23,#3007,$,.OPENING.);\n#3009=IFCRELVOIDSELEMENT('000000000000000000235F',$,$,$,#875,#3008);\n";
+    const footer = "ENDSEC;\nEND-ISO-10303-21;\n";
+
+    const void_flags = flags | prepared.prepare_flag_coordinate_to_origin | prepared.prepare_flag_include_bounds | prepared.prepare_flag_include_normals | prepared.prepare_flag_subtract_openings;
+    for ([_]bool{ true, false }) |include_recut| {
+        const src = if (include_recut) base_header ++ first_op ++ second_op ++ footer else base_header ++ second_op ++ footer;
+        var store = try parser.RecordStore.initOwned(a, try a.dupe(u8, src));
+        defer store.deinit();
+        var file = IfcFile.init(a, "multi875.ifc");
+        defer file.deinit();
+        try file.loadFromRecordStore(&store);
+        var report: diag.Report = .{ .mode = .strict };
+        var res = try native.buildSelectedReported(a, &file, void_flags, null, null, &report);
+        defer res.render_storage.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), report.observed_count);
+        try std.testing.expectEqual(@as(usize, 1), res.render.instance_count);
+        const gi = res.render_storage.instance_geometry_indices[0];
+        const tris = res.render_storage.geometry_index_counts[gi] / 3;
+        // Must actually carve the 2x2 mm through-opening rather than discarding back to the 32-tri uncut slab.
+        try std.testing.expect(tris >= 48);
+    }
+}

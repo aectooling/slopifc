@@ -2045,3 +2045,44 @@ test "planar_boolean storable rejects non-finite f32 overflow even when narrow i
     };
     try testing.expect(!(try planar.storable(testing.allocator, &budget, .{ .verts = &verts, .tris = &tris })));
 }
+
+test "opening curve limits preserve closed host for distant rod (#188)" {
+    const full = @import("geom.zig");
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 8,
+    };
+    for ([_]bool{ false, true }) |inherited| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const plate = try m.box(.{ 0, 0, 0 }, .{ 1, 1, 0.1 });
+        const cutter = try m.rod(.{ 50, 0, 0 }, .{ 52, 0, 0 }, 0.05);
+        const host = if (inherited) blk: {
+            const part = try m.wall(plate, &.{});
+            const parent = try m.add("IFCELEMENTASSEMBLY('asm',$,$,$,$,#4,$,$,$,$)", .{});
+            _ = try m.add("IFCRELAGGREGATES('agg',$,$,$,#{d},(#{d}))", .{ parent, part });
+            try m.open(parent, cutter);
+            break :blk part;
+        } else try m.wall(plate, &.{cutter});
+        var file = try m.parse();
+        defer file.deinit();
+        var ctx = try full.PreparationContext.initWithQuality(testing.allocator, &file, 0, quality);
+        defer ctx.deinit();
+        var records: [8]geom.diagnostic.Record = undefined;
+        var report: geom.diagnostic.Report = .{ .mode = if (inherited) .strict else .best_effort, .capture_details = true, .records = &records };
+        const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+        defer {
+            for (groups) |*g| g.mesh.deinit();
+            testing.allocator.free(groups);
+        }
+        try testing.expectEqual(@as(usize, 1), groups.len);
+        if (inherited) {
+            try testing.expectEqual(@as(usize, 0), report.details().len);
+        } else {
+            try testing.expectEqual(@as(usize, 1), report.details().len);
+            try testing.expectEqual(Detail.opening_no_intersection, report.details()[0].detail);
+        }
+    }
+}
