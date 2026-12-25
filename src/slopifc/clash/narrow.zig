@@ -399,16 +399,6 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
         }
     }
 
-    var force_open = false;
-    if (cancelled_pairs * 2 == non_degen_total) {
-        // Pure double-sided surface (every triangle had an opposite-winding twin):
-        // encloses zero volume so it must stay open, keeping one representative per pair.
-        force_open = true;
-        for (0..tri_count) |ti| {
-            if (cancelled_fwd[ti]) tri_cancelled[ti] = false;
-        }
-    }
-
     // Group active triangles into shells by shared undirected EDGES (not vertices),
     // so an open triangle touching a closed shell at a single corner vertex
     // cannot merge with or invalidate the closed shell.
@@ -419,6 +409,9 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
     defer scratch.free(root_to_comp);
     const tri_comp_scratch = try scratch.alloc(u32, tri_count);
     defer scratch.free(tri_comp_scratch);
+    const tri_restored_open = try scratch.alloc(bool, tri_count);
+    defer scratch.free(tri_restored_open);
+    @memset(tri_restored_open, false);
     var seen_faces: std.AutoHashMapUnmanaged([3]u32, void) = .{};
     defer seen_faces.deinit(scratch);
 
@@ -432,6 +425,7 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
     var all_closed = false;
     var any_closed = false;
     var closed_count: u32 = 0;
+    var restored_pass = false;
 
     while (true) {
         for (0..tri_count) |ti| tri_parent[ti] = @intCast(ti);
@@ -471,16 +465,26 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
             tri_comp_scratch[ti] = root_to_comp[root];
         }
 
-        if (tri_counts.len != 0) scratch.free(tri_counts);
+        if (tri_counts.len != 0) {
+            scratch.free(tri_counts);
+            tri_counts = &.{};
+        }
         tri_counts = try scratch.alloc(u32, comp_count);
         @memset(tri_counts, 0);
-        if (comp_bounds.len != 0) scratch.free(comp_bounds);
+        if (comp_bounds.len != 0) {
+            scratch.free(comp_bounds);
+            comp_bounds = &.{};
+        }
         comp_bounds = try scratch.alloc(Box, comp_count);
         @memset(comp_bounds, Box{});
+        const comp_has_restored = try scratch.alloc(bool, comp_count);
+        defer scratch.free(comp_has_restored);
+        @memset(comp_has_restored, false);
         for (0..tri_count) |ti| {
             if (!tri_valid[ti] or tri_cancelled[ti]) continue;
             const cid = tri_comp_scratch[ti];
             tri_counts[cid] += 1;
+            if (tri_restored_open[ti]) comp_has_restored[cid] = true;
             for (tri_vids[ti]) |vid| {
                 comp_bounds[cid] = comp_bounds[cid].join(Box.point(verts.items[vid]));
             }
@@ -521,7 +525,10 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
             signed_vol6[cid] += dot(p0, cross(p1, p2));
         }
 
-        if (comp_closed.len != 0) scratch.free(comp_closed);
+        if (comp_closed.len != 0) {
+            scratch.free(comp_closed);
+            comp_closed = &.{};
+        }
         comp_closed = try scratch.alloc(bool, comp_count);
         all_closed = comp_count > 0;
         any_closed = false;
@@ -530,7 +537,7 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
             const size = comp_bounds[cid].hi - comp_bounds[cid].lo;
             const scale_len = @max(size[0], @max(size[1], size[2]));
             const vol_eps = @max(1e-18, 1e-12 * scale_len * scale_len * scale_len);
-            const closed = !force_open and tri_counts[cid] >= 4 and !comp_has_odd[cid] and !has_dup_face[cid] and @abs(signed_vol6[cid]) > vol_eps;
+            const closed = !comp_has_restored[cid] and tri_counts[cid] >= 4 and !comp_has_odd[cid] and !has_dup_face[cid] and @abs(signed_vol6[cid]) > vol_eps;
             comp_closed[cid] = closed;
             if (closed) {
                 any_closed = true;
@@ -539,14 +546,44 @@ pub noinline fn buildComponents(cache_alloc: std.mem.Allocator, scratch: std.mem
                 all_closed = false;
             }
         }
-        // If no closed shell survived (e.g. an open surface with some double-sided
-        // faces), restore one representative per cancelled pair into the open mesh.
-        if (!force_open and !any_closed and cancelled_pairs > 0) {
-            force_open = true;
-            for (0..tri_count) |ti| {
-                if (cancelled_fwd[ti]) tri_cancelled[ti] = false;
+
+        // Component-local restoration: keep cancelled opposite-winding pairs
+        // dropped only when they touch a surviving closed shell (e.g. CSG double
+        // slivers or internal shared faces between closed solids). Restore one
+        // open representative per unique face for disconnected double-sided
+        // sheets and pure/mixed open surfaces so legitimate sheets never vanish.
+        if (!restored_pass and cancelled_pairs > 0) {
+            const closed_vert = try scratch.alloc(bool, verts.items.len);
+            defer scratch.free(closed_vert);
+            @memset(closed_vert, false);
+            if (any_closed) {
+                for (0..tri_count) |ti| {
+                    if (!tri_valid[ti] or tri_cancelled[ti]) continue;
+                    if (comp_closed[tri_comp_scratch[ti]]) {
+                        for (tri_vids[ti]) |vid| closed_vert[vid] = true;
+                    }
+                }
             }
-            continue;
+            var restored_any = false;
+            for (0..tri_count) |ti| {
+                if (ti % 64 == 0) try c.tick();
+                if (!cancelled_fwd[ti] or !tri_cancelled[ti]) continue;
+                const ids = tri_vids[ti];
+                if (closed_vert[ids[0]] or closed_vert[ids[1]] or closed_vert[ids[2]]) continue;
+                var fkey = ids;
+                if (fkey[0] > fkey[1]) std.mem.swap(u32, &fkey[0], &fkey[1]);
+                if (fkey[1] > fkey[2]) std.mem.swap(u32, &fkey[1], &fkey[2]);
+                if (fkey[0] > fkey[1]) std.mem.swap(u32, &fkey[0], &fkey[1]);
+                const fgop = try seen_faces.getOrPut(scratch, fkey);
+                if (fgop.found_existing) continue;
+                tri_cancelled[ti] = false;
+                tri_restored_open[ti] = true;
+                restored_any = true;
+            }
+            if (restored_any) {
+                restored_pass = true;
+                continue;
+            }
         }
         break;
     }
@@ -1598,23 +1635,30 @@ noinline fn boxOverlapDepth(local: Box, m_a: t.Transform, other_local: Box, rela
 noinline fn overlapDepth(a: Shape, b: Shape, relative: ?t.Transform) f64 {
     return boxOverlapDepth(a.mesh.bounds, a.m, b.mesh.bounds, relative);
 }
-/// Conservative upward f64 rounding slack for open-component box depth bounds.
-inline fn openCapSlack(a: Box, b: Box) f64 {
-    const mag = @max(
-        @max(@reduce(.Max, @abs(a.lo)), @reduce(.Max, @abs(a.hi))),
-        @max(@max(@reduce(.Max, @abs(b.lo)), @reduce(.Max, @abs(b.hi))), 1.0),
-    );
-    return @max(1e-12, mag * 1e-12);
+/// Upper bound on intermediate coordinate magnitude when transforming `local`
+/// through `m`, used to bound cancellation error in slab-depth projections.
+inline fn transformWorldMag(m: t.Transform, local: Box) f64 {
+    const p = @max(@abs(local.lo), @abs(local.hi));
+    var mag = @abs(m.offset);
+    inline for (0..3) |i| mag += scale(@abs(m.cols[i]), @as([3]f64, p)[i]);
+    return @max(@reduce(.Max, mag), 1.0);
 }
 /// Sound upper bound on `sup_{p in comp ∩ other} dist(p, boundary(other))`
 /// from the 1D slab projections of `comp_in_frame` and `other_in_frame` along
-/// `frame_m`'s three slab normals. Uses `min(c.hi - o.lo, o.hi - c.lo, 0.5*(o.hi - o.lo))`
-/// per axis so touching pairs cap tightly at their micro-overlap while zero-thickness
-/// sheets and deeply contained components preserve their full interior depth.
-noinline fn openBoxDepthBoundInFrame(comp_in_frame: Box, other_in_frame: Box, frame_m: t.Transform) f64 {
+/// `frame_m`'s three slab normals, padded by the per-frame floating-point
+/// cancellation margin (accounting for local/world magnitudes and shear).
+/// Uses `min(c.hi - o.lo, o.hi - c.lo, 0.5*(o.hi - o.lo))` per axis so touching
+/// pairs cap tightly at their micro-overlap while zero-thickness sheets and
+/// deeply contained components preserve their full interior depth.
+noinline fn openBoxDepthBoundInFrame(comp_in_frame: Box, other_in_frame: Box, frame_m: t.Transform, world_mag: f64) f64 {
     const volume = @abs(frame_m.determinant());
     if (volume <= 1e-12) return t.inf;
     const cols = frame_m.cols;
+    const c0 = @sqrt(dot(cols[0], cols[0]));
+    const c1 = @sqrt(dot(cols[1], cols[1]));
+    const c2 = @sqrt(dot(cols[2], cols[2]));
+    const det_cond = @max(1.0, (c0 * c1 * c2) / volume);
+    if (!std.math.isFinite(det_cond)) return t.inf;
     const c_lo: [3]f64 = comp_in_frame.lo;
     const c_hi: [3]f64 = comp_in_frame.hi;
     const o_lo: [3]f64 = other_in_frame.lo;
@@ -1625,14 +1669,19 @@ noinline fn openBoxDepthBoundInFrame(comp_in_frame: Box, other_in_frame: Box, fr
         const n = cross(cols[(i + 1) % 3], cols[(i + 2) % 3]);
         const n_len = @sqrt(dot(n, n));
         if (n_len > 0) {
-            upper = @min(upper, local_bound * (volume / n_len));
+            const scale_i = volume / n_len;
+            const loc_mag = @max(@max(@abs(c_lo[i]), @abs(c_hi[i])), @max(@abs(o_lo[i]), @abs(o_hi[i])));
+            const axis_err = 64.0 * std.math.floatEps(f64) * det_cond * @max(world_mag, loc_mag * scale_i);
+            if (!std.math.isFinite(axis_err)) return t.inf;
+            upper = @min(upper, local_bound * scale_i + axis_err);
         }
     }
     return upper;
 }
 /// Tightest sound upper bound on `sup_{p in comp ∩ other} dist(p, boundary(other))`
 /// across world axes, `other`'s local axes, `comp`'s local axes, and (when a
-/// rotated PCA `ray_tree` is active on `other`) `other`'s PCA frame.
+/// rotated PCA `ray_tree` is active on `other`) `other`'s PCA frame. Each frame
+/// includes its conservative f64 cancellation margin before taking the minimum.
 noinline fn openBoxDepthBound(
     comp_local: Box,
     s_m: t.Transform,
@@ -1643,23 +1692,26 @@ noinline fn openBoxDepthBound(
     s_from_other: ?t.Transform,
     other_from_s: ?t.Transform,
 ) f64 {
+    const world_mag = @max(transformWorldMag(s_m, comp_local), transformWorldMag(other.m, other_local));
+    const world_err = 64.0 * std.math.floatEps(f64) * world_mag;
     const c_lo: [3]f64 = comp_world.lo;
     const c_hi: [3]f64 = comp_world.hi;
     const o_lo: [3]f64 = other_world.lo;
     const o_hi: [3]f64 = other_world.hi;
     var upper = t.inf;
     inline for (0..3) |i| {
-        upper = @min(upper, @min(c_hi[i] - o_lo[i], @min(o_hi[i] - c_lo[i], 0.5 * (o_hi[i] - o_lo[i]))));
+        upper = @min(upper, @min(c_hi[i] - o_lo[i], @min(o_hi[i] - c_lo[i], 0.5 * (o_hi[i] - o_lo[i]))) + world_err);
     }
     if (other_from_s) |m| {
-        upper = @min(upper, openBoxDepthBoundInFrame(m.bounds(comp_local), other_local, other.m));
+        upper = @min(upper, openBoxDepthBoundInFrame(m.bounds(comp_local), other_local, other.m, world_mag));
     }
     if (s_from_other) |m| {
-        upper = @min(upper, openBoxDepthBoundInFrame(comp_local, m.bounds(other_local), s_m));
+        upper = @min(upper, openBoxDepthBoundInFrame(comp_local, m.bounds(other_local), s_m, world_mag));
     }
     if (other.tree_m) |tm| {
         if (tm.relative(s_m)) |rel| {
-            upper = @min(upper, openBoxDepthBoundInFrame(rel.bounds(comp_local), other.local(0), tm));
+            const tm_mag = @max(world_mag, transformWorldMag(tm, other.local(0)));
+            upper = @min(upper, openBoxDepthBoundInFrame(rel.bounds(comp_local), other.local(0), tm, tm_mag));
         }
     }
     return upper;
@@ -1685,15 +1737,13 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
 
     var local_comps_arena = std.heap.ArenaAllocator.init(alloc);
     defer local_comps_arena.deinit();
-    var a_comps: Components = .{ .items = &.{}, .unique_verts = &.{}, .all_closed = false, .any_closed = false };
-    var b_comps: Components = .{ .items = &.{}, .unique_verts = &.{}, .all_closed = false, .any_closed = false };
+    const a_comps = try a.resolveComponents(local_comps_arena.allocator(), alloc, c);
+    const b_comps = try b.resolveComponents(local_comps_arena.allocator(), alloc, c);
+    a.comps = a_comps;
+    b.comps = b_comps;
     var hard = false;
     var extent = closed_extent;
     if (may_hard) {
-        a_comps = try a.resolveComponents(local_comps_arena.allocator(), alloc, c);
-        b_comps = try b.resolveComponents(local_comps_arena.allocator(), alloc, c);
-        a.comps = a_comps;
-        b.comps = b_comps;
         a.bindRayTree();
         b.bindRayTree();
         a.ray_dirs = shapeRayDirs(a.m, a_comps.ray_basis);
@@ -1706,14 +1756,12 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                 if (a_comps.any_closed) {
                     const acb = a.m.bounds(a_comps.closed_local_bounds);
                     const bnd = openBoxDepthBound(b.mesh.bounds, b.m, bb, a_comps.closed_local_bounds, a, acb, b_from_a, a_from_b);
-                    const slack = openCapSlack(bb, acb);
-                    if (bnd + slack > eps) max_open = @max(max_open, bnd + slack);
+                    if (bnd > eps) max_open = @max(max_open, bnd);
                 }
                 if (b_comps.any_closed) {
                     const bcb = b.m.bounds(b_comps.closed_local_bounds);
                     const bnd = openBoxDepthBound(a.mesh.bounds, a.m, ab, b_comps.closed_local_bounds, b, bcb, a_from_b, b_from_a);
-                    const slack = openCapSlack(ab, bcb);
-                    if (bnd + slack > eps) max_open = @max(max_open, bnd + slack);
+                    if (bnd > eps) max_open = @max(max_open, bnd);
                 }
                 extent = @max(closed_extent, max_open);
             }
@@ -1770,17 +1818,18 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
         }
         for (0..an) |ai| {
             const pa_idx = a.prim(e.a, ai);
+            if (a.triCancelled(pa_idx)) continue;
             const ta = a.tri(pa_idx);
             const ta_closed = a.triClosed(pa_idx);
             for (0..bn) |bi| {
                 try c.tick();
                 const pb_idx = b.prim(e.b, bi);
+                if (b.triCancelled(pb_idx)) continue;
                 const tb = b.tri(pb_idx);
                 const lb = Box.triangle(ta).distance(Box.triangle(tb));
                 if (lb > 0 and lb >= hit.closest.sq) continue;
                 if (c.req.flags & 2 != 0 and hit.closest.sq > 0) distance(ta, tb, &hit.closest);
                 if (!hard or lb > 0) continue;
-                if (a.triCancelled(pa_idx) or b.triCancelled(pb_idx)) continue;
                 const tb_closed = b.triClosed(pb_idx);
                 if (!ta_closed and !tb_closed) continue;
                 const seg = chord(ta, tb, true) orelse continue;
@@ -2001,14 +2050,53 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                     // Bound interior surface distance tightly across world and
                     // local slab axes before entering exact branch-and-bound.
                     const open_cap = openBoxDepthBound(comp.bounds, s.m, cb, other_local, other, ob_cap, s_from_other, other_from_s);
-                    const cap_slack = openCapSlack(cb, ob_cap);
-                    if (open_cap + cap_slack <= eps) continue;
-                    if (c.req.hard_tolerance_m > 0 and open_cap + cap_slack < c.req.hard_tolerance_m) continue;
-                    const eff_cap = @min(0.5 * other_min_dim, open_cap + cap_slack);
-                    const max_depth = try maxOpenComponentDepth(alloc, s, s_comps, comp, other, ob_cap, eff_cap, &hit.box, c);
+                    if (open_cap <= eps) continue;
+                    if (c.req.hard_tolerance_m > 0 and open_cap < c.req.hard_tolerance_m) {
+                        // Even when this shallow component cannot reach hard_tolerance_m,
+                        // preserve whole-mesh containment metadata if every component of a
+                        // multi-component open mesh lies strictly inside `other`.
+                        if (check_containment and !comp_crossed and !any_crossed_comp and s_comps.items.len > 1 and ob_all.contains(cb)) {
+                            var found_inside = false;
+                            const sv = s.m.apply(comp.sample);
+                            if (ob_cap.contains(Box.point(sv))) {
+                                const pr = try ray(other, sv, c);
+                                if (pr.inside and !pr.grazed and (try surfaceDistance(other, sv, c)) > eps) {
+                                    found_inside = true;
+                                }
+                            }
+                            if (!found_inside) {
+                                for (s_comps.unique_verts[comp.first_vert..][0..comp.vert_count]) |lv| {
+                                    try c.tick();
+                                    const w = s.m.apply(lv);
+                                    if (!ob_cap.contains(Box.point(w))) continue;
+                                    const pr = try ray(other, w, c);
+                                    if (pr.inside and !pr.grazed and (try surfaceDistance(other, w, c)) > eps) {
+                                        found_inside = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!found_inside) {
+                                for (s_comps.open_tris[comp.first_tri..][0..comp.tri_count]) |ti| {
+                                    try c.tick();
+                                    const tr = s.tri(ti);
+                                    const w = scale(tr[0] + tr[1] + tr[2], 1.0 / 3.0);
+                                    if (!ob_cap.contains(Box.point(w))) continue;
+                                    const pr = try ray(other, w, c);
+                                    if (pr.inside and !pr.grazed and (try surfaceDistance(other, w, c)) > eps) {
+                                        found_inside = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (found_inside) inside_uncrossed_comps += 1;
+                        }
+                        continue;
+                    }
+                    const max_depth = try maxOpenComponentDepth(alloc, s, s_comps, comp, other, ob_cap, open_cap, &hit.box, c);
                     if (max_depth > eps) {
                         if (!comp_crossed) inside_uncrossed_comps += 1;
-                        hit.depth = @max(hit.depth, @min(max_depth, eff_cap));
+                        hit.depth = @max(hit.depth, max_depth);
                     }
                     continue;
                 }
@@ -2047,6 +2135,7 @@ pub noinline fn inspect(alloc: std.mem.Allocator, a_in: Shape, b_in: Shape, c: *
                             for (0..n) |k| {
                                 try c.tick();
                                 const ti = s.prim(id, k);
+                                if (s.triCancelled(ti) or !s.triClosed(ti)) continue;
                                 if (s_comps.componentOf(ti) != cid) continue;
                                 const base = @as(usize, ti) * 3;
                                 const v0 = s.mesh.indices[base + 0];

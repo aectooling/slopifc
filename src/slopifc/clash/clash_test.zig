@@ -2243,22 +2243,46 @@ test "opposite-winding duplicate triangles cancel before closure classification 
         try std.testing.expectEqual(@as(u32, 1), comps.closed_count);
     }
 
-    // 3. Two cubes sharing a coincident opposite-winding internal face merge into 1 CLOSED shell.
+    // 3. Two cubes sharing a coincident opposite-winding internal face merge into 1 CLOSED shell
+    //    and cancelled internal faces do not generate spurious clearance findings.
     {
         const two_v = [_]f32{
             0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1,
             2, 0, 0, 2, 1, 0, 2, 0, 1, 2, 1, 1,
         };
+        // Cube 1 +X face is (1,2,6) and (1,6,5); Cube 2 -X face uses matching opposite
+        // diagonal (1,6,2) and (1,5,6) so both internal triangles cancel identically.
         const two_i = indices ++ [_]u32{
             1, 9,  8,  1, 2, 9,  5, 10, 11, 5, 11, 6,
             1, 8,  10, 1, 10, 5, 8, 9,  11, 8, 11, 10,
-            9, 2,  6,  9, 6, 11, 2, 1,  5,  2, 5,  6,
+            9, 2,  6,  9, 6, 11, 1, 6,  2,  1, 5,  6,
         };
         const two_m = t.Mesh{ .vertices = &two_v, .indices = &two_i, .stride = 3, .bounds = .{ .lo = @splat(0), .hi = .{ 2, 1, 1 } } };
         var ctrl = t.Control{ .req = .{} };
         const comps = try narrow.buildComponents(a, std.testing.allocator, two_m, &ctrl);
         try std.testing.expect(comps.all_closed);
         try std.testing.expectEqual(@as(u32, 1), comps.closed_count);
+        try std.testing.expect(comps.tri_cancelled_bits.len > 0);
+        try std.testing.expect(comps.triCancelled(6));
+        try std.testing.expect(comps.triCancelled(7));
+        try std.testing.expect(comps.triCancelled(22));
+        try std.testing.expect(comps.triCancelled(23));
+
+        // 0.125 m cube centered on the cancelled x=1 wall: contained hard clash at tol=0.001,
+        // and 0 clearance findings at flags 2 & 34 (clearance 0.1 m, hard tol 0.15 m).
+        var inner_q = product(2, 0);
+        inner_q.geometry = 1;
+        inner_q.matrix.offset = .{ 0.9375, 0.4375, 0.4375 };
+        inner_q.matrix.cols = .{ .{ 0.125, 0, 0 }, .{ 0, 0.125, 0 }, .{ 0, 0, 0.125 } };
+        var c_hard = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.001 } };
+        const r_hard = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), inner_q }, .meshes = &.{ two_m, mesh }, .excluded = .{} }, &c_hard);
+        try std.testing.expectEqual(@as(usize, 1), r_hard.rows.len);
+        try std.testing.expect(r_hard.rows[0].containment);
+        for ([_]u32{ 2, 34 }) |flags| {
+            var c_clr = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = 0.15, .clearance_m = 0.1 } };
+            const r_clr = try engine.run(a, std.testing.allocator, .{ .products = &.{ product(1, 0), inner_q }, .meshes = &.{ two_m, mesh }, .excluded = .{} }, &c_clr);
+            try std.testing.expectEqual(@as(usize, 0), r_clr.rows.len);
+        }
     }
 
     // 4. Negative control: SAME-winding duplicate face on a cube MUST NOT cancel -> remains OPEN.
@@ -2449,6 +2473,183 @@ test "zero-thickness level, upright, tilted, and contained sheets detect across 
             const sm = t.Mesh{ .vertices = &fs.v, .indices = &si, .stride = 3, .bounds = fs.b };
             var c0 = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.0 } };
             try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .products = &.{ p_sheet, p_col }, .meshes = &.{ col_m, sm }, .excluded = .{} }, &c0)).rows.len);
+        }
+    }
+}
+
+test "review regressions: component-local cancellation, large-offset cap, OOM safety, >=128 cancelled skip, and containment metadata (#290, #275)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = product(1, 0);
+
+    // 1. Disconnected double-sided triangle combined with a closed unit cube must remain an open
+    //    component and detect a 0.5 m hard clash against a cube at x=3.
+    {
+        const mixv = vertices ++ [_]f32{ 2, -1, 0.5, 5, -1, 0.5, 3.5, 3, 0.5 };
+        const mixi = indices ++ [_]u32{ 8, 9, 10, 10, 9, 8 };
+        const mix = t.Mesh{ .vertices = &mixv, .indices = &mixi, .stride = 3, .bounds = .{ .lo = .{ 0, -1, 0 }, .hi = .{ 5, 3, 1 } } };
+        var c_comp = t.Control{ .req = .{} };
+        const comps = try narrow.buildComponents(a, std.testing.allocator, mix, &c_comp);
+        try std.testing.expect(comps.any_closed);
+        try std.testing.expect(!comps.all_closed);
+        try std.testing.expectEqual(@as(u32, 1), comps.closed_count);
+        try std.testing.expectEqual(@as(usize, 2), comps.items.len);
+
+        var q = product(2, 3);
+        q.geometry = 1;
+        for ([_]u32{ 1, 33 }) |flags| {
+            var ctrl = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = 0.001 } };
+            const r = try engine.run(a, std.testing.allocator, .{ .products = &.{ p, q }, .meshes = &.{ mix, mesh }, .excluded = .{} }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 1), r.rows.len);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.5), r.rows[0].penetration_depth_m, 1e-4);
+        }
+        // Clearance-only modes suppress the hard-clashing sheet cleanly.
+        for ([_]u32{ 2, 34 }) |flags| {
+            var ctrl = t.Control{ .req = .{ .flags = flags, .hard_tolerance_m = 0.001, .clearance_m = 0.1 } };
+            const r = try engine.run(a, std.testing.allocator, .{ .products = &.{ p, q }, .meshes = &.{ mix, mesh }, .excluded = .{} }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 0), r.rows.len);
+        }
+    }
+
+    // 2. Large local offset (1e7) + non-unit scale (1.25) mapping to exact world x=0.25 must
+    //    preserve exact threshold detection at tol = 0, 0.2499999995, and 0.25.
+    {
+        const flatv = [_]f32{ 10000000, 0.25, 0.25, 10000000, 0.75, 0.25, 10000000, 0.5, 0.75 };
+        var flat = t.Mesh{ .vertices = &flatv, .indices = &.{ 0, 1, 2 }, .stride = 3, .bounds = .{} };
+        flat.bounds = t.Box.triangle(flat.triangle(0));
+        var q = product(2, 0);
+        q.geometry = 1;
+        q.matrix.cols[0][0] = 1.25;
+        q.matrix.offset[0] = -12499999.75;
+        for ([_]f64{ 0.0, 0.2499999995, 0.25 }) |tol| {
+            var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = tol } };
+            const r = try engine.run(a, std.testing.allocator, .{ .products = &.{ p, q }, .meshes = &.{ mesh, flat }, .excluded = .{} }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 1), r.rows.len);
+            try std.testing.expect(r.rows[0].containment);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.25), r.rows[0].penetration_depth_m, 1e-12);
+        }
+    }
+
+    // 3. Threshold pruning of a shallow contained component must not flip whole-mesh containment
+    //    metadata from true to false on a multi-component open mesh.
+    {
+        const cv = [_]f32{ 0.25, 0.25, 0.125, 0.75, 0.25, 0.125, 0.5, 0.75, 0.125, 0.25, 0.25, 0.5, 0.75, 0.25, 0.5, 0.5, 0.75, 0.5 };
+        var cm = t.Mesh{ .vertices = &cv, .indices = &.{ 0, 1, 2, 3, 4, 5 }, .stride = 3, .bounds = .{} };
+        cm.bounds = t.Box.triangle(cm.triangle(0)).join(t.Box.triangle(cm.triangle(1)));
+        var q = product(2, 0);
+        q.geometry = 1;
+        for ([_]f64{ 0.001, 0.25 }) |tol| {
+            var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = tol } };
+            const r = try engine.run(a, std.testing.allocator, .{ .products = &.{ p, q }, .meshes = &.{ mesh, cm }, .excluded = .{} }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 1), r.rows.len);
+            try std.testing.expect(r.rows[0].containment);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.5), r.rows[0].penetration_depth_m, 1e-4);
+        }
+
+        // Duplicate-face multiplicities on an open triangle all keep it open and detectable.
+        for ([_][]const u32{
+            &.{ 0, 1, 2, 2, 1, 0 },
+            &.{ 0, 1, 2, 2, 1, 0, 0, 1, 2, 2, 1, 0 },
+            &.{ 0, 1, 2, 0, 1, 2, 2, 1, 0, 0, 1, 2 },
+        }) |ids| {
+            var test_sheet = cm;
+            test_sheet.indices = ids;
+            test_sheet.bounds = t.Box.triangle(test_sheet.triangle(0));
+            var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.001 } };
+            const r = try engine.run(a, std.testing.allocator, .{ .products = &.{ p, q }, .meshes = &.{ mesh, test_sheet }, .excluded = .{} }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 1), r.rows.len);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.125), r.rows[0].penetration_depth_m, 1e-4);
+        }
+    }
+
+    // 4. Large-mesh (>= 128 vertices) vertex scan must skip cancelled triangles consistently
+    //    across n = 40 (<128 verts), n = 42 (>=128 verts), and n = 64 (>=128 verts).
+    {
+        var q = product(2, 0);
+        q.geometry = 1;
+        q.matrix.offset = .{ 0.6875, 0.6875, -0.25 };
+        q.matrix.cols = .{ .{ 0.5, 0, 0 }, .{ 0, 0.5, 0 }, .{ 0, 0, 0.5 } };
+        for ([_]u32{ 40, 42, 64 }) |n| {
+            for ([_]bool{ false, true }) |attached_sliver| {
+                var b = MeshBuilder{ .a = a };
+                for ([_]f64{ -1, 0, 1 }) |z| {
+                    for (0..n) |i| {
+                        const theta = 2 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n));
+                        try b.vertex(.{ @cos(theta), @sin(theta), z });
+                    }
+                }
+                for ([_]f64{ -1, 0, 1 }) |z| try b.vertex(.{ 0, 0, z });
+                for (0..n) |k| {
+                    const i: u32 = @intCast(k);
+                    const j = (i + 1) % n;
+                    try b.quad(i, j, j + n, i + n);
+                    try b.quad(i + n, j + n, j + 2 * n, i + 2 * n);
+                    try b.tri(3 * n, j, i);
+                    try b.tri(3 * n + 2, i + 2 * n, j + 2 * n);
+                }
+                if (attached_sliver) {
+                    // Opposite-winding sliver sharing a vertex on the cylinder equator and reaching
+                    // (0.9375, 0.9375, 0) at the exact center of `q`. Must cancel and never leak.
+                    const v_mid = n + n / 8;
+                    try b.vertex(.{ 0.9375, 0.9375, 0 });
+                    try b.vertex(.{ 0.938, 0.9375, 0 });
+                    try b.tri(v_mid, 3 * n + 3, 3 * n + 4);
+                    try b.tri(v_mid, 3 * n + 4, 3 * n + 3);
+                }
+                var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.1 } };
+                const r = try engine.run(a, std.testing.allocator, .{ .products = &.{ p, q }, .meshes = &.{ b.mesh(), mesh }, .excluded = .{} }, &ctrl);
+                try std.testing.expectEqual(@as(usize, 0), r.rows.len);
+            }
+        }
+    }
+
+    // 5. OOM / FailingAllocator safety on two-pass buildComponents (both scratch and cache_alloc).
+    {
+        const cv = [_]f32{ 0.25, 0.25, 0.125, 0.75, 0.25, 0.125, 0.5, 0.75, 0.125, 0.25, 0.25, 0.5, 0.75, 0.25, 0.5, 0.5, 0.75, 0.5 };
+        const partial = t.Mesh{
+            .vertices = &cv,
+            .indices = &.{ 0, 1, 2, 3, 4, 5, 5, 4, 3 },
+            .stride = 3,
+            .bounds = .{ .lo = .{ 0.25, 0.25, 0.125 }, .hi = .{ 0.75, 0.75, 0.5 } },
+        };
+        const pure_dbl = t.Mesh{
+            .vertices = &cv,
+            .indices = &.{ 0, 1, 2, 2, 1, 0 },
+            .stride = 3,
+            .bounds = .{ .lo = .{ 0.25, 0.25, 0.125 }, .hi = .{ 0.75, 0.75, 0.125 } },
+        };
+        const mixv = vertices ++ [_]f32{ 2, -1, 0.5, 5, -1, 0.5, 3.5, 3, 0.5 };
+        const mixi = indices ++ [_]u32{ 8, 9, 10, 10, 9, 8 };
+        const mix = t.Mesh{ .vertices = &mixv, .indices = &mixi, .stride = 3, .bounds = .{ .lo = .{ 0, -1, 0 }, .hi = .{ 5, 3, 1 } } };
+
+        const oomScratch = struct {
+            fn run(alloc: std.mem.Allocator, m: t.Mesh) !void {
+                var cache = std.heap.ArenaAllocator.init(std.testing.allocator);
+                defer cache.deinit();
+                var ctrl = t.Control{ .req = .{} };
+                _ = try narrow.buildComponents(cache.allocator(), alloc, m, &ctrl);
+            }
+        }.run;
+        const oomCache = struct {
+            fn run(alloc: std.mem.Allocator, m: t.Mesh) !void {
+                var ctrl = t.Control{ .req = .{} };
+                const comps = try narrow.buildComponents(alloc, std.testing.allocator, m, &ctrl);
+                if (comps.items.len != 0) alloc.free(comps.items);
+                if (comps.unique_verts.len != 0) alloc.free(comps.unique_verts);
+                if (comps.open_tris.len != 0) alloc.free(comps.open_tris);
+                if (comps.tri_comp.len != 0) alloc.free(comps.tri_comp);
+                if (comps.tri_closed_bits.len != 0) alloc.free(comps.tri_closed_bits);
+                if (comps.tri_cancelled_bits.len != 0) alloc.free(comps.tri_cancelled_bits);
+                if (comps.ray_tree) |rt| {
+                    alloc.free(rt.nodes);
+                    alloc.free(rt.ids);
+                }
+            }
+        }.run;
+        for ([_]t.Mesh{ partial, pure_dbl, mix }) |m| {
+            try std.testing.checkAllAllocationFailures(std.testing.allocator, oomScratch, .{m});
+            try std.testing.checkAllAllocationFailures(std.testing.allocator, oomCache, .{m});
         }
     }
 }
