@@ -177,7 +177,6 @@ fn cubic(ctx: *Context, curve: Entity) Error![2]V {
 }
 
 pub fn append(ctx: *Context, surface: Entity, same_sense: bool, loops: []const []const u32, edge_sizes: []const usize) Error!void {
-    _ = same_sense; // FaceBound.Orientation has already determined traversal.
     if (loops.len != 1 or (edge_sizes.len != 3 and edge_sizes.len != 4)) return unsupported;
     const ring = loops[0];
     var edges: [4][]u32 = undefined;
@@ -191,7 +190,7 @@ pub fn append(ctx: *Context, surface: Entity, same_sense: bool, loops: []const [
     }
     if (offset != ring.len) return invalid;
     if (surface.isType("IFCSURFACEOFREVOLUTION")) return revolve(ctx, surface, edges[0..edge_sizes.len]);
-    if (surface.isType("IFCSPHERICALSURFACE") or surface.isType("IFCTOROIDALSURFACE")) return round(ctx, surface, edges[0..edge_sizes.len]);
+    if (surface.isType("IFCSPHERICALSURFACE") or surface.isType("IFCTOROIDALSURFACE")) return round(ctx, surface, same_sense, edges[0..edge_sizes.len]);
     if (surface.isType("IFCRATIONALBSPLINESURFACEWITHKNOTS") and edge_sizes.len == 4) return ruled(ctx, surface, edges);
     return unsupported;
 }
@@ -294,8 +293,10 @@ fn sides(ctx: *Context, axis: Axis, edges: []const []u32) Error!Sides {
 }
 
 /// A patch of a sphere or a torus between two of its own parallels needs far
-/// fewer triangles as a grid. Any other face is triangulated as trimmed.
-fn round(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {
+/// fewer triangles as a grid. Any other face (including a complementary patch
+/// whose orientation opposes the grid's analytic normal) is triangulated as
+/// trimmed.
+fn round(ctx: *Context, surface: Entity, same_sense: bool, edges: []const []u32) Error!void {
     const frame = ctx.file.refAt(surface, 0) orelse return invalid;
     if (!frame.isType("IFCAXIS2PLACEMENT3D")) return invalid;
     const position = mapping.strictAxisPlacementTransform(ctx.file, frame.id) orelse return invalid;
@@ -308,7 +309,23 @@ fn round(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {
     };
     if (!(tube.minor > 0 and (!torus or tube.minor < tube.major))) return invalid;
     const top, const right, const bottom, const left, const sweep, const end_sweep = try sides(ctx, tube.axis, edges);
+    const tri_start = ctx.tris.items.len;
     try tube.fill(ctx, .{ top, right, bottom, left }, sweep, end_sweep);
+    const expected: f64 = if (same_sense) 1 else -1;
+    for (ctx.tris.items[tri_start..]) |tri| {
+        const a = ctx.verts.items[tri[0]];
+        const b = ctx.verts.items[tri[1]];
+        const c = ctx.verts.items[tri[2]];
+        const n = vec.cross(vec.sub(b, a), vec.sub(c, a));
+        const mid = vec.scale(vec.add(a, vec.add(b, c)), 1.0 / 3.0);
+        const out = if (torus) blk: {
+            const split = tube.axis.split(mid);
+            const radial = vec.normalize(split.radial) orelse return unsupported;
+            const ring_centre = vec.add(tube.axis.origin, vec.scale(radial, tube.major));
+            break :blk vec.sub(mid, ring_centre);
+        } else vec.sub(mid, tube.axis.origin);
+        if (!(vec.dot(n, out) * expected > 0)) return unsupported;
+    }
 }
 
 fn revolve(ctx: *Context, surface: Entity, edges: []const []u32) Error!void {

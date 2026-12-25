@@ -709,6 +709,8 @@ pub const Product = struct {
     /// Cause reported when the walk ends early with invalid geometry.
     abort_detail: Detail = defaultDetail(.invalid_geometry),
     limit_detail: Detail = .resource_limit,
+    /// Entity ID (surface or curve) that exhausted a resource limit, if known.
+    limit_sub_id: u64 = 0,
     /// Representation item being prepared; zero outside an item.
     current_item: u64 = 0,
     current_counted: bool = false,
@@ -779,6 +781,8 @@ pub const Product = struct {
         self.current_item = item_id;
         self.current_source = item_id;
         self.current_counted = false;
+        self.limit_detail = .resource_limit;
+        self.limit_sub_id = 0;
     }
 
     /// Attribute an aborted walk to this product and its current item. A leaf
@@ -795,9 +799,10 @@ pub const Product = struct {
             .resource_limit => self.limit_detail,
             else => defaultDetail(reason),
         };
+        const sub_id: u64 = if (reason == .resource_limit) self.limit_sub_id else 0;
         if (self.report.mode == .strict) self.report.attributeDetail(self.id, self.current_item, detail);
         var issues: Issues = .{};
-        issues.addDetail(reason, detail, 0);
+        issues.addDetail(reason, detail, sub_id);
         self.record(self.current_item, issues);
     }
 

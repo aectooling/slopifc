@@ -417,7 +417,7 @@ fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: map
         try splineStations(r, solid, rail, radius, quality, &stations);
     } else {
         try r.curve(rail, 0);
-        if (bend > 0) try fillet(r, solid, bend);
+        if (bend > 0) try fillet(r, solid, bend, radius);
         try segmentStations(r, solid, radius, quality, &stations);
     }
     return sweep(r, alloc, solid, transform, quality, localize, radius, inner, &stations);
@@ -426,7 +426,7 @@ fn buildImpl(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: map
 /// Round the corners of a polyline with arcs of one radius, tangent to both
 /// edges. An arc takes the parameters of the two pieces of edge it replaces,
 /// so a trim still counts the edges of the polyline as it was written.
-fn fillet(r: *Reader, solid: Entity, radius: f64) Error!void {
+fn fillet(r: *Reader, solid: Entity, radius: f64, disk_radius: f64) Error!void {
     const Corner = struct { setback: f64 = 0, normal: V = undefined, span: f64 = 0 };
     const lines = try r.alloc.dupe(Segment, r.segments.items);
     defer r.alloc.free(lines);
@@ -452,6 +452,9 @@ fn fillet(r: *Reader, solid: Entity, radius: f64) Error!void {
         const setback = radius * sine / (1 + cosine); // tan(turn / 2)
         if (!std.math.isFinite(setback)) return r.bad(solid.id, .invalid_direction);
         if (setback <= r.join_tolerance) continue;
+        // Compare scalar radii directly so floating-point rotation rounding on
+        // the reconstructed arc vector cannot admit a pinched FilletRadius == Radius bend.
+        if (radius <= disk_radius) return r.bad(solid.id, .bend_radius);
         corner.* = .{ .setback = setback, .normal = vec.scale(cross, 1 / sine), .span = std.math.atan2(sine, cosine) };
     }
     r.segments.clearRetainingCapacity();
@@ -465,7 +468,9 @@ fn fillet(r: *Reader, solid: Entity, radius: f64) Error!void {
         const at = @as(f64, @floatFromInt(i)) + 1;
         const end = vec.sub(s.b, vec.scale(u, after.setback));
         // Two arcs may use up the whole edge between them, as in a hook.
-        if (rest > r.join_tolerance) {
+        // An unfilleted edge (neither corner bent) always keeps its own
+        // authored segment and parameter span [i, i + 1].
+        if (rest > r.join_tolerance or (before.setback == 0 and after.setback == 0)) {
             const to = at - after.setback / length;
             try r.append(.{ .a = vec.add(s.a, vec.scale(u, before.setback)), .b = end, .domain = to - from });
             from = to;
@@ -973,8 +978,14 @@ test "polygonal disk mitres a corner or rounds it with its fillet" {
         .{ &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 1, 0.3, 0 }, .{ 0, 0.3, 0 } }, "$,$,0.2", .{ .detail = .bend_radius } },
         // Nearly 180-degree hairpin reversal.
         .{ &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1e-9, 0 } }, "$,$,0.2", .{ .detail = .invalid_direction } },
-        // Tiny collinear segments below join_tolerance fail cleanly without panic.
-        .{ &.{ .{ 0, 0, 0 }, .{ 1e-12, 0, 0 }, .{ 2e-12, 0, 0 } }, "$,$,0.2", .{ .detail = .too_few_points } },
+        // Sub-tolerance collinear segments preserve authored edge parameters
+        // instead of merging into the next edge.
+        .{ &.{ .{ 0, 0, 0 }, .{ 1e-12, 0, 0 }, .{ 2, 0, 0 } }, "1.,2.,0.2", .{ .length = 2 } },
+        .{ &.{ .{ 0, 0, 0 }, .{ 1e-12, 0, 0 }, .{ 2, 0, 0 } }, "0.,1.,0.2", .{ .length = 1e-12 } },
+        .{ &.{ .{ 10, 0, 0 }, .{ 10 + 1e-12, 0, 0 }, .{ 12, 0, 0 } }, "0.,1.,0.2", .{ .detail = .precision_loss } },
+        .{ &.{ .{ 0, 0, 0 }, .{ 1e-12, 0, 0 }, .{ 2, 0, 0 }, .{ 2, 1, 0 } }, "1.,3.,0.2", .{ .length = 3 - 0.2 * quarter } },
+        // Rotated equal-radius bend is rejected regardless of axis orientation.
+        .{ &.{ .{ 0, 0, 0 }, .{ 1, 6, 0 }, .{ 1, 6, 1 } }, "$,$,0.02", .{ .detail = .bend_radius } },
     };
     const quality = quality_mod.Resolved{ .chord_error = 1e-5, .max_angle = 0.05, .max_segments = 4096 };
     for (cases, 0..) |case, i| {
@@ -996,6 +1007,41 @@ test "polygonal disk mitres a corner or rounds it with its fillet" {
                 try std.testing.expectEqual(detail, issues.cause_details[0]);
             },
         }
+    }
+    // Rotated equal-radius bend also rejects at coarser quality settings.
+    {
+        var w = @import("../testing/brep_writer.zig").Writer{ .a = a };
+        const id = try w.put("IFCSWEPTDISKSOLIDPOLYGONAL(#{d},0.02,$,$,$,0.02)", .{try w.polyline(&.{ .{ 0, 0, 0 }, .{ 1, 6, 0 }, .{ 1, 6, 1 } })});
+        var file = try w.parse();
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        const coarse = quality_mod.Resolved{ .chord_error = 0.001, .max_angle = 0.35, .max_segments = 4096 };
+        const built = try build(&file, a, a, file.byId(id).?, .identity(), coarse, false, &issues);
+        try std.testing.expect(built == null);
+        try std.testing.expectEqual(diag.Detail.bend_radius, issues.cause_details[0]);
+    }
+    // Sub-tolerance collinear prefix preserves exact X bounds when trimmed to [1,2] and [0,1].
+    {
+        var w = @import("../testing/brep_writer.zig").Writer{ .a = a };
+        const poly = try w.polyline(&.{ .{ 0, 0, 0 }, .{ 1e-12, 0, 0 }, .{ 2, 0, 0 } });
+        const seg1 = try w.put("IFCSWEPTDISKSOLIDPOLYGONAL(#{d},0.02,$,1.,2.,0.2)", .{poly});
+        const seg0 = try w.put("IFCSWEPTDISKSOLIDPOLYGONAL(#{d},0.02,$,0.,1.,0.2)", .{poly});
+        var file = try w.parse();
+        defer file.deinit();
+        var issues: diag.Issues = .{};
+        const built1 = (try build(&file, a, a, file.byId(seg1).?, .identity(), quality, false, &issues)).?;
+        var min_x1: f32 = std.math.inf(f32);
+        var max_x1: f32 = -std.math.inf(f32);
+        for (0..built1.mesh.nv) |vi| {
+            const x = built1.mesh.verts[vi * 3];
+            min_x1 = @min(min_x1, x);
+            max_x1 = @max(max_x1, x);
+        }
+        try std.testing.expect(min_x1 <= 1e-6 and max_x1 >= 1.999);
+        const built0 = (try build(&file, a, a, file.byId(seg0).?, .identity(), quality, false, &issues)).?;
+        var max_x0: f32 = -std.math.inf(f32);
+        for (0..built0.mesh.nv) |vi| max_x0 = @max(max_x0, built0.mesh.verts[vi * 3]);
+        try std.testing.expect(max_x0 <= 1e-6);
     }
     // Plain IfcIndexedPolyCurve (omitted Segments) also rounds corners with FilletRadius.
     {

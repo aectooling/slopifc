@@ -1098,4 +1098,110 @@ test "sphere and torus edge-case rejections report clean diagnostics" {
         const expected = 12.0 * 12.0 * 12.0 - pi * minor * minor * major * pi / 2.0;
         try closed_mesh.expect(a, solid, expected, .{ -6, -6, -6 }, .{ 6, 6, 6 }, 2e-2);
     }
+    // 7) Multi-turn seam-bounded torus loops (2 and 3 revolutions) reject periodic self-overlap.
+    for ([_]usize{ 2, 3 }) |turns| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const major = Round.major;
+        const minor = Round.minor;
+        const steps_per_rev: usize = 96;
+        const total_steps = turns * steps_per_rev;
+        const pts = try a.alloc(V, total_steps + 1);
+        for (pts, 0..) |*p, i| {
+            const angle = std.math.tau * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps_per_rev));
+            p.* = Turned.place(.{ (major + minor) * @cos(angle), (major + minor) * @sin(angle), 0 });
+        }
+        const v = try t.vertex(.{ major + minor, 0, 0 });
+        const parallel = try t.w.edge(v, v, try t.w.polyline(pts), true);
+        const meridian = try t.arc(v, v, .{ major, 0, 0 }, .{ 0, -1, 0 }, ahead, minor);
+        const item = try t.w.brep(&.{try t.w.face(try t.torus(major, minor), true, &.{&.{ parallel, meridian, -parallel, -meridian }})});
+        var file = try t.w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        try testing.expectError(error.MalformedGeometry, brep.collect(&file, a, file.byId(item).?, .identity(), quality, &work));
+    }
+    // 8) Off-surface sphere vertex loop and off-surface paired seam both fail cleanly,
+    //    and valid seamed spheres compact away unreferenced seam vertices.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const far_v = try t.vertex(.{ 0, 0, 100 });
+        const vloop = try t.w.put("IFCVERTEXLOOP(#{d})", .{far_v});
+        const item = try t.w.brep(&.{try t.w.bounded(try t.sphere(1), true, &.{try t.w.put("IFCFACEOUTERBOUND(#{d},.T.)", .{vloop})})});
+        var file = try t.w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        try testing.expectError(error.MalformedGeometry, brep.collect(&file, a, file.byId(item).?, .identity(), quality, &work));
+    }
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const south = try t.vertex(.{ 0, 0, -100 });
+        const north = try t.vertex(.{ 0, 0, 100 });
+        const bad_seam = try t.arc(south, north, @splat(0), .{ 0, -1, 0 }, .{ 0, 0, -1 }, 100);
+        const item = try t.w.brep(&.{try t.w.face(try t.sphere(1), true, &.{&.{ bad_seam, -bad_seam }})});
+        var file = try t.w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        try testing.expectError(error.MalformedGeometry, brep.collect(&file, a, file.byId(item).?, .identity(), quality, &work));
+    }
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var t = Turned{ .w = .{ .a = a } };
+        const shape = try Round.ball_seam.write(&t);
+        var file = try t.w.parse();
+        defer file.deinit();
+        var work: Work = .{};
+        const solid = (try brep.collect(&file, a, file.byId(shape.solid).?, .identity(), quality, &work)).?;
+        const referenced = try a.alloc(bool, solid.verts.len);
+        @memset(referenced, false);
+        for (solid.tris) |tri| for (tri) |vi| {
+            referenced[vi] = true;
+        };
+        for (referenced) |used| try testing.expect(used);
+    }
+}
+
+test "reversed octant on a sphere routes to stereographic complement and closes a full ball" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t = Turned{ .w = .{ .a = a } };
+    const axes = [3]V{ ahead, .{ 0, 1, 0 }, up };
+    var corners: [3]u64 = undefined;
+    for (axes, &corners) |axis, *id| id.* = try t.vertex(axis);
+    var arcs: [3]i64 = undefined;
+    for (0..3) |i| {
+        arcs[i] = try t.arc(corners[i], corners[(i + 1) % 3], @splat(0), axes[(i + 2) % 3], axes[i], 1);
+    }
+    const surf = try t.sphere(1);
+    const small = try t.w.face(surf, true, &.{&arcs});
+    const complement = try t.w.face(surf, true, &.{&.{ -arcs[2], -arcs[1], -arcs[0] }});
+    const comp_only = try t.w.brep(&.{complement});
+    const whole = try t.w.brep(&.{ small, complement });
+    var file = try t.w.parse();
+    defer file.deinit();
+    const quality = Quality{ .chord_error = 2e-3, .max_angle = 0.35, .max_segments = 4096 };
+    var work: Work = .{};
+    const sheet = try brep.collectOpen(&file, a, file.byId(comp_only).?, .identity(), quality, &work);
+    var area_sum: f64 = 0;
+    for (sheet.tris) |tri| {
+        const p = [3]V{ sheet.verts[tri[0]], sheet.verts[tri[1]], sheet.verts[tri[2]] };
+        const cross = vec.cross(vec.sub(p[1], p[0]), vec.sub(p[2], p[0]));
+        const mid = vec.scale(vec.add(p[0], vec.add(p[1], p[2])), 1.0 / 3.0);
+        try testing.expect(vec.dot(cross, vec.sub(mid, Turned.origin)) > 0);
+        area_sum += vec.length(cross) / 2;
+    }
+    try testing.expectApproxEqRel(3.5 * pi, area_sum, 1e-2);
+    const solid = (try brep.collect(&file, a, file.byId(whole).?, .identity(), quality, &work)).?;
+    const found = try closed_mesh.measure(a, solid);
+    try testing.expectApproxEqRel(4.0 * pi / 3.0, found.volume, 1e-2);
 }

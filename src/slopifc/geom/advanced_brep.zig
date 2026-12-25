@@ -278,14 +278,20 @@ pub const Context = struct {
         }
     }
 
-    fn isVertexLoop(ctx: *const Context, bound: Entity) Error!bool {
+    fn isVertexLoop(ctx: *const Context, bound: Entity, surface: Entity) Error!bool {
         const b = mapping.faceBoundAt(ctx.file, bound.id) orelse return malformed;
         const loop = ctx.file.byId(b.loop_id) orelse return malformed;
         if (!loop.isType("IFCVERTEXLOOP")) return false;
         const vertex_id = loop.refIdAt(0) orelse return malformed;
         const v = ctx.file.byId(vertex_id) orelse return malformed;
         if (!v.isType("IFCVERTEXPOINT")) return malformed;
-        _ = mapping.strictCurvePoint(ctx.file, v.valueAt(0) orelse return malformed) catch return malformed;
+        const p = mapping.strictCurvePoint(ctx.file, v.valueAt(0) orelse return malformed) catch return malformed;
+        const frame = try placement(ctx.file, surface);
+        const radius = try number(surface, 1);
+        if (!(radius > 0)) return malformed;
+        const centre = frame.transformPoint(@splat(0));
+        const tol = if (ctx.approximate) radius * 0.02 else mapping.sourceTolerance(ctx.file, &.{p}, radius);
+        if (!(@abs(vec.distance(p, centre) - radius) <= tol)) return malformed;
         return true;
     }
 
@@ -410,7 +416,7 @@ pub const Context = struct {
                 outer = i;
             } else if (!bound.isType("IFCFACEBOUND")) return malformed;
             // A lone vertex bounds nothing: the face is the whole sphere.
-            loops[i] = if (spherical and try ctx.isVertexLoop(bound)) &.{} else try ctx.ring(bound, if (planar or cylindrical) null else &sizes);
+            loops[i] = if (spherical and try ctx.isVertexLoop(bound, surface)) &.{} else try ctx.ring(bound, if (planar or cylindrical) null else &sizes);
         }
         if (planar) return plane(ctx, surface, sense, loops, outer, false);
         if (cylindrical) return cylinder(ctx, surface, sense, loops);
@@ -715,13 +721,32 @@ fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
         };
         break;
     }
-    const vertices = try alloc.alloc(V, ctx.verts.items.len);
+    // Compact away any unreferenced vertices (for example interior samples of
+    // dropped sphere seam edges) so exported bounds and vertex tables stay exact.
+    const unused = std.math.maxInt(u32);
+    const remap = try ctx.alloc.alloc(u32, ctx.verts.items.len);
+    @memset(remap, unused);
+    var used: u32 = 0;
+    for (ctx.tris.items) |tri| for (tri) |vi| if (remap[vi] == unused) {
+        remap[vi] = used;
+        used += 1;
+    };
+    const vertices = try alloc.alloc(V, used);
     errdefer alloc.free(vertices);
-    for (vertices, ctx.verts.items) |*out, p| {
-        out.* = transform.transformPoint(p);
-        for (out.*) |x| if (!std.math.isFinite(x)) return malformed;
+    if (used == ctx.verts.items.len) {
+        for (vertices, ctx.verts.items) |*out, p| {
+            out.* = transform.transformPoint(p);
+            for (out.*) |x| if (!std.math.isFinite(x)) return malformed;
+        }
+        return .{ .verts = vertices, .tris = try alloc.dupe([3]u32, ctx.tris.items), .verts_are_welded = true };
     }
-    return .{ .verts = vertices, .tris = try alloc.dupe([3]u32, ctx.tris.items), .verts_are_welded = true };
+    for (ctx.verts.items, remap) |p, dst| if (dst != unused) {
+        vertices[dst] = transform.transformPoint(p);
+        for (vertices[dst]) |x| if (!std.math.isFinite(x)) return malformed;
+    };
+    const tris = try alloc.alloc([3]u32, ctx.tris.items.len);
+    for (tris, ctx.tris.items) |*out, tri| out.* = .{ remap[tri[0]], remap[tri[1]], remap[tri[2]] };
+    return .{ .verts = vertices, .tris = tris, .verts_are_welded = true };
 }
 
 test "shell surface shares linear edge-loop decoding with the advanced reader" {

@@ -72,14 +72,6 @@ const Sphere = struct {
     /// Choose a pole outside a face that lies to the left of its loops. Around
     /// each loop's own normal the sphere is on the other side of that loop.
     fn avoid(self: *Sphere, ctx: *Context, loops: []const []const u32) Error!void {
-        // Verify every boundary vertex lies on the sphere before choosing a
-        // chart so off-surface vertices report invalid geometry, not unsupported.
-        for (loops) |loop| {
-            const tolerance = ctx.roundTolerance(loop, self.radius);
-            for (loop) |id| {
-                if (!(@abs(vec.distance(ctx.verts.items[id], self.centre) - self.radius) <= tolerance)) return invalid;
-            }
-        }
         const d = @sqrt(1.0 / 3.0);
         const spare = [_]V{ .{ 1, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, -1, 0 }, .{ 0, 0, 1 }, .{ 0, 0, -1 }, .{ d, d, d }, .{ d, d, -d }, .{ d, -d, d }, .{ d, -d, -d }, .{ -d, d, d }, .{ -d, d, -d }, .{ -d, -d, d }, .{ -d, -d, -d } };
         var best: ?V = null;
@@ -708,10 +700,132 @@ fn sampleCut(ctx: *Context, face: *Face, ring: *Ring, corner: usize) Error!void 
     ring.uv = uv;
 }
 
+/// Distance from point p to segment ab in normalized parameter coordinates.
+fn pointSegmentDistanceScaled(p: UV, a: UV, b: UV, inv_tol: UV) f64 {
+    const px = (p[0] - a[0]) * inv_tol[0];
+    const py = (p[1] - a[1]) * inv_tol[1];
+    const dx = (b[0] - a[0]) * inv_tol[0];
+    const dy = (b[1] - a[1]) * inv_tol[1];
+    const dd = dx * dx + dy * dy;
+    const t = if (dd > 0) std.math.clamp((px * dx + py * dy) / dd, 0, 1) else 0;
+    const ex = px - t * dx;
+    const ey = py - t * dy;
+    return @sqrt(ex * ex + ey * ey);
+}
+
+fn strictlyInsideFace(rings: []const Ring, p: UV, inv_tol: UV) bool {
+    if (!contains(rings[0].uv, p)) return false;
+    for (rings[1..]) |hole| if (contains(hole.uv, p)) return false;
+    for (rings) |ring| {
+        const uv = ring.uv;
+        for (uv, 0..) |a, i| {
+            const b = uv[(i + 1) % uv.len];
+            if (pointSegmentDistanceScaled(p, a, b, inv_tol) <= 1) return false;
+        }
+    }
+    return true;
+}
+
+fn properCross(a: UV, b: UV, c: UV, d: UV, eps: f64) bool {
+    for (0..2) |k| if (@max(a[k], b[k]) <= @min(c[k], d[k]) + eps or @max(c[k], d[k]) <= @min(a[k], b[k]) + eps) return false;
+    const o1 = orient(a, b, c);
+    const o2 = orient(a, b, d);
+    const o3 = orient(c, d, a);
+    const o4 = orient(c, d, b);
+    return ((o1 > eps and o2 < -eps) or (o1 < -eps and o2 > eps)) and
+        ((o3 > eps and o4 < -eps) or (o3 < -eps and o4 > eps));
+}
+
+/// Detect periodic self-overlap when an unwrapped UV patch spans more than one
+/// period in a periodic axis (for example a multi-turn seam-bounded torus loop).
+fn overlapsPeriod(ctx: *Context, rings: []const Ring, tris: []const [3]u32, face: *const Face, wraps: UV) Error!bool {
+    if (wraps[0] == 0 and wraps[1] == 0) return false;
+    var lo: UV = @splat(std.math.inf(f64));
+    var hi: UV = @splat(-std.math.inf(f64));
+    for (rings[0].uv) |p| {
+        lo = .{ @min(lo[0], p[0]), @min(lo[1], p[1]) };
+        hi = .{ @max(hi[0], p[0]), @max(hi[1], p[1]) };
+    }
+    const span = UV{ hi[0] - lo[0], hi[1] - lo[1] };
+    const over_u = wraps[0] > 0 and span[0] > wraps[0] * (1 + 1e-6);
+    const over_v = wraps[1] > 0 and span[1] > wraps[1] * (1 + 1e-6);
+    if (!over_u and !over_v) return false;
+    // Doubly periodic surfaces cannot cover more area than one fundamental cell
+    // without overlapping themselves.
+    if (wraps[0] > 0 and wraps[1] > 0) {
+        var net_area = @abs(area(rings[0].uv));
+        for (rings[1..]) |hole| net_area -= @abs(area(hole.uv));
+        if (net_area > wraps[0] * wraps[1] * (1 + 1e-6)) return true;
+    }
+    const max_ku: i32 = if (over_u) @intFromFloat(@ceil(span[0] / wraps[0])) else 0;
+    const max_kv: i32 = if (over_v) @intFromFloat(@ceil(span[1] / wraps[1])) else 0;
+    if (max_ku > 64 or max_kv > 64) return true;
+    const tol = UV{
+        if (wraps[0] > 0) 1e-6 * wraps[0] else 1e-6 * @max(1, span[0]),
+        if (wraps[1] > 0) 1e-6 * wraps[1] else 1e-6 * @max(1, span[1]),
+    };
+    const inv_tol = UV{ 1 / tol[0], 1 / tol[1] };
+    const cross_eps = 1e-9 * tol[0] * tol[1];
+    // 1) Any interior triangle centroid landing strictly inside another periodic copy.
+    for (tris) |t| {
+        try ctx.work.spend(16 * rings[0].uv.len);
+        const p0 = face.parameters(face.vertices.items[t[0]]);
+        const p1 = face.parameters(face.vertices.items[t[1]]);
+        const p2 = face.parameters(face.vertices.items[t[2]]);
+        const c = UV{ (p0[0] + p1[0] + p2[0]) / 3, (p0[1] + p1[1] + p2[1]) / 3 };
+        var ku: i32 = -max_ku;
+        while (ku <= max_ku) : (ku += 1) {
+            var kv: i32 = -max_kv;
+            while (kv <= max_kv) : (kv += 1) {
+                if (ku == 0 and kv == 0) continue;
+                const q = UV{ c[0] + @as(f64, @floatFromInt(ku)) * wraps[0], c[1] + @as(f64, @floatFromInt(kv)) * wraps[1] };
+                if (q[0] < lo[0] or q[0] > hi[0] or q[1] < lo[1] or q[1] > hi[1]) continue;
+                if (strictlyInsideFace(rings, q, inv_tol)) return true;
+            }
+        }
+    }
+    // 2) Boundary edge midpoints strictly inside another copy, or proper edge crossings.
+    const outer_uv = rings[0].uv;
+    var ku: i32 = -max_ku;
+    while (ku <= max_ku) : (ku += 1) {
+        var kv: i32 = -max_kv;
+        while (kv <= max_kv) : (kv += 1) {
+            if (ku == 0 and kv == 0) continue;
+            const shift = UV{ @as(f64, @floatFromInt(ku)) * wraps[0], @as(f64, @floatFromInt(kv)) * wraps[1] };
+            if (hi[0] + shift[0] <= lo[0] + tol[0] or lo[0] + shift[0] >= hi[0] - tol[0]) continue;
+            if (hi[1] + shift[1] <= lo[1] + tol[1] or lo[1] + shift[1] >= hi[1] - tol[1]) continue;
+            try ctx.work.spend(16 * outer_uv.len * outer_uv.len);
+            for (outer_uv, 0..) |a, i| {
+                const b = outer_uv[(i + 1) % outer_uv.len];
+                const sa = plus(a, shift, 1);
+                const sb = plus(b, shift, 1);
+                const mid = UV{ (sa[0] + sb[0]) / 2, (sa[1] + sb[1]) / 2 };
+                if (mid[0] >= lo[0] and mid[0] <= hi[0] and mid[1] >= lo[1] and mid[1] <= hi[1]) {
+                    if (strictlyInsideFace(rings, mid, inv_tol)) return true;
+                }
+                for (outer_uv, 0..) |c, j| {
+                    const d = outer_uv[(j + 1) % outer_uv.len];
+                    if (properCross(sa, sb, c, d, cross_eps)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 pub fn append(ctx: *Context, e: Entity, same_sense: bool, authored: []const []const u32) Error!void {
     var surface = try Surface.read(ctx, e);
     var loops = authored;
     if (surface == .sphere) {
+        // Validate every authored vertex (including internal seam samples)
+        // against the sphere before withoutSeams strips paired seam edges.
+        for (authored) |loop| {
+            if (loop.len == 0) continue;
+            const tolerance = ctx.roundTolerance(loop, surface.sphere.radius);
+            for (loop) |id| {
+                if (!(@abs(vec.distance(ctx.verts.items[id], surface.sphere.centre) - surface.sphere.radius) <= tolerance)) return invalid;
+            }
+        }
         loops = try withoutSeams(ctx, authored, same_sense);
         if (loops.len == 0) return wholeSphere(ctx, e, surface.sphere, same_sense);
         try surface.sphere.avoid(ctx, loops);
@@ -798,6 +912,7 @@ pub fn append(ctx: *Context, e: Entity, same_sense: bool, authored: []const []co
         const v = face.vertices.items;
         if (!(orient(v[t[0]].uv, v[t[1]].uv, v[t[2]].uv) > 0)) return invalid;
     }
+    if (try overlapsPeriod(ctx, rings, triangles, &face, wraps)) return invalid;
     for (triangles) |t| try face.add(t);
     if (!try face.refine(if (ctx.display) max_display else max_added)) return error.GeometryTooLarge;
 
