@@ -569,6 +569,9 @@ pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, 
     try tris.ensureTotalCapacity(a, 2 * n * spans + 2 * section.caps.len);
     const scratch_tris = try a.alloc([3]u32, 2 * n);
     defer a.free(scratch_tris);
+    var leaves: std.ArrayListUnmanaged(LeafSpan) = .empty;
+    defer leaves.deinit(a);
+    try leaves.ensureTotalCapacity(a, spans);
     var emitter = SpanEmitter{
         .a = a,
         .work = work,
@@ -576,54 +579,99 @@ pub noinline fn build(file: *const File, a: A, item: Entity, quality: ?Quality, 
         .verts = &verts,
         .tris = &tris,
         .scratch_tris = scratch_tris,
+        .leaves = &leaves,
         .min_clearance = min_clearance,
     };
 
-    const span_status = try a.alloc(SpanStatus, spans);
-    defer a.free(span_status);
+    var refined_any = false;
     for (0..spans) |i| {
-        const need_check = span_sagitta[i] > 0 and (span_must_check[i] or 4.0 * span_sagitta[i] >= min_clearance);
-        if (!need_check) {
-            span_status[i] = .both_safe;
-            continue;
-        }
         const from: u32 = @intCast(i * n);
         const to: u32 = @intCast((i + 1) % stations.len * n);
+        const need_check = span_sagitta[i] > 0 and (span_must_check[i] or 4.0 * span_sagitta[i] >= min_clearance);
+        if (!need_check) {
+            try leaves.append(a, .{
+                .from = from,
+                .to = to,
+                .delta = span_deltas[i],
+                .force_check = span_must_check[i],
+                .depth = 0,
+                .kind = .both_safe,
+            });
+            continue;
+        }
         const along = vec.sub(verts.items[to], verts.items[from]);
         const pos_ok = try emitter.modePasses(from, to, .{ .outer_alt = false, .hole_alt = true, .delta = span_deltas[i] }, along);
         const neg_ok = try emitter.modePasses(from, to, .{ .outer_alt = true, .hole_alt = false, .delta = -span_deltas[i] }, along);
-        span_status[i] = if (pos_ok and neg_ok)
-            .both_safe
-        else if (pos_ok)
-            .only_pos
-        else if (neg_ok)
-            .only_neg
-        else
-            .neither;
-    }
-
-    const lpt_flips = try assignLptFlips(a, span_deltas, span_status);
-    defer a.free(lpt_flips);
-
-    for (0..spans) |i| {
-        const from: u32 = @intCast(i * n);
-        const to: u32 = @intCast((i + 1) % stations.len * n);
-        if (span_status[i] == .both_safe) {
-            const flip = lpt_flips[i];
-            try emitter.emitMode(from, to, .{ .outer_alt = flip, .hole_alt = !flip, .delta = if (flip) -span_deltas[i] else span_deltas[i] });
+        if (pos_ok and neg_ok) {
+            try leaves.append(a, .{
+                .from = from,
+                .to = to,
+                .delta = span_deltas[i],
+                .force_check = span_must_check[i],
+                .depth = 0,
+                .kind = .both_safe,
+            });
             continue;
         }
+        refined_any = true;
         if (verts.items.len + n <= max_vertices) {
             const mid: u32 = @intCast(verts.items.len);
             const ring = try verts.addManyAsSlice(a, n);
             for (ring, 0..) |*dst, k| {
                 dst.* = vec.scale(vec.add(verts.items[from + k], verts.items[to + k]), 0.5);
             }
-            try emitter.emitBisected(from, mid, span_must_check[i], 1);
-            try emitter.emitBisected(mid, to, span_must_check[i], 1);
+            try emitter.collectBisected(from, mid, span_must_check[i], 1);
+            try emitter.collectBisected(mid, to, span_must_check[i], 1);
             continue;
         }
-        try emitter.emitFallback(from, to, span_status[i], span_deltas[i], span_uniform[i]);
+        try emitter.appendFixedLeaf(from, to, span_must_check[i], 0, pos_ok, neg_ok, span_deltas[i], span_uniform[i], along);
+    }
+
+    var flips: std.ArrayListUnmanaged(bool) = .empty;
+    defer flips.deinit(a);
+    try flips.resize(a, leaves.items.len);
+    var balance = try balanceLeaves(a, leaves.items, flips.items);
+    if (refined_any) {
+        var total_abs: f64 = 0;
+        for (leaves.items) |leaf| total_abs += @abs(leaf.delta);
+        var extra_splits: usize = 0;
+        while (extra_splits < 8 and verts.items.len + n <= max_vertices) : (extra_splits += 1) {
+            if (!(@abs(balance.bias) > 1e-9 * total_abs + @abs(balance.fixed_bias))) break;
+            var best_idx: ?usize = null;
+            var best_abs: f64 = 0;
+            for (leaves.items, 0..) |leaf, idx| {
+                if (leaf.kind != .both_safe or leaf.depth != 0) continue;
+                const ad = @abs(leaf.delta);
+                if (ad > best_abs) {
+                    best_abs = ad;
+                    best_idx = idx;
+                }
+            }
+            const idx = best_idx orelse break;
+            if (!(best_abs > 0)) break;
+            const leaf = leaves.items[idx];
+            const mid: u32 = @intCast(verts.items.len);
+            const ring = try verts.addManyAsSlice(a, n);
+            for (ring, 0..) |*dst, k| {
+                dst.* = vec.scale(vec.add(verts.items[leaf.from + k], verts.items[leaf.to + k]), 0.5);
+            }
+            _ = leaves.swapRemove(idx);
+            try emitter.collectBisected(leaf.from, mid, leaf.force_check, 1);
+            try emitter.collectBisected(mid, leaf.to, leaf.force_check, 1);
+            try flips.resize(a, leaves.items.len);
+            balance = try balanceLeaves(a, leaves.items, flips.items);
+        }
+    }
+
+    for (leaves.items, flips.items) |leaf, flip| {
+        const mode: StripMode = switch (leaf.kind) {
+            .both_safe => .{ .outer_alt = flip, .hole_alt = !flip, .delta = if (flip) -leaf.delta else leaf.delta },
+            .fixed_pos => .{ .outer_alt = false, .hole_alt = true, .delta = leaf.delta },
+            .fixed_neg => .{ .outer_alt = true, .hole_alt = false, .delta = leaf.delta },
+            .fixed_u0 => .{ .outer_alt = false, .hole_alt = false, .delta = leaf.delta },
+            .fixed_u1 => .{ .outer_alt = true, .hole_alt = true, .delta = leaf.delta },
+        };
+        try emitter.emitMode(leaf.from, leaf.to, mode);
     }
     if (!loft.closed) {
         try tris.ensureUnusedCapacity(a, 2 * section.caps.len);
@@ -648,39 +696,52 @@ fn quadSagitta(a: V, b: V, d: V, e: V) f64 {
     return 0.25 * vec.length(vec.sub(ad, be));
 }
 
-const SpanStatus = enum { both_safe, only_pos, only_neg, neither };
+const LeafSpan = struct {
+    from: u32,
+    to: u32,
+    delta: f64,
+    force_check: bool,
+    depth: u8,
+    kind: enum { both_safe, fixed_pos, fixed_neg, fixed_u0, fixed_u1 },
+};
 
-fn assignLptFlips(a: A, deltas: []const f64, status: []const SpanStatus) ![]bool {
-    const flips = try a.alloc(bool, deltas.len);
+const BalanceResult = struct { bias: f64, fixed_bias: f64 };
+
+fn balanceLeaves(a: A, leaves: []const LeafSpan, flips: []bool) !BalanceResult {
     @memset(flips, false);
+    var fixed_bias: f64 = 0;
     var count: usize = 0;
-    for (status) |s| if (s == .both_safe) {
-        count += 1;
-    };
-    if (count == 0) return flips;
+    for (leaves) |leaf| {
+        if (leaf.kind == .both_safe) {
+            count += 1;
+        } else {
+            fixed_bias += leaf.delta;
+        }
+    }
+    if (count == 0) return .{ .bias = fixed_bias, .fixed_bias = fixed_bias };
     const order = try a.alloc(usize, count);
     defer a.free(order);
     var out: usize = 0;
-    for (status, 0..) |s, i| if (s == .both_safe) {
+    for (leaves, 0..) |leaf, i| if (leaf.kind == .both_safe) {
         order[out] = i;
         out += 1;
     };
-    std.sort.pdq(usize, order, deltas, struct {
-        fn less(ds: []const f64, lhs: usize, rhs: usize) bool {
-            const al = @abs(ds[lhs]);
-            const ar = @abs(ds[rhs]);
+    std.sort.pdq(usize, order, leaves, struct {
+        fn less(ls: []const LeafSpan, lhs: usize, rhs: usize) bool {
+            const al = @abs(ls[lhs].delta);
+            const ar = @abs(ls[rhs].delta);
             if (al != ar) return al > ar;
             return lhs < rhs;
         }
     }.less);
-    var bias: f64 = 0;
+    var bias: f64 = fixed_bias;
     for (order) |idx| {
-        const d = deltas[idx];
+        const d = leaves[idx].delta;
         const flip = bias * d > 0;
         flips[idx] = flip;
         bias += if (flip) -d else d;
     }
-    return flips;
+    return .{ .bias = bias, .fixed_bias = fixed_bias };
 }
 
 fn pointSegmentDistSq2(p: P, a: P, b: P) f64 {
@@ -804,8 +865,8 @@ const SpanEmitter = struct {
     verts: *std.ArrayListUnmanaged(V),
     tris: *std.ArrayListUnmanaged([3]u32),
     scratch_tris: [][3]u32,
+    leaves: *std.ArrayListUnmanaged(LeafSpan),
     min_clearance: f64,
-    bisect_bias: f64 = 0,
 
     fn fillMode(self: *const SpanEmitter, out: [][3]u32, from: u32, to: u32, mode: StripMode) void {
         var idx: usize = 0;
@@ -843,44 +904,68 @@ const SpanEmitter = struct {
         return !crosses;
     }
 
-    fn emitUniformFallback(self: *SpanEmitter, from: u32, to: u32, uniform_delta: f64, along: V) Error!void {
-        if (self.section.ends.len <= 1) return unsupported;
-        const prefer_alt = self.bisect_bias * uniform_delta > 0;
-        const modes = [2]StripMode{
-            .{ .outer_alt = prefer_alt, .hole_alt = prefer_alt, .delta = if (prefer_alt) -uniform_delta else uniform_delta },
-            .{ .outer_alt = !prefer_alt, .hole_alt = !prefer_alt, .delta = if (!prefer_alt) -uniform_delta else uniform_delta },
-        };
-        for (modes) |candidate| {
-            if (try self.modePasses(from, to, candidate, along)) {
-                try self.emitMode(from, to, candidate);
-                self.bisect_bias += candidate.delta;
+    fn appendFixedLeaf(
+        self: *SpanEmitter,
+        from: u32,
+        to: u32,
+        force_check: bool,
+        depth: usize,
+        pos_ok: bool,
+        neg_ok: bool,
+        parallel_delta: f64,
+        uniform_delta: f64,
+        along: V,
+    ) Error!void {
+        if (pos_ok) {
+            try self.leaves.append(self.a, .{
+                .from = from,
+                .to = to,
+                .delta = parallel_delta,
+                .force_check = force_check,
+                .depth = @intCast(depth),
+                .kind = .fixed_pos,
+            });
+            return;
+        }
+        if (neg_ok) {
+            try self.leaves.append(self.a, .{
+                .from = from,
+                .to = to,
+                .delta = -parallel_delta,
+                .force_check = force_check,
+                .depth = @intCast(depth),
+                .kind = .fixed_neg,
+            });
+            return;
+        }
+        if (self.section.ends.len > 1) {
+            if (try self.modePasses(from, to, .{ .outer_alt = false, .hole_alt = false, .delta = uniform_delta }, along)) {
+                try self.leaves.append(self.a, .{
+                    .from = from,
+                    .to = to,
+                    .delta = uniform_delta,
+                    .force_check = force_check,
+                    .depth = @intCast(depth),
+                    .kind = .fixed_u0,
+                });
+                return;
+            }
+            if (try self.modePasses(from, to, .{ .outer_alt = true, .hole_alt = true, .delta = -uniform_delta }, along)) {
+                try self.leaves.append(self.a, .{
+                    .from = from,
+                    .to = to,
+                    .delta = -uniform_delta,
+                    .force_check = force_check,
+                    .depth = @intCast(depth),
+                    .kind = .fixed_u1,
+                });
                 return;
             }
         }
         return unsupported;
     }
 
-    fn emitFallback(self: *SpanEmitter, from: u32, to: u32, status: SpanStatus, parallel_delta: f64, uniform_delta: f64) Error!void {
-        switch (status) {
-            .only_pos => {
-                const mode = StripMode{ .outer_alt = false, .hole_alt = true, .delta = parallel_delta };
-                try self.emitMode(from, to, mode);
-                self.bisect_bias += mode.delta;
-            },
-            .only_neg => {
-                const mode = StripMode{ .outer_alt = true, .hole_alt = false, .delta = -parallel_delta };
-                try self.emitMode(from, to, mode);
-                self.bisect_bias += mode.delta;
-            },
-            .neither => {
-                const along = vec.sub(self.verts.items[to], self.verts.items[from]);
-                try self.emitUniformFallback(from, to, uniform_delta, along);
-            },
-            .both_safe => unreachable,
-        }
-    }
-
-    fn emitBisected(self: *SpanEmitter, from: u32, to: u32, force_check: bool, depth: usize) Error!void {
+    fn collectBisected(self: *SpanEmitter, from: u32, to: u32, force_check: bool, depth: usize) Error!void {
         const n = self.section.points.len;
         var parallel_delta: f64 = 0;
         var uniform_delta: f64 = 0;
@@ -902,22 +987,30 @@ const SpanEmitter = struct {
             }
             first = end;
         }
-        const eps_bias = 1e-12 * @abs(parallel_delta);
-        const preferred_flip = if (@abs(self.bisect_bias) <= eps_bias) false else self.bisect_bias * parallel_delta > 0;
-        const mode_pref = StripMode{ .outer_alt = preferred_flip, .hole_alt = !preferred_flip, .delta = if (preferred_flip) -parallel_delta else parallel_delta };
-        const mode_other = StripMode{ .outer_alt = !preferred_flip, .hole_alt = preferred_flip, .delta = if (!preferred_flip) -parallel_delta else parallel_delta };
         const need_check = max_sagitta > 0 and (force_check or 4.0 * max_sagitta >= self.min_clearance);
         if (!need_check) {
-            try self.emitMode(from, to, mode_pref);
-            self.bisect_bias += mode_pref.delta;
+            try self.leaves.append(self.a, .{
+                .from = from,
+                .to = to,
+                .delta = parallel_delta,
+                .force_check = force_check,
+                .depth = @intCast(depth),
+                .kind = .both_safe,
+            });
             return;
         }
         const along = vec.sub(self.verts.items[to], self.verts.items[from]);
-        const pref_ok = try self.modePasses(from, to, mode_pref, along);
-        const other_ok = try self.modePasses(from, to, mode_other, along);
-        if (pref_ok and other_ok) {
-            try self.emitMode(from, to, mode_pref);
-            self.bisect_bias += mode_pref.delta;
+        const pos_ok = try self.modePasses(from, to, .{ .outer_alt = false, .hole_alt = true, .delta = parallel_delta }, along);
+        const neg_ok = try self.modePasses(from, to, .{ .outer_alt = true, .hole_alt = false, .delta = -parallel_delta }, along);
+        if (pos_ok and neg_ok) {
+            try self.leaves.append(self.a, .{
+                .from = from,
+                .to = to,
+                .delta = parallel_delta,
+                .force_check = force_check,
+                .depth = @intCast(depth),
+                .kind = .both_safe,
+            });
             return;
         }
         if (depth < max_bisect_depth and self.verts.items.len + n <= max_vertices) {
@@ -926,20 +1019,10 @@ const SpanEmitter = struct {
             for (ring, 0..) |*dst, k| {
                 dst.* = vec.scale(vec.add(self.verts.items[from + k], self.verts.items[to + k]), 0.5);
             }
-            try self.emitBisected(from, mid, force_check, depth + 1);
-            return self.emitBisected(mid, to, force_check, depth + 1);
+            try self.collectBisected(from, mid, force_check, depth + 1);
+            return self.collectBisected(mid, to, force_check, depth + 1);
         }
-        if (pref_ok) {
-            try self.emitMode(from, to, mode_pref);
-            self.bisect_bias += mode_pref.delta;
-            return;
-        }
-        if (other_ok) {
-            try self.emitMode(from, to, mode_other);
-            self.bisect_bias += mode_other.delta;
-            return;
-        }
-        return self.emitUniformFallback(from, to, uniform_delta, along);
+        return self.appendFixedLeaf(from, to, force_check, depth, pos_ok, neg_ok, parallel_delta, uniform_delta, along);
     }
 };
 

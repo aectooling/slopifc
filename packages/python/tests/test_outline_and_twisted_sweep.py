@@ -1016,6 +1016,108 @@ def test_sectioned_solid_bisection_respects_max_vertices_with_fans_280(tmp_path,
         assert watertight
 
 
+@pytest.mark.parametrize("web,first_deg", [(0.0003, 0.3), (0.0001, 0.1)])
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_mixed_unsplit_and_bisected_spans_stay_balanced_280(tmp_path, web, first_deg, sign):
+    """Mixed sweep (1.25 m @ +/-0.3 or 0.1 deg unsplit span + 18 bisected spans to 5 m @ +/-20 deg) avoids volume bias."""
+    outer = [(-0.025, -0.04), (0.025, -0.04), (0.025, 0.04), (-0.025, 0.04)]
+    half_web = web / 2.0
+    h1 = [(-0.0247, -0.0397), (-half_web, -0.0397), (-half_web, 0.0397), (-0.0247, 0.0397)]
+    h2 = [(half_web, -0.0397), (0.0247, -0.0397), (0.0247, 0.0397), (half_web, 0.0397)]
+    stations_x = [0.0] + [1.25 + 3.75 * k / 18.0 for k in range(19)]
+    angles = [0.0] + [sign * (first_deg + (20.0 - first_deg) * k / 18.0) for k in range(19)]
+    vol, expected_vol, watertight, hits = _build_profile_sweep(
+        tmp_path, f"mixed_{web}_{int(sign)}", stations_x, angles, outer, [h1, h2]
+    )
+    assert watertight
+    assert hits == 0
+    assert abs(vol / expected_vol - 1.0) < 0.0002
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_mixed_cant_sectioned_solid_stays_balanced_280(tmp_path, sign):
+    """IfcSectionedSolidHorizontal with an unsplit low-cant span followed by steeper bisected spans stays balanced."""
+    w = 0.0003
+    half_w = w / 2.0
+    outer = [(-0.025, -0.04), (0.025, -0.04), (0.025, 0.04), (-0.025, 0.04)]
+    holes = [
+        [(-0.0247, -0.0397), (-half_w, -0.0397), (-half_w, 0.0397), (-0.0247, 0.0397)],
+        [(half_w, -0.0397), (0.0247, -0.0397), (0.0247, 0.0397), (half_w, 0.0397)],
+    ]
+    # Segment 1: 0..1.25 m twisting gently to 0.3 deg (both_safe at coarse station).
+    # Segment 2: 1.25..5.0 m twisting steeply from 0.3 deg to 20 deg (bisected spans).
+    sin_a = sign * math.sin(math.radians(0.3))
+    cos_a = math.cos(math.radians(0.3))
+    sin_b = sign * math.sin(math.radians(20.0))
+    cos_b = math.cos(math.radians(20.0))
+    lift_a = 0.5 * sin_a
+    lift_b = 0.5 * sin_b
+    slope_a = lift_a / 1.25
+    slope_b = (lift_b - lift_a) / 3.75
+    path = tmp_path / f"mixed_cant_{int(sign)}.ifc"
+    profile_lines = _step_profile_with_voids(outer, holes, 100, 32)
+    text = (
+        "ISO-10303-21;\nHEADER;\n"
+        "FILE_DESCRIPTION(('ViewDefinition [Alignment-basedReferenceView]'),'2;1');\n"
+        "FILE_NAME('mixed_cant.ifc','2026-01-01T00:00:00',(''),(''),'','','');\n"
+        "FILE_SCHEMA(('IFC4X3_ADD2'));\nENDSEC;\nDATA;\n"
+        "#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+        "#2=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);\n"
+        "#3=IFCUNITASSIGNMENT((#1,#2));\n"
+        "#4=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#5=IFCAXIS2PLACEMENT3D(#4,$,$);\n"
+        "#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#5,$);\n"
+        "#7=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#6),#3);\n"
+        "#10=IFCCARTESIANPOINT((0.,0.));\n"
+        "#11=IFCAXIS2PLACEMENT2D(#10,$);\n"
+        "#12=IFCDIRECTION((1.,0.));\n"
+        "#13=IFCVECTOR(#12,1.);\n"
+        "#14=IFCLINE(#10,#13);\n"
+        "#15=IFCCURVESEGMENT(.CONTINUOUS.,#11,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(10.),#14);\n"
+        "#16=IFCCOMPOSITECURVE((#15),.F.);\n"
+        "#17=IFCGRADIENTCURVE((#15),.F.,#16,$);\n"
+        f"#18=IFCDIRECTION((1.,{slope_a:.15f},0.));\n"
+        "#19=IFCDIRECTION((0.,0.,1.));\n"
+        "#20=IFCAXIS2PLACEMENT3D(#4,#19,#18);\n"
+        "#21=IFCCURVESEGMENT(.CONTINUOUS.,#20,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(1.25),#14);\n"
+        f"#22=IFCCARTESIANPOINT((1.25,{lift_a:.15f},0.));\n"
+        f"#23=IFCDIRECTION((0.,{sin_a:.15f},{cos_a:.15f}));\n"
+        f"#24=IFCDIRECTION((1.,{slope_b:.15f},0.));\n"
+        "#25=IFCAXIS2PLACEMENT3D(#22,#23,#24);\n"
+        "#26=IFCCURVESEGMENT(.CONTINUOUS.,#25,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(3.75),#14);\n"
+        f"#40=IFCCARTESIANPOINT((5.,{lift_b:.15f},0.));\n"
+        f"#41=IFCDIRECTION((0.,{sin_b:.15f},{cos_b:.15f}));\n"
+        "#42=IFCDIRECTION((1.,0.,0.));\n"
+        "#43=IFCAXIS2PLACEMENT3D(#40,#41,#42);\n"
+        "#44=IFCCURVESEGMENT(.DISCONTINUOUS.,#43,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(5.),#14);\n"
+        "#27=IFCSEGMENTEDREFERENCECURVE((#21,#26,#44),.F.,#17,$);\n"
+        f"{profile_lines}"
+        "#28=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#27);\n"
+        "#29=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(5.),$,$,$,#27);\n"
+        "#30=IFCAXIS2PLACEMENTLINEAR(#28,$,$);\n"
+        "#31=IFCAXIS2PLACEMENTLINEAR(#29,$,$);\n"
+        "#33=IFCSECTIONEDSOLIDHORIZONTAL(#27,(#32,#32),(#30,#31));\n"
+        "#34=IFCSHAPEREPRESENTATION(#6,'Body','AdvancedSweptSolid',(#33));\n"
+        "#35=IFCPRODUCTDEFINITIONSHAPE($,$,(#34));\n"
+        "#36=IFCLOCALPLACEMENT($,#5);\n"
+        "#37=IFCBUILDINGELEMENTPROXY('0000000000000000000002',$,'Road',$,$,#36,#35,$,$);\n"
+        "#38=IFCRELAGGREGATES('0000000000000000000003',$,$,$,#7,(#37));\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+    path.write_text(text, encoding="utf-8")
+    expected_vol = 5.0 * (abs(_polygon_area(outer)) - sum(abs(_polygon_area(h)) for h in holes))
+    with slopifc.open(path) as file:
+        geom = file.prepare_geometry(
+            GeometryOptions(curve_quality=CurveQuality(chord_error_metres=1e-5))
+        )
+        assert len(geom.instances) == 1
+        mesh = geom.instance_mesh(0)
+        vol, watertight = _mesh_volume_and_watertight(mesh)
+        assert watertight
+        assert _count_non_adjacent_triangle_intersections(mesh) == 0
+        assert abs(vol / expected_vol - 1.0) < 0.0002
+
+
 @pytest.mark.parametrize("degrees", [-20.0, 20.0])
 def test_concave_void_thin_slot_twisted_sweep_zero_crossings_280(tmp_path, degrees):
     """Concave void with 0.3 mm slot and adjacent 0.3 mm leg twisting +/-20 deg has 0 crossings."""
