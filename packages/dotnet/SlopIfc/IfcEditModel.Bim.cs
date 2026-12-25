@@ -135,13 +135,26 @@ public sealed partial class IfcEditModel
     public IfcBimResult PlaceHostedWindow(ulong wallId, double offsetAlongWall, double sillHeight, double width, double height,
         string name, double frameWidth, double frameDepth, byte[]? randomBytes, ulong? expectedRevision,
         CancellationToken cancellationToken) =>
-        PlaceHostedWindow(wallId, offsetAlongWall, sillHeight, width, height, name, frameWidth, frameDepth, randomBytes, expectedRevision, cancellationToken, frameRgba: null);
+        PlaceHostedWindow(wallId, offsetAlongWall, sillHeight, width, height, name, (double?)frameWidth, (double?)frameDepth, randomBytes, expectedRevision, cancellationToken, frameRgba: null);
+
+    // Keep pre-nullable-frame CLR signatures callable by already compiled clients.
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IfcBimResult PlaceHostedWindow(ulong wallId, double offsetAlongWall, double sillHeight, double width, double height,
+        string name, double frameWidth, double frameDepth, byte[]? randomBytes, ulong? expectedRevision,
+        CancellationToken cancellationToken, double[]? frameRgba, double[]? glassRgba) =>
+        PlaceHostedWindow(wallId, offsetAlongWall, sillHeight, width, height, name, (double?)frameWidth, (double?)frameDepth, randomBytes, expectedRevision, cancellationToken, frameRgba, glassRgba);
 
     [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
     public IfcBimResult PlaceHostedDoor(ulong wallId, double offsetAlongWall, double width, double height, string name,
         double sillHeight, double frameWidth, double frameDepth, byte[]? randomBytes, ulong? expectedRevision,
         CancellationToken cancellationToken) =>
-        PlaceHostedDoor(wallId, offsetAlongWall, width, height, name, sillHeight, frameWidth, frameDepth, randomBytes, expectedRevision, cancellationToken, frameRgba: null);
+        PlaceHostedDoor(wallId, offsetAlongWall, width, height, name, sillHeight, (double?)frameWidth, (double?)frameDepth, randomBytes, expectedRevision, cancellationToken, frameRgba: null);
+
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IfcBimResult PlaceHostedDoor(ulong wallId, double offsetAlongWall, double width, double height, string name,
+        double sillHeight, double frameWidth, double frameDepth, byte[]? randomBytes, ulong? expectedRevision,
+        CancellationToken cancellationToken, double[]? frameRgba, double[]? panelRgba) =>
+        PlaceHostedDoor(wallId, offsetAlongWall, width, height, name, sillHeight, (double?)frameWidth, (double?)frameDepth, randomBytes, expectedRevision, cancellationToken, frameRgba, panelRgba);
 
     [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
     public IfcBimResult CreateSlab(ulong storeyId, IReadOnlyList<IfcPlanPoint> outline, double thickness, string name,
@@ -187,13 +200,9 @@ public sealed partial class IfcEditModel
     /// The result has <c>wall_id</c>, <c>opening_id</c> and <c>window_id</c>.</summary>
     public IfcBimResult PlaceHostedWindow(ulong wallId, double offsetAlongWall, double sillHeight, double width, double height,
         string name, double? frameWidth = null, double? frameDepth = null, byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default, double[]? frameRgba = null, double[]? glassRgba = null)
-    {
-        var (fw, fd) = ResolveFrameDimensions(wallId, frameWidth, frameDepth, cancellationToken);
-        return Command("place_hosted_window", Hosted(wallId, offsetAlongWall, sillHeight, width, height, name, fw, fd,
-            frameRgba, "glass_rgba", glassRgba),
-            randomBytes, expectedRevision, cancellationToken);
-    }
+        CancellationToken cancellationToken = default, double[]? frameRgba = null, double[]? glassRgba = null) =>
+        PlaceHostedOpening("place_hosted_window", wallId, offsetAlongWall, sillHeight, width, height, name,
+            frameWidth, frameDepth, frameRgba, "glass_rgba", glassRgba, randomBytes, expectedRevision, cancellationToken);
 
     /// <summary>A door filling a new opening in <paramref name="wallId"/>, <paramref name="offsetAlongWall"/> project length units
     /// from the wall start. All linear dimensions use project length units; omitting <paramref name="frameWidth"/> or
@@ -201,31 +210,53 @@ public sealed partial class IfcEditModel
     /// The result has <c>door_id</c>.</summary>
     public IfcBimResult PlaceHostedDoor(ulong wallId, double offsetAlongWall, double width, double height, string name,
         double sillHeight = 0, double? frameWidth = null, double? frameDepth = null, byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default, double[]? frameRgba = null, double[]? panelRgba = null)
-    {
-        var (fw, fd) = ResolveFrameDimensions(wallId, frameWidth, frameDepth, cancellationToken);
-        return Command("place_hosted_door", Hosted(wallId, offsetAlongWall, sillHeight, width, height, name, fw, fd,
-            frameRgba, "panel_rgba", panelRgba),
-            randomBytes, expectedRevision, cancellationToken);
-    }
+        CancellationToken cancellationToken = default, double[]? frameRgba = null, double[]? panelRgba = null) =>
+        PlaceHostedOpening("place_hosted_door", wallId, offsetAlongWall, sillHeight, width, height, name,
+            frameWidth, frameDepth, frameRgba, "panel_rgba", panelRgba, randomBytes, expectedRevision, cancellationToken);
 
-    private (double Width, double Depth) ResolveFrameDimensions(ulong wallId, double? frameWidth, double? frameDepth,
+    /// <summary>Test hook invoked between resolving unit-scaled frame defaults and executing the hosted opening command.</summary>
+    [ThreadStatic] internal static Action? HostedFrameResolvedProbe;
+
+    private IfcBimResult PlaceHostedOpening(string commandName, ulong wallId, double offsetAlongWall, double sillHeight,
+        double width, double height, string name, double? frameWidth, double? frameDepth,
+        double[]? frameRgba, string fillKey, double[]? fillRgba, byte[]? randomBytes, ulong? expectedRevision,
         CancellationToken cancellationToken)
     {
-        if (frameWidth is { } w && frameDepth is { } d) return (w, d);
-        double unitsPerMetre = 1.0;
-        try
+        if (frameWidth is { } explicitW && frameDepth is { } explicitD)
         {
-            var storeyId = RecognizeWall(wallId, cancellationToken).GetProperty("storey_id").GetUInt64();
-            var metresPerUnit = Bim("query", "resolve", storeyId, null, cancellationToken).Output
-                .GetProperty("metres_per_unit").GetDouble();
-            if (double.IsFinite(metresPerUnit) && metresPerUnit > 0) unitsPerMetre = 1.0 / metresPerUnit;
+            return Command(commandName, Hosted(wallId, offsetAlongWall, sillHeight, width, height, name,
+                explicitW, explicitD, frameRgba, fillKey, fillRgba),
+                randomBytes, expectedRevision, cancellationToken);
         }
-        catch (IfcEditException)
+
+        // Bind unit resolution and placement to the same revision so a concurrent unit/wall edit
+        // cannot race with the defaulted frame dimensions. Retry when the caller did not pin a revision.
+        var maxAttempts = expectedRevision.HasValue ? 1 : 3;
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
-            // Let the command itself report wall, unit, or expectedRevision failures.
+            var pinRevision = expectedRevision ?? GetRevision();
+            try
+            {
+                var storeyId = Bim("query", "recognize_wall", wallId, pinRevision, cancellationToken).Output
+                    .GetProperty("storey_id").GetUInt64();
+                var metresPerUnit = Bim("query", "resolve", storeyId, pinRevision, cancellationToken).Output
+                    .GetProperty("metres_per_unit").GetDouble();
+                if (!double.IsFinite(metresPerUnit) || metresPerUnit <= 0)
+                    throw new IfcEditException(IfcEditErrorCode.InvalidUnits, "Project length unit must have a positive finite metre conversion factor.");
+                var unitsPerMetre = 1.0 / metresPerUnit;
+                var fw = frameWidth ?? 0.05 * unitsPerMetre;
+                var fd = frameDepth ?? 0.08 * unitsPerMetre;
+                HostedFrameResolvedProbe?.Invoke();
+                return Command(commandName, Hosted(wallId, offsetAlongWall, sillHeight, width, height, name,
+                    fw, fd, frameRgba, fillKey, fillRgba),
+                    randomBytes, pinRevision, cancellationToken);
+            }
+            catch (IfcStaleRevisionException) when (!expectedRevision.HasValue && attempt + 1 < maxAttempts)
+            {
+                // Re-resolve units at the newer committed revision.
+            }
         }
-        return (frameWidth ?? 0.05 * unitsPerMetre, frameDepth ?? 0.08 * unitsPerMetre);
+        throw new IfcStaleRevisionException("The edit revision changed while resolving hosted opening frame defaults.", null);
     }
 
     private static Dictionary<string, object?> Hosted(ulong wallId, double offset, double sill, double width, double height,

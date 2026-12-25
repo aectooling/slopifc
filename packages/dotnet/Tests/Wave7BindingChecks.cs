@@ -174,6 +174,84 @@ internal static class Wave7BindingChecks
             Throws<IfcStaleRevisionException>(
                 () => model.PlaceHostedWindow(wall, 0.5 * unitsPerMetre, 0.9 * unitsPerMetre, 1.0 * unitsPerMetre, 1.0 * unitsPerMetre, "Stale", expectedRevision: 0),
                 check, $"#172 ({prefix ?? "metre"}): stale expectedRevision with default frame");
+
+            // Round-1 finding #4: TransactionActive propagates instead of being swallowed and falling back to metre defaults.
+            using (var tx = model.BeginTransaction())
+            {
+                Throws<IfcEditException>(
+                    () => model.PlaceHostedWindow(wall, 0.5 * unitsPerMetre, 0.9 * unitsPerMetre, 1.0 * unitsPerMetre, 1.0 * unitsPerMetre, "InTx"),
+                    check, $"#172 ({prefix ?? "metre"}): TransactionActive propagates from PlaceHostedWindow",
+                    e => e.Code == IfcEditErrorCode.TransactionActive);
+                Throws<IfcEditException>(
+                    () => model.PlaceHostedDoor(wall, 0.5 * unitsPerMetre, 0.9 * unitsPerMetre, 2.0 * unitsPerMetre, "InTxDoor"),
+                    check, $"#172 ({prefix ?? "metre"}): TransactionActive propagates from PlaceHostedDoor",
+                    e => e.Code == IfcEditErrorCode.TransactionActive);
+            }
+        }
+
+        // Round-1 finding #1: verify CLR binary compatibility (both 11-param and 13-param non-nullable double signatures exist)
+        // and unambiguous source overload resolution across omitted, explicit, named, and full argument forms.
+        {
+            var win11 = typeof(IfcEditModel).GetMethod(nameof(IfcEditModel.PlaceHostedWindow),
+                [typeof(ulong), typeof(double), typeof(double), typeof(double), typeof(double), typeof(string),
+                 typeof(double), typeof(double), typeof(byte[]), typeof(ulong?), typeof(CancellationToken)]);
+            var win13 = typeof(IfcEditModel).GetMethod(nameof(IfcEditModel.PlaceHostedWindow),
+                [typeof(ulong), typeof(double), typeof(double), typeof(double), typeof(double), typeof(string),
+                 typeof(double), typeof(double), typeof(byte[]), typeof(ulong?), typeof(CancellationToken), typeof(double[]), typeof(double[])]);
+            var door11 = typeof(IfcEditModel).GetMethod(nameof(IfcEditModel.PlaceHostedDoor),
+                [typeof(ulong), typeof(double), typeof(double), typeof(double), typeof(string), typeof(double),
+                 typeof(double), typeof(double), typeof(byte[]), typeof(ulong?), typeof(CancellationToken)]);
+            var door13 = typeof(IfcEditModel).GetMethod(nameof(IfcEditModel.PlaceHostedDoor),
+                [typeof(ulong), typeof(double), typeof(double), typeof(double), typeof(string), typeof(double),
+                 typeof(double), typeof(double), typeof(byte[]), typeof(ulong?), typeof(CancellationToken), typeof(double[]), typeof(double[])]);
+            check(win11 is not null && win13 is not null && door11 is not null && door13 is not null,
+                "#172: legacy non-nullable CLR signatures for PlaceHostedWindow/PlaceHostedDoor are preserved");
+
+            using var compat = IfcEditModel.Create(IfcEditSchema.Ifc4,
+                new IfcBootstrapOptions("Compat") { Spatial = new("S", "B", "G") }, out var compatIds);
+            var w = compat.CreateStraightWall(compatIds.Storey, (0, 0), (10, 0), 0.2, 3, "W").Id("wall_id");
+            // Invoke legacy 13-param CLR signatures directly via reflection (simulating binary caller compiled against 1949cfa).
+            var rWin = (IfcBimResult)win13!.Invoke(compat, [w, 0.5, 0.9, 1.0, 1.0, "BinW", 0.05, 0.08, null, null, CancellationToken.None, null, null])!;
+            var rDoor = (IfcBimResult)door13!.Invoke(compat, [w, 2.5, 0.9, 2.0, "BinD", 0.0, 0.05, 0.08, null, null, CancellationToken.None, null, null])!;
+            // Exercise source calls with explicit doubles, partial named args, and all-13 positional args.
+            var sWin1 = compat.PlaceHostedWindow(w, 4.0, 0.9, 1.0, 1.0, "SrcW1", 0.06, 0.10);
+            var sWin2 = compat.PlaceHostedWindow(w, 5.5, 0.9, 1.0, 1.0, "SrcW2", 0.06, 0.10, null, null, default, null, null);
+            var sDoor1 = compat.PlaceHostedDoor(w, 7.0, 0.9, 2.0, "SrcD1", 0, 0.06, 0.10);
+            var sDoor2 = compat.PlaceHostedDoor(w, 8.5, 0.9, 2.0, "SrcD2", 0, 0.06, 0.10, null, null, default, null, null);
+            check(rWin.Id("window_id") != 0 && rDoor.Id("door_id") != 0 && sWin1.Id("window_id") != 0 &&
+                sWin2.Id("window_id") != 0 && sDoor1.Id("door_id") != 0 && sDoor2.Id("door_id") != 0,
+                "#172: binary and source overloads for PlaceHostedWindow/PlaceHostedDoor all execute cleanly");
+
+            // Round-1 finding #4: concurrent revision change between unit resolution and placement retries and re-resolves units.
+            using var raceModel = IfcEditModel.Create(IfcEditSchema.Ifc4,
+                new IfcBootstrapOptions("Race") { Spatial = new("S", "B", "G") }, out var raceIds);
+            var raceWall = raceModel.CreateStraightWall(raceIds.Storey, (0, 0), (5000, 0), 200, 3000, "RaceW").Id("wall_id");
+            var raceUnit = raceModel.QueryType("IfcSIUnit").Single(u => u.GetAttribute("UnitType").Text == "LENGTHUNIT").ExpressId;
+            var probed = 0;
+            IfcEditModel.HostedFrameResolvedProbe = () =>
+            {
+                if (probed++ == 0)
+                    raceModel.Commit([new IfcAttributeEdit(raceUnit, 2, IfcEditValue.Enumeration("MILLI"))]);
+            };
+            try
+            {
+                var racedWin = raceModel.PlaceHostedWindow(raceWall, 1000, 900, 1200, 1200, "RacedW").Id("window_id");
+                var pds = raceModel.Find(racedWin)!.Value.GetAttribute("Representation").ReferenceId;
+                var rep = raceModel.Find(pds)!.Value.GetAttribute(2, 0).ReferenceId;
+                var repEntity = raceModel.Find(rep)!.Value;
+                var items = repEntity.GetAttribute("Items");
+                double minW = double.PositiveInfinity, maxD = 0;
+                for (ulong i = 0; i < items.ChildCount; i++)
+                {
+                    var solidId = repEntity.GetAttribute(3, i).ReferenceId;
+                    var prof = raceModel.Find(raceModel.Find(solidId)!.Value.GetAttribute("SweptArea").ReferenceId)!.Value;
+                    minW = Math.Min(minW, prof.GetAttribute("XDim").Real);
+                    maxD = Math.Max(maxD, prof.GetAttribute("YDim").Real);
+                }
+                check(probed == 2 && Math.Abs(minW - 50.0) < 1e-6 && Math.Abs(maxD - 80.0) < 1e-6,
+                    $"#172: concurrent unit change retried and re-resolved mm frames (probed={probed}, minW={minW}, maxD={maxD})");
+            }
+            finally { IfcEditModel.HostedFrameResolvedProbe = null; }
         }
 
         // IFC2X3 Closed=true emits IfcFacetedBrep.
@@ -276,7 +354,81 @@ internal static class Wave7BindingChecks
             // Stale expectedRevision still reports StaleRevision.
             Throws<IfcStaleRevisionException>(() => model.StampHeader(new("2026-05-04T00:00:00Z"), expectedRevision: 0),
                 check, "#121: stale expectedRevision on StampHeader");
+
+            // Round-1 finding #3: custom IReadOnlyList triggering an interleaved StampHeader commit does not overwrite it.
+            var sideEffectList = new SideEffectStringList(["OrgAfterInterleave"], () =>
+                model.StampHeader(new("2026-06-01T00:00:00Z", ["InterleavedAuthor"], "InterleavedSystem")));
+            model.StampHeader(new("2026-06-02T00:00:00Z") { Organizations = sideEffectList });
+            var hdrInterleaved = HeaderText(model);
+            check(sideEffectList.AccessCount == 1 &&
+                hdrInterleaved.Contains("'2026-06-02T00:00:00Z',('InterleavedAuthor'),('OrgAfterInterleave'),'Pre 1.0','InterleavedSystem','Auth'"),
+                $"#121: side-effecting IReadOnlyList evaluated once and preserved interleaved header: {hdrInterleaved}");
+
+            // Round-1 finding #3: concurrent commit between reading FILE_NAME and native StampHeader retries cleanly without overwriting.
+            var headerProbed = 0;
+            IfcEditModel.HeaderStampResolvedProbe = () =>
+            {
+                if (headerProbed++ == 0)
+                    model.StampHeader(new("2026-07-01T00:00:00Z", ["ConcurrentAuthor"], "ConcurrentSystem"));
+            };
+            try
+            {
+                model.StampHeader(new("2026-07-02T00:00:00Z"));
+                var hdrConcurrent = HeaderText(model);
+                check(headerProbed == 2 &&
+                    hdrConcurrent.Contains("'2026-07-02T00:00:00Z',('ConcurrentAuthor'),('OrgAfterInterleave'),'Pre 1.0','ConcurrentSystem','Auth'"),
+                    $"#121: concurrent commit during StampHeader retried and preserved newer header (probed={headerProbed}): {hdrConcurrent}");
+            }
+            finally { IfcEditModel.HeaderStampResolvedProbe = null; }
         }
+
+        // Round-1 finding #2: legacy non-UTF-8 FILE_NAME text is refused rather than silently corrupted to U+FFFD.
+        {
+            var legacyBytes = Encoding.Latin1.GetBytes(
+                "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n" +
+                "FILE_NAME('n','2024-01-01T00:00:00',('Müller'),('Org'),'Proc','Süd','');\n" +
+                "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n" +
+                "#1=IFCWALL('0000000000000000000001',$,'W',$,$,$,$,$,$);\nENDSEC;\nEND-ISO-10303-21;\n");
+            using var legacy = IfcEditModel.Open(legacyBytes);
+            var revBefore = legacy.GetRevision();
+
+            Throws<IfcEditException>(() => legacy.StampHeader(new("2026-05-03T00:00:00Z")), check,
+                "#121/#176: omitting Latin-1 Authors refuses instead of writing FFFD",
+                e => e.Code == IfcEditErrorCode.InvalidValue && e.Message.Contains("Authors"));
+            Throws<IfcEditException>(() => legacy.StampHeader(new("2026-05-03T00:00:00Z", ["Müller"])), check,
+                "#121/#176: omitting Latin-1 OriginatingSystem refuses instead of writing FFFD",
+                e => e.Code == IfcEditErrorCode.InvalidValue && e.Message.Contains("OriginatingSystem"));
+            check(legacy.GetRevision() == revBefore, "#121/#176: refused StampHeader does not mutate model");
+            using (var unchanged = legacy.SaveBuffered())
+                check(unchanged.Bytes.AsSpan().SequenceEqual(legacyBytes), "#121/#176: refused StampHeader leaves bytes untouched");
+
+            // Supplying both explicitly succeeds without U+FFFD corruption.
+            legacy.StampHeader(new("2026-05-03T00:00:00Z", ["Müller"], "Süd"));
+            var stampedHeader = HeaderText(legacy);
+            check(stampedHeader.Contains("'M\\X2\\00FC\\X0\\ller'") && stampedHeader.Contains("'S\\X2\\00FC\\X0\\d'") &&
+                !stampedHeader.Contains("FFFD"),
+                $"#121/#176: explicit Authors/OriginatingSystem succeed cleanly: {stampedHeader}");
+        }
+    }
+
+    private sealed class SideEffectStringList(string[] items, Action onFirstRead) : IReadOnlyList<string>
+    {
+        public int AccessCount { get; private set; }
+        public int Count => items.Length;
+        public string this[int index]
+        {
+            get
+            {
+                if (index == 0)
+                {
+                    AccessCount++;
+                    if (AccessCount == 1) onFirstRead();
+                }
+                return items[index];
+            }
+        }
+        public IEnumerator<string> GetEnumerator() { for (var i = 0; i < items.Length; i++) yield return this[i]; }
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     // #142 (.NET half): IfcEditValue == / != operators and Equals / GetHashCode consistency across all kinds.
@@ -369,6 +521,20 @@ internal static class Wave7BindingChecks
                 $"#176 ({label}): two reads of same invalid bytes are equal");
             check(bad1.Text == bad2.Text && bad1 != bad2,
                 $"#176 ({label}): different invalid bytes with same U+FFFD text compare unequal");
+
+            // Round-1 polish: `with { Text = ... }` clears HasInvalidUtf8 and stale RawTextBytes; `with { }` preserves them.
+            var copied = bad1 with { };
+            check(copied.HasInvalidUtf8 && copied.RawTextBytes.Span.SequenceEqual(expectedSued) && copied == bad1,
+                $"#176 ({label}): record copy preserves HasInvalidUtf8 and RawTextBytes");
+            var fixedText = bad1 with { Text = "Südwand" };
+            check(!fixedText.HasInvalidUtf8 && fixedText.Text == "Südwand" &&
+                fixedText.TryGetUtf8Bytes(out var fixedBytes) &&
+                Encoding.UTF8.GetString(fixedBytes.Span) == "Südwand",
+                $"#176 ({label}): `with {{ Text = ... }}` clears HasInvalidUtf8 and recomputes RawTextBytes");
+            var clearedFlag = bad1 with { HasInvalidUtf8 = false };
+            check(!clearedFlag.HasInvalidUtf8 && clearedFlag.TryGetUtf8Bytes(out var clearedBytes) &&
+                Encoding.UTF8.GetString(clearedBytes.Span) == bad1.Text,
+                $"#176 ({label}): `with {{ HasInvalidUtf8 = false }}` clears stale RawTextBytes");
 
             check(!ascii.HasInvalidUtf8 && ascii.TryGetUtf8Bytes(out var asciiBytes) &&
                 Encoding.UTF8.GetString(asciiBytes.Span) == "Nordwand",

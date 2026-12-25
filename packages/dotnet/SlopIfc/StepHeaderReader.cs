@@ -18,11 +18,16 @@ internal static class StepHeaderReader
         [0x00A0, 0x00A1, 0x00A2, 0x00A3, 0x00A4, 0x00A5, 0x00A6, 0x00A7, 0x00A8, 0x00A9, 0x00AA, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF, 0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7, 0x00B8, 0x00B9, 0x00BA, 0x00BB, 0x00BC, 0x00BD, 0x00BE, 0x00BF, 0x00C0, 0x00C1, 0x00C2, 0x00C3, 0x00C4, 0x00C5, 0x00C6, 0x00C7, 0x00C8, 0x00C9, 0x00CA, 0x00CB, 0x00CC, 0x00CD, 0x00CE, 0x00CF, 0x011E, 0x00D1, 0x00D2, 0x00D3, 0x00D4, 0x00D5, 0x00D6, 0x00D7, 0x00D8, 0x00D9, 0x00DA, 0x00DB, 0x00DC, 0x0130, 0x015E, 0x00DF, 0x00E0, 0x00E1, 0x00E2, 0x00E3, 0x00E4, 0x00E5, 0x00E6, 0x00E7, 0x00E8, 0x00E9, 0x00EA, 0x00EB, 0x00EC, 0x00ED, 0x00EE, 0x00EF, 0x011F, 0x00F1, 0x00F2, 0x00F3, 0x00F4, 0x00F5, 0x00F6, 0x00F7, 0x00F8, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x0131, 0x015F],
     ];
 
-    internal static bool TryReadFileName(ReadOnlySpan<byte> bytes, out string[]? authors, out string? originatingSystem,
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    internal readonly record struct FileNameFields(
+        string[]? Authors, bool AuthorsInvalidUtf8,
+        string? OriginatingSystem, bool OriginatingSystemInvalidUtf8);
+
+    internal static bool TryReadFileName(ReadOnlySpan<byte> bytes, out FileNameFields fields,
         out bool reachedEndOfHeader)
     {
-        authors = null;
-        originatingSystem = null;
+        fields = default;
         reachedEndOfHeader = false;
 
         var pos = 0;
@@ -124,8 +129,9 @@ internal static class StepHeaderReader
 
             if (args.Count == 7)
             {
-                authors = ParseStringList(bytes[args[2].Start..args[2].End]);
-                originatingSystem = ParseStringValue(bytes[args[5].Start..args[5].End]);
+                var authors = ParseStringList(bytes[args[2].Start..args[2].End], out var authorsInvalidUtf8);
+                var system = ParseStringValue(bytes[args[5].Start..args[5].End], out var systemInvalidUtf8);
+                fields = new(authors, authorsInvalidUtf8, system, systemInvalidUtf8);
             }
             return true;
         }
@@ -245,8 +251,9 @@ internal static class StepHeaderReader
         return true;
     }
 
-    private static string[]? ParseStringList(ReadOnlySpan<byte> slice)
+    private static string[]? ParseStringList(ReadOnlySpan<byte> slice, out bool invalidUtf8)
     {
+        invalidUtf8 = false;
         var pos = 0;
         SkipTriviaAllowEnd(slice, ref pos);
         if (pos >= slice.Length || slice[pos] != (byte)'(') return null;
@@ -260,7 +267,11 @@ internal static class StepHeaderReader
             if (slice[pos] != (byte)'\'') return null;
             var itemStart = pos;
             if (!SkipStringAllowEnd(slice, ref pos)) return null;
-            var decoded = DecodeStepPayload(slice[(itemStart + 1)..(pos - 1)]);
+            if (!TryDecodeStepPayload(slice[(itemStart + 1)..(pos - 1)], out var decoded))
+            {
+                invalidUtf8 = true;
+                return null;
+            }
             items.Add(decoded);
             SkipTriviaAllowEnd(slice, ref pos);
             if (pos >= slice.Length) return null;
@@ -271,14 +282,20 @@ internal static class StepHeaderReader
         return items.Count == 0 ? null : items.ToArray();
     }
 
-    private static string? ParseStringValue(ReadOnlySpan<byte> slice)
+    private static string? ParseStringValue(ReadOnlySpan<byte> slice, out bool invalidUtf8)
     {
+        invalidUtf8 = false;
         var pos = 0;
         SkipTriviaAllowEnd(slice, ref pos);
         if (pos >= slice.Length || slice[pos] != (byte)'\'') return null;
         var start = pos;
         if (!SkipStringAllowEnd(slice, ref pos)) return null;
-        return DecodeStepPayload(slice[(start + 1)..(pos - 1)]);
+        if (!TryDecodeStepPayload(slice[(start + 1)..(pos - 1)], out var decoded))
+        {
+            invalidUtf8 = true;
+            return null;
+        }
+        return decoded;
     }
 
     private static void SkipTriviaAllowEnd(ReadOnlySpan<byte> bytes, ref int pos)
@@ -318,16 +335,27 @@ internal static class StepHeaderReader
         return false;
     }
 
-    private static string DecodeStepPayload(ReadOnlySpan<byte> payload)
+    private static bool TryDecodeStepPayload(ReadOnlySpan<byte> payload, out string result)
     {
         if (payload.IndexOfAny((byte)'\'', (byte)'\\', (byte)'\r') < 0 && payload.IndexOf((byte)'\n') < 0)
-            return Encoding.UTF8.GetString(payload);
-        if (TryDecodeStepPayloadStrict(payload, out var decoded))
-            return decoded;
-        return Encoding.UTF8.GetString(payload);
+            return TryDecodeStrictUtf8(payload, out result);
+        if (TryDecodeStepPayloadStrict(payload, out var raw))
+            return TryDecodeStrictUtf8(raw, out result);
+        return TryDecodeStrictUtf8(payload, out result);
     }
 
-    private static bool TryDecodeStepPayloadStrict(ReadOnlySpan<byte> payload, out string result)
+    private static bool TryDecodeStrictUtf8(ReadOnlySpan<byte> bytes, out string result)
+    {
+        if (!System.Text.Unicode.Utf8.IsValid(bytes))
+        {
+            result = "";
+            return false;
+        }
+        result = StrictUtf8.GetString(bytes);
+        return true;
+    }
+
+    private static bool TryDecodeStepPayloadStrict(ReadOnlySpan<byte> payload, out byte[] result)
     {
         var output = new List<byte>(payload.Length);
         var i = 0;
@@ -339,13 +367,13 @@ internal static class StepHeaderReader
             if (c == (byte)'\'')
             {
                 i++;
-                if (!NextSignificant(payload, ref i, out var next) || next != (byte)'\'') { result = ""; return false; }
+                if (!NextSignificant(payload, ref i, out var next) || next != (byte)'\'') { result = []; return false; }
                 output.Add((byte)'\'');
             }
             else if (c == (byte)'\\')
             {
                 i++;
-                if (!NextSignificant(payload, ref i, out var directive)) { result = ""; return false; }
+                if (!NextSignificant(payload, ref i, out var directive)) { result = []; return false; }
                 switch (directive)
                 {
                     case (byte)'\\':
@@ -353,13 +381,13 @@ internal static class StepHeaderReader
                         break;
                     case (byte)'N':
                     case (byte)'F':
-                        if (!NextSignificant(payload, ref i, out var term) || term != (byte)'\\') { result = ""; return false; }
+                        if (!NextSignificant(payload, ref i, out var term) || term != (byte)'\\') { result = []; return false; }
                         break;
                     case (byte)'P':
                         if (!NextSignificant(payload, ref i, out var nextPage) || nextPage < (byte)'A' || nextPage > (byte)'I' ||
                             !NextSignificant(payload, ref i, out var pTerm) || pTerm != (byte)'\\')
                         {
-                            result = "";
+                            result = [];
                             return false;
                         }
                         page = nextPage;
@@ -368,19 +396,19 @@ internal static class StepHeaderReader
                         if (!NextSignificant(payload, ref i, out var sSep) || sSep != (byte)'\\' ||
                             !NextSignificant(payload, ref i, out var sByte) || sByte < 0x20 || sByte > 0x7E)
                         {
-                            result = "";
+                            result = [];
                             return false;
                         }
                         int code = page == (byte)'A' ? sByte + 0x80 : AlphabetPages[page - (byte)'B'][sByte - 0x20];
-                        if (code == 0 || !AppendCodepoint(output, code)) { result = ""; return false; }
+                        if (code == 0 || !AppendCodepoint(output, code)) { result = []; return false; }
                         break;
                     case (byte)'X':
-                        if (!NextSignificant(payload, ref i, out var sub)) { result = ""; return false; }
+                        if (!NextSignificant(payload, ref i, out var sub)) { result = []; return false; }
                         if (sub == (byte)'\\')
                         {
                             if (!NextHexByte(payload, ref i, out var value) || !AppendCodepoint(output, value))
                             {
-                                result = "";
+                                result = [];
                                 return false;
                             }
                         }
@@ -389,14 +417,14 @@ internal static class StepHeaderReader
                             if (!NextSignificant(payload, ref i, out var xSep) || xSep != (byte)'\\' ||
                                 !DecodeXEscape(payload, ref i, sub == (byte)'2', output))
                             {
-                                result = "";
+                                result = [];
                                 return false;
                             }
                         }
-                        else { result = ""; return false; }
+                        else { result = []; return false; }
                         break;
                     default:
-                        result = "";
+                        result = [];
                         return false;
                 }
             }
@@ -406,7 +434,7 @@ internal static class StepHeaderReader
                 i++;
             }
         }
-        result = Encoding.UTF8.GetString(output.ToArray());
+        result = output.ToArray();
         return true;
     }
 

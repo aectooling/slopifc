@@ -9,35 +9,64 @@ public enum IfcValueKind : byte { Omitted, Derived, Integer, Real, String, Enume
 public sealed record IfcValue(IfcValueKind Kind, ulong ChildCount, long Integer, double Real,
     string Text, ulong ReferenceId, byte[] Binary, ulong BitLength)
 {
-    private byte[]? RawTextStorage { get; init; }
+    private readonly string text = Text;
+    private byte[]? rawTextStorage;
+    private bool hasInvalidUtf8;
 
-    /// <summary>True when the raw text bytes decoded from STEP were not valid UTF-8 and
+    private IfcValue(IfcValueKind kind, ulong childCount, long integer, double real,
+        string text, ulong referenceId, byte[] binary, ulong bitLength, byte[]? rawTextStorage)
+        : this(kind, childCount, integer, real, text, referenceId, binary, bitLength)
+    {
+        this.rawTextStorage = rawTextStorage;
+        hasInvalidUtf8 = rawTextStorage is not null;
+    }
+
+    public string Text
+    {
+        get => text;
+        init
+        {
+            text = value;
+            // Replacing Text via a `with` expression clears any captured invalid-UTF-8 raw bytes.
+            rawTextStorage = null;
+            hasInvalidUtf8 = false;
+        }
+    }
+
+    /// <summary>True when the decoded STEP text payload bytes from the file were not valid UTF-8 and
     /// <see cref="Text"/> therefore contains U+FFFD replacement characters. Inspect <see cref="RawTextBytes"/>
-    /// (or <see cref="TryGetUtf8Bytes"/>) and decode with the file's encoding (such as Latin-1 / Windows-1252)
-    /// before writing the text back.</summary>
-    public bool HasInvalidUtf8 { get; init; }
+    /// (or <see cref="TryGetUtf8Bytes"/>) before writing the text back.</summary>
+    public bool HasInvalidUtf8
+    {
+        get => hasInvalidUtf8;
+        init
+        {
+            hasInvalidUtf8 = value;
+            if (!value) rawTextStorage = null;
+        }
+    }
 
-    /// <summary>The raw text bytes decoded from STEP before UTF-8 conversion.
-    /// For valid UTF-8 text this equals the UTF-8 encoding of <see cref="Text"/>; when
-    /// <see cref="HasInvalidUtf8"/> is true it preserves the original non-UTF-8 bytes.</summary>
-    public ReadOnlyMemory<byte> RawTextBytes => HasInvalidUtf8 && RawTextStorage is not null
-        ? RawTextStorage
-        : string.IsNullOrEmpty(Text) ? ReadOnlyMemory<byte>.Empty : Encoding.UTF8.GetBytes(Text);
+    /// <summary>The decoded STEP text payload bytes before UTF-8 conversion.
+    /// Valid STEP escapes (such as <c>\X2\...</c>) are already UTF-8; when <see cref="HasInvalidUtf8"/> is true,
+    /// raw non-UTF-8 literal bytes from the file are preserved alongside them.</summary>
+    public ReadOnlyMemory<byte> RawTextBytes => hasInvalidUtf8 && rawTextStorage is not null
+        ? rawTextStorage
+        : string.IsNullOrEmpty(text) ? ReadOnlyMemory<byte>.Empty : Encoding.UTF8.GetBytes(text);
 
-    /// <summary>Outputs the raw STEP text bytes in <paramref name="bytes"/> and returns <see langword="true"/>
+    /// <summary>Outputs the decoded STEP text payload bytes in <paramref name="bytes"/> and returns <see langword="true"/>
     /// when they are valid UTF-8, or <see langword="false"/> when they contain invalid UTF-8 sequences.</summary>
     public bool TryGetUtf8Bytes(out ReadOnlyMemory<byte> bytes)
     {
         bytes = RawTextBytes;
-        return !HasInvalidUtf8;
+        return !hasInvalidUtf8;
     }
 
     public bool Equals(IfcValue? other) => ReferenceEquals(this, other) || (other is not null &&
         Kind == other.Kind && ChildCount == other.ChildCount && Integer == other.Integer &&
-        Real.Equals(other.Real) && StringComparer.Ordinal.Equals(Text, other.Text) &&
+        Real.Equals(other.Real) && StringComparer.Ordinal.Equals(text, other.text) &&
         ReferenceId == other.ReferenceId && Binary.AsSpan().SequenceEqual(other.Binary.AsSpan()) &&
-        BitLength == other.BitLength && HasInvalidUtf8 == other.HasInvalidUtf8 &&
-        (!HasInvalidUtf8 || (RawTextStorage ?? []).AsSpan().SequenceEqual(other.RawTextStorage ?? [])));
+        BitLength == other.BitLength && hasInvalidUtf8 == other.hasInvalidUtf8 &&
+        (!hasInvalidUtf8 || (rawTextStorage ?? []).AsSpan().SequenceEqual(other.rawTextStorage ?? [])));
 
     public override int GetHashCode()
     {
@@ -46,11 +75,11 @@ public sealed record IfcValue(IfcValueKind Kind, ulong ChildCount, long Integer,
         hash.Add(ChildCount);
         hash.Add(Integer);
         hash.Add(Real);
-        hash.Add(Text, StringComparer.Ordinal);
+        hash.Add(text, StringComparer.Ordinal);
         hash.Add(ReferenceId);
         hash.Add(BitLength);
-        hash.Add(HasInvalidUtf8);
-        if (HasInvalidUtf8 && RawTextStorage is not null) hash.AddBytes(RawTextStorage);
+        hash.Add(hasInvalidUtf8);
+        if (hasInvalidUtf8 && rawTextStorage is not null) hash.AddBytes(rawTextStorage);
         if (Binary is not null) hash.AddBytes(Binary);
         return hash.ToHashCode();
     }
@@ -61,14 +90,10 @@ public sealed record IfcValue(IfcValueKind Kind, ulong ChildCount, long Integer,
         if (textBytes.IsEmpty)
             return new(kind, childCount, integer, real, "", referenceId, binary, bitLength);
         var validUtf8 = System.Text.Unicode.Utf8.IsValid(textBytes);
-        var text = Encoding.UTF8.GetString(textBytes);
-        if (validUtf8)
-            return new(kind, childCount, integer, real, text, referenceId, binary, bitLength);
-        return new(kind, childCount, integer, real, text, referenceId, binary, bitLength)
-        {
-            HasInvalidUtf8 = true,
-            RawTextStorage = textBytes.ToArray(),
-        };
+        var decoded = Encoding.UTF8.GetString(textBytes);
+        return validUtf8
+            ? new(kind, childCount, integer, real, decoded, referenceId, binary, bitLength)
+            : new(kind, childCount, integer, real, decoded, referenceId, binary, bitLength, textBytes.ToArray());
     }
 }
 

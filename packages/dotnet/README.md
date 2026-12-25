@@ -96,15 +96,18 @@ first child. Lists and typed wrappers report child counts without recursively
 building managed graphs. Text is UTF-8. Files from older exporters sometimes store
 raw non-UTF-8 bytes (such as Latin-1 / Windows-1252) inside STEP strings; when
 that happens, `IfcValue.Text` replaces invalid sequences with U+FFFD,
-`IfcValue.HasInvalidUtf8` is `true`, `IfcValue.RawTextBytes` holds the original
-STEP bytes, and `IfcValue.TryGetUtf8Bytes(out var bytes)` returns `false` while
-still exposing those raw bytes. Decode `RawTextBytes` with the source encoding
-(for example `Encoding.Latin1.GetString(value.RawTextBytes.Span)`) before writing
-the string back so replacement characters are not saved to the file; untouched
-records keep their original bytes verbatim on save. Table and semantic-batch reads
-flag the same condition with `IfcTableValueKind.InvalidUtf8String`
-(`IfcTable.GetUtf8`) and `IfcSemanticValueKind.InvalidUtf8String`
-(`IfcSemanticValue.Bytes`). Express IDs use `ulong`; type IDs are
+`IfcValue.HasInvalidUtf8` is `true`, `IfcValue.RawTextBytes` holds the decoded
+STEP payload bytes (valid STEP escapes such as `\X2\...` are already UTF-8,
+alongside any raw non-UTF-8 literal bytes from the file), and
+`IfcValue.TryGetUtf8Bytes(out var bytes)` returns `false` while still exposing
+those bytes. Re-decode non-UTF-8 bytes with the source encoding (avoid blindly
+decoding the entire span as Latin-1 if the string mixes UTF-8 STEP escapes with
+raw legacy bytes) before writing the text back so replacement characters are not
+saved to the file; untouched records keep their original bytes verbatim on save.
+Table and semantic-batch reads flag the same condition with
+`IfcTableValueKind.InvalidUtf8String` (`IfcTable.GetUtf8`) and
+`IfcSemanticValueKind.InvalidUtf8String` (`IfcSemanticValue.Bytes`). Express IDs
+use `ulong`; type IDs are
 schema-specific, with `uint.MaxValue` for unknown extension types.
 
 Files that declare a schema release without generated tables, such as `IFC4X3`,
