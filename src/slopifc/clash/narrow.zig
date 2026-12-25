@@ -1619,7 +1619,11 @@ const Entry = struct {
     b: u32,
     lb: f64,
     fn order(_: void, x: Entry, y: Entry) std.math.Order {
-        return std.math.order(x.lb, y.lb);
+        const ord = std.math.order(x.lb, y.lb);
+        if (ord != .eq) return ord;
+        const ord_a = std.math.order(x.a, y.a);
+        if (ord_a != .eq) return ord_a;
+        return std.math.order(x.b, y.b);
     }
 };
 noinline fn boxOverlapDepth(local: Box, m_a: t.Transform, other_local: Box, relative: ?t.Transform) f64 {
@@ -1749,7 +1753,7 @@ noinline fn hasOppositeTwin(s: Shape, ti: u32, c: *t.Control) !bool {
             const id = stack[sp];
             try c.tick();
             const node = tr.nodes[id];
-            if (node.box().distance(tbox) > 0) continue;
+            if (!node.box().contains(tbox)) continue;
             if (node.count == 0) {
                 stack[sp] = node.first;
                 stack[sp + 1] = node.first + 1;

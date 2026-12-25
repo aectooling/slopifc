@@ -2842,4 +2842,90 @@ test "review regressions: component-local cancellation, large-offset cap, OOM sa
             }
         }
     }
+
+    // 10. Cold-cache vs warm-cache separated clearance must produce identical distance, witnesses,
+    //     contact point, and clash AABB even when a cancelled triangle temporarily updates closest.sq.
+    {
+        var b = MeshBuilder{ .a = a };
+        try b.vertices.appendSlice(a, &vertices);
+        try b.indices.appendSlice(a, &indices);
+        b.bounds = mesh.bounds;
+        try b.vertex(.{ 1.125, 1.75, 0.25 });
+        try b.vertex(.{ 1.125, 1.75, 0.75 });
+        try b.tri(0, 8, 9);
+        try b.tri(0, 9, 8);
+        for ([_]t.V{
+            .{ 24, 5, 13 },  .{ 12, 30, 28 }, .{ 0, 6, 2 },    .{ 16, 22, 1 },
+            .{ 12, 10, 28 }, .{ 32, 28, 5 },  .{ 24, 22, 10 }, .{ 4, 28, 7 },
+            .{ 32, 20, 2 },  .{ 32, 28, 12 }, .{ 16, 25, 23 }, .{ 28, 3, 22 },
+            .{ 32, 15, 20 }, .{ 32, 30, 12 }, .{ 32, 8, 2 },   .{ 32, 13, 18 },
+        }, 0..) |v, i| {
+            const w = t.scale(v, 1.0 / 32.0);
+            try b.vertex(w);
+            try b.vertex(w + t.V{ 0, 1.0 / 64.0, 0 });
+            try b.vertex(w + t.V{ 0, 0, 1.0 / 64.0 });
+            const k: u32 = @intCast(i * 3 + 10);
+            try b.tri(k, k + 1, k + 2);
+        }
+        const m = b.mesh();
+        var q = product(2, 1.25);
+        q.geometry = 1;
+        var r = product(3, -1);
+        r.geometry = 1;
+        for ([_]u32{ 2, 34 }) |flags| {
+            var ref: ?engine.report.Finding = null;
+            for ([_][]const t.Product{ &.{ p, q }, &.{ p, q, r }, &.{ r, p, q } }) |ps| {
+                var ctrl = t.Control{ .req = .{ .flags = flags, .clearance_m = 2 } };
+                const res = try engine.run(a, std.testing.allocator, .{ .products = ps, .meshes = &.{ m, mesh }, .excluded = .{} }, &ctrl);
+                var found = false;
+                for (res.rows) |row| {
+                    if (row.a.express_id == 1 and row.b.express_id == 2) {
+                        found = true;
+                        try std.testing.expectApproxEqAbs(@as(f64, 0.25), row.clearance_distance_m, 1e-6);
+                        if (ref) |prev| {
+                            try std.testing.expectEqual(prev.clearance_distance_m, row.clearance_distance_m);
+                            try std.testing.expectEqual(prev.contact_point, row.contact_point);
+                            try std.testing.expectEqual(prev.witness_a, row.witness_a);
+                            try std.testing.expectEqual(prev.witness_b, row.witness_b);
+                            try std.testing.expectEqual(prev.clash_aabb, row.clash_aabb);
+                        } else {
+                            ref = row;
+                        }
+                    }
+                }
+                try std.testing.expect(found);
+            }
+        }
+    }
+
+    // 11. Sloping triangle spanning a 256x256 grid vs 300 separated cubes must prune via BVH
+    //     containment in `hasOppositeTwin` and stay well within work budget.
+    {
+        var data = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer data.deinit();
+        var b = MeshBuilder{ .a = data.allocator() };
+        const n = 256;
+        for (0..n + 1) |y| for (0..n + 1) |x| {
+            try b.vertex(.{ @floatFromInt(x), @floatFromInt(y), 0 });
+        };
+        for (0..n) |y| for (0..n) |x| {
+            const i: u32 = @intCast(y * (n + 1) + x);
+            try b.quad(i, i + 1, i + n + 2, i + n + 1);
+        };
+        try b.vertex(.{ 0, 0, 1 });
+        try b.vertex(.{ 0, n, 1 });
+        try b.tri((n + 1) * (n + 1), n, (n + 1) * (n + 1) + 1);
+        const m = b.mesh();
+        var ps: [301]t.Product = undefined;
+        ps[0] = p;
+        for (ps[1..], 0..) |*pr, i| {
+            pr.* = product(2 + i, 0);
+            pr.geometry = 1;
+            pr.matrix.offset = .{ @floatFromInt((i / 100) * 2), @floatFromInt((i % 100) * 2), 1.0625 };
+        }
+        var ctrl = t.Control{ .req = .{ .flags = 2, .clearance_m = 0.125 } };
+        const res = try engine.run(data.allocator(), std.heap.page_allocator, .{ .products = &ps, .meshes = &.{ m, mesh }, .excluded = .{} }, &ctrl);
+        try std.testing.expectEqual(@as(usize, 300), res.rows.len);
+        try std.testing.expect(ctrl.work < 5_000_000);
+    }
 }
