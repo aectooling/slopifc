@@ -159,8 +159,10 @@ describe('entity queries', () => {
       for (let i = 0; i < 3; i++) expect(entities.byGuid(guid)).toBeUndefined()
       expect(wall.getRef(5)?.getExpressID()).toBe(5n)
       expect(() => wall.getString('Name')).toThrow(/unknown attribute/)
-      expect(idsOf(entities.byType('IfcWall', { includeSubtypes: true }))).toEqual([10n, 12n])
-      expect(entities.byType('IfcRoot', { includeSubtypes: true }).getCount()).toBe(0)
+      expect(idsOf(entities.byType('IfcWall'))).toEqual([10n, 12n])
+      expect(entities.byType('IfcRoot').getCount()).toBe(0)
+      expect(() => entities.byType('IfcWall', { includeSubtypes: true })).toThrow(/unsupported IFC schema/)
+      expect(() => entities.byType('IfcRoot', { includeSubtypes: true })).toThrow(/unsupported IFC schema/)
       expect(await model.validate()).toMatchObject({ phase: 'bind', verdict: null })
       await expect(model.prepare({ render: {} })).rejects.toThrow(/unsupported IFC schema/)
     } finally {

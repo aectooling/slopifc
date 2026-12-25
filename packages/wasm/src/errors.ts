@@ -569,10 +569,10 @@ export class IfcInvalidStateError extends IfcError {}
 /** An argument was missing, malformed or out of the documented domain. */
 export class IfcInvalidArgumentError extends IfcError {}
 
-/** The requested schema has no from-scratch authoring support. */
+/** The requested schema is not supported for authoring or subtype queries. */
 export class IfcUnsupportedSchemaError extends IfcInvalidArgumentError {
-  constructor(readonly schema: string) {
-    super(`Unsupported IFC authoring schema "${schema}". Choose IFC4, IFC2X3 or IFC4X3_ADD2.`)
+  constructor(readonly schema: string, message?: string) {
+    super(message ?? `Unsupported IFC authoring schema "${schema}". Choose IFC4, IFC2X3 or IFC4X3_ADD2.`)
     this.code = 'invalid_value'
   }
 }

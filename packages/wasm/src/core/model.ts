@@ -4,7 +4,7 @@ import { dispatchTransform, transformMethods } from './transform.js'
 import type { EditSchema } from './edit-schema.js'
 import { validateAttributeInput, type EditValidationContext } from './edit-validation.js'
 import { editIdentityCache, queueEditIdentityInvalidation } from './edit-identity-cache.js'
-import { editEntityId } from '../abi/edit-values.js'
+import { copyEditValue, editEntityId } from '../abi/edit-values.js'
 import { editProfilingEnabled, profileSync } from '../diagnostics/edit-profile.js'
 import { createPropertyEditor } from './property-editor.js'
 import { findNamedProperty, findNamedProperties } from './property-lookup.js'
@@ -30,6 +30,7 @@ import {
   IfcInvalidStateError,
   IfcInvalidArgumentError,
   IfcIntegerRangeError,
+  IfcUnsupportedSchemaError,
   IfcAbiError,
   markWasmInstanceFault,
 } from '../errors.js'
@@ -165,6 +166,7 @@ export function createIfcModel(
   }
   let configuredQuality: Required<CurveQualityOptions> | null | undefined
   const sceneQualities = new Map<number, { quality: Required<CurveQualityOptions> | null; explicit: boolean }>()
+  let subtypeQueriesSupported: boolean | undefined
   const typeNames = new Map<number, string>()
   const typeIDsByName = new Map<string, number | undefined>()
   // Schema lookups are immutable across open/sealed states. Keep a bounded JS
@@ -896,6 +898,19 @@ export function createIfcModel(
       assertReadable('type hierarchy lookup')
       return requireRaw().typeIsA(handle, instanceTypeID, queryTypeID)
     },
+    assertSubtypeQueriesSupported(typeID?: number) {
+      assertReadable('entities.byType()')
+      if (subtypeQueriesSupported === true) return
+      try {
+        requireRaw().typeSelectionCount(handle, typeID ?? 0, true)
+        subtypeQueriesSupported = true
+      } catch (error) {
+        if (error instanceof IfcInvalidArgumentError && /unsupported IFC schema/i.test(error.message)) {
+          throw new IfcUnsupportedSchemaError(info.schema, error.message)
+        }
+        throw error
+      }
+    },
     typeSelectionCount(typeID: number, includeSubtypes: boolean) {
       assertReadable('type selection count lookup')
       return requireRaw().typeSelectionCount(
@@ -988,6 +1003,7 @@ export function createIfcModel(
       memory = undefined
       sealedMemory = undefined
       typeIndex = base = undefined
+      subtypeQueriesSupported = undefined
       typeNames.clear()
       typeIDsByName.clear()
       attributeIndices.clear()
@@ -1070,7 +1086,8 @@ export function createIfcModel(
           const staged = edits.map((edit, requestIndex) => {
             try {
               if (!Number.isInteger(edit.attribute) || edit.attribute < 0 || edit.attribute > 0xffffffff) throw new IfcInvalidArgumentError(typeof edit.attribute === 'string' ? 'Attribute is a name. Use setAttribute(id, name, value) instead of commit({attribute: name}).' : 'attribute must be u32. Use setAttribute(id, name, value) for named attributes.')
-              return { id: editEntityId(edit.expressID), attribute: edit.attribute, value: validateAttributeInput(edit.value, editContext, edit.expressID, edit.attribute, requestIndex) }
+              const normalized = copyEditValue(edit.value)
+              return { id: editEntityId(edit.expressID), attribute: edit.attribute, value: validateAttributeInput(normalized, editContext, edit.expressID, edit.attribute, requestIndex) }
             } catch (error) { return editErrorContext(error, { requestIndex }) }
           })
           activeRaw.editBegin(handle)

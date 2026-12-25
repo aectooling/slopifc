@@ -45,7 +45,8 @@ function refs(value: IfcValue | undefined): bigint[] {
 function scalar(value: IfcValue | undefined): EditValue | undefined {
   switch (value?.kind) {
     case 'omitted': return value
-    case 'string': case 'integer': return value
+    case 'string': return { kind: 'string', value: value.value }
+    case 'integer': return value
     case 'real': return { kind: 'real64', value: value.value }
     case 'enum': return { kind: 'enumeration', value: value.value }
     case 'typed': {

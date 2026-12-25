@@ -51,8 +51,8 @@ function viewNonce(): bigint {
   return word === 0n ? 1n : word
 }
 import { productAttributes } from '../core/builders.js'
-import { editEntityId, encodeEditAttributes, encodeEditValue, validateEditString, type EditValue } from './edit-values.js'
-export { encodeEditAttributes, encodeEditValue, type EditValue } from './edit-values.js'
+import { editEntityId, encodeEditAttributes, encodeEditValue, validateEditString, type EditValue, type EditValueInput } from './edit-values.js'
+export { encodeEditAttributes, encodeEditValue, type EditValue, type EditValueInput } from './edit-values.js'
 import type { EditSchema } from '../core/edit-schema.js'
 import type {
   RawColumnDescriptor,
@@ -886,6 +886,59 @@ export function createWasmRawApi(
     }
     return decodeUtf8Range(mem, ptr, end, textDecoder)
   }
+  const readValidatedUtf8 = (
+    ptr: number,
+    len: number,
+    what: string,
+  ): { text: string; invalidUtf8: boolean; rawBytes?: Uint8Array } => {
+    const mem = byteView()
+    const end = ptr + len
+    if (ptr < 0 || len < 0 || end > mem.byteLength) {
+      throw new IfcAbiError(`${what}: span [${ptr}, ${end}) is outside WASM memory`)
+    }
+    if (len === 0) return { text: '', invalidUtf8: false }
+    if (len <= 32) {
+      let out = ''
+      let i = ptr
+      let ascii = true
+      const end4 = end - 3
+      while (i < end4) {
+        const b0 = mem[i]!
+        const b1 = mem[i + 1]!
+        const b2 = mem[i + 2]!
+        const b3 = mem[i + 3]!
+        if ((b0 | b1 | b2 | b3) >= 0x80) {
+          ascii = false
+          break
+        }
+        out += String.fromCharCode(b0, b1, b2, b3)
+        i += 4
+      }
+      if (ascii) {
+        while (i < end) {
+          const b = mem[i]!
+          if (b >= 0x80) {
+            ascii = false
+            break
+          }
+          out += String.fromCharCode(b)
+          i += 1
+        }
+        if (ascii) return { text: out, invalidUtf8: false }
+      }
+    }
+    const slice = mem.subarray(ptr, end)
+    try {
+      return { text: utf8FatalDecoder.decode(slice), invalidUtf8: false }
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error
+      return {
+        text: utf8Decoder.decode(slice),
+        invalidUtf8: true,
+        rawBytes: slice.slice(),
+      }
+    }
+  }
   const bytes = (ptr: number, len: number, what: string) => {
     const end = ptr + len
     if (
@@ -1171,12 +1224,27 @@ export function createWasmRawApi(
     let integer = 0n
     let real = 0
     let text = ''
+    let invalidUtf8 = false
+    let rawBytes: Uint8Array | undefined
     let binary: Uint8Array = emptyBytes
     let bitLength = 0
     let expressID = 0n
     let entityIndex: number | undefined
 
-    if (kind === VALUE_KIND_STRING || kind === VALUE_KIND_ENUM || kind === VALUE_KIND_TYPED) {
+    if (kind === VALUE_KIND_STRING) {
+      const textPtr = out.getUint32(scratchPtr + 24, true)
+      const textLen = out.getUint32(scratchPtr + 28, true)
+      if (textLen !== 0) {
+        if (textDecoder !== utf8Decoder) {
+          text = readUtf8(textPtr, textLen, 'lazy value payload', textDecoder)
+        } else {
+          const decoded = readValidatedUtf8(textPtr, textLen, 'lazy value payload')
+          text = decoded.text
+          invalidUtf8 = decoded.invalidUtf8
+          rawBytes = decoded.rawBytes
+        }
+      }
+    } else if (kind === VALUE_KIND_ENUM || kind === VALUE_KIND_TYPED) {
       const textPtr = out.getUint32(scratchPtr + 24, true)
       const textLen = out.getUint32(scratchPtr + 28, true)
       text = textLen === 0 ? '' : readUtf8(textPtr, textLen, 'lazy value payload', textDecoder)
@@ -1219,6 +1287,7 @@ export function createWasmRawApi(
         integer,
         real,
         text,
+        ...(invalidUtf8 ? { invalidUtf8: true as const, rawBytes: rawBytes! } : {}),
         binary,
         bitLength,
         expressID,
@@ -1231,6 +1300,7 @@ export function createWasmRawApi(
       integer,
       real,
       text,
+      ...(invalidUtf8 ? { invalidUtf8: true as const, rawBytes: rawBytes! } : {}),
       binary,
       bitLength,
       expressID,
@@ -1385,7 +1455,7 @@ export function createWasmRawApi(
     instance,
     memory,
     exports,
-    editCreateTyped(handle: number, typeID: number, attributes: readonly EditValue[] | Uint8Array, version = 1): bigint {
+    editCreateTyped(handle: number, typeID: number, attributes: readonly EditValueInput[] | Uint8Array, version = 1): bigint {
       if (!Number.isInteger(version) || version < 0 || version > 0xffffffff) throw new IfcInvalidArgumentError('edit value version must be u32')
       if (!Number.isInteger(typeID) || typeID < 0 || typeID > 0xffffffff) throw new IfcInvalidArgumentError('edit type ID must be u32')
       const encoded = attributes instanceof Uint8Array ? attributes : encodeEditAttributes(attributes)
@@ -1399,7 +1469,7 @@ export function createWasmRawApi(
         check(requiredEditExport('slopifc_wasm_edit_create_typed_at')(handle, id, typeID, 1, ptr, len))
       })
     },
-    editSetTyped(handle: number, expressID: bigint | number, attribute: number, value: EditValue | Uint8Array, version = 1): void {
+    editSetTyped(handle: number, expressID: bigint | number, attribute: number, value: EditValueInput | Uint8Array, version = 1): void {
       if (!Number.isInteger(version) || version < 0 || version > 0xffffffff) throw new IfcInvalidArgumentError('edit value version must be u32')
       expressID = editID(expressID)
       if (!Number.isInteger(attribute) || attribute < 0 || attribute > 0xffffffff) throw new IfcInvalidArgumentError('edit attribute index must be u32')

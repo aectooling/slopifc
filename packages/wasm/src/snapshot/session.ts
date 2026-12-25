@@ -13,7 +13,7 @@ import { abortReason, copyPrepareDeleteIndexOptions, notifyObserver, type IfcDel
 import { checkOptionKeys, checkSessionSnapshotOptions, elementDataKeys, elementIdentityKeys, sessionKeys } from '../core/option-keys.js'
 import { toSafeNumber } from '../core/values.js'
 import { registerSessionRefresh } from './session-internal.js'
-import type { IfcAttributeEdit, IfcMutationResult } from './editing.types.js'
+import type { EditValueInput, IfcAttributeEdit, IfcMutationResult } from './editing.types.js'
 import { createAsyncBatches, type BatchSnapshot } from './session-batches.js'
 import { fromRenderDataWire } from './render-data-wire.js'
 import { copyEditedOptions, createAsyncEditedGeometry, createAsyncEditedGeometryStream, copyStreamOptions, assertPatchScene, copyRefreshOptions, copySceneOptions } from '../core/geometry-options.js'
@@ -291,7 +291,7 @@ async function openWorkerSession(
     }
   })
 
-  const mutate = async (operation: 'commit' | 'undo' | 'redo' | 'clearHistory', edits: readonly IfcAttributeEdit[] = [], options: IfcMutationOptions = {}): Promise<IfcMutationResult> => {
+  const mutate = async (operation: 'commit' | 'undo' | 'redo' | 'clearHistory', edits: readonly IfcAttributeEdit<EditValueInput>[] = [], options: IfcMutationOptions = {}): Promise<IfcMutationResult> => {
     const settings = copyMutationOptions(options)
     const batch = copyAttributeEdits(edits)
     assertUsable()

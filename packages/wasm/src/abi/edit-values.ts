@@ -22,6 +22,7 @@ export function editEntityId(id: number | bigint): bigint {
   }
 }
 
+/** Canonical write representation emitted by `toEditValue` and `copyEditValue`. */
 export type EditValue =
   | { kind: 'omitted' | 'derived' }
   | { kind: 'integer'; value: bigint }
@@ -33,6 +34,26 @@ export type EditValue =
   | { kind: 'ref'; expressID: bigint | number }
   | { kind: 'typed'; name: string; value: EditValue }
   | { kind: 'list'; values: readonly EditValue[] }
+
+/**
+ * Value accepted by editing APIs. Accepts both canonical `EditValue` shapes and
+ * read-shape `IfcValue` objects returned by `entity.get()` (`real`, `enum`,
+ * `binary` with `value`/`bitLength: number`, `typed` with `typeName`/`values`).
+ */
+export type EditValueInput =
+  | { kind: 'omitted' | 'derived' }
+  | { kind: 'integer'; value: bigint }
+  | { kind: 'real' | 'real32' | 'real64'; value: number }
+  | { kind: 'boolean'; value: boolean }
+  | { kind: 'logical'; value: boolean | 'unknown' }
+  | { kind: 'string'; value: string; invalidUtf8?: boolean; rawBytes?: Uint8Array }
+  | { kind: 'enum' | 'enumeration'; value: string }
+  | { kind: 'binary'; bytes: Uint8Array; bitLength: bigint | number }
+  | { kind: 'binary'; value: Uint8Array; bitLength: bigint | number }
+  | { kind: 'ref'; expressID: bigint | number }
+  | { kind: 'typed'; name: string; value: EditValueInput }
+  | { kind: 'typed'; typeName: string; values: readonly EditValueInput[] }
+  | { kind: 'list'; values: readonly EditValueInput[] }
 
 /**
  * Copy caller arrays by index, never through their iterator, so an array
@@ -69,23 +90,108 @@ export function copyBytes(bytes: Uint8Array, name: string): Uint8Array {
   return new Uint8Array(bytes)
 }
 
-/** Materialize caller-provided values before validation and publication. */
-export function copyEditValue(value: EditValue, depth = 0): EditValue {
+function invalidUtf8EditError(): IfcInvalidArgumentError {
+  const error = new IfcInvalidArgumentError(
+    'Cannot write a string value whose source bytes were not valid UTF-8 (lossy U+FFFD replacement). Recovery: Decode rawBytes using the source encoding (for example new TextDecoder("windows-1252").decode(value.rawBytes)) and pass the resulting string.',
+  )
+  error.code = 'invalid_value'
+  return error
+}
+
+function normalizeBitLength(rawBits: bigint | number): bigint {
+  if (typeof rawBits === 'bigint') return rawBits
+  if (typeof rawBits === 'number' && Number.isSafeInteger(rawBits) && rawBits >= 0) {
+    return BigInt(rawBits)
+  }
+  throw new IfcInvalidArgumentError('edit binary bitLength must be a non-negative bigint or safe integer')
+}
+
+function coerceWrappedEnum(wrapperName: unknown, child: EditValue): EditValue {
+  if (typeof wrapperName !== 'string' || child.kind !== 'enumeration' || typeof child.value !== 'string') {
+    return child
+  }
+  const upperWrapper = wrapperName.toUpperCase()
+  const upperEnum = child.value.toUpperCase()
+  if (upperWrapper === 'IFCBOOLEAN') {
+    if (upperEnum === 'T') return { kind: 'boolean', value: true }
+    if (upperEnum === 'F') return { kind: 'boolean', value: false }
+  } else if (upperWrapper === 'IFCLOGICAL') {
+    if (upperEnum === 'T') return { kind: 'logical', value: true }
+    if (upperEnum === 'F') return { kind: 'logical', value: false }
+    if (upperEnum === 'U') return { kind: 'logical', value: 'unknown' }
+  }
+  return child
+}
+
+/** Materialize and normalize caller-provided values (including read `IfcValue` shapes) before validation and publication. */
+export function copyEditValue(value: EditValueInput, depth = 0): EditValue {
+  if (value === null || typeof value !== 'object') {
+    return value as unknown as EditValue
+  }
   const kind = value.kind
   if (depth > 64 || (depth === 64 && (kind === 'list' || kind === 'typed'))) {
     throw new IfcInvalidArgumentError('edit value nesting exceeds 64')
   }
   switch (kind) {
-    case 'typed': return { kind, name: value.name, value: copyEditValue(value.value, depth + 1) }
-    case 'list': return { kind, values: copyArray(value.values, child => copyEditValue(child, depth + 1)) }
-    case 'binary': return { kind, bytes: copyBytes(value.bytes, 'binary edit value'), bitLength: value.bitLength }
-    case 'ref': return { kind, expressID: value.expressID }
-    case 'omitted': case 'derived': return { kind }
-    case 'string': case 'enumeration': return { kind, value: copyText(value.value) as string }
-    case 'integer': case 'real32': case 'real64': case 'boolean': case 'logical':
+    case 'typed': {
+      const record = value as { name?: string; value?: EditValueInput; typeName?: string; values?: readonly EditValueInput[] }
+      const rawName = record.name !== undefined ? record.name : record.typeName
+      const name = copyText(rawName) as string
+      let child: EditValue
+      if (record.name !== undefined || record.value !== undefined) {
+        child = copyEditValue(record.value as EditValueInput, depth + 1)
+      } else {
+        const values = record.values
+        if (!values || typeof values !== 'object' || typeof values.length !== 'number') {
+          throw new IfcInvalidArgumentError('typed edit value must supply value or a single-element values array')
+        }
+        const copied = copyArray(values, item => copyEditValue(item, depth + 1))
+        if (copied.length !== 1) {
+          throw new IfcInvalidArgumentError(`typed edit value must wrap exactly one child value, received ${copied.length}`)
+        }
+        child = copied[0]!
+      }
+      return { kind, name, value: coerceWrappedEnum(name, child) }
+    }
+    case 'list':
+      return { kind, values: copyArray(value.values, child => copyEditValue(child, depth + 1)) }
+    case 'binary': {
+      const record = value as { bytes?: Uint8Array; value?: Uint8Array; bitLength: bigint | number }
+      const maybeBytes = record.bytes
+      const rawBytes = maybeBytes !== undefined ? maybeBytes : record.value
+      return { kind, bytes: copyBytes(rawBytes as Uint8Array, 'binary edit value'), bitLength: normalizeBitLength(record.bitLength) }
+    }
+    case 'ref':
+      return { kind, expressID: value.expressID }
+    case 'omitted':
+    case 'derived':
+      return { kind }
+    case 'string': {
+      if (value.invalidUtf8 === true) throw invalidUtf8EditError()
+      return { kind, value: copyText(value.value) as string }
+    }
+    case 'enum':
+    case 'enumeration':
+      return { kind: 'enumeration', value: copyText(value.value) as string }
+    case 'real':
+      return { kind: 'real64', value: value.value }
+    case 'integer':
+    case 'real32':
+    case 'real64':
+    case 'boolean':
+    case 'logical':
       return { kind, value: value.value } as EditValue
-    default: return { kind } as EditValue
+    default:
+      return { kind } as unknown as EditValue
   }
+}
+
+/**
+ * Convert a read `IfcValue` (or an existing `EditValue`) into a caller-owned
+ * canonical `EditValue`. Refuses strings flagged with `invalidUtf8: true`.
+ */
+export function toEditValue(value: EditValueInput): EditValue {
+  return copyEditValue(value)
 }
 
 /** TextEncoder replaces unpaired UTF-16 surrogates; edit input must be exact. */
@@ -166,12 +272,16 @@ class Encoder {
     this.length += 8
   }
 
-  value(value: EditValue, depth = 0): void {
+  value(value: EditValueInput, depth = 0): void {
+    if (value === null || typeof value !== 'object') {
+      throw new IfcInvalidArgumentError(`edit value must be an object, received ${value === null ? 'null' : typeof value}`)
+    }
     if (depth > 64 || (depth === 64 && (value.kind === 'list' || value.kind === 'typed'))) throw new IfcInvalidArgumentError('edit value nesting exceeds 64')
     switch (value.kind) {
       case 'omitted': this.byte(0); break
       case 'derived': this.byte(1); break
       case 'integer': this.byte(2); this.integer(value.value, true); break
+      case 'real':
       case 'real32': case 'real64': {
         this.byte(value.kind === 'real32' ? 3 : 4)
         const size = value.kind === 'real32' ? 4 : 8
@@ -183,25 +293,49 @@ class Encoder {
       }
       case 'boolean': this.byte(5); this.byte(value.value ? 1 : 0); break
       case 'logical': this.byte(6); this.byte(value.value === 'unknown' ? 2 : value.value ? 1 : 0); break
-      case 'string': this.byte(7); this.blob(value.value); break
+      case 'string':
+        if (value.invalidUtf8 === true) throw invalidUtf8EditError()
+        this.byte(7); this.blob(value.value); break
       case 'binary': {
-        const bits = value.bitLength
-        if (typeof bits !== 'bigint' || bits < 0n || bits > 0xffffffffffffffffn || BigInt(value.bytes.length) !== (bits + 7n) / 8n) {
+        const record = value as { bytes?: Uint8Array; value?: Uint8Array; bitLength: bigint | number }
+        const maybeBytes = record.bytes
+        const rawBytes = maybeBytes !== undefined ? maybeBytes : record.value
+        const bytes = copyBytes(rawBytes as Uint8Array, 'binary edit value')
+        const bits = normalizeBitLength(record.bitLength)
+        if (bits < 0n || bits > 0xffffffffffffffffn || BigInt(bytes.length) !== (bits + 7n) / 8n) {
           throw new IfcInvalidArgumentError('edit binary byte count must equal ceil(bitLength / 8) for a u64 bit length')
         }
         const unused = Number((8n - bits % 8n) % 8n)
-        if (unused !== 0 && (value.bytes[value.bytes.length - 1]! & ((1 << unused) - 1)) !== 0) {
+        if (unused !== 0 && (bytes[bytes.length - 1]! & ((1 << unused) - 1)) !== 0) {
           throw new IfcInvalidArgumentError('edit binary unused trailing bits must be zero')
         }
         this.byte(8); this.integer(bits)
-        this.ensure(value.bytes.length)
-        this.bytes.set(value.bytes, this.length)
-        this.length += value.bytes.length
+        this.ensure(bytes.length)
+        this.bytes.set(bytes, this.length)
+        this.length += bytes.length
         break
       }
+      case 'enum':
       case 'enumeration': this.byte(9); this.blob(value.value); break
       case 'ref': this.byte(10); this.integer(editEntityId(value.expressID)); break
-      case 'typed': this.byte(11); this.blob(value.name); this.value(value.value, depth + 1); break
+      case 'typed': {
+        const record = value as { name?: string; value?: EditValueInput; typeName?: string; values?: readonly EditValueInput[] }
+        const name = record.name !== undefined ? record.name : record.typeName
+        let child: EditValueInput
+        if (record.name !== undefined || record.value !== undefined) {
+          child = record.value as EditValueInput
+        } else {
+          const values = record.values
+          if (!values || typeof values !== 'object' || typeof values.length !== 'number') {
+            throw new IfcInvalidArgumentError('typed edit value must supply value or a single-element values array')
+          }
+          if (values.length !== 1) {
+            throw new IfcInvalidArgumentError(`typed edit value must wrap exactly one child value, received ${values.length}`)
+          }
+          child = values[0]!
+        }
+        this.byte(11); this.blob(name as string); this.value(child, depth + 1); break
+      }
       case 'list': this.byte(12); this.word(value.values.length); for (const child of value.values) this.value(child, depth + 1); break
       default: throw new IfcInvalidArgumentError(`unknown edit value kind '${String((value as { kind: unknown }).kind)}'`)
     }
@@ -210,12 +344,12 @@ class Encoder {
     return this.bytes.subarray(0, this.length)
   }
 }
-export function encodeEditValue(value: EditValue): Uint8Array {
+export function encodeEditValue(value: EditValueInput): Uint8Array {
   try { const encoder = new Encoder(); encoder.value(value); return encoder.finish() }
   catch (error) { return editErrorContext(error, {}) }
 }
 /** Entity tuple: count + v1 values; tuple is excluded from container depth. */
-export function encodeEditAttributes(values: readonly EditValue[]): Uint8Array {
+export function encodeEditAttributes(values: readonly EditValueInput[]): Uint8Array {
   try {
     const encoder = new Encoder(); encoder.word(values.length)
     for (const value of values) encoder.value(value)

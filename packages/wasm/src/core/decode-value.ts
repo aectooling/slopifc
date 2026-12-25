@@ -91,7 +91,9 @@ function decodeToken(raw: RawValueDescriptor): IfcValue {
     case VALUE_KIND_REAL:
       return { kind: 'real', value: raw.real }
     case VALUE_KIND_STRING:
-      return { kind: 'string', value: raw.text }
+      return raw.invalidUtf8
+        ? { kind: 'string', value: raw.text, invalidUtf8: true, rawBytes: raw.rawBytes! }
+        : { kind: 'string', value: raw.text }
     case VALUE_KIND_ENUM:
       return { kind: 'enum', value: raw.text }
     case VALUE_KIND_REF:

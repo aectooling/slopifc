@@ -1,5 +1,5 @@
 /** Shared by the worker session and the in-thread session. */
-import { editEntityId, copyArray, copyEditValue } from '../abi/edit-values.js'
+import { editEntityId, copyArray, copyEditValue, type EditValueInput } from '../abi/edit-values.js'
 import { toSafeNumber } from '../core/values.js'
 import { IfcInvalidArgumentError, IfcError, markWasmInstanceFault, IfcAbiError } from '../errors.js'
 import type { IfcAttributeEdit, IfcDeleteTarget } from './editing.types.js'
@@ -56,7 +56,7 @@ export function sessionMetrics(
     ...resolverMetrics,
   }
 }
-export function copyAttributeEdits(edits: readonly IfcAttributeEdit[]): IfcAttributeEdit[] {
+export function copyAttributeEdits(edits: readonly IfcAttributeEdit<EditValueInput>[]): IfcAttributeEdit[] {
   return copyArray(edits, ({ expressID, attribute, value }) => ({ expressID, attribute, value: copyEditValue(value) }))
 }
 export function copyDeleteTarget(target: IfcDeleteTarget): IfcDeleteTarget {

@@ -79,3 +79,51 @@ test "product_anchor preserves ObjectPlacement on omitted IfcStructuralActivity 
     try testing.expectEqual(ok, slopifc_wasm_product_anchor(handle, 9, &unplaced_anchor));
     try testing.expectEqual([4]f64{ 0, 0, 0, 0 }, unplaced_anchor);
 }
+
+test "unknown schema rejects subtype selection queries while keeping exact-type queries (#175)" {
+    const entity_exports = @import("entity_exports.zig");
+    const session_exports = @import("session_exports.zig");
+    const types = @import("types.zig");
+    const src =
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_DESCRIPTION((''),'2;1');
+        \\FILE_NAME('','',(''),(''),'','','');
+        \\FILE_SCHEMA(('IFC4X3'));
+        \\ENDSEC;
+        \\DATA;
+        \\#1=IFCSITE('0000000000000000000001',$,'Garden',$,$,$,$,$,.ELEMENT.,$,$,$,$,$);
+        \\#2=IFCWALLSTANDARDCASE('0000000000000000000002',$,'Wall',$,$,$,$,$,$);
+        \\ENDSEC;
+        \\END-ISO-10303-21;
+    ;
+    const handle = try openTestModel(src);
+    defer _ = slopifc_wasm_close(handle);
+
+    var site_type: u32 = types.unresolved_entity_index;
+    try testing.expectEqual(ok, entity_exports.slopifc_wasm_type_id_for_name(handle, "IfcSite", 7, &site_type));
+    try testing.expect(site_type != types.unresolved_entity_index);
+
+    // Exact-type queries succeed.
+    var count: u32 = 0;
+    try testing.expectEqual(ok, entity_exports.slopifc_wasm_type_selection_count(handle, site_type, 0, &count));
+    try testing.expectEqual(@as(u32, 1), count);
+    var ids: [1]u64 = .{0};
+    try testing.expectEqual(ok, entity_exports.slopifc_wasm_type_selection_ids(handle, site_type, 0, &ids, 1));
+    try testing.expectEqual(@as(u64, 1), ids[0]);
+    var row: u32 = types.unresolved_entity_index;
+    try testing.expectEqual(ok, entity_exports.slopifc_wasm_next_entity_matching_type(handle, site_type, 0, 0, &row));
+    try testing.expectEqual(@as(u32, 0), row);
+
+    // Subtype queries fail on unknown schema for both present and absent type IDs.
+    const invalid_arg = @backingInt(types.Status.invalid_argument);
+    for ([_]u32{ site_type, 0, 999 }) |tid| {
+        try testing.expectEqual(invalid_arg, entity_exports.slopifc_wasm_type_selection_count(handle, tid, 1, &count));
+        var err_span: types.Span = .{};
+        try testing.expectEqual(ok, session_exports.slopifc_wasm_last_error(&err_span));
+        try testing.expect(std.mem.indexOf(u8, err_span.bytes(), "unsupported IFC schema \"IFC4X3\"") != null);
+
+        try testing.expectEqual(invalid_arg, entity_exports.slopifc_wasm_type_selection_ids(handle, tid, 1, &ids, 1));
+        try testing.expectEqual(invalid_arg, entity_exports.slopifc_wasm_next_entity_matching_type(handle, tid, 1, 0, &row));
+    }
+}

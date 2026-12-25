@@ -48,10 +48,15 @@ export function createEntityStore(model: IfcModelAccess): IfcEntityStore {
       if (type.length === 0) {
         throw new IfcInvalidArgumentError('type must not be empty')
       }
+      const includeSubtypes = options.includeSubtypes ?? false
+      const typeID = model.typeIDForName(type)
+      if (includeSubtypes) {
+        model.assertSubtypeQueriesSupported(typeID)
+      }
       return createEntitySelection(
         model,
-        model.typeIDForName(type),
-        options.includeSubtypes ?? false,
+        typeID,
+        includeSubtypes,
       )
     },
     expressIDs() {

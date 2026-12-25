@@ -858,10 +858,21 @@ fn slopifc_wasm_type_selection_count_edited(read_model: *Model, type_id: u32, in
     return ok;
 }
 
+noinline fn unsupportedSubtypeSchema(model: *const Model) i32 {
+    @branchHint(.cold);
+    var buf: [260]u8 = undefined;
+    const shown = @import("../parser/record_store.zig").sanitizeSchemaName(&buf, model.file.schema());
+    return fail(.invalid_argument, "unsupported IFC schema \"{s}\": subtype queries need a supported schema; query exact types instead", .{shown});
+}
+
 // Opaque types have no schema hierarchy and their membership is immutable.
 noinline fn opaqueSelectionCount(model: *const Model, type_id: u32, include_subtypes: u32, out: *align(1) u32) i32 {
     @branchHint(.cold);
-    if (type_id >= model.file.typeIdCapacity() or include_subtypes > 1)
+    if (include_subtypes > 1)
+        return fail(.invalid_argument, "invalid type selection", .{});
+    if (include_subtypes == 1 and model.schema.bound == null)
+        return unsupportedSubtypeSchema(model);
+    if (type_id >= model.file.typeIdCapacity())
         return fail(.invalid_argument, "invalid type selection", .{});
     out.* = model.file.type_counts[type_id];
     return ok;
@@ -880,7 +891,11 @@ pub export fn slopifc_wasm_type_selection_ids(handle: u32, type_id: u32, include
         .model => |value| value,
     };
     const read = @import("base_reader.zig").BaseReader{ .model = model };
-    if (type_id >= model.file.typeIdCapacity() or include_subtypes > 1)
+    if (include_subtypes > 1)
+        return fail(.invalid_argument, "invalid type selection", .{});
+    if (include_subtypes == 1 and model.schema.bound == null)
+        return unsupportedSubtypeSchema(model);
+    if (type_id >= model.file.typeIdCapacity())
         return fail(.invalid_argument, "invalid type selection", .{});
     const wanted: u16 = @intCast(type_id);
     const count = read.typeSelectionCount(wanted, include_subtypes == 1 and type_id < model.schema.entityCount());
@@ -902,7 +917,11 @@ inline fn slopifc_wasm_type_selection_ids_overlay(read_model: *Model, args: slop
 fn slopifc_wasm_type_selection_ids_edited(read_model: *Model, type_id: u32, include_subtypes: u32, out: ?[*]align(1) u64, capacity: u32) i32 {
     const model = read_model;
     const read = read_model;
-    if (type_id >= model.file.typeIdCapacity() or include_subtypes > 1)
+    if (include_subtypes > 1)
+        return fail(.invalid_argument, "invalid type selection", .{});
+    if (include_subtypes == 1 and model.schema.bound == null)
+        return unsupportedSubtypeSchema(model);
+    if (type_id >= model.file.typeIdCapacity())
         return fail(.invalid_argument, "invalid type selection", .{});
     const wanted: u16 = @intCast(type_id);
     const count = read.typeSelectionCount(wanted, include_subtypes == 1 and type_id < model.schema.entityCount());
@@ -988,7 +1007,11 @@ pub export fn slopifc_wasm_base_rows(handle: u32, out: *align(1) BaseRows) i32 {
 
 noinline fn nextOpaqueMatch(model: *Model, type_id: u32, include_subtypes: u32, from_index: u32, out: *align(1) u32) i32 {
     @branchHint(.cold);
-    if (type_id >= model.file.typeIdCapacity() or include_subtypes > 1)
+    if (include_subtypes > 1)
+        return fail(.invalid_argument, "invalid type selection", .{});
+    if (include_subtypes == 1 and model.schema.bound == null)
+        return unsupportedSubtypeSchema(model);
+    if (type_id >= model.file.typeIdCapacity())
         return fail(.invalid_argument, "invalid type selection", .{});
     const read = @import("base_reader.zig").BaseReader{ .model = model };
     read.nextOfType(type_id, from_index, out);
