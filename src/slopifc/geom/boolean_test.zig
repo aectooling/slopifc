@@ -1041,16 +1041,37 @@ test "large wavy ground mesh pit cut stays sub-linear and closes seam fallbacks 
     }
 }
 
-fn prepareWithCurveQuality(m: *Model, id: u32, quality: @import("curve_quality.zig").Options) !struct { volume: f64, triangles: usize, outcome: geom.diagnostic.Outcome, detail: ?Detail } {
+const QualityResult = struct {
+    volume: f64,
+    triangles: usize,
+    outcome: geom.diagnostic.Outcome,
+    reason: ?geom.diagnostic.Reason,
+    detail: ?Detail,
+    sub_id: u64,
+};
+
+fn prepareWithCurveQuality(m: *Model, id: u32, quality: @import("curve_quality.zig").Options) !QualityResult {
+    return prepareWithCurveQualityMode(m, id, quality, .strict);
+}
+
+fn prepareWithCurveQualityMode(m: *Model, id: u32, quality: @import("curve_quality.zig").Options, mode: @FieldType(Report, "mode")) !QualityResult {
+    return prepareWithCurveQualityOpts(m, id, quality, mode, false);
+}
+
+fn prepareWithCurveQualityOpts(m: *Model, id: u32, quality: @import("curve_quality.zig").Options, mode: @FieldType(Report, "mode"), for_render: bool) !QualityResult {
     const full = @import("geom.zig");
     const a = testing.allocator;
     var file = try m.parse();
     defer file.deinit();
     var context = try full.PreparationContext.initWithQuality(a, &file, 0, quality);
     defer context.deinit();
-    var records: [4]geom.diagnostic.Record = undefined;
-    var report: Report = .{ .mode = .strict, .records = &records };
-    const groups = (try full.walkElementGrouped(&context, &file, a, file.byId(id).?, .{ .diagnostics = &report, .curve_quality = quality }, false)) orelse try a.alloc(full.ItemMesh, 0);
+    var records: [8]geom.diagnostic.Record = undefined;
+    var report: Report = .{ .mode = mode, .records = &records };
+    const opts: full.ConvertGeomOptions = .{ .diagnostics = &report, .curve_quality = quality };
+    const groups = (if (for_render)
+        try full.walkElementGroupedForRender(&context, &file, a, a, file.byId(id).?, opts)
+    else
+        try full.walkElementGrouped(&context, &file, a, file.byId(id).?, opts, false)) orelse try a.alloc(full.ItemMesh, 0);
     defer {
         for (groups) |*g| g.mesh.deinit();
         a.free(groups);
@@ -1084,7 +1105,9 @@ fn prepareWithCurveQuality(m: *Model, id: u32, quality: @import("curve_quality.z
         .volume = volume,
         .triangles = triangles,
         .outcome = outcome,
+        .reason = if (report.details().len > 0) report.details()[0].reason else null,
         .detail = if (report.details().len > 0) report.details()[0].detail else null,
+        .sub_id = if (report.details().len > 0) report.details()[0].sub_id else 0,
     };
 }
 
@@ -1166,4 +1189,627 @@ test "review292 IFC rounded opening" {
     const result = try m.prepare(wall, .best_effort);
     try testing.expectEqual(Detail.opening_no_intersection, result.detail);
     try std.testing.expectError(error.IncompleteGeometry, m.prepare(wall, .strict));
+}
+
+fn buildPencilTip(m: *Model, cuts: usize, agreement: bool) !u32 {
+    try m.declare(1e-5);
+    var item = try m.box(.{ -0.5, -0.5, 0 }, .{ 0.5, 0.5, 6 });
+    const flag = if (agreement) ".T." else ".F.";
+    const sign: f64 = if (agreement) -1.0 else 1.0;
+    const nf: f64 = @floatFromInt(cuts);
+    for (0..cuts) |i| {
+        const turn = 2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / nf;
+        const c = @cos(turn);
+        const s = @sin(turn);
+        const at = try m.placement(.{ 0.4 * c, 0.4 * s, 6.0 }, .{ sign * 0.8 * c, sign * 0.8 * s, sign * 0.6 }, .{ -s, c, 0.0 });
+        const pl = try m.add("IFCPLANE(#{d})", .{at});
+        const hs = try m.add("IFCHALFSPACESOLID(#{d},{s})", .{ pl, flag });
+        item = try m.add("IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#{d},#{d})", .{ item, hs });
+    }
+    return m.wall(item, &.{});
+}
+
+test "many half-spaces at one tip, both agreement flags, non-convex host, empty cut, and 400 slots (#314)" {
+    // 32, 48, 128, and 400 half-spaces meeting at one tip (AgreementFlag = .F.).
+    var vol_32: f64 = 0;
+    for ([_]usize{ 32, 48, 128, 400 }) |cuts| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        const host = try buildPencilTip(&m, cuts, false);
+        const res = try m.prepare(host, .strict);
+        try testing.expectEqual(geom.diagnostic.Outcome.complete, res.outcome);
+        try testing.expectEqual(@as(?Detail, null), res.detail);
+        try testing.expect(res.triangles > 0);
+        try testing.expect(res.volume > 5.5 and res.volume < 6.0);
+        if (cuts == 32) vol_32 = res.volume;
+    }
+
+    // AgreementFlag = .T. with negated normal matches AgreementFlag = .F. exactly.
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        const host = try buildPencilTip(&m, 32, true);
+        const res = try m.prepare(host, .strict);
+        try testing.expectEqual(geom.diagnostic.Outcome.complete, res.outcome);
+        try testing.expectApproxEqRel(vol_32, res.volume, 1e-6);
+    }
+
+    // Non-convex host (hollow rectangular extrusion) cut obliquely by a half-space
+    // produces a watertight cross-section with an interior hole.
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const outer = try m.rectangle(.{ -2, -2 }, .{ 2, 2 });
+        const inner = try m.rectangle(.{ -1, -1 }, .{ 1, 1 });
+        const profile = try m.add("IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#{d},(#{d}))", .{ outer, inner });
+        const hollow = try m.add("IFCEXTRUDEDAREASOLID(#{d},#3,#1,4.)", .{profile});
+        const cut = try m.boolean(.subtract, hollow, try m.halfSpace(.{ 0, 0, 2 }, .{ 0.2, 0.3, 1.0 }));
+        _ = try m.expect(try m.wall(cut, &.{}), 24.0);
+    }
+
+    // Non-convex U-shaped host cut across its two legs produces a disconnected multi-loop cap.
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const arch = try m.boolean(.subtract, try m.box(.{ 0, 0, 0 }, .{ 4, 1, 3 }), try m.box(.{ 1, -1, -1 }, .{ 3, 2, 2 }));
+        const cut = try m.boolean(.subtract, arch, try m.halfSpace(.{ 0, 0, 1 }, .{ 0, 0, 1 }));
+        _ = try m.expect(try m.wall(cut, &.{}), 2.0);
+    }
+
+    // Empty-cut case: half-space clips away the entire solid cleanly.
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const box = try m.box(.{ -0.5, -0.5, 0 }, .{ 0.5, 0.5, 6 });
+        const cut = try m.boolean(.subtract, box, try m.halfSpace(.{ 0, 0, -1 }, .{ 0, 0, 1 }));
+        const res = try m.prepare(try m.wall(cut, &.{}), .strict);
+        try testing.expectEqual(@as(usize, 0), res.triangles);
+        try testing.expectEqual(@as(?Detail, null), res.detail);
+    }
+
+    // 400 disjoint slots remain fast and accurate.
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        var item = try m.box(.{ -0.5, -0.5, 0 }, .{ 0.5, 0.5, 6 });
+        const cuts: usize = 400;
+        const cf: f64 = @floatFromInt(cuts);
+        for (0..cuts) |i| {
+            const z0 = 6.0 * (@as(f64, @floatFromInt(i)) + 0.25) / cf;
+            const slot = try m.box(.{ 0.4, -1.0, z0 }, .{ 0.6, 1.0, z0 + 3.0 / cf });
+            item = try m.boolean(.subtract, item, slot);
+        }
+        const res = try m.prepare(try m.wall(item, &.{}), .strict);
+        try testing.expectEqual(geom.diagnostic.Outcome.complete, res.outcome);
+        try testing.expectApproxEqRel(@as(f64, 5.7), res.volume, 1e-4);
+    }
+}
+
+fn sphereMinusSphereVolume(r_big: f64, r_small: f64, dist: f64) f64 {
+    const x = (dist * dist + r_big * r_big - r_small * r_small) / (2.0 * dist);
+    const h1 = r_big - x;
+    const h2 = r_small - (dist - x);
+    const v_lens = (std.math.pi / 3.0) * (h1 * h1 * (3.0 * r_big - h1) + h2 * h2 * (3.0 * r_small - h2));
+    return (4.0 / 3.0) * std.math.pi * r_big * r_big * r_big - v_lens;
+}
+
+test "large spheres cut by half-space and smaller sphere at 0.5 mm chord error (#301)" {
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 4096,
+    };
+
+    // 2.4 m, 10 m, and 54 m spheres cut by IfcHalfSpaceSolid draw strictly at full 0.5 mm quality.
+    for ([_]f64{ 2.4, 10.0, 54.0 }) |radius| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const sphere = try m.add("IFCSPHERE(#3,{d:.6})", .{radius});
+        const hs = try m.halfSpace(.{ 0, 0, 0 }, .{ 0, 0, 1 });
+        const cut = try m.boolean(.subtract, sphere, hs);
+        const host = try m.wall(cut, &.{});
+        const res = try prepareWithCurveQualityMode(&m, host, quality, .strict);
+        try testing.expectEqual(geom.diagnostic.Outcome.complete, res.outcome);
+        try testing.expectEqual(@as(?Detail, null), res.detail);
+        try testing.expect(res.triangles > 0);
+        const expected = (2.0 / 3.0) * std.math.pi * radius * radius * radius;
+        try testing.expectApproxEqRel(expected, res.volume, 1e-2);
+    }
+
+    // 2.4 m, 10 m, and 54 m spheres cut by an overlapping smaller sphere at 0.5 mm chord error.
+    for ([_]f64{ 2.4, 10.0, 54.0 }) |radius| {
+        const r_small = 0.4 * radius;
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const big = try m.add("IFCSPHERE(#3,{d:.6})", .{radius});
+        const offset = try m.add("IFCAXIS2PLACEMENT3D(#{d},$,$)", .{try m.point(.{ radius, 0, 0 })});
+        const small = try m.add("IFCSPHERE(#{d},{d:.6})", .{ offset, r_small });
+        const cut = try m.boolean(.subtract, big, small);
+        const host = try m.wall(cut, &.{});
+        const res = try prepareWithCurveQualityOpts(&m, host, quality, .best_effort, true);
+        try testing.expect(res.triangles > 0);
+        const expected = sphereMinusSphereVolume(radius, r_small, radius);
+        try testing.expectApproxEqRel(expected, res.volume, 2e-2);
+        if (radius >= 54.0) {
+            try testing.expectEqual(geom.diagnostic.Outcome.partial, res.outcome);
+            try testing.expectEqual(@as(?geom.diagnostic.Reason, .resource_limit), res.reason);
+            try testing.expectEqual(@as(?Detail, .resource_limit), res.detail);
+            try testing.expect(res.sub_id != 0);
+            try testing.expectError(error.IncompleteGeometry, prepareWithCurveQualityOpts(&m, host, quality, .strict, true));
+        } else {
+            try testing.expect(res.outcome == .complete or res.outcome == .partial);
+            if (res.outcome == .partial) {
+                try testing.expectEqual(@as(?geom.diagnostic.Reason, .resource_limit), res.reason);
+                try testing.expectEqual(@as(?Detail, .resource_limit), res.detail);
+            }
+        }
+    }
+}
+
+fn addTwistedOvalBrep(m: *Model, x: f64, lean: f64, twist: f64) !u32 {
+    var net: [6][2]f64 = undefined;
+    for (&net, 0..) |*pt, i| {
+        const a = std.math.pi * @as(f64, @floatFromInt(i)) / 3.0;
+        pt.* = .{ 2.5 * @cos(a), 1.5 * @sin(a) };
+    }
+    const parts = [_][4]f64{
+        .{ 1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0, 0.0 },
+        .{ 0.0, 2.0 / 3.0, 1.0 / 3.0, 0.0 },
+        .{ 0.0, 1.0 / 3.0, 2.0 / 3.0, 0.0 },
+    };
+    var curve: [18][2]f64 = undefined;
+    for (0..6) |i| for (parts, 0..) |row, r| {
+        var cx: f64 = 0;
+        var cy: f64 = 0;
+        for (row, 0..) |w, k| {
+            cx += w * net[(i + k) % 6][0];
+            cy += w * net[(i + k) % 6][1];
+        }
+        curve[i * 3 + r] = .{ cx, cy };
+    };
+
+    var rows: [2][19]u32 = undefined;
+    const levels = [_]struct { dx: f64, t: f64, z: f64 }{
+        .{ .dx = 0.0, .t = 0.0, .z = 0.0 },
+        .{ .dx = lean, .t = twist, .z = 16.0 },
+    };
+    for (levels, 0..) |lv, li| {
+        for (curve, 0..) |p, pi| {
+            const px = x + lv.dx + p[0] * @cos(lv.t) - p[1] * @sin(lv.t);
+            const py = p[0] * @sin(lv.t) + p[1] * @cos(lv.t);
+            rows[li][pi] = try m.add("IFCCARTESIANPOINT(({d:.9},{d:.9},{d:.9}))", .{ px, py, lv.z });
+        }
+        rows[li][18] = rows[li][0];
+    }
+
+    var ends: [2]u32 = undefined;
+    var rings: [2][2]u32 = undefined;
+    for (0..2) |li| {
+        ends[li] = try m.add("IFCVERTEXPOINT(#{d})", .{rows[li][0]});
+        const bsc = m.next;
+        try m.text.writer.print("#{d}=IFCBSPLINECURVEWITHKNOTS(3,(", .{bsc});
+        for (rows[li], 0..) |pid, pi| {
+            if (pi > 0) try m.text.writer.writeByte(',');
+            try m.text.writer.print("#{d}", .{pid});
+        }
+        try m.text.writer.writeAll("),.UNSPECIFIED.,.T.,.F.,(4,3,3,3,3,3,4),(0.,1.,2.,3.,4.,5.,6.),.UNSPECIFIED.);\n");
+        m.next += 1;
+        const ec = try m.add("IFCEDGECURVE(#{d},#{d},#{d},.T.)", .{ ends[li], ends[li], bsc });
+        rings[li][0] = try m.add("IFCORIENTEDEDGE(*,*,#{d},.T.)", .{ec});
+        rings[li][1] = try m.add("IFCORIENTEDEDGE(*,*,#{d},.F.)", .{ec});
+    }
+
+    const seam_line = try m.polyline(&.{ rows[0][0], rows[1][0] });
+    const seam_ec = try m.add("IFCEDGECURVE(#{d},#{d},#{d},.T.)", .{ ends[0], ends[1], seam_line });
+    const up0 = try m.add("IFCORIENTEDEDGE(*,*,#{d},.T.)", .{seam_ec});
+    const up1 = try m.add("IFCORIENTEDEDGE(*,*,#{d},.F.)", .{seam_ec});
+
+    const side_surf = m.next;
+    try m.text.writer.print("#{d}=IFCBSPLINESURFACEWITHKNOTS(3,1,(", .{side_surf});
+    for (0..19) |pi| {
+        if (pi > 0) try m.text.writer.writeByte(',');
+        try m.text.writer.print("(#{d},#{d})", .{ rows[0][pi], rows[1][pi] });
+    }
+    try m.text.writer.writeAll("),.UNSPECIFIED.,.T.,.F.,.F.,(4,3,3,3,3,3,4),(2,2),(0.,1.,2.,3.,4.,5.,6.),(0.,1.),.UNSPECIFIED.);\n");
+    m.next += 1;
+
+    const side_loop = try m.add("IFCEDGELOOP((#{d},#{d},#{d},#{d}))", .{ rings[0][0], up0, rings[1][1], up1 });
+    const side_face = try m.add("IFCADVANCEDFACE((#{d}),#{d},.T.)", .{ try m.add("IFCFACEOUTERBOUND(#{d},.T.)", .{side_loop}), side_surf });
+
+    const bot_plane = try m.add("IFCPLANE(#3)", .{});
+    const bot_loop = try m.add("IFCEDGELOOP((#{d}))", .{rings[0][1]});
+    const bot_face = try m.add("IFCADVANCEDFACE((#{d}),#{d},.F.)", .{ try m.add("IFCFACEOUTERBOUND(#{d},.T.)", .{bot_loop}), bot_plane });
+
+    const top_at = try m.add("IFCAXIS2PLACEMENT3D(#{d},$,$)", .{try m.point(.{ 0, 0, 16 })});
+    const top_plane = try m.add("IFCPLANE(#{d})", .{top_at});
+    const top_loop = try m.add("IFCEDGELOOP((#{d}))", .{rings[1][0]});
+    const top_face = try m.add("IFCADVANCEDFACE((#{d}),#{d},.T.)", .{ try m.add("IFCFACEOUTERBOUND(#{d},.T.)", .{top_loop}), top_plane });
+
+    const shell_id = try m.add("IFCCLOSEDSHELL((#{d},#{d},#{d}))", .{ side_face, bot_face, top_face });
+    return m.add("IFCADVANCEDBREP(#{d})", .{shell_id});
+}
+
+test "twisted leaning ruled B-spline AdvancedBrep boolean coarsens cleanly (#315)" {
+    const twist = 5.0 * std.math.pi / 180.0;
+    const cases = [_]struct { chord: f64, angle: f64 }{
+        .{ .chord = 0.0005, .angle = 0.35 },
+        .{ .chord = 0.002, .angle = 0.8 },
+    };
+    for (cases) |case| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const a = try addTwistedOvalBrep(&m, 0.0, 1.5, twist);
+        const b = try addTwistedOvalBrep(&m, 3.0, -1.5, -twist);
+        const cut = try m.boolean(.subtract, b, a);
+        const host = try m.wall(cut, &.{});
+        const quality: @import("curve_quality.zig").Options = .{
+            .chord_error_metres = case.chord,
+            .max_angle_radians = case.angle,
+            .max_segments = 4096,
+        };
+        const res = try prepareWithCurveQualityMode(&m, host, quality, .best_effort);
+        try testing.expectEqual(geom.diagnostic.Outcome.partial, res.outcome);
+        try testing.expectEqual(@as(?geom.diagnostic.Reason, .resource_limit), res.reason);
+        try testing.expectEqual(@as(?Detail, .resource_limit), res.detail);
+        try testing.expect(res.sub_id != 0);
+        try testing.expect(res.triangles > 0);
+        try testing.expectApproxEqAbs(@as(f64, 57.2), res.volume, 1.0);
+        try testing.expectError(error.IncompleteGeometry, prepareWithCurveQualityMode(&m, host, quality, .strict));
+    }
+}
+
+test "concave U-profile extrusion caps have exact non-overlapping outward triangles (#314)" {
+    const full = @import("geom.zig");
+    const a = testing.allocator;
+    const pts = [_][2]f64{
+        .{ 0, 0 }, .{ 4, 0 }, .{ 4, 4 }, .{ 3, 4 },
+        .{ 3, 1 }, .{ 1, 1 }, .{ 1, 4 }, .{ 0, 4 },
+    };
+    const cases = [_]struct { cut_z: f64, expected_vol: f64, top_z: f64 }{
+        .{ .cut_z = 2.0, .expected_vol = 20.0, .top_z = 2.0 },
+        .{ .cut_z = 4.0, .expected_vol = 40.0, .top_z = 4.0 },
+        .{ .cut_z = 6.0, .expected_vol = 40.0, .top_z = 4.0 },
+    };
+    for (cases) |case| {
+        var m = try Model.init(a);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        var pids: [9]u32 = undefined;
+        for (pts, 0..) |p, i| pids[i] = try m.add("IFCCARTESIANPOINT(({d:.6},{d:.6}))", .{ p[0], p[1] });
+        pids[8] = pids[0];
+        const profile = try m.add("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#{d})", .{try m.polyline(&pids)});
+        const extrude = try m.add("IFCEXTRUDEDAREASOLID(#{d},#3,#1,4.)", .{profile});
+        const cut = try m.boolean(.subtract, extrude, try m.halfSpace(.{ 0, 0, case.cut_z }, .{ 0, 0, 1 }));
+        const host = try m.wall(cut, &.{});
+
+        var file = try m.parse();
+        defer file.deinit();
+        var context = try full.PreparationContext.init(a, &file);
+        defer context.deinit();
+        var records: [4]geom.diagnostic.Record = undefined;
+        var report: Report = .{ .mode = .strict, .records = &records };
+        const groups = (try full.walkElementGrouped(&context, &file, a, file.byId(host).?, .{ .diagnostics = &report }, false)).?;
+        defer {
+            for (groups) |*g| g.mesh.deinit();
+            a.free(groups);
+        }
+        try testing.expectEqual(@as(usize, 0), report.details().len);
+        var volume: f64 = 0;
+        var cap_abs_area: f64 = 0;
+        var reversed_cap_area: f64 = 0;
+        for (groups) |group| {
+            volume += full.meshSignedVolume6(group.mesh) / 6.0;
+            for (0..group.mesh.nt) |t| {
+                const v0 = group.mesh.tris[3 * t];
+                const v1 = group.mesh.tris[3 * t + 1];
+                const v2 = group.mesh.tris[3 * t + 2];
+                const p0: V = .{ group.mesh.verts[3 * v0], group.mesh.verts[3 * v0 + 1], group.mesh.verts[3 * v0 + 2] };
+                const p1: V = .{ group.mesh.verts[3 * v1], group.mesh.verts[3 * v1 + 1], group.mesh.verts[3 * v1 + 2] };
+                const p2: V = .{ group.mesh.verts[3 * v2], group.mesh.verts[3 * v2 + 1], group.mesh.verts[3 * v2 + 2] };
+                const cross = geom.vec.cross(geom.vec.sub(p1, p0), geom.vec.sub(p2, p0));
+                const area = 0.5 * geom.vec.length(cross);
+                if (@abs(cross[2]) > 0.99 * geom.vec.length(cross)) {
+                    cap_abs_area += area;
+                    const mean_z = (p0[2] + p1[2] + p2[2]) / 3.0;
+                    if (@abs(mean_z) < 0.01 and cross[2] > 0) reversed_cap_area += area;
+                    if (@abs(mean_z - case.top_z) < 0.01 and cross[2] < 0) reversed_cap_area += area;
+                }
+            }
+        }
+        try testing.expectApproxEqAbs(case.expected_vol, volume, 1e-4);
+        try testing.expectApproxEqAbs(@as(f64, 20.0), cap_abs_area, 1e-4);
+        try testing.expectEqual(@as(f64, 0.0), reversed_cap_area);
+    }
+}
+
+test "reflected 54 m sphere cut by half-space keeps full quality (#301)" {
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 4096,
+    };
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    try m.declare(1e-5);
+    const sphere = try m.add("IFCSPHERE(#3,54.)", .{});
+    const hs = try m.halfSpace(.{ 0, 0, 0 }, .{ 0, 0, 1 });
+    const cut = try m.boolean(.subtract, sphere, hs);
+    const rep = try m.add("IFCSHAPEREPRESENTATION(#{d},'Body','CSG',(#{d}))", .{ m.context.?, cut });
+    const map = try m.add("IFCREPRESENTATIONMAP(#3,#{d})", .{rep});
+    const neg_x = try m.add("IFCDIRECTION((-1.,0.,0.))", .{});
+    const pos_y = try m.add("IFCDIRECTION((0.,1.,0.))", .{});
+    const op = try m.add("IFCCARTESIANTRANSFORMATIONOPERATOR3D(#{d},#{d},#2,1.,#1)", .{ neg_x, pos_y });
+    const mapped = try m.add("IFCMAPPEDITEM(#{d},#{d})", .{ map, op });
+    const host = try m.wall(mapped, &.{});
+    const res = try prepareWithCurveQualityMode(&m, host, quality, .strict);
+    try testing.expectEqual(geom.diagnostic.Outcome.complete, res.outcome);
+    try testing.expectEqual(@as(?Detail, null), res.detail);
+    try testing.expectEqual(@as(usize, 267_544), res.triangles);
+    const expected = (2.0 / 3.0) * std.math.pi * 54.0 * 54.0 * 54.0;
+    try testing.expectApproxEqRel(expected, res.volume, 1e-2);
+}
+
+test "cancelled boolean terminates immediately without coarsening retries" {
+    const poly = @import("poly_csg.zig");
+    const planar = @import("planar_boolean.zig");
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    try m.declare(1e-5);
+    const sphere = try m.add("IFCSPHERE(#3,300.)", .{});
+    const hs = try m.halfSpace(.{ 0, 0, 0 }, .{ 0, 0, 1 });
+    const cut = try m.boolean(.subtract, sphere, hs);
+    _ = try m.wall(cut, &.{});
+    var file = try m.parse();
+    defer file.deinit();
+    var openings = try geom.openings.buildOpeningsIndex(&file, testing.allocator);
+    defer geom.openings.deinitOpeningsIndex(&openings, testing.allocator);
+    const resolved = try @import("curve_quality.zig").Resolved.init(&file, .{
+        .chord_error_metres = 0.0001,
+        .max_angle_radians = 0.35,
+        .max_segments = 4096,
+    });
+
+    // Pre-cancelled: 0 attempts executed.
+    {
+        var token: std.atomic.Value(u32) = .init(1);
+        planar.cancellation = &token;
+        defer planar.cancellation = null;
+        var issues: geom.diagnostic.Issues = .{};
+        try testing.expectError(
+            error.OutOfMemory,
+            poly.evaluateBooleanTree(testing.allocator, &openings, &file, file.byId(cut).?, .identity(), null, .identity(), &issues, resolved, null),
+        );
+        try testing.expectEqual(@as(usize, 0), poly.test_last_evaluate_attempts);
+    }
+
+    // Cancelled mid-attempt (while hitting the 64 MiB limit on a 300 m sphere):
+    // must abort immediately after 1 attempt with zero retry evaluations.
+    {
+        var canceller: Canceller = .{ .left = 0 };
+        planar.cancellation = &canceller.token;
+        defer planar.cancellation = null;
+        var issues: geom.diagnostic.Issues = .{};
+        try testing.expectError(
+            error.OutOfMemory,
+            poly.evaluateBooleanTree(canceller.allocator(), &openings, &file, file.byId(cut).?, .identity(), null, .identity(), &issues, resolved, null),
+        );
+        try testing.expectEqual(@as(u32, 1), canceller.token.load(.acquire));
+        try testing.expectEqual(@as(usize, 1), poly.test_last_evaluate_attempts);
+    }
+}
+
+test "zero-triangle max_segments failure relaxes max_angle and preserves culprit sub_id" {
+    // 1 m sphere with max_segments=64 fails with 0 triangles on attempt 0 for both:
+    // - angle-limited (chord=2 mm, max_angle=0.08 -> 79 > 64)
+    // - chord-limited (chord=0.1 mm, max_angle=0.35 -> 223 > 64)
+    // Repeated zero-triangle retries must relax both chord_error and max_angle so
+    // both recover cleanly with resource_limit attributed to the sphere.
+    const recover_cases = [_]struct { chord: f64, angle: f64 }{
+        .{ .chord = 0.002, .angle = 0.08 },
+        .{ .chord = 0.0001, .angle = 0.35 },
+    };
+    for (recover_cases) |case| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const sphere = try m.add("IFCSPHERE(#3,1.)", .{});
+        const hs = try m.halfSpace(.{ 0, 0, 0 }, .{ 0, 0, 1 });
+        const cut = try m.boolean(.subtract, sphere, hs);
+        const host = try m.wall(cut, &.{});
+        const quality: @import("curve_quality.zig").Options = .{
+            .chord_error_metres = case.chord,
+            .max_angle_radians = case.angle,
+            .max_segments = 64,
+        };
+        const res = try prepareWithCurveQualityMode(&m, host, quality, .best_effort);
+        try testing.expectEqual(geom.diagnostic.Outcome.partial, res.outcome);
+        try testing.expectEqual(@as(?geom.diagnostic.Reason, .resource_limit), res.reason);
+        try testing.expectEqual(@as(?Detail, .resource_limit), res.detail);
+        try testing.expectEqual(@as(u64, sphere), res.sub_id);
+        try testing.expect(res.triangles > 0);
+        try testing.expectApproxEqRel((2.0 / 3.0) * std.math.pi, res.volume, 3e-2);
+    }
+
+    // When max_segments is below the sphere minimum (16), all retries exhaust and
+    // the failing operand sub_id is preserved (never 0).
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const sphere = try m.add("IFCSPHERE(#3,1.)", .{});
+        const hs = try m.halfSpace(.{ 0, 0, 0 }, .{ 0, 0, 1 });
+        const cut = try m.boolean(.subtract, sphere, hs);
+        const host = try m.wall(cut, &.{});
+        const quality: @import("curve_quality.zig").Options = .{
+            .chord_error_metres = 0.002,
+            .max_angle_radians = 0.08,
+            .max_segments = 4,
+        };
+        const res = try prepareWithCurveQualityMode(&m, host, quality, .best_effort);
+        try testing.expectEqual(geom.diagnostic.Outcome.failed, res.outcome);
+        try testing.expectEqual(@as(?geom.diagnostic.Reason, .resource_limit), res.reason);
+        try testing.expectEqual(@as(?Detail, .resource_limit), res.detail);
+        try testing.expectEqual(@as(u64, sphere), res.sub_id);
+        try testing.expectEqual(@as(usize, 0), res.triangles);
+    }
+}
+
+test "straight-edged operands do not trigger wasteful coarsening retries" {
+    const poly = @import("poly_csg.zig");
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    try m.declare(1e-5);
+    const pts = [_][2]f64{
+        .{ 0, 0 }, .{ 4, 0 }, .{ 4, 4 }, .{ 3, 4 },
+        .{ 3, 1 }, .{ 1, 1 }, .{ 1, 4 }, .{ 0, 4 },
+    };
+    var pids: [9]u32 = undefined;
+    for (pts, 0..) |p, i| pids[i] = try m.add("IFCCARTESIANPOINT(({d:.6},{d:.6}))", .{ p[0], p[1] });
+    pids[8] = pids[0];
+    const profile = try m.add("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#{d})", .{try m.polyline(&pids)});
+    var solid = try m.add("IFCEXTRUDEDAREASOLID(#{d},#3,#1,4.)", .{profile});
+    // Repeat shared unions until the work/memory budget is exceeded on a purely straight-polyline extrusion.
+    for (0..16) |_| solid = try m.boolean(.join, solid, solid);
+    const host = try m.wall(solid, &.{});
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 4096,
+    };
+    const res = try prepareWithCurveQualityMode(&m, host, quality, .best_effort);
+    try testing.expectEqual(geom.diagnostic.Outcome.failed, res.outcome);
+    try testing.expectEqual(@as(?Detail, .resource_limit), res.detail);
+    try testing.expectEqual(@as(usize, 1), poly.test_last_evaluate_attempts);
+
+    // Planar IfcAdvancedBrep cube with typed IFCFACEOUTERBOUND and straight
+    // polyline edges must also take 1 attempt under resource exhaustion.
+    {
+        var am = try Model.init(testing.allocator);
+        defer am.text.deinit();
+        try am.declare(1e-5);
+        const corners = [_]V{
+            .{ 0, 0, 0 }, .{ 2, 0, 0 }, .{ 2, 2, 0 }, .{ 0, 2, 0 },
+            .{ 0, 0, 2 }, .{ 2, 0, 2 }, .{ 2, 2, 2 }, .{ 0, 2, 2 },
+        };
+        var cp: [8]u32 = undefined;
+        var vp: [8]u32 = undefined;
+        for (corners, 0..) |c, i| {
+            cp[i] = try am.point(c);
+            vp[i] = try am.add("IFCVERTEXPOINT(#{d})", .{cp[i]});
+        }
+        const edge_ends = [_][2]usize{
+            .{ 0, 1 }, .{ 1, 2 }, .{ 2, 3 }, .{ 3, 0 },
+            .{ 4, 5 }, .{ 5, 6 }, .{ 6, 7 }, .{ 7, 4 },
+            .{ 0, 4 }, .{ 1, 5 }, .{ 2, 6 }, .{ 3, 7 },
+        };
+        var ec: [12]u32 = undefined;
+        for (edge_ends, 0..) |ee, i| {
+            const pl = try am.polyline(&.{ cp[ee[0]], cp[ee[1]] });
+            ec[i] = try am.add("IFCEDGECURVE(#{d},#{d},#{d},.T.)", .{ vp[ee[0]], vp[ee[1]], pl });
+        }
+        const face_defs = [_]struct {
+            origin: V,
+            normal: V,
+            ref: V,
+            edges: [4]struct { usize, bool },
+        }{
+            .{ .origin = .{ 0, 0, 0 }, .normal = .{ 0, 0, -1 }, .ref = .{ 1, 0, 0 }, .edges = .{ .{ 3, false }, .{ 2, false }, .{ 1, false }, .{ 0, false } } },
+            .{ .origin = .{ 0, 0, 2 }, .normal = .{ 0, 0, 1 }, .ref = .{ 1, 0, 0 }, .edges = .{ .{ 4, true }, .{ 5, true }, .{ 6, true }, .{ 7, true } } },
+            .{ .origin = .{ 0, 0, 0 }, .normal = .{ 0, -1, 0 }, .ref = .{ 1, 0, 0 }, .edges = .{ .{ 0, true }, .{ 9, true }, .{ 4, false }, .{ 8, false } } },
+            .{ .origin = .{ 2, 2, 0 }, .normal = .{ 0, 1, 0 }, .ref = .{ -1, 0, 0 }, .edges = .{ .{ 2, true }, .{ 11, true }, .{ 6, false }, .{ 10, false } } },
+            .{ .origin = .{ 0, 2, 0 }, .normal = .{ -1, 0, 0 }, .ref = .{ 0, -1, 0 }, .edges = .{ .{ 3, true }, .{ 8, true }, .{ 7, false }, .{ 11, false } } },
+            .{ .origin = .{ 2, 0, 0 }, .normal = .{ 1, 0, 0 }, .ref = .{ 0, 1, 0 }, .edges = .{ .{ 1, true }, .{ 10, true }, .{ 5, false }, .{ 9, false } } },
+        };
+        var face_ids: [6]u32 = undefined;
+        for (face_defs, 0..) |fd, fi| {
+            var oe: [4]u32 = undefined;
+            for (fd.edges, 0..) |e, ei| {
+                oe[ei] = try am.add("IFCORIENTEDEDGE(*,*,#{d},{s})", .{ ec[e[0]], if (e[1]) ".T." else ".F." });
+            }
+            const loop = try am.add("IFCEDGELOOP((#{d},#{d},#{d},#{d}))", .{ oe[0], oe[1], oe[2], oe[3] });
+            const bound = try am.add("IFCFACEOUTERBOUND(#{d},.T.)", .{loop});
+            const place = try am.placement(fd.origin, fd.normal, fd.ref);
+            const plane = try am.add("IFCPLANE(#{d})", .{place});
+            face_ids[fi] = try am.add("IFCADVANCEDFACE((#{d}),#{d},.T.)", .{ bound, plane });
+        }
+        const shell = try am.add("IFCCLOSEDSHELL((#{d},#{d},#{d},#{d},#{d},#{d}))", .{
+            face_ids[0], face_ids[1], face_ids[2], face_ids[3], face_ids[4], face_ids[5],
+        });
+        const brep = try am.add("IFCADVANCEDBREP(#{d})", .{shell});
+        // Verify the planar IfcAdvancedBrep cube itself is valid first.
+        const single_host = try am.wall(try am.boolean(.subtract, brep, try am.halfSpace(.{ 0, 0, 10 }, .{ 0, 0, 1 })), &.{});
+        const ok = try prepareWithCurveQualityMode(&am, single_host, quality, .strict);
+        try testing.expectApproxEqAbs(@as(f64, 8.0), ok.volume, 1e-4);
+
+        // Now repeat unions to exhaust work/memory budget: must take exactly 1 attempt.
+        var brep_solid = brep;
+        for (0..16) |_| brep_solid = try am.boolean(.join, brep_solid, brep_solid);
+        const fail_host = try am.wall(brep_solid, &.{});
+        const fail_res = try prepareWithCurveQualityMode(&am, fail_host, quality, .best_effort);
+        try testing.expectEqual(geom.diagnostic.Outcome.failed, fail_res.outcome);
+        try testing.expectEqual(@as(?Detail, .resource_limit), fail_res.detail);
+        try testing.expectEqual(@as(usize, 1), poly.test_last_evaluate_attempts);
+    }
+}
+
+test "shared composite-curve DAG quality classification stays O(V)" {
+    const poly = @import("poly_csg.zig");
+    var m = try Model.init(testing.allocator);
+    defer m.text.deinit();
+    try m.declare(1e-5);
+    const p0 = try m.add("IFCCARTESIANPOINT((0.,0.))", .{});
+    const p1 = try m.add("IFCCARTESIANPOINT((1.,0.))", .{});
+    var cur = try m.polyline(&.{ p0, p1 });
+    // 6 levels x 8-way sharing -> 299,593 tree visits without memoization, O(V) with memoization.
+    for (0..6) |_| {
+        var segs: [8]u32 = undefined;
+        for (&segs) |*s| s.* = try m.add("IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#{d})", .{cur});
+        cur = try m.add("IFCCOMPOSITECURVE((#{d},#{d},#{d},#{d},#{d},#{d},#{d},#{d}),.F.)", .{
+            segs[0], segs[1], segs[2], segs[3], segs[4], segs[5], segs[6], segs[7],
+        });
+    }
+    const profile = try m.add("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#{d})", .{cur});
+    const extrude = try m.add("IFCEXTRUDEDAREASOLID(#{d},#3,#1,2.)", .{profile});
+    const cut = try m.boolean(.subtract, extrude, try m.halfSpace(.{ 0, 0, 1 }, .{ 0, 0, 1 }));
+    const host = try m.wall(cut, &.{});
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 4096,
+    };
+    _ = try prepareWithCurveQualityMode(&m, host, quality, .best_effort);
+    try testing.expect(poly.test_last_quality_visits > 0);
+    try testing.expect(poly.test_last_quality_visits <= 100);
+    try testing.expectEqual(@as(usize, 1), poly.test_last_evaluate_attempts);
+}
+
+test "intersection resource_limit blames the boolean node regardless of operand order" {
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 4096,
+    };
+    for ([_]bool{ false, true }) |swap| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const sphere = try m.add("IFCSPHERE(#3,54.)", .{});
+        const box = try m.box(.{ -60, -60, -60 }, .{ 60, 60, 0 });
+        const inter = try m.boolean(.intersect, if (swap) box else sphere, if (swap) sphere else box);
+        const host = try m.wall(inter, &.{});
+        const res = try prepareWithCurveQualityOpts(&m, host, quality, .best_effort, true);
+        try testing.expectEqual(geom.diagnostic.Outcome.partial, res.outcome);
+        try testing.expectEqual(@as(?geom.diagnostic.Reason, .resource_limit), res.reason);
+        try testing.expectEqual(@as(?Detail, .resource_limit), res.detail);
+        try testing.expectEqual(@as(u64, inter), res.sub_id);
+        const expected = (2.0 / 3.0) * std.math.pi * 54.0 * 54.0 * 54.0;
+        try testing.expectApproxEqRel(expected, res.volume, 2e-2);
+    }
 }
