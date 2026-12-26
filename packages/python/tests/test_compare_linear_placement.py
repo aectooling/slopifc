@@ -53,10 +53,10 @@ def independent(before, after, changed=0, unresolved=0, **options):
         return check(report, changed, unresolved)
 
 
-def revisions(left, right, changed=0, unresolved=0, indexed=False):
+def revisions(left, right, changed=0, unresolved=0, indexed=False, **options):
     with (
-        slopifc.compare(left, right) as normal,
-        slopifc.compare(left, right, fast_path_off=True) as full,
+        slopifc.compare(left, right, **options) as normal,
+        slopifc.compare(left, right, fast_path_off=True, **options) as full,
     ):
         if indexed:
             assert normal.fast_path
@@ -156,6 +156,62 @@ def test_valid_rescaling_mixed_chain_and_omitted_reference():
     omitted = extra("""#10=IFCDIRECTION((1.,0.,0.));
 #11=IFCDIRECTION((0.,1.,0.));""", LAMP.replace("(#6,$,$)", "(#6,#10,$)"))
     independent(omitted, omitted.replace("(#6,#10,$)", "(#6,#10,#11)"))
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize(("axis", "ref", "scaled", "projected"), [
+    ("1.,1.,1.", "300000000001.,299999999999.,300000000000.",
+     "0.300000000001,0.299999999999,0.3", "1.,-1.,0."),
+    ("1.,2.,-3.", "200000000002.,399999999999.,-600000000000.",
+     "0.200000000002,0.399999999999,-0.6", "2.,-1.,0."),
+])
+def test_nearly_parallel_parent_preserves_projected_direction(local, axis, ref, scaled, projected):
+    # The reference is a large multiple of Axis plus the perpendicular
+    # projection. The 100 m local child makes small angular errors observable.
+    source = extra(f"""#10=IFCDIRECTION(({axis}));
+#11=IFCDIRECTION(({ref}));
+#12=IFCLOCALPLACEMENT(#8,#5);
+#13=IFCCARTESIANPOINT((10.,0.,0.));
+#14=IFCAXIS2PLACEMENT3D(#13,#10,#11);""",
+                   LAMP.replace("(#2,$,$)", "(#3,$,$)").replace("(#6,$,$)", "(#6,#10,#11)")
+                   .replace("$,#8,$", "$,#12,$"))
+    if local:
+        source = source.replace("IFCLINEARPLACEMENT($,#7,$)", "IFCLOCALPLACEMENT($,#14)")
+    mm = {"geometry_tolerance_metres": 0.001}
+    with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as base:
+        revisions(base, base, indexed=True, **mm)
+        # Perturb just the final component by 0.0002, keeping the pair
+        # nearly parallel. The real rotation moves the child several mm.
+        for ratios, changed in [(scaled, 0), (projected, 0), (ref + "0002", 1)]:
+            independent(source, source.replace(ref, ratios), changed=changed, **mm)
+            model.commit([(11, 0, [float(v) for v in ratios.split(",")])])
+            with model.acquire_view() as edited:
+                revisions(base, edited, changed=changed, **mm)
+        move = (13, 0, [20., 0., 0.]) if local else (6, 0, TypedValue("IfcLengthMeasure", 20.))
+        model.commit([(11, 0, [float(v) for v in scaled.split(",")]), move])
+        with model.acquire_view() as moved:
+            revisions(base, moved, changed=1, **mm)
+        independent(source, source.replace("(10.", "(20."), changed=1, **mm)
+
+
+@pytest.mark.parametrize("exponent", [-308, 308])
+def test_nearly_parallel_ratios_at_extreme_scales(exponent):
+    source = extra("""#10=IFCDIRECTION((1.,1.,1.));
+#11=IFCDIRECTION((1.,-1.,0.));""", LAMP.replace("(#6,$,$)", "(#6,#10,#11)"))
+    scaled = source.replace("1.,1.,1.", ",".join([f"1.E{exponent}"] * 3)).replace(
+        "1.,-1.,0.", f"0.300000000001E{exponent},0.299999999999E{exponent},0.3E{exponent}")
+    independent(source, scaled)
+
+
+def test_nearly_parallel_cutoff_uses_the_decimal_ratios():
+    source = extra("""#10=IFCDIRECTION((1.,1.,0.));
+#11=IFCDIRECTION((1.00000000000099999,0.99999999999900001,0.));""",
+                   LAMP.replace("(#6,$,$)", "(#6,#10,#11)"))
+    # These two reference directions round to the same binary64 values.
+    valid = source.replace("1.00000000000099999,0.99999999999900001", "1.00000000000100001,0.99999999999899999")
+    row, = independent(source, source, unresolved=1)
+    assert row["kind"] == "unsupported"
+    independent(valid, valid)
 
 
 def test_local_chain_overflow_in_census_and_full_comparison():

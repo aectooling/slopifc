@@ -3,12 +3,10 @@
 const std = @import("std");
 const pin = @import("../pin.zig");
 const lazy = @import("../../parser/lazy_value.zig");
-const vec = @import("../../geom/vec.zig");
 const polyline = @import("../../geom/polyline_station.zig");
 const placement = @import("placement.zig");
 const Placements = placement.Placements;
 const Transform = placement.Transform;
-const V3 = vec.Vec3;
 
 fn checkRow(p: *Placements, row: pin.Row, arity: u32) !void {
     // Bound a single non-interruptible attribute scan, including trivia.
@@ -79,13 +77,13 @@ fn stationFrame(p: *Placements, expr: pin.Row) !Transform {
     return .{ .origin = f.origin, .axes = .{ f.x, f.y, f.z } };
 }
 
-fn direction(p: *Placements, row: pin.Row, index: u32) !?V3 {
+fn direction(p: *Placements, row: pin.Row, index: u32) !?placement.Coordinates {
     const value = try attribute(p, row, index);
     if (value.kind == .omitted) return null;
     if (value.kind != .ref) return error.Unsupported;
     const ratios = try coordinates(p, value.ref, "IFCDIRECTION");
     if (ratios.dimension != 3) return error.Unsupported;
-    return ratios.values;
+    return ratios;
 }
 
 fn orientation(p: *Placements, row: pin.Row, linear: bool) !Transform {
@@ -93,7 +91,7 @@ fn orientation(p: *Placements, row: pin.Row, linear: bool) !Transform {
     const ref = try direction(p, row, 2);
     if (axis == null and ref == null) return .{};
     if (!linear and (axis == null or ref == null)) return error.Unsupported;
-    return placement.axisTransform(.{ 0, 0, 0 }, axis orelse V3{ 0, 0, 1 }, ref) orelse error.Unsupported;
+    return placement.placementFrame(.{ 0, 0, 0 }, axis, ref) orelse error.Unsupported;
 }
 
 pub fn evaluate(p: *Placements, row: pin.Row) !Transform {

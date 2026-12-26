@@ -153,24 +153,24 @@ pub const Placements = struct {
         const dim: usize = if (three) 3 else 2;
         var attrs = self.borrow.attributes(row);
         const point = lazy.scan(attrs.next() orelse return null) orelse return null;
-        const origin = self.localVector(point, self.table.ids.cartesian_point, dim) orelse return null;
+        const origin = (self.localVector(point, self.table.ids.cartesian_point, dim) orelse return null).values;
         const first = lazy.scan(attrs.next() orelse return null) orelse return null;
         const ref = if (three) lazy.scan(attrs.next() orelse return null) orelse return null else first;
         if (attrs.next() != null or (first.kind == .omitted) != (ref.kind == .omitted)) return null;
         if (ref.kind == .omitted) return .{ .origin = origin };
         const x = self.localVector(ref, self.table.ids.direction, dim) orelse return null;
-        const z = if (three) self.localVector(first, self.table.ids.direction, dim) orelse return null else [3]f64{ 0, 0, 1 };
-        return axisTransform(origin, z, x);
+        const z = if (three) self.localVector(first, self.table.ids.direction, dim) orelse return null else null;
+        return placementFrame(origin, z, x);
     }
 
-    fn localVector(self: *Placements, value: lazy.Value, expected: ?u16, dim: usize) ?[3]f64 {
+    fn localVector(self: *Placements, value: lazy.Value, expected: ?u16, dim: usize) ?Coordinates {
         if (value.kind != .ref) return null;
         const row = self.resolver.row(self.borrow, value.ref) orelse return null;
         if (!self.table.is(row.type_id, expected)) return null;
         var attrs = self.borrow.attributes(row);
         const vector = coordinateList(attrs.next() orelse return null) orelse return null;
         if (vector.dimension != dim or attrs.next() != null) return null;
-        return vector.values;
+        return vector;
     }
 };
 
@@ -178,7 +178,24 @@ pub fn coordinatesFromRaw(raw: []const u8) ?[3]f64 {
     return (coordinateList(raw) orelse return null).values;
 }
 
-pub const Coordinates = struct { values: [3]f64, dimension: usize };
+pub const Coordinates = struct {
+    values: vec.Vec3,
+    dimension: usize = 3,
+    // Borrowed from the pin only for the duration of frame construction.
+    inner: ?[]const u8 = null,
+
+    fn wide(self: Coordinates) ?[3]f128 {
+        var out: [3]f128 = .{ self.values[0], self.values[1], self.values[2] };
+        if (self.inner) |inner| {
+            var elements = lazy.ElementIterator.init(inner);
+            for (out[0..self.dimension]) |*v| {
+                const value = lazy.scan(elements.next() orelse return null) orelse return null;
+                v.* = std.fmt.parseFloat(f128, value.text) catch return null;
+            }
+        }
+        return out;
+    }
+};
 
 pub fn coordinateList(raw: []const u8) ?Coordinates {
     const list = lazy.scan(raw) orelse return null;
@@ -196,27 +213,64 @@ pub fn coordinateList(raw: []const u8) ?Coordinates {
         };
     }
     if (i < 2) return null;
-    return .{ .values = out, .dimension = i };
+    return .{ .values = out, .dimension = i, .inner = list.inner };
 }
 
-/// Direction ratios have arbitrary magnitude. Scale before squaring, as in
-/// geometry's strictPlacementDirection, even for subnormal input.
-fn unit(v: vec.Vec3) ?vec.Vec3 {
+/// Numeric callers (merge and authoring) have no STEP text to revisit.
+pub fn axisTransform(origin: vec.Vec3, axis: vec.Vec3, direction: ?vec.Vec3) ?Transform {
+    return placementFrame(origin, .{ .values = axis }, if (direction) |d| .{ .values = d } else null);
+}
+
+pub fn placementFrame(origin: vec.Vec3, axis: ?Coordinates, direction: ?Coordinates) ?Transform {
+    const a = axis orelse Coordinates{ .values = .{ 0, 0, 1 } };
+    const b = direction orelse Coordinates{ .values = .{ 1, 0, 0 } };
+    // Cross the original ratios before rounding either to unit length. Keep
+    // squared products in range and use f64 only for well-conditioned angles.
+    if (ordinaryScale(a.values) and ordinaryScale(b.values)) {
+        const cross = vec.cross(a.values, b.values);
+        const scale = vec.dot(a.values, a.values) * vec.dot(b.values, b.values);
+        if (vec.dot(cross, cross) > 1e-8 * scale) return frame(origin, a.values, cross);
+    }
+    return preciseFrame(origin, a, b, direction == null);
+}
+
+fn ordinaryScale(v: vec.Vec3) bool {
+    const m = @max(@abs(v[0]), @abs(v[1]), @abs(v[2]));
+    return m >= 0x1p-200 and m <= 0x1p200;
+}
+
+fn normSquared(v: [3]f128) f128 {
+    return v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+}
+
+// Cancellation can lose twelve decimal places even for a valid pair.
+// Widening already-rounded f64 ratios cannot recover those digits. The
+// products and their squares fit in f128 for every finite STEP f64 input.
+noinline fn preciseFrame(origin: vec.Vec3, axis: Coordinates, ref: Coordinates, omitted: bool) ?Transform {
+    const a = axis.wide() orelse return null;
+    const b = ref.wide() orelse return null;
+    var cross: [3]f128 = .{
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    };
+    // |a x b| / (|a| |b|) is the sine of the angle. Only an omitted
+    // linear reference permits a fallback to local Y.
+    if (normSquared(cross) <= 1e-24 * normSquared(a) * normSquared(b)) {
+        if (!omitted) return null;
+        cross = .{ -a[2], 0, a[0] };
+    }
+    return frame(origin, a, cross);
+}
+
+fn unit(v: anytype) ?vec.Vec3 {
     const m = @max(@abs(v[0]), @abs(v[1]), @abs(v[2]));
     if (!(m > 0) or !std.math.isFinite(m)) return null;
-    return vec.normalize(.{ v[0] / m, v[1] / m, v[2] / m });
+    return vec.normalize(.{ @floatCast(v[0] / m), @floatCast(v[1] / m), @floatCast(v[2] / m) });
 }
 
-pub fn axisTransform(origin: vec.Vec3, axis: vec.Vec3, direction: ?vec.Vec3) ?Transform {
+fn frame(origin: vec.Vec3, axis: anytype, cross: @TypeOf(axis)) ?Transform {
     const z = unit(axis) orelse return null;
-    const x = if (direction) |d| unit(d) orelse return null else vec.Vec3{ 1, 0, 0 };
-    var cross = vec.cross(z, x);
-    // For unit inputs this is the sine of the angle. Don't amplify rounding
-    // noise into a basis. Only an omitted linear reference permits local Y.
-    if (vec.length(cross) <= 1e-12) {
-        if (direction != null) return null;
-        cross = vec.cross(z, .{ 0, 1, 0 });
-    }
     const y = unit(cross) orelse return null;
     const result: Transform = .{ .origin = origin, .axes = .{ vec.cross(y, z), y, z } };
     return if (result.rigidBasis()) result else null;
