@@ -61,9 +61,9 @@ pub fn fromFloat(value: f64) ?Decimal {
 /// Write this ratio as n / d with a decimal n and the smallest integer d.
 /// Return the factor shared with the offset's divisor separately, since
 /// that factor need not divide the offset numerator.
-pub fn reduce(self: Decimal, divisor: Decimal) ?struct { numerator: Decimal, shared: Decimal } {
+pub fn reduce(self: Decimal, divisor: Decimal) ?struct { numerator: Decimal, denominator: Decimal, shared: Decimal } {
     if (divisor.coefficient <= 0) return null;
-    if (self.coefficient == 0) return .{ .numerator = .{}, .shared = divisor };
+    if (self.coefficient == 0) return .{ .numerator = .{}, .denominator = one, .shared = divisor };
     const common: i128 = @intCast(std.math.gcd(@abs(self.coefficient), @abs(divisor.coefficient)));
     var n: Decimal = .{
         .coefficient = @divExact(self.coefficient, common),
@@ -79,6 +79,7 @@ pub fn reduce(self: Decimal, divisor: Decimal) ?struct { numerator: Decimal, sha
     }
     return .{
         .numerator = n,
+        .denominator = .{ .coefficient = d },
         .shared = .{ .coefficient = @divExact(divisor.coefficient, d), .exponent = divisor.exponent },
     };
 }
@@ -87,7 +88,7 @@ pub fn reduce(self: Decimal, divisor: Decimal) ?struct { numerator: Decimal, sha
 /// without rounding. Otherwise the contribution stays in SI.
 pub fn divideExact(self: Decimal, divisor: Decimal) ?Decimal {
     const reduced = self.reduce(divisor) orelse return null;
-    return if (std.meta.eql(reduced.shared, divisor)) reduced.numerator else null;
+    return if (reduced.denominator.coefficient == 1) reduced.numerator else null;
 }
 
 // Shortest binary64 decimals have at most 17 significant digits. Work

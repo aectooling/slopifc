@@ -412,15 +412,19 @@ def test_rankine_composes_identically_after_offset_cancellation(explicit):
     _assert_both_orders(celsius, _conversion("0.9", "-273.15", double), explicit)
 
 
-def _scaled_shift(factors, offset, origin=None):
-    number = 20 + 3 * len(factors)
+def _kelvin_chain(*steps):
+    number = 20 + 3 * len(steps)
     base = _si("KELVIN", number)
-    if origin is not None:
-        base = _conversion("1.", origin, _si("KELVIN", number + 3), number)
-    for factor in factors:
+    for factor, offset in steps:
         number -= 3
-        base = _conversion(factor, offset if number == 20 else None, base, number)
+        base = _conversion(factor, offset, base, number)
     return base
+
+
+def _scaled_shift(factors, offset, origin=None):
+    steps = [("1.", origin)] if origin is not None else []
+    steps.extend((factor, None) for factor in factors[:-1])
+    return _kelvin_chain(*steps, (factors[-1], offset))
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
@@ -463,13 +467,7 @@ def test_opposite_translations_use_one_effective_scale(explicit):
     factor, third = "0.5555555555555556", "0.3333333333333333"
 
     def unit(origin, *shifts):
-        number = 20 + 3 * len(shifts)
-        base = _conversion(factor, origin, _si("KELVIN", number + 6), number + 3)
-        result = _conversion(third, None, base, number)
-        for multiplier, offset in shifts:
-            number -= 3
-            result = _conversion(multiplier, offset, result, number)
-        return result
+        return _kelvin_chain((factor, origin), (third, None), *shifts)
 
     # The declared product of a rounded third and three is just below
     # one. Switching to the recovered ratio mid-pair can erase a whole degree.
@@ -500,6 +498,88 @@ def test_cancelled_translations_leave_factors_for_later_shifts(explicit):
         cancelled = _conversion(multiplier, opposite, shifted, 23)
         _assert_both_orders(direct, _conversion("3.", "3.", cancelled), explicit)
         _assert_both_orders(direct, _conversion("3.", "3.000000000000001", cancelled), explicit, "different")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_split_shifts_leave_the_same_scale_for_later_conversions(explicit):
+    factor, third = "0.5555555555555556", "0.3333333333333333"
+    for origin, changed in [("-450.", "-451."), ("-459.67", "-460.67")]:
+        for outer in [("3.", "1."), ("3.", "1.E16")]:
+            direct = _kelvin_chain((factor, origin), (third, None), outer)
+            for shifts in permutations(("-3.", "1.", "2.")):
+                split = [(third, shifts[0]), ("1.", shifts[1]), ("1.", shifts[2])]
+                _assert_both_orders(direct, _kelvin_chain((factor, origin), *split, outer), explicit)
+                _assert_both_orders(direct, _kelvin_chain((factor, changed), *split, outer), explicit, "different")
+
+    # Splitting 6 into 5 + 1 still cancels -3 across a change of scale.
+    start = ("1.1111111111111112", "-3.")
+    direct = _kelvin_chain(start, ("0.5", "6."), ("2.", "1.25E16"))
+    split = [start, ("0.5", "5."), ("1.", "1.")]
+    _assert_both_orders(direct, _kelvin_chain(*split, ("2.", "1.25E16")), explicit)
+    _assert_both_orders(direct, _kelvin_chain(*split, ("2.", "12500000000000001.")), explicit, "different")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_cancellation_across_nonterminating_inverses(explicit):
+    third = ("0.3333333333333333", None)
+    for origin in [[], [("0.5555555555555556", "-459.67")]]:
+        for factor, first, last in [("3.", "-6.", "2."), ("3.", "-3.E16", "1.E16"), ("7.", "-7.E16", "1.E16")]:
+            # Both terms share the same scale s. Their sum is zero for
+            # any interpretation of s, even when 1 / factor repeats.
+            plain = [*origin, third, ("3.", None), (factor, None)]
+            cancelled = _kelvin_chain(*origin, third, ("3.", first), (factor, last))
+            _assert_both_orders(cancelled, _kelvin_chain(*plain), explicit)
+            _assert_both_orders(cancelled, _kelvin_chain(*plain, ("1.", "1.")), explicit, "different")
+            if last == "1.E16":
+                # The nearest integer on either side must survive even
+                # though all three offsets round to the same binary64.
+                for near, residual in [("9999999999999999.", "-1."), ("10000000000000001.", "1.")]:
+                    shifted = _kelvin_chain(*origin, third, ("3.", first), (factor, near))
+                    _assert_both_orders(shifted, _kelvin_chain(*plain, ("1.", residual)), explicit)
+                    _assert_both_orders(shifted, cancelled, explicit, "different")
+
+        # Here the residual is exact only in the earlier unit. In
+        # particular, 10^16 - 3 * 3333333333333333 is one, not zero.
+        for factor, outer, residual in [("3.", "3333333333333333.", "-1."), ("7.", "1428571428571428.", "-4.")]:
+            shifted = _kelvin_chain(*origin, third, ("3.", "-1.E16"), (factor, outer))
+            folded = _kelvin_chain(*origin, third, ("3.", residual), (factor, None))
+            zero = _kelvin_chain(*origin, third, ("3.", None), (factor, None))
+            _assert_both_orders(shifted, folded, explicit)
+            _assert_both_orders(shifted, zero, explicit, "different")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_nested_weighted_cancellation_at_depth_limit(explicit):
+    origin = ("0.5555555555555556", "-450.")
+    third = "0.3333333333333333"
+    # -21 + 3 * (-14 + 7 * (1 + 1) + 7 * 1) = 0. The inner
+    # cancellation and the inserted identity must leave all factors intact.
+    direct = _kelvin_chain(origin, (third, None), ("3.", None), ("7.", None), ("3.", "1."))
+    steps = [origin, (third, "-21."), ("3.", "-14."), ("7.", "1."), ("0.5", None), ("2.", "1.")]
+    _assert_both_orders(direct, _kelvin_chain(*steps, ("1.", "1."), ("3.", "1.")), explicit)
+    residual = _kelvin_chain(*steps, ("1.", "1.0000000000000001"), ("3.", "1."))
+    _assert_both_orders(direct, residual, explicit, "different")
+
+    # No pair cancels on its own in -3 + 3 * (-6 + 7 * 1).
+    start = [origin, (third, None)]
+    plain = _kelvin_chain(*start, ("3.", None), ("3.", None), ("7.", None))
+    combined = _kelvin_chain(*start, ("3.", "-3."), ("3.", "-6."), ("7.", "1."))
+    _assert_both_orders(plain, combined, explicit)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_cancellation_preserves_intermediate_scale_and_validation(explicit):
+    # The shifted third still restores 3/3 before the Fahrenheit conversion
+    # if both offsets are split into several declarations.
+    fahrenheit = ("0.5555555555555556", "-459.67")
+    split = [("0.3333333333333333", "-2."), ("1.", "-1."), ("3.", "0.75"), ("1.", "0.25")]
+    _assert_both_orders(_kelvin_chain(fahrenheit), _kelvin_chain(*split, fahrenheit), explicit)
+
+    # Neither a lost shift nor a lost origin is repaired by its opposite.
+    origin = ("1.", "-273.15")
+    for shift in ("1.E-20", "1.E20"):
+        invalid = _kelvin_chain(origin, ("1.", shift), ("1.", "-" + shift))
+        _assert_both_orders(_kelvin_chain(origin), invalid, explicit, "unresolved")
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
