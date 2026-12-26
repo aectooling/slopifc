@@ -103,10 +103,12 @@ pub fn resolve(absolute: []const u8) !Destination {
     if (builtin.is_test) if (test_resolve) |hook| hook(absolute);
     var redirected: ?[]u8 = null;
     defer if (redirected) |name| a.free(name);
-    var link: [std.fs.max_path_bytes]u8 = undefined;
     for (0..40) |_| {
         const name = redirected orelse absolute;
-        const resolved: ?[]u8 = (if (os == .windows) windowsResolveExisting(name) else posixResolveExisting(name)) catch |err| switch (err) {
+        const resolved: ?[]u8 = if (os == .windows) windowsResolveExisting(name) catch |err| switch (err) {
+            error.MissingLeaf => return resolveParent(name),
+            else => return err,
+        } else posixResolveExisting(name) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
         };
@@ -116,25 +118,29 @@ pub fn resolve(absolute: []const u8) !Destination {
         }
 
         // An existing final link can point to a leaf that has yet to be created.
-        const len = Dir.cwd().readLink(io, name, &link) catch |err| switch (err) {
-            error.FileNotFound, error.NotLink => return resolveParent(name),
-            else => return err,
-        };
-        const next = if (path.isAbsolute(link[0..len]))
-            try a.dupe(u8, link[0..len])
-        else
-            try path.join(a, &.{ path.dirname(name) orelse return error.InvalidDestinationPath, link[0..len] });
+        const next = (if (os == .windows) try windowsLinkTarget(name) else try posixLinkTarget(name)) orelse
+            return resolveParent(name);
         if (redirected) |previous| a.free(previous);
         redirected = next;
     }
     return error.SymLinkLoop;
 }
 
+fn posixLinkTarget(name: []const u8) !?[]u8 {
+    var link: [std.fs.max_path_bytes]u8 = undefined;
+    const len = Dir.cwd().readLink(io, name, &link) catch |err| switch (err) {
+        error.FileNotFound, error.NotLink => return null,
+        else => return err,
+    };
+    if (path.isAbsolute(link[0..len])) return try a.dupe(u8, link[0..len]);
+    return try path.join(a, &.{ path.dirname(name) orelse return error.InvalidDestinationPath, link[0..len] });
+}
+
 fn resolveParent(absolute: []const u8) !Destination {
     const parent_name = path.dirname(absolute) orelse return error.InvalidDestinationPath;
     const leaf = try a.dupeSentinel(u8, path.basename(absolute), 0);
     errdefer a.free(leaf);
-    const parent = if (os == .windows) Dir{ .handle = try windowsOpen(parent_name, true) } else try Dir.cwd().openDir(io, parent_name, .{});
+    const parent = if (os == .windows) Dir{ .handle = try windowsOpen(parent_name, .directory) } else try Dir.cwd().openDir(io, parent_name, .{});
     errdefer parent.close(io);
 
     var weak_path: []u8 = &.{};
@@ -430,13 +436,15 @@ fn windowsCapture(input: []const u8) ![]u8 {
     return std.mem.concat(a, u8, &.{ "\\\\?\\", normal });
 }
 
-fn windowsOpen(name: []const u8, directory: bool) !w.HANDLE {
+fn windowsOpen(name: []const u8, kind: enum { directory, file, reparse_point }) !w.HANDLE {
     const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, name);
     defer a.free(wide);
-    const traverse: u32 = if (directory) 0x20 else 0;
-    const handle = CreateFileW(wide.ptr, 0x80 | 0x100000 | traverse, share_all, null, 3, 0x02000000, null);
+    const traverse: u32 = if (kind == .directory) 0x20 else 0;
+    const open_reparse_point: u32 = if (kind == .reparse_point) 0x00200000 else 0;
+    const handle = CreateFileW(wide.ptr, 0x80 | 0x100000 | traverse, share_all, null, 3, 0x02000000 | open_reparse_point, null);
     if (handle == win_invalid_handle) return switch (w.GetLastError()) {
         .FILE_NOT_FOUND, .PATH_NOT_FOUND => error.FileNotFound,
+        .DIRECTORY => error.NotDir,
         .ACCESS_DENIED => error.AccessDenied,
         .SHARING_VIOLATION => error.DestinationInUse,
         else => error.DestinationIdentityUnavailable,
@@ -465,7 +473,7 @@ const FindData = extern struct {
 /// Windows refuses to replace an open file. Null for a link, or if the folder
 /// cannot be listed.
 fn windowsListed(input: []const u8) !?[]u8 {
-    const folder = try windowsOpen(path.dirname(input) orelse return null, true);
+    const folder = try windowsOpen(path.dirname(input) orelse return null, .directory);
     defer w.CloseHandle(folder);
     const final = try windowsFinal(folder, 0) orelse return null;
     defer a.free(final);
@@ -477,7 +485,7 @@ fn windowsListed(input: []const u8) !?[]u8 {
     defer a.free(wide);
     var found: FindData = undefined;
     const search = FindFirstFileW(wide.ptr, &found);
-    if (search == win_invalid_handle) return if (w.GetLastError() == .FILE_NOT_FOUND) error.FileNotFound else null;
+    if (search == win_invalid_handle) return if (w.GetLastError() == .FILE_NOT_FOUND) error.MissingLeaf else null;
     _ = FindClose(search);
     // Links and junctions have the name-surrogate bit; cloud files do not.
     if (found.attributes & 0x400 != 0 and found.reparse_tag & 0x20000000 != 0) return null;
@@ -486,14 +494,74 @@ fn windowsListed(input: []const u8) !?[]u8 {
     return try path.join(a, &.{ parent, leaf });
 }
 
-fn windowsResolveExisting(input: []const u8) ![]u8 {
+fn windowsResolveExisting(input: []const u8) !?[]u8 {
     if (try windowsListed(input)) |name| return name;
-    const handle = try windowsOpen(input, false);
+    // Unlike a missing directory entry, a failed open can mean a dangling link.
+    const handle = windowsOpen(input, .file) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
     defer w.CloseHandle(handle);
     // A normalized handle name expands an 8.3 alias and follows reparse points.
     const wide = try windowsFinal(handle, 0) orelse return error.DestinationIdentityUnavailable;
     defer a.free(wide);
-    return std.unicode.utf16LeToUtf8Alloc(a, wide);
+    return try std.unicode.utf16LeToUtf8Alloc(a, wide);
+}
+
+// Dir.readLink converts the already-prefixed name again, using over 1 MiB
+// of caller stack in debug builds. Read the bounded reparse record directly.
+fn windowsLinkTarget(name: []const u8) !?[]u8 {
+    const handle = windowsOpen(name, .reparse_point) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer w.CloseHandle(handle);
+    var buffer: [w.MAXIMUM_REPARSE_DATA_BUFFER_SIZE]u8 align(4) = undefined;
+    var status: w.IO_STATUS_BLOCK = undefined;
+    if (w.ntdll.NtFsControlFile(handle, null, null, null, &status, .GET_REPARSE_POINT, null, 0, &buffer, buffer.len) != .SUCCESS)
+        return error.DestinationIdentityUnavailable;
+
+    const header: *const w.REPARSE_DATA_BUFFER = @ptrCast(&buffer);
+    const start = @offsetOf(w.REPARSE_DATA_BUFFER, "DataBuffer");
+    if (status.Information > buffer.len or status.Information < start or start + @as(usize, header.ReparseDataLength) > status.Information)
+        return error.DestinationIdentityUnavailable;
+    const data = buffer[start..][0..header.ReparseDataLength];
+    const tag: u32 = @bitCast(header.ReparseTag);
+    const symlink = tag == @as(u32, @bitCast(w.IO_REPARSE_TAG.SYMLINK));
+    if (!symlink and tag != @as(u32, @bitCast(w.IO_REPARSE_TAG.MOUNT_POINT))) return error.DestinationIdentityUnavailable;
+    // Both records start with the same byte offsets and lengths. Only
+    // symbolic links have a Flags field before the path buffer.
+    const base: usize = if (symlink) @offsetOf(w.SYMBOLIC_LINK_REPARSE_BUFFER, "PathBuffer") else @offsetOf(w.MOUNT_POINT_REPARSE_BUFFER, "PathBuffer");
+    if (data.len < base) return error.DestinationIdentityUnavailable;
+    const link: *const w.SYMBOLIC_LINK_REPARSE_BUFFER = @ptrCast(data.ptr);
+    const offset = base + link.SubstituteNameOffset;
+    const len = link.SubstituteNameLength;
+    if (offset % 2 != 0 or len % 2 != 0 or len == 0 or offset + len > data.len) return error.DestinationIdentityUnavailable;
+    const target: []u16 = @alignCast(std.mem.bytesAsSlice(u16, data[offset..][0..len]));
+    if (!symlink or link.Flags & w.SYMLINK_FLAG_RELATIVE == 0) {
+        // Preserve the extended drive or UNC path, changing \??\ to \\?\.
+        if (!w.hasCommonNtPrefix(u16, target)) return error.DestinationIdentityUnavailable;
+        target[1] = '\\';
+        const absolute = try std.unicode.utf16LeToUtf8Alloc(a, target);
+        errdefer a.free(absolute);
+        try validateInput(absolute[4..]);
+        return absolute;
+    }
+    // Resolve ".." against the link's actual directory, even when reached
+    // through a junction. Strip the extended prefix for drive/share semantics.
+    const final = try windowsFinal(handle, 0) orelse return error.DestinationIdentityUnavailable;
+    defer a.free(final);
+    if (!std.mem.startsWith(u16, final, std.unicode.utf8ToUtf16LeStringLiteral("\\\\?\\"))) return error.DestinationIdentityUnavailable;
+    final[1] = '?';
+    const dos = try w.ntToWin32Namespace(final, final);
+    const actual = try std.unicode.utf16LeToUtf8Alloc(a, dos);
+    defer a.free(actual);
+    const relative = try std.unicode.utf16LeToUtf8Alloc(a, target);
+    defer a.free(relative);
+    const parent = path.dirname(actual) orelse return error.InvalidDestinationPath;
+    const resolved = try path.resolve(a, &.{ parent, relative });
+    defer a.free(resolved);
+    return try capture(resolved);
 }
 
 fn windowsKey(name: []const u8, sensitive: bool) ![]u8 {
@@ -526,7 +594,7 @@ fn windowsParentIdentity(parent: w.HANDLE, canonical: []const u8) !?Identity {
             } else 4;
             const root_end = std.mem.indexOfScalarPos(u8, canonical, start, '\\');
             const root = if (root_end) |end| canonical[0 .. end + 1] else canonical;
-            const volume = try windowsOpen(root, true);
+            const volume = try windowsOpen(root, .directory);
             defer w.CloseHandle(volume);
             _ = windowsIdentity(volume) catch |root_error| switch (root_error) {
                 error.IdentityUnsupported => break :blk null,
