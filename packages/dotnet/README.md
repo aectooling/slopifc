@@ -91,8 +91,13 @@ var meshData = prepared.CopySnapshot();
 
 `Open(ReadOnlySpan<byte>)` copies its input; path opening reads into native-owned
 storage. Entity references contain identity only and query attributes on demand.
-`GetAttribute(2)` reads an attribute descriptor; `GetAttribute(2, 0)` reads its
-first child. Lists and typed wrappers report child counts without recursively
+`GetAttribute(2)` or `GetAttribute("Name")` reads an attribute descriptor;
+`GetAttribute(2, 0)` or `GetAttribute("Units", 0)` (including nested paths such
+as `GetAttribute("CoordList", 0, 1)`) reads a child element.
+`GetAttributes("Units")` (and `GetAttributes("CoordList", 0)`) returns the
+elements of a list attribute as an owned `IReadOnlyList<IfcValue>`, returning an
+empty list for `()` or omitted `$` and throwing `InvalidOperationException` for
+non-list values. Lists and typed wrappers report child counts without recursively
 building managed graphs. Text is UTF-8. Files from older exporters sometimes store
 raw non-UTF-8 bytes (such as Latin-1 / Windows-1252) inside STEP strings; when
 that happens, `IfcValue.Text` replaces invalid sequences with U+FFFD,

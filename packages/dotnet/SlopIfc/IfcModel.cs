@@ -116,12 +116,103 @@ public readonly struct IfcEntityRef : IEquatable<IfcEntityRef>
     public uint AttributeCount => Owner.EntityAttributeCount(ExpressId);
     public bool IsA(string typeName) => Owner.IsA(ExpressId, typeName);
     public string GetAttributeName(ulong index) => Owner.AttributeName(ExpressId, index);
-    public IfcValue GetAttribute(params ulong[] path) => Owner.Value(ExpressId, path);
+    public IfcValue GetAttribute(params ulong[] path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        return Owner.Value(ExpressId, path);
+    }
     /// <summary>Read an attribute by its EXPRESS name, including inherited attributes.</summary>
     public IfcValue GetAttribute(string name)
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
-        return GetAttribute(Owner.AttributeIndices.Resolve(this, name));
+        ulong attributeIndex = Owner.AttributeIndices.Resolve(this, name);
+        ReadOnlySpan<ulong> path = [attributeIndex];
+        return Owner.Value(ExpressId, path);
+    }
+    /// <summary>Read an element of a named list or typed-wrapper attribute by zero-based index.</summary>
+    public IfcValue GetAttribute(string name, int index)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(name);
+        ArgumentOutOfRangeException.ThrowIfNegative(index);
+        ulong attributeIndex = Owner.AttributeIndices.Resolve(this, name);
+        ReadOnlySpan<ulong> path = [attributeIndex, (ulong)index];
+        return Owner.Value(ExpressId, path);
+    }
+    /// <summary>Read an attribute or nested element by its EXPRESS name and child index path.</summary>
+    public IfcValue GetAttribute(string name, params ulong[] path)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(name);
+        ArgumentNullException.ThrowIfNull(path);
+        ulong attributeIndex = Owner.AttributeIndices.Resolve(this, name);
+        if (path.Length == 0)
+        {
+            ReadOnlySpan<ulong> single = [attributeIndex];
+            return Owner.Value(ExpressId, single);
+        }
+        Span<ulong> full = path.Length < 16 ? stackalloc ulong[path.Length + 1] : new ulong[path.Length + 1];
+        full[0] = attributeIndex;
+        path.CopyTo(full[1..]);
+        return Owner.Value(ExpressId, full);
+    }
+    /// <summary>Read all elements of a named list attribute. Returns an empty list when the attribute
+    /// is an empty list <c>()</c> or omitted <c>$</c>, and throws <see cref="InvalidOperationException"/>
+    /// for non-list values.</summary>
+    public IReadOnlyList<IfcValue> GetAttributes(string name)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(name);
+        ulong attributeIndex = Owner.AttributeIndices.Resolve(this, name);
+        ReadOnlySpan<ulong> path = [attributeIndex];
+        return ReadList(name, path);
+    }
+    /// <summary>Read all elements of a nested list reached from a named attribute by zero-based index.
+    /// Returns an empty list when the target value is an empty list <c>()</c> or omitted <c>$</c>,
+    /// and throws <see cref="InvalidOperationException"/> for non-list values.</summary>
+    public IReadOnlyList<IfcValue> GetAttributes(string name, int index)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(name);
+        ArgumentOutOfRangeException.ThrowIfNegative(index);
+        ulong attributeIndex = Owner.AttributeIndices.Resolve(this, name);
+        ReadOnlySpan<ulong> path = [attributeIndex, (ulong)index];
+        return ReadList(name, path);
+    }
+    /// <summary>Read all elements of a named list attribute or nested list at <paramref name="path"/>.
+    /// Returns an empty list when the target value is an empty list <c>()</c> or omitted <c>$</c>,
+    /// and throws <see cref="InvalidOperationException"/> for non-list values.</summary>
+    public IReadOnlyList<IfcValue> GetAttributes(string name, params ulong[] path)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(name);
+        ArgumentNullException.ThrowIfNull(path);
+        ulong attributeIndex = Owner.AttributeIndices.Resolve(this, name);
+        Span<ulong> full = path.Length < 16 ? stackalloc ulong[path.Length + 1] : new ulong[path.Length + 1];
+        full[0] = attributeIndex;
+        path.CopyTo(full[1..]);
+        return ReadList(name, full);
+    }
+
+    private IReadOnlyList<IfcValue> ReadList(string name, ReadOnlySpan<ulong> basePath)
+    {
+        var backend = Owner;
+        var descriptor = backend.Value(ExpressId, basePath);
+        if (descriptor.Kind == IfcValueKind.Omitted) return Array.Empty<IfcValue>();
+        if (descriptor.Kind != IfcValueKind.List)
+        {
+            var location = basePath.Length == 1
+                ? $"'{name}'"
+                : $"'{name}[{string.Join("][", basePath[1..].ToArray())}]'";
+            throw new InvalidOperationException(
+                $"Attribute {location} on {backend.EntityTypeName(ExpressId)} (#{ExpressId}) is {descriptor.Kind}, not a list.");
+        }
+        if (descriptor.ChildCount == 0) return Array.Empty<IfcValue>();
+        var count = checked((int)descriptor.ChildCount);
+        var items = new IfcValue[count];
+        Span<ulong> childPath = basePath.Length < 16 ? stackalloc ulong[basePath.Length + 1] : new ulong[basePath.Length + 1];
+        basePath.CopyTo(childPath);
+        for (var i = 0; i < count; i++)
+        {
+            childPath[basePath.Length] = (ulong)i;
+            items[i] = backend.Value(ExpressId, childPath);
+        }
+        return Array.AsReadOnly(items);
     }
 
     public bool Equals(IfcEntityRef other) => ReferenceEquals(owner, other.owner) && ExpressId == other.ExpressId;
@@ -162,7 +253,7 @@ internal interface IEntityBackend
     string? EntityGlobalId(ulong id);
     bool IsA(ulong id, string typeName);
     string AttributeName(ulong id, ulong index);
-    IfcValue Value(ulong id, ulong[] path);
+    IfcValue Value(ulong id, ReadOnlySpan<ulong> path);
 }
 
 internal sealed class EntityList(IEntityBackend owner, ulong[] ids) : IReadOnlyList<IfcEntityRef>
@@ -551,10 +642,9 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
         Native.Check(Native.AttributeName(lease.Pointer, id, index, out var name));
         return name.Decode();
     }
-    unsafe IfcValue IEntityBackend.Value(ulong id, ulong[] path)
+    unsafe IfcValue IEntityBackend.Value(ulong id, ReadOnlySpan<ulong> path)
     {
-        ArgumentNullException.ThrowIfNull(path);
-        if (path.Length == 0) throw new ArgumentException("An attribute index is required.", nameof(path));
+        if (path.IsEmpty) throw new ArgumentException("An attribute index is required.", nameof(path));
         using var lease = Lease();
         fixed (ulong* p = path) { Native.Check(Native.Value(lease.Pointer, id, p, (ulong)path.Length, out var value)); return value.Copy(); }
     }

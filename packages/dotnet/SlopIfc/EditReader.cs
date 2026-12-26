@@ -373,11 +373,10 @@ internal sealed partial class EditReader(EditModelHandle handle, bool immutable)
         return Encoding.UTF8.GetString(owned.Bytes());
     }
 
-    unsafe IfcValue IEntityBackend.Value(ulong id, ulong[] path)
+    unsafe IfcValue IEntityBackend.Value(ulong id, ReadOnlySpan<ulong> path)
     {
-        ArgumentNullException.ThrowIfNull(path);
-        if (path.Length == 0) throw new ArgumentException("An attribute index is required.", nameof(path));
-        var indices = new uint[path.Length];
+        if (path.IsEmpty) throw new ArgumentException("An attribute index is required.", nameof(path));
+        Span<uint> indices = path.Length <= 16 ? stackalloc uint[path.Length] : new uint[path.Length];
         for (var i = 0; i < path.Length; i++)
             indices[i] = path[i] <= uint.MaxValue ? (uint)path[i] : throw new IfcEditException(IfcEditErrorCode.AttributeIndex, $"Value path index {path[i]} is out of range.");
         using var lease = Lease();
