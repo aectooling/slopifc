@@ -300,6 +300,24 @@ test "refresh: mapped placements move only their rows in the displayed millimetr
         try t.expectApproxEqAbs(want, got, 1e-6);
     try s.scene.publish(patch);
     try t.expect(s.scene.layout != null);
+
+    // The same mapped cube can rotate. The translation's budget no longer
+    // suffices because the rotation also checks both representations.
+    try model.overlay.begin();
+    try model.replace(95, "#95=IFCAXIS2PLACEMENT3D(#94,#3,#2);");
+    try commit(s);
+    s.options.limits.max_visits = patch.plan.counts.visits;
+    try s.expectRoute(.routing_budget);
+    s.options.limits = .{};
+    const rotation = try s.refreshNow();
+    defer rotation.destroy();
+    const rotated = rotation.plan.moves orelse return error.TestUnexpectedResult;
+    try t.expect(rotation.batch == null);
+    try t.expectEqualSlices(u32, moves.rows, rotated.rows);
+    var fresh = try s.oracle(rotation.target.?);
+    defer fresh.render_storage.deinit(a);
+    for (fresh.render_storage.instance_matrices[16 * row ..][0..16], rotated.matrices[0]) |want, got|
+        try t.expectApproxEqAbs(want, got, 1e-6);
 }
 
 test "refresh: a same-revision full stream invalidates pending moves" {

@@ -83,10 +83,77 @@ fn reference(p: *const pin.Borrow, row: pin.Row, attr: u32) ?u64 {
     return if (value.kind == .ref) value.ref else null;
 }
 
-fn kind(p: *const pin.Borrow, row: pin.Row) Kind {
+fn typeName(p: *const pin.Borrow, row: pin.Row) []const u8 {
     const schema = p.schema();
-    if (row.type_id >= schema.entityCount()) return .other;
-    return Kind.of(schema.entityName(row.type_id));
+    return if (row.type_id < schema.entityCount()) schema.entityName(row.type_id) else "";
+}
+
+fn kind(p: *const pin.Borrow, row: pin.Row) Kind {
+    return Kind.of(typeName(p, row));
+}
+
+fn linked(analysis: anytype, row: pin.Row, attr: u32) !?pin.Row {
+    const p = analysis.pins[1];
+    try analysis.visit();
+    return p.byId(reference(p, row, attr) orelse return null);
+}
+
+/// Only accept leaves whose vertices do not depend on the sampling tolerance.
+/// In particular an arbitrary profile may contain arcs, even on an extrusion.
+fn fixedItem(analysis: anytype, item: pin.Row) !bool {
+    const p = analysis.pins[1];
+    const name = typeName(p, item);
+    if (std.mem.eql(u8, name, "IFCTRIANGULATEDFACESET") or std.mem.eql(u8, name, "IFCPOLYGONALFACESET") or
+        std.mem.eql(u8, name, "IFCFACETEDBREP") or std.mem.eql(u8, name, "IFCFACETEDBREPWITHVOIDS")) return true;
+    if (!std.mem.eql(u8, name, "IFCEXTRUDEDAREASOLID")) return false;
+    const profile = try linked(analysis, item, 0) orelse return false;
+    const profile_name = typeName(p, profile);
+    if (std.mem.eql(u8, profile_name, "IFCRECTANGLEPROFILEDEF")) return true;
+    if (!std.mem.eql(u8, profile_name, "IFCARBITRARYCLOSEDPROFILEDEF")) return false;
+    const curve = try linked(analysis, profile, 2) orelse return false;
+    return std.mem.eql(u8, typeName(p, curve), "IFCPOLYLINE");
+}
+
+/// Follow every occurrence, including repeated mappings. The renderer's
+/// 16-map depth limit also bounds cycles, and every edge costs a visit.
+fn fixedRepresentation(analysis: anytype, rep: pin.Row, depth: u8, remaining: *u32) error{ ClosedModel, Cancelled, Routed }!bool {
+    const p = analysis.pins[1];
+    if (!std.mem.eql(u8, typeName(p, rep), "IFCSHAPEREPRESENTATION")) return false;
+    const list = p.value(rep, &.{3}) catch return false;
+    var items = list.refs() catch return false;
+    while (items.next() catch return false) |id| {
+        try analysis.visit();
+        const item = p.byId(id) orelse return false;
+        if (std.mem.eql(u8, typeName(p, item), "IFCMAPPEDITEM")) {
+            if (depth == 16) return false;
+            const map = try linked(analysis, item, 0) orelse return false;
+            if (!std.mem.eql(u8, typeName(p, map), "IFCREPRESENTATIONMAP")) return false;
+            const mapped = try linked(analysis, map, 1) orelse return false;
+            if (!try fixedRepresentation(analysis, mapped, depth + 1, remaining)) return false;
+        } else {
+            if (remaining.* == 0 or !try fixedItem(analysis, item)) return false;
+            remaining.* -= 1;
+        }
+    }
+    return items.saw_ref;
+}
+
+/// A rotation can change transformedQuality by one ulp, enough to cross
+/// a segment count or maxSegments boundary. Check the unchanged source
+/// graph, not just displayed rows: an omitted sibling could reappear.
+fn fixedSampling(analysis: anytype, product: pin.Row, rows: u32) !bool {
+    const p = analysis.pins[1];
+    const shape = try linked(analysis, product, 6) orelse return false;
+    if (!std.mem.eql(u8, typeName(p, shape), "IFCPRODUCTDEFINITIONSHAPE")) return false;
+    const list = p.value(shape, &.{2}) catch return false;
+    var reps = list.refs() catch return false;
+    var remaining = rows;
+    while (reps.next() catch return false) |id| {
+        try analysis.visit();
+        const rep = p.byId(id) orelse return false;
+        if (!try fixedRepresentation(analysis, rep, 0, &remaining)) return false;
+    }
+    return remaining == 0;
 }
 
 fn vector(p: *const pin.Borrow, axis: pin.Row, index: u32, dim: usize, default: ?Vec) ?Vec {
@@ -348,6 +415,8 @@ pub const Layout = struct {
             const row = p.byId(id.*).?;
             if (!analysis.visited.contains(reference(p, row, 5).?)) continue;
             const target = try resolve(p, row, analysis) orelse return null;
+            // Translation leaves every composed linear map exactly unchanged.
+            if (!std.meta.eql(product.original.?.axes, target.axes) and !try fixedSampling(analysis, row, product.count)) return null;
             var index = product.first;
             while (index != end) : (index = self.next[index]) {
                 try analysis.visit();

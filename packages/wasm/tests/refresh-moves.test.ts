@@ -214,6 +214,83 @@ it('round-trips snapshot moves in local and packaged worker sessions', async () 
   await promisify(execFile)('bun', [fileURLToPath(new URL('fixtures/refresh-moves.mjs', import.meta.url))], { timeout: 30_000 })
 }, 35_000)
 
+// Each map doubles the radius. The final circle needs exactly 32 chords
+// before rotation and 33 after the composed stretch rounds upwards.
+function column(radius: number, depth = 0) {
+  const maps = Array.from({ length: depth }, (_, i) => {
+    const id = 30 + i * 3
+    return `#${id}=IFCREPRESENTATIONMAP(#3,#${i ? id - 1 : 15});
+#${id + 1}=IFCMAPPEDITEM(#${id},#29);
+#${id + 2}=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#${id + 1}));`
+  })
+  return document(`
+#10=IFCCIRCLEPROFILEDEF(.AREA.,$,$,${radius / 2 ** depth});
+#11=IFCEXTRUDEDAREASOLID(#10,#3,#2,3.);
+#12=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.1,0.1);
+#13=IFCEXTRUDEDAREASOLID(#12,#3,#2,1.);
+#15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(${depth ? '#13,' : ''}#11));
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#${depth ? 29 + depth * 3 : 15}));
+#17=IFCDIRECTION((0.,0.,1.));
+#18=IFCDIRECTION((1.,0.,0.));
+#19=IFCAXIS2PLACEMENT3D(#21,#17,#18);
+#20=IFCLOCALPLACEMENT($,#19);
+#21=IFCCARTESIANPOINT((0.,0.,0.));
+#29=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,2.,$);
+${maps.join('\n')}
+#100=IFCCOLUMN('0YvctVUKr0kugbFTf53O9M',$,'Column',$,$,#20,#16,$,$);`)
+}
+
+it('resamples a rotating column at the default chord boundary but can translate it', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.open(column(0.10383626555797539))
+  try {
+    const options = { modelOrigin: [0, 0, 0] }
+    const data = model.prepareEditedGeometry(options).renderData
+    expect([...data.geometries.vertexCounts]).toEqual([64])
+    let scene = model.openGeometryRefreshScene(options)
+    model.edit.commit([xyz(21n, 1, 2, 3)])
+    const translation = moves(model.refreshGeometry(scene))
+    expect([...translation.matrices.slice(12, 15)]).toEqual([1, 2, 3])
+    scene = model.publishGeometryRefresh(scene, translation)
+    model.edit.commit([xyz(17n, 1, 1, 1)])
+    const patch = model.refreshGeometry(scene)
+    if (patch.kind !== 'patch') throw new Error(patch.kind)
+    const oracle = model.prepareEditedGeometry(options).renderData
+    expect([...oracle.geometries.vertexCounts]).toEqual([66])
+    expect(patch.renderData!.vertexChunks).toEqual(oracle.vertexChunks)
+    expect(patch.renderData!.indexChunks).toEqual(oracle.indexChunks)
+    scene = model.publishGeometryRefresh(scene, patch)
+    model.closeGeometryRefreshScene(scene)
+  } finally { model.close() }
+})
+
+it('rechecks the segment cap for direct, mapped and nested items after rotation', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const curveQuality = { chordErrorMetres: 0.0009630546655606228, maxAngleRadians: 0.35, maxSegments: 32 }
+  for (const depth of [0, 1, 2]) {
+    const model = await runtime.open(column(0.2, depth))
+    try {
+      const options = { curveQuality, modelOrigin: [0, 0, 0] }
+      const { renderData: data, stats } = model.prepareEditedGeometry(options)
+      expect([...data.geometries.vertexCounts]).toEqual(depth ? [8, 64] : [64])
+      const scene = model.openGeometryRefreshScene({
+        ...options, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+      })
+      model.edit.commit([xyz(17n, 1, 1, 1)])
+      const result = model.refreshGeometry(scene)
+      expect(model.prepareEditedGeometry(options).renderData.instances.count).toBe(0)
+      if (depth === 2) {
+        expect(result).toMatchObject({ kind: 'full_refresh_required', reason: 'unsupported' })
+        model.discardGeometryRefresh(result)
+      } else {
+        expect(result).toMatchObject({ kind: 'patch', removed: [100n], renderData: { instances: { count: 0 } } })
+        model.publishGeometryRefresh(scene, result)
+      }
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})
+
 function plate({ direction = '1.,0.,0.', second, scale }: { direction?: string; second?: string; scale?: string }) {
   return document(`
 #8=IFCCARTESIANPOINT((0.125,0.,0.));

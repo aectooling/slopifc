@@ -46,6 +46,40 @@ for (const worker of [false, true]) {
     await session.closeGeometryRefreshScene(scene)
   } finally { session.dispose() }
 
+  // Tilt two walls together. Only the circular section crosses the 32-chord
+  // cap. Re-register without that wall and check it returns on undo.
+  const round = source.toString('utf8')
+    .replace('#61=IFCAXIS2PLACEMENT3D(#60,#21,#22);', '#59=IFCDIRECTION((0.,0.,1.));\n#61=IFCAXIS2PLACEMENT3D(#60,#59,#22);')
+    .replace('(#70,#21,#22)', '(#70,#59,#22)')
+    .replace(/^#63=.*$/m, '#63=IFCCIRCLEPROFILEDEF(.AREA.,$,$,0.2);')
+  const curveQuality = { chordErrorMetres: 0.0009630546655606228, maxAngleRadians: 0.35, maxSegments: 32 }
+  const curves = await runtime.openSession(new TextEncoder().encode(round), { worker })
+  try {
+    const { renderData: data } = await curves.prepareSnapshot({ render: { curveQuality } })
+    assert.ok(ids(data).includes(67n))
+    await curves.enterEditing()
+    const options = { curveQuality, modelOrigin: data.modelOrigin }
+    let scene = await curves.openGeometryRefreshScene({ ...options, cacheState: 'snapshot', sceneProducts: 4 })
+    await curves.commit([{ expressID: 59n, attribute: 0, value: {
+      kind: 'list', values: [1, 1, 1].map(value => ({ kind: 'real64', value })),
+    } }])
+    const patch = await curves.refreshGeometry(scene, { scenePercent: 100 })
+    assert.equal(patch.kind, 'patch')
+    assert.deepEqual(patch.removed, [67n])
+    assert.deepEqual(ids(patch.renderData), [77n])
+    scene = await curves.publishGeometryRefresh(scene, patch)
+    await curves.closeGeometryRefreshScene(scene)
+    const fresh = (await curves.prepareEditedGeometry(options)).renderData
+    assert.deepEqual(ids(fresh), ids(data).filter(id => id !== 67n))
+    scene = await curves.openGeometryRefreshScene({ ...options, sceneProducts: ids(fresh).length })
+    await curves.undo()
+    const restored = await curves.refreshGeometry(scene, { scenePercent: 100 })
+    assert.equal(restored.kind, 'patch')
+    assert.deepEqual(ids(restored.renderData), [67n, 77n])
+    scene = await curves.publishGeometryRefresh(scene, restored)
+    await curves.closeGeometryRefreshScene(scene)
+  } finally { curves.dispose() }
+
   // The floor fixes the frame. Either side of 512 m the same 50 μm
   // plate has two distinct rendered X positions or only one.
   const foil = source.toString('utf8')

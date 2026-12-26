@@ -85,6 +85,17 @@ aggregation chains are limited to 64 levels. Both the original and target
 placement axes must normalize under the renderer's rules, including the
 projection of the reference direction onto the plane normal to the axis.
 
+Curve sampling depends on the linear part of the composed transform.
+Translation leaves it unchanged. Even a rigid rotation can round the
+stretch differently, change the segment count or push a curve over
+`maxSegments`. When the composed placement axes change, moves are limited
+to faceted BReps, triangulated and polygonal face sets, and straight
+extrusions of rectangles or arbitrary closed profiles made from an
+`IfcPolyline`. The check follows every representation and mapped occurrence
+up to 16 mapping levels. It requires one registered row per leaf item.
+An unrecognized item, an extra representation without matching rows or
+a previously omitted item sends the entire update through ordinary refresh.
+
 Before the full table is released, the SDK checks each unique mesh once.
 It stores four float32 values per instance (16 bytes) for the local
 coordinate magnitudes and a safe displacement radius. The radius accounts
@@ -104,7 +115,8 @@ but still in scope with a representation gets a fresh preparation so it
 can reappear.
 
 Moves bypass `maxProducts` and `scenePercent`. The reverse index and
-`maxVisits` still apply, including placement resolution and instance rows.
+`maxVisits` still apply, including placement resolution, the representation
+and profile checks for rotations, and instance rows.
 `maxRequestBytes` limits the result to 68 bytes per row. The first refresh
 may build the index. Use `prepareDeleteIndex()` before interaction to warm
 it. The refresh WASM ABI is version 4.
