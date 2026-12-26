@@ -1315,7 +1315,7 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
         var before = lraw;
         var after = re.borrow.attribute(r, index) orelse "";
         var path: []const descent.Step = &.{};
-        var nested_leaf = false;
+        var leaf_rows: ?[2]pin.Row = null;
         const exact = run.sides[0].table.flagsOf(l.type_id).pset_definition;
         if (!incomplete and !exact and run.descent_ready and run.length_ok and run.angle_ok and std.mem.indexOfScalar(u8, lraw, '#') != null) {
             const outcome = try run.descent.attribute(l, r, index);
@@ -1326,16 +1326,15 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
                     // text so previews and valueChunk share the same source.
                     if (outcome.path.len > 1) {
                         path = outcome.path;
-                        // A typed value or aggregate ends in member steps.
-                        // The enclosing attribute owns its full STEP text.
-                        var end = path.len;
-                        while (end > 0 and path[end - 1].member != descent.none) end -= 1;
-                        if (end > 1) {
-                            nested_leaf = true;
-                            const leaf = path[end - 1];
+                        const attrs = descent.attributePath(path);
+                        if (attrs.len > 1) {
+                            const leaf = attrs[attrs.len - 1];
+                            const left = le.borrow.byId(leaf.from).?;
+                            const right = re.borrow.byId(leaf.to).?;
+                            leaf_rows = .{ left, right };
                             source = .{ .from = leaf.from, .to = leaf.to, .attribute = leaf.attribute };
-                            before = le.borrow.attribute(le.borrow.byId(leaf.from).?, leaf.attribute) orelse "";
-                            after = re.borrow.attribute(re.borrow.byId(leaf.to).?, leaf.attribute) orelse "";
+                            before = le.borrow.attribute(left, leaf.attribute) orelse "";
+                            after = re.borrow.attribute(right, leaf.attribute) orelse "";
                         }
                     }
                 },
@@ -1365,26 +1364,22 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
         // inside list-delta computation never leaves a raw-ID group behind.
         var group_ov: ?groups_mod.Override = null;
         if (run.request.group == .same_change) {
-            if (!incomplete) {
-                const list_delta = if (!nested_leaf)
-                    try groups_mod.computeListDelta(result.arena(), run.a, le, re, before, after, result.preview_bytes, run.request.control)
-                else
-                    null;
-                if (list_delta) |delta| {
-                    group_ov = .{ .list_delta = delta };
-                } else if (!nested_leaf) {
-                    group_ov = .{ .canonical = .{ .before_digest = pair[0].bytes, .after_digest = pair[1].bytes } };
-                } else {
-                    group_ov = .{ .canonical = .{
-                        .before_digest = groups_mod.trimmedTextDigest(before),
-                        .after_digest = groups_mod.trimmedTextDigest(after),
-                    } };
-                }
-            } else {
+            if (incomplete) {
                 group_ov = .{ .canonical = .{
                     .before_digest = groups_mod.trimmedTextDigest(before),
                     .after_digest = groups_mod.trimmedTextDigest(after),
                 } };
+            } else if (try groups_mod.computeListDelta(result.arena(), run.a, le, re, before, after, result.preview_bytes, run.request.control)) |delta| {
+                group_ov = .{ .list_delta = delta };
+            } else if (leaf_rows) |rows| {
+                // An empty delta can still be a reorder. Key the full ordered
+                // leaf values without depending on file-local reference IDs.
+                group_ov = .{ .canonical = .{
+                    .before_digest = (try le.attributeDigest(rows[0], source.attribute)).bytes,
+                    .after_digest = (try re.attributeDigest(rows[1], source.attribute)).bytes,
+                } };
+            } else {
+                group_ov = .{ .canonical = .{ .before_digest = pair[0].bytes, .after_digest = pair[1].bytes } };
             }
         }
         const entry: result_mod.Entry = .{

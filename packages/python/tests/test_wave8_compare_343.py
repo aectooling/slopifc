@@ -191,6 +191,67 @@ def test_list_multiset_delta_handles_add_remove_replace_and_renumber(tmp_path: P
                 }
 
 
+@pytest.mark.parametrize("cap", [1, 4096])
+@pytest.mark.parametrize("change", ["remove", "add", "reorder"])
+def test_nested_material_layer_list_groups(tmp_path: Path, cap: int, change: str) -> None:
+    """Group by the changed layers and structural path, independent of local IDs."""
+    with slopifc.create("IFC4") as model:
+        model.bootstrap("P")
+        edits = []
+        relations = []
+        with model.transaction() as tx:
+            def new(kind, *args):
+                return Ref(tx.create_typed(kind, args))
+
+            # The first two edits are equivalent. The third changes a different
+            # material and the fourth reaches the list through a layer set usage.
+            for keep, other, via_usage in [
+                ("A", "X", False),
+                ("A" if change == "reorder" else "B", "X", False),
+                ("A", "Y", False),
+                ("A", "X", True),
+            ]:
+                wall = new("IfcWall", slopifc.generate_global_id(), None, "Wall", None, None, None, None, None, None)
+                first = new("IfcMaterialLayer", new("IfcMaterial", keep, None, None), 0.2, None, None, None, None, None)
+                material = new("IfcMaterial", other, None, None)
+                if change == "reorder":
+                    # Different subtypes make the list itself the mismatch witness.
+                    second = new("IfcMaterialLayerWithOffsets", material, 0.1, None, None, None, None, None, E("AXIS2"), [0.01])
+                    before, after = [first, second], [second, first]
+                else:
+                    second = new("IfcMaterialLayer", material, 0.1, None, None, None, None, None)
+                    before, after = [first, second], [first]
+                    if change == "add":
+                        before, after = after, before
+                layers = new("IfcMaterialLayerSet", before, None, None)
+                edits.append((layers.express_id, 0, after))
+                target = new("IfcMaterialLayerSetUsage", layers, E("AXIS2"), E("POSITIVE"), 0.0, None) if via_usage else layers
+                rel = new("IfcRelAssociatesMaterial", slopifc.generate_global_id(), None, None, None, [wall], target)
+                relations.append(str(rel.express_id))
+        model.save(tmp_path / "layers.ifc")
+        with model.transaction() as tx:
+            tx.stage_attributes(edits)
+
+        with model.compare("saved", "current", group="same_change", limits={"preview_bytes": cap}) as report:
+            assert report.summary["status"] == "complete"
+            entries = report.page(section="entity")["rows"]
+            assert len(entries) == 4
+            assert all(e["before"]["kind"] == e["after"]["kind"] == "list" for e in entries)
+            groups = [g for g in report.groups if g["category"] == "entity"]
+            assert sorted(g["count"] for g in groups) == [1, 1, 2]
+            assert set(groups[0]["products"]) == set(relations[:2])
+            for group in groups:
+                if change == "reorder":
+                    assert "delta" not in group
+                    assert group["before"]["kind"] == group["after"]["kind"] == "list"
+                else:
+                    side, empty = ("removed", "added") if change == "remove" else ("added", "removed")
+                    assert group["delta"][empty] == []
+                    item, = group["delta"][side]
+                    assert item["count"] == 1
+                    assert item["item"].startswith("IFCMATERIALLAYER sha256:")
+
+
 def test_properties_and_large_scale_in_core_grouping(tmp_path: Path) -> None:
     """Hundreds of repeated property and attribute changes collapse into a few groups in core memory."""
     n_products = 1000

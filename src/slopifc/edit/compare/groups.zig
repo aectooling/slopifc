@@ -913,6 +913,12 @@ pub fn buildGroups(
                 delta = ld;
                 before = try deltaSideValue(a, ld.removed, res.preview_bytes, control);
                 after = try deltaSideValue(a, ld.added, res.preview_bytes, control);
+                if (e.section == .entity) {
+                    // The delta describes the whole list, independent of the
+                    // first mismatching member. Keep its nested attribute path.
+                    const path = descent.attributePath(e.path);
+                    if (path.len > 1) path_steps = try stripPathIds(a, path);
+                }
             },
             .canonical => |can| {
                 has_canonical_key = true;

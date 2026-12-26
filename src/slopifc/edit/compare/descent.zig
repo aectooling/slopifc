@@ -42,6 +42,14 @@ pub const Step = struct {
 };
 pub const none: u32 = std.math.maxInt(u32);
 
+/// A typed value or aggregate can end in member steps. The enclosing
+/// attribute owns the full STEP value used for previews and grouping.
+pub fn attributePath(path: []const Step) []const Step {
+    var end = path.len;
+    while (end > 0 and path[end - 1].member != none) end -= 1;
+    return path[0..end];
+}
+
 pub const ExhaustedLimit = enum(u8) {
     none,
     tolerance_visits,
