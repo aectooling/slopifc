@@ -217,4 +217,176 @@ describe('compare change grouping (#343)', () => {
       runtime.compare({ from: file, to: file, group: 'bogus' as 'same_change' }),
     ).rejects.toThrow(IfcInvalidArgumentError)
   })
+
+  it('handles preview truncation, bounded/list properties, provenance subjects, duplicate GUIDs, and work exhaustion', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const header = [
+      'ISO-10303-21;',
+      'HEADER;',
+      "FILE_DESCRIPTION((''),'2;1');",
+      "FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');",
+      "FILE_SCHEMA(('IFC4'));",
+      'ENDSEC;',
+      'DATA;',
+      `#1=IFCPROJECT('${guid(1)}',$,'P',$,$,$,$,(#2),#3);`,
+      "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);",
+      '#3=IFCUNITASSIGNMENT((#5));',
+      '#4=IFCAXIS2PLACEMENT3D(#6,$,$);',
+      '#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);',
+      '#6=IFCCARTESIANPOINT((0.,0.,0.));',
+    ].join('\n')
+    const wrap = (body: string) => new TextEncoder().encode(`${header}\n${body}\nENDSEC;\nEND-ISO-10303-21;\n`)
+
+    // 1. Truncated preview_bytes=1 must not merge distinct property or placement changes.
+    const propFile = (v1: string, v2: string) => wrap([
+      `#10=IFCWALL('${guid(10)}',$,'W',$,$,$,$,$,$);`,
+      `#11=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('${v1}'),$);`,
+      `#12=IFCPROPERTYSET('${guid(12)}',$,'Pset_WallCommon',$,(#11));`,
+      `#13=IFCRELDEFINESBYPROPERTIES('${guid(13)}',$,$,$,(#10),#12);`,
+      `#20=IFCWALL('${guid(20)}',$,'W',$,$,$,$,$,$);`,
+      `#21=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('${v2}'),$);`,
+      `#22=IFCPROPERTYSET('${guid(22)}',$,'Pset_WallCommon',$,(#21));`,
+      `#23=IFCRELDEFINESBYPROPERTIES('${guid(23)}',$,$,$,(#20),#22);`,
+    ].join('\n'))
+    const ratingReport = await runtime.compare({
+      from: propFile('F30', 'F30'),
+      to: propFile('F60', 'F90'),
+      categories: ['properties'],
+      limits: { previewBytes: 1 },
+      group: 'same_change',
+    })
+    try {
+      expect(ratingReport.groups).toHaveLength(2)
+      expect(ratingReport.groups?.every(g => g.count === 1)).toBe(true)
+    } finally {
+      await ratingReport.release()
+    }
+
+    // 2. IfcPropertyBoundedValue lower-bound changes stay separate with readable bounds.
+    const boundedFile = (l1: string, l2: string) => wrap([
+      `#10=IFCWALL('${guid(10)}',$,'W',$,$,$,$,$,$);`,
+      `#11=IFCPROPERTYBOUNDEDVALUE('Data',$,IFCREAL(100.),IFCREAL(${l1}),$,$);`,
+      `#12=IFCPROPERTYSET('${guid(12)}',$,'Pset_Test',$,(#11));`,
+      `#13=IFCRELDEFINESBYPROPERTIES('${guid(13)}',$,$,$,(#10),#12);`,
+      `#20=IFCWALL('${guid(20)}',$,'W',$,$,$,$,$,$);`,
+      `#21=IFCPROPERTYBOUNDEDVALUE('Data',$,IFCREAL(100.),IFCREAL(${l2}),$,$);`,
+      `#22=IFCPROPERTYSET('${guid(22)}',$,'Pset_Test',$,(#21));`,
+      `#23=IFCRELDEFINESBYPROPERTIES('${guid(23)}',$,$,$,(#20),#22);`,
+    ].join('\n'))
+    const boundedReport = await runtime.compare({
+      from: boundedFile('1.', '1.'),
+      to: boundedFile('2.', '3.'),
+      categories: ['properties'],
+      group: 'same_change',
+    })
+    try {
+      expect(boundedReport.groups).toHaveLength(2)
+      const steps = boundedReport.groups!.map(g => String(g.after?.step ?? ''))
+      expect(steps.some(s => s.includes('LowerBoundValue=IFCREAL(2.)'))).toBe(true)
+      expect(steps.some(s => s.includes('LowerBoundValue=IFCREAL(3.)'))).toBe(true)
+    } finally {
+      await boundedReport.release()
+    }
+
+    // 3. IfcPropertyListValue multiset delta collapses [A, X]->[A] and [B, X]->[B].
+    const listFile = (l1: string, l2: string) => wrap([
+      `#10=IFCWALL('${guid(10)}',$,'W',$,$,$,$,$,$);`,
+      `#11=IFCPROPERTYLISTVALUE('Data',$,(${l1}),$);`,
+      `#12=IFCPROPERTYSET('${guid(12)}',$,'Pset_Test',$,(#11));`,
+      `#13=IFCRELDEFINESBYPROPERTIES('${guid(13)}',$,$,$,(#10),#12);`,
+      `#20=IFCWALL('${guid(20)}',$,'W',$,$,$,$,$,$);`,
+      `#21=IFCPROPERTYLISTVALUE('Data',$,(${l2}),$);`,
+      `#22=IFCPROPERTYSET('${guid(22)}',$,'Pset_Test',$,(#21));`,
+      `#23=IFCRELDEFINESBYPROPERTIES('${guid(23)}',$,$,$,(#20),#22);`,
+    ].join('\n'))
+    const listReport = await runtime.compare({
+      from: listFile("IFCLABEL('A'),IFCLABEL('X')", "IFCLABEL('B'),IFCLABEL('X')"),
+      to: listFile("IFCLABEL('A')", "IFCLABEL('B')"),
+      categories: ['properties'],
+      group: 'same_change',
+    })
+    try {
+      expect(listReport.groups).toHaveLength(1)
+      expect(listReport.groups?.[0]?.count).toBe(2)
+      expect(listReport.groups?.[0]?.products).toEqual(['10', '20'])
+      expect(listReport.groups?.[0]?.delta).toEqual({ removed: [{ item: "IFCLABEL('X')", count: 1 }], added: [] })
+    } finally {
+      await listReport.release()
+    }
+
+    // 4. Provenance subjects & duplicate-GUID incidents preserve classes and count == products.length.
+    const ownerFile = (ts: number) => wrap([
+      "#40=IFCPERSON($,'Boss',$,$,$,$,$,$);",
+      "#41=IFCORGANIZATION($,'Org',$,$,$);",
+      '#42=IFCPERSONANDORGANIZATION(#40,#41,$);',
+      "#43=IFCAPPLICATION(#41,'1','MyApp','app');",
+      `#44=IFCOWNERHISTORY(#42,#43,$,.MODIFIED.,${ts},#42,#43,100);`,
+      `#10=IFCWALL('${guid(10)}',#44,'W',$,$,$,$,$,$);`,
+      `#20=IFCWALL('${guid(20)}',#44,'W',$,$,$,$,$,$);`,
+      `#30=IFCSLAB('${guid(30)}',#44,'S',$,$,$,$,$,$);`,
+    ].join('\n'))
+    const provReport = await runtime.compare({
+      from: ownerFile(123),
+      to: ownerFile(456),
+      categories: ['provenance'],
+      group: 'same_change',
+    })
+    try {
+      expect(provReport.groups).toHaveLength(2)
+      const walls = provReport.groups!.find(g => g.type === 'IFCWALL')
+      const slabs = provReport.groups!.find(g => g.type === 'IFCSLAB')
+      expect(walls?.count).toBe(2)
+      expect(walls?.products).toEqual(['10', '20'])
+      expect(slabs?.count).toBe(1)
+      expect(slabs?.products).toEqual(['30'])
+    } finally {
+      await provReport.release()
+    }
+
+    const dupReport = await runtime.compare({
+      from: wrap([
+        `#10=IFCWALL('${guid(10)}',$,'W',$,$,$,$,$,$);`,
+        `#20=IFCWALL('${guid(10)}',$,'W',$,$,$,$,$,$);`,
+        `#30=IFCSLAB('${guid(30)}',$,'S',$,$,$,$,$,$);`,
+        `#40=IFCSLAB('${guid(30)}',$,'S',$,$,$,$,$,$);`,
+      ].join('\n')),
+      to: wrap(''),
+      categories: ['attributes'],
+      group: 'same_change',
+    })
+    try {
+      expect(dupReport.groups).toHaveLength(2)
+      for (const g of dupReport.groups!) {
+        expect(g.kind).toBe('duplicate_guid')
+        expect(g.count).toBe(2)
+        expect(g.products).toHaveLength(2)
+        expect(g.type).not.toBeNull()
+      }
+    } finally {
+      await dupReport.release()
+    }
+
+    // 5. Work exhaustion never emits a malformed raw-ID attribute_changed group without delta.
+    const workReport = await runtime.compare({
+      from: wrap([
+        "#100=IFCPROPERTYSINGLEVALUE('A100',$,IFCLABEL('Foo'),$);",
+        "#101=IFCPROPERTYSINGLEVALUE('A101',$,IFCLABEL('Foo'),$);",
+        `#10=IFCPROPERTYSET('${guid(10)}',$,'P',$,(#100,#101));`,
+      ].join('\n')),
+      to: wrap([
+        "#100=IFCPROPERTYSINGLEVALUE('A100',$,IFCLABEL('Foo'),$);",
+        "#101=IFCPROPERTYSINGLEVALUE('A101',$,IFCLABEL('Foo'),$);",
+        `#10=IFCPROPERTYSET('${guid(10)}',$,'P',$,(#100));`,
+      ].join('\n')),
+      categories: ['attributes'],
+      limits: { work: 16 },
+      group: 'same_change',
+    })
+    try {
+      expect(workReport.summary.status).toBe('partial')
+      expect(workReport.groups!.some(g => g.kind === 'attribute_changed' && g.attribute?.name === 'HasProperties' && g.delta === undefined)).toBe(false)
+    } finally {
+      await workReport.release()
+    }
+  })
 })

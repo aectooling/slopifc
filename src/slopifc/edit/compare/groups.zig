@@ -6,12 +6,21 @@
 //!
 //! Specializations required for repetitive BIM edits (47 identical kitchens,
 //! thousands of panels):
+//! - Group identity is keyed on full canonical before/after digests across
+//!   every category, completely independent of `preview_bytes`.
 //! - Representation changes group by canonical SHA-256 shape digests before
 //!   and after (Express-ID-independent).
-//! - List attribute changes and relationship membership changes group by their
-//!   multiset delta (what was removed and what was added after cancelling
+//! - List attribute changes, list-valued property changes (`IfcPropertyListValue`,
+//!   `IfcPropertyEnumeratedValue`), and relationship membership changes group by
+//!   their multiset delta (what was removed and what was added after cancelling
 //!   matched items by canonical identity), using entity class names for rooted
 //!   items so 47 rooms losing 1 `IfcWall` each collapse into 1 group of 47.
+//! - Multi-field properties (`IfcPropertyBoundedValue`, `IfcPropertyTableValue`,
+//!   `IfcPropertyReferenceValue`, etc.) hash all value attributes and format
+//!   their non-omitted fields accurately.
+//! - Provenance groups track the actual affected subject entity IDs and classes,
+//!   and duplicate-GUID unresolved incidents preserve class and incident
+//!   boundaries with `count == products.len`.
 const std = @import("std");
 const polling = @import("control.zig");
 const Control = polling.Control;
@@ -49,14 +58,86 @@ pub const ShapePair = struct {
     after: ?[32]u8 = null,
 };
 
+pub const Subject = struct {
+    id: u64,
+    type_name: []const u8,
+};
+
 pub const Override = union(enum) {
     shape: ShapePair,
     list_delta: ListDelta,
-    truncated: struct {
-        before: [32]u8,
-        after: [32]u8,
+    canonical: struct {
+        before_digest: ?[32]u8 = null,
+        after_digest: ?[32]u8 = null,
+        before_value: ?result_mod.Value = null,
+        after_value: ?result_mod.Value = null,
+        replace_values: bool = false,
+    },
+    provenance: struct {
+        before_digest: ?[32]u8 = null,
+        after_digest: ?[32]u8 = null,
+        subjects: std.ArrayList(Subject) = .empty,
     },
 };
+
+pub fn deinitOverrides(a: std.mem.Allocator, overrides: *std.AutoHashMapUnmanaged(u32, Override)) void {
+    var it = overrides.valueIterator();
+    while (it.next()) |ov| switch (ov.*) {
+        .provenance => |*p| p.subjects.deinit(a),
+        else => {},
+    };
+    overrides.deinit(a);
+}
+
+pub fn textDigest(text: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    Sha256.hash(text, &out, .{});
+    return out;
+}
+
+pub fn trimmedTextDigest(raw: []const u8) [32]u8 {
+    return textDigest(std.mem.trim(u8, raw, " \t\r\n"));
+}
+
+/// Format all non-omitted value attributes (`2..count-1`) of a multi-field
+/// property (e.g. `IfcPropertyBoundedValue`, `IfcPropertyTableValue`,
+/// `IfcPropertyReferenceValue`) as `"AttrName=STEP, ..."`.
+pub fn formatMultiFieldProperty(
+    arena: std.mem.Allocator,
+    evidence: *const ev.Evidence,
+    row: pin.Row,
+    preview_bytes: u32,
+    control: Control,
+) !result_mod.Value {
+    const count = evidence.borrow.attributeCount(row);
+    var buf: std.ArrayList(u8) = .empty;
+    var index: u16 = 2;
+    var first = true;
+    while (index < count) : (index += 1) {
+        try control.rows(.traversal, index);
+        const raw = std.mem.trim(u8, evidence.borrow.attribute(row, index) orelse "", " \t\r\n");
+        if (raw.len == 0 or std.mem.eql(u8, raw, "$")) continue;
+        if (!first) try buf.appendSlice(arena, ", ");
+        first = false;
+        if (evidence.table.schema.attributeNameAt(row.type_id, index)) |attr_name| {
+            if (attr_name.len != 0) {
+                try buf.appendSlice(arena, attr_name);
+                try buf.append(arena, '=');
+            }
+        }
+        try buf.appendSlice(arena, raw);
+    }
+    if (first) try buf.append(arena, '$');
+    const full = buf.items;
+    const n = @min(full.len, preview_bytes);
+    return .{
+        .kind = .string,
+        .step = full[0..n],
+        .scalar = full[0..n],
+        .length = full.len,
+        .truncated = n < full.len,
+    };
+}
 
 pub const Group = struct {
     count: u64,
@@ -68,11 +149,12 @@ pub const Group = struct {
     role: []const u8 = "",
     routes: []const []const u8 = &.{},
     path_steps: []const PathStep = &.{},
-    /// Discriminator for project/header entries without an entity type.
+    /// Discriminator for project/header entries or duplicate-GUID incidents.
     scope_key: []const u8 = "",
     before: ?result_mod.Value = null,
     after: ?result_mod.Value = null,
     delta: ?ListDelta = null,
+    has_canonical_key: bool = false,
     key_before_digest: ?[32]u8 = null,
     key_after_digest: ?[32]u8 = null,
     reason: ?types.Reason = null,
@@ -456,12 +538,16 @@ fn hashDelta(h: *std.hash.Wyhash, d_opt: ?ListDelta) void {
             const len: u64 = side.len;
             h.update(std.mem.asBytes(&len));
             for (side) |it| {
-                hashString(h, it.item);
                 h.update(std.mem.asBytes(&it.count));
                 if (it.digest) |dig| {
+                    // Canonical digest uniquely identifies anonymous/value items
+                    // independently of preview_bytes truncation.
                     h.update(&.{1});
                     h.update(&dig);
-                } else h.update(&.{0});
+                } else {
+                    h.update(&.{0});
+                    hashString(h, it.item);
+                }
             }
         }
     } else h.update(&.{0});
@@ -471,10 +557,12 @@ fn deltaSliceEql(x: []const DeltaItem, y: []const DeltaItem) bool {
     if (x.len != y.len) return false;
     for (x, y) |a_it, b_it| {
         if (a_it.count != b_it.count) return false;
-        if (!std.mem.eql(u8, a_it.item, b_it.item)) return false;
-        if (a_it.digest == null and b_it.digest == null) continue;
-        if (a_it.digest == null or b_it.digest == null) return false;
-        if (!std.mem.eql(u8, &a_it.digest.?, &b_it.digest.?)) return false;
+        if (a_it.digest != null or b_it.digest != null) {
+            if (a_it.digest == null or b_it.digest == null) return false;
+            if (!std.mem.eql(u8, &a_it.digest.?, &b_it.digest.?)) return false;
+        } else if (!std.mem.eql(u8, a_it.item, b_it.item)) {
+            return false;
+        }
     }
     return true;
 }
@@ -496,6 +584,13 @@ fn hashOptDigest(h: *std.hash.Wyhash, d_opt: ?[32]u8) void {
         h.update(&.{1});
         h.update(&d);
     } else h.update(&.{0});
+}
+
+fn optDigestOrder(a_opt: ?[32]u8, b_opt: ?[32]u8) std.math.Order {
+    if (a_opt == null and b_opt == null) return .eq;
+    if (a_opt == null) return .lt;
+    if (b_opt == null) return .gt;
+    return std.mem.order(u8, &a_opt.?, &b_opt.?);
 }
 
 fn fieldEql(a_opt: ?result_mod.FieldInfo, b_opt: ?result_mod.FieldInfo) bool {
@@ -547,6 +642,7 @@ const GroupKey = struct {
     before: ?result_mod.Value,
     after: ?result_mod.Value,
     delta: ?ListDelta,
+    has_canonical_key: bool,
     key_before_digest: ?[32]u8,
     key_after_digest: ?[32]u8,
     reason: ?types.Reason,
@@ -555,7 +651,7 @@ const GroupKey = struct {
     fn hash(self: GroupKey) u64 {
         var h = std.hash.Wyhash.init(0x343_0001);
         hashString(&h, self.entity_type);
-        h.update(&.{ @backingInt(self.section), @backingInt(self.kind) });
+        h.update(&.{ @backingInt(self.section), @backingInt(self.kind), @intFromBool(self.has_canonical_key) });
         if (self.attribute) |at| {
             h.update(&.{1});
             h.update(std.mem.asBytes(&at.index));
@@ -578,33 +674,43 @@ const GroupKey = struct {
             hashString(&h, step.type_name);
         }
         hashString(&h, self.scope_key);
-        hashValue(&h, self.before);
-        hashValue(&h, self.after);
-        hashDelta(&h, self.delta);
-        hashOptDigest(&h, self.key_before_digest);
-        hashOptDigest(&h, self.key_after_digest);
+        if (self.delta != null) {
+            hashDelta(&h, self.delta);
+        } else if (self.has_canonical_key) {
+            hashOptDigest(&h, self.key_before_digest);
+            hashOptDigest(&h, self.key_after_digest);
+        } else {
+            hashValue(&h, self.before);
+            hashValue(&h, self.after);
+        }
         if (self.reason) |r| h.update(&.{ 1, @backingInt(r) }) else h.update(&.{0});
         hashString(&h, self.detail);
         return h.final();
     }
 
     fn eql(x: GroupKey, y: GroupKey) bool {
-        return x.section == y.section and
-            x.kind == y.kind and
-            x.reason == y.reason and
-            std.mem.eql(u8, x.entity_type, y.entity_type) and
-            attrEql(x.attribute, y.attribute) and
-            fieldEql(x.field, y.field) and
-            std.mem.eql(u8, x.role, y.role) and
-            slicesEql(x.routes, y.routes) and
-            pathStepsEql(x.path_steps, y.path_steps) and
-            std.mem.eql(u8, x.scope_key, y.scope_key) and
-            valueEql(x.before, y.before) and
-            valueEql(x.after, y.after) and
-            deltaEql(x.delta, y.delta) and
-            optDigestEql(x.key_before_digest, y.key_before_digest) and
-            optDigestEql(x.key_after_digest, y.key_after_digest) and
-            std.mem.eql(u8, x.detail, y.detail);
+        if (x.section != y.section or
+            x.kind != y.kind or
+            x.reason != y.reason or
+            x.has_canonical_key != y.has_canonical_key or
+            (x.delta != null) != (y.delta != null) or
+            !std.mem.eql(u8, x.entity_type, y.entity_type) or
+            !attrEql(x.attribute, y.attribute) or
+            !fieldEql(x.field, y.field) or
+            !std.mem.eql(u8, x.role, y.role) or
+            !slicesEql(x.routes, y.routes) or
+            !pathStepsEql(x.path_steps, y.path_steps) or
+            !std.mem.eql(u8, x.scope_key, y.scope_key) or
+            !std.mem.eql(u8, x.detail, y.detail))
+        {
+            return false;
+        }
+        if (x.delta != null) return deltaEql(x.delta, y.delta);
+        if (x.has_canonical_key) {
+            return optDigestEql(x.key_before_digest, y.key_before_digest) and
+                optDigestEql(x.key_after_digest, y.key_after_digest);
+        }
+        return valueEql(x.before, y.before) and valueEql(x.after, y.after);
     }
 };
 
@@ -631,6 +737,58 @@ fn stripPathIds(arena: std.mem.Allocator, steps: []const descent.Step) ![]const 
     return out;
 }
 
+fn duplicateEntityType(locators: []const result_mod.Locator) []const u8 {
+    if (locators.len == 0) return "";
+    const first = locators[0].type_name;
+    for (locators[1..]) |loc| {
+        if (!std.mem.eql(u8, loc.type_name, first)) return "";
+    }
+    return first;
+}
+
+fn appendToGroup(
+    b: std.mem.Allocator,
+    builders: *std.ArrayList(GroupBuilder),
+    index_map: *std.HashMapUnmanaged(GroupKey, u32, KeyContext, std.hash_map.default_max_load_percentage),
+    key: GroupKey,
+    pos: u32,
+    increment: u64,
+    product_id: ?u64,
+) !*GroupBuilder {
+    const gop = try index_map.getOrPut(b, key);
+    if (!gop.found_existing) {
+        const idx: u32 = @intCast(builders.items.len);
+        gop.value_ptr.* = idx;
+        try builders.append(b, .{
+            .group = .{
+                .count = 0,
+                .entity_type = key.entity_type,
+                .section = key.section,
+                .kind = key.kind,
+                .attribute = key.attribute,
+                .field = key.field,
+                .role = key.role,
+                .routes = key.routes,
+                .path_steps = key.path_steps,
+                .scope_key = key.scope_key,
+                .before = key.before,
+                .after = key.after,
+                .delta = key.delta,
+                .has_canonical_key = key.has_canonical_key,
+                .key_before_digest = key.key_before_digest,
+                .key_after_digest = key.key_after_digest,
+                .reason = key.reason,
+                .detail = key.detail,
+                .first_entry = pos,
+            },
+        });
+    }
+    const gb = &builders.items[gop.value_ptr.*];
+    gb.group.count += increment;
+    if (product_id) |id| try gb.products.append(b, id);
+    return gb;
+}
+
 /// Group every finalized entry of `res` by identical change.
 /// Entries are walked in finalized `res.order`, so product ID lists and group
 /// tie-breaking are deterministic and match between fast and full paths.
@@ -653,6 +811,72 @@ pub fn buildGroups(
     for (res.order, 0..) |tag, pos| {
         try control.rows(.finalization, pos);
         const e = res.entryAt(pos);
+        const ov_opt: ?Override = if (tag & result_mod.identity_tag == 0) overrides.get(tag) else null;
+
+        // Provenance entries aggregate multiple affected subjects (products/roots)
+        // sharing an IfcOwnerHistory pair: emit group contributions per subject
+        // class with the actual affected subject IDs.
+        if (ov_opt) |ov| switch (ov) {
+            .provenance => |prov| {
+                for (prov.subjects.items, 0..) |subj, j| {
+                    try control.rows(.finalization, j);
+                    const key: GroupKey = .{
+                        .entity_type = subj.type_name,
+                        .section = e.section,
+                        .kind = e.kind,
+                        .attribute = e.attribute,
+                        .field = e.field,
+                        .role = e.role,
+                        .routes = e.routes,
+                        .path_steps = &.{},
+                        .scope_key = "",
+                        .before = e.before,
+                        .after = e.after,
+                        .delta = null,
+                        .has_canonical_key = true,
+                        .key_before_digest = prov.before_digest,
+                        .key_after_digest = prov.after_digest,
+                        .reason = e.reason,
+                        .detail = "",
+                    };
+                    _ = try appendToGroup(b, &builders, &index_map, key, @intCast(pos), 1, subj.id);
+                }
+                continue;
+            },
+            else => {},
+        };
+
+        // Duplicate-GUID unresolved entries: preserve entity class (when uniform)
+        // and incident boundary (`e.key`), with `count == products.len`.
+        if (e.kind == .duplicate_guid) {
+            const entity_type = duplicateEntityType(e.locators);
+            const key: GroupKey = .{
+                .entity_type = entity_type,
+                .section = e.section,
+                .kind = e.kind,
+                .attribute = e.attribute,
+                .field = e.field,
+                .role = e.role,
+                .routes = e.routes,
+                .path_steps = &.{},
+                .scope_key = e.key,
+                .before = e.before,
+                .after = e.after,
+                .delta = null,
+                .has_canonical_key = false,
+                .key_before_digest = null,
+                .key_after_digest = null,
+                .reason = e.reason,
+                .detail = e.detail,
+            };
+            const gb = try appendToGroup(b, &builders, &index_map, key, @intCast(pos), e.locators.len, null);
+            for (e.locators, 0..) |loc, j| {
+                try control.rows(.finalization, j);
+                try gb.products.append(b, loc.id);
+            }
+            continue;
+        }
+
         const side = e.from orelse e.to;
         const entity_type: []const u8 = if (side) |loc| loc.type_name else "";
         const scope_key: []const u8 = if (entity_type.len == 0 and e.section != .unresolved) e.key else if (e.kind == .unit_mismatch and entity_type.len == 0) e.key else "";
@@ -660,15 +884,16 @@ pub fn buildGroups(
         var before = e.before;
         var after = e.after;
         var delta: ?ListDelta = null;
+        var has_canonical_key = false;
         var key_before_digest: ?[32]u8 = null;
         var key_after_digest: ?[32]u8 = null;
         var path_steps: []const PathStep = &.{};
 
-        const ov_opt: ?Override = if (tag & result_mod.identity_tag == 0) overrides.get(tag) else null;
         if (ov_opt) |ov| switch (ov) {
             .shape => |sh| {
                 before = try shapeValue(a, sh.before);
                 after = try shapeValue(a, sh.after);
+                has_canonical_key = true;
                 key_before_digest = sh.before;
                 key_after_digest = sh.after;
             },
@@ -677,10 +902,19 @@ pub fn buildGroups(
                 before = try deltaSideValue(a, ld.removed, res.preview_bytes, control);
                 after = try deltaSideValue(a, ld.added, res.preview_bytes, control);
             },
-            .truncated => |tr| {
-                key_before_digest = tr.before;
-                key_after_digest = tr.after;
+            .canonical => |can| {
+                has_canonical_key = true;
+                key_before_digest = can.before_digest;
+                key_after_digest = can.after_digest;
+                if (can.replace_values) {
+                    before = can.before_value;
+                    after = can.after_value;
+                }
+                if (e.section == .entity and e.path.len != 0) {
+                    path_steps = try stripPathIds(a, e.path);
+                }
             },
+            .provenance => unreachable,
         } else if (e.section == .entity and e.path.len != 0) {
             path_steps = try stripPathIds(a, e.path);
         }
@@ -698,6 +932,7 @@ pub fn buildGroups(
             .before = before,
             .after = after,
             .delta = delta,
+            .has_canonical_key = has_canonical_key,
             .key_before_digest = key_before_digest,
             .key_after_digest = key_after_digest,
             .reason = e.reason,
@@ -705,43 +940,7 @@ pub fn buildGroups(
         };
 
         const increment: u64 = if (e.section == .provenance and e.count != 0) e.count else 1;
-        const gop = try index_map.getOrPut(b, key);
-        if (!gop.found_existing) {
-            const idx: u32 = @intCast(builders.items.len);
-            gop.value_ptr.* = idx;
-            try builders.append(b, .{
-                .group = .{
-                    .count = 0,
-                    .entity_type = entity_type,
-                    .section = e.section,
-                    .kind = e.kind,
-                    .attribute = e.attribute,
-                    .field = e.field,
-                    .role = e.role,
-                    .routes = e.routes,
-                    .path_steps = path_steps,
-                    .scope_key = scope_key,
-                    .before = before,
-                    .after = after,
-                    .delta = delta,
-                    .key_before_digest = key_before_digest,
-                    .key_after_digest = key_after_digest,
-                    .reason = e.reason,
-                    .detail = e.detail,
-                    .first_entry = @intCast(pos),
-                },
-            });
-        }
-        const gb = &builders.items[gop.value_ptr.*];
-        gb.group.count += increment;
-        if (side) |loc| {
-            try gb.products.append(b, loc.id);
-        } else if (e.kind == .duplicate_guid) {
-            for (e.locators, 0..) |loc, j| {
-                try control.rows(.finalization, j);
-                try gb.products.append(b, loc.id);
-            }
-        }
+        _ = try appendToGroup(b, &builders, &index_map, key, @intCast(pos), increment, if (side) |loc| loc.id else null);
     }
 
     const out = try a.alloc(Group, builders.items.len);
@@ -781,6 +980,10 @@ fn groupLess(_: void, x: Group, y: Group) bool {
     if (before_ord != .eq) return before_ord == .lt;
     const after_ord = std.mem.order(u8, valueStep(x.after), valueStep(y.after));
     if (after_ord != .eq) return after_ord == .lt;
+    const bd_ord = optDigestOrder(x.key_before_digest, y.key_before_digest);
+    if (bd_ord != .eq) return bd_ord == .lt;
+    const ad_ord = optDigestOrder(x.key_after_digest, y.key_after_digest);
+    if (ad_ord != .eq) return ad_ord == .lt;
     return x.first_entry < y.first_entry;
 }
 
@@ -939,7 +1142,6 @@ test "compare groups: 20-home kitchen remodel collapses 40 entries into 4 groups
         try t.expectEqual(@as(usize, 10), g.products.len);
     }
 
-    // Verify the RelatedElements list delta group says 1 IFCWALL removed, 0 added
     var saw_name = false;
     var saw_rel = false;
     var saw_wall = false;
@@ -972,7 +1174,6 @@ test "compare groups: 20-home kitchen remodel collapses 40 entries into 4 groups
     }
     try t.expect(saw_name and saw_rel and saw_wall and saw_rep);
 
-    // Paging groups works with cursor and filters
     var page1: std.Io.Writer.Allocating = .init(a);
     defer page1.deinit();
     const cur1 = try grouped.pageWithCursor(&page1.writer, .groups, .{}, 2, null);
@@ -1026,8 +1227,6 @@ test "compare groups: unshared identical shapes collapse, distinct shapes stay s
 
     const before = try build(a, 0.84, 0.84, 0.84);
     defer a.free(before);
-    // Products 0 and 1 both change 0.84 -> 0.90 (with separate unshared shape records);
-    // Product 2 changes 0.84 -> 1.20 (different shape).
     const after = try build(a, 0.90, 0.90, 1.20);
     defer a.free(after);
 
@@ -1035,9 +1234,191 @@ test "compare groups: unshared identical shapes collapse, distinct shapes stay s
     defer res.destroy();
 
     try t.expectEqual(@as(usize, 2), res.groups.len);
-    // Sorted by count descending: the pair of 2 comes first, the single of 1 second.
     try t.expectEqual(@as(u64, 2), res.groups[0].count);
     try t.expectEqual(@as(usize, 2), res.groups[0].products.len);
     try t.expectEqual(@as(u64, 1), res.groups[1].count);
     try t.expectEqual(@as(usize, 1), res.groups[1].products.len);
+}
+
+test "compare groups: preview truncation, bounded/list properties, provenance, duplicate GUIDs, and work exhaustion" {
+    const t = std.testing;
+    const ct = @import("../compare_test.zig");
+    const a = t.allocator;
+
+    const header =
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n" ++
+        "FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');\n" ++
+        "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n" ++
+        "#1=IFCPROJECT('0Cmp000000000000000001',$,'P',$,$,$,$,(#2),#3);\n" ++
+        "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n" ++
+        "#3=IFCUNITASSIGNMENT((#5));\n" ++
+        "#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n" ++
+        "#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n" ++
+        "#6=IFCCARTESIANPOINT((0.,0.,0.));\n";
+    const footer = "ENDSEC;\nEND-ISO-10303-21;\n";
+
+    // 1. Truncated previews must not merge distinct class changes, properties, or placements.
+    {
+        const before = header ++
+            "#10=IFCWALL('0Cmp000000000000000010',$,'Wall',$,$,$,$,$,$);\n" ++
+            "#20=IFCWALL('0Cmp000000000000000020',$,'Wall',$,$,$,$,$,$);\n" ++ footer;
+        const after = header ++
+            "#10=IFCDOOR('0Cmp000000000000000010',$,'Wall',$,$,$,$,$,$,$,$,$,$);\n" ++
+            "#20=IFCSLAB('0Cmp000000000000000020',$,'Wall',$,$,$,$,$,$);\n" ++ footer;
+        const res = try ct.compareSources(before, after, .{
+            .group = .same_change,
+            .categories = types.Categories.init(.{ .attributes = true }),
+            .limits = .{ .preview_bytes = 3 },
+        });
+        defer res.destroy();
+        try t.expectEqual(@as(usize, 2), res.groups.len);
+        try t.expectEqual(@as(u64, 1), res.groups[0].count);
+        try t.expectEqual(@as(u64, 1), res.groups[1].count);
+    }
+
+    // 2. IfcPropertyBoundedValue lower-bound changes stay distinct and display changed bounds.
+    {
+        const before = header ++
+            "#10=IFCWALL('0Cmp000000000000000010',$,'Wall',$,$,$,$,$,$);\n" ++
+            "#11=IFCPROPERTYBOUNDEDVALUE('Data',$,IFCREAL(100.),IFCREAL(1.),$,$);\n" ++
+            "#12=IFCPROPERTYSET('0Cmp000000000000000012',$,'Pset_Test',$,(#11));\n" ++
+            "#13=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000013',$,$,$,(#10),#12);\n" ++
+            "#20=IFCWALL('0Cmp000000000000000020',$,'Wall',$,$,$,$,$,$);\n" ++
+            "#21=IFCPROPERTYBOUNDEDVALUE('Data',$,IFCREAL(100.),IFCREAL(1.),$,$);\n" ++
+            "#22=IFCPROPERTYSET('0Cmp000000000000000022',$,'Pset_Test',$,(#21));\n" ++
+            "#23=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000023',$,$,$,(#20),#22);\n" ++ footer;
+        const after = header ++
+            "#10=IFCWALL('0Cmp000000000000000010',$,'Wall',$,$,$,$,$,$);\n" ++
+            "#11=IFCPROPERTYBOUNDEDVALUE('Data',$,IFCREAL(100.),IFCREAL(2.),$,$);\n" ++
+            "#12=IFCPROPERTYSET('0Cmp000000000000000012',$,'Pset_Test',$,(#11));\n" ++
+            "#13=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000013',$,$,$,(#10),#12);\n" ++
+            "#20=IFCWALL('0Cmp000000000000000020',$,'Wall',$,$,$,$,$,$);\n" ++
+            "#21=IFCPROPERTYBOUNDEDVALUE('Data',$,IFCREAL(100.),IFCREAL(3.),$,$);\n" ++
+            "#22=IFCPROPERTYSET('0Cmp000000000000000022',$,'Pset_Test',$,(#21));\n" ++
+            "#23=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000023',$,$,$,(#20),#22);\n" ++ footer;
+        const res = try ct.compareSources(before, after, .{
+            .group = .same_change,
+            .categories = types.Categories.init(.{ .properties = true }),
+        });
+        defer res.destroy();
+        try t.expectEqual(@as(usize, 2), res.groups.len);
+        try t.expect(std.mem.indexOf(u8, res.groups[0].after.?.step, "LowerBoundValue=IFCREAL(2.)") != null or
+            std.mem.indexOf(u8, res.groups[0].after.?.step, "LowerBoundValue=IFCREAL(3.)") != null);
+        try t.expect(!std.mem.eql(u8, res.groups[0].after.?.step, res.groups[1].after.?.step));
+    }
+
+    // 3. IfcPropertyListValue uses multiset delta so [A, X]->[A] and [B, X]->[B] collapse into 1 group of 2.
+    {
+        const before = header ++
+            "#10=IFCWALL('0Cmp000000000000000010',$,'Wall',$,$,$,$,$,$);\n" ++
+            "#11=IFCPROPERTYLISTVALUE('Data',$,(IFCLABEL('A'),IFCLABEL('X')),$);\n" ++
+            "#12=IFCPROPERTYSET('0Cmp000000000000000012',$,'Pset_Test',$,(#11));\n" ++
+            "#13=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000013',$,$,$,(#10),#12);\n" ++
+            "#20=IFCWALL('0Cmp000000000000000020',$,'Wall',$,$,$,$,$,$);\n" ++
+            "#21=IFCPROPERTYLISTVALUE('Data',$,(IFCLABEL('B'),IFCLABEL('X')),$);\n" ++
+            "#22=IFCPROPERTYSET('0Cmp000000000000000022',$,'Pset_Test',$,(#21));\n" ++
+            "#23=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000023',$,$,$,(#20),#22);\n" ++ footer;
+        const after = header ++
+            "#10=IFCWALL('0Cmp000000000000000010',$,'Wall',$,$,$,$,$,$);\n" ++
+            "#11=IFCPROPERTYLISTVALUE('Data',$,(IFCLABEL('A')),$);\n" ++
+            "#12=IFCPROPERTYSET('0Cmp000000000000000012',$,'Pset_Test',$,(#11));\n" ++
+            "#13=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000013',$,$,$,(#10),#12);\n" ++
+            "#20=IFCWALL('0Cmp000000000000000020',$,'Wall',$,$,$,$,$,$);\n" ++
+            "#21=IFCPROPERTYLISTVALUE('Data',$,(IFCLABEL('B')),$);\n" ++
+            "#22=IFCPROPERTYSET('0Cmp000000000000000022',$,'Pset_Test',$,(#21));\n" ++
+            "#23=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000023',$,$,$,(#20),#22);\n" ++ footer;
+        const res = try ct.compareSources(before, after, .{
+            .group = .same_change,
+            .categories = types.Categories.init(.{ .properties = true }),
+        });
+        defer res.destroy();
+        try t.expectEqual(@as(usize, 1), res.groups.len);
+        try t.expectEqual(@as(u64, 2), res.groups[0].count);
+        try t.expectEqual(@as(usize, 2), res.groups[0].products.len);
+        try t.expectEqual(@as(usize, 1), res.groups[0].delta.?.removed.len);
+        try t.expectEqualStrings("IFCLABEL('X')", res.groups[0].delta.?.removed[0].item);
+    }
+
+    // 4a. Provenance groups report actual affected product IDs separated by class.
+    {
+        const before = header ++
+            "#40=IFCPERSON($,'Boss',$,$,$,$,$,$);\n" ++
+            "#41=IFCORGANIZATION($,'Org',$,$,$);\n" ++
+            "#42=IFCPERSONANDORGANIZATION(#40,#41,$);\n" ++
+            "#43=IFCAPPLICATION(#41,'1','MyApp','app');\n" ++
+            "#44=IFCOWNERHISTORY(#42,#43,$,.MODIFIED.,123,#42,#43,100);\n" ++
+            "#10=IFCWALL('0Cmp000000000000000010',#44,'Wall',$,$,$,$,$,$);\n" ++
+            "#20=IFCWALL('0Cmp000000000000000020',#44,'Wall',$,$,$,$,$,$);\n" ++
+            "#30=IFCSLAB('0Cmp000000000000000030',#44,'Wall',$,$,$,$,$,$);\n" ++ footer;
+        const after = header ++
+            "#40=IFCPERSON($,'Boss',$,$,$,$,$,$);\n" ++
+            "#41=IFCORGANIZATION($,'Org',$,$,$);\n" ++
+            "#42=IFCPERSONANDORGANIZATION(#40,#41,$);\n" ++
+            "#43=IFCAPPLICATION(#41,'1','MyApp','app');\n" ++
+            "#44=IFCOWNERHISTORY(#42,#43,$,.MODIFIED.,456,#42,#43,100);\n" ++
+            "#10=IFCWALL('0Cmp000000000000000010',#44,'Wall',$,$,$,$,$,$);\n" ++
+            "#20=IFCWALL('0Cmp000000000000000020',#44,'Wall',$,$,$,$,$,$);\n" ++
+            "#30=IFCSLAB('0Cmp000000000000000030',#44,'Wall',$,$,$,$,$,$);\n" ++ footer;
+        const res = try ct.compareSources(before, after, .{
+            .group = .same_change,
+            .categories = types.Categories.init(.{ .provenance = true }),
+        });
+        defer res.destroy();
+        try t.expectEqual(@as(usize, 2), res.groups.len);
+        try t.expectEqualStrings("IFCWALL", res.groups[0].entity_type);
+        try t.expectEqual(@as(u64, 2), res.groups[0].count);
+        try t.expectEqualSlices(u64, &.{ 10, 20 }, res.groups[0].products);
+        try t.expectEqualStrings("IFCSLAB", res.groups[1].entity_type);
+        try t.expectEqual(@as(u64, 1), res.groups[1].count);
+        try t.expectEqualSlices(u64, &.{30}, res.groups[1].products);
+    }
+
+    // 4b. Duplicate-GUID incidents stay separate by class and incident with count == products.len.
+    {
+        const before = header ++
+            "#10=IFCWALL('0Cmp000000000000000010',$,'W',$,$,$,$,$,$);\n" ++
+            "#20=IFCWALL('0Cmp000000000000000010',$,'W',$,$,$,$,$,$);\n" ++
+            "#30=IFCSLAB('0Cmp000000000000000030',$,'S',$,$,$,$,$,$);\n" ++
+            "#40=IFCSLAB('0Cmp000000000000000030',$,'S',$,$,$,$,$,$);\n" ++ footer;
+        const after = header ++ footer;
+        const res = try ct.compareSources(before, after, .{
+            .group = .same_change,
+            .categories = types.Categories.init(.{ .attributes = true }),
+        });
+        defer res.destroy();
+        try t.expectEqual(@as(usize, 2), res.groups.len);
+        for (res.groups) |g| {
+            try t.expectEqual(types.Kind.duplicate_guid, g.kind);
+            try t.expectEqual(@as(u64, 2), g.count);
+            try t.expectEqual(@as(usize, 2), g.products.len);
+            try t.expect(g.entity_type.len != 0);
+        }
+        try t.expect(!std.mem.eql(u8, res.groups[0].entity_type, res.groups[1].entity_type));
+    }
+
+    // 5. Work exhaustion while computing a list delta never emits a malformed raw-ID group.
+    {
+        const before = header ++
+            "#100=IFCPROPERTYSINGLEVALUE('A100',$,IFCLABEL('Foo'),$);\n" ++
+            "#101=IFCPROPERTYSINGLEVALUE('A101',$,IFCLABEL('Foo'),$);\n" ++
+            "#10=IFCPROPERTYSET('0Cmp000000000000000010',$,'P',$,(#100,#101));\n" ++ footer;
+        const after = header ++
+            "#100=IFCPROPERTYSINGLEVALUE('A100',$,IFCLABEL('Foo'),$);\n" ++
+            "#101=IFCPROPERTYSINGLEVALUE('A101',$,IFCLABEL('Foo'),$);\n" ++
+            "#10=IFCPROPERTYSET('0Cmp000000000000000010',$,'P',$,(#100));\n" ++ footer;
+        const res = try ct.compareSources(before, after, .{
+            .group = .same_change,
+            .categories = types.Categories.init(.{ .attributes = true }),
+            .limits = .{ .work = 16 },
+        });
+        defer res.destroy();
+        try t.expectEqual(result_mod.Status.partial, res.status);
+        for (res.groups) |g| {
+            // No raw-ID attribute_changed group without a delta.
+            if (g.kind == .attribute_changed and g.attribute != null and std.mem.eql(u8, g.attribute.?.name, "HasProperties")) {
+                try t.expect(g.delta != null);
+            }
+        }
+        _ = a;
+    }
 }

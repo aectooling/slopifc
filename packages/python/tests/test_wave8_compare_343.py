@@ -253,3 +253,166 @@ def test_invalid_group_option_and_identical_files(tmp_path: Path) -> None:
             assert page["next"] is None
     finally:
         model.close()
+
+
+def test_review_356_regressions_truncation_bounded_list_provenance_duplicates_work(tmp_path: Path) -> None:
+    """Regression coverage for all 5 Round-1 review findings on PR #356."""
+    head = (
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n"
+        "FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');\n"
+        "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+        "#1=IFCPROJECT('0Cmp000000000000000001',$,'P',$,$,$,$,(#2),#3);\n"
+        "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n"
+        "#3=IFCUNITASSIGNMENT((#5));\n"
+        "#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n"
+        "#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+        "#6=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#7=IFCDIRECTION((0.,0.,1.));\n"
+    )
+    tail = "ENDSEC;\nEND-ISO-10303-21;\n"
+
+    def g(i: int) -> str:
+        return f"0Cmp{i:018d}"
+
+    def wall(i: int, name: str = "Wall", kind: str = "IFCWALL", placement: str = "$", shape: str = "$", guid: str | None = None) -> str:
+        return f"#{i}={kind}('{guid or g(i)}',$,'{name}',$,$,{placement},{shape},$,$);\n"
+
+    def run_cmp(tag: str, a_rows: str, b_rows: str, category: str, **limits):
+        a_path = tmp_path / f"{tag}_a.ifc"
+        b_path = tmp_path / f"{tag}_b.ifc"
+        a_path.write_bytes((head + a_rows + tail).encode("utf-8"))
+        b_path.write_bytes((head + b_rows + tail).encode("utf-8"))
+        with slopifc.open_for_edit(a_path) as l, slopifc.open_for_edit(b_path) as r:
+            with l.acquire_view("current") as lv, r.acquire_view("current") as rv:
+                with slopifc.compare(lv, rv, group="same_change", categories=[category], limits=limits) as rep:
+                    return rep.summary["status"], rep.groups
+
+    # 1a. Property truncation (preview_bytes=1) must not merge F30->F60 and F30->F90.
+    def prop_rows(vals: list[str], wrapper: str = "IFCLABEL") -> str:
+        out = ""
+        for idx, v in enumerate(vals, 1):
+            k = 10 * idx
+            out += (
+                wall(k)
+                + f"#{k+1}=IFCPROPERTYSINGLEVALUE('FireRating',$,{wrapper}('{v}'),$);\n"
+                + f"#{k+2}=IFCPROPERTYSET('{g(k+2)}',$,'Pset_WallCommon',$,(#{k+1}));\n"
+                + f"#{k+3}=IFCRELDEFINESBYPROPERTIES('{g(k+3)}',$,$,$,(#{k}),#{k+2});\n"
+            )
+        return out
+
+    st, grps = run_cmp("rating_p1", prop_rows(["F30", "F30"]), prop_rows(["F60", "F90"]), "properties", preview_bytes=1)
+    assert st == "complete" and len(grps) == 2 and all(q["count"] == 1 for q in grps)
+
+    # 1b. Long IfcText > 4096 bytes differing only in the final character stays split under defaults.
+    st, grps = run_cmp("long_text", prop_rows(["F30", "F30"], "IFCTEXT"), prop_rows(["Z" * 4096 + "X", "Z" * 4096 + "Y"], "IFCTEXT"), "properties")
+    assert st == "complete" and len(grps) == 2 and all(q["count"] == 1 for q in grps)
+
+    # 1c. Placement truncation (preview_bytes=1) must not merge X=0->1 and X=0->2.
+    def place_rows(vals: list[int]) -> str:
+        out = ""
+        for idx, v in enumerate(vals, 1):
+            k = 10 * idx
+            out += (
+                wall(k, placement=f"#{k+1}")
+                + f"#{k+1}=IFCLOCALPLACEMENT($,#{k+2});\n"
+                + f"#{k+2}=IFCAXIS2PLACEMENT3D(#{k+3},$,$);\n"
+                + f"#{k+3}=IFCCARTESIANPOINT(({v}.,0.,0.));\n"
+            )
+        return out
+
+    st, grps = run_cmp("place_p1", place_rows([0, 0]), place_rows([1, 2]), "placement", preview_bytes=1)
+    assert st == "complete" and len(grps) == 2 and all(q["count"] == 1 for q in grps)
+
+    # 1d. Class change Wall->Door vs Wall->Slab with preview_bytes=3 stays split.
+    st, grps = run_cmp("type_p3", wall(10) + wall(20), wall(10, kind="IFCDOOR") + wall(20, kind="IFCSLAB"), "attributes", preview_bytes=3)
+    assert st == "complete" and len(grps) == 2 and all(q["count"] == 1 for q in grps)
+
+    # 2. IfcPropertyBoundedValue lower-bound changes stay distinct and display changed bounds.
+    def multi_prop(vals: list[str], kind: str) -> str:
+        out = ""
+        for idx, v in enumerate(vals, 1):
+            k = 10 * idx
+            out += (
+                wall(k)
+                + f"#{k+1}={kind}('Data',$,{v},$);\n"
+                + f"#{k+2}=IFCPROPERTYSET('{g(k+2)}',$,'Pset_Test',$,(#{k+1}));\n"
+                + f"#{k+3}=IFCRELDEFINESBYPROPERTIES('{g(k+3)}',$,$,$,(#{k}),#{k+2});\n"
+            )
+        return out
+
+    st, grps = run_cmp(
+        "bounded",
+        multi_prop(["IFCREAL(100.),IFCREAL(1.),$"] * 2, "IFCPROPERTYBOUNDEDVALUE"),
+        multi_prop(["IFCREAL(100.),IFCREAL(2.),$", "IFCREAL(100.),IFCREAL(3.),$"], "IFCPROPERTYBOUNDEDVALUE"),
+        "properties",
+    )
+    assert st == "complete" and len(grps) == 2
+    after_steps = {q["after"]["step"] for q in grps}
+    assert any("LowerBoundValue=IFCREAL(2.)" in s for s in after_steps)
+    assert any("LowerBoundValue=IFCREAL(3.)" in s for s in after_steps)
+
+    # 3. IfcPropertyListValue multiset delta collapses [A, X]->[A] and [B, X]->[B] into 1 group of 2.
+    st, grps = run_cmp(
+        "prop_list",
+        multi_prop(["(IFCLABEL('A'),IFCLABEL('X'))", "(IFCLABEL('B'),IFCLABEL('X'))"], "IFCPROPERTYLISTVALUE"),
+        multi_prop(["(IFCLABEL('A'))", "(IFCLABEL('B'))"], "IFCPROPERTYLISTVALUE"),
+        "properties",
+    )
+    assert st == "complete" and len(grps) == 1
+    assert grps[0]["count"] == 2 and grps[0]["products"] == ["10", "20"]
+    assert grps[0]["delta"] == {"removed": [{"item": "IFCLABEL('X')", "count": 1}], "added": []}
+
+    # 4a. Provenance groups report affected product IDs split by entity class.
+    def owner_rows(ts: int) -> str:
+        return (
+            "#40=IFCPERSON($,'Boss',$,$,$,$,$,$);\n"
+            "#41=IFCORGANIZATION($,'Org',$,$,$);\n"
+            "#42=IFCPERSONANDORGANIZATION(#40,#41,$);\n"
+            "#43=IFCAPPLICATION(#41,'1','MyApp','app');\n"
+            f"#44=IFCOWNERHISTORY(#42,#43,$,.MODIFIED.,{ts},#42,#43,100);\n"
+            + (wall(10) + wall(20) + wall(30, kind="IFCSLAB")).replace(",$,'Wall'", ",#44,'Wall'")
+        )
+
+    st, grps = run_cmp("history", owner_rows(123), owner_rows(456), "provenance")
+    assert st == "complete" and len(grps) == 2
+    by_type = {q["type"]: q for q in grps}
+    assert by_type["IFCWALL"]["count"] == 2 and by_type["IFCWALL"]["products"] == ["10", "20"]
+    assert by_type["IFCSLAB"]["count"] == 1 and by_type["IFCSLAB"]["products"] == ["30"]
+
+    # 4b. Duplicate-GUID unresolved incidents stay separate by class & incident with count == len(products).
+    st, grps = run_cmp(
+        "duplicate",
+        wall(10) + wall(20, guid=g(10)) + wall(30, kind="IFCSLAB") + wall(40, kind="IFCSLAB", guid=g(30)),
+        "",
+        "attributes",
+    )
+    assert st == "complete" and len(grps) == 2
+    dup_by_type = {q["type"]: q for q in grps}
+    assert dup_by_type["IFCWALL"]["count"] == 2 and dup_by_type["IFCWALL"]["products"] == ["10", "20"]
+    assert dup_by_type["IFCSLAB"]["count"] == 2 and dup_by_type["IFCSLAB"]["products"] == ["30", "40"]
+
+    # 5. Work exhaustion while computing list delta never emits a malformed raw-ID attribute_changed group.
+    pset_vals = (
+        "#100=IFCPROPERTYSINGLEVALUE('A100',$,IFCLABEL('Foo'),$);\n"
+        "#101=IFCPROPERTYSINGLEVALUE('A101',$,IFCLABEL('Foo'),$);\n"
+    )
+    st16, grps16 = run_cmp(
+        "work16",
+        pset_vals + f"#10=IFCPROPERTYSET('{g(10)}',$,'P',$,(#100,#101));\n",
+        pset_vals + f"#10=IFCPROPERTYSET('{g(10)}',$,'P',$,(#100));\n",
+        "attributes",
+        work=16,
+    )
+    assert st16 == "partial"
+    assert all(
+        not (q["kind"] == "attribute_changed" and (q.get("attribute") or {}).get("name") == "HasProperties" and q.get("delta") is None)
+        for q in grps16
+    )
+    st19, grps19 = run_cmp(
+        "work19",
+        pset_vals + f"#10=IFCPROPERTYSET('{g(10)}',$,'P',$,(#100,#101));\n",
+        pset_vals + f"#10=IFCPROPERTYSET('{g(10)}',$,'P',$,(#100));\n",
+        "attributes",
+        work=19,
+    )
+    assert st19 == "complete" and len(grps19) == 1 and grps19[0]["delta"] is not None

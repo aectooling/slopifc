@@ -247,7 +247,7 @@ fn compareInternal(backing: std.mem.Allocator, from: Endpoint, to: Endpoint, inp
     }
 
     var group_overrides: std.AutoHashMapUnmanaged(u32, groups_mod.Override) = .empty;
-    defer group_overrides.deinit(backing);
+    defer groups_mod.deinitOverrides(backing, &group_overrides);
     traverse(backing, from, to, request, result, audit, &group_overrides, &retry_full) catch |err| return if (retry_full and err == error.OutOfMemory) error.DeltaBudget else err;
     const start = timestamp(request);
     result.finalize(request.control) catch |err| {
@@ -992,11 +992,13 @@ fn compareUnits(run: *Run) !void {
         const comparison = units_mod.compare(lu, ru);
         if (comparison == .equivalent) continue;
         const reason = if (comparison == .different) "different" else "unresolved";
+        const from_unit_text = try unitText(run, lu);
+        const to_unit_text = try unitText(run, ru);
         const unit_type = try result.arena().dupe(u8, entry.unit_type);
-        try result.unit_status.append(result.arena(), .{ .unit_type = unit_type, .reason = reason, .from = try unitText(run, lu), .to = try unitText(run, ru) });
+        try result.unit_status.append(result.arena(), .{ .unit_type = unit_type, .reason = reason, .from = from_unit_text, .to = to_unit_text });
         if (std.mem.eql(u8, entry.unit_type, "LENGTHUNIT")) run.length_ok = false;
         if (std.mem.eql(u8, entry.unit_type, "PLANEANGLEUNIT")) run.angle_ok = false;
-        _ = try result.add(.{
+        const e = try result.add(.{
             .section = .unresolved,
             .kind = .unit_mismatch,
             .method = .unpaired,
@@ -1005,9 +1007,15 @@ fn compareUnits(run: *Run) !void {
             .detail = try std.fmt.allocPrint(result.arena(), "{s} {s}; scope project", .{ unit_type, reason }),
             .from = if (lu.id != 0) .{ .id = lu.id, .type_name = "" } else null,
             .to = if (ru.id != 0) .{ .id = ru.id, .type_name = "" } else null,
-            .before = try result.textValue(try unitText(run, lu), run.request.control),
-            .after = try result.textValue(try unitText(run, ru), run.request.control),
+            .before = try result.textValue(from_unit_text, run.request.control),
+            .after = try result.textValue(to_unit_text, run.request.control),
         });
+        if (run.request.group == .same_change) if (e) |idx| {
+            try run.group_overrides.put(run.a, idx, .{ .canonical = .{
+                .before_digest = groups_mod.textDigest(from_unit_text),
+                .after_digest = groups_mod.textDigest(to_unit_text),
+            } });
+        };
     };
     try control.sort(run.a, .traversal, result_mod.UnitStatus, result.unit_status.items, {}, struct {
         fn less(_: void, x: result_mod.UnitStatus, y: result_mod.UnitStatus) bool {
@@ -1207,13 +1215,25 @@ fn processPair(run: *Run, index: u32, pair: identity.Pair, pe: *PairEvidence) !v
     if (!std.mem.eql(u8, lname, rname)) {
         result.counts.type_changed += 1;
         const e = (try result.add(.{ .section = .entity, .kind = .type_changed, .method = pair.method, .key = key, .from = from_locator, .to = to_locator, .before = try result.textValue(lname, run.request.control), .after = try result.textValue(rname, run.request.control), .products = products })).?;
+        if (run.request.group == .same_change) {
+            try run.group_overrides.put(run.a, e, .{ .canonical = .{
+                .before_digest = groups_mod.textDigest(lname),
+                .after_digest = groups_mod.textDigest(rname),
+            } });
+        }
         if (product) |p| {
             result.products.items[p].type_changed = true;
             try result.products.items[p].entries.append(result.arena(), e);
         }
     }
     if (pair.method == .owner_path) {
-        _ = try result.add(.{ .section = .entity, .kind = .identity_changed, .method = .owner_path, .key = key, .from = from_locator, .to = to_locator, .before = try result.textValue(from_locator.guid, run.request.control), .after = try result.textValue(to_locator.guid, run.request.control), .subkey = 0 });
+        const e = try result.add(.{ .section = .entity, .kind = .identity_changed, .method = .owner_path, .key = key, .from = from_locator, .to = to_locator, .before = try result.textValue(from_locator.guid, run.request.control), .after = try result.textValue(to_locator.guid, run.request.control), .subkey = 0 });
+        if (run.request.group == .same_change) if (e) |idx| {
+            try run.group_overrides.put(run.a, idx, .{ .canonical = .{
+                .before_digest = groups_mod.textDigest(from_locator.guid),
+                .after_digest = groups_mod.textDigest(to_locator.guid),
+            } });
+        };
     }
     if (run.request.mode != .semantic) return;
     if (!pairAffected(run, fr, tr)) return;
@@ -1341,6 +1361,32 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
                 },
             }
         }
+        // Compute the group override BEFORE adding the entry so work exhaustion
+        // inside list-delta computation never leaves a raw-ID group behind.
+        var group_ov: ?groups_mod.Override = null;
+        if (run.request.group == .same_change) {
+            if (!incomplete) {
+                const list_delta = if (!nested_leaf)
+                    try groups_mod.computeListDelta(result.arena(), run.a, le, re, before, after, result.preview_bytes, run.request.control)
+                else
+                    null;
+                if (list_delta) |delta| {
+                    group_ov = .{ .list_delta = delta };
+                } else if (!nested_leaf) {
+                    group_ov = .{ .canonical = .{ .before_digest = pair[0].bytes, .after_digest = pair[1].bytes } };
+                } else {
+                    group_ov = .{ .canonical = .{
+                        .before_digest = groups_mod.trimmedTextDigest(before),
+                        .after_digest = groups_mod.trimmedTextDigest(after),
+                    } };
+                }
+            } else {
+                group_ov = .{ .canonical = .{
+                    .before_digest = groups_mod.trimmedTextDigest(before),
+                    .after_digest = groups_mod.trimmedTextDigest(after),
+                } };
+            }
+        }
         const entry: result_mod.Entry = .{
             .section = if (incomplete) .unresolved else .entity,
             .kind = if (incomplete) types.kindOfReason(reason) else .attribute_changed,
@@ -1359,22 +1405,10 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
             .source = source,
         };
         const e = try result.add(entry);
+        if (group_ov) |ov| if (e) |entry_idx| try run.group_overrides.put(run.a, entry_idx, ov);
         if (incomplete) {
             try unresolvedIn(run, product, reason, .attributes, also, e, if (reason == .over_budget) "depth_limit" else "");
-        } else {
-            if (run.request.group == .same_change) if (e) |entry_idx| {
-                const list_delta = if (!nested_leaf)
-                    try groups_mod.computeListDelta(result.arena(), run.a, le, re, before, after, result.preview_bytes, run.request.control)
-                else
-                    null;
-                if (list_delta) |delta| {
-                    try run.group_overrides.put(run.a, entry_idx, .{ .list_delta = delta });
-                } else if ((entry.before != null and entry.before.?.truncated) or (entry.after != null and entry.after.?.truncated)) {
-                    try run.group_overrides.put(run.a, entry_idx, .{ .truncated = .{ .before = pair[0].bytes, .after = pair[1].bytes } });
-                }
-            };
-            if (product) |p| try result.attribute(p, .attributes, index, e);
-        }
+        } else if (product) |p| try result.attribute(p, .attributes, index, e);
     }
 }
 
@@ -1438,6 +1472,16 @@ fn representation(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: ty
     switch (outcome.verdict) {
         .equal, .within => {},
         .changed => {
+            var shape_ov: ?groups_mod.ShapePair = null;
+            if (run.request.group == .same_change) {
+                const has_before = hasValue(ls.borrow, l, index);
+                const has_after = hasValue(rs.borrow, r, rindex);
+                const digests = try partDigests(run, pe, l, r, .representation, null);
+                shape_ov = .{
+                    .before = if (has_before) digests[0].bytes else null,
+                    .after = if (has_after) digests[1].bytes else null,
+                };
+            }
             const e = (try result.add(.{
                 .section = .representation,
                 .kind = .representation_changed,
@@ -1451,15 +1495,7 @@ fn representation(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: ty
                 .after = try result.value(outcome.after, "", run.request.control),
                 .products = products,
             })).?;
-            if (run.request.group == .same_change) {
-                const has_before = hasValue(ls.borrow, l, index);
-                const has_after = hasValue(rs.borrow, r, rindex);
-                const digests = try partDigests(run, pe, l, r, .representation, null);
-                try run.group_overrides.put(run.a, e, .{ .shape = .{
-                    .before = if (has_before) digests[0].bytes else null,
-                    .after = if (has_after) digests[1].bytes else null,
-                } });
-            }
+            if (shape_ov) |sh| try run.group_overrides.put(run.a, e, .{ .shape = sh });
             if (product) |p| {
                 try result.attribute(p, .representation, 0, e);
                 try run.product_representation.put(run.a, p, e);
@@ -1529,6 +1565,8 @@ fn placementPair(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: typ
         changed = d.translation > limit or d.basis > limit;
     }
     if (!changed) return;
+    const before_text = if (pl.status == .ok) try transformText(run, pl.transform, lscale) else "absent";
+    const after_text = if (pr.status == .ok) try transformText(run, pr.transform, rscale) else "absent";
     const e = (try result.add(.{
         .section = .placement,
         .kind = .placement_changed,
@@ -1536,11 +1574,17 @@ fn placementPair(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: typ
         .key = key,
         .from = fl,
         .to = tl,
-        .before = try result.textValue(if (pl.status == .ok) try transformText(run, pl.transform, lscale) else "absent", run.request.control),
-        .after = try result.textValue(if (pr.status == .ok) try transformText(run, pr.transform, rscale) else "absent", run.request.control),
+        .before = try result.textValue(before_text, run.request.control),
+        .after = try result.textValue(after_text, run.request.control),
         .detail = try std.fmt.allocPrint(result.arena(), "tolerance_m {e}", .{limit}),
         .products = products,
     })).?;
+    if (run.request.group == .same_change) {
+        try run.group_overrides.put(run.a, e, .{ .canonical = .{
+            .before_digest = groups_mod.textDigest(before_text),
+            .after_digest = groups_mod.textDigest(after_text),
+        } });
+    }
     try result.attribute(product, .placement, 0, e);
 }
 
@@ -1562,10 +1606,16 @@ fn provenancePair(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, fl: result
     // One entry per distinct owner-history pair; roots are counted.
     const group = try run.provenance_groups.getOrPut(run.a, .{ lid, rid });
     if (group.found_existing) {
-        result.entries.items[group.value_ptr.*].count += 1;
+        const idx = group.value_ptr.*;
+        result.entries.items[idx].count += 1;
+        if (run.request.group == .same_change) {
+            if (run.group_overrides.getPtr(idx)) |ov| switch (ov.*) {
+                .provenance => |*prov| try prov.subjects.append(run.a, .{ .id = fl.id, .type_name = fl.type_name }),
+                else => {},
+            };
+        }
         return;
     }
-    _ = fl;
     _ = tl;
     const e = try result.add(.{
         .section = if (unresolved != null) .unresolved else .provenance,
@@ -1586,6 +1636,16 @@ fn provenancePair(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, fl: result
         return;
     };
     group.value_ptr.* = index;
+    if (run.request.group == .same_change) {
+        var subjects: std.ArrayList(groups_mod.Subject) = .empty;
+        errdefer subjects.deinit(run.a);
+        try subjects.append(run.a, .{ .id = fl.id, .type_name = fl.type_name });
+        try run.group_overrides.put(run.a, index, .{ .provenance = .{
+            .before_digest = roots[0].bytes,
+            .after_digest = roots[1].bytes,
+            .subjects = subjects,
+        } });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1758,25 +1818,11 @@ fn relationships(run: *Run, lslot: u32, rslot: u32, key: []const u8, method: typ
                 if (k.tag == 'X' and unresolved == null) unresolved = k.reason;
             };
             if (!same or unresolved != null) {
-                const products = try result.arena().dupe(u32, &.{product});
-                const e = try result.add(.{
-                    .section = if (unresolved != null) .unresolved else .relationship,
-                    .kind = if (unresolved) |reason| types.kindOfReason(reason) else .membership_changed,
-                    .method = method,
-                    .key = key,
-                    .from = fl,
-                    .to = tl,
-                    .role = role.key(),
-                    .field = .{ .key = role.key(), .kind = "role", .set = "", .path = &.{}, .editable = false },
-                    .before = try result.textValue(try keysText(run, .from, keys[0].items), run.request.control),
-                    .after = try result.textValue(try keysText(run, .to, keys[1].items), run.request.control),
-                    .reason = unresolved,
-                    .locators = try keyLocators(run, &keys),
-                    .subkey = @backingInt(role),
-                    .products = products,
-                });
-                if (unresolved) |reason| try result.markUnresolved(product, reason, .relationships, e) else {
-                    if (run.request.group == .same_change) if (e) |entry_idx| {
+                const before_keys = try keysText(run, .from, keys[0].items);
+                const after_keys = try keysText(run, .to, keys[1].items);
+                var rel_ov: ?groups_mod.Override = null;
+                if (run.request.group == .same_change) {
+                    if (unresolved == null) {
                         const lnames = try run.a.alloc([]const u8, keys[0].items.len);
                         defer run.a.free(lnames);
                         for (keys[0].items, lnames, 0..) |k, *dst, idx| {
@@ -1801,11 +1847,39 @@ fn relationships(run: *Run, lslot: u32, rslot: u32, key: []const u8, method: typ
                             rnames,
                             run.request.control,
                         )) |delta| {
-                            try run.group_overrides.put(a, entry_idx, .{ .list_delta = delta });
+                            rel_ov = .{ .list_delta = delta };
+                        } else {
+                            rel_ov = .{ .canonical = .{
+                                .before_digest = groups_mod.textDigest(before_keys),
+                                .after_digest = groups_mod.textDigest(after_keys),
+                            } };
                         }
-                    };
-                    try result.attribute(product, .relationships, @backingInt(role), e);
+                    } else {
+                        rel_ov = .{ .canonical = .{
+                            .before_digest = groups_mod.textDigest(before_keys),
+                            .after_digest = groups_mod.textDigest(after_keys),
+                        } };
+                    }
                 }
+                const products = try result.arena().dupe(u32, &.{product});
+                const e = try result.add(.{
+                    .section = if (unresolved != null) .unresolved else .relationship,
+                    .kind = if (unresolved) |reason| types.kindOfReason(reason) else .membership_changed,
+                    .method = method,
+                    .key = key,
+                    .from = fl,
+                    .to = tl,
+                    .role = role.key(),
+                    .field = .{ .key = role.key(), .kind = "role", .set = "", .path = &.{}, .editable = false },
+                    .before = try result.textValue(before_keys, run.request.control),
+                    .after = try result.textValue(after_keys, run.request.control),
+                    .reason = unresolved,
+                    .locators = try keyLocators(run, &keys),
+                    .subkey = @backingInt(role),
+                    .products = products,
+                });
+                if (rel_ov) |ov| if (e) |entry_idx| try run.group_overrides.put(a, entry_idx, ov);
+                if (unresolved) |reason| try result.markUnresolved(product, reason, .relationships, e) else try result.attribute(product, .relationships, @backingInt(role), e);
             }
         }
     }
@@ -1883,17 +1957,26 @@ fn properties(run: *Run, lslot: u32, rslot: u32, key: []const u8, method: types.
             },
         };
         const subject = std.hash.Wyhash.hash(@backingInt(f.kind), f.key);
+        var prop_ov: ?groups_mod.Override = null;
         switch (order) {
             .lt => {
+                const x = lf[i];
                 entry.kind = .property_removed;
-                entry.before = try fieldValue(run, ls, lf[i]);
-                entry.field.?.source_from = @tagName(lf[i].source);
+                entry.before = try fieldValue(run, ls, x);
+                entry.field.?.source_from = @tagName(x.source);
+                if (run.request.group == .same_change) {
+                    prop_ov = try propertyGroupOverride(run, x, null);
+                }
                 i += 1;
             },
             .gt => {
+                const y = rf[j];
                 entry.kind = .property_added;
-                entry.after = try fieldValue(run, rs, rf[j]);
-                entry.field.?.source_to = @tagName(rf[j].source);
+                entry.after = try fieldValue(run, rs, y);
+                entry.field.?.source_to = @tagName(y.source);
+                if (run.request.group == .same_change) {
+                    prop_ov = try propertyGroupOverride(run, null, y);
+                }
                 j += 1;
             },
             .eq => {
@@ -1915,6 +1998,9 @@ fn properties(run: *Run, lslot: u32, rslot: u32, key: []const u8, method: types.
                         entry.before = try fieldValue(run, ls, x);
                         entry.after = try fieldValue(run, rs, y);
                         const e = try result.add(entry);
+                        if (run.request.group == .same_change) if (e) |idx| {
+                            try run.group_overrides.put(run.a, idx, .{ .canonical = .{ .before_digest = x.digest, .after_digest = y.digest } });
+                        };
                         try result.markUnresolved(product, .unit_mismatch, .properties, e);
                         continue;
                     }
@@ -1927,6 +2013,9 @@ fn properties(run: *Run, lslot: u32, rslot: u32, key: []const u8, method: types.
                     entry.before = try fieldValue(run, ls, x);
                     entry.after = try fieldValue(run, rs, y);
                     const e = try result.add(entry);
+                    if (run.request.group == .same_change) if (e) |idx| {
+                        try run.group_overrides.put(run.a, idx, .{ .canonical = .{ .before_digest = x.digest, .after_digest = y.digest } });
+                    };
                     try result.markUnresolved(product, .incomplete_reference, .properties, e);
                     continue;
                 }
@@ -1938,8 +2027,14 @@ fn properties(run: *Run, lslot: u32, rslot: u32, key: []const u8, method: types.
                     entry.before = try fieldValue(run, ls, x);
                     entry.after = try fieldValue(run, rs, y);
                     const e = try result.add(entry);
+                    if (run.request.group == .same_change) if (e) |idx| {
+                        try run.group_overrides.put(run.a, idx, .{ .canonical = .{ .before_digest = x.digest, .after_digest = y.digest } });
+                    };
                     try result.markUnresolved(product, .ambiguous, .properties, e);
                     continue;
+                }
+                if (run.request.group == .same_change) {
+                    prop_ov = try propertyGroupOverride(run, x, y);
                 }
                 if (x.value_attr != ev.none16) entry.source = .{ .from = rowId(ls, x.row), .to = rowId(rs, y.row), .attribute = x.value_attr };
                 entry.kind = if (same) .source_changed else .property_changed;
@@ -1948,8 +2043,98 @@ fn properties(run: *Run, lslot: u32, rslot: u32, key: []const u8, method: types.
             },
         }
         const e = (try result.add(entry)).?;
+        if (prop_ov) |ov| try run.group_overrides.put(run.a, e, ov);
         try result.attribute(product, .properties, subject, e);
     }
+}
+
+fn isMultiFieldPropertyRow(state: *const SideState, field: routing.Field, row: pin.Row) bool {
+    if (field.row == field.set_row) return false;
+    const flags = state.table.flagsOf(row.type_id);
+    return !flags.single_value and !flags.quantity;
+}
+
+fn isListPropertyType(type_name: []const u8) bool {
+    return std.mem.eql(u8, type_name, "IFCPROPERTYLISTVALUE") or
+        std.mem.eql(u8, type_name, "IFCPROPERTYENUMERATEDVALUE");
+}
+
+fn propertyGroupOverride(run: *Run, left_opt: ?routing.Field, right_opt: ?routing.Field) !groups_mod.Override {
+    const ls = &run.sides[0];
+    const rs = &run.sides[1];
+    const result = run.result;
+    const control = run.request.control;
+
+    if (left_opt != null and right_opt != null) {
+        const x = left_opt.?;
+        const y = right_opt.?;
+        const lrow_opt = ls.borrow.rowAt(x.row);
+        const rrow_opt = rs.borrow.rowAt(y.row);
+        if (lrow_opt != null and rrow_opt != null) {
+            const lrow = lrow_opt.?;
+            const rrow = rrow_opt.?;
+            const ltype = ls.table.typeName(lrow.type_id);
+            const rtype = rs.table.typeName(rrow.type_id);
+            if (isListPropertyType(ltype) and std.mem.eql(u8, ltype, rtype)) {
+                const lcount = ls.borrow.attributeCount(lrow);
+                const rcount = rs.borrow.attributeCount(rrow);
+                var extra_equal = lcount == rcount;
+                if (extra_equal) {
+                    var ai: u16 = 3;
+                    while (ai < lcount) : (ai += 1) {
+                        const ld = try ls.evidence.attributeDigest(lrow, ai);
+                        const rd = try rs.evidence.attributeDigest(rrow, ai);
+                        if (!ld.eql(rd) or ld.flags.incomplete() or rd.flags.incomplete()) {
+                            extra_equal = false;
+                            break;
+                        }
+                    }
+                }
+                if (extra_equal) {
+                    const lraw = ls.borrow.attribute(lrow, 2) orelse "";
+                    const rraw = rs.borrow.attribute(rrow, 2) orelse "";
+                    if (try groups_mod.computeListDelta(result.arena(), run.a, &ls.evidence, &rs.evidence, lraw, rraw, result.preview_bytes, control)) |delta| {
+                        return .{ .list_delta = delta };
+                    }
+                }
+            }
+            if (isMultiFieldPropertyRow(ls, x, lrow) or isMultiFieldPropertyRow(rs, y, rrow)) {
+                return .{ .canonical = .{
+                    .before_digest = x.digest,
+                    .after_digest = y.digest,
+                    .before_value = try groups_mod.formatMultiFieldProperty(result.arena(), &ls.evidence, lrow, result.preview_bytes, control),
+                    .after_value = try groups_mod.formatMultiFieldProperty(result.arena(), &rs.evidence, rrow, result.preview_bytes, control),
+                    .replace_values = true,
+                } };
+            }
+        }
+        return .{ .canonical = .{ .before_digest = x.digest, .after_digest = y.digest } };
+    }
+
+    if (left_opt) |x| {
+        if (ls.borrow.rowAt(x.row)) |lrow| if (isMultiFieldPropertyRow(ls, x, lrow)) {
+            return .{ .canonical = .{
+                .before_digest = x.digest,
+                .after_digest = null,
+                .before_value = try groups_mod.formatMultiFieldProperty(result.arena(), &ls.evidence, lrow, result.preview_bytes, control),
+                .after_value = null,
+                .replace_values = true,
+            } };
+        };
+        return .{ .canonical = .{ .before_digest = x.digest, .after_digest = null } };
+    }
+
+    const y = right_opt.?;
+    if (rs.borrow.rowAt(y.row)) |rrow| if (isMultiFieldPropertyRow(rs, y, rrow)) {
+        return .{ .canonical = .{
+            .before_digest = null,
+            .after_digest = y.digest,
+            .before_value = null,
+            .after_value = try groups_mod.formatMultiFieldProperty(result.arena(), &rs.evidence, rrow, result.preview_bytes, control),
+            .replace_values = true,
+        } };
+    };
+    return .{ .canonical = .{ .before_digest = null, .after_digest = y.digest } };
 }
 
 fn rowId(state: *SideState, slot: u32) u64 {
@@ -2168,7 +2353,7 @@ fn headerProvenance(run: *Run) !void {
             const rv = if (re) |t| lazy.scan(t) else null;
             const same = if (lv != null and rv != null) (try run.sides[0].evidence.valueDigest(lv.?)).eql(try run.sides[1].evidence.valueDigest(rv.?)) else (lv == null and rv == null);
             if (same) continue;
-            _ = try result.add(.{
+            const e = try result.add(.{
                 .section = .provenance,
                 .kind = .header_changed,
                 .method = .unpaired,
@@ -2178,6 +2363,12 @@ fn headerProvenance(run: *Run) !void {
                 .after = try result.value(re orelse "", "", run.request.control),
                 .subkey = index,
             });
+            if (run.request.group == .same_change) if (e) |idx| {
+                try run.group_overrides.put(run.a, idx, .{ .canonical = .{
+                    .before_digest = groups_mod.trimmedTextDigest(le orelse ""),
+                    .after_digest = groups_mod.trimmedTextDigest(re orelse ""),
+                } });
+            };
         }
     }
 }

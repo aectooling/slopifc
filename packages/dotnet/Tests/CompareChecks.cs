@@ -193,5 +193,74 @@ internal static class CompareChecks
         {
             if (File.Exists(path)) File.Delete(path);
         }
+
+        // Regression checks for PR #356 review findings (truncation, bounded/list properties, provenance, duplicates).
+        RunGroupingRegressionChecks(check);
+    }
+
+    private static void RunGroupingRegressionChecks(Action<bool, string> check)
+    {
+        const string head =
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n" +
+            "FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');\n" +
+            "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n" +
+            "#1=IFCPROJECT('0Cmp000000000000000001',$,'P',$,$,$,$,(#2),#3);\n" +
+            "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n" +
+            "#3=IFCUNITASSIGNMENT((#5));\n#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n" +
+            "#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n#6=IFCCARTESIANPOINT((0.,0.,0.));\n";
+        const string tail = "ENDSEC;\nEND-ISO-10303-21;\n";
+
+        IfcComparison Run(string a, string b, IfcCompareOptions opts)
+        {
+            using var ma = IfcEditModel.Open(System.Text.Encoding.UTF8.GetBytes(head + a + tail));
+            using var mb = IfcEditModel.Open(System.Text.Encoding.UTF8.GetBytes(head + b + tail));
+            using var va = ma.AcquireView(IfcViewSelector.Current);
+            using var vb = mb.AcquireView(IfcViewSelector.Current);
+            return IfcComparison.Compare(va, vb, opts);
+        }
+
+        // 1. preview_bytes=1 must not merge distinct property changes.
+        string pBefore =
+            "#10=IFCWALL('0Cmp000000000000000010',$,'W',$,$,$,$,$,$);\n" +
+            "#11=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('F30'),$);\n" +
+            "#12=IFCPROPERTYSET('0Cmp000000000000000012',$,'Pset_WallCommon',$,(#11));\n" +
+            "#13=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000013',$,$,$,(#10),#12);\n" +
+            "#20=IFCWALL('0Cmp000000000000000020',$,'W',$,$,$,$,$,$);\n" +
+            "#21=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('F30'),$);\n" +
+            "#22=IFCPROPERTYSET('0Cmp000000000000000022',$,'Pset_WallCommon',$,(#21));\n" +
+            "#23=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000023',$,$,$,(#20),#22);\n";
+        string pAfter = pBefore.Replace("11=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('F30')", "11=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('F60')")
+            .Replace("21=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('F30')", "21=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('F90')");
+        using (var r = Run(pBefore, pAfter, new() { Group = IfcCompareGroupMode.SameChange, Categories = IfcCompareCategories.Properties, Limits = new() { PreviewBytes = 1 } }))
+        {
+            check(r.Groups is not null && r.Groups.Count == 2 && r.Groups.All(g => g.GetProperty("count").GetInt64() == 1),
+                "#343: preview_bytes=1 keeps distinct property changes separate");
+        }
+
+        // 2. IfcPropertyListValue multiset delta collapses [A, X]->[A] and [B, X]->[B].
+        string lBefore =
+            "#10=IFCWALL('0Cmp000000000000000010',$,'W',$,$,$,$,$,$);\n" +
+            "#11=IFCPROPERTYLISTVALUE('Data',$,(IFCLABEL('A'),IFCLABEL('X')),$);\n" +
+            "#12=IFCPROPERTYSET('0Cmp000000000000000012',$,'Pset_Test',$,(#11));\n" +
+            "#13=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000013',$,$,$,(#10),#12);\n" +
+            "#20=IFCWALL('0Cmp000000000000000020',$,'W',$,$,$,$,$,$);\n" +
+            "#21=IFCPROPERTYLISTVALUE('Data',$,(IFCLABEL('B'),IFCLABEL('X')),$);\n" +
+            "#22=IFCPROPERTYSET('0Cmp000000000000000022',$,'Pset_Test',$,(#21));\n" +
+            "#23=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000023',$,$,$,(#20),#22);\n";
+        string lAfter =
+            "#10=IFCWALL('0Cmp000000000000000010',$,'W',$,$,$,$,$,$);\n" +
+            "#11=IFCPROPERTYLISTVALUE('Data',$,(IFCLABEL('A')),$);\n" +
+            "#12=IFCPROPERTYSET('0Cmp000000000000000012',$,'Pset_Test',$,(#11));\n" +
+            "#13=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000013',$,$,$,(#10),#12);\n" +
+            "#20=IFCWALL('0Cmp000000000000000020',$,'W',$,$,$,$,$,$);\n" +
+            "#21=IFCPROPERTYLISTVALUE('Data',$,(IFCLABEL('B')),$);\n" +
+            "#22=IFCPROPERTYSET('0Cmp000000000000000022',$,'Pset_Test',$,(#21));\n" +
+            "#23=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000023',$,$,$,(#20),#22);\n";
+        using (var r = Run(lBefore, lAfter, new() { Group = IfcCompareGroupMode.SameChange, Categories = IfcCompareCategories.Properties }))
+        {
+            check(r.Groups is not null && r.Groups.Count == 1 && r.Groups[0].GetProperty("count").GetInt64() == 2 &&
+                r.Groups[0].GetProperty("delta").GetProperty("removed")[0].GetProperty("item").GetString() == "IFCLABEL('X')",
+                "#343: IfcPropertyListValue multiset delta collapses shared removed element");
+        }
     }
 }
