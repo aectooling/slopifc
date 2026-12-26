@@ -267,6 +267,9 @@ pub fn relRole(table: *const ev.TypeTable, t: u16) ?RelRole {
         .{ .id = ids.rel_group, .role = .{ .relating = 6, .related = 4 } },
         .{ .id = ids.rel_voids, .role = .{ .relating = 4, .related = 5 } },
         .{ .id = ids.rel_fills, .role = .{ .relating = 4, .related = 5 } },
+        .{ .id = ids.rel_boundary, .role = .{ .relating = 4, .related = 5 } },
+        .{ .id = ids.rel_ports, .role = .{ .relating = 4, .related = 5 } },
+        .{ .id = ids.rel_port_element, .role = .{ .relating = 4, .related = 5 } },
     };
     for (entries) |entry| if (entry.id) |id| if (table.schema.isA(t, id)) return entry.role;
     return null;

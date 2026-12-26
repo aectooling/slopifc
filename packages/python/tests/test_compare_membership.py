@@ -1,0 +1,186 @@
+"""Product attribution for space boundaries and connected ports (#152)."""
+
+import pytest
+
+import slopifc
+from slopifc import Enumeration as E, Ref
+
+
+def _file(records, schema="IFC4"):
+    return f"""ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION((''),'2;1');
+FILE_NAME('membership.ifc','2026-01-01T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('{schema}'));
+ENDSEC;
+DATA;
+{records}
+ENDSEC;
+END-ISO-10303-21;
+""".encode()
+
+
+def _compare(model, **options):
+    options.setdefault("categories", ["attributes", "relationships"])
+    with model.compare(**options) as auto, model.compare(fast_path_off=True, **options) as full:
+        assert auto.content_summary_bytes == full.content_summary_bytes
+        assert auto.page("products") == full.page("products")
+        assert auto.page("entries") == full.page("entries")
+        assert auto.groups == full.groups
+        rows = auto.page("entries")["rows"]
+        for product in auto.page("products")["rows"]:
+            key = product["key"]
+            assert auto.page(product=key)["rows"] == [row for row in rows if key in row["products"]]
+        return auto.summary, rows
+
+
+def _members(rows):
+    return {row["from"]["id"]: row for row in rows if row["kind"] == "membership_changed"}
+
+
+@pytest.mark.parametrize("schema,level,extra", [
+    ("IFC2X3", "", ""),
+    ("IFC4", "", ""),
+    ("IFC4", "1STLEVEL", ",$"),
+    ("IFC4", "2NDLEVEL", ",$,$"),
+])
+def test_boundary_both_directions_and_optional_element(schema, level, extra):
+    wall_tail = "$" if schema == "IFC2X3" else "$,$"
+    records = f"""#1=IFCSPACE('0000000000000000000001',$,'Room',$,$,$,$,$,.ELEMENT.,$,$);
+#2=IFCWALL('0000000000000000000002',$,'A',$,$,$,$,{wall_tail});
+#3=IFCWALL('0000000000000000000003',$,'B',$,$,$,$,{wall_tail});
+#4=IFCRELSPACEBOUNDARY{level}('0000000000000000000004',$,$,$,#1,#2,$,.PHYSICAL.,.INTERNAL.{extra});"""
+    with slopifc.open_for_edit_bytes(_file(records, schema)) as model:
+        model.commit([(4, 5, Ref(3))])
+        summary, rows = _compare(model, group="same_change")
+        assert summary["execution"]["fast_path"]
+        assert summary["counts"]["products"]["changed"] == 3
+        assert rows[0]["kind"] == "attribute_changed" and rows[0]["products"] == []
+        changes = _members(rows)
+        assert {k: e["role"] for k, e in changes.items()} == {
+            "1": "BoundaryElements", "2": "BoundedSpaces", "3": "BoundedSpaces",
+        }
+        assert [loc["id"] for loc in changes["1"]["locators"]] == ["2", "3"]
+        # IFC2X3 allows omission. IFC4 requires RelatedBuildingElement.
+        if schema != "IFC2X3":
+            return
+        model.commit([(4, 5, None)])
+        summary, rows = _compare(model, categories=["relationships"])
+        assert _members(rows).keys() == {"1", "2"}
+        assert summary["coverage"]["relationships"]["state"] == "complete"
+        assert _members(rows)["1"]["after"]["value"] == ""
+
+
+def test_boundary_payload_and_identity_are_not_membership():
+    records = """#1=IFCSPACE('0000000000000000000001',$,'Room',$,$,$,$,$,.ELEMENT.,$,$);
+#2=IFCWALL('0000000000000000000002',$,'Wall',$,$,$,$,$,$);
+#3=IFCRELSPACEBOUNDARY2NDLEVEL('0000000000000000000003',$,$,$,#1,#2,$,.PHYSICAL.,.INTERNAL.,$,$);
+#4=IFCRELSPACEBOUNDARY2NDLEVEL('0000000000000000000004',$,$,$,#9,#2,$,.PHYSICAL.,.INTERNAL.,$,$);
+#5=IFCCONNECTIONSURFACEGEOMETRY(#6,$);
+#6=IFCPLANE(#7);
+#7=IFCAXIS2PLACEMENT3D(#8,$,$);
+#8=IFCCARTESIANPOINT((0.,0.,0.));
+#9=IFCSPACE('0000000000000000000009',$,'Other',$,$,$,$,$,.ELEMENT.,$,$);"""
+    with slopifc.open_for_edit_bytes(_file(records)) as model:
+        model.commit([(3, 6, Ref(5)), (3, 7, E("VIRTUAL")), (3, 8, E("EXTERNAL")), (3, 10, Ref(4))])
+        summary, rows = _compare(model)
+        assert summary["counts"]["products"]["changed"] == 0
+        assert [r["attribute"]["index"] for r in rows] == [6, 7, 8, 10]
+        model.commit([(3, 0, "0000000000000000000013")])
+        _, rows = _compare(model)
+        assert any(r["kind"] == "identity_changed" and r["method"] == "owner_path" for r in rows)
+        assert not _members(rows)
+
+
+def _pipes(schema="IFC4"):
+    kind = "IFCFLOWSEGMENT" if schema == "IFC2X3" else "IFCPIPESEGMENT"
+    tail = "$" if schema == "IFC2X3" else "$,.RIGIDSEGMENT."
+    port_extra = "" if schema == "IFC2X3" else ",.PIPE.,.CHILLEDWATER."
+    return "".join(
+        f"#{n}={kind}('{n:022}',$,'{name}',$,$,$,$,{tail});\n"
+        f"#{n+10}=IFCDISTRIBUTIONPORT('{n+10:022}',$,'End',$,$,$,$,.SOURCEANDSINK.{port_extra});\n"
+        for n, name in enumerate("ABC", 1)
+    )
+
+
+def _owner(n, legacy=False):
+    if legacy:
+        return f"#{n+20}=IFCRELCONNECTSPORTTOELEMENT('{n+20:022}',$,$,$,#{n+10},#{n});\n"
+    return f"#{n+20}=IFCRELNESTS('{n+20:022}',$,$,$,#{n},(#{n+10}));\n"
+
+
+JOINT = "#30=IFCRELCONNECTSPORTS('0000000000000000000030',$,$,$,#11,#12,#3);\n"
+
+
+@pytest.mark.parametrize("schema", ["IFC4", "IFC2X3"])
+def test_joint_changes_owners_only_and_ignores_realizer(schema):
+    owners = "".join(_owner(n, schema == "IFC2X3") for n in (3, 1, 2))
+    with slopifc.open_for_edit_bytes(_file(JOINT + owners + _pipes(schema), schema)) as model:
+        model.commit([(30, 5, Ref(13))])
+        summary, rows = _compare(model, group="same_change")
+        assert summary["counts"]["products"]["changed"] == 3
+        assert rows[0]["from"]["type"] == "IFCRELCONNECTSPORTS" and not rows[0]["products"]
+        members = _members(rows)
+        assert members.keys() == {"1", "2", "3"}
+        assert all(m["role"] == "PortConnections" for m in members.values())
+        assert [(loc["side"], loc["id"]) for loc in members["1"]["locators"]] == [("from", "2"), ("to", "3")]
+        assert not _members(_compare(model, categories=["attributes"])[1])
+        model.commit([(30, 4, Ref(12)), (30, 5, Ref(11)), (30, 6, Ref(1))])
+        _, rows = _compare(model)
+        assert not _members(rows)
+        model.commit([(30, 4, Ref(11)), (30, 5, Ref(12)), (30, 0, "0000000000000000000031")])
+        _, rows = _compare(model)
+        assert any(r["kind"] == "identity_changed" and r["method"] == "owner_path" for r in rows)
+        assert not _members(rows)
+
+
+def test_mixed_ownership_deduplicates_claims_but_counts_parallel_joints():
+    duplicate = "#24=IFCRELCONNECTSPORTTOELEMENT('0000000000000000000024',$,$,$,#11,#1);\n"
+    parallel = JOINT.replace("30", "31")
+    records = JOINT + _owner(2, True) + duplicate + _pipes() + _owner(1) + _owner(3) + parallel
+    with slopifc.open_for_edit_bytes(_file(records)) as model:
+        model.commit([(30, 0, "0000000000000000000040"), (30, 6, Ref(2))])
+        _, rows = _compare(model)
+        assert not _members(rows)
+        model.commit([(30, 5, Ref(13))])
+        _, rows = _compare(model, categories=["relationships"], group="same_change")
+        assert [loc["id"] for loc in _members(rows)["1"]["locators"]] == ["2", "2", "2", "3"]
+
+
+def test_legacy_owner_move_preserves_the_joint_and_routes_all_three_elements():
+    records = JOINT + _owner(2, True) + _pipes("IFC2X3") + _owner(1, True)
+    with slopifc.open_for_edit_bytes(_file(records, "IFC2X3")) as model:
+        model.commit([(22, 5, Ref(3))])
+        _, rows = _compare(model)
+        assert rows[0]["from"]["type"] == "IFCRELCONNECTSPORTTOELEMENT"
+        assert _members(rows).keys() == {"1", "2", "3"}
+
+
+@pytest.mark.parametrize("bad", ["#3", "#11", "#999"])
+def test_conflicting_or_invalid_owner_leaves_the_paired_joint_unproven(bad):
+    owners = _owner(1) + _owner(2, True) + _owner(3)
+    extra = "#24=IFCRELCONNECTSPORTTOELEMENT('0000000000000000000024',$,$,$,#12,#2);\n"
+    # Compare independent models so a dangling owner can be represented too.
+    left = _file(_pipes() + owners + JOINT + extra)
+    right = _file(JOINT + extra.replace("#12,#2", f"#12,{bad}") + owners + _pipes())
+    with (
+        slopifc.open_for_edit_bytes(left) as first,
+        slopifc.open_for_edit_bytes(right) as second,
+        first.acquire_view("current") as x,
+        second.acquire_view("current") as y,
+    ):
+        for a, b in ((x, y), (y, x)):
+            with slopifc.compare(a, b, categories=["attributes", "relationships"]) as result:
+                assert result.summary["coverage"]["relationships"]["state"] == "partial"
+                rows = result.page()["rows"]
+                assert not _members(rows)
+                assert any(r["from"]["id"] == "24" for r in rows)
+                assert {r["from"]["id"] for r in rows if r.get("role") == "PortConnections"} == {"1", "2"}
+
+
+def test_joint_without_either_owner_still_qualifies_coverage():
+    with slopifc.open_for_edit_bytes(_file(_pipes() + JOINT)) as model:
+        model.commit([(30, 5, Ref(13))])
+        summary, rows = _compare(model)
+        assert summary["coverage"]["relationships"]["state"] == "partial"
+        assert [(r["kind"], r["products"]) for r in rows] == [("attribute_changed", [])]

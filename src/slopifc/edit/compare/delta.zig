@@ -66,6 +66,18 @@ pub const Delta = struct {
         const a = self.a;
         const control = self.control;
 
+        // Port neighbours depend on two ownership relationships outside a
+        // joint's own record. A patch of affected relationships alone cannot
+        // rebuild them, or certify an unchanged joint with missing owners.
+        if (mode == .semantic and categories.contains(.relationships)) {
+            const store = self.borrows[0].snapshot.reader.file;
+            for (store.present_types, 0..) |tid, i| {
+                try control.rows(.traversal, i);
+                if (self.table.is(tid, self.table.ids.rel_ports)) return error.DeltaFallback;
+            }
+            if (store.present_types.len == 0 and store.count() != 0) return error.DeltaFallback;
+        }
+
         for (self.census.irregular, 0..) |rank, i| {
             try control.rows(.traversal, i);
             try self.selected.put(a, rank, {});
@@ -79,6 +91,8 @@ pub const Delta = struct {
             if (self.census.rankOf(slot.*)) |rank| try self.selected.put(a, rank, {});
             for (self.borrows) |borrow| {
                 const root = try self.rootAt(borrow, slot.*) orelse continue;
+                if (mode == .semantic and categories.contains(.relationships) and
+                    self.table.is(root.type_id, self.table.ids.rel_ports)) return error.DeltaFallback;
                 try self.select(slot.*);
                 if (!root.valid) continue;
                 guid_matches.clearRetainingCapacity();
