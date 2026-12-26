@@ -474,9 +474,29 @@ test "merge compares offset units in SI without changing implicit temperatures" 
 
     // Overflow, underflow and a swallowed shift cannot prove equivalence.
     try Temp.check(Temp.converted(Temp.kelvin, "1.", "1.E20"), "33", Temp.converted(Temp.celsius, "1.", "1.E20"), "33", false);
+    try Temp.check(Temp.converted(Temp.kelvin, "1.", "2.E18"), "33", Temp.converted(Temp.celsius, "1.", "2.E18"), "33", false);
+    try Temp.check(Temp.converted(Temp.kelvin, "1.", "2.E18"), "33", Temp.converted(Temp.kelvin, "1.", "2000000000000000001."), "33", false);
     try Temp.check(Temp.converted(Temp.kelvin, "1.E200", "1.E200"), "33", Temp.converted(Temp.kelvin, "1.E200", "2.E200"), "33", false);
     try Temp.check(Temp.converted(Temp.kelvin, "1.E-200", "0."), "33", Temp.converted(Temp.kelvin, "1.E-200", "1.E-200"), "33", false);
     try Temp.check(Temp.celsius, "30", Temp.converted(Temp.celsius, "1.", "1.E-20"), "33", false);
+
+    // 1 - (1 + 1e-10)(1 - 1e-10) is exactly 1e-20, even though the
+    // binary64 product rounds to 1. A preceding large shift must not
+    // erase this remainder or make the two equivalent definitions differ.
+    const last = "#38=IFCCONVERSIONBASEDUNITWITHOFFSET(#31,.THERMODYNAMICTEMPERATUREUNIT.,'R',#37,0.9999999999);\n";
+    const measure = "#37=IFCMEASUREWITHUNIT(IFCTHERMODYNAMICTEMPERATUREMEASURE(1.0000000001),";
+    const remainder = (comptime Temp.converted(Temp.kelvin, "1.", "-1.")) ++ measure ++ "#33);\n" ++ last;
+    const small = (comptime Temp.converted(Temp.kelvin, "1.", "-1.E-20")) ++ measure ++ "#33);\n" ++
+        "#38=IFCCONVERSIONBASEDUNIT(#31,.THERMODYNAMICTEMPERATUREUNIT.,'Small',#37);\n";
+    const after_large = (comptime Temp.converted(Temp.kelvin, "1.", "-1.E13")) ++
+        "#34=IFCMEASUREWITHUNIT(IFCTHERMODYNAMICTEMPERATUREMEASURE(1.),#33);\n" ++
+        "#35=IFCCONVERSIONBASEDUNITWITHOFFSET(#31,.THERMODYNAMICTEMPERATUREUNIT.,'One',#34,9999999999999.);\n" ++
+        measure ++ "#35);\n" ++ last;
+    const zero = Temp.converted(Temp.kelvin, "1.0000000001", "0.");
+    try Temp.check(remainder, "38", small, "38", true);
+    try Temp.check(after_large, "38", small, "38", true);
+    try Temp.check(after_large, "38", zero, "33", false);
+    try Temp.check(small, "38", zero, "33", false);
 }
 
 test "merge uses equivalent explicit unit copies without changing the target default" {

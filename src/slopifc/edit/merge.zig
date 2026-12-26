@@ -2161,6 +2161,7 @@ const Work = struct {
         offset: f64 = 0,
         /// Largest offset term before cancellation, in SI units.
         offset_magnitude: f64 = 0,
+        decimal: ?DecimalTransform = null,
         /// 7 SI dimensional exponents (L, M, T, I, Θ, N, J) plus (rad, sr).
         dims: [9]i32 = @splat(0),
 
@@ -2177,7 +2178,21 @@ const Work = struct {
             // unit's cancellation error when comparing it with zero.
             const left_zero = @abs(left.offset) <= a;
             const right_zero = @abs(right.offset) <= b;
-            if (left_zero or right_zero) return left_zero and right_zero;
+            // At large magnitudes even a single binary64 step can be
+            // greater than our entire SI error allowance.
+            const coarse = std.math.floatEps(f64) * @max(@abs(left.offset), @abs(right.offset)) > 1e-12;
+            if (left_zero or right_zero or coarse) {
+                if (left.offset_magnitude == 0 and right.offset_magnitude == 0) return left_zero and right_zero;
+                // A product rounded to 1 can erase a nonzero decimal
+                // remainder. When factors compose to the same exact scale,
+                // compare the original STEP decimal origins, including zero.
+                const lhs = left.decimal orelse return false;
+                const rhs = right.decimal orelse return false;
+                if (std.meta.eql(lhs.scale, rhs.scale)) return std.meta.eql(lhs.offset, rhs.offset);
+                // A rounded reciprocal factor (e.g. 1/1.8) can legitimately
+                // leave both a scale error and a small offset error.
+                return left_zero and right_zero;
+            }
             return @abs(left.offset - right.offset) <= @max(a, b);
         }
     };
@@ -2269,7 +2284,13 @@ const Work = struct {
             };
             const scale = info.base_scale * std.math.pow(f64, prefix_scale, info.power);
             if (!std.math.isFinite(scale) or !(scale > 0)) return .{ .state = .contextual };
-            return .{ .state = .resolved, .scale = scale, .offset = info.offset, .dims = info.dims };
+            return .{
+                .state = .resolved,
+                .scale = scale,
+                .offset = info.offset,
+                .decimal = DecimalTransform.si(scale, info.offset),
+                .dims = info.dims,
+            };
         }
         if (isA(schema, row, "IFCCONVERSIONBASEDUNIT")) {
             const factor_id = readRef(attr(source, row, "ConversionFactor") orelse "") catch return .{ .state = .contextual };
@@ -2289,11 +2310,14 @@ const Work = struct {
                     if (ev.kind != .integer or ev.integer != inner.dims[i]) return .{ .state = .contextual };
                 }
             } else |_| {}
-            const scale = factor_val * inner.scale;
+            const scale = factor_val.number * inner.scale;
             var offset = inner.offset;
             var magnitude = inner.offset_magnitude;
+            var shift_text: ?[]const u8 = null;
             if (isA(schema, row, "IFCCONVERSIONBASEDUNITWITHOFFSET")) {
-                const extra = numericValueOf(source, row, 4) orelse return .{ .state = .contextual };
+                const conversion = numericValueOf(source, row, 4) orelse return .{ .state = .contextual };
+                const extra = conversion.number;
+                shift_text = conversion.text;
                 // IFC defines local = base / factor + ConversionOffset.
                 // Undo the shift in local units before converting to SI.
                 const shift = extra * scale;
@@ -2303,7 +2327,8 @@ const Work = struct {
                 magnitude = @max(magnitude, @abs(inner.offset), @abs(shift));
             }
             if (!std.math.isFinite(scale) or !(scale > 0) or !std.math.isFinite(offset)) return .{ .state = .contextual };
-            return .{ .state = .resolved, .scale = scale, .offset = offset, .offset_magnitude = magnitude, .dims = inner.dims };
+            const decimal = if (inner.decimal) |base| base.converted(factor_val.text, shift_text) else null;
+            return .{ .state = .resolved, .scale = scale, .offset = offset, .offset_magnitude = magnitude, .decimal = decimal, .dims = inner.dims };
         }
         if (isA(schema, row, "IFCDERIVEDUNIT")) {
             const ids = refList(self.a, attr(source, row, "Elements") orelse "") catch |err| switch (err) {
@@ -2323,6 +2348,8 @@ const Work = struct {
                 const unit_row = source.byID(unit_id) orelse return .{ .state = .contextual };
                 const inner = try self.resolveUnitScale(side, unit_row, depth + 1);
                 if (inner.state != .resolved or inner.offset != 0) return .{ .state = .contextual };
+                if (inner.offset_magnitude != 0 and (inner.decimal == null or inner.decimal.?.offset.coefficient != 0))
+                    return .{ .state = .contextual };
                 for (0..dims.len) |i| {
                     const term = std.math.mul(i32, inner.dims[i], exp_i32) catch return .{ .state = .contextual };
                     dims[i] = std.math.add(i32, dims[i], term) catch return .{ .state = .contextual };
@@ -3830,15 +3857,100 @@ fn isOmittedOrEmptyAttr(raw: []const u8) bool {
     };
 }
 
-fn numericValueOf(source: Source, row: Row, column: u16) ?f64 {
+// A bounded decimal calculation alongside the binary transform resolves
+// cancellation without accepting a nonzero remainder as zero. Exhausting
+// the coefficient width leaves the comparison unproven, never truncated.
+const DecimalTransform = struct {
+    scale: Decimal,
+    offset: Decimal,
+
+    const Decimal = struct {
+        coefficient: i128,
+        exponent: i32,
+
+        fn normalized(n: i128, power: i32) Decimal {
+            if (n == 0) return .{ .coefficient = 0, .exponent = 0 };
+            var value = n;
+            var exponent = power;
+            while (@rem(value, 10) == 0) : (exponent += 1) value = @divExact(value, 10);
+            return .{ .coefficient = value, .exponent = exponent };
+        }
+
+        // lazy.scan already validated the token as a finite number.
+        fn parse(text: []const u8) ?Decimal {
+            const end = std.mem.indexOfAny(u8, text, "Ee") orelse text.len;
+            var n: i128 = 0;
+            var fractional: i32 = 0;
+            var after_point = false;
+            for (text[0..end]) |byte| switch (byte) {
+                '+', '-' => {},
+                '.' => after_point = true,
+                '0'...'9' => {
+                    n = std.math.mul(i128, n, 10) catch return null;
+                    n = std.math.add(i128, n, byte - '0') catch return null;
+                    if (after_point) fractional = std.math.add(i32, fractional, 1) catch return null;
+                },
+                else => return null,
+            };
+            if (n == 0) return normalized(0, 0);
+            const power = if (end < text.len) std.fmt.parseInt(i32, text[end + 1 ..], 10) catch return null else 0;
+            const exp = std.math.sub(i32, power, fractional) catch return null;
+            return normalized(if (text[0] == '-') -n else n, exp);
+        }
+
+        fn times(a: Decimal, b: Decimal) ?Decimal {
+            const product = std.math.mul(i128, a.coefficient, b.coefficient) catch return null;
+            return normalized(product, a.exponent + b.exponent);
+        }
+
+        fn aligned(self: Decimal, exponent: i32) ?i128 {
+            var n = self.coefficient;
+            if (n == 0) return 0;
+            var power = self.exponent;
+            while (power > exponent) : (power -= 1) n = std.math.mul(i128, n, 10) catch return null;
+            return n;
+        }
+
+        fn minus(a: Decimal, b: Decimal) ?Decimal {
+            if (b.coefficient == 0) return a;
+            if (a.coefficient == 0) return normalized(std.math.negate(b.coefficient) catch return null, b.exponent);
+            const power = @min(a.exponent, b.exponent);
+            const left = a.aligned(power) orelse return null;
+            const right = b.aligned(power) orelse return null;
+            return normalized(std.math.sub(i128, left, right) catch return null, power);
+        }
+    };
+
+    fn si(scale: f64, offset: f64) DecimalTransform {
+        // All SI scales here are powers of ten. The only nonzero origin
+        // is Celsius, defined to hundredths of a kelvin.
+        return .{
+            .scale = Decimal.normalized(1, @intFromFloat(@round(@log10(scale)))),
+            .offset = Decimal.normalized(@intFromFloat(@round(offset * 100)), -2),
+        };
+    }
+
+    fn converted(self: DecimalTransform, factor: []const u8, shift: ?[]const u8) ?DecimalTransform {
+        const scale = self.scale.times(Decimal.parse(factor) orelse return null) orelse return null;
+        var offset = self.offset;
+        if (shift) |text| {
+            const delta = scale.times(Decimal.parse(text) orelse return null) orelse return null;
+            offset = offset.minus(delta) orelse return null;
+        }
+        return .{ .scale = scale, .offset = offset };
+    }
+};
+
+fn numericValueOf(source: Source, row: Row, column: u16) ?struct { number: f64, text: []const u8 } {
     const raw = edit.attr(source.record(row), column) orelse return null;
     var value = lazy.scan(raw) orelse return null;
     if (value.kind == .typed) value = value.child(0) orelse return null;
-    return switch (value.kind) {
+    const number: f64 = switch (value.kind) {
         .real => value.real,
         .integer => @floatFromInt(value.integer),
-        else => null,
+        else => return null,
     };
+    return .{ .number = number, .text = value.text };
 }
 
 /// Maps an IFC measure type name (e.g. `IfcMassMeasure`, `IFCPOSITIVELENGTHMEASURE`)
