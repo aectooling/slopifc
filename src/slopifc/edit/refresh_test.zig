@@ -181,6 +181,34 @@ const Session = struct {
         return &self.cache.index.?;
     }
 
+    fn registerInstances(self: *Session) !void {
+        const storage = self.displayed.render_storage;
+        const products = try a.alloc(u64, storage.instance_entity_indices.len);
+        defer a.free(products);
+        const precision = try a.alloc([4]f32, products.len);
+        defer a.free(precision);
+        for (storage.instance_entity_indices, products, precision) |entity, *id, *summary| {
+            id.* = storage.entity_express_ids[entity];
+            // The two mapped occurrences share the fixture's 0.5 m cube.
+            // Only certify that upload, with a conservative 1 mm radius.
+            summary.* = if (id.* == 93 or id.* == 97) .{ 0.5, 0.5, 0.5, 0.001 } else @splat(0);
+        }
+        const scene = try refresh.Scene.open(a, self.scene.snapshot, self.context(), .{
+            .flags = flags,
+            .origin = self.frame.origin,
+            .bail = self.scene.bail,
+            .cache = self.scene.cache,
+            .products = storage.entity_express_ids.len,
+            .instances = .{
+                .products = products,
+                .matrices = std.mem.bytesAsSlice([16]f32, std.mem.sliceAsBytes(storage.instance_matrices)),
+                .precision = precision,
+            },
+        });
+        self.scene.close();
+        self.scene = scene;
+    }
+
     /// Refresh to the current revision.
     fn refreshNow(self: *Session) !*refresh.Patch {
         const snapshot = try self.model().acquire();
@@ -243,6 +271,118 @@ fn print(buffer: []u8, comptime format: []const u8, args: anytype) ![]const u8 {
 
 fn commit(s: *Session) !void {
     _ = try s.model().overlay.commit(s.model().base());
+}
+
+test "refresh: mapped placements move only their rows in the displayed millimetre frame" {
+    const s = try Session.open(document("IFC4", &sg.base_rows));
+    defer s.deinit();
+    try s.registerInstances();
+    const model = s.model();
+    try model.overlay.begin();
+    try model.replace(94, "#94=IFCCARTESIANPOINT((5000.,3500.,250.));");
+    try commit(s);
+    s.options.limits.max_visits = 1;
+    try s.expectRoute(.routing_budget);
+    s.options.limits = .{ .max_products = 1, .scene_percent = 1 };
+    const patch = try s.refreshNow();
+    defer patch.destroy();
+    const moves = patch.plan.moves orelse return error.TestUnexpectedResult;
+    try t.expect(patch.batch == null);
+    try t.expectEqual(0, patch.plan.prepare.len);
+    try t.expectEqual(0, patch.plan.companions.len);
+    try t.expectEqual(1, moves.rows.len);
+    var expected = try s.oracle(patch.target.?);
+    defer expected.render_storage.deinit(a);
+    const row = moves.rows[0];
+    const data = expected.render_storage;
+    try t.expectEqual(97, data.entity_express_ids[data.instance_entity_indices[row]]);
+    for (data.instance_matrices[16 * row ..][0..16], moves.matrices[0]) |want, got|
+        try t.expectApproxEqAbs(want, got, 1e-6);
+    try s.scene.publish(patch);
+    try t.expect(s.scene.layout != null);
+
+    // The same mapped cube can rotate. The translation's budget no longer
+    // suffices because the rotation also checks both representations.
+    try model.overlay.begin();
+    try model.replace(95, "#95=IFCAXIS2PLACEMENT3D(#94,#3,#2);");
+    try commit(s);
+    s.options.limits.max_visits = patch.plan.counts.visits;
+    try s.expectRoute(.routing_budget);
+    s.options.limits = .{};
+    const rotation = try s.refreshNow();
+    defer rotation.destroy();
+    const rotated = rotation.plan.moves orelse return error.TestUnexpectedResult;
+    try t.expect(rotation.batch == null);
+    try t.expectEqualSlices(u32, moves.rows, rotated.rows);
+    var fresh = try s.oracle(rotation.target.?);
+    defer fresh.render_storage.deinit(a);
+    for (fresh.render_storage.instance_matrices[16 * row ..][0..16], rotated.matrices[0]) |want, got|
+        try t.expectApproxEqAbs(want, got, 1e-6);
+}
+
+test "refresh: a same-revision full stream invalidates pending moves" {
+    const s = try Session.open(document("IFC4", &sg.base_rows));
+    defer s.deinit();
+    try s.registerInstances();
+    const metadata = try s.refreshNow();
+    defer metadata.destroy();
+    const full = try refresh.beginFull(a, s.scene, s.scene.snapshot, s.context(), .{ .window_bytes = 1 });
+    defer full.destroy();
+    while (true) switch (try full.stream.?.next()) {
+        .batch => |batch| batch.destroy(),
+        .pending => continue,
+        .done => break,
+    };
+
+    const model = s.model();
+    try model.overlay.begin();
+    try model.replace(94, "#94=IFCCARTESIANPOINT((5000.,3500.,250.));");
+    try commit(s);
+    const pending = try s.refreshNow();
+    defer pending.destroy();
+    try t.expect(pending.plan.moves != null);
+
+    try s.scene.publish(full);
+    try t.expect(s.scene.stamp().eql(pending.from));
+    try t.expect(s.scene.layout == null);
+    const generation = s.scene.generation;
+    try t.expectError(error.StaleResult, s.scene.publish(pending));
+    try t.expectEqual(generation, s.scene.generation);
+    try t.expect(s.scene.stamp().eql(pending.from));
+    try t.expect(pending.target != null);
+    // A pending no-op patch uses no rows and remains publishable.
+    try s.scene.publish(metadata);
+
+    // Register the original full table again at the still-displayed revision.
+    try s.registerInstances();
+    const fresh = try s.refreshNow();
+    defer fresh.destroy();
+    try t.expect(fresh.plan.moves != null);
+    try s.scene.publish(fresh);
+    try t.expect(s.scene.stamp().eql(pending.to));
+}
+
+test "refresh: moving a cut host or a shared shape point retains ordinary routing" {
+    const s = try Session.open(document("IFC4", &sg.base_rows));
+    defer s.deinit();
+    try s.registerInstances();
+    const model = s.model();
+    try model.overlay.begin();
+    try model.replace(20, "#20=IFCCARTESIANPOINT((1200.,0.,0.));");
+    try commit(s);
+    s.options.limits.scene_percent = 100;
+    const patch = try s.refreshNow();
+    defer patch.destroy();
+    try t.expect(patch.plan.moves == null and patch.batch != null);
+    try t.expect(s.scene.layout != null);
+    try s.scene.publish(patch);
+    try t.expect(s.scene.layout == null);
+    try model.overlay.begin();
+    try model.replace(72, "#72=IFCCARTESIANPOINT((700.,700.,0.));");
+    try commit(s);
+    const shape = try s.refreshNow();
+    defer shape.destroy();
+    try t.expect(shape.plan.moves == null);
 }
 
 test "refresh: patched scenes equal the full oracle and save/reopen" {

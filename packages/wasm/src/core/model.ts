@@ -17,9 +17,9 @@ import type { CurveQualityOptions } from './prepare-options.types.js'
 import { createGeometryBatchIterator } from './geometry-batches.js'
 import type { IfcGeometryBatchIterator, IfcGeometryBatchOptions } from './geometry-batches.types.js'
 import { createEditedGeometryIterator, editedGeometryAdmission, lastEditedGeometryStats, prepareEditedGeometry, pinCurrent } from './edited-geometry.js'
-import { copyEditedOptions, resolveBatchLimits, validateEditedOptions, assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed, copyStreamFrame, copyStreamOptions, resolveWindowBytes } from './geometry-options.js'
+import { copyEditedOptions, resolveBatchLimits, validateEditedOptions, assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed, copyStreamFrame, copyStreamOptions, resolveWindowBytes, refreshLayoutIDs } from './geometry-options.js'
 import type { IfcGeometryPrepareOptions, IfcViewGeometryOptions, IfcEditedGeometryBatchOptions, IfcEditedGeometryIterator, IfcEditedGeometryOptions } from './edited-geometry.types.js'
-import { openGeometryRefreshScene, refreshEditedGeometry, sceneOf } from './geometry-refresh.js'
+import { captureRefreshInstances, openGeometryRefreshScene, refreshEditedGeometry, sceneOf } from './geometry-refresh.js'
 import { createEditedGeometryStream } from './geometry-stream.js'
 import type { IfcEditedGeometryStream, IfcEditedGeometryStreamOptions } from './geometry-stream.types.js'
 import {
@@ -166,6 +166,21 @@ export function createIfcModel(
   }
   let configuredQuality: Required<CurveQualityOptions> | null | undefined
   const sceneQualities = new Map<number, { quality: Required<CurveQualityOptions> | null; explicit: boolean }>()
+  let snapshotRenderFlags: number | undefined
+  let snapshotLayout: ReturnType<typeof captureRefreshInstances> | undefined
+  let editedLayout: ReturnType<typeof captureRefreshInstances> | undefined
+  // Streams, selections and published tables can have the same revision,
+  // flags and origin as a one-shot preparation, with different row orders.
+  // Only the head can be registered. A late publication of an older pin
+  // must not erase evidence of a competing table at a newer revision.
+  let alternateLayoutRevision = -1n
+  const noteAlternateLayout = (at: bigint) => {
+    if (at > alternateLayoutRevision) alternateLayoutRevision = at
+  }
+  const rememberEditedLayout = (layout: ReturnType<typeof captureRefreshInstances>) => {
+    if (editedLayout?.revision === layout.revision || snapshotLayout?.revision === layout.revision) noteAlternateLayout(layout.revision)
+    editedLayout = layout
+  }
   let subtypeQueriesSupported: boolean | undefined
   const typeNames = new Map<number, string>()
   const typeIDsByName = new Map<string, number | undefined>()
@@ -358,7 +373,7 @@ export function createIfcModel(
       catch (error) { model.close(); throw error }
     } else {
       const currentRevision = toSafeNumber(requireRaw().editRevision(handle), 'model revision')
-      if (currentRevision !== nativeRevision) { wrapperGeneration++; editIdentityCache.delete(model) }
+      if (currentRevision !== nativeRevision) { wrapperGeneration++; editIdentityCache.delete(model); editedLayout = undefined }
       nativeRevision = currentRevision
     }
   }
@@ -579,7 +594,10 @@ export function createIfcModel(
       const request = resolveEditedGeometry('prepareEditedGeometry()', options)
       const activeRaw = requireRaw()
       applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
-      return prepareEditedGeometry(activeRaw, requireMemory(), handle, request.flags, request.ids, request.cap, request.expected, request.options.modelOrigin)
+      const result = prepareEditedGeometry(activeRaw, requireMemory(), handle, request.flags, request.ids, request.cap, request.expected, request.options.modelOrigin)
+      if (result.scope === 'full') rememberEditedLayout(captureRefreshInstances(result.renderData, result.revision, request.flags, request.curveQuality))
+      else noteAlternateLayout(result.revision)
+      return result
     },
     iterEditedGeometry(caller: IfcEditedGeometryBatchOptions = {}) {
       checkOptionKeys(caller, editedBatchKeys, 'iterEditedGeometry()')
@@ -596,6 +614,7 @@ export function createIfcModel(
         detachEditedIterator = undefined
       })
       activeEditedIterator = created.iterator
+      noteAlternateLayout(created.iterator.revision)
       detachEditedIterator = created.detach
       return created.iterator
     },
@@ -628,6 +647,7 @@ export function createIfcModel(
         },
       }, () => { activeStreams.delete(created.stream) })
       activeStreams.set(created.stream, created.detach)
+      noteAlternateLayout(pin.revision)
       return created.stream
     },
     getGeometryAdmission() {
@@ -648,7 +668,12 @@ export function createIfcModel(
       const activeRaw = requireRaw()
       if (!activeRaw.refreshSupported()) throw new IfcAbiError('WASM module does not support geometry refresh')
       applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
-      const scene = openGeometryRefreshScene(activeRaw, handle, request.flags, options, request.expected)
+      const snapshot = options.cacheState === 'snapshot'
+      let layout = snapshot ? snapshotLayout : editedLayout
+      if (!snapshot && layout?.revision === alternateLayoutRevision &&
+          (options.modelOrigin === undefined || refreshLayoutIDs.get(options.modelOrigin) !== layout.id)) layout = undefined
+      const scene = openGeometryRefreshScene(activeRaw, handle, request.flags, options, request.expected,
+        state !== 'sealed' && layout && sameCurveQuality(layout.quality, request.curveQuality) ? layout : undefined)
       sceneQualities.set(scene.id, { quality: request.curveQuality, explicit: request.explicitQuality })
       return scene
     },
@@ -660,7 +685,7 @@ export function createIfcModel(
       if (!activeRaw.refreshSupported()) throw new IfcAbiError('WASM module does not support geometry refresh')
       if (activeBatchIterator) throw new IfcInvalidStateError('close the geometry batch iterator before refreshing geometry')
       // A closed or trapped model detaches a full stream without entering WASM.
-      return refreshEditedGeometry(activeRaw, requireMemory(), handle, scene, options, () => lastEditedGeometryStats(activeRaw, handle), {
+      const result = refreshEditedGeometry(activeRaw, requireMemory(), handle, scene, options, () => lastEditedGeometryStats(activeRaw, handle), {
         opened: (stream, detach) => { activeStreams.set(stream, detach) },
         closed: stream => { activeStreams.delete(stream) },
       }, () => {
@@ -672,6 +697,11 @@ export function createIfcModel(
           applyLiveCurveQuality(activeRaw, fallback, false)
         }
       })
+      if (result.kind === 'full') {
+        const saved = sceneQualities.get(scene.id)
+        if (saved) rememberEditedLayout(captureRefreshInstances(result.geometry.renderData, result.contentRevision, scene.flags, saved.quality))
+      }
+      return result
     },
     publishGeometryRefresh(scene: import('./geometry-refresh.types.js').IfcGeometryRefreshScene, refresh: import('./geometry-refresh.types.js').IfcGeometryRefresh) {
       assertModelState(['open', 'sealed', 'editing'], 'publishGeometryRefresh()')
@@ -693,10 +723,18 @@ export function createIfcModel(
         throw error
       }
       nativePublishConsumed.add(refresh)
-      return sceneOf(scene.flags, activeRaw.refreshSceneInfo(handle, scene.id, scene.owner))
+      // Do this only after native publication succeeds. A pending, discarded
+      // or stale patch has no authority over registrations for another scene.
+      const info = activeRaw.refreshSceneInfo(handle, scene.id, scene.owner)
+      noteAlternateLayout(info.revision)
+      // Native scenes already registered retain their own copies. A newly
+      // displayed table must not inherit an intervening preparation, even
+      // if the caller reuses that preparation's origin object.
+      if (editedLayout?.revision === info.revision) editedLayout = undefined
+      return sceneOf(scene.flags, info)
     },
     discardGeometryRefresh(refresh: import('./geometry-refresh.types.js').IfcGeometryRefresh) {
-      if (refresh.kind !== 'patch' && refresh.kind !== 'full_refresh_required' && refresh.kind !== 'full_stream') return
+      if (refresh.kind !== 'moves' && refresh.kind !== 'patch' && refresh.kind !== 'full_refresh_required' && refresh.kind !== 'full_stream') return
       if (state === 'closed') return
       if (refresh.kind === 'full_stream') (refresh.stream as IfcEditedGeometryStream).close()
       requireRaw().refreshDiscard(handle, refresh.token, refresh.owner)
@@ -740,6 +778,7 @@ export function createIfcModel(
         }
         if (selected === undefined) activeRaw.prepare(handle, prepareFlags(resolved))
         else activeRaw.prepareSelected(handle, prepareFlags(resolved), selected)
+        if (render && selected === undefined) snapshotRenderFlags = prepareFlags({ render, metadata: undefined, semanticIndex: false }) & ~PREPARE_FLAG_RENDER
         const report = diagnosticsConfigured ? activeRaw.geometryReport(handle) : undefined
         state = 'sealed'
         const activeMemory = requireMemory()
@@ -1006,6 +1045,7 @@ export function createIfcModel(
       for (const detach of [...activeStreams.values()]) detach()
       activeStreams.clear()
       sceneQualities.clear()
+      snapshotLayout = editedLayout = undefined
       raw = undefined
       memory = undefined
       sealedMemory = undefined
@@ -1139,6 +1179,15 @@ export function createIfcModel(
       if (!['owned', 'retain-projection', 'none'].includes(policy)) throw new IfcInvalidArgumentError('unknown anchor policy')
       // All fallible host allocations precede release of the sealed owners.
       const nextAnchors = policy === 'owned' ? ownProductAnchors(model) : undefined
+      const displayed = preparedControl?.prepared.renderData
+      if (displayed && snapshotRenderFlags !== undefined) {
+        // An intervening live preparation can grow memory while the original
+        // descriptor still names the sealed table. Reborrow its columns.
+        const data = sealedMemory?.buffer === requireMemory().buffer ? displayed
+          : createRenderData(new SealedMemory(requireMemory().buffer), requireRaw().renderDescriptor(handle))
+        snapshotLayout = captureRefreshInstances(data, 0n, snapshotRenderFlags, configuredQuality ?? null)
+        if (editedLayout?.revision === snapshotLayout.revision) noteAlternateLayout(snapshotLayout.revision)
+      }
       // Without a prepared index, editing builds one on the first rich query.
       const index = preparedControl?.prepared.getSemanticIndex()
       const nextIndex = index === undefined ? undefined : ownSemanticIndex(index, info.entityCount)
@@ -1175,6 +1224,9 @@ export function createIfcModel(
       }
       if (change.revision < nativeRevision) throw new IfcAbiError('native revision moved backwards')
       if (change.revision === nativeRevision && !forceSemantics) return ownedIndex?.index
+      // Registered scenes own their layouts. A new scene can only open at
+      // the head, so release the host copies once that revision has passed.
+      if (change.revision !== nativeRevision) snapshotLayout = editedLayout = undefined
       const nextBound = change.slotHighWater!
       const nextCount = change.entityCount!
       if (!Number.isSafeInteger(nextBound) || nextBound < slotHighWater || !Number.isSafeInteger(nextCount) || nextCount < 0 || nextCount > nextBound) throw new IfcInvalidArgumentError('invalid revision row counts')

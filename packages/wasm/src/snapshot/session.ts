@@ -106,6 +106,9 @@ async function openWorkerSession(
    */
   /** This session's worker full refreshes: ownership, checked before anything changes. */
   const workerOwned = new WeakSet<object>()
+  // Layout IDs belong to this worker. Return one only for the original
+  // one-shot table's modelOrigin, never a numerically equal stream frame.
+  const layouts = new WeakMap<object, number>()
   /** Worker full refreshes published or discarded: a later cancel changes nothing. */
   const workerSettled = new WeakSet<object>()
   /** Worker full refreshes cancelled through their stream: never published. */
@@ -357,7 +360,9 @@ async function openWorkerSession(
       const copied = copyEditedOptions(options)
       const response = await request({ type: 'editedGeometry', requestID: nextRequestID++, options: copied })
       if (response.type !== 'editedGeometry') throw new IfcParseError('unexpected edited geometry response')
-      return Object.freeze({ ...response.geometry, renderData: fromRenderDataWire(response.geometry.renderData) })
+      const renderData = fromRenderDataWire(response.geometry.renderData)
+      if (response.layoutID !== undefined) layouts.set(renderData.modelOrigin, response.layoutID)
+      return Object.freeze({ ...response.geometry, renderData })
     },
     async iterEditedGeometry(options) {
       assertUsable()
@@ -409,8 +414,9 @@ async function openWorkerSession(
     },
     async openGeometryRefreshScene(options) {
       assertUsable()
-      const copied = copySceneOptions(options)
-      const response = await request({ type: 'openRefreshScene', requestID: nextRequestID++, options: copied })
+      const copied = copySceneOptions(options, layouts)
+      const layoutID = copied.modelOrigin === undefined ? undefined : layouts.get(copied.modelOrigin)
+      const response = await request({ type: 'openRefreshScene', requestID: nextRequestID++, options: copied, layoutID })
       if (response.type !== 'refreshScene') throw new IfcParseError('unexpected geometry refresh response')
       return response.scene
     },
@@ -420,8 +426,13 @@ async function openWorkerSession(
       const response = await request({ type: 'refreshGeometry', requestID: nextRequestID++, scene, options: copied })
       if (response.type !== 'refreshGeometry') throw new IfcParseError('unexpected geometry refresh response')
       const wire = response.refresh
+      if (wire.kind === 'moves') return Object.freeze(wire)
       if (wire.kind === 'patch') return Object.freeze({ ...wire, renderData: wire.renderData === undefined ? undefined : fromRenderDataWire(wire.renderData) })
-      if (wire.kind === 'full') return Object.freeze({ ...wire, geometry: Object.freeze({ ...wire.geometry, renderData: fromRenderDataWire(wire.geometry.renderData) }) })
+      if (wire.kind === 'full') {
+        const renderData = fromRenderDataWire(wire.geometry.renderData)
+        if (response.layoutID !== undefined) layouts.set(renderData.modelOrigin, response.layoutID)
+        return Object.freeze({ ...wire, geometry: Object.freeze({ ...wire.geometry, renderData }) })
+      }
       if (wire.kind === 'full_stream') {
         const { summary, ...rest } = wire
         let wrapped: import('../core/geometry-refresh.types.js').IfcAsyncGeometryFullStream
@@ -457,7 +468,7 @@ async function openWorkerSession(
       return response.scene
     },
     async discardGeometryRefresh(refresh) {
-      if (refresh.kind !== 'patch' && refresh.kind !== 'full_refresh_required' && refresh.kind !== 'full_stream') return
+      if (refresh.kind !== 'moves' && refresh.kind !== 'patch' && refresh.kind !== 'full_refresh_required' && refresh.kind !== 'full_stream') return
       assertWorkerOwned(refresh)
       if (refresh.kind === 'full_stream') {
         if (workerSettled.has(refresh) || workerCancelled.has(refresh)) return

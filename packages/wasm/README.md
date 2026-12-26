@@ -1129,9 +1129,9 @@ cannot request a final native snapshot after the worker has been terminated.
 
 ### Product refresh after edits
 
-Edited geometry and refresh need a module whose live geometry ABI
-(`slopifc_wasm_edit_live_version`) is 2: every pin, scene and patch call
-carries the owner identity it was issued with. The package refuses a module
+Edited geometry needs live geometry ABI 3 (`slopifc_wasm_edit_live_version`).
+Refresh also needs refresh ABI 4 (`slopifc_wasm_edit_refresh_version`).
+Every pin, scene and patch call carries its owner identity. The package refuses a module
 with another live ABI version on its first live use (`IfcAbiVersionError`,
 from `prepareEditedGeometry`, refresh or any raw live call), before any of
 those exports runs; read-only use of such a module is unaffected.
@@ -1149,11 +1149,29 @@ let scene = await session.openGeometryRefreshScene({
 })
 await session.commit(edits)
 const refresh = await session.refreshGeometry(scene)
-if (refresh.kind === 'patch') {
+if (refresh.kind === 'moves') {
+  scene = await session.publishGeometryRefresh(scene, refresh)
+  const matrices = snapshot.renderData.instances.matrices
+  for (const [i, row] of refresh.rows.entries()) {
+    matrices.set(refresh.matrices.subarray(16 * i, 16 * i + 16), 16 * row)
+  }
+} else if (refresh.kind === 'patch') {
   scene = await session.publishGeometryRefresh(scene, refresh) // first: it can refuse
   applyToScene(refresh) // replace refresh.products, drop refresh.removed, relabel refresh.relabeled
 } else await session.discardGeometryRefresh(refresh) // refresh.reason says why
 ```
+
+`IfcGeometryMoves` carries absolute column-major transforms for the displayed
+instance rows. It transfers 68 bytes per row and no triangle data. Register
+the unmodified instance order from a full snapshot after `enterEditing()`
+or from the latest full `prepareEditedGeometry()`. Keep that order across
+move publications and update any derived bounds, pick indices and GPU
+buffers. Geometry replacements can reorder the table, so publication of a
+replacement patch or full stream disables moves for that scene. To enable
+them again, open a new scene from a fresh full preparation and pass its
+original `renderData.modelOrigin` array. This identifies the table when
+several row orders share the same revision and frame. See
+[placement refresh](../../docs/refresh-moves.md) for eligibility and limits.
 
 A `patch` is owned geometry in the scene's own frame (its `modelOrigin` and
 bounds reference). It covers the products whose geometry changed since the
@@ -1178,7 +1196,8 @@ is.
 `full_refresh_required` names a `reason`:
 
 - `scene_wide`: units, contexts, project or coordinate operations changed.
-- `product_ceiling`: more than min(256, 5% of the scene's products) changed.
+- `product_ceiling`: more than min(256, 5% of the scene's products) need
+  geometry preparation. A proven move bypasses both product limits.
 - `routing_budget`: the walk exceeded 65,536 rows.
 - `admission`: the mapped-mesh cache admission flipped, the displayed
   preparation's cache bailed out, or its cache run is unknown for mapped

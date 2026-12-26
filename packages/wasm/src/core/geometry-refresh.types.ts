@@ -7,7 +7,11 @@ import type { IfcEditedGeometry, IfcEditedGeometryOptions, IfcEditedGeometryStat
  * rebased (the default), and how many products it renders.
  */
 export interface IfcGeometryRefreshSceneOptions extends Omit<IfcEditedGeometryOptions, 'expressIDs' | 'entityTypes' | 'includeSubtypes' | 'maxRequestBytes'> {
-  /** The displayed scene's `renderData.modelOrigin` (rebase origin, metres). */
+  /**
+   * The displayed scene's `renderData.modelOrigin` (rebase origin, metres).
+   * Pass the original array from a full edited preparation to identify its
+   * row order when other tables exist at the same revision and frame.
+   */
   modelOrigin?: ArrayLike<number>
   /** Rendered products of the displayed scene; enables the 5% ceiling. */
   sceneProducts?: number
@@ -82,9 +86,9 @@ export interface IfcGeometryRefreshOptions {
   maxRequestBytes?: number | bigint
   /** Rows the impact walks may visit. Default 65,536. */
   maxVisits?: number
-  /** Affected products, companions included. Default 256. */
+  /** Products to re-prepare, companions included. Does not limit moves. Default 256. */
   maxProducts?: number
-  /** Percent of the scene's products. Default 5. */
+  /** Percent of the scene's products to re-prepare. Does not limit moves. Default 5. */
   scenePercent?: number
   /** Build the owner's reverse reference index when none is ready. Default true. */
   buildIndex?: boolean
@@ -129,6 +133,19 @@ interface IfcGeometryRefreshBase {
   readonly fromRenderedRevision: bigint
   /** Revision the result describes. */
   readonly contentRevision: bigint
+}
+
+/** Absolute transforms of existing scene instances. Publish before applying. */
+export interface IfcGeometryMoves extends IfcGeometryRefreshBase {
+  readonly kind: 'moves'
+  readonly token: number
+  readonly scene: number
+  readonly preparationKey: string
+  /** Zero-based indices into the displayed renderData.instances table. */
+  readonly rows: Uint32Array
+  /** 16 column-major floats per row, in the displayed scene's frame. */
+  readonly matrices: Float32Array
+  readonly counts: IfcGeometryRefreshCounts
 }
 
 /** Owned geometry of the affected products in the scene's frame. */
@@ -206,7 +223,7 @@ export interface IfcGeometryFullStream extends IfcGeometryRefreshBase {
   readonly stream: import('./geometry-stream.types.js').IfcEditedGeometryStream
 }
 
-export type IfcGeometryRefresh = IfcGeometryPatch | IfcGeometryFullRefreshRequired | IfcGeometryFullRefresh | IfcGeometryRefreshStale | IfcGeometryFullStream
+export type IfcGeometryRefresh = IfcGeometryMoves | IfcGeometryPatch | IfcGeometryFullRefreshRequired | IfcGeometryFullRefresh | IfcGeometryRefreshStale | IfcGeometryFullStream
 
 /** A worker session's full patch: its stream is pulled one request per window. */
 export interface IfcAsyncGeometryFullStream extends Omit<IfcGeometryFullStream, 'stream'> {

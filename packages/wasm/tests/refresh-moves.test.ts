@@ -1,0 +1,476 @@
+import { execFile } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { expect, it } from 'vitest'
+import { createSlopIfc, type EditValue, type IfcGeometryRefresh, type IfcRenderData } from '../src/index.js'
+
+const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+const xyz = (expressID: bigint, ...v: number[]) => ({
+  expressID, attribute: 0, value: { kind: 'list', values: v.map(value => ({ kind: 'real64', value })) } as EditValue,
+})
+
+function document(rows: string, schema = 'IFC4') {
+  return new TextEncoder().encode(`ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('refresh'),'2;1');
+FILE_NAME('moves.ifc','2026-01-01T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('${schema}'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCDIRECTION((0.,0.,1.));
+#3=IFCAXIS2PLACEMENT3D(#1,$,$);
+#4=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#5=IFCUNITASSIGNMENT((#4));
+#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#3,$);
+#7=IFCPROJECT('0YvctVUKr0kugbFTf53O9L',$,'Moves',$,$,$,$,(#6),#5);
+${rows}
+ENDSEC;
+END-ISO-10303-21;`)
+}
+
+// Two different, offset solids per product and a shared, nested placement.
+// One sibling stays still. The scene is far from the engineering origin.
+function source(count = 2, extra = '', schema = 'IFC4') {
+  const products = Array.from({ length: count }, (_, i) =>
+    `#${100 + i}=IFCPLATE('${String(i + 1).padStart(22, '0')}',$,'Plate',$,$,#25,#16,$,$);`).join('\n')
+  return document(`
+#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.5,0.6);
+#11=IFCEXTRUDEDAREASOLID(#10,#3,#2,0.1);
+#12=IFCCARTESIANPOINT((1.25,0.5,0.));
+#13=IFCAXIS2PLACEMENT3D(#12,$,$);
+#14=IFCEXTRUDEDAREASOLID(#10,#13,#2,0.2);
+#15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#11,#14));
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#15));
+#17=IFCCARTESIANPOINT((432100.,876500.,3.));
+#18=IFCDIRECTION((1.,0.,0.));
+#19=IFCAXIS2PLACEMENT3D(#17,#2,#18);
+#20=IFCLOCALPLACEMENT($,#19);
+#21=IFCCARTESIANPOINT((3.,5.,-1.));
+#22=IFCAXIS2PLACEMENT3D(#21,$,$);
+#23=IFCLOCALPLACEMENT(#20,#22);
+#24=IFCAXIS2PLACEMENT3D(#12,$,$);
+#25=IFCLOCALPLACEMENT(#23,#24);
+#26=IFCCARTESIANPOINT((432108.,876502.,3.));
+#27=IFCAXIS2PLACEMENT3D(#26,$,$);
+#28=IFCLOCALPLACEMENT($,#27);
+#29=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Static',$,$,#28,#16,$,$);
+${products}
+${extra}`, schema)
+}
+
+function moves(result: IfcGeometryRefresh) {
+  expect(result.kind).toBe('moves')
+  if (result.kind !== 'moves') throw new Error(result.kind)
+  expect(result.rows).toBeInstanceOf(Uint32Array)
+  expect(result.matrices).toBeInstanceOf(Float32Array)
+  expect(new Set(result.rows).size).toBe(result.rows.length)
+  expect(result.matrices.length).toBe(16 * result.rows.length)
+  expect(result.counts.retainedBytes).toBe(result.rows.length * 68)
+  expect(result).not.toHaveProperty('renderData')
+  return result
+}
+
+function apply(data: IfcRenderData, result: ReturnType<typeof moves>) {
+  for (const [i, row] of result.rows.entries()) {
+    expect(data.entities.expressIDs[data.instances.entityIndices[row]!]).not.toBe(29n)
+    data.instances.matrices.set(result.matrices.subarray(i * 16, i * 16 + 16), row * 16)
+  }
+}
+
+it('bypasses both product ceilings for a rigid subtree, keeping traversal and output bounded', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.open(source(300))
+  try {
+    const data = model.prepareEditedGeometry().renderData
+    const scene = model.openGeometryRefreshScene({ modelOrigin: data.modelOrigin, sceneProducts: data.entities.expressIDs.length })
+    model.edit.commit([xyz(18n, 0, 1, 0)])
+    const short = model.refreshGeometry(scene, { maxVisits: 2 })
+    expect(short).toMatchObject({ kind: 'full_refresh_required', reason: 'routing_budget' })
+    model.discardGeometryRefresh(short)
+    expect(() => model.refreshGeometry(scene, { maxRequestBytes: 1 })).toThrow()
+    const result = moves(model.refreshGeometry(scene, { maxProducts: 1, scenePercent: 1, maxRequestBytes: 600 * 68 }))
+    expect(result.rows).toHaveLength(600)
+    expect(result.counts.affected).toBe(300)
+    expect(model.getEditedGeometryStats().projectedRows).toBe(0)
+    model.publishGeometryRefresh(scene, result)
+    apply(data, result)
+    const oracle = model.prepareEditedGeometry({ modelOrigin: data.modelOrigin }).renderData
+    expect(data.instances.matrices).toEqual(oracle.instances.matrices)
+    model.closeGeometryRefreshScene(scene)
+  } finally { model.close() }
+})
+
+it('uses the original basis across commits, discard, publication, undo and redo', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.open(source())
+  try {
+    const data = model.prepareEditedGeometry().renderData
+    const options = { modelOrigin: data.modelOrigin, sceneProducts: 3 }
+    let scene = model.openGeometryRefreshScene(options)
+    const other = model.openGeometryRefreshScene(options)
+    const frame = scene.frame
+    const original = data.instances.matrices.slice()
+    model.edit.commit([xyz(21n, 2, 7, 0)])
+    const dropped = moves(model.refreshGeometry(scene))
+    expect(() => model.publishGeometryRefresh(other, dropped)).toThrow()
+    model.discardGeometryRefresh(dropped)
+    expect(() => model.publishGeometryRefresh(scene, dropped)).toThrow()
+    model.closeGeometryRefreshScene(other)
+    const stale = moves(model.refreshGeometry(scene))
+    for (let i = 1; i <= 24; i++) {
+      model.edit.commit([xyz(18n, Math.cos(i / 7), Math.sin(i / 7), 0)])
+      const patch = moves(model.refreshGeometry(scene))
+      expect(patch.rows).toHaveLength(4)
+      expect(patch.fromRenderedRevision).toBe(scene.revision)
+      scene = model.publishGeometryRefresh(scene, patch)
+      expect(scene.frame).toEqual(frame)
+      expect(scene.sceneProducts).toBe(3)
+      apply(data, patch)
+      if (i === 1) {
+        expect(patch.counts.changedRows).toBe(2)
+        expect(() => model.publishGeometryRefresh(scene, stale)).toThrow()
+      }
+      const oracle = model.prepareEditedGeometry({ modelOrigin: data.modelOrigin }).renderData
+      for (const [k, value] of oracle.instances.matrices.entries()) expect(data.instances.matrices[k]).toBeCloseTo(value, 5)
+    }
+    const previous = data.instances.matrices.slice()
+    model.edit.commit([xyz(18n, 1, 0, 0), xyz(21n, 3, 5, -1)])
+    for (const [step, expected] of [original, previous, original].entries()) {
+      if (step === 1) model.edit.undo()
+      if (step === 2) model.edit.redo()
+      const patch = moves(model.refreshGeometry(scene))
+      scene = model.publishGeometryRefresh(scene, patch)
+      apply(data, patch)
+      expect(data.instances.matrices).toEqual(expected)
+    }
+    model.closeGeometryRefreshScene(scene)
+  } finally { model.close() }
+})
+
+it('keeps the layout over metadata edits and replaces it only with a known full table', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.open(source())
+  try {
+    const data = model.prepareEditedGeometry().renderData
+    const options = { modelOrigin: data.modelOrigin }
+    let scene = model.openGeometryRefreshScene(options)
+    model.edit.commit([{ expressID: 100n, attribute: 2, value: { kind: 'string', value: 'Changed' } }])
+    const label = model.refreshGeometry(scene)
+    expect(label).toMatchObject({ kind: 'patch', metadataOnly: true })
+    scene = model.publishGeometryRefresh(scene, label)
+    // Reparent the inner placement, then replace the outer basis location.
+    model.edit.commit([{ expressID: 23n, attribute: 0, value: { kind: 'ref', expressID: 28n } }])
+    model.edit.commit([{ expressID: 27n, attribute: 0, value: { kind: 'ref', expressID: 17n } }])
+    const moved = moves(model.refreshGeometry(scene))
+    scene = model.publishGeometryRefresh(scene, moved)
+    expect(moved.rows).toHaveLength(data.instances.count)
+    for (const [i, row] of moved.rows.entries()) data.instances.matrices.set(moved.matrices.subarray(16 * i, 16 * i + 16), 16 * row)
+    expect(data.instances.matrices).toEqual(model.prepareEditedGeometry(options).renderData.instances.matrices)
+    model.edit.commit([{ expressID: 10n, attribute: 3, value: { kind: 'real64', value: 0.4 } }])
+    const shape = model.refreshGeometry(scene)
+    expect(shape.kind).toBe('patch')
+    scene = model.publishGeometryRefresh(scene, shape)
+    model.edit.commit([xyz(21n, 5, 6, 7)])
+    const unbound = model.refreshGeometry(scene)
+    expect(unbound.kind).toBe('patch')
+    model.discardGeometryRefresh(unbound)
+    model.closeGeometryRefreshScene(scene)
+    model.prepareEditedGeometry(options)
+    scene = model.openGeometryRefreshScene(options)
+    model.edit.commit([xyz(21n, 2, 3, 4)])
+    model.discardGeometryRefresh(moves(model.refreshGeometry(scene)))
+    model.closeGeometryRefreshScene(scene)
+  } finally { model.close() }
+})
+
+it('keeps mixed edits, shared shape points, openings, invalid axes and alignment paths on ordinary routing', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const voids = `#30=IFCOPENINGELEMENT('0YvctVUKr0kugbFTf53O9N',$,'Opening',$,$,#28,#16,$,$);
+#31=IFCRELVOIDSELEMENT('0YvctVUKr0kugbFTf53O9O',$,$,$,#100,#30);`
+  for (const { extra, edits, schema } of [
+    { extra: '', edits: [xyz(21n, 1, 2, 3), { expressID: 100n, attribute: 2, value: { kind: 'string', value: 'Label' } as const }] },
+    { extra: '', edits: [xyz(12n, 1, 2, 3)] },
+    { extra: voids, edits: [xyz(21n, 1, 2, 3)] },
+    { extra: '', edits: [xyz(18n, 0, 0, 0)] },
+    { extra: "#30=IFCALIGNMENT('0YvctVUKr0kugbFTf53O9N',$,'Alignment',$,$,#23,$,$);", edits: [xyz(21n, 2, 3, 4)], schema: 'IFC4X3_ADD2' },
+    { extra: '', edits: [{ expressID: 23n, attribute: 0, value: { kind: 'ref', expressID: 25n } as const }] },
+  ]) {
+    const model = await runtime.open(source(2, extra, schema))
+    try {
+      const data = model.prepareEditedGeometry().renderData
+      const scene = model.openGeometryRefreshScene({ modelOrigin: data.modelOrigin, sceneProducts: 3 })
+      model.edit.commit(edits)
+      const routed = model.refreshGeometry(scene)
+      expect(routed).toMatchObject({ kind: 'full_refresh_required', reason: 'product_ceiling' })
+      model.discardGeometryRefresh(routed)
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})
+
+it('round-trips snapshot moves in local and packaged worker sessions', async () => {
+  await promisify(execFile)('bun', [fileURLToPath(new URL('fixtures/refresh-moves.mjs', import.meta.url))], { timeout: 30_000 })
+}, 35_000)
+
+// Each map doubles the radius. The final circle needs exactly 32 chords
+// before rotation and 33 after the composed stretch rounds upwards.
+function column(radius: number, depth = 0) {
+  const maps = Array.from({ length: depth }, (_, i) => {
+    const id = 30 + i * 3
+    return `#${id}=IFCREPRESENTATIONMAP(#3,#${i ? id - 1 : 15});
+#${id + 1}=IFCMAPPEDITEM(#${id},#29);
+#${id + 2}=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#${id + 1}));`
+  })
+  return document(`
+#10=IFCCIRCLEPROFILEDEF(.AREA.,$,$,${radius / 2 ** depth});
+#11=IFCEXTRUDEDAREASOLID(#10,#3,#2,3.);
+#12=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.1,0.1);
+#13=IFCEXTRUDEDAREASOLID(#12,#3,#2,1.);
+#15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(${depth ? '#13,' : ''}#11));
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#${depth ? 29 + depth * 3 : 15}));
+#17=IFCDIRECTION((0.,0.,1.));
+#18=IFCDIRECTION((1.,0.,0.));
+#19=IFCAXIS2PLACEMENT3D(#21,#17,#18);
+#20=IFCLOCALPLACEMENT($,#19);
+#21=IFCCARTESIANPOINT((0.,0.,0.));
+#29=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,2.,$);
+${maps.join('\n')}
+#100=IFCCOLUMN('0YvctVUKr0kugbFTf53O9M',$,'Column',$,$,#20,#16,$,$);`)
+}
+
+it('resamples a rotating column at the default chord boundary but can translate it', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.open(column(0.10383626555797539))
+  try {
+    const options = { modelOrigin: [0, 0, 0] }
+    const data = model.prepareEditedGeometry(options).renderData
+    expect([...data.geometries.vertexCounts]).toEqual([64])
+    let scene = model.openGeometryRefreshScene(options)
+    model.edit.commit([xyz(21n, 1, 2, 3)])
+    const translation = moves(model.refreshGeometry(scene))
+    expect([...translation.matrices.slice(12, 15)]).toEqual([1, 2, 3])
+    scene = model.publishGeometryRefresh(scene, translation)
+    model.edit.commit([xyz(17n, 1, 1, 1)])
+    const patch = model.refreshGeometry(scene)
+    if (patch.kind !== 'patch') throw new Error(patch.kind)
+    const oracle = model.prepareEditedGeometry(options).renderData
+    expect([...oracle.geometries.vertexCounts]).toEqual([66])
+    expect(patch.renderData!.vertexChunks).toEqual(oracle.vertexChunks)
+    expect(patch.renderData!.indexChunks).toEqual(oracle.indexChunks)
+    scene = model.publishGeometryRefresh(scene, patch)
+    model.closeGeometryRefreshScene(scene)
+  } finally { model.close() }
+})
+
+it('rechecks the segment cap for direct, mapped and nested items after rotation', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const curveQuality = { chordErrorMetres: 0.0009630546655606228, maxAngleRadians: 0.35, maxSegments: 32 }
+  for (const depth of [0, 1, 2]) {
+    const model = await runtime.open(column(0.2, depth))
+    try {
+      const options = { curveQuality, modelOrigin: [0, 0, 0] }
+      const { renderData: data, stats } = model.prepareEditedGeometry(options)
+      expect([...data.geometries.vertexCounts]).toEqual(depth ? [8, 64] : [64])
+      const scene = model.openGeometryRefreshScene({
+        ...options, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+      })
+      model.edit.commit([xyz(17n, 1, 1, 1)])
+      const result = model.refreshGeometry(scene)
+      expect(model.prepareEditedGeometry(options).renderData.instances.count).toBe(0)
+      if (depth === 2) {
+        expect(result).toMatchObject({ kind: 'full_refresh_required', reason: 'unsupported' })
+        model.discardGeometryRefresh(result)
+      } else {
+        expect(result).toMatchObject({ kind: 'patch', removed: [100n], renderData: { instances: { count: 0 } } })
+        model.publishGeometryRefresh(scene, result)
+      }
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})
+
+function plate({ direction = '1.,0.,0.', second, scale }: { direction?: string; second?: string; scale?: string }) {
+  return document(`
+#8=IFCCARTESIANPOINT((0.125,0.,0.));
+#9=IFCAXIS2PLACEMENT3D(#8,$,$);
+#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.125,2.);
+#11=IFCEXTRUDEDAREASOLID(#10,${second ? '#9' : '#3'},#2,3.);
+${second ? `#12=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,${second});
+#13=IFCEXTRUDEDAREASOLID(#12,#3,#2,3.);` : ''}
+#15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(${second ? '#11,#13' : '#11'}));
+${scale ? `#36=IFCREPRESENTATIONMAP(#3,#15);
+#37=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,${scale},$);
+#38=IFCMAPPEDITEM(#36,#37);
+#39=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#38));` : ''}
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(${scale ? '#39' : '#15'}));
+#17=IFCCARTESIANPOINT((6.,4.,1.));
+#18=IFCDIRECTION((${direction}));
+#19=IFCAXIS2PLACEMENT3D(#17,#2,#18);
+#20=IFCLOCALPLACEMENT($,#19);
+#100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Plate',$,$,#20,#16,$,$);`)
+}
+
+it('checks projected RefDirection in both revisions against the rendered basis', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const repair of [false, true]) {
+    const model = await runtime.open(plate({ direction: repair ? '0.,1.E-11,1.' : '1.,0.,0.' }))
+    try {
+      const data = model.prepareEditedGeometry().renderData
+      expect(data.instances.count).toBe(1)
+      const options = { modelOrigin: data.modelOrigin }
+      const scene = model.openGeometryRefreshScene(options)
+      model.edit.commit([repair ? xyz(18n, 1, 0, 0) : xyz(18n, 0, 1e-11, 1)])
+      const patch = model.refreshGeometry(scene)
+      if (patch.kind !== 'patch') throw new Error(patch.kind)
+      const oracle = model.prepareEditedGeometry(options).renderData
+      expect(oracle.instances.count).toBe(1)
+      expect(patch.renderData!.instances.matrices).toEqual(oracle.instances.matrices)
+      model.discardGeometryRefresh(patch)
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})
+
+// Every individual projected X has a residual below 1e-10. The composed
+// X/Z dot exceeds the renderer's 1e-9 limit at the eleventh placement.
+function nestedPlate(depth: number, extra: 'none' | 'map' | 'solid' = 'none', reverse = false) {
+  const chain = Array.from({ length: depth }, (_, i) =>
+    `#${20 + i}=IFCLOCALPLACEMENT(${i ? '#' + (19 + i) : '$'},#19);`).join('\n')
+  return document(`
+#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.5,2.);
+#11=IFCEXTRUDEDAREASOLID(#10,${extra === 'solid' ? '#41' : '#3'},#2,3.);
+#15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#11));
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#${extra === 'map' ? 45 : 15}));
+#17=IFCDIRECTION((1.,0.,0.1));
+#18=IFCDIRECTION((${reverse ? '1.,0.,0.1000022' : '0.,1.,0.'}));
+#19=IFCAXIS2PLACEMENT3D(#1,#17,#18);
+${chain}
+#40=IFCDIRECTION((1.,0.,0.1000022));
+#41=IFCAXIS2PLACEMENT3D(#1,#17,#40);
+${extra === 'map' ? `#42=IFCREPRESENTATIONMAP(#41,#15);
+#43=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);
+#44=IFCMAPPEDITEM(#42,#43);
+#45=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#44));` : ''}
+#100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Plate',$,$,#${19 + depth},#16,$,$);`)
+}
+
+it('checks renderer rigidity after the entire placement chain and each local transform', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const [depth, extra, reverse] of [
+    [10, 'none', false], [11, 'none', false], [10, 'solid', false], [10, 'solid', true], [10, 'map', false],
+  ] as const) {
+    const model = await runtime.open(nestedPlate(depth, extra, reverse))
+    try {
+      const options = { modelOrigin: [0, 0, 0] }
+      const { renderData: data, stats } = model.prepareEditedGeometry(options)
+      expect(data.instances.count).toBe(1)
+      const scene = model.openGeometryRefreshScene({
+        ...options, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+      })
+      model.edit.commit([reverse ? xyz(18n, 0, 1, 0) : xyz(18n, 1, 0, 0.1000022)])
+      const patch = model.refreshGeometry(scene)
+      const fresh = model.prepareEditedGeometry(options).renderData
+      if (depth === 10 && extra === 'none') {
+        apply(data, moves(patch))
+        expect(fresh.instances.count).toBe(1)
+        for (const [i, value] of fresh.instances.matrices.entries()) expect(data.instances.matrices[i]).toBeCloseTo(value, 6)
+      } else {
+        if (patch.kind !== 'patch') throw new Error(`${depth}/${extra}: ${patch.kind}`)
+        expect(patch.renderData!.instances.matrices).toEqual(fresh.instances.matrices)
+        if (depth === 11) {
+          expect(patch.removed).toEqual([100n])
+          expect(fresh.instances.count).toBe(0)
+        }
+      }
+      model.publishGeometryRefresh(scene, patch)
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})
+
+it('accounts for the distance from the placement to a rebased solid or mapped item', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const mapped of [false, true]) {
+    // The two reference directions project onto +Z. A small residual
+    // along the placement axis moves this 1 mm plate by more than its
+    // thickness if the transposed basis is used as an exact inverse.
+    const model = await runtime.open(document(`
+#8=IFCCARTESIANPOINT((0.,0.,16000000.));
+#9=IFCAXIS2PLACEMENT3D(#8,$,$);
+#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.001,2.);
+#11=IFCEXTRUDEDAREASOLID(#10,${mapped ? '#3' : '#9'},#2,3.);
+#15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#11));
+${mapped ? `#36=IFCREPRESENTATIONMAP(#3,#15);
+#37=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#8,1.,$);
+#38=IFCMAPPEDITEM(#36,#37);
+#39=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#38));` : ''}
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(${mapped ? '#39' : '#15'}));
+#17=IFCDIRECTION((1.,1.,0.));
+#18=IFCDIRECTION((1.,1.,0.0000032));
+#19=IFCAXIS2PLACEMENT3D(#1,#17,#18);
+#20=IFCLOCALPLACEMENT($,#19);
+#100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Plate',$,$,#20,#16,$,$);`))
+    try {
+      const { renderData: data, stats } = model.prepareEditedGeometry()
+      expect(data.instances.count).toBe(1)
+      const scene = model.openGeometryRefreshScene({
+        modelOrigin: data.modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+      })
+      model.edit.commit([xyz(18n, 0, 0, 1)])
+      const result = model.refreshGeometry(scene)
+      if (result.kind !== 'patch') throw new Error(result.kind)
+      const oracle = model.prepareEditedGeometry({ modelOrigin: data.modelOrigin }).renderData
+      expect(oracle.instances.count).toBe(1)
+      expect(result.renderData!.instances.matrices).toEqual(oracle.instances.matrices)
+      model.publishGeometryRefresh(scene, result)
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})
+
+it('declines the entire move when one solid loses thickness after translation or rotation', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const rotate of [false, true]) {
+    const model = await runtime.open(plate({ second: rotate ? '2.,0.00005' : '0.00005,2.' }))
+    try {
+      const options = { modelOrigin: [rotate ? 6 - 512.125 : 6, 4, 1], includeBounds: false, includeNormals: false }
+      const data = model.prepareEditedGeometry(options).renderData
+      expect(data.instances.count).toBe(2)
+      const scene = model.openGeometryRefreshScene(options)
+      model.edit.commit([rotate ? xyz(18n, 0, 1, 0) : xyz(17n, 806, 4, 1)])
+      const patch = model.refreshGeometry(scene)
+      expect(patch).toMatchObject({ kind: 'patch', removed: [100n] })
+      expect(model.prepareEditedGeometry(options).renderData.instances.count).toBe(0)
+      model.discardGeometryRefresh(patch)
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})
+
+it('distinguishes a full-size mapped plate from a scaled foil at the same scene position', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const scale of ['1.', '0.0004']) {
+    const model = await runtime.open(plate({ scale }))
+    try {
+      const options = { modelOrigin: [6, 4, 1] }
+      const { renderData: data, stats } = model.prepareEditedGeometry(options)
+      expect(data.instances.count).toBe(1)
+      const scene = model.openGeometryRefreshScene({
+        ...options, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+      })
+      model.edit.commit([xyz(17n, 518.125, 4, 1)])
+      const result = model.refreshGeometry(scene)
+      const oracle = model.prepareEditedGeometry(options).renderData
+      if (scale === '1.') {
+        expect(moves(result).matrices).toEqual(oracle.instances.matrices)
+      } else {
+        expect(result).toMatchObject({ kind: 'patch', removed: [100n] })
+        expect(oracle.instances.count).toBe(0)
+      }
+      model.discardGeometryRefresh(result)
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})

@@ -309,8 +309,12 @@ export function copyRefreshOptions(options: IfcGeometryRefreshOptions | undefine
   validateRefreshOptions(copy)
   return copy
 }
+// A full preparation owns a distinct modelOrigin array. Carry its identity
+// through defensive copies without retaining the table or modifying arrays.
+export const refreshLayoutIDs = new WeakMap<object, number>()
+
 /** Read scene options once, copying `modelOrigin` by index. */
-export function copySceneOptions(options: IfcGeometryRefreshSceneOptions | undefined): IfcGeometryRefreshSceneOptions {
+export function copySceneOptions(options: IfcGeometryRefreshSceneOptions | undefined, layouts = refreshLayoutIDs): IfcGeometryRefreshSceneOptions {
   if (options === undefined) return {}
   if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new IfcInvalidArgumentError('refresh scene options must be an object')
   const copy = { ...options }
@@ -318,6 +322,8 @@ export function copySceneOptions(options: IfcGeometryRefreshSceneOptions | undef
     const origin = copy.modelOrigin
     if (origin === null || typeof origin !== 'object' || typeof origin.length !== 'number' || origin.length !== 3) throw new IfcInvalidArgumentError('modelOrigin must hold three numbers')
     copy.modelOrigin = [Number(origin[0]), Number(origin[1]), Number(origin[2])]
+    const layout = layouts.get(origin)
+    if (layout !== undefined) layouts.set(copy.modelOrigin, layout)
   }
   if (copy.curveQuality !== undefined) copy.curveQuality = copyCurveQuality(copy.curveQuality)
   if (copy.scopes !== undefined) copy.scopes = Array.isArray(copy.scopes) ? [...copy.scopes] : copy.scopes
@@ -327,8 +333,8 @@ export function copySceneOptions(options: IfcGeometryRefreshSceneOptions | undef
  * Refuse a patch for another scene before it reaches WASM, which refuses it
  * too (`SceneMismatch`): its geometry is in that scene's frame.
  */
-export function assertPatchScene(scene: IfcGeometryRefreshScene, refresh: IfcGeometryRefresh | import('./geometry-refresh.types.js').IfcAsyncGeometryRefresh): asserts refresh is import('./geometry-refresh.types.js').IfcGeometryPatch | import('./geometry-refresh.types.js').IfcGeometryFullStream | import('./geometry-refresh.types.js').IfcAsyncGeometryFullStream {
-  if (refresh.kind !== 'patch' && refresh.kind !== 'full_stream') throw new IfcInvalidArgumentError('only a patch or a full stream can be published; open a new scene after a full refresh')
+export function assertPatchScene(scene: IfcGeometryRefreshScene, refresh: IfcGeometryRefresh | import('./geometry-refresh.types.js').IfcAsyncGeometryRefresh): asserts refresh is Extract<typeof refresh, { kind: 'patch' | 'moves' | 'full_stream' }> {
+  if (refresh.kind !== 'patch' && refresh.kind !== 'moves' && refresh.kind !== 'full_stream') throw new IfcInvalidArgumentError('only a patch, moves or a full stream can be published; open a new scene after a full refresh')
   if (refresh.owner !== scene.owner) throw new IfcInvalidStateError('another model refreshed this patch; publish it on that model\'s scene')
   if (refresh.scene !== scene.id || refresh.preparationKey !== scene.preparationKey) {
     throw new IfcInvalidStateError(`another refresh scene refreshed this patch (scene ${refresh.scene}, not ${scene.id}); publish it on its own scene`)

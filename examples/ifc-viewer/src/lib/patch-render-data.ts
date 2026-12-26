@@ -1,10 +1,31 @@
-import type { IfcGeometryPatch, IfcRenderData } from '@aectooling/slopifc-wasm'
+import type { IfcGeometryMoves, IfcGeometryPatch, IfcRenderData } from '@aectooling/slopifc-wasm'
 import { Box3, Matrix4, Vector3 } from 'three'
 
 /** Replace only affected instances. Reuse the vertex and index pools of surviving geometry. */
 export function patchRenderData(base: IfcRenderData, patch: IfcGeometryPatch): IfcRenderData {
   const excluded = new Set([...patch.products, ...patch.removed])
   return mergeRenderData([{ data: base, excluded }, ...(patch.renderData ? [{ data: patch.renderData }] : [])])
+}
+
+/** Stage absolute matrices without changing the published scene or its row order. */
+export function moveRenderData(base: IfcRenderData, moves: IfcGeometryMoves): IfcRenderData {
+  const bounds = base.geometries.bounds
+  if (!bounds || moves.rows.length * 16 !== moves.matrices.length) throw new Error('Invalid scene move data.')
+  const matrices = base.instances.matrices.slice()
+  for (const [i, row] of moves.rows.entries()) {
+    if (row >= base.instances.count) throw new Error('Move row is outside the displayed scene.')
+    matrices.set(moves.matrices.subarray(i * 16, i * 16 + 16), row * 16)
+  }
+  // Recompute bounds because an extreme instance can move back inside.
+  const model = new Box3(), box = new Box3(), matrix = new Matrix4()
+  for (let row = 0; row < base.instances.count; row++) {
+    const offset = base.instances.geometryIndices[row] * 6
+    box.min.fromArray(bounds, offset)
+    box.max.fromArray(bounds, offset + 3)
+    model.union(box.applyMatrix4(matrix.fromArray(matrices, row * 16)))
+  }
+  const modelBounds = model.isEmpty() ? new Float32Array(6) : Float32Array.from([...model.min, ...model.max])
+  return { ...base, instances: { ...base.instances, matrices }, modelBounds }
 }
 
 /**
