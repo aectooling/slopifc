@@ -46,27 +46,36 @@ def _conversion(factor: str, offset: str | None, base: str, number: int = 20) ->
 #{number}={kind}(#{number + 1},.THERMODYNAMICTEMPERATUREUNIT.,'Custom',#{number + 2}{shift});"""
 
 
-def _compare(left: str, right: str, *, explicit: bool = False):
+def _compare_models(left: bytes, right: bytes):
     with (
-        slopifc.open_for_edit_bytes(_model(left, explicit=explicit)) as before,
-        slopifc.open_for_edit_bytes(_model(right, explicit=explicit)) as after,
+        slopifc.open_for_edit_bytes(left) as before,
+        slopifc.open_for_edit_bytes(right) as after,
         before.acquire_view("current") as lv,
         after.acquire_view("current") as rv,
         slopifc.compare(lv, rv, categories=["properties"]) as report,
+        slopifc.compare(lv, rv, categories=["properties"], fast_path_off=True) as full,
     ):
+        assert report.content_summary_bytes == full.content_summary_bytes
+        assert report.page("entries") == full.page("entries")
         return report.summary["units"], report.page("entries")["rows"]
 
 
-def _assert_property_edit(before, after, entries):
-    # Put both declarations in one model and change only the property's Unit.
+def _compare(left: str, right: str, *, explicit: bool = False):
+    return _compare_models(_model(left, explicit=explicit), _model(right, explicit=explicit))
+
+
+def _assert_unit_edit(before, after, entries, explicit):
+    # Put both declarations in one model and change only the unit reference.
     other = re.sub(r"#(\d+)", lambda m: f"#{int(m[1]) + 100}", after)
-    with slopifc.open_for_edit_bytes(_model(f"{before}\n{other}", explicit=True)) as model:
-        model.commit([(8, 3, slopifc.Ref(120))])
+    with slopifc.open_for_edit_bytes(_model(f"{before}\n{other}", explicit=explicit)) as model:
+        unit = slopifc.Ref(120)
+        model.commit([(8, 3, unit)] if explicit else [(3, 0, [slopifc.Ref(5), unit])])
         with (
             model.compare(categories=["properties"]) as fast,
             model.compare(categories=["properties"], fast_path_off=True) as full,
         ):
-            assert fast.fast_path
+            if explicit:
+                assert fast.fast_path
             assert fast.content_summary_bytes == full.content_summary_bytes
             assert fast.page("entries") == full.page("entries")
             assert [e["detail"] for e in fast.page("entries")["rows"]] == [e["detail"] for e in entries]
@@ -75,14 +84,58 @@ def _assert_property_edit(before, after, entries):
 def _assert_both_orders(left, right, explicit, reason=None):
     for before, after in [(left, right), (right, left)]:
         units, entries = _compare(before, after, explicit=explicit)
-        if explicit:
-            _assert_property_edit(before, after, entries)
+        _assert_unit_edit(before, after, entries, explicit)
         if reason is None:
             assert (units, entries) == ([], [])
             continue
         assert [unit["reason"] for unit in units] == ([] if explicit else [reason])
         assert [entry["kind"] for entry in entries] == ["unit_mismatch"] * (1 if explicit else 2)
         assert all(entry["detail"].startswith(f"THERMODYNAMICTEMPERATUREUNIT {reason}") for entry in entries)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_unit_digits_survive_equal_float_evidence(explicit):
+    base = _conversion("1.", "-1.E16", _si("KELVIN", 26), 23)
+    zero = _conversion("1.", "10000000000000000.", base)
+    _assert_both_orders(zero, _conversion("1.", "10000000000000001.", base), explicit, "different")
+    _assert_both_orders(zero, _conversion("1.0000000000000001", "1.E16", base), explicit, "different")
+    _assert_both_orders(zero, _conversion("10.E-1", "+1.E16", base), explicit)
+
+    # A scale-only component also contributes to an outer shift.
+    kelvin = _si("KELVIN", 26)
+    plain = _conversion("1.", "1.", _conversion("1.", None, kelvin, 23))
+    precise = _conversion("1.", "1.", _conversion("1.0000000000000001", None, kelvin, 23))
+    _assert_both_orders(plain, precise, explicit, "different")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_unresolved_unit_evidence_keeps_decimal_digits(explicit):
+    celsius = _si("DEGREE_CELSIUS", 23)
+    lost = _conversion("1.", "1.E20", celsius)
+    _assert_both_orders(lost, _conversion("1.", "100000000000000000001.", celsius), explicit, "unresolved")
+    _assert_both_orders(lost, _conversion("1.0000000000000001", "1.E20", celsius), explicit, "unresolved")
+    _assert_both_orders(lost, _conversion("+10.00E-1", "100.E18", celsius), explicit)
+    wide = "1." + "9" * 50
+    _assert_both_orders(_conversion("1.", wide, celsius), _conversion("1.", wide + "1", celsius), explicit, "unresolved")
+    _assert_both_orders(_conversion("1.", wide, celsius), _conversion("1.", wide + "00E0", celsius), explicit)
+
+
+def test_explicit_unit_mismatch_is_independent_of_neighboring_property():
+    def model(offset, note):
+        unit = _conversion("1.", offset, _si("DEGREE_CELSIUS", 23))
+        extra = f"#11=IFCPROPERTYSINGLEVALUE('Note',$,IFCLABEL('{note}'),$);"
+        return _model(f"{unit}\n{extra}", explicit=True).replace(b"(#8));", b"(#8,#11));")
+
+    original = model("273.15", "x")
+    # Ordinary property values retain their usual binary64 comparison.
+    assert _compare_models(original, original.replace(b"(300.)", b"(300.00000000000001)")) == ([], [])
+    for note in ("x", "y"):
+        changed = model("273.14999999999998", note)
+        for left, right in [(original, changed), (changed, original)]:
+            _, entries = _compare_models(left, right)
+            kinds = ["unit_mismatch"] if note == "x" else ["property_changed", "unit_mismatch"]
+            assert [e["kind"] for e in entries] == kinds
+            assert entries[-1]["detail"] == "THERMODYNAMICTEMPERATUREUNIT different"
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
@@ -180,6 +233,53 @@ def test_fahrenheit_from_kelvin_or_celsius(explicit):
     _assert_both_orders(direct, via_celsius, explicit)
     for offset in ("32.0000000001", "32.00000000000001"):
         _assert_both_orders(direct, _conversion(factor, offset, _si("DEGREE_CELSIUS", 23)), explicit, "different")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_reciprocal_composes_through_splits_and_rescaling(explicit):
+    factor = "0.5555555555555556"
+    direct = _conversion(factor, "-459.67", _si("KELVIN", 23))
+    celsius = _si("DEGREE_CELSIUS", 26)
+    first = _conversion(factor, "16.", celsius, 23)
+    split = _conversion("1.", "16.", first)
+    _assert_both_orders(direct, split, explicit)
+    half = _conversion("0.2777777777777778", None, celsius, 23)
+    _assert_both_orders(direct, _conversion("2.", "32.", half), explicit)
+    _assert_both_orders(split, _conversion(factor, "32.", _si("DEGREE_CELSIUS", 23)), explicit)
+    _assert_both_orders(direct, _conversion("1.", "16.000000000000001", first), explicit, "different")
+
+    kelvin_f = _conversion(factor, "-459.67", _si("KELVIN", 26), 23)
+    celsius_f = _conversion(factor, "32.", celsius, 23)
+    _assert_both_orders(_conversion("7.", "-3.", kelvin_f), _conversion("7.", "-3.", celsius_f), explicit)
+    _assert_both_orders(_conversion("2.", None, kelvin_f), _conversion("2.", "8.", first), explicit)
+
+    rankine = _conversion(factor, None, _si("KELVIN", 23))
+    from_c = _conversion("1.", "459.67", celsius_f)
+    from_k = _conversion("1.", "459.67", kelvin_f)
+    _assert_both_orders(from_k, from_c, explicit)
+    _assert_both_orders(rankine, from_c, explicit)
+    _assert_both_orders(rankine, _conversion("1.", "459.67000000000001", celsius_f), explicit, "different")
+
+    # A real shift after cancellation must survive, even far below one ulp of the original base.
+    inner = _conversion(factor, "32.", _si("DEGREE_CELSIUS", 29), 26)
+    zero = _conversion("1.", "459.67", inner, 23)
+    tiny = _conversion("1.", "1.E-25", zero)
+    _assert_both_orders(_conversion(factor, "1.E-25", _si("KELVIN", 23)), tiny, explicit)
+    _assert_both_orders(rankine, tiny, explicit, "different")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_rounded_reciprocal_requires_the_declared_digits(explicit):
+    kelvin = _si("KELVIN", 23)
+    one = _conversion("1.", "-1.", _si("KELVIN", 26), 23)
+    direct = _conversion("0.3333333333333333", "-6.", kelvin)
+    _assert_both_orders(direct, _conversion("0.3333333333333333", "-3.", one), explicit)
+    _assert_both_orders(direct, _conversion("0.33333333333333331", "-3.", one), explicit, "different")
+
+    # Both numerators fit in i128, but their cross products do not.
+    large = "30000000000000000000000000000000000001."
+    ninth = _conversion("0.1111111111111111", None, _si("KELVIN", 26), 23)
+    _assert_both_orders(_conversion("0.3333333333333333", large, kelvin), _conversion("3.", large, ninth), explicit)
 
 
 def test_nested_offsets_use_the_composed_scale():

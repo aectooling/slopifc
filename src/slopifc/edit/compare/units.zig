@@ -20,9 +20,10 @@ pub const Unit = struct {
     state: State = .absent,
     scale: f64 = 1,
     offset: f64 = 0,
+    // SI = (scale numerator * local + exact_offset) / divisor. Keeping
+    // a common divisor makes a rounded reciprocal compose like any factor.
     exact_offset: Decimal = .{},
-    // Keep the last shift through any subsequent scale-only conversions.
-    shift: struct { base: Decimal, local: Decimal, scale: f64 } = .{ .base = .{}, .local = .{}, .scale = 0 },
+    divisor: Decimal = Decimal.one,
     digest: [32]u8 = @splat(0),
     /// Side-local declaration row (0 when absent).
     id: u64 = 0,
@@ -80,20 +81,8 @@ pub fn compare(left: Unit, right: Unit) Comparison {
 }
 
 fn sameOffset(left: Unit, right: Unit) bool {
-    if (std.meta.eql(left.exact_offset, right.exact_offset)) return true;
-    // A rounded reciprocal can give adjacent SI offsets via different bases.
-    // Require an exact decimal conversion in the other direction: e.g.
-    // 32 - (-459.67) = 1.8 * 273.15 and the declared factor is 1 / 1.8.
-    // Proximity alone would hide a surviving base under a large shared shift.
-    if (left.shift.scale == 0 or left.shift.scale != right.shift.scale or
-        !std.math.approxEqRel(f64, left.offset, right.offset, std.math.floatEps(f64))) return false;
-    const local = left.shift.local.sub(right.shift.local) orelse return false;
-    const base = left.shift.base.sub(right.shift.base) orelse return false;
-    if (local.coefficient == 0 or base.coefficient == 0) return false;
-    const inverse: f64 = @floatCast(local.toFloat(f128) / base.toFloat(f128));
-    if (inverse <= 0 or 1 / inverse != left.shift.scale) return false;
-    const expected = base.mul(Decimal.fromFloat(inverse) orelse return false) orelse return false;
-    return std.meta.eql(expected, local);
+    if (std.meta.eql(left.divisor, right.divisor)) return std.meta.eql(left.exact_offset, right.exact_offset);
+    return Decimal.equalProducts(left.exact_offset, right.divisor, right.exact_offset, left.divisor);
 }
 
 /// Resolve the project's unit assignment and the context precision.
@@ -232,10 +221,22 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
         if (with_offset) scale.* = .{ .exact = .{} };
         const inner = try resolveScale(evidence, inner_row, depth + 1, scale);
         if (inner.state != .resolved) return unit;
+        unit.offset = inner.offset;
+        unit.exact_offset = inner.exact_offset;
+        unit.divisor = inner.divisor;
         switch (scale.*) {
             .exact => |*s| {
-                s.* = s.mul(Decimal.parse(value) orelse return unit) orelse return unit;
-                unit.scale = s.toFloat(f64);
+                const multiplier = Decimal.parse(value) orelse return unit;
+                // For a reciprocal, multiply the existing constant and the
+                // denominator instead of rounding each shift independently.
+                // E.g. Celsius to Fahrenheit gives (273.15 * 1.8 - 32) / 1.8.
+                if (multiplier.roundedDivisor()) |divisor| {
+                    unit.divisor = inner.divisor.mul(divisor) orelse return unit;
+                    unit.exact_offset = inner.exact_offset.mul(divisor) orelse return unit;
+                } else {
+                    s.* = s.mul(multiplier) orelse return unit;
+                }
+                unit.scale = s.ratio(unit.divisor);
             },
             .plain => |*s| {
                 s.* *= std.fmt.parseFloat(f128, value) catch return unit;
@@ -243,9 +244,6 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
             },
         }
         if (!std.math.isFinite(unit.scale) or unit.scale <= 0) return unit;
-        unit.offset = inner.offset;
-        unit.exact_offset = inner.exact_offset;
-        unit.shift = inner.shift;
         if (with_offset) {
             const offset_raw = borrow.attribute(row, 4) orelse return unit;
             const offset = lazy.scan(offset_raw) orelse return unit;
@@ -253,11 +251,10 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
             // IFC defines local = component / factor + ConversionOffset.
             // Undo the local offset before scaling into SI.
             const local = Decimal.parse(offset.text) orelse return unit;
-            if (local.coefficient != 0) unit.shift = .{ .base = inner.exact_offset, .local = local, .scale = unit.scale };
             const shift = local.mul(scale.exact) orelse return unit;
-            const rounded_shift = shift.toFloat(f64);
-            unit.exact_offset = inner.exact_offset.sub(shift) orelse return unit;
-            unit.offset = unit.exact_offset.toFloat(f64);
+            const rounded_shift = shift.ratio(unit.divisor);
+            unit.exact_offset = unit.exact_offset.sub(shift) orelse return unit;
+            unit.offset = unit.exact_offset.ratio(unit.divisor);
             // Both contributions must survive in the reported f64 transform.
             if (!std.math.isFinite(rounded_shift) or !std.math.isFinite(unit.offset) or
                 (local.coefficient != 0 and unit.offset == inner.offset) or

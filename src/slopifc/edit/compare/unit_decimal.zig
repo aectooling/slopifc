@@ -7,31 +7,92 @@ const Decimal = @This();
 coefficient: i128 = 0,
 exponent: i32 = 0,
 
+pub const one: Decimal = .{ .coefficient = 1 };
+
+// Keep the significant digits as two slices around the decimal point. Even
+// coefficients too wide for arithmetic need spelling-independent evidence.
+const Parts = struct {
+    negative: bool = false,
+    high: []const u8 = "",
+    low: []const u8 = "",
+    exponent: i32 = 0,
+};
+
 // The caller has already validated the STEP number. Limit each exponent
 // and mantissa length to i16 so eight factors and a shift fit easily in i32.
-pub fn parse(text: []const u8) ?Decimal {
+pub fn parts(text: []const u8) ?Parts {
     const end = std.mem.indexOfAny(u8, text, "eE") orelse text.len;
     if (end == 0 or end > std.math.maxInt(i16)) return null;
     const mantissa = text[0..end];
     var exponent: i32 = if (end == text.len) 0 else std.fmt.parseInt(i16, text[end + 1 ..], 10) catch return null;
-    if (std.mem.indexOfScalar(u8, mantissa, '.')) |point| exponent -= @intCast(end - point - 1);
     const start: usize = @intFromBool(mantissa[0] == '-' or mantissa[0] == '+');
-    const digits = std.mem.trimEnd(u8, mantissa[start..], "0");
-    exponent += @intCast(end - start - digits.len);
+    const point = std.mem.indexOfScalar(u8, mantissa, '.') orelse end;
+    var high = std.mem.trimStart(u8, mantissa[start..point], "0");
+    var low = if (point == end) "" else std.mem.trimEnd(u8, mantissa[point + 1 ..], "0");
+    exponent -= @intCast(low.len);
+    if (high.len == 0) {
+        low = std.mem.trimStart(u8, low, "0");
+        if (low.len == 0) return .{};
+    } else if (low.len == 0) {
+        const trimmed = std.mem.trimEnd(u8, high, "0");
+        exponent += @intCast(high.len - trimmed.len);
+        high = trimmed;
+    }
+    return .{ .negative = mantissa[0] == '-', .high = high, .low = low, .exponent = exponent };
+}
+
+pub fn parse(text: []const u8) ?Decimal {
+    const p = parts(text) orelse return null;
     var coefficient: i128 = 0;
-    for (digits) |c| {
-        if (c == '.') continue;
+    for ([_][]const u8{ p.high, p.low }) |digits| for (digits) |c| {
         if (!std.ascii.isDigit(c)) return null;
         coefficient = std.math.mul(i128, coefficient, 10) catch return null;
         coefficient = std.math.add(i128, coefficient, c - '0') catch return null;
-    }
-    return normalized(if (mantissa[0] == '-') -coefficient else coefficient, exponent);
+    };
+    return .{ .coefficient = if (p.negative) -coefficient else coefficient, .exponent = p.exponent };
 }
 
 pub fn fromFloat(value: f64) ?Decimal {
     if (!std.math.isFinite(value)) return null;
     var buf: [64]u8 = undefined;
     return parse(std.fmt.bufPrint(&buf, "{e}", .{value}) catch unreachable);
+}
+
+/// Recover a short decimal divisor only when its reciprocal reproduces
+/// the entire declared decimal, both at its last digit and as the shortest
+/// binary64 spelling. For c * 10^e, try 10^k / d rounded to integer c.
+/// With d² <= c there is at most one such rational: distinct fractions
+/// with these denominators differ by >= 1/c after scaling c into [0.1,1).
+/// This excludes apparent reciprocals such as (1+x)(1-x) losing x².
+pub fn roundedDivisor(self: Decimal) ?Decimal {
+    // Shortest binary64 decimals have at most 17 significant digits.
+    if (self.coefficient <= 1 or self.coefficient >= 100_000_000_000_000_000) return null;
+    const c: u128 = @intCast(self.coefficient);
+    var power: u128 = 1;
+    var exponent = -self.exponent;
+    while (power < c) {
+        power *= 10;
+        exponent -= 1;
+    }
+    while (true) : ({
+        power *= 10;
+        exponent -= 1;
+    }) {
+        const d = (power + c / 2) / c;
+        if (d * d > c) return null;
+        const product = d * c;
+        if (product == power) return null; // Already exact.
+        const error_digits = @max(power, product) - @min(power, product);
+        if (2 * error_digits > d) continue;
+        const divisor: Decimal = .{ .coefficient = @intCast(d), .exponent = exponent };
+        const roundtrip = fromFloat(1 / divisor.toFloat(f64)) orelse return null;
+        return if (std.meta.eql(roundtrip, self)) divisor else null;
+    }
+}
+
+pub fn ratio(self: Decimal, divisor: Decimal) f64 {
+    if (std.meta.eql(divisor, one)) return self.toFloat(f64);
+    return @floatCast(self.toFloat(f128) / divisor.toFloat(f128));
 }
 
 fn normalized(coefficient: i128, exponent: i32) Decimal {
@@ -46,6 +107,19 @@ fn normalized(coefficient: i128, exponent: i32) Decimal {
 
 pub fn mul(a: Decimal, b: Decimal) ?Decimal {
     return normalized(std.math.mul(i128, a.coefficient, b.coefficient) catch return null, a.exponent + b.exponent);
+}
+
+// Comparing two valid ratios must not require either cross product to fit
+// back into a coefficient. Two i128s always multiply exactly in i256.
+pub fn equalProducts(a: Decimal, b: Decimal, c: Decimal, d: Decimal) bool {
+    const lhs = @as(i256, a.coefficient) * b.coefficient;
+    const rhs = @as(i256, c.coefficient) * d.coefficient;
+    if (lhs == 0 or rhs == 0) return lhs == rhs;
+    const difference = (a.exponent + b.exponent) - (c.exponent + d.exponent);
+    if (difference == 0) return lhs == rhs;
+    const power = std.math.powi(i256, 10, @abs(difference)) catch return false;
+    const aligned_product = std.math.mul(i256, if (difference > 0) lhs else rhs, power) catch return false;
+    return aligned_product == if (difference > 0) rhs else lhs;
 }
 
 fn aligned(self: Decimal, exponent: i32) ?i128 {
