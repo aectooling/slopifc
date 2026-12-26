@@ -95,6 +95,7 @@ pub const Detail = enum {
     product_scratch_limit,
     product_mesh_limit,
     sweep_intersection_limit,
+    non_planar_face,
 };
 pub const detail_count = @typeInfo(Detail).@"enum".field_names.len;
 /// Complete supported cause vocabulary, in Reason order. This finite catalog
@@ -104,7 +105,7 @@ pub const detail_count = @typeInfo(Detail).@"enum".field_names.len;
 pub const reason_details: [reason_count][]const Detail = .{
     &.{.unspecified}, // absent_representation
     &.{ .unspecified, .unsupported_type, .unsupported_curve, .unsupported_profile, .depth_limit, .unsupported_curve_parameter }, // unsupported_item
-    &.{ .unspecified, .invalid_attribute, .invalid_dimension, .invalid_placement, .triangulation_failed, .precision_loss, .render_precision, .missing_reference, .too_few_points, .alignment, .source_witness, .missing_precision, .all_degenerate_triangles, .self_intersecting_loop, .non_planar_loop, .source_walk, .disconnected_directrix, .invalid_composite_closure, .bend_radius, .invalid_index, .invalid_point, .cycle, .invalid_direction, .non_reference_member, .degenerate_ring, .duplicate_points, .hole_outside_boundary, .overlapping_holes }, // invalid_geometry
+    &.{ .unspecified, .invalid_attribute, .invalid_dimension, .invalid_placement, .triangulation_failed, .precision_loss, .render_precision, .missing_reference, .too_few_points, .alignment, .source_witness, .missing_precision, .all_degenerate_triangles, .self_intersecting_loop, .non_planar_loop, .source_walk, .disconnected_directrix, .invalid_composite_closure, .bend_radius, .invalid_index, .invalid_point, .cycle, .invalid_direction, .non_reference_member, .degenerate_ring, .duplicate_points, .hole_outside_boundary, .overlapping_holes, .non_planar_face }, // invalid_geometry
     &.{ .unspecified, .missing_reference }, // missing_reference
     &.{ .unspecified, .invalid_attribute, .non_reference_member, .empty_representation, .unexpected_type }, // invalid_representation
     &.{ .unspecified, .cycle }, // mapping_cycle
@@ -182,6 +183,7 @@ pub const Origin = enum { model, engine, tolerance, unknown };
 /// The sole attribution policy used by every report adapter.
 pub fn origin(reason: Reason, detail: Detail) Origin {
     return switch (detail) {
+        .non_planar_face => .model,
         .missing_reference, .too_few_points, .non_reference_member, .empty_bound, .opening_no_intersection, .invalid_placement, .cycle, .invalid_attribute, .invalid_point, .invalid_index, .invalid_direction, .invalid_dimension, .empty_representation, .unexpected_type, .self_intersecting_loop, .non_planar_loop, .degenerate_ring, .multiple_outer_bounds, .hole_outside_boundary, .overlapping_holes, .duplicate_points, .disconnected_directrix, .invalid_composite_closure, .bend_radius => .model,
         .unsupported_type, .depth_limit, .resource_limit, .out_of_memory, .cancelled, .unsupported_profile, .unsupported_curve, .unsupported_opening, .unsupported_void, .unsupported_operator, .unsupported_operand, .triangulation_failed, .welded_collapse, .alignment, .source_witness, .missing_precision, .all_degenerate_triangles, .classification_limit, .unsupported_curve_parameter, .render_precision => .engine,
         .zero_area_triangle, .render_sliver => .tolerance,
@@ -211,6 +213,9 @@ pub const Issues = struct {
     /// Largest curve chord deviation allowed during adaptive coarsening, in
     /// metres (0 when no adaptive coarsening occurred). Fits in existing padding.
     coarsened_chord_error_metres: f32 = 0,
+    /// Source units. A shared mesh can be used at different precisions.
+    face_deviation: @import("face_planarity.zig").Deviation = .{},
+
     pub fn add(self: *Issues, reason: Reason) void {
         self.addDetail(reason, defaultDetail(reason), 0);
     }
@@ -278,6 +283,12 @@ pub const Issues = struct {
         return mask;
     }
     pub fn merge(self: *Issues, other: Issues) void {
+        self.face_deviation.merge(other.face_deviation);
+        self.mergeCauses(other);
+    }
+    /// Opening defects and curve coarsening affect the host, but the
+    /// cutter's face measurements belong exclusively to its own solid.
+    pub fn mergeCauses(self: *Issues, other: Issues) void {
         for (other.cause_reasons[0..other.cause_count], other.cause_details[0..other.cause_count], other.cause_ids[0..other.cause_count]) |r, d, id| self.addDetail(r, d, id);
         self.bits |= other.bits;
         self.overflow_bits |= other.overflow_bits;
@@ -377,6 +388,8 @@ pub const Record = struct {
     /// Largest curve chord deviation allowed during adaptive coarsening, in
     /// metres. Zero when not applicable. Fits in existing struct padding.
     chord_error_metres: f32 = 0,
+    /// Greatest measured face deviation on the solid named by sub_id.
+    max_deviation_metres: f64 = 0,
 };
 pub const Counts = struct {
     attempted_products: u64 = 0,
@@ -749,6 +762,10 @@ pub const Product = struct {
     current_counted: bool = false,
     // Lazy initialized entries: successful items only touch the small masks.
     pending: ?*[key_count]Record = null,
+    /// Only non_planar_face distinguishes solids within a product. Insertion
+    /// order is the walk order, including when a source is mapped repeatedly.
+    warped: std.AutoArrayHashMapUnmanaged(u64, Record) = .empty,
+    unit_scale: ?f64 = null,
     diagnostic_allocator: std.mem.Allocator = pendingAllocator(),
     aggregation_failed: bool = false,
 
@@ -770,6 +787,7 @@ pub const Product = struct {
         if (self.committed) return;
         self.committed = true;
         defer if (self.pending) |pending| self.diagnostic_allocator.destroy(pending);
+        defer self.warped.deinit(self.diagnostic_allocator);
         self.report.lock();
         defer self.report.mutex.unlock();
         if (!self.report.capture_details and self.report.record_observer == null) {
@@ -794,7 +812,10 @@ pub const Product = struct {
             while (details != 0) {
                 const d = @ctz(details);
                 details &= details - 1;
-                self.report.recordEntry(self.pending.?[key(reason, @fromBackingInt(@intCast(d)))], true);
+                const detail: Detail = @fromBackingInt(@intCast(d));
+                if (detail == .non_planar_face) {
+                    for (self.warped.values()) |entry| self.report.recordEntry(entry, true);
+                } else self.report.recordEntry(self.pending.?[key(reason, detail)], true);
             }
         }
         for (&self.counts.origins, 0..) |*count, o| count.* = @intFromBool(self.summary.origins & (@as(u8, 1) << @intCast(o)) != 0);
@@ -868,7 +889,28 @@ pub const Product = struct {
                 const detail: Detail = @fromBackingInt(@intCast(d));
                 const index = key(reason, detail);
                 const coarsened_chord = if (reason == .resource_limit and detail == .resource_limit) issues.coarsened_chord_error_metres else 0;
-                if (self.summary.contains(reason, detail)) {
+                if (detail == .non_planar_face) {
+                    const id = issues.subId(reason, detail);
+                    const slot = self.warped.getOrPut(self.diagnostic_allocator, id) catch {
+                        self.aggregation_failed = true;
+                        self.report.attribute(self.id, self.firstItem(item_id));
+                        self.report.fatal(.out_of_memory);
+                        return;
+                    };
+                    if (!slot.found_existing) slot.value_ptr.* = .{
+                        .product_id = self.id,
+                        .item_id = self.firstItem(item_id),
+                        .source_id = if (self.current_item != 0) self.current_source else item_id,
+                        .reason = reason,
+                        .detail = detail,
+                        .sub_id = id,
+                        .occurrences = 0,
+                    };
+                    slot.value_ptr.occurrences += 1;
+                    const metres = issues.face_deviation.maximum * (self.unit_scale orelse 0);
+                    if (std.math.isFinite(metres)) slot.value_ptr.max_deviation_metres = @max(slot.value_ptr.max_deviation_metres, metres);
+                    self.summary.add(reason, detail);
+                } else if (self.summary.contains(reason, detail)) {
                     self.pending.?[index].occurrences += 1;
                     if (coarsened_chord > self.pending.?[index].chord_error_metres) {
                         self.pending.?[index].chord_error_metres = coarsened_chord;

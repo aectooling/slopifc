@@ -854,7 +854,7 @@ fn tessellateCompatibleHostVoidsMeasured(
         break :fallback null;
     }) orelse return null;
     // Only the route that succeeds reports what it saw of the openings.
-    if (issues) |seen| seen.merge(observed);
+    if (issues) |seen| seen.mergeCauses(observed);
     if (progress) |p| {
         p.cut = true;
         for (p.met, missed[0..direct_count]) |*met, miss| met.* = met.* or !miss;
@@ -2769,11 +2769,15 @@ fn productItemSelection(alloc: std.mem.Allocator, file: *const IfcFile, product:
     return .{ .representation_id = found.representation_id, .root_representation_id = found.root_representation_id, .precision = found.precision orelse return null };
 }
 
+fn productPrecisionContext(alloc: std.mem.Allocator, file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool) error{ OutOfMemory, IncompleteGeometry }!item_precision.Item {
+    return (item_precision.find(alloc, file, product, item.id, analytical, .lenient) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.IncompleteGeometry) orelse return error.IncompleteGeometry;
+}
+
 /// Return the selected positional budget, absence, or invalid context separately.
 /// Invalid context never authorizes an exception; ordinary extrusion callers may
 /// retain their unchanged legacy screen without treating it as a precision proof.
 pub fn ordinaryProductPrecision(alloc: std.mem.Allocator, file: *const IfcFile, product: EntityInstance, item: EntityInstance, analytical: bool) error{ OutOfMemory, InvalidContext, IncompleteGeometry }!?f64 {
-    const found = (item_precision.find(alloc, file, product, item.id, analytical, .lenient) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.IncompleteGeometry) orelse return error.IncompleteGeometry;
+    const found = try productPrecisionContext(alloc, file, product, item, analytical);
     if (found.invalid) return if (found.precision != null) error.IncompleteGeometry else error.InvalidContext;
     return found.precision;
 }
@@ -4992,7 +4996,7 @@ fn walkElementGroupedImpl(
     if (context.projections.features.contains(inst.id)) return null;
     errdefer if (markers) |sink| sink.rollback(checkpoint);
     if (opts.diagnostics) |report| {
-        var observer = diagnostics.Product{ .report = report, .id = inst.id, .diagnostic_allocator = if (markers) |sink| sink.allocator else context.allocator };
+        var observer = diagnostics.Product{ .report = report, .id = inst.id, .unit_scale = context.strict_unit_scale, .diagnostic_allocator = if (markers) |sink| sink.allocator else context.allocator };
         if (file.damage) |damage| {
             const unreadable = try damage.neededBy(inst);
             if (unreadable != 0) {
@@ -5546,16 +5550,18 @@ fn walkElementGroupedCore(
             measured = bound;
         };
         if ((boolean or progress.faceted != null) and measured != null) ordinary_faceted = true;
-        var ordinary_context_valid = true;
-        const ordinary_precision = if (ordinary_faceted) ordinaryProductPrecision(alloc, file, inst, bi.item, analytical) catch |err| invalid: {
+        // A missing precision on one path prevents render certification but
+        // does not erase the finest declared threshold for a face diagnostic.
+        const precision_context: item_precision.Item = if (ordinary_faceted) productPrecisionContext(alloc, file, inst, bi.item, analytical) catch |err| invalid: {
             if (err == error.OutOfMemory) {
                 if (mapped) |*mesh| mesh.deinit();
                 if (analytic_slot) |ae| mesh_alloc.free(ae.edges);
                 return error.OutOfMemory;
             }
-            ordinary_context_valid = false;
-            break :invalid null;
-        } else null;
+            break :invalid .{ .invalid = true };
+        } else .{};
+        const ordinary_context_valid = !precision_context.invalid;
+        const ordinary_precision = if (ordinary_context_valid) precision_context.precision else null;
         const precision_faceted = ordinary_faceted and ordinary_precision != null;
         // An occurrence's declared precision does not belong to a shared
         // map master. Retry only missing planar shells in their own frame,
@@ -5923,7 +5929,16 @@ fn walkElementGroupedCore(
         if (sheet) item_issues.addDetail(.invalid_geometry, .invalid_attribute, bi.item.id);
         if (observer) |observed| {
             if (mapped) |mesh| {
-                const outcome: diagnostics.Outcome = if (mesh.nt == 0 or mesh.nv == 0) .empty else if (item_issues.incomplete()) .partial else .complete;
+                // Compare after cache lookup and any local rebasing retry. The
+                // precision belongs to the item's representation paths, while
+                // the measurement belongs to its untransformed source.
+                // Each lift accounts for its own coordinate rounding before
+                // aggregation. The report still gives the unadjusted maximum.
+                const empty = mesh.nt == 0 or mesh.nv == 0;
+                if (!empty and item_issues.face_deviation.lower_bound > (precision_context.precision orelse 1e-5) * (1 + 1e-10) and
+                    (bi.item.isType("IFCPOLYGONALFACESET") or mapping_mod.isFacetedBrep(bi.item)))
+                    item_issues.addDetail(.invalid_geometry, .non_planar_face, bi.item.id);
+                const outcome: diagnostics.Outcome = if (empty) .empty else if (item_issues.incomplete()) .partial else .complete;
                 observed.item(bi.item.id, outcome, item_issues);
             } else {
                 if (item_issues.bits == 0) item_issues.addDetail(.invalid_geometry, .source_walk, bi.item.id);

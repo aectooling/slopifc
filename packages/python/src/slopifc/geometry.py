@@ -17,8 +17,13 @@ if TYPE_CHECKING:
     from . import Entity, File, Ref
 
 
-class GeometryDiagnosticRecord(TypedDict):
-    """One (product, reason, detail); IDs name its first affected occurrence."""
+class _GeometryMeasurements(TypedDict, total=False):
+    chord_error_metres: float
+    max_deviation_metres: float
+
+
+class GeometryDiagnosticRecord(_GeometryMeasurements):
+    """One cause per product, or per solid for non_planar_face. IDs name the first occurrence."""
 
     product_id: str
     item_id: str
