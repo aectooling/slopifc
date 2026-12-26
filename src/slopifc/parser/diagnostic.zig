@@ -29,6 +29,7 @@ pub const DiagnosticCode = enum(u32) {
     duplicate_unique = 114,
     /// A validation run stopped at its working-memory limit (budget v2 run control).
     memory_limit_exceeded = 115,
+    reference_cycle = 116,
 };
 
 pub const DiagnosticPhase = enum(u8) { parse = 1, bind = 2, validate = 3 };

@@ -232,6 +232,39 @@ test "preflight equals the eager oracle and the delta of two complete reports, a
     }
 }
 
+test "an edit closes a hierarchy cycle even at cap zero, unless traversal stops before the closing edge" {
+    const source = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCOMPLEXPROPERTY('a',$,'u',(#2));",
+        "#2=IFCCOMPLEXPROPERTY('b',$,'u',(#3));",
+        "#3=IFCPROPERTYSINGLEVALUE('c',$,$,$);",
+    });
+    const model = try Model.open(a, source, 98);
+    defer model.deinit();
+    const before = try model.acquire();
+    defer before.releaseLocked();
+    try model.overlay.begin();
+    try model.replace(2, "#2=IFCCOMPLEXPROPERTY('b',$,'u',(#1));");
+    _ = try model.overlay.commit(model.base());
+    const after = try model.acquire();
+    defer after.releaseLocked();
+    try expectPreflightParity(before, after, options(.{}), preflight.default_key_limit);
+    try expectDeltaMatchesReports(before, after);
+
+    var borrow = try pin.Borrow.begin(after);
+    defer borrow.end();
+    const schema = try live.bind(&borrow);
+    var full = try live.validate(a, &borrow, schema, options(.{ .max_diagnostics = 0 }));
+    defer full.deinit();
+    try t.expectEqual(validator.Verdict.invalid, full.report.verdict);
+    try t.expectEqual(1, full.report.counts.error_findings);
+    try t.expect(full.report.truncated);
+    var short = try live.validate(a, &borrow, schema, options(.{ .work_budget = full.report.consumed_work - 1 }));
+    defer short.deinit();
+    try t.expectEqual(validator.StopReason.work_budget_exhausted, short.report.stop.?.reason);
+    try t.expectEqual(validator.Pass.rule_pass, short.report.stop.?.pass);
+    try t.expectEqual(0, short.report.counts.error_findings);
+}
+
 test "validation inverse counts survive edits and stop before checking an incomplete population" {
     const source = @import("../testing/step_fixture.zig").document("IFC4", &.{
         "#1=IFCINDEXEDPOLYGONALFACE((1,2,3));",
