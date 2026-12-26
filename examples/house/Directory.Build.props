@@ -1,0 +1,5 @@
+<Project>
+  <!-- For the C# files here. A project of your own needs `dotnet add package SlopIfc` instead. -->
+  <PropertyGroup><PublishAot>false</PublishAot></PropertyGroup>
+  <ItemGroup><ProjectReference Include="$(MSBuildThisFileDirectory)../../packages/dotnet/SlopIfc/SlopIfc.csproj" /></ItemGroup>
+</Project>

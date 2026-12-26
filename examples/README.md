@@ -11,6 +11,7 @@ for the separate public deployment step.
 | [`ifc-viewer/`](ifc-viewer/) | Browser IFC viewer (React + R3F) |
 | [`ifc-converter/`](ifc-converter/) | Local IFC → OBJ / STEP / DXF converter |
 | [`ifc-bench/`](ifc-bench/) | slopifc vs ifc-lite vs web-ifc workflow bench |
+| [`house/`](house/) | A small house in four short steps (build, read, change, draw), in Python, C#, TypeScript and Zig |
 | [`python/`](python/) | Thin Python binding demo |
 | [`wasm/`](wasm/) | Minimal `@aectooling/slopifc-wasm` metadata page |
 
