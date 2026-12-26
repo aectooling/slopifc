@@ -13,6 +13,12 @@ their original evidence rather than tracking every subsequent change.
   equality. Even otherwise clean reports
   are indeterminate, not proof of IFC conformance. Strict parsing also supports
   only a subset of Part 21. See [parser and validation contract](parser-contract.md).
+- **Viewers must handle layer visibility.** Prepared geometry can use
+  `IfcPresentationLayerWithStyle` colours but still includes items on off
+  (`LayerOn = FALSE`) or frozen (`LayerFrozen = TRUE`) layers. Scene instances
+  have no layer visibility flag. To hide these items, read the layer states and
+  follow `AssignedItems` to representations or individual items, including those
+  inside mapped representations. A layer can affect only part of a product.
 - **Geometry and materials have bounded coverage.** Some openings and Boolean
   operations are unsupported or can produce incomplete results in best-effort
   mode. Source tolerance checks on 3D geometry use the tightest declared
