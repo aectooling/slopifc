@@ -601,8 +601,9 @@ pub const Planner = struct {
             .dedup_style_atoms_target, .dedup_style_atoms_donor => {
                 const is_target = self.phase == .dedup_style_atoms_target;
                 const side = if (is_target) &w.target else &w.donor;
+                const kinds = if (is_target) self.target_types else self.donor_types;
                 if (self.index < side.style_atom_rows.items.len) {
-                    try w.dedupStyleAtom(side, side.style_atom_rows.items[self.index]);
+                    try w.dedupStyleAtom(side, side.style_atom_rows.items[self.index], kinds);
                     self.index += 1;
                 } else {
                     self.index = 0;
@@ -911,6 +912,7 @@ const Types = struct {
     irregular_time_series_value: ?u16,
     colour_rgb: ?u16,
     surface_texture: ?u16,
+    texture_coordinate: ?u16,
     surface_style: ?u16,
     surface_style_shading: ?u16,
     surface_style_lighting: ?u16,
@@ -976,6 +978,7 @@ const Types = struct {
             .irregular_time_series_value = schema.entityIndex("IFCIRREGULARTIMESERIESVALUE"),
             .colour_rgb = schema.entityIndex("IFCCOLOURRGB"),
             .surface_texture = schema.entityIndex("IFCSURFACETEXTURE"),
+            .texture_coordinate = schema.entityIndex("IFCTEXTURECOORDINATE"),
             .surface_style = schema.entityIndex("IFCSURFACESTYLE"),
             .surface_style_shading = schema.entityIndex("IFCSURFACESTYLESHADING"),
             .surface_style_lighting = schema.entityIndex("IFCSURFACESTYLELIGHTING"),
@@ -1127,6 +1130,7 @@ const Side = struct {
     blocked_dedup: std.AutoHashMapUnmanaged(u64, void) = .empty,
     member_owners: IdMap = .empty,
     timeseries_explicit_unit: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    mapped_textures: std.AutoHashMapUnmanaged(u64, void) = .empty,
 };
 const OrganizationLink = enum(u5) {
     engages,
@@ -1630,6 +1634,7 @@ const Work = struct {
     dedup_keys: DedupIndex = .empty,
     material_keys: MaterialDedupIndex = .empty,
     material_set_keys: MaterialSetDedupIndex = .empty,
+    claimed_textures: std.AutoHashMapUnmanaged(u64, void) = .empty,
     target_only_units: std.StringHashMapUnmanaged(u64) = .empty,
     donor_only_units: std.StringHashMapUnmanaged(u64) = .empty,
     unit_additions: std.ArrayList(u64) = .empty,
@@ -1801,6 +1806,17 @@ const Work = struct {
 
     fn indexDedupRow(self: *Work, side: *Side, row: Row, kinds: Types) !void {
         const schema = side.source.schema();
+        if (kinds.texture_coordinate != null and schema.isA(row.type_id, kinds.texture_coordinate.?)) {
+            if (attr(side.source, row, "Maps")) |raw_maps| {
+                const ids = refList(self.a, raw_maps) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return,
+                };
+                defer self.a.free(ids);
+                for (ids) |tid| try side.mapped_textures.put(self.a, tid, {});
+            }
+            return;
+        }
         if ((kinds.regular_time_series != null and row.type_id == kinds.regular_time_series.?) or
             (kinds.irregular_time_series != null and row.type_id == kinds.irregular_time_series.?))
         {
@@ -2222,8 +2238,6 @@ const Work = struct {
                     if (!isOmittedAttr(edit.attr(source.record(enum_row), 2) orelse "$")) return;
                 }
             } else |_| {}
-        } else if (schema.attrIndex(row.type_id, "Unit")) |unit_col| {
-            if (!isOmittedAttr(edit.attr(bytes, unit_col) orelse "$")) return;
         }
 
         const table_defining_col = if (kinds.prop_table != null and row.type_id == kinds.prop_table.?)
@@ -2887,7 +2901,8 @@ const Work = struct {
 
     fn hasBlockedDescendant(self: *Work, side: *Side, row: Row, ignore_col: ?u16, depth: u32) anyerror!bool {
         if (side.blocked_dedup.contains(row.id)) return true;
-        if (depth >= 32 or side.paths.contains(row.id)) return false;
+        // Fail closed on exhausted depth or cyclic graphs so external/profile attachments are never lost.
+        if (depth >= 32 or side.paths.contains(row.id)) return true;
         try side.paths.put(self.a, row.id, {});
         defer _ = side.paths.remove(row.id);
         const bytes = side.source.record(row);
@@ -2922,19 +2937,30 @@ const Work = struct {
         return items;
     }
 
-    fn dedupStyleAtom(self: *Work, side: *Side, row: Row) !void {
+    fn dedupStyleAtom(self: *Work, side: *Side, row: Row, kinds: Types) !void {
         try self.charge(64);
         if (try self.hasBlockedDescendant(side, row, null, 0)) return;
         const is_target = side == &self.target;
         if (!is_target and self.plan.mapping(row.id).kind != .remapped) return;
-        const digest = self.canonical(side, row.id, 0) catch |err| switch (err) {
+        const is_texture = kinds.surface_texture != null and side.source.schema().isA(row.type_id, kinds.surface_texture.?);
+        const raw_digest = self.canonical(side, row.id, 0) catch |err| switch (err) {
             error.InvalidAnchor => return,
             else => return err,
         };
+        const digest = if (is_texture) blk: {
+            var h: Hash = .init(.{});
+            h.update(&.{ 0xf5, @intFromBool(side.mapped_textures.contains(row.id)) });
+            h.update(&raw_digest);
+            break :blk h.finalResult();
+        } else raw_digest;
         if (is_target) {
             const gop = try self.dedup_keys.getOrPut(self.plan.allocator, digest);
             if (!gop.found_existing) gop.value_ptr.* = row.id;
         } else if (self.dedup_keys.get(digest)) |target_id| {
+            if (is_texture) {
+                const claim = try self.claimed_textures.getOrPut(self.a, target_id);
+                if (claim.found_existing) return;
+            }
             try self.anchor(row, target_id, .unique);
         }
     }
@@ -3168,7 +3194,8 @@ const Work = struct {
                 hash.update(std.mem.asBytes(&mat_target));
             } else if (profile_col != null and col == profile_col.?) {
                 const pid = readRef(raw) catch return null;
-                if (side.blocked_dedup.contains(pid)) return null;
+                const prow = side.source.byID(pid) orelse return null;
+                if (try self.hasBlockedDescendant(side, prow, null, 0)) return null;
                 const pdig = self.canonical(side, pid, 0) catch |err| switch (err) {
                     error.InvalidAnchor => return null,
                     else => return err,
@@ -3259,7 +3286,8 @@ const Work = struct {
                 }
             } else if (composite_col != null and col == composite_col.? and !isOmittedAttr(raw)) {
                 const cpid = readRef(raw) catch return null;
-                if (side.blocked_dedup.contains(cpid)) return null;
+                const cprow = side.source.byID(cpid) orelse return null;
+                if (try self.hasBlockedDescendant(side, cprow, null, 0)) return null;
                 const cdig = self.canonical(side, cpid, 0) catch |err| switch (err) {
                     error.InvalidAnchor => return null,
                     else => return err,

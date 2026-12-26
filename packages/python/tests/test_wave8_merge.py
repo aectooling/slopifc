@@ -725,3 +725,160 @@ def test_round1_review_regressions_units_and_dedup_express_valid():
     for item in parsed.by_type("IfcStyledItem"):
         ids = [s.id() for s in item.Styles]
         assert len(ids) == len(set(ids))
+
+
+def test_round2_review_regressions_express_valid():
+    """Round-2 regression suite covering all 4 findings with full IfcOpenShell EXPRESS validation."""
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+
+    def base_ifc(tag: str, units: str, extra: str, shape_ref: str = "$") -> bytes:
+        return _ifc4(
+            "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);\n"
+            "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n"
+            f"#3=IFCUNITASSIGNMENT(({units}));\n"
+            "#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n"
+            "#6=IFCCARTESIANPOINT((0.,0.,0.));\n"
+            "#7=IFCLOCALPLACEMENT($,#4);\n"
+            "#20=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+            "#10=IFCBUILDING('0000000000000000000010',$,'House',$,$,#7,$,$,.ELEMENT.,$,$,$);\n"
+            f"#13=IFCRELAGGREGATES('{tag}000000000000000000013',$,$,$,#1,(#10));\n"
+            "#17=IFCLOCALPLACEMENT(#7,#4);\n"
+            f"#14=IFCWALL('{tag}000000000000000000014',$,'Wall',$,$,#17,{shape_ref},$,$);\n"
+            f"#15=IFCRELCONTAINEDINSPATIALSTRUCTURE('{tag}000000000000000000015',$,$,$,(#14),#10);\n"
+            + extra
+        )
+
+    # 1a & 1b: Two equal donor textures (two distinct UVs, and mapped + unmapped) keep distinct bindings.
+    uv_t = base_ifc(
+        "1", "#20",
+        "#50=IFCIMAGETEXTURE(.T.,.T.,$,$,$,'oak.png');\n"
+        "#51=IFCSURFACESTYLEWITHTEXTURES((#50));\n"
+        "#52=IFCSURFACESTYLE('Oak',.BOTH.,(#51));\n"
+        "#53=IFCSTYLEDITEM(#61,(#52),$);\n"
+        "#60=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));\n"
+        "#61=IFCTRIANGULATEDFACESET(#60,$,.F.,((1,2,3)),$);\n"
+        "#62=IFCTEXTUREVERTEXLIST(((0.,0.),(1.,0.),(0.,0.5)));\n"
+        "#63=IFCINDEXEDTRIANGLETEXTUREMAP((#50),#61,#62,((1,2,3)));\n"
+        "#64=IFCSHAPEREPRESENTATION(#2,'Body','Tessellation',(#61));\n"
+        "#65=IFCPRODUCTDEFINITIONSHAPE($,$,(#64));\n",
+        shape_ref="#65",
+    )
+    uv_two = base_ifc(
+        "2", "#20",
+        "#50=IFCIMAGETEXTURE(.T.,.T.,$,$,$,'oak.png');\n"
+        "#70=IFCIMAGETEXTURE(.T.,.T.,$,$,$,'oak.png');\n"
+        "#51=IFCSURFACESTYLEWITHTEXTURES((#50,#70));\n"
+        "#52=IFCSURFACESTYLE('Oak',.BOTH.,(#51));\n"
+        "#53=IFCSTYLEDITEM(#61,(#52),$);\n"
+        "#60=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));\n"
+        "#61=IFCTRIANGULATEDFACESET(#60,$,.F.,((1,2,3)),$);\n"
+        "#62=IFCTEXTUREVERTEXLIST(((0.,0.),(1.,0.),(0.,0.5)));\n"
+        "#63=IFCINDEXEDTRIANGLETEXTUREMAP((#50),#61,#62,((1,2,3)));\n"
+        "#71=IFCTEXTUREVERTEXLIST(((0.,0.),(1.,0.),(0.,0.8)));\n"
+        "#72=IFCINDEXEDTRIANGLETEXTUREMAP((#70),#61,#71,((1,2,3)));\n"
+        "#64=IFCSHAPEREPRESENTATION(#2,'Body','Tessellation',(#61));\n"
+        "#65=IFCPRODUCTDEFINITIONSHAPE($,$,(#64));\n",
+        shape_ref="#65",
+    )
+    rep, out = _merge_bytes(uv_t, uv_two)
+    assert rep["conflict"] is None and out is not None
+    _validate_ifcopenshell(out)
+    parsed = ifcopenshell.file.from_string(out.decode("utf-8"))
+    face = parsed.by_guid("2000000000000000000014").Representation.Representations[0].Items[0]
+    texs = face.StyledByItem[0].Styles[0].Styles[0].Textures
+    uvs = [sorted(m.TexCoords.TexCoordsList[-1][-1] for m in face.HasTextures if t in m.Maps) for t in texs]
+    assert uvs == [[0.5], [0.8]]
+
+    uv_one = base_ifc(
+        "2", "#20",
+        "#50=IFCIMAGETEXTURE(.T.,.T.,$,$,$,'oak.png');\n"
+        "#70=IFCIMAGETEXTURE(.T.,.T.,$,$,$,'oak.png');\n"
+        "#51=IFCSURFACESTYLEWITHTEXTURES((#50,#70));\n"
+        "#52=IFCSURFACESTYLE('Oak',.BOTH.,(#51));\n"
+        "#53=IFCSTYLEDITEM(#61,(#52),$);\n"
+        "#60=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));\n"
+        "#61=IFCTRIANGULATEDFACESET(#60,$,.F.,((1,2,3)),$);\n"
+        "#62=IFCTEXTUREVERTEXLIST(((0.,0.),(1.,0.),(0.,0.5)));\n"
+        "#63=IFCINDEXEDTRIANGLETEXTUREMAP((#50),#61,#62,((1,2,3)));\n"
+        "#64=IFCSHAPEREPRESENTATION(#2,'Body','Tessellation',(#61));\n"
+        "#65=IFCPRODUCTDEFINITIONSHAPE($,$,(#64));\n",
+        shape_ref="#65",
+    )
+    rep, out = _merge_bytes(uv_t, uv_one)
+    assert rep["conflict"] is None and out is not None
+    _validate_ifcopenshell(out)
+    parsed = ifcopenshell.file.from_string(out.decode("utf-8"))
+    face = parsed.by_guid("2000000000000000000014").Representation.Representations[0].Items[0]
+    texs = face.StyledByItem[0].Styles[0].Styles[0].Textures
+    uvs = [sorted(m.TexCoords.TexCoordsList[-1][-1] for m in face.HasTextures if t in m.Maps) for t in texs]
+    assert uvs == [[0.5], []]
+
+    # 2. Deeply nested (33) IfcComplexProperty fails closed and preserves donor external reference.
+    def deep_mat(tag: str, with_ext: bool) -> bytes:
+        lines = [
+            "#40=IFCMATERIAL('Oak',$,'wood');",
+            "#100=IFCPROPERTYSINGLEVALUE('Leaf',$,IFCREAL(0.9),$);",
+        ]
+        for i in range(33):
+            lines.append(f"#{101 + i}=IFCCOMPLEXPROPERTY('C{i}',$,'U',(#{100 + i}));")
+        lines.append("#200=IFCMATERIALPROPERTIES('P',$,(#133),#40);")
+        lines.append(f"#201=IFCRELASSOCIATESMATERIAL('{tag}000000000000000000201',$,$,$,(#14),#40);")
+        if with_ext:
+            lines.append("#202=IFCCLASSIFICATIONREFERENCE('https://example.org/','A','C',$,$,$);")
+            lines.append("#203=IFCEXTERNALREFERENCERELATIONSHIP($,$,#202,(#100));")
+        return base_ifc(tag, "#20", "\n".join(lines) + "\n")
+
+    rep, out = _merge_bytes(deep_mat("1", False), deep_mat("2", True))
+    assert rep["conflict"] is None and out is not None
+    _validate_ifcopenshell(out)
+    parsed = ifcopenshell.file.from_string(out.decode("utf-8"))
+    rel = next(r for r in parsed.by_type("IfcRelAssociatesMaterial") if r.RelatedObjects[0].GlobalId.startswith("2"))
+    prop = rel.RelatingMaterial.HasProperties[0].Properties[0]
+    while prop.is_a("IfcComplexProperty"):
+        prop = prop.HasProperties[0]
+    assert len(prop.HasExternalReferences) == 1
+
+    # 3. IfcDerivedProfileDef parent with IfcProfileProperties stays intact after merge.
+    def derived_profile(tag: str, with_props: bool) -> bytes:
+        extra = (
+            "#94=IFCPROPERTYSINGLEVALUE('Test2',$,IFCREAL(0.5),$);\n"
+            "#95=IFCPROFILEPROPERTIES('EndProperties',$,(#94),#74);\n"
+            if with_props else ""
+        )
+        return base_ifc(
+            tag, "#20",
+            "#40=IFCMATERIAL('Oak',$,'wood');\n"
+            "#74=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);\n"
+            "#75=IFCMATERIALPROFILE($,$,#40,#74,$,$);\n"
+            "#76=IFCMATERIALPROFILESET('Set',$,(#75),$);\n"
+            "#91=IFCCARTESIANPOINT((0.,0.));\n"
+            "#92=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#91,2.);\n"
+            "#93=IFCDERIVEDPROFILEDEF(.AREA.,$,#74,#92,$);\n"
+            "#77=IFCMATERIALPROFILE('End',$,#40,#93,$,$);\n"
+            "#78=IFCMATERIALPROFILESET('End',$,(#77),$);\n"
+            "#79=IFCMATERIALPROFILESETUSAGETAPERING(#76,$,$,#78,$);\n"
+            f"#39=IFCRELASSOCIATESMATERIAL('{tag}000000000000000000039',$,$,$,(#14),#79);\n"
+            + extra,
+        )
+
+    rep, out = _merge_bytes(derived_profile("1", False), derived_profile("2", True))
+    assert rep["conflict"] is None and out is not None
+    _validate_ifcopenshell(out)
+    parsed = ifcopenshell.file.from_string(out.decode("utf-8"))
+    rel = next(r for r in parsed.by_type("IfcRelAssociatesMaterial") if r.RelatedObjects[0].GlobalId.startswith("2"))
+    names = [p.Name for p in rel.RelatingMaterial.ForProfileEndSet.MaterialProfiles[0].Profile.ParentProfile.HasProperties]
+    assert names == ["EndProperties"]
+
+    # 4. Explicit IfcRegularTimeSeries.Unit does not suppress TimeStep TIMEUNIT check.
+    t_ms = base_ifc("1", "#20,#21", "#21=IFCSIUNIT(*,.TIMEUNIT.,.MILLI.,.SECOND.);\n")
+    d_ts = base_ifc(
+        "2", "#20",
+        "#22=IFCSIUNIT(*,.MASSUNIT.,$,.GRAM.);\n"
+        "#30=IFCTIMESERIESVALUE((IFCMASSMEASURE(1.)));\n"
+        "#31=IFCREGULARTIMESERIES('Weight',$,'2025-01-01T00:00:00','2025-01-02T00:00:00',.CONTINUOUS.,.MEASURED.,$,#22,86400.,(#30));\n"
+        "#43=IFCCLASSIFICATIONREFERENCE('https://example.org/','ABC','Class',$,$,$);\n"
+        "#44=IFCEXTERNALREFERENCERELATIONSHIP($,$,#43,(#31));\n",
+    )
+    rep, out = _merge_bytes(t_ms, d_ts)
+    assert out is None and rep["conflict"]["kind"] == "incompatible_units"
+    assert rep["conflict"]["role"] == "TIMEUNIT"

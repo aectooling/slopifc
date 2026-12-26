@@ -1123,3 +1123,226 @@ test "merge preserves UV texture linkage, SET uniqueness, tapering end sets, and
     try eq(@as(usize, 2), countTag(merged_ext, "=IFCMATERIALPROPERTIES("));
     try eq(@as(usize, 2), countTag(merged_ext, "=IFCPROPERTYSINGLEVALUE("));
 }
+
+test "merge round-2 regressions: multi-UV textures, deep complex props, derived profile parent, timeseries TimeStep" {
+    // 1. Two equal donor textures on the same face (distinct UV maps, and mapped + unmapped) keep distinct texture IDs.
+    const uv_target = try makeIfc4(
+        \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+        \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+        \\#3=IFCUNITASSIGNMENT((#20));
+        \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+        \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#7=IFCLOCALPLACEMENT($,#4);
+        \\#20=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+        \\#10=IFCBUILDING('0000000000000000000010',$,'B',$,$,#7,$,$,.ELEMENT.,$,$,$);
+        \\#13=IFCRELAGGREGATES('1000000000000000000013',$,$,$,#1,(#10));
+        \\#14=IFCWALL('1000000000000000000014',$,'Wall',$,$,#7,#65,$,$);
+        \\#15=IFCRELCONTAINEDINSPATIALSTRUCTURE('1000000000000000000015',$,$,$,(#14),#10);
+        \\#50=IFCIMAGETEXTURE(.T.,.T.,$,$,$,'oak.png');
+        \\#51=IFCSURFACESTYLEWITHTEXTURES((#50));
+        \\#52=IFCSURFACESTYLE('Oak',.BOTH.,(#51));
+        \\#53=IFCSTYLEDITEM(#61,(#52),$);
+        \\#60=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));
+        \\#61=IFCTRIANGULATEDFACESET(#60,$,.F.,((1,2,3)),$);
+        \\#62=IFCTEXTUREVERTEXLIST(((0.,0.),(1.,0.),(0.,0.5)));
+        \\#63=IFCINDEXEDTRIANGLETEXTUREMAP((#50),#61,#62,((1,2,3)));
+        \\#64=IFCSHAPEREPRESENTATION(#2,'Body','Tessellation',(#61));
+        \\#65=IFCPRODUCTDEFINITIONSHAPE($,$,(#64));
+        \\
+    );
+    defer a.free(uv_target);
+    const uv_two_mapped = try makeIfc4(
+        \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+        \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+        \\#3=IFCUNITASSIGNMENT((#20));
+        \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+        \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#7=IFCLOCALPLACEMENT($,#4);
+        \\#20=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+        \\#10=IFCBUILDING('0000000000000000000010',$,'B',$,$,#7,$,$,.ELEMENT.,$,$,$);
+        \\#13=IFCRELAGGREGATES('2000000000000000000013',$,$,$,#1,(#10));
+        \\#14=IFCWALL('2000000000000000000014',$,'Wall',$,$,#7,#65,$,$);
+        \\#15=IFCRELCONTAINEDINSPATIALSTRUCTURE('2000000000000000000015',$,$,$,(#14),#10);
+        \\#50=IFCIMAGETEXTURE(.T.,.T.,$,$,$,'oak.png');
+        \\#70=IFCIMAGETEXTURE(.T.,.T.,$,$,$,'oak.png');
+        \\#51=IFCSURFACESTYLEWITHTEXTURES((#50,#70));
+        \\#52=IFCSURFACESTYLE('Oak',.BOTH.,(#51));
+        \\#53=IFCSTYLEDITEM(#61,(#52),$);
+        \\#60=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));
+        \\#61=IFCTRIANGULATEDFACESET(#60,$,.F.,((1,2,3)),$);
+        \\#62=IFCTEXTUREVERTEXLIST(((0.,0.),(1.,0.),(0.,0.5)));
+        \\#63=IFCINDEXEDTRIANGLETEXTUREMAP((#50),#61,#62,((1,2,3)));
+        \\#71=IFCTEXTUREVERTEXLIST(((0.,0.),(1.,0.),(0.,0.8)));
+        \\#72=IFCINDEXEDTRIANGLETEXTUREMAP((#70),#61,#71,((1,2,3)));
+        \\#64=IFCSHAPEREPRESENTATION(#2,'Body','Tessellation',(#61));
+        \\#65=IFCPRODUCTDEFINITIONSHAPE($,$,(#64));
+        \\
+    );
+    defer a.free(uv_two_mapped);
+    const merged_two_mapped = try mergeChecked(uv_target, uv_two_mapped);
+    defer a.free(merged_two_mapped);
+    try eq(@as(usize, 2), countTag(merged_two_mapped, "=IFCIMAGETEXTURE("));
+    try expect(std.mem.indexOf(u8, merged_two_mapped, "IFCSURFACESTYLEWITHTEXTURES((#50,#50))") == null);
+
+    const uv_one_mapped = try makeIfc4(
+        \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+        \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+        \\#3=IFCUNITASSIGNMENT((#20));
+        \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+        \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#7=IFCLOCALPLACEMENT($,#4);
+        \\#20=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+        \\#10=IFCBUILDING('0000000000000000000010',$,'B',$,$,#7,$,$,.ELEMENT.,$,$,$);
+        \\#13=IFCRELAGGREGATES('2000000000000000000013',$,$,$,#1,(#10));
+        \\#14=IFCWALL('2000000000000000000014',$,'Wall',$,$,#7,#65,$,$);
+        \\#15=IFCRELCONTAINEDINSPATIALSTRUCTURE('2000000000000000000015',$,$,$,(#14),#10);
+        \\#50=IFCIMAGETEXTURE(.T.,.T.,$,$,$,'oak.png');
+        \\#70=IFCIMAGETEXTURE(.T.,.T.,$,$,$,'oak.png');
+        \\#51=IFCSURFACESTYLEWITHTEXTURES((#50,#70));
+        \\#52=IFCSURFACESTYLE('Oak',.BOTH.,(#51));
+        \\#53=IFCSTYLEDITEM(#61,(#52),$);
+        \\#60=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));
+        \\#61=IFCTRIANGULATEDFACESET(#60,$,.F.,((1,2,3)),$);
+        \\#62=IFCTEXTUREVERTEXLIST(((0.,0.),(1.,0.),(0.,0.5)));
+        \\#63=IFCINDEXEDTRIANGLETEXTUREMAP((#50),#61,#62,((1,2,3)));
+        \\#64=IFCSHAPEREPRESENTATION(#2,'Body','Tessellation',(#61));
+        \\#65=IFCPRODUCTDEFINITIONSHAPE($,$,(#64));
+        \\
+    );
+    defer a.free(uv_one_mapped);
+    const merged_one_mapped = try mergeChecked(uv_target, uv_one_mapped);
+    defer a.free(merged_one_mapped);
+    try eq(@as(usize, 2), countTag(merged_one_mapped, "=IFCIMAGETEXTURE("));
+    try expect(std.mem.indexOf(u8, merged_one_mapped, "IFCSURFACESTYLEWITHTEXTURES((#50,#50))") == null);
+
+    // 2. Deeply nested (>32) IfcComplexProperty fails closed so external reference is not detached.
+    const deepBuild = struct {
+        fn build(prefix: []const u8, with_ext: bool) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(a);
+            try out.appendSlice(a,
+                \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+                \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+                \\#3=IFCUNITASSIGNMENT((#20));
+                \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+                \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+                \\#7=IFCLOCALPLACEMENT($,#4);
+                \\#20=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+                \\#10=IFCBUILDING('0000000000000000000010',$,'B',$,$,#7,$,$,.ELEMENT.,$,$,$);
+                \\
+            );
+            try out.print(a, "#13=IFCRELAGGREGATES('{s}000000000000000000013',$,$,$,#1,(#10));\n", .{prefix});
+            try out.print(a, "#14=IFCWALL('{s}000000000000000000014',$,'W',$,$,#7,$,$,$);\n", .{prefix});
+            try out.print(a, "#15=IFCRELCONTAINEDINSPATIALSTRUCTURE('{s}000000000000000000015',$,$,$,(#14),#10);\n", .{prefix});
+            try out.appendSlice(a, "#40=IFCMATERIAL('Oak',$,'wood');\n#100=IFCPROPERTYSINGLEVALUE('Leaf',$,IFCREAL(0.9),$);\n");
+            for (0..33) |i| {
+                try out.print(a, "#{d}=IFCCOMPLEXPROPERTY('C{d}',$,'U',(#{d}));\n", .{ 101 + i, i, 100 + i });
+            }
+            try out.appendSlice(a, "#200=IFCMATERIALPROPERTIES('P',$,(#133),#40);\n");
+            try out.print(a, "#201=IFCRELASSOCIATESMATERIAL('{s}000000000000000000201',$,$,$,(#14),#40);\n", .{prefix});
+            if (with_ext) {
+                try out.appendSlice(a, "#202=IFCCLASSIFICATIONREFERENCE('https://example.org/','A','C',$,$,$);\n#203=IFCEXTERNALREFERENCERELATIONSHIP($,$,#202,(#100));\n");
+            }
+            const body = try out.toOwnedSlice(a);
+            defer a.free(body);
+            return makeIfc4(body);
+        }
+    }.build;
+    const deep_t = try deepBuild("1", false);
+    defer a.free(deep_t);
+    const deep_d = try deepBuild("2", true);
+    defer a.free(deep_d);
+    const merged_deep = try mergeChecked(deep_t, deep_d);
+    defer a.free(merged_deep);
+    try eq(@as(usize, 2), countTag(merged_deep, "=IFCMATERIAL("));
+    try eq(@as(usize, 2), countTag(merged_deep, "=IFCMATERIALPROPERTIES("));
+
+    // 3. IfcDerivedProfileDef whose ParentProfile has IfcProfileProperties blocks profile-set dedup.
+    const profileParent = struct {
+        fn build(prefix: []const u8, with_props: bool) ![]u8 {
+            const extra = if (with_props)
+                "#94=IFCPROPERTYSINGLEVALUE('Test2',$,IFCREAL(0.5),$);\n#95=IFCPROFILEPROPERTIES('EndProperties',$,(#94),#74);\n"
+            else
+                "";
+            const body = try std.fmt.allocPrint(
+                a,
+                \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+                \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+                \\#3=IFCUNITASSIGNMENT((#20));
+                \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+                \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+                \\#7=IFCLOCALPLACEMENT($,#4);
+                \\#20=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+                \\#10=IFCBUILDING('0000000000000000000010',$,'B',$,$,#7,$,$,.ELEMENT.,$,$,$);
+                \\#13=IFCRELAGGREGATES('{s}000000000000000000013',$,$,$,#1,(#10));
+                \\#14=IFCWALL('{s}000000000000000000014',$,'W',$,$,#7,$,$,$);
+                \\#15=IFCRELCONTAINEDINSPATIALSTRUCTURE('{s}000000000000000000015',$,$,$,(#14),#10);
+                \\#40=IFCMATERIAL('Oak',$,'wood');
+                \\#74=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);
+                \\#75=IFCMATERIALPROFILE($,$,#40,#74,$,$);
+                \\#76=IFCMATERIALPROFILESET('Set',$,(#75),$);
+                \\#91=IFCCARTESIANPOINT((0.,0.));
+                \\#92=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#91,2.);
+                \\#93=IFCDERIVEDPROFILEDEF(.AREA.,$,#74,#92,$);
+                \\#77=IFCMATERIALPROFILE('End',$,#40,#93,$,$);
+                \\#78=IFCMATERIALPROFILESET('End',$,(#77),$);
+                \\#79=IFCMATERIALPROFILESETUSAGETAPERING(#76,$,$,#78,$);
+                \\#39=IFCRELASSOCIATESMATERIAL('{s}000000000000000000039',$,$,$,(#14),#79);
+                \\{s}
+            ,
+                .{ prefix, prefix, prefix, prefix, extra },
+            );
+            defer a.free(body);
+            return makeIfc4(body);
+        }
+    }.build;
+    const pp_t = try profileParent("1", false);
+    defer a.free(pp_t);
+    const pp_d = try profileParent("2", true);
+    defer a.free(pp_d);
+    const merged_pp = try mergeChecked(pp_t, pp_d);
+    defer a.free(merged_pp);
+    try eq(@as(usize, 2), countTag(merged_pp, "=IFCMATERIALPROFILESETUSAGETAPERING("));
+    try eq(@as(usize, 1), countTag(merged_pp, "=IFCPROFILEPROPERTIES("));
+
+    // 4. Explicit IfcRegularTimeSeries.Unit does not suppress TimeStep (TIMEUNIT) check.
+    const t_ms = try makeIfc4(
+        \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+        \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+        \\#3=IFCUNITASSIGNMENT((#20,#21));
+        \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+        \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#7=IFCLOCALPLACEMENT($,#4);
+        \\#20=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+        \\#21=IFCSIUNIT(*,.TIMEUNIT.,.MILLI.,.SECOND.);
+        \\#10=IFCBUILDING('0000000000000000000010',$,'B',$,$,#7,$,$,.ELEMENT.,$,$,$);
+        \\#13=IFCRELAGGREGATES('1000000000000000000013',$,$,$,#1,(#10));
+        \\
+    );
+    defer a.free(t_ms);
+    const d_ts_timestep = try makeIfc4(
+        \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
+        \\#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);
+        \\#3=IFCUNITASSIGNMENT((#20));
+        \\#4=IFCAXIS2PLACEMENT3D(#6,$,$);
+        \\#6=IFCCARTESIANPOINT((0.,0.,0.));
+        \\#7=IFCLOCALPLACEMENT($,#4);
+        \\#20=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+        \\#22=IFCSIUNIT(*,.MASSUNIT.,$,.GRAM.);
+        \\#10=IFCBUILDING('0000000000000000000010',$,'B',$,$,#7,$,$,.ELEMENT.,$,$,$);
+        \\#13=IFCRELAGGREGATES('2000000000000000000013',$,$,$,#1,(#10));
+        \\#30=IFCTIMESERIESVALUE((IFCMASSMEASURE(1.)));
+        \\#31=IFCREGULARTIMESERIES('Weight',$,'2025-01-01T00:00:00','2025-01-02T00:00:00',.CONTINUOUS.,.MEASURED.,$,#22,86400.,(#30));
+        \\
+    );
+    defer a.free(d_ts_timestep);
+    {
+        var pair = try Pair.open(t_ms, d_ts_timestep);
+        defer pair.deinit();
+        var plan = try merge.planMerge(a, &pair.left, .{ .pinned = &pair.right }, .{}, .{});
+        defer plan.deinit();
+        try expect(plan.conflict != null);
+        try eq(.incompatible_units, plan.conflict.?.kind);
+        try std.testing.expectEqualStrings("TIMEUNIT", plan.conflict.?.role);
+    }
+}
