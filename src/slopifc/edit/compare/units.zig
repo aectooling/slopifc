@@ -157,7 +157,7 @@ pub fn unitTypeOf(evidence: *ev.Evidence, row: pin.Row) ?[]const u8 {
     return null;
 }
 
-fn siNameScale(name: []const u8) ?struct { scale: f64, offset: f64 } {
+fn siNameScale(name: []const u8) ?struct { scale: f64, offset: f128 } {
     if (std.mem.eql(u8, name, "GRAM")) return .{ .scale = 0.001, .offset = 0 };
     if (std.mem.eql(u8, name, "DEGREE_CELSIUS")) return .{ .scale = 1, .offset = 273.15 };
     return .{ .scale = 1, .offset = 0 };
@@ -167,12 +167,34 @@ fn siNameScale(name: []const u8) ?struct { scale: f64, offset: f64 } {
 /// A declaration that cannot be resolved keeps its canonical digest, so two
 /// identical unresolved declarations are still equivalent.
 pub fn resolveUnit(evidence: *ev.Evidence, row: pin.Row, depth: u32) anyerror!Unit {
-    var unit = try resolveScale(evidence, row, depth);
+    var affine: Affine = .{};
+    var unit = try resolveScale(evidence, row, depth, &affine);
     if (unit.state == .unresolved) unit.digest = (try evidence.nodeDigest(row.slot)).bytes;
     return unit;
 }
 
-fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32) !Unit {
+// Keep the STEP decimals in wider precision until the whole conversion
+// chain has been composed. Widening an already rounded f64 would preserve
+// its error, e.g. in 273.15 - 273 or 273.15 - 273150 * 0.001.
+const Affine = struct {
+    scale: f128 = 1,
+    offset: f128 = 0,
+    offset_terms: f128 = 0,
+
+    fn subtract(self: *Affine, shift: f128) void {
+        self.offset -= shift;
+        self.offset_terms += @abs(shift);
+        // Each term includes at most eight parsed factors and products.
+        // Only remove roundoff at complete cancellation, then start fresh
+        // so even a tiny subsequent shift remains distinct from zero.
+        if (@abs(self.offset) <= 16 * std.math.floatEps(f128) * self.offset_terms) {
+            self.offset = 0;
+            self.offset_terms = 0;
+        }
+    }
+};
+
+fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, affine: *Affine) !Unit {
     const borrow = evidence.borrow;
     try evidence.work.checkNow(borrow);
     const table = evidence.table;
@@ -188,7 +210,16 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32) !Unit {
         const power: f64 = if (std.mem.startsWith(u8, name, "SQUARE_")) 2 else if (std.mem.startsWith(u8, name, "CUBIC_")) 3 else 1;
         const prefixed = scale / base.scale;
         unit.scale = base.scale * std.math.pow(f64, prefixed, power);
-        unit.offset = base.offset;
+        unit.offset = @floatCast(base.offset);
+        affine.offset = base.offset;
+        affine.offset_terms = @abs(base.offset);
+        if (depth != 0 and unit.scale != 1) {
+            // SI scales are decimal powers. Recover the prefix before
+            // multiplying by any conversion factors.
+            var buf: [64]u8 = undefined;
+            const decimal = std.fmt.bufPrint(&buf, "{e}", .{unit.scale}) catch unreachable;
+            affine.scale = std.fmt.parseFloat(f128, decimal) catch return unit;
+        }
         unit.state = .resolved;
         return unit;
     }
@@ -203,9 +234,10 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32) !Unit {
         const component = lazy.scan(component_raw) orelse return unit;
         if (component.kind != .ref) return unit;
         const inner_row = borrow.byId(component.ref) orelse return unit;
-        const inner = try resolveUnit(evidence, inner_row, depth + 1);
+        const inner = try resolveScale(evidence, inner_row, depth + 1, affine);
         if (inner.state != .resolved) return unit;
-        unit.scale = value * inner.scale;
+        affine.scale *= value;
+        unit.scale = @floatCast(affine.scale);
         if (!std.math.isFinite(unit.scale) or unit.scale <= 0) return unit;
         unit.offset = inner.offset;
         if (table.is(row.type_id, table.ids.conversion_offset_unit)) {
@@ -214,10 +246,16 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32) !Unit {
             if (offset.kind != .real and offset.kind != .integer) return unit;
             // IFC defines local = component / factor + ConversionOffset.
             // Undo the local offset before scaling into SI.
-            const local_offset: f64 = if (offset.kind == .real) offset.real else @floatFromInt(offset.integer);
-            const shift = local_offset * unit.scale;
-            unit.offset = inner.offset - shift;
-            if (!std.math.isFinite(unit.offset) or (local_offset != 0 and unit.offset == inner.offset)) return unit;
+            const local_offset = std.fmt.parseFloat(f128, offset.text) catch return unit;
+            const shift = local_offset * affine.scale;
+            const rounded_shift: f64 = @floatCast(shift);
+            affine.subtract(shift);
+            unit.offset = @floatCast(affine.offset);
+            // Both contributions must survive in the reported f64 transform.
+            if (!std.math.isFinite(rounded_shift) or !std.math.isFinite(unit.offset) or
+                (local_offset != 0 and unit.offset == inner.offset) or
+                (inner.offset != 0 and unit.offset == -rounded_shift) or
+                (affine.offset != 0 and unit.offset == 0)) return unit;
         }
         unit.state = .resolved;
         return unit;
@@ -244,6 +282,7 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32) !Unit {
             scale *= std.math.pow(f64, resolved.scale, @floatFromInt(exponent.integer));
         }
         unit.scale = scale;
+        affine.scale = scale;
         unit.state = .resolved;
         return unit;
     }
@@ -254,12 +293,12 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32) !Unit {
     return unit;
 }
 
-fn numericValue(borrow: *const pin.Borrow, row: pin.Row, index: u32) ?f64 {
+fn numericValue(borrow: *const pin.Borrow, row: pin.Row, index: u32) ?f128 {
     const raw = borrow.attribute(row, index) orelse return null;
     var value = lazy.scan(raw) orelse return null;
     if (value.kind == .typed) value = value.child(0) orelse return null;
     return switch (value.kind) {
-        .real => value.real,
+        .real => std.fmt.parseFloat(f128, value.text) catch null,
         .integer => @floatFromInt(value.integer),
         else => null,
     };
