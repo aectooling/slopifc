@@ -66,7 +66,10 @@ it('validates junction geometry, shifts openings with a butt trim and preserves 
     e.updateWall({ wallId: a, height: 3400 })
     expect(e.recognizeWallDetails(a).connectedWallIds).toHaveLength(2)
     e.updateWall({ wallId: a, thickness: 240 })
-    expect(e.recognizeWallDetails(a)).toMatchObject({ endSkew: 0, connectedWallIds: [] })
+    expect(e.recognizeWallDetails(a)).toMatchObject({ endSkew: -100, connectedWallIds: [b, end] })
+    expect(e.recognizeWallDetails(end).startSkew).toBeCloseTo(120)
+    expect(e.recognizeWall(b).startLocal).toEqual([0, 120])
+    expect(e.recognizeHostedWindow(win).offsetAlongWall).toBe(680)
   } finally {
     m.close()
   }

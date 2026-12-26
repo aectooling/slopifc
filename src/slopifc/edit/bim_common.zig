@@ -405,7 +405,27 @@ pub fn group(g: *const Graph, aggregate: bool, bytes: []const u8, index: usize, 
 }
 pub fn parentOf(g: *const Graph, id: u64, aggregate: bool) !u64 {
     @branchHint(.cold);
-    return if (aggregate) g.parent(id, "IFCRELAGGREGATES", 5, 4) else g.parent(id, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5);
+    if (aggregate) return g.parent(id, "IFCRELAGGREGATES", 5, 4);
+    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    var current = id;
+    while (true) {
+        if ((try seen.getOrPut(g.a, current)).found_existing) return error.CyclicAggregation;
+        if (g.parent(current, "IFCRELCONTAINEDINSPATIALSTRUCTURE", 4, 5)) |container| {
+            return container;
+        } else |err| if (err != error.MissingParent) return err;
+        // Parts aggregated under an element whole (such as IfcElementAssembly)
+        // inherit spatial containment from their enclosing whole. Keep gable
+        // roof slope slabs returning MissingParent so bim_shell can classify
+        // them as NonVerticalExtrusion.
+        const whole = g.parent(current, "IFCRELAGGREGATES", 5, 4) catch |agg_err| {
+            return if (agg_err == error.MissingParent) error.MissingParent else agg_err;
+        };
+        if (!g.isA(whole, "IFCELEMENT")) return error.MissingParent;
+        if (g.isA(current, "IFCSLAB") and g.eq(current, 8, .enum_, "ROOF") and g.isA(whole, "IFCROOF") and g.eq(whole, 8, .enum_, "GABLE_ROOF")) {
+            return error.MissingParent;
+        }
+        current = whole;
+    }
 }
 pub fn polyline(g: *const Graph, pts: Ring, close: bool, reverse: bool) !u64 {
     @branchHint(.cold);
