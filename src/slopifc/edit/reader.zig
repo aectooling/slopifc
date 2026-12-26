@@ -434,7 +434,6 @@ pub fn Implementation(comptime Model: type) type {
 
         pub fn findRootGuid(self: *const Model, guid: []const u8) ?u32 {
             if (guid.len != 22) return null;
-            var scratch: [22]u8 = undefined;
             // The eager map keeps the last matching statement in STEP output
             // order. The writer emits base statements in source order, then
             // appends by walking `id_ranges` in Express ID order. Appended
@@ -451,22 +450,22 @@ pub fn Implementation(comptime Model: type) type {
                     while (offset != 0) {
                         offset -= 1;
                         const row = range.slot_base + @as(u32, @intCast(offset));
-                        if (guidAtRow(self, row, guid, &scratch)) return row;
+                        if (guidAtRow(self, row, guid)) return row;
                     }
                 }
             }
             var row = base_rows;
             while (row != 0) {
                 row -= 1;
-                if (guidAtRow(self, row, guid, &scratch)) return row;
+                if (guidAtRow(self, row, guid)) return row;
             }
             return null;
         }
-        fn guidAtRow(self: *const Model, row: u32, guid: []const u8, scratch: *[22]u8) bool {
+        fn guidAtRow(self: *const Model, row: u32, guid: []const u8) bool {
             const type_id = liveType(self, row) orelse return false;
             if (!self.schema.hasGlobalId(type_id)) return false;
-            const payload = guidPayload(attrAt(self, row, 0) orelse return false) orelse return false;
-            return guidEquals(payload, guid, scratch);
+            const key = guidKey(attrAt(self, row, 0) orelse return false) orelse return false;
+            return std.mem.eql(u8, &key, guid);
         }
     };
 }
@@ -684,14 +683,16 @@ fn guidPayload(raw: []const u8) ?[]const u8 {
     return if (value.kind == .string) value.payload else null;
 }
 
-fn guidEquals(payload: []const u8, guid: []const u8, scratch: []u8) bool {
-    if (!step_string.needsDecoding(payload)) return std.mem.eql(u8, payload, guid);
-    const decoded = step_string.decodeStringPayloadBounded(payload, scratch) catch |err| switch (err) {
-        error.NoSpaceLeft => return false,
+/// Use the same 22 decoded bytes for indexed edits and allocation-free reads.
+pub fn guidKey(raw: []const u8) ?[22]u8 {
+    const payload = guidPayload(raw) orelse return null;
+    var scratch: [22]u8 = undefined;
+    const decoded = if (!step_string.needsDecoding(payload)) payload else step_string.decodeStringPayloadBounded(payload, &scratch) catch |err| switch (err) {
+        error.NoSpaceLeft => return null,
         // The eager and WASM decoders retain legacy spellings on malformed input.
         else => payload,
     };
-    return std.mem.eql(u8, decoded, guid);
+    return if (decoded.len == 22) decoded[0..22].* else null;
 }
 
 pub fn openingDigest(source: []const u8, out: *align(1) [32]u8) void {

@@ -136,6 +136,10 @@ fn diagnosticKind(kind: ?[]const u8) []const u8 {
     return text[0..@min(text.len, 64)];
 }
 pub fn typedFailure(model: *Model, err: anyerror) i32 {
+    if (err == error.DuplicateGlobalId) {
+        if (model.overlay.?.last_write_failure) |*detail|
+            return mem.fail(.invalid_argument, "edit: DuplicateGlobalId; entity #{d}; entity_type {s}; attribute 0; attribute_name GlobalId; expected_kind unique GlobalId; received_kind {s}", .{ detail.entity, detail.entity_type.?, detail.receivedKindText().? });
+    }
     if (err == error.EntityReferenced) {
         const total = model.overlay.?.last_delete_refusal.?.total;
         return mem.fail(.invalid_argument, "edit: EntityReferenced: {d} live entities reference the delete targets", .{total});

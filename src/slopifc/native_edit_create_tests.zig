@@ -1043,3 +1043,70 @@ test "native add_products reports exact column and row for raw NaN/Inf dimension
     const long_row: [8]Value = .{ .{ .string = "IfcDoor" }, .omitted, .omitted, .{ .enumeration = &long_enum }, .omitted, .omitted, .omitted, .omitted };
     try checkRowErr(owner, &kinds, &positions, &containers, &item_offsets, &rand, &.{ ok_row, long_row }, "predefinedTypes", 1, "...");
 }
+
+test "GUID index preserves source and reserved ID order, raw duplicates and staged visibility" {
+    const key = "000000000000000000000A";
+    const source = @import("testing/step_fixture.zig").document("IFC4", &.{
+        "#20=IFCGROUP('000000000000000000000A',$,$,$,$);",
+        "#8=IFCGROUP('000000000000000000000\\X2\\0041\\X0\\',$,$,$,$);",
+        "#9=IFCMATERIAL('000000000000000000000A',$,$);",
+    });
+    const owner = try reopen(source);
+    defer close(owner);
+    const o = &owner.overlay;
+    const base = owner.base();
+    const group = &[_]@import("edit/value.zig").Value{ .{ .string = key }, .omitted, .omitted, .omitted, .omitted };
+
+    // A failed optional build must fall back to the same scan, leave no
+    // partial table or sticky budget refusal and allow a fresh build.
+    const before = owner.budget.live;
+    owner.budget.cap = before;
+    try eq(8, try findGuid(owner, key));
+    try eq(before, owner.budget.live);
+    try expect(!owner.budget.refused_capacity);
+    try expect(o.guid_index.revision == null);
+    owner.budget.cap = 0;
+    try eq(8, try findGuid(owner, key));
+    try eq(o.revision, o.guid_index.revision.?);
+    try eq(1, o.guid_index.rows.count());
+
+    try o.begin();
+    try o.delete(base, 1);
+    try t.expectError(error.DuplicateGlobalId, o.createTyped(base, "IFCGROUP", group));
+    try eq(8, try findGuid(owner, key));
+    try o.begin();
+    // Aborting the typed create burned #21.
+    try eq(22, try o.reserveIds(base, 2));
+    const high = try o.create(base, "#23=IFCGROUP('000000000000000000000A',$,$,$,$);");
+    _ = try o.create(base, "#22=IFCGROUP('000000000000000000000A',$,$,$,$);");
+    _ = try o.commit(base);
+    try eq(23, try findGuid(owner, key));
+    try o.begin();
+    try o.delete(base, high);
+    _ = try o.commit(base);
+    try eq(22, try findGuid(owner, key));
+    _ = try o.undo();
+    try eq(23, try findGuid(owner, key));
+    _ = try o.undo();
+    try eq(8, try findGuid(owner, key));
+    _ = try o.redo();
+    try eq(23, try findGuid(owner, key));
+}
+
+test "a pending raw create blocks typed creation, an abort frees its GlobalId" {
+    const owner = try newModel(2);
+    defer close(owner);
+    const o = &owner.overlay;
+    const base = owner.base();
+    const key = "0000000000000000000001";
+    const group = &[_]@import("edit/value.zig").Value{ .{ .string = key }, .omitted, .omitted, .omitted, .omitted };
+    try o.begin();
+    try eq(1, try o.reserveIds(base, 1));
+    _ = try o.create(base, "#1=IFCGROUP('0000000000000000000001',$,$,$,$);");
+    try t.expectError(error.DuplicateGlobalId, o.createTyped(base, "IFCGROUP", group));
+    try expect(o.pending == null);
+    try o.begin();
+    const id = try o.createTyped(base, "IFCGROUP", group);
+    _ = try o.commit(base);
+    try eq(id, try findGuid(owner, key));
+}

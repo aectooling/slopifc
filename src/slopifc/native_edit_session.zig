@@ -633,6 +633,20 @@ pub const Owner = struct {
         return &self.reader;
     }
 
+    /// Hold the owner lock. Do not consume a capped transaction's remaining
+    /// write budget to accelerate a read. A failed optional build is a scan.
+    pub fn findRootGuid(self: *Owner, guid: []const u8) ?u32 {
+        if (guid.len != 22) return null;
+        const o = &self.overlay;
+        if (self.budget.cap != 0 and o.pending != null and o.guid_index.revision != o.revision)
+            return self.committedReader().findRootGuid(guid);
+        const refused = self.budget.refused_capacity;
+        return o.guid_index.find(o, self.base(), guid[0..22].*) catch {
+            self.budget.refused_capacity = refused;
+            return self.committedReader().findRootGuid(guid);
+        };
+    }
+
     // Hold the owner lock through query and extraction. Mutation can free the
     // cached index and the context borrows this owner's mutable reader.
     pub fn semanticContext(self: *Owner) *semantic.Context {
@@ -678,6 +692,7 @@ pub const Owner = struct {
     /// memory that can be evicted so an OutOfMemory mutation can retry.
     pub fn hasReclaimableCaches(self: *const Owner) bool {
         return self.property_index != null or
+            (self.overlay.guid_index.revision != null and self.overlay.pending == null) or
             self.prepared_semantics != null or
             self.overlay.reference_index != null or
             self.overlay.arena.hasFreeIndexRuns();
@@ -688,6 +703,7 @@ pub const Owner = struct {
     pub fn reclaimCachesForRetry(self: *Owner) bool {
         if (!self.hasReclaimableCaches()) return false;
         self.invalidatePropertyIndex();
+        if (self.overlay.pending == null) self.overlay.guid_index.clear(self.overlay.allocator);
         if (self.prepared_semantics) |*prepared| prepared.deinit();
         self.prepared_semantics = null;
         if (self.overlay.reference_index != null) {
