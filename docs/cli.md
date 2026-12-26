@@ -324,13 +324,53 @@ accepts `IfcProduct` IDs as well as `IfcGroup` IDs (including `IfcSystem`,
 For `strip`,
 select either profile or both. Merge requires compatible schema, encoding,
 units and coordinate contexts. It keeps the target header and project and
-joins compatible shared spatial anchors. Project unit assignments must agree,
-including any explicit area or volume units. Harmonize units before merging
-when one file omits an assignment present in the other. To regenerate colliding donor
-GlobalIds, supply `--regenerate-donor-conflicts --entropy HEX` with 32 hex digits.
+joins compatible shared spatial anchors. Georeferenced merges require matching
+coordinate operations: the same origin, rotation, and scale, not only the same
+map/CRS. Project unit lists may differ in length as long as no assigned
+`UnitType` contradicts; the merged `IfcUnitAssignment` contains the union of
+both files' assigned units. Explicit units and their derived or conversion
+dependencies can match even when only one project assigns them, or neither
+does. Merge compares their subtypes, values and bindings independently of
+statement order. An explicit unit becomes a project default only if at least
+one input project assigns it.
+For `IfcConversionBasedUnitWithOffset`, merge compares the scale and origin
+after converting to SI. For example, a conversion from kelvin with factor
+1 and offset −273.15 matches Celsius. Merge leaves implicit readings unchanged.
+Merge refuses with `incompatible_units` (naming the
+conflicting `UnitType` in `role`) when both files assign incompatible units for
+the same `UnitType`, or when one file omits a `UnitType` assigned by the other
+while using a measure or quantity of that type without an explicit unit.
+An `IfcTableRow` cell uses the unit of the corresponding `IfcTableColumn`.
+If any table sharing that row omits the column or its unit, merge checks the
+cell against project units. To regenerate colliding donor GlobalIds, supply
+`--regenerate-donor-conflicts --entropy HEX` with 32 hex digits.
 
 Merge reuses equivalent `IfcPropertyEnumeration` and `IfcApplication` records
-with matching UNIQUE keys. Values compare after STEP decoding. For the same
+with matching UNIQUE keys. If same-name enumerations have explicit units
+whose bindings cannot be preserved, merge reports `duplicate_unique` even
+when the units have the same scale.
+
+Merge also reuses structurally equivalent records without a `GlobalId`,
+including `IfcColourRgb`, `IfcSurfaceStyle` (with its shading, rendering,
+lighting, refraction, and texture elements), `IfcPresentationStyleAssignment`,
+and `IfcMaterial` (and composite material sets and usages) when their attached
+`IfcMaterialProperties` and `IfcMaterialDefinitionRepresentation` also match.
+Named styles can match whether they share identical colours, shading and
+unmapped textures or use separate copies. Texture lists retain their order
+and distinguish repeated references from separate images with equal values.
+Layers, profiles, constituents and material lists
+can likewise refer to separate copies of equivalent materials. Usages can
+match through equivalent sets, including both ends of a tapered profile.
+Merge preserves list order and keeps the target's existing palette and
+material assemblies intact.
+Where any value, colour, or attached property differs, both records stay
+separate. Merge checks whether each attachment owns its descendants or
+refers to a record already matched to the same target. For example, a
+material property shared with a wall's property set stays attached to both.
+Styles on profile curves and texture transforms, property dependencies,
+texture generators and layer assignments also stay with their objects.
+Merge keeps cyclic or overly deep property graphs separate. Values compare
+after STEP decoding. For the same
 `ApplicationIdentifier` and `Version`, merge can reuse an application even if
 its English locale suffix or developer name differs. The product name must
 agree after removing `(ENG)` or `(ENU)`. Differing developer names are allowed
