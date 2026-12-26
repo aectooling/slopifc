@@ -1,0 +1,8 @@
+{
+  "name": "slopifc-house-example",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@aectooling/slopifc-wasm": "file:../../packages/wasm"
+  }
+}
