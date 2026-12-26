@@ -282,6 +282,32 @@ def test_indexed_colours_follow_the_two_cap_triangles():
             assert np.min(mesh.vertices[mesh.triangles, 2]) == pytest.approx(colour * 0.016, abs=1e-8)
 
 
+@pytest.mark.parametrize("brep", [False, True])
+@pytest.mark.parametrize("precision,lift,reported", [("0.01", 0.001, False), ("0.000001", 0.000002, True)])
+def test_mapped_face_uses_declared_precision_when_other_context_omits_it(brep, precision, lift, reported):
+    for outer, inner in [(precision, "$"), ("$", precision)]:
+        body = pane(brep, lift) + f"""
+        #70=IFCGEOMETRICREPRESENTATIONCONTEXT('Inner','Model',3,{inner},#2,$);
+        #71=IFCSHAPEREPRESENTATION(#70,'Body','Mixed',(#40));
+        #72=IFCREPRESENTATIONMAP(#2,#71);
+        #73=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);
+        #74=IFCMAPPEDITEM(#72,#73);"""
+        data = document(body, "#74", precision=outer).replace(b"(#3),#6", b"(#3,#70),#6")
+        with slopifc.open_bytes(data) as model:
+            for mode in ("best_effort", "strict"):
+                options = GeometryOptions(diagnostics=mode, diagnostic_capacity=8)
+                # The mixed contexts still prevent render precision certification.
+                if mode == "strict":
+                    with pytest.raises(slopifc.GeometryError) as exc:
+                        model.prepare_geometry(options)
+                    report = exc.value.report
+                else:
+                    report = model.prepare_geometry(options).report
+                    assert any(r["detail"] == "precision_loss" for r in report["records"])
+                faces = [r for r in report["records"] if r["detail"] == "non_planar_face"]
+                assert [r["max_deviation_metres"] for r in faces] == ([pytest.approx(lift)] if reported else [])
+
+
 @pytest.mark.parametrize("precision,reported", [("2.1", False), ("2.", False), ("1.99", True), ("$", True)])
 def test_millimetre_precision_and_pnindex(precision, reported):
     body = """#10=IFCCARTESIANPOINTLIST3D(((400.,0.,0.),(400.,400.,2.),(0.,400.,0.),(0.,0.,0.)));

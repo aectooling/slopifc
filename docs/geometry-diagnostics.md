@@ -429,7 +429,10 @@ This takes linear work in the number of corners. It estimates the departure
 from an authored plane, not the minimum thickness of a slab enclosing the points.
 
 Compare each lift to the finest declared precision on the product's paths
-to the item, including parent contexts. The fallback is `1e-5` project units.
+to the item, including parent contexts. If one mapped context omits precision,
+use the finest value declared by the others. Render precision certification
+can still report `precision_loss` for that combination. Only when no precision
+is available does the face check use `1e-5` project units.
 The diagnostic requires a strict excess, allowing `1e-10` relative rounding
 at equality. For a reference triangle with edge vectors `u,v`, let `A` be
 the length of their cross product, `L²` their larger squared length and
