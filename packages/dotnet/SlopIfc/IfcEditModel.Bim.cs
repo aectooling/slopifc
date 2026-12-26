@@ -11,18 +11,29 @@ namespace SlopIfc;
 public sealed record IfcBimResult(JsonElement Output, IfcMutationResult? Mutation)
 {
     internal string? Command { get; init; }
+    internal ulong Revision { get; init; }
 
     /// <summary>Read a command-specific ID such as <c>door_id</c>, <c>roof_id</c> or <c>slab1_id</c>.
+    /// For commands returning a single <c>id</c>, omit the argument or use the corresponding
+    /// <c>storey_id</c>, <c>slab_id</c>, <c>space_id</c>, <c>roof_id</c> or <c>wall_id</c>.
     /// The original native field names also work.</summary>
     public ulong Id(string field = "id")
     {
-        // The v1 wire format reuses hosted-window fields for doors and gable roofs.
+        // v1 returns either a single id or, for several commands, the hosted-window tuple.
         var key = (Command, field) switch
         {
-            ("place_hosted_door", "door_id") => "window_id",
-            ("create_gable_roof", "roof_id") => "wall_id",
-            ("create_gable_roof", "slab1_id") => "opening_id",
-            ("create_gable_roof", "slab2_id") => "window_id",
+            ("create_storey" or "update_storey", "storey_id") => "id",
+            ("create_slab" or "update_slab" or "add_slab_void", "slab_id") => "id",
+            ("create_roof" or "update_roof", "roof_id") => "id",
+            ("create_space" or "update_space", "space_id") => "id",
+            ("unjoin_wall" or "clip_wall_to_roof" or "unclip_wall", "wall_id") => "id",
+            ("place_hosted_door" or "update_hosted_door", "door_id") => "window_id",
+            ("create_gable_roof" or "update_gable_roof", "roof_id") => "wall_id",
+            ("create_gable_roof" or "update_gable_roof", "slab1_id") => "opening_id",
+            ("create_gable_roof" or "update_gable_roof", "slab2_id") => "window_id",
+            ("join_walls", "wall_a_id") => "wall_id",
+            ("join_walls", "wall_b_id") => "opening_id",
+            ("join_walls", "connection_id") => "window_id",
             _ => field,
         };
         return Output.GetProperty(key).GetUInt64();
@@ -66,9 +77,11 @@ public sealed record IfcPlacementFrame(double[] Position, double[]? Axis = null,
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(Dictionary<string, object?>))]
 [JsonSerializable(typeof(ulong))]
+[JsonSerializable(typeof(uint))]
 [JsonSerializable(typeof(double))]
 [JsonSerializable(typeof(double[][][]))]
 [JsonSerializable(typeof(byte[]))]
+[JsonSerializable(typeof(Dictionary<string, object?>[]))]
 internal sealed partial class BimJson : JsonSerializerContext;
 
 public sealed partial class IfcEditModel
@@ -100,7 +113,7 @@ public sealed partial class IfcEditModel
         var view = owned.View();
         using var document = EditReads.Json(owned);
         var mutation = command is not null ? new IfcMutationResult(EditReads.CopyState(view.State), CopyChange(view.Change)) : null;
-        return new(document.RootElement.Clone(), mutation) { Command = command };
+        return new(document.RootElement.Clone(), mutation) { Command = command, Revision = view.State.Revision };
     }
 
     private IfcBimResult Bim(string verb, string name, object input, ulong? expectedRevision, CancellationToken token) =>
@@ -109,6 +122,9 @@ public sealed partial class IfcEditModel
 
     private IfcBimResult Command(string name, Dictionary<string, object?> input, byte[]? randomBytes, ulong? expectedRevision, CancellationToken token)
     {
+        // WhenWritingNull does not filter dictionary entries. Keep explicit zeroes and empty lists.
+        foreach (var (key, value) in input)
+            if (value is null) input.Remove(key);
         if (randomBytes is not null) input["random_bytes"] = randomBytes;
         return Bim("command", name, input, expectedRevision, token);
     }
@@ -180,18 +196,55 @@ public sealed partial class IfcEditModel
         CancellationToken cancellationToken) =>
         CreateSpace(storeyId, outline, height, name, longName, baseZ, randomBytes, expectedRevision, cancellationToken, bodyRgba: null);
 
-    // Every command below takes optional randomBytes: the same bytes mint the same GlobalIds; null draws them from the OS.
+    // Keep the CLR signatures from before bodyStyleName was added.
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IfcBimResult CreateStraightWall(ulong storeyId, IfcPlanPoint start, IfcPlanPoint end, double thickness, double height,
+        string name, double baseZ, string justification, byte[]? randomBytes, ulong? expectedRevision,
+        CancellationToken cancellationToken, double[]? bodyRgba) =>
+        CreateStraightWall(storeyId, start, end, thickness, height, name, baseZ, justification, randomBytes, expectedRevision,
+            cancellationToken, bodyRgba, bodyStyleName: null);
+
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IfcBimResult CreateSlab(ulong storeyId, IReadOnlyList<IfcPlanPoint> outline, double thickness, string name,
+        double baseZ, IReadOnlyList<IReadOnlyList<IfcPlanPoint>>? voids, byte[]? randomBytes, ulong? expectedRevision,
+        CancellationToken cancellationToken, double[]? bodyRgba, IfcSlabType predefinedType) =>
+        CreateSlab(storeyId, outline, thickness, name, baseZ, voids, randomBytes, expectedRevision, cancellationToken,
+            bodyRgba, predefinedType, bodyStyleName: null);
+
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IfcBimResult CreateRoof(ulong storeyId, IReadOnlyList<IfcPlanPoint> outline, double eaveZ, double thickness,
+        string name, double pitchRadians, IfcPlanPoint? slopeDirection, byte[]? randomBytes, ulong? expectedRevision,
+        CancellationToken cancellationToken, double[]? bodyRgba) =>
+        CreateRoof(storeyId, outline, eaveZ, thickness, name, pitchRadians, slopeDirection, randomBytes, expectedRevision,
+            cancellationToken, bodyRgba, bodyStyleName: null);
+
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IfcBimResult CreateGableRoof(ulong storeyId, IfcPlanPoint ridgeStart, IfcPlanPoint ridgeEnd, double span,
+        double eaveZ, double thickness, double pitchRadians, string name, byte[]? randomBytes, ulong? expectedRevision,
+        CancellationToken cancellationToken, double[]? bodyRgba) =>
+        CreateGableRoof(storeyId, ridgeStart, ridgeEnd, span, eaveZ, thickness, pitchRadians, name, randomBytes,
+            expectedRevision, cancellationToken, bodyRgba, bodyStyleName: null);
+
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IfcBimResult CreateSpace(ulong storeyId, IReadOnlyList<IfcPlanPoint> outline, double height, string name,
+        string? longName, double baseZ, byte[]? randomBytes, ulong? expectedRevision,
+        CancellationToken cancellationToken, double[]? bodyRgba) =>
+        CreateSpace(storeyId, outline, height, name, longName, baseZ, randomBytes, expectedRevision, cancellationToken,
+            bodyRgba, bodyStyleName: null);
+
+    // Optional randomBytes derive reproducible GlobalIds. Omit them to draw entropy from the OS.
 
     /// <summary>A straight IfcWall on <paramref name="storeyId"/> from <paramref name="start"/> to <paramref name="end"/>
-    /// in project length units. The result has <c>wall_id</c>. <paramref name="justification"/> is <c>center</c>, <c>left</c> or <c>right</c>.</summary>
+    /// in project length units. The result has <c>wall_id</c>. <paramref name="justification"/> is <c>center</c>, <c>left</c> or <c>right</c>.
+    /// Supply <paramref name="bodyStyleName"/> with <paramref name="bodyRgba"/> to name the surface style.</summary>
     public IfcBimResult CreateStraightWall(ulong storeyId, IfcPlanPoint start, IfcPlanPoint end, double thickness, double height,
         string name, double baseZ = 0, string justification = "center", byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default, double[]? bodyRgba = null) =>
+        CancellationToken cancellationToken = default, double[]? bodyRgba = null, string? bodyStyleName = null) =>
         Command("create_straight_wall", new()
         {
             ["storey_id"] = storeyId, ["start"] = start.Wire(), ["end"] = end.Wire(), ["base_z"] = baseZ,
             ["thickness"] = thickness, ["height"] = height, ["justification"] = justification, ["name"] = name,
-            ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)),
+            ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)), ["body_style_name"] = bodyStyleName,
         }, randomBytes, expectedRevision, cancellationToken);
 
     /// <summary>A window filling a new opening in <paramref name="wallId"/>, <paramref name="offsetAlongWall"/> project length units
@@ -267,39 +320,42 @@ public sealed partial class IfcEditModel
         ["height"] = height, ["frame_width"] = frameWidth, ["frame_depth"] = frameDepth, ["name"] = name,
     };
 
-    /// <summary>An IfcSlab extruded <paramref name="thickness"/> up from <paramref name="baseZ"/>. The result has <c>id</c>.</summary>
+    /// <summary>An IfcSlab extruded <paramref name="thickness"/> up from <paramref name="baseZ"/>. Read its ID with
+    /// <c>Id()</c> or <c>Id("slab_id")</c>. A named body style requires <paramref name="bodyRgba"/>.</summary>
     public IfcBimResult CreateSlab(ulong storeyId, IReadOnlyList<IfcPlanPoint> outline, double thickness, string name,
         double baseZ = 0, IReadOnlyList<IReadOnlyList<IfcPlanPoint>>? voids = null, byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default, double[]? bodyRgba = null, IfcSlabType predefinedType = IfcSlabType.Floor) =>
+        CancellationToken cancellationToken = default, double[]? bodyRgba = null, IfcSlabType predefinedType = IfcSlabType.Floor,
+        string? bodyStyleName = null) =>
         Command("create_slab", new()
         {
             ["storey_id"] = storeyId, ["outline"] = Ring(outline), ["voids"] = (voids ?? []).Select(Ring).ToArray(),
             ["base_z"] = baseZ, ["thickness"] = thickness, ["name"] = name,
             ["predefined_type"] = predefinedType.ToString().ToUpperInvariant(),
-            ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)),
+            ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)), ["body_style_name"] = bodyStyleName,
         }, randomBytes, expectedRevision, cancellationToken);
 
-    /// <summary>A flat or mono-pitched IfcRoof. The result has <c>id</c>.</summary>
+    /// <summary>A flat or mono-pitched IfcRoof. Read its ID with <c>Id()</c> or <c>Id("roof_id")</c>.
+    /// A named body style requires <paramref name="bodyRgba"/>.</summary>
     public IfcBimResult CreateRoof(ulong storeyId, IReadOnlyList<IfcPlanPoint> outline, double eaveZ, double thickness,
         string name, double pitchRadians = 0, IfcPlanPoint? slopeDirection = null, byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default, double[]? bodyRgba = null) =>
+        CancellationToken cancellationToken = default, double[]? bodyRgba = null, string? bodyStyleName = null) =>
         Command("create_roof", new()
         {
             ["storey_id"] = storeyId, ["outline"] = Ring(outline), ["eave_z"] = eaveZ, ["thickness"] = thickness,
             ["pitch_radians"] = pitchRadians, ["slope_direction"] = (slopeDirection ?? new(1, 0)).Wire(), ["name"] = name,
-            ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)),
+            ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)), ["body_style_name"] = bodyStyleName,
         }, randomBytes, expectedRevision, cancellationToken);
 
     /// <summary>A two-slab gable IfcRoof along a ridge. The result has <c>roof_id</c>,
-    /// <c>slab1_id</c> and <c>slab2_id</c>.</summary>
+    /// <c>slab1_id</c> and <c>slab2_id</c>. A named body style requires <paramref name="bodyRgba"/>.</summary>
     public IfcBimResult CreateGableRoof(ulong storeyId, IfcPlanPoint ridgeStart, IfcPlanPoint ridgeEnd, double span,
         double eaveZ, double thickness, double pitchRadians, string name, byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default, double[]? bodyRgba = null) =>
+        CancellationToken cancellationToken = default, double[]? bodyRgba = null, string? bodyStyleName = null) =>
         Command("create_gable_roof", new()
         {
             ["storey_id"] = storeyId, ["ridge_start"] = ridgeStart.Wire(), ["ridge_end"] = ridgeEnd.Wire(), ["span"] = span,
             ["eave_z"] = eaveZ, ["thickness"] = thickness, ["pitch_radians"] = pitchRadians, ["name"] = name,
-            ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)),
+            ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)), ["body_style_name"] = bodyStyleName,
         }, randomBytes, expectedRevision, cancellationToken);
 
     /// <summary>Clip the top of a wall to the underside of a roof.</summary>
@@ -308,18 +364,19 @@ public sealed partial class IfcEditModel
         Command("clip_wall_to_roof", new() { ["wall_id"] = wallId, ["roof_id"] = roofId },
             null, expectedRevision, cancellationToken);
 
-    /// <summary>An IfcSpace (room) aggregated by its storey. The result has <c>id</c>.</summary>
+    /// <summary>An IfcSpace (room) aggregated by its storey. Read its ID with <c>Id()</c> or <c>Id("space_id")</c>.
+    /// A named body style requires <paramref name="bodyRgba"/>.</summary>
     public IfcBimResult CreateSpace(ulong storeyId, IReadOnlyList<IfcPlanPoint> outline, double height, string name,
         string? longName = null, double baseZ = 0, byte[]? randomBytes = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default, double[]? bodyRgba = null) =>
+        CancellationToken cancellationToken = default, double[]? bodyRgba = null, string? bodyStyleName = null) =>
         Command("create_space", new()
         {
             ["storey_id"] = storeyId, ["outline"] = Ring(outline), ["base_z"] = baseZ, ["height"] = height,
             ["name"] = name, ["long_name"] = longName,
-            ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)),
+            ["body_rgba"] = Rgba(bodyRgba, nameof(bodyRgba)), ["body_style_name"] = bodyStyleName,
         }, randomBytes, expectedRevision, cancellationToken);
 
-    /// <summary>An IfcBuildingStorey in <paramref name="buildingId"/>. The result has <c>id</c>.</summary>
+    /// <summary>An IfcBuildingStorey in <paramref name="buildingId"/>. Read its ID with <c>Id()</c> or <c>Id("storey_id")</c>.</summary>
     public IfcBimResult CreateStorey(ulong buildingId, string name, double elevation, byte[]? randomBytes = null, ulong? expectedRevision = null,
         CancellationToken cancellationToken = default) =>
         Command("create_storey", new()
@@ -328,7 +385,7 @@ public sealed partial class IfcEditModel
         }, randomBytes, expectedRevision, cancellationToken);
 
     /// <summary>Joins two walls at a corner or tee. <paramref name="mode"/> is <c>auto</c>, <c>l_miter</c>,
-    /// <c>l_butt</c> or <c>t_butt</c>.</summary>
+    /// <c>l_butt</c> or <c>t_butt</c>. The result has <c>wall_a_id</c>, <c>wall_b_id</c> and <c>connection_id</c>.</summary>
     public IfcBimResult JoinWalls(ulong wallA, ulong wallB, string mode = "auto", byte[]? randomBytes = null, ulong? expectedRevision = null,
         CancellationToken cancellationToken = default) =>
         Command("join_walls", new()

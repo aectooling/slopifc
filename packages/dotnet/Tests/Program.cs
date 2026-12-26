@@ -986,6 +986,7 @@ SlopIfc.Tests.Wave7BindingChecks.Run(Check);
 SlopIfc.Tests.Wave8AttributeChecks.Run(Check);
 SlopIfc.Tests.EnumeratedPropertyChecks.Run(Check);
 SlopIfc.Tests.EditGlobalIdChecks.Run(Check);
+SlopIfc.Tests.BimAuthoringChecks.Run(Check);
 
 // #339: GeometryDiagnosticRecord exposes optional ChordErrorMetres with JSON round-trip and omitted-when-null behavior.
 {
