@@ -335,7 +335,7 @@ const builderReasons: Record<string, string> = {
   InvalidProfileRingColumns: 'the ring columns do not match the batch', DegenerateProfileRing: 'a ring has too few distinct vertices or no area',
   SelfIntersectingProfileRing: 'a ring crosses or touches itself', ProfileVoidIntersectsOuter: 'a void crosses or touches the outline',
   ProfileVoidOutsideOuter: 'a void lies outside the outline', ProfileVoidsIntersect: 'two voids cross, touch or nest',
-  ProfileTooComplex: 'the profile has too many vertices', ProfileCoordinateOutOfRange: 'a ring coordinate is out of range',
+  ProfileTooComplex: 'the profile exceeds complexity limits', ProfileCoordinateOutOfRange: 'a ring coordinate is out of range',
   RevolvedProfileVoidsUnsupported: 'a revolved profile has voids', InvalidProfileLengthUnit: 'the project length unit cannot be resolved',
   InvalidExtrusionDirection: 'the extrusion direction is parallel to the profile plane',
   InvalidExtrusionDepth: 'the extrusion depth is not positive', InvalidRevolutionAxis: 'the revolution axis is outside the profile plane',
@@ -394,14 +394,24 @@ function formatEditMessage(error: IfcError): void {
   const builder = /; builder ([a-z_]+)/.exec(native)?.[1]
   if (builder !== undefined) {
     const reason = nativeEditPrefix.exec(native)?.[1] ?? ''
+    const detail = /; detail ([^;]+)/.exec(native)?.[1]
     const text = builderReasons[reason] ?? reason.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase()
+    const valueNote = detail !== undefined
+      ? detail
+      : error.receivedKind === undefined
+        ? undefined
+        : error.column === 'predefinedTypes' && error.entityType !== undefined
+          ? `${error.entityType} has no ${error.receivedKind}`
+          : error.column === 'objectTypes' && error.receivedKind.toUpperCase() === 'USERDEFINED'
+            ? 'USERDEFINED requires objectTypes'
+            : `value ${error.receivedKind}`
     const where = [
       error.requestIndex === undefined ? undefined : `row ${error.requestIndex}`,
       error.column,
       error.tableRow === undefined ? undefined : `table row ${error.tableRow}`,
       error.ringIndex === undefined ? undefined : `ring ${error.ringIndex}`,
       error.entityId === undefined ? undefined : error.entityType === undefined ? `#${error.entityId}` : `${error.entityType} #${error.entityId}`,
-      error.receivedKind === undefined ? undefined : `value ${error.receivedKind}`,
+      valueNote,
       error.requiredRandomBytes === undefined ? undefined : `need ${error.requiredRandomBytes} bytes`,
     ].filter(Boolean).join(', ')
     error.message = `Cannot add ${builderLabels[builder] ?? builder}: ${text}${where === '' ? '' : ` (${where})`}. ${editRecovery(error.code)}`

@@ -232,16 +232,24 @@ pub const Decoded = struct {
         if (self.arena) |*arena| arena.deinit();
     }
 };
-/// Owns the complete tree and byte payloads; rejects trailing bytes.
-pub fn decode(a: std.mem.Allocator, input: []const u8) !Decoded {
+/// Owns the complete tree and byte payloads; rejects trailing bytes, framing
+/// errors and excessive nesting, without running semantic value validation.
+/// Callers must validate every leaf before serializing to STEP.
+pub fn decodeUnchecked(a: std.mem.Allocator, input: []const u8) !Decoded {
     var arena = std.heap.ArenaAllocator.init(a);
     errdefer arena.deinit();
     const owned = try arena.allocator().dupe(u8, input);
     var reader: Reader = .{ .input = owned, .a = arena.allocator() };
     const value = try reader.value(0);
     if (reader.pos != owned.len) return error.MalformedValue;
-    try validate(value, 0);
     return .{ .arena = arena, .value = value };
+}
+/// Owns the complete tree and byte payloads; rejects trailing bytes.
+pub fn decode(a: std.mem.Allocator, input: []const u8) !Decoded {
+    var decoded = try decodeUnchecked(a, input);
+    errdefer decoded.deinit();
+    try validate(decoded.value, 0);
+    return decoded;
 }
 /// Zero-allocation scalar decode borrowing `input` for the duration of one call;
 /// allocates an arena only for aggregate/typed values that require child storage.

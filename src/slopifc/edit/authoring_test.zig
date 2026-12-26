@@ -2093,3 +2093,276 @@ test "two fillings in one opening do not lock wall or door commands (#241)" {
         try t.expectError(error.AmbiguousHost, bim.updateHostedDoor(&g, .{ .door_id = d1.window_id, .width = 1000 }));
     }
 }
+
+test "addSweptSolids supports 500-hole voided plates and reports corner limits on ProfileTooComplex (#279)" {
+    const rings_mod = @import("profile_rings.zig");
+    var store = try authoring.emptyStore(t.allocator, .ifc4);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+    var o = edit.EditOverlay.init(t.allocator, 0);
+    defer o.deinit();
+    try o.begin();
+    _ = try authoring.bootstrap(&o, base, .{ .project_name = "PerfPlate", .spatial = spatial }, &seededBytes());
+    _ = try o.commit(base);
+
+    const buildPlate = struct {
+        fn run(ov: *edit.EditOverlay, b: edit.Base, holes: usize) !u64 {
+            const width: f64 = @as(f64, @floatFromInt(holes)) * 0.4 + 1.0;
+            const total_pts = 4 + holes * 8;
+            const pts = try t.allocator.alloc(rings_mod.Point, total_pts);
+            defer t.allocator.free(pts);
+            const ring_offsets = try t.allocator.alloc(u64, holes + 2);
+            defer t.allocator.free(ring_offsets);
+            pts[0] = .{ 0.0, 0.0 };
+            pts[1] = .{ width, 0.0 };
+            pts[2] = .{ width, 2.0 };
+            pts[3] = .{ 0.0, 2.0 };
+            ring_offsets[0] = 0;
+            ring_offsets[1] = 4;
+            for (0..holes) |k| {
+                const cx = 0.5 + 0.4 * @as(f64, @floatFromInt(k));
+                const base_i = 4 + k * 8;
+                for (0..8) |i| {
+                    const angle = -std.math.pi / 4.0 * @as(f64, @floatFromInt(i));
+                    pts[base_i + i] = .{ cx + 0.1 * @cos(angle), 1.0 + 0.1 * @sin(angle) };
+                }
+                ring_offsets[k + 2] = base_i + 8;
+            }
+            var ids: [1]u64 = undefined;
+            var metrics: authoring.BulkMetrics = .{};
+            try ov.begin();
+            try authoring.addSweptSolids(ov, b, .{
+                .profile_kinds = &.{.polyline},
+                .profile_parameters = &.{.{ 0, 0, 0, 0 }},
+                .placements = .{ .positions = &.{.{ 0, 0, 0 }}, .axes = &.{.{ 0, 0, 1 }}, .ref_directions = &.{.{ 1, 0, 0 }} },
+                .kinds = &.{.extrusion},
+                .directions = &.{.{ 0, 0, 1 }},
+                .depths_or_angles = &.{0.1},
+                .ring_points = pts,
+                .ring_offsets = ring_offsets,
+                .profile_ring_offsets = &.{ 0, holes + 1 },
+            }, &ids, &metrics, null);
+            _ = try ov.commit(b);
+            return ids[0];
+        }
+    }.run;
+
+    // 500 eight-sided holes (4,004 corners) succeeds cleanly.
+    const solid_id = try buildPlate(&o, base, 500);
+    try t.expect(solid_id != 0);
+
+    // 2,048 eight-sided holes (16,388 corners > 16,384) fails with exact corner count and limit.
+    try t.expectError(error.ProfileTooComplex, buildPlate(&o, base, rings_mod.max_voided_points / 8));
+    const failure = o.last_builder_failure.?;
+    try t.expectEqual(@as(?u32, 0), failure.row);
+    try t.expectEqualStrings("ringPoints", failure.column);
+    try t.expectEqual(edit.BuilderFailure.DetailKind.message, failure.detail_kind);
+    try t.expectEqualStrings("16388 corners, at most 16384 in an outline with holes", failure.detailText());
+}
+
+test "addProducts reports exact columns, invalid enum values, IFC2X3 required attrs, and OperationType (#257)" {
+    const Value = edit.values.Value;
+    // 1) IFC4 exact column & invalid enum diagnostics.
+    {
+        var store = try authoring.emptyStore(t.allocator, .ifc4);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = .ifc4 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{ .project_name = "Diag4", .spatial = spatial }, &seededBytes());
+        _ = try o.commit(base);
+        var metrics: authoring.BulkMetrics = .{};
+        var solids: [1]u64 = undefined;
+        try o.begin();
+        try authoring.addSweptSolids(&o, base, .{
+            .profile_kinds = &.{.rectangle},
+            .profile_parameters = &.{.{ 0.9, 0.1, 0, 0 }},
+            .placements = .{ .positions = &.{.{ 0, 0, 0 }} },
+            .kinds = &.{.extrusion},
+            .directions = &.{.{ 0, 0, 1 }},
+            .depths_or_angles = &.{2.0},
+        }, &solids, &metrics, null);
+        _ = try o.commit(base);
+        var ids: [1]u64 = undefined;
+        var cols: authoring.ProductColumns = .{
+            .kinds = &.{.wall},
+            .placements = .{ .positions = &.{.{ 0, 0, 0 }} },
+            .containers = &.{boot.storey},
+            .body_context = boot.body_context,
+            .items = &solids,
+            .item_offsets = &.{ 0, 1 },
+            .stable_ids = true,
+            .random_bytes = &@as([16]u8, @splat(11)),
+        };
+
+        // Negative width -> overallWidths
+        {
+            const row = [_]Value{ .{ .string = "IfcDoor" }, .omitted, .omitted, .omitted, .omitted, .{ .real64 = 2.0 }, .{ .real64 = -0.9 }, .omitted };
+            const enc = try edit.values.encode(t.allocator, .{ .list = &.{.{ .list = &row }} });
+            defer t.allocator.free(enc);
+            cols.attributes = enc;
+            try o.begin();
+            try t.expectError(error.InvalidProductColumns, authoring.addProducts(&o, base, cols, &ids, &metrics, null));
+            try t.expectEqualStrings("overallWidths", o.last_builder_failure.?.column);
+            try t.expectEqual(@as(?u32, 0), o.last_builder_failure.?.row);
+        }
+        // Zero height -> overallHeights
+        {
+            const row = [_]Value{ .{ .string = "IfcDoor" }, .omitted, .omitted, .omitted, .omitted, .{ .real64 = 0.0 }, .omitted, .omitted };
+            const enc = try edit.values.encode(t.allocator, .{ .list = &.{.{ .list = &row }} });
+            defer t.allocator.free(enc);
+            cols.attributes = enc;
+            try o.begin();
+            try t.expectError(error.InvalidProductColumns, authoring.addProducts(&o, base, cols, &ids, &metrics, null));
+            try t.expectEqualStrings("overallHeights", o.last_builder_failure.?.column);
+        }
+        // Overlong tag -> tags
+        {
+            const long_tag: [300]u8 = @splat('x');
+            const row = [_]Value{ .{ .string = "IfcDoor" }, .{ .string = &long_tag }, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted };
+            const enc = try edit.values.encode(t.allocator, .{ .list = &.{.{ .list = &row }} });
+            defer t.allocator.free(enc);
+            cols.attributes = enc;
+            try o.begin();
+            try t.expectError(error.StringTooLong, authoring.addProducts(&o, base, cols, &ids, &metrics, null));
+            try t.expectEqualStrings("tags", o.last_builder_failure.?.column);
+        }
+        // Invalid enum -> predefinedTypes + IFCDOOR + DOR
+        {
+            const row = [_]Value{ .{ .string = "IfcDoor" }, .omitted, .omitted, .{ .enumeration = "DOR" }, .omitted, .omitted, .omitted, .omitted };
+            const enc = try edit.values.encode(t.allocator, .{ .list = &.{.{ .list = &row }} });
+            defer t.allocator.free(enc);
+            cols.attributes = enc;
+            try o.begin();
+            try t.expectError(error.InvalidProductColumns, authoring.addProducts(&o, base, cols, &ids, &metrics, null));
+            const fail = o.last_builder_failure.?;
+            try t.expectEqualStrings("predefinedTypes", fail.column);
+            try t.expectEqualStrings("IFCDOOR", fail.entity_type);
+            try t.expectEqual(edit.BuilderFailure.DetailKind.value, fail.detail_kind);
+            try t.expectEqualStrings("DOR", fail.detailText());
+        }
+        // Unsupported attribute on class -> overallWidths + IFCWALL has no OverallWidth
+        {
+            const row = [_]Value{ .{ .string = "IfcWall" }, .omitted, .omitted, .omitted, .omitted, .omitted, .{ .real64 = 0.9 }, .omitted };
+            const enc = try edit.values.encode(t.allocator, .{ .list = &.{.{ .list = &row }} });
+            defer t.allocator.free(enc);
+            cols.attributes = enc;
+            try o.begin();
+            try t.expectError(error.InvalidProductColumns, authoring.addProducts(&o, base, cols, &ids, &metrics, null));
+            const fail = o.last_builder_failure.?;
+            try t.expectEqualStrings("overallWidths", fail.column);
+            try t.expectEqualStrings("IFCWALL", fail.entity_type);
+            try t.expectEqual(edit.BuilderFailure.DetailKind.message, fail.detail_kind);
+            try t.expectEqualStrings("IFCWALL has no OverallWidth", fail.detailText());
+        }
+    }
+
+    // 2) IFC2X3 OperationType mapping (IfcTransportElement) and required-attr diagnostics (IfcTendon / IfcReinforcingBar).
+    {
+        var store = try authoring.emptyStore(t.allocator, .ifc2x3);
+        defer store.deinit();
+        const base: edit.Base = .{ .store = &store, .schema = .ifc2x3 };
+        var o = edit.EditOverlay.init(t.allocator, 0);
+        defer o.deinit();
+        try o.begin();
+        const boot = try authoring.bootstrap(&o, base, .{ .project_name = "Diag2x3", .spatial = spatial, .owner = owner }, &seededBytes());
+        _ = try o.commit(base);
+        var metrics: authoring.BulkMetrics = .{};
+        var solids: [1]u64 = undefined;
+        try o.begin();
+        try authoring.addSweptSolids(&o, base, .{
+            .profile_kinds = &.{.rectangle},
+            .profile_parameters = &.{.{ 1.2, 2.0, 0, 0 }},
+            .placements = .{ .positions = &.{.{ 0, 0, 0 }} },
+            .kinds = &.{.extrusion},
+            .directions = &.{.{ 0, 0, 1 }},
+            .depths_or_angles = &.{3.0},
+        }, &solids, &metrics, null);
+        _ = try o.commit(base);
+        var ids: [1]u64 = undefined;
+        var cols: authoring.ProductColumns = .{
+            .kinds = &.{.wall},
+            .placements = .{ .positions = &.{.{ 0, 0, 0 }} },
+            .containers = &.{boot.storey},
+            .body_context = boot.body_context,
+            .owner_history = boot.owner_history,
+            .items = &solids,
+            .item_offsets = &.{ 0, 1 },
+            .stable_ids = true,
+            .random_bytes = &@as([16]u8, @splat(22)),
+        };
+
+        // IfcTendon in IFC2X3 reports typeNames and missing NominalDiameter, CrossSectionArea (not "attributes").
+        {
+            const row = [_]Value{ .{ .string = "IfcTendon" }, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted, .omitted };
+            const enc = try edit.values.encode(t.allocator, .{ .list = &.{.{ .list = &row }} });
+            defer t.allocator.free(enc);
+            cols.attributes = enc;
+            try o.begin();
+            try t.expectError(error.UnsupportedAuthoringType, authoring.addProducts(&o, base, cols, &ids, &metrics, null));
+            const fail = o.last_builder_failure.?;
+            try t.expectEqualStrings("typeNames", fail.column);
+            try t.expectEqualStrings("IFCTENDON", fail.entity_type);
+            try t.expectEqual(edit.BuilderFailure.DetailKind.message, fail.detail_kind);
+            try t.expect(std.mem.indexOf(u8, fail.detailText(), "NominalDiameter") != null);
+            try t.expect(std.mem.indexOf(u8, fail.detailText(), "CrossSectionArea") != null);
+        }
+
+        // IfcTransportElement with invalid OperationType value reports predefinedTypes + IFCTRANSPORTELEMENT + BOGUS.
+        {
+            const row = [_]Value{ .{ .string = "IfcTransportElement" }, .omitted, .omitted, .{ .enumeration = "BOGUS" }, .omitted, .omitted, .omitted, .omitted };
+            const enc = try edit.values.encode(t.allocator, .{ .list = &.{.{ .list = &row }} });
+            defer t.allocator.free(enc);
+            cols.attributes = enc;
+            try o.begin();
+            try t.expectError(error.InvalidProductColumns, authoring.addProducts(&o, base, cols, &ids, &metrics, null));
+            const fail = o.last_builder_failure.?;
+            try t.expectEqualStrings("predefinedTypes", fail.column);
+            try t.expectEqualStrings("IFCTRANSPORTELEMENT", fail.entity_type);
+            try t.expectEqualStrings("BOGUS", fail.detailText());
+        }
+
+        // IfcTransportElement with predefinedTypes: ["ESCALATOR"] writes OperationType = .ESCALATOR. in IFC2X3.
+        {
+            const row = [_]Value{ .{ .string = "IfcTransportElement" }, .{ .string = "ESC-1" }, .omitted, .{ .enumeration = "ESCALATOR" }, .omitted, .omitted, .omitted, .omitted };
+            const enc = try edit.values.encode(t.allocator, .{ .list = &.{.{ .list = &row }} });
+            defer t.allocator.free(enc);
+            cols.attributes = enc;
+            try o.begin();
+            try authoring.addProducts(&o, base, cols, &ids, &metrics, null);
+            _ = try o.commit(base);
+            const saved = try writer.buffered(t.allocator, base, &o);
+            defer t.allocator.free(saved.bytes);
+            var file = try parser.parseBytes(t.allocator, saved.bytes, "transport2x3.ifc");
+            defer file.deinit();
+            const elem = file.byId(ids[0]).?;
+            try t.expect(std.ascii.eqlIgnoreCase("IFCTRANSPORTELEMENT", elem.type_name));
+            try t.expectEqualStrings("ESC-1", elem.stringAt(7).?);
+            try t.expectEqualStrings(".ESCALATOR.", elem.enumAt(8).?);
+            var report = try validator.validate(t.allocator, &file, try validator.bind(store.schema()), .{});
+            defer report.deinit();
+            try t.expect(report.verdict != .invalid);
+        }
+    }
+}
+
+test "BuilderFailure truncates overlong details with ellipsis on a valid UTF-8 boundary" {
+    const long_ascii: [300]u8 = @splat('Z');
+    const f_ascii = (edit.BuilderFailure{}).withDetail(&long_ascii);
+    try t.expectEqual(@as(usize, 256), f_ascii.detailText().len);
+    try t.expect(std.mem.endsWith(u8, f_ascii.detailText(), "..."));
+
+    // 252 'a' bytes + 2-byte 'é' (0xC3 0xA9) + 10 'b' bytes = 264 bytes (> 256).
+    // Cutting at 253 would split 'é'; must step back to 252 and append "...".
+    var utf8_buf: [264]u8 = undefined;
+    @memset(utf8_buf[0..252], 'a');
+    utf8_buf[252] = 0xC3;
+    utf8_buf[253] = 0xA9;
+    @memset(utf8_buf[254..], 'b');
+    const f_utf8 = (edit.BuilderFailure{}).withMessage(&utf8_buf);
+    const out = f_utf8.detailText();
+    try t.expect(std.unicode.utf8ValidateSlice(out));
+    try t.expectEqual(@as(usize, 255), out.len);
+    try t.expect(std.mem.endsWith(u8, out, "..."));
+}

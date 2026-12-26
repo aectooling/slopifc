@@ -932,3 +932,114 @@ test "bootstrap CreatedView reports accurate first_id and record_count (#317)" {
         try eq(@as(u64, 16), view.bootstrap.project);
     }
 }
+
+fn appendRawValue(out: *std.ArrayList(u8), a: std.mem.Allocator, v: @import("edit/value.zig").Value) !void {
+    try out.append(a, @backingInt(v));
+    switch (v) {
+        .omitted, .derived => {},
+        .real64 => |x| {
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &buf, @bitCast(x), .little);
+            try out.appendSlice(a, &buf);
+        },
+        .string, .enumeration => |s| {
+            var buf: [4]u8 = undefined;
+            std.mem.writeInt(u32, &buf, @intCast(s.len), .little);
+            try out.appendSlice(a, &buf);
+            try out.appendSlice(a, s);
+        },
+        .list => |items| {
+            var buf: [4]u8 = undefined;
+            std.mem.writeInt(u32, &buf, @intCast(items.len), .little);
+            try out.appendSlice(a, &buf);
+            for (items) |item| try appendRawValue(out, a, item);
+        },
+        else => unreachable,
+    }
+}
+
+test "native add_products reports exact column and row for raw NaN/Inf dimensions, malformed enums, and long enum truncation (#257)" {
+    const Value = @import("edit/value.zig").Value;
+    const owner = try newModel(0);
+    defer close(owner);
+    const boot_rand = fixedEntropy(7 * 16, 41);
+    const boot_req = bootstrapRequest(&boot_rand, false, true);
+    var boot_res: ?*Result = null;
+    try eq(Status.ok, create.slopifc_native_edit_bootstrap(owner, &boot_req, null, &boot_res, null));
+    defer boot_res.?.release();
+    const ids = (try created(boot_res.?)).view.bootstrap;
+
+    const kinds = [_]u8{ 6, 6 }; // door, door
+    const positions = [_][3]f64{ .{ 0, 0, 0 }, .{ 2, 0, 0 } };
+    const containers = [_]u64{ ids.storey, ids.storey };
+    const item_offsets = [_]u64{ 0, 0, 0 };
+    const rand = fixedEntropy(3 * 16, 42);
+
+    const checkRowErr = struct {
+        fn run(
+            m: *Owner,
+            k: []const u8,
+            pos: []const [3]f64,
+            cont: []const u64,
+            ioff: []const u64,
+            rnd: []const u8,
+            rows: []const [8]Value,
+            expected_col: []const u8,
+            expected_row: u64,
+            expected_sub: []const u8,
+        ) !void {
+            var raw: std.ArrayList(u8) = .empty;
+            defer raw.deinit(t.allocator);
+            var row_vals: [2]Value = undefined;
+            for (rows, 0..) |*r, idx| row_vals[idx] = .{ .list = r };
+            try appendRawValue(&raw, t.allocator, .{ .list = row_vals[0..rows.len] });
+
+            var req: create.ProductColumnsV2 = .{
+                .base = .{
+                    .descriptor_size = @sizeOf(create.ProductColumnsV2),
+                    .flags = 1 << 4,
+                    .kinds = .{ .ptr = k.ptr, .count = k.len },
+                    .placements = .{ .positions = .{ .ptr = pos.ptr, .count = pos.len } },
+                    .containers = .{ .ptr = cont.ptr, .count = cont.len },
+                    .body_context = 0,
+                    .item_offsets = .{ .ptr = ioff.ptr, .count = ioff.len },
+                    .random_bytes = .{ .ptr = rnd.ptr, .count = rnd.len },
+                },
+                .attributes = .{ .ptr = raw.items.ptr, .count = raw.items.len },
+            };
+            var res: ?*Result = null;
+            var err_handle: ?*native.Error = null;
+            try eq(Status.invalid_columns, create.slopifc_native_edit_products_v2(m, &req, null, &res, &err_handle));
+            try expect(res == null);
+            try expect(err_handle != null);
+            defer native.slopifc_native_edit_error_release(err_handle);
+            var view: native.ErrorView = undefined;
+            try eq(Status.ok, native.slopifc_native_edit_error_view(err_handle, &view, @sizeOf(native.ErrorView)));
+            try t.expectEqualStrings(expected_col, try view.column.slice());
+            try eq(expected_row, view.request_index);
+            const reason = try view.reason.slice();
+            try expect(std.mem.indexOf(u8, reason, expected_sub) != null);
+        }
+    }.run;
+
+    const ok_row: [8]Value = .{ .{ .string = "IfcDoor" }, .omitted, .omitted, .{ .enumeration = "DOOR" }, .omitted, .{ .real64 = 2.0 }, .{ .real64 = 0.9 }, .omitted };
+
+    // Raw IEEE NaN, +Inf, -Inf in overallWidths and overallHeights at row 1.
+    for ([_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) }) |bad_real| {
+        const bad_w: [8]Value = .{ .{ .string = "IfcDoor" }, .omitted, .omitted, .omitted, .omitted, .{ .real64 = 2.0 }, .{ .real64 = bad_real }, .omitted };
+        try checkRowErr(owner, &kinds, &positions, &containers, &item_offsets, &rand, &.{ ok_row, bad_w }, "overallWidths", 1, "non-finite dimension");
+        const bad_h: [8]Value = .{ .{ .string = "IfcDoor" }, .omitted, .omitted, .omitted, .omitted, .{ .real64 = bad_real }, .{ .real64 = 0.9 }, .omitted };
+        try checkRowErr(owner, &kinds, &positions, &containers, &item_offsets, &rand, &.{ ok_row, bad_h }, "overallHeights", 1, "non-finite dimension");
+    }
+
+    // Malformed enum literals at row 1 (trailing space, quotes, newline, embedded NUL, non-ASCII, empty).
+    for ([_][]const u8{ "DOOR ", "DOOR\"", "DOOR\n", "DOOR\x00", "D\xC3\x96\xC3\x96R", "" }) |bad_enum| {
+        const bad_row: [8]Value = .{ .{ .string = "IfcDoor" }, .omitted, .omitted, .{ .enumeration = bad_enum }, .omitted, .omitted, .omitted, .omitted };
+        try checkRowErr(owner, &kinds, &positions, &containers, &item_offsets, &rand, &.{ ok_row, bad_row }, "predefinedTypes", 1, "invalid enumeration identifier");
+    }
+
+    // Over-256-byte unknown ASCII enum identifier truncates with "..." instead of silent clipping.
+    const long_enum: [300]u8 = @splat('A');
+    const long_row: [8]Value = .{ .{ .string = "IfcDoor" }, .omitted, .omitted, .{ .enumeration = &long_enum }, .omitted, .omitted, .omitted, .omitted };
+    try checkRowErr(owner, &kinds, &positions, &containers, &item_offsets, &rand, &.{ ok_row, long_row }, "predefinedTypes", 1, "...");
+}

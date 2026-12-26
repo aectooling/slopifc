@@ -332,8 +332,9 @@ subclasses are read through their internal slots.
   `IfcLocalPlacement`) remain subject to binary32 coordinate precision
   against `IfcGeometricRepresentationContext.Precision` under strict
   geometry preparation, the same as `createTyped`. A
-  profile has at most 100,000 points, or 1,414 with voids, and coordinates
-  within the binary32 range. Only extrusions take voids. A voided slab:
+  profile has at most 100,000 corners (points), or 16,384 with voids/holes
+  (bounded by 4,000,000 edge comparisons and 16,000,000 sweep steps),
+  and coordinates within the binary32 range. Only extrusions take voids. A voided slab:
 
   ```ts
   const { solidIDs: [slab] } = model.edit.addSweptSolids({
@@ -366,8 +367,9 @@ subclasses are read through their internal slots.
   items of one product share a representation type: swept solids, mapped
   items, or meshes from `addTriangleMeshes`. Rows sharing a container and
   relationship kind share one relationship. IFC2X3 writes furniture as
-  `IfcFurnishingElement`, writes spaces with `InteriorOrExteriorSpace` set to
-  `INTERNAL`, and requires `ownerHistory`. `names` must be an
+  `IfcFurnishingElement`, maps `predefinedTypes` to `OperationType` on
+  classes such as `IfcTransportElement`, writes spaces with
+  `InteriorOrExteriorSpace` set to `INTERNAL`, and requires `ownerHistory`. `names` must be an
   array with one entry per product; a null or undefined name writes `$`, and
   any other non-string is refused. Products use 16 bytes of `randomBytes` per product, then 16 per
   distinct (container, relationship kind) pair in first appearance order. The default comes from

@@ -300,11 +300,19 @@ pub fn addSweptSolids(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids
             if (!resolved.?.graph) return c.fail(o, error.InvalidProfileLengthUnit, .{ .row = row });
             const metres = resolved.?.metres orelse return c.fail(o, error.InvalidProfileLengthUnit, .{ .row = row });
             var failed: ?u32 = null;
-            rings.validateRing(o.allocator, profile, metres, &failed) catch |err| return c.fail(o, err, .{
-                .row = row,
-                .column = "ringPoints",
-                .ring = if (failed) |ring| first_ring + ring else null,
-            });
+            var complexity: rings.Complexity = .{};
+            rings.validateRingDetail(o.allocator, profile, metres, &failed, &complexity) catch |err| {
+                var failure: c.Failure = .{
+                    .row = row,
+                    .column = "ringPoints",
+                    .ring = if (failed) |ring| first_ring + ring else null,
+                };
+                if (err == error.ProfileTooComplex) {
+                    var detail_buf: [128]u8 = undefined;
+                    if (complexity.format(&detail_buf)) |msg| failure = failure.withMessage(msg);
+                }
+                return c.fail(o, err, failure);
+            };
         } else {
             if (profile.len != 0) return c.fail(o, error.InvalidProfileRingColumns, .{ .row = row, .column = "profileRingOffsets" });
             _ = profileKey(input.profile_kinds[i], input.profile_parameters[i], 0) catch |err| return c.fail(o, err, .{ .row = row, .column = "profileParameters" });

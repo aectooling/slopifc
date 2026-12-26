@@ -70,22 +70,48 @@ pub const Operation = enum { create, replace, delete };
 /// `ring` indexes the swept-solid ring offsets column (the batch-wide ring
 /// index, not the ring's position within its row).
 pub const BuilderFailure = struct {
+    pub const DetailKind = enum { none, value, message };
+
     row: ?u32 = null,
     column: []const u8 = "",
     entity: u64 = 0,
     entity_type: []const u8 = "",
-    detail_buf: [64]u8 = undefined,
-    detail_len: u8 = 0,
+    detail_buf: [256]u8 = undefined,
+    detail_len: u16 = 0,
+    detail_kind: DetailKind = .none,
     required_bytes: u64 = 0,
     ring: ?u32 = null,
     table_row: ?u32 = null,
 
-    pub fn withDetail(self: BuilderFailure, text: []const u8) BuilderFailure {
+    fn setDetail(self: BuilderFailure, text: []const u8, kind: DetailKind) BuilderFailure {
         var out = self;
-        const n = @min(text.len, out.detail_buf.len);
-        @memcpy(out.detail_buf[0..n], text[0..n]);
-        out.detail_len = @intCast(n);
+        if (text.len == 0) {
+            out.detail_len = 0;
+            out.detail_kind = .none;
+            return out;
+        }
+        if (text.len <= out.detail_buf.len) {
+            @memcpy(out.detail_buf[0..text.len], text);
+            out.detail_len = @intCast(text.len);
+        } else {
+            // Cut at a valid UTF-8 codepoint boundary and append "..." so long
+            // identifiers or attribute lists are never silently clipped.
+            var n: usize = out.detail_buf.len - 3;
+            while (n > 0 and (text[n] & 0xC0) == 0x80) n -= 1;
+            @memcpy(out.detail_buf[0..n], text[0..n]);
+            @memcpy(out.detail_buf[n..][0..3], "...");
+            out.detail_len = @intCast(n + 3);
+        }
+        out.detail_kind = kind;
         return out;
+    }
+
+    pub fn withDetail(self: BuilderFailure, text: []const u8) BuilderFailure {
+        return self.setDetail(text, .value);
+    }
+
+    pub fn withMessage(self: BuilderFailure, text: []const u8) BuilderFailure {
+        return self.setDetail(text, .message);
     }
 
     pub fn detailText(self: *const BuilderFailure) []const u8 {

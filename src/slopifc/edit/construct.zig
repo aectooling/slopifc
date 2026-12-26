@@ -59,6 +59,7 @@ pub fn fail(o: *edit.EditOverlay, err: anytype, failure: Failure) @TypeOf(err) {
         if (inner.detail_len != 0) {
             merged.detail_buf = inner.detail_buf;
             merged.detail_len = inner.detail_len;
+            merged.detail_kind = inner.detail_kind;
         }
         if (inner.required_bytes != 0) merged.required_bytes = inner.required_bytes;
         if (inner.ring) |ring| merged.ring = ring;
