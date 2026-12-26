@@ -323,6 +323,23 @@ public sealed partial class IfcEditModel
         return Mutation(status, result, error, cancellationToken, helper: true);
     }
 
+    /// <summary>Remove a nonempty set of distinct products in one undo step using the same flags as
+    /// <see cref="RemoveProduct"/>. A dry run reports removed and updated IDs without publishing.</summary>
+    public unsafe IfcMutationResult RemoveProducts(ReadOnlySpan<ulong> ids, IfcRemoveProductFlags flags = IfcRemoveProductFlags.Default,
+        bool dryRun = false, ulong? expectedRevision = null, CancellationToken cancellationToken = default)
+    {
+        Require(1UL << 40);
+        using var lease = Lease();
+        using var cancellation = new EditCancellation(cancellationToken);
+        using var inputs = new EditInputs();
+        var options = HelperOptions(inputs, cancellation, expectedRevision, dryRun: dryRun);
+        fixed (ulong* p = ids)
+        {
+            var status = EditNative.RemoveProducts(handle, p, (ulong)ids.Length, (uint)flags, &options, out var result, out var error);
+            return Mutation(status, result, error, cancellationToken, helper: true);
+        }
+    }
+
     public unsafe IfcMutationResult RemoveRelationshipMember(ulong relationship, ulong member, bool cascadeDependents = false,
         bool dryRun = false, ulong? expectedRevision = null, CancellationToken cancellationToken = default)
     {

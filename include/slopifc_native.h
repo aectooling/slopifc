@@ -744,6 +744,11 @@ SlopIfcEditStatus slopifc_native_edit_delete_index(SlopIfcEditModel *, uint32_t 
    cascade fillings 32; zero selects 31. drop scope: 0 products, 1 types,
    2 shared definition; RANDOM_BYTES supplies 16 bytes per split. */
 SlopIfcEditStatus slopifc_native_edit_remove_product(SlopIfcEditModel *, uint64_t id, uint32_t flags, const SlopIfcEditHelperOptions *, SlopIfcEditResult **, SlopIfcEditError **);
+/* Same flags as remove_product. Borrow a nonempty array of distinct product
+   IDs for the call. Check the whole set together and publish one undo step
+   on success, or none on refusal or DRY_RUN. */
+#define SLOPIFC_EDIT_FEATURE_REMOVE_PRODUCTS (UINT64_C(1) << 40)
+SlopIfcEditStatus slopifc_native_edit_remove_products(SlopIfcEditModel *, const uint64_t *ids, uint64_t count, uint32_t flags, const SlopIfcEditHelperOptions *, SlopIfcEditResult **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_remove_relationship_member(SlopIfcEditModel *, uint64_t relationship, uint64_t member, uint32_t cascade_dependents, const SlopIfcEditHelperOptions *, SlopIfcEditResult **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_drop_property_set(SlopIfcEditModel *, uint64_t set, uint32_t scope, const uint64_t *owners, uint64_t owner_count, const SlopIfcEditHelperOptions *, SlopIfcEditResult **, SlopIfcEditError **);
 /* types: at most 64 entity names (subtypes included); more returns

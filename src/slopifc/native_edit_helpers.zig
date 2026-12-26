@@ -31,8 +31,9 @@ pub const feature_named_edits: u64 = 1 << 9;
 pub const feature_inspection: u64 = 1 << 10;
 pub const feature_guarded_delete: u64 = 1 << 11;
 pub const feature_safe_delete: u64 = 1 << 12;
+pub const feature_remove_products: u64 = 1 << 40;
 pub const features = feature_property_helpers | feature_reference_queries | feature_named_edits |
-    feature_inspection | feature_guarded_delete | feature_safe_delete;
+    feature_inspection | feature_guarded_delete | feature_safe_delete | feature_remove_products;
 
 // ---------------------------------------------------------------- options
 
@@ -1388,7 +1389,7 @@ const Prepared = struct {
 };
 
 const SafeOperation = union(enum) {
-    product: struct { id: u64, flags: u32 },
+    products: struct { targets: []const u64, flags: u32 },
     member: struct { relationship: u64, member: u64, cascade: bool },
     drop: struct { set: u64, scope: u32, owners: []const u64 },
     purge: struct { types: []const []const u8 },
@@ -1416,7 +1417,7 @@ fn safeDelete(model: *Owner, operation: SafeOperation, settings: Settings, conte
     var attempt: u8 = 0;
     const outcome = while (true) : (attempt += 1) {
         break (switch (operation) {
-            .product => |p| safe.removeProduct(o, base, p.id, .{
+            .products => |p| safe.removeProducts(o, base, p.targets, .{
                 .dry_run = settings.dry_run,
                 .relationships = p.flags & product_relationships != 0,
                 .placement = p.flags & product_placement != 0,
@@ -1485,9 +1486,14 @@ fn safeAbi(owner: ?*Owner, operation: SafeOperation, input: ?*const HelperOption
 
 /// flags: SLOPIFC_EDIT_REMOVE_* bits; zero selects the defaults.
 pub export fn slopifc_native_edit_remove_product(owner: ?*Owner, id: u64, flags: u32, input: ?*const HelperOptions, out: ?*?*Result, err_out: ?*?*Error) Status {
+    const targets = [_]u64{id};
+    return slopifc_native_edit_remove_products(owner, &targets, targets.len, flags, input, out, err_out);
+}
+pub export fn slopifc_native_edit_remove_products(owner: ?*Owner, targets: ?[*]const u64, count: u64, flags: u32, input: ?*const HelperOptions, out: ?*?*Result, err_out: ?*?*Error) Status {
     clearOut(out);
     if (flags & ~@as(u32, 0x3f) != 0) return abi.fail(err_out, error.InvalidArgument, .{});
-    return safeAbi(owner, .{ .product = .{ .id = id, .flags = if (flags == 0) product_defaults else flags } }, input, flag_expected | flag_dry_run, out, err_out);
+    const list = ids(targets, count) catch |err| return abi.fail(err_out, err, .{});
+    return safeAbi(owner, .{ .products = .{ .targets = list, .flags = if (flags == 0) product_defaults else flags } }, input, flag_expected | flag_dry_run, out, err_out);
 }
 pub export fn slopifc_native_edit_remove_relationship_member(owner: ?*Owner, relationship: u64, member: u64, cascade_dependents: u32, input: ?*const HelperOptions, out: ?*?*Result, err_out: ?*?*Error) Status {
     clearOut(out);

@@ -7,6 +7,7 @@ internal static class Wave7BindingChecks
 {
     internal static void Run(Action<bool, string> check)
     {
+        CheckIssue170RemoveProducts(check);
         CheckIssue174NullArrayConversions(check);
         CheckIssue172UnitsDefaultsAndClosedGeometry(check);
         CheckIssue121OptionalHeaderStampFields(check);
@@ -26,6 +27,56 @@ internal static class Wave7BindingChecks
         {
             check(predicate is null || predicate(error), $"{message}: {error.Message}");
         }
+    }
+
+    private static void CheckIssue170RemoveProducts(Action<bool, string> check)
+    {
+        var source = """
+            ISO-10303-21;
+            HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+            #1=IFCCARTESIANPOINT((0.,0.,0.));
+            #2=IFCSHAPEREPRESENTATION($,'Body','Point',(#1));
+            #3=IFCPRODUCTDEFINITIONSHAPE($,$,(#2));
+            #10=IFCWALL('0000000000000000000010',$,'A',$,$,$,#3,$,$);
+            #20=IFCWALL('0000000000000000000020',$,'B',$,$,$,#3,$,$);
+            #30=IFCWALL('0000000000000000000030',$,'C',$,$,$,#3,$,$);
+            #40=IFCGROUP('0000000000000000000040',$,'G',$,$);
+            #50=IFCRELASSIGNSTOGROUP('0000000000000000000050',$,$,$,(#10,#20,#30),$,#40);
+            ENDSEC;END-ISO-10303-21;
+            """u8.ToArray();
+        using var model = IfcEditModel.Open(source);
+        ulong[] ids = [20, 10];
+        Throws<IfcEditException>(() => model.RemoveProducts([]), check, "empty products",
+            e => e.Code == IfcEditErrorCode.EmptyProducts);
+        Throws<IfcEditException>(() => model.RemoveProducts([10, 10]), check, "duplicate product",
+            e => e.Code == IfcEditErrorCode.DuplicateProduct);
+        Throws<IfcEditException>(() => model.RemoveProducts([10, 1]), check, "non-product",
+            e => e.Code == IfcEditErrorCode.WrongEntityType);
+        Throws<IfcStaleRevisionException>(() => model.RemoveProducts(ids, expectedRevision: 1), check, "stale batch");
+        Throws<OperationCanceledException>(() => model.RemoveProducts(ids, cancellationToken: new(true)), check, "cancelled batch");
+        Throws<IfcReferencedEntityException>(() => model.RemoveProducts(ids, IfcRemoveProductFlags.Placement),
+            check, "surviving relationship", e => e.Referrers.Select(r => (r.EntityId, r.TargetId))
+                .SequenceEqual([(50UL, 10UL), (50UL, 20UL)]));
+        var preview = model.RemoveProducts(ids, dryRun: true, expectedRevision: 0);
+        check(!preview.Applied && preview.Revision == 0 && preview.State.UndoCount == 0 && !preview.State.Dirty,
+            "refusals and preview leave history untouched");
+        using (var before = model.SaveBuffered())
+            check(before.Bytes.SequenceEqual(source), "preview preserves source bytes");
+        var result = model.RemoveProducts([10, 20], expectedRevision: preview.Revision);
+        check(result.Applied && result.State.UndoCount == 1 && result.Revision == 1 &&
+            result.RemovedIds.SequenceEqual(preview.RemovedIds) && result.UpdatedIds.SequenceEqual(preview.UpdatedIds),
+            "one publication agrees with preview in reverse order");
+        check(model.Find(3) != null && model.Find(50)!.Value.GetAttribute(4, 0).ReferenceId == 30 &&
+            model.Find(50)!.Value.GetAttribute(4).ChildCount == 1, "shared shape and remaining group member");
+        model.Undo();
+        using (var restored = model.SaveBuffered())
+            check(restored.Bytes.SequenceEqual(source), "one undo restores all source bytes");
+        model.Redo();
+        check(model.Find(10) == null && model.Find(20) == null && model.Find(30) != null, "one redo removes both");
+        model.Dispose();
+        check(result.RemovedIds.SequenceEqual([10UL, 20UL]) && result.UpdatedIds.SequenceEqual([50UL]),
+            "batch IDs survive disposal");
+        Throws<ObjectDisposedException>(() => model.RemoveProducts(ids), check, "closed batch owner");
     }
 
     // #174: null string/double[]/int[]/string[]/IfcEditValue[] all implicitly convert to Omitted ($).
