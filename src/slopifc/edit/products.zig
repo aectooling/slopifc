@@ -12,10 +12,13 @@ pub const Columns = struct {
     attributes: ?[]const u8 = null,
     placements: c.FrameColumns,
     containers: []const u64,
-    body_context: u64,
+    body_context: u64 = 0,
     owner_history: u64 = 0,
-    items: []const u64,
-    item_offsets: []const u64,
+    items: []const u64 = &.{},
+    item_offsets: []const u64 = &.{},
+    /// IFC4 and newer: one existing IfcProductDefinitionShape per occurrence
+    /// instead of item ranges. The same definition may occur in multiple rows.
+    shapes: ?[]const u64 = null,
     names: []const u8 = &.{},
     name_offsets: []const u64 = &.{},
     /// Absent when every supplied name is present. An omitted name has a
@@ -470,7 +473,7 @@ fn checkShapeOwners(o: *edit.EditOverlay, base: edit.Base, shapes: *const ShapeO
     }
 }
 
-fn checkAttributes(o: *edit.EditOverlay, base: edit.Base, cache: *LayoutCache, shapes: *ShapeOwners, rows: []const Value, i: usize, kind: Kind) !*const Layout {
+fn checkAttributes(o: *edit.EditOverlay, base: edit.Base, cache: *LayoutCache, shapes: *ShapeOwners, rows: []const Value, i: usize, kind: Kind, reuse_shapes: bool) !*const Layout {
     const schema = base.schema;
     const row_index: u32 = @intCast(i);
     if (rows.len != 0) {
@@ -495,7 +498,7 @@ fn checkAttributes(o: *edit.EditOverlay, base: edit.Base, cache: *LayoutCache, s
             if (dim.real64 <= 0)
                 return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = col });
         }
-        if (v[7] != .list and v[7] != .omitted) return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = "extraRepresentations" });
+        if (v[7] != .omitted and (reuse_shapes or v[7] != .list)) return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = "extraRepresentations" });
     }
     const attrs = attributesAt(rows, i);
     const layout = cache.resolve(base, kind, attrs.type_name) catch |err| return c.fail(o, err, .{ .row = row_index, .column = if (attrs.type_name == .string) "typeNames" else "kinds" });
@@ -523,8 +526,15 @@ pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: [
     if (count == 0 or count > std.math.maxInt(u32) / 4) return c.fail(o, error.InvalidProductColumns, .{ .column = "kinds" });
     if (ids.len != count or (input.placement_ids != null and input.placement_ids.?.len != count)) return c.fail(o, error.InvalidProductColumns, .{ .column = "ids" });
     if (input.containers.len != count) return c.fail(o, error.InvalidProductColumns, .{ .column = "containers" });
-    if (input.items.len > std.math.maxInt(u32)) return c.fail(o, error.InvalidProductColumns, .{ .column = "items" });
-    if (!c.offsets(input.item_offsets, count, input.items.len)) return c.fail(o, error.InvalidProductColumns, .{ .column = "itemOffsets" });
+    if (input.shapes) |shapes| {
+        if (base.schema == .ifc2x3) return c.fail(o, error.InvalidProductColumns, (c.Failure{ .column = "shapes" }).withMessage("Shapes requires IFC4 or IFC4X3"));
+        if (shapes.len != count) return c.fail(o, error.InvalidProductColumns, .{ .column = "shapes" });
+        if (input.items.len != 0) return c.fail(o, error.InvalidProductColumns, .{ .column = "items" });
+        if (input.item_offsets.len != 0) return c.fail(o, error.InvalidProductColumns, .{ .column = "itemOffsets" });
+    } else {
+        if (input.items.len > std.math.maxInt(u32)) return c.fail(o, error.InvalidProductColumns, .{ .column = "items" });
+        if (!c.offsets(input.item_offsets, count, input.items.len)) return c.fail(o, error.InvalidProductColumns, .{ .column = "itemOffsets" });
+    }
     if (input.name_offsets.len == 0) {
         if (input.names.len != 0 or input.name_present.len != 0) return c.fail(o, error.InvalidProductNameColumns, .{ .column = "names" });
     } else if (!c.offsets(input.name_offsets, count, input.names.len) or
@@ -561,12 +571,14 @@ pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: [
     var poller: c.Poller = .of(o);
     var body_shape_count: u64 = 0;
     var definition_count: u64 = 0;
+    const definition_type = base.schema.entityIndex("IFCPRODUCTDEFINITIONSHAPE").?;
     for (rows, input.containers, 0..) |*row, container, i| {
         const index: u32 = @intCast(i);
-        try poller.tick(1 + input.item_offsets[i + 1] - input.item_offsets[i]);
+        const row_items = if (input.shapes == null) c.slice(u64, input.items, input.item_offsets, i) else &.{};
+        try poller.tick(1 + row_items.len);
         const kind = input.kinds[i];
         const cached = if (attributes.len == 0) cache.kinds.get(kind) else null;
-        const layout = cached orelse checkAttributes(o, base, &cache, &shape_owners, attributes, i, kind) catch |err| return c.fail(o, err, .{ .row = index, .column = if (attributes.len == 0) "kinds" else "attributes" });
+        const layout = cached orelse checkAttributes(o, base, &cache, &shape_owners, attributes, i, kind, input.shapes != null) catch |err| return c.fail(o, err, .{ .row = index, .column = if (attributes.len == 0) "kinds" else "attributes" });
         const voids = layout.voids;
         const attrs = attributesAt(attributes, i);
         attribute_bytes += attrs.extra() + @as(u64, attrs.shapes.len) * c.ref_bound;
@@ -600,7 +612,6 @@ pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: [
             group.value_ptr.last = index;
         }
         group.value_ptr.count += 1;
-        const row_items = c.slice(u64, input.items, input.item_offsets, i);
         const shape_kind: ?c.ShapeKind = if (row_items.len == 0)
             null
         else
@@ -612,6 +623,13 @@ pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: [
             .relative_to = group.value_ptr.placement,
             .kind = shape_kind,
         };
+        if (input.shapes) |shapes| {
+            const id = shapes[i];
+            const failure: c.Failure = .{ .row = index, .column = "shapes", .entity = id };
+            const entry = c.lookup(o, base, id) orelse return c.fail(o, error.InvalidProductColumns, failure);
+            if (entry.type_id != definition_type) return c.fail(o, error.InvalidProductColumns, failure.withMessage("expected IfcProductDefinitionShape"));
+            row.definition_id = id;
+        }
         if (nameAt(input, i)) |name| {
             validateName(base.schema, name) catch |err| return c.fail(o, err, .{ .row = index, .column = "names" });
         } else if (input.name_offsets.len != 0 and input.name_offsets[i] != input.name_offsets[i + 1])
@@ -661,32 +679,34 @@ pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: [
         local.ref(first_placement + i);
         out.finish(&local);
     }
-    const shape_ids = try o.allocator.alloc(u64, count);
-    defer o.allocator.free(shape_ids);
-    for (rows, shape_ids, 0..) |row, *shape_id, i| {
-        shape_id.* = if (row.kind) |sk| try out.shape(input.body_context, sk, c.slice(u64, input.items, input.item_offsets, i)) else 0;
-    }
-    for (rows, shape_ids, 0..) |*row, shape_id, i| {
-        const shapes = attributesAt(attributes, i).shapes;
-        if (shape_id == 0 and shapes.len == 0) {
-            row.definition_id = 0;
-            continue;
+    if (definition_count != 0) {
+        const shape_ids = try o.allocator.alloc(u64, count);
+        defer o.allocator.free(shape_ids);
+        for (rows, shape_ids, 0..) |row, *shape_id, i| {
+            shape_id.* = if (row.kind) |sk| try out.shape(input.body_context, sk, c.slice(u64, input.items, input.item_offsets, i)) else 0;
         }
-        row.definition_id = out.id();
-        var definition = try out.begin(.IFCPRODUCTDEFINITIONSHAPE, @as(u64, shapes.len) * c.ref_bound);
-        definition.put("$,$,(");
-        var wrote = false;
-        if (shape_id != 0) {
-            definition.ref(shape_id);
-            wrote = true;
+        for (rows, shape_ids, 0..) |*row, shape_id, i| {
+            const shapes = attributesAt(attributes, i).shapes;
+            if (shape_id == 0 and shapes.len == 0) {
+                row.definition_id = 0;
+                continue;
+            }
+            row.definition_id = out.id();
+            var definition = try out.begin(.IFCPRODUCTDEFINITIONSHAPE, @as(u64, shapes.len) * c.ref_bound);
+            definition.put("$,$,(");
+            var wrote = false;
+            if (shape_id != 0) {
+                definition.ref(shape_id);
+                wrote = true;
+            }
+            for (shapes) |shape| {
+                if (wrote) definition.put(",");
+                definition.ref(shape.ref);
+                wrote = true;
+            }
+            definition.put(")");
+            out.finish(&definition);
         }
-        for (shapes) |shape| {
-            if (wrote) definition.put(",");
-            definition.ref(shape.ref);
-            wrote = true;
-        }
-        definition.put(")");
-        out.finish(&definition);
     }
     const first_product = out.id();
     for (ids, 0..) |*id, i| {

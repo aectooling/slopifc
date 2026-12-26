@@ -194,6 +194,7 @@ typedef struct {
    join a transaction. Pass &options.base with descriptor_size set to the
    extended size and flags = STAGE_BUILDER. Only the created view is valid
    until publish. A failed build aborts the transaction. */
+#define SLOPIFC_EDIT_FEATURE_PRODUCT_SHAPES (UINT64_C(1) << 41)
 #define SLOPIFC_EDIT_FEATURE_PRODUCT_ATTRIBUTES (UINT64_C(1) << 39)
 #define SLOPIFC_EDIT_FEATURE_BUILDER_IDS (UINT64_C(1) << 38)
 /* Products, storeys and bootstrap. Pass 16 big-endian bytes per row in random_bytes.
@@ -978,6 +979,11 @@ typedef struct {
  SlopIfcEditVec2Span ring_points;
  SlopIfcEditU64Span ring_offsets, profile_ring_offsets;
 } SlopIfcEditSweptSolidColumns;
+/* Both product descriptors support PRODUCT_SHAPES in IFC4 and IFC4X3.
+   In this mode items holds one live IfcProductDefinitionShape ID per row
+   (repetitions allowed). Leave item_offsets empty and omit additional shape
+   representations. body_context may be zero. Placements remain per product. */
+#define SLOPIFC_EDIT_PRODUCT_SHAPES (1u << 7)
 /* kinds: 0 wall, 1 beam, 2 column, 3 slab, 4 proxy, 5 furniture, 6 door,
    7 window, 8 space, 9 member, 10 plate, 11 footing, 12 railing, 13 stair,
    14 stair flight, 15 covering, 16 wall standard case, 17 pipe segment,
