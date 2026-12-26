@@ -14,13 +14,15 @@ from slopifc import bim
 
 with slopifc.create("IFC4") as model:
     seed = model.bootstrap("House", spatial=dict(site="Site", building="House", storey="Ground"))
+    assert seed.created_ids is not None
     at = seed.created_ids.bootstrap
     assert at is not None and at.storey is not None
+    storey_id = at.storey
     run = model.execute_bim_command
 
-    def wall(start, end, name):
+    def wall(start: bim.Point, end: bim.Point, name: str) -> int:
         inputs = bim.CreateStraightWall(
-            storey_id=at.storey, start=start, end=end, base_z=0,
+            storey_id=storey_id, start=start, end=end, base_z=0,
             thickness=0.3, height=2.5, name=name,
         )
         return run("create_straight_wall", inputs).output["wall_id"]
