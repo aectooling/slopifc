@@ -7,6 +7,7 @@ const vec = @import("vec.zig");
 const curves = @import("../analytic/curves.zig");
 const IfcFile = @import("../parser/ifc_file.zig").IfcFile;
 const Entity = @import("../parser/entity_instance.zig").EntityInstance;
+const lazy = @import("../parser/lazy_value.zig");
 const Mat4 = mapping.Mat4;
 const V2 = vec.Vec2;
 const V3 = vec.Vec3;
@@ -67,13 +68,32 @@ pub fn curveFrame(file: *const IfcFile, curve: Entity, station: f64) ?Mat4 {
     return if (rolled) cantFrame(file, curve, station, frame) else frame;
 }
 
+fn polylinePoint(file: *const IfcFile, id: u64) ?polyline_station.Point {
+    const point = file.byId(id) orelse return null;
+    if (!point.isType("IFCCARTESIANPOINT")) return null;
+    // A projection retains the whole record, an eager file the argument tuple.
+    const list = if (file.cursorById(id)) |cursor|
+        cursor.attribute(0)
+    else if (lazy.scan(point.source)) |tuple|
+        tuple.child(0)
+    else
+        null;
+    if (list) |value| {
+        if (polyline_station.Point.read(value)) |p| return p;
+    }
+    // Retain the geometry reader's handling of points without a usable
+    // source tuple, including its first-three rule for overlong lists.
+    const v = curves.point(file, id) catch return null;
+    return .{ .coords = .{ v[0], v[1], v[2] }, .dimension = 3 };
+}
+
 fn polyline(file: *const IfcFile, line: Entity, station: f64) ?Mat4 {
     const refs = line.listAt(0) orelse return null;
     if (refs.len < 2 or refs.len > max_segments + 1) return null;
-    var a = curves.point(file, refs[0].value.asRef() orelse return null) catch return null;
+    var a = polylinePoint(file, refs[0].value.asRef() orelse return null) orelse return null;
     var lookup = polyline_station.Station.init(station) orelse return null;
     for (refs[1..]) |ref| {
-        const b = curves.point(file, ref.value.asRef() orelse return null) catch return null;
+        const b = polylinePoint(file, ref.value.asRef() orelse return null) orelse return null;
         lookup.advance(a, b, refs.len == 2) catch return null;
         if (lookup.frame) |f| {
             return Mat4.fromBasis(.{ .origin = f.origin, .x = f.x, .y = f.y, .z = f.z });
@@ -429,6 +449,34 @@ test "linear axis uses 3D distance on a two-point directrix including an extende
     const frame = curveFrame(&file, file.byId(3).?, 6).?;
     try expectVec(.{ 3.6, 0, 4.8 }, frame.transformPoint(.{ 0, 0, 0 }));
     try std.testing.expect(curveFrame(&file, file.byId(4).?, 0) == null);
+}
+
+test "survey station and tangent use the source coordinates in eager and projected geometry" {
+    const a = std.testing.allocator;
+    const src = step_fixture.document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((500000.,6000000.));",
+        "#2=IFCCARTESIANPOINT((500000.,6000010.1));",
+        "#3=IFCCARTESIANPOINT((500100.,6000010.1));",
+        "#4=IFCPOLYLINE((#1,#2,#3));",
+        "#5=IFCCARTESIANPOINT((500001.,6000000.1));",
+        "#6=IFCPOLYLINE((#1,#5));",
+        "#7=IFCCARTESIANPOINT((500010.,6000001.));",
+        "#8=IFCPOLYLINE((#1,#7));",
+    });
+    var eager = try parser.parseBytes(a, src, "survey.ifc");
+    defer eager.deinit();
+    var store = try parser.RecordStore.initOwned(a, try a.dupe(u8, src));
+    defer store.deinit();
+    var projected = IfcFile.init(a, "projected.ifc");
+    defer projected.deinit();
+    try projected.loadFromRecordStore(&store);
+    for ([_]*const IfcFile{ &eager, &projected }) |file| {
+        const bend = curveFrame(file, file.byId(4).?, 10.1).?;
+        try expectVec(.{ 499999, 6000010.1, 0 }, bend.transformPoint(.{ 0, 1, 0 }));
+        const line = curveFrame(file, file.byId(6).?, 284832.65).?;
+        const extended = curveFrame(file, file.byId(8).?, 284832.65).?;
+        try expectVec(extended.transformPoint(.{ 0, 0, 0 }), line.transformPoint(.{ 0, 0, 0 }));
+    }
 }
 
 test "parabolic grade requires a canonical parent and forward station tangent" {

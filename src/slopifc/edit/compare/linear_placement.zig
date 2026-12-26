@@ -51,6 +51,11 @@ fn coordinates(p: *Placements, id: u64, name: []const u8) !placement.Coordinates
     return placement.coordinateList(p.borrow.attribute(row, 0) orelse return error.Unsupported) orelse error.Unsupported;
 }
 
+fn vertex(p: *Placements, id: u64) !polyline.Point {
+    const row = try resolve(p, id, "IFCCARTESIANPOINT", 1);
+    return polyline.Point.read(try attribute(p, row, 0)) orelse error.Unsupported;
+}
+
 fn stationFrame(p: *Placements, expr: pin.Row) !Transform {
     const measure = try attribute(p, expr, 0);
     if (measure.kind != .typed or
@@ -61,16 +66,16 @@ fn stationFrame(p: *Placements, expr: pin.Row) !Transform {
     const line = try resolve(p, try reference(p, expr, 4), "IFCPOLYLINE", 1);
     var refs = (try attribute(p, line, 0)).refs() catch return error.Unsupported;
     const first = (refs.next() catch return error.Unsupported) orelse return error.Unsupported;
-    var a = try coordinates(p, first, "IFCCARTESIANPOINT");
+    var a = try vertex(p, first);
     var count: usize = 0;
     // Even a bad reference or collapsed segment beyond the station prevents
     // certifying two placements as equal.
     while (refs.next() catch return error.Unsupported) |id| {
         if (count == polyline.max_segments) return error.Unsupported;
         count += 1;
-        const b = try coordinates(p, id, "IFCCARTESIANPOINT");
+        const b = try vertex(p, id);
         if (a.dimension != b.dimension) return error.Unsupported;
-        try lookup.advance(a.values, b.values, count == 1 and refs.elements.done);
+        try lookup.advance(a, b, count == 1 and refs.elements.done);
         a = b;
     }
     const f = lookup.frame orelse return error.Unsupported;

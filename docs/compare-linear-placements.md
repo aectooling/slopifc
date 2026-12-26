@@ -13,6 +13,10 @@ share these station rules.
 * Measure distance along the segments in 3D, using zero elevation for 2D.
   A two-point line extends beyond the second point. Longer polylines end
   at the final vertex.
+* Subtract the original STEP coordinates in extended precision and keep
+  that precision through station lookup and tangent calculation. This
+  prevents a large survey northing from changing which side of a bend
+  contains the station or the direction of an extended line.
 * At a bend use the incoming tangent. Distances within
   `1e-11 * max(1, distance)` model units of a segment end snap to that end.
 * Apply longitudinal, lateral and vertical offsets along the tangent,

@@ -106,6 +106,64 @@ def test_offsets_axes_and_mixed_parents():
     independent(source, source.replace("(#6,$,$)", "(#6,#13,$)"), changed=1)
 
 
+@pytest.mark.parametrize(("options", "approach_changed"), [
+    ({}, 1), ({"geometry_tolerance_metres": 0.001}, 0),
+])
+def test_survey_bend_keeps_incoming_tangent(options, approach_changed):
+    # The first segment is exactly 10.1 m. Subtracting already rounded
+    # northings makes it too short even with the existing station slack.
+    source = extra("""#10=IFCCARTESIANPOINT((500100.,6000010.1,0.));
+#11=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.0995),1.,$,$,#4);
+#12=IFCAXIS2PLACEMENTLINEAR(#11,$,$);
+#13=IFCLINEARPLACEMENT($,#12,$);
+#14=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.1005),1.,$,$,#4);
+#15=IFCAXIS2PLACEMENTLINEAR(#14,$,$);
+#16=IFCLINEARPLACEMENT($,#15,$);""",
+                   LAMP.replace("((0.,0.,0.))", "((500000.,6000000.,0.))")
+                   .replace("(100.,0.,0.)", "(500000.,6000010.1,0.)")
+                   .replace("#2,#3", "#2,#3,#10").replace("(10.),$,$,$", "(10.1),1.,$,$"))
+    with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as bend:
+        for placement, changed in [(13, approach_changed), (16, 1)]:
+            target = source.replace("$,#8,$", f"$,#{placement},$")
+            before, after = (target, source) if placement == 13 else (source, target)
+            rows = independent(before, after, changed=changed, **options)
+            model.commit([(9, 5, Ref(placement))])
+            with model.acquire_view() as other:
+                left, right = (other, bend) if placement == 13 else (bend, other)
+                revisions(left, right, changed=changed, indexed=True, **options)
+            if placement == 16:
+                assert rows[0]["before"]["value"].startswith("origin_m (499999, 6000010.1, 0) x (0, 1, 0)")
+                assert rows[0]["after"]["value"].startswith("origin_m (500000.0005, 6000011.1, 0) x (1, 0, 0)")
+        # A station edit also goes through the anonymous-geometry path.
+        model.commit([(9, 5, Ref(8)), (6, 0, TypedValue("IfcLengthMeasure", 10.1005))])
+        with model.acquire_view() as after:
+            revisions(bend, after, changed=1, **options)
+    # The existing snap allowance is 1.01e-10 here, regardless of northing.
+    independent(source, source.replace("(10.1)", "(10.10000000009)"), **options)
+    independent(source, source.replace("(10.1)", "(10.10000000011)"), changed=1, **options)
+
+
+@pytest.mark.parametrize("options", [{}, {"geometry_tolerance_metres": 0.001}])
+def test_extended_survey_line_preserves_direction_and_real_lateral_move(options):
+    source = extra("""#10=IFCCARTESIANPOINT((500010.,6000001.,0.));
+#11=IFCPOLYLINE((#2,#10));
+#12=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(284832.65),0.,$,$,#11);
+#13=IFCAXIS2PLACEMENTLINEAR(#12,$,$);
+#14=IFCLINEARPLACEMENT($,#13,$);
+#15=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(284832.65),-0.00101,$,$,#11);
+#16=IFCAXIS2PLACEMENTLINEAR(#15,$,$);
+#17=IFCLINEARPLACEMENT($,#16,$);""",
+                   LAMP.replace("((0.,0.,0.))", "((500000.,6000000.,0.))")
+                   .replace("(100.,0.,0.)", "(500001.,6000000.1,0.)")
+                   .replace("(10.),$,$,$", "(284832.65),0.,$,$"))
+    with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as base:
+        for placement, changed in [(14, 0), (17, 1)]:
+            independent(source, source.replace("$,#8,$", f"$,#{placement},$"), changed=changed, **options)
+            model.commit([(9, 5, Ref(placement))])
+            with model.acquire_view() as edited:
+                revisions(base, edited, changed=changed, indexed=True, **options)
+
+
 def unsupported_placement(source, target, edits):
     row, = independent(source, target, unresolved=1)
     assert row["kind"] == "unsupported"
@@ -294,6 +352,31 @@ def test_local_parents_at_linear_chain_depth_limit(links):
         rows = revisions(pin, pin, unresolved=int(links > 256), indexed=True)
         if links > 256:
             assert [row["kind"] for row in rows] == ["cycle_unresolved"]
+
+
+@pytest.mark.parametrize("links", [256, 257])
+@pytest.mark.parametrize("overflow", [False, True])
+def test_cached_placement_failures_count_parent_links(links, overflow):
+    # The short product reaches #11 first or last, depending on its GlobalId.
+    # Both failures require the link from #11 to #10, even on a memo hit.
+    if overflow:
+        root = """#10=IFCLOCALPLACEMENT($,#302);
+#11=IFCLOCALPLACEMENT(#10,#302);
+#301=IFCCARTESIANPOINT((1.E308,0.,0.));
+#302=IFCAXIS2PLACEMENT3D(#301,$,$);"""
+    else:
+        root = """#10=IFCLINEARPLACEMENT($,#302,$);
+#11=IFCLOCALPLACEMENT(#10,#5);
+#301=IFCPOINTBYDISTANCEEXPRESSION(IFCPARAMETERVALUE(0.1),$,$,$,#4);
+#302=IFCAXIS2PLACEMENTLINEAR(#301,$,$);"""
+    parents = [f"#{i}=IFCLOCALPLACEMENT(#{i-1},#5);" for i in range(12, 10 + links)]
+    for key in (0, 3):
+        short = f"#300=IFCLIGHTFIXTURE('{key:022d}',$,'Other',$,$,#11,$,$,$);"
+        source = extra("\n".join([root, *parents, short]), LAMP.replace("($,#7,$)", f"(#{9 + links},#7,$)"))
+        expected = {f"{key:022d}": "unsupported", f"{2:022d}": "cycle_unresolved" if links > 256 else "unsupported"}
+        with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as pin:
+            rows = revisions(pin, pin, unresolved=2, indexed=True)
+            assert {row["key"]: row["kind"] for row in rows} == expected
 
 
 def test_model_units_and_tolerance():

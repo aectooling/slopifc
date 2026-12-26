@@ -94,8 +94,9 @@ pub const Placements = struct {
 
     fn ofPlacement(self: *Placements, id: u64, depth: u32) anyerror!Result {
         const borrow = self.borrow;
+        if (depth > 256) return .{ .status = .cycle, .at = id };
         const row = borrow.byId(id) orelse return .{ .status = .dangling, .at = id };
-        if (self.active.contains(row.slot) or depth > 256) return .{ .status = .cycle, .at = id };
+        if (self.active.contains(row.slot)) return .{ .status = .cycle, .at = id };
         if (self.memo.get(row.slot)) |hit| {
             if (depth + hit.height > 256) return .{ .status = .cycle, .at = id };
             return hit;
@@ -104,7 +105,7 @@ pub const Placements = struct {
         try self.work.charge(1, borrow);
         try self.active.put(self.allocator, row.slot, {});
         defer _ = self.active.remove(row.slot);
-        const invalid: Result = .{ .status = .unsupported, .at = id };
+        var invalid: Result = .{ .status = .unsupported, .at = id };
         const local = self.relative(row) catch |err| switch (err) {
             error.Unsupported => return self.store(row.slot, invalid),
             else => return err,
@@ -113,10 +114,14 @@ pub const Placements = struct {
         const raw = borrow.attribute(row, 0) orelse return self.store(row.slot, invalid);
         const parent = lazy.scan(raw) orelse return self.store(row.slot, invalid);
         if (parent.kind == .ref) {
-            const up = try self.ofPlacement(parent.ref, depth + 1);
+            // A cached failure traversed the same links as a successful
+            // composition. Keep its original locator when propagating it.
+            var up = try self.ofPlacement(parent.ref, depth + 1);
+            up.height += 1;
             if (up.status != .ok) return self.store(row.slot, up);
+            invalid.height = up.height;
             result.transform = up.transform.checkedCompose(local) orelse return self.store(row.slot, invalid);
-            result.height = up.height + 1;
+            result.height = up.height;
         } else if (parent.kind != .omitted) return self.store(row.slot, invalid);
         for (result.transform.origin) |v| if (!std.math.isFinite(v * self.length_scale)) return self.store(row.slot, invalid);
         if (self.census_seen) |seen| {
