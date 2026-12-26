@@ -354,8 +354,14 @@ pub const Planner = struct {
         donor_subcontexts,
         spatial,
         unique,
+        dedup_style_atoms_target,
+        dedup_style_atoms_donor,
+        dedup_style_textures_target,
+        dedup_style_textures_donor,
         dedup_styles_target,
         dedup_styles_donor,
+        dedup_style_assign_target,
+        dedup_style_assign_donor,
         dedup_materials_target,
         dedup_materials_donor,
         dedup_material_sets_target,
@@ -586,22 +592,72 @@ pub const Planner = struct {
             .unique => {
                 if (self.index == w.donor.unique_rows.items.len) {
                     self.index = 0;
-                    self.phase = .dedup_styles_target;
+                    self.phase = .dedup_style_atoms_target;
                     continue;
                 }
                 try w.joinUnique(w.donor.unique_rows.items[self.index]);
                 self.index += 1;
             },
+            .dedup_style_atoms_target, .dedup_style_atoms_donor => {
+                const is_target = self.phase == .dedup_style_atoms_target;
+                const side = if (is_target) &w.target else &w.donor;
+                if (self.index < side.style_atom_rows.items.len) {
+                    try w.dedupStyleAtom(side, side.style_atom_rows.items[self.index]);
+                    self.index += 1;
+                } else {
+                    self.index = 0;
+                    if (is_target) {
+                        self.phase = .dedup_style_atoms_donor;
+                    } else {
+                        w.dedup_keys.clearRetainingCapacity();
+                        self.phase = .dedup_style_textures_target;
+                    }
+                }
+            },
+            .dedup_style_textures_target, .dedup_style_textures_donor => {
+                const is_target = self.phase == .dedup_style_textures_target;
+                const side = if (is_target) &w.target else &w.donor;
+                if (self.index < side.style_texture_rows.items.len) {
+                    try w.dedupStyleWithTextures(side, side.style_texture_rows.items[self.index]);
+                    self.index += 1;
+                } else {
+                    self.index = 0;
+                    if (is_target) {
+                        self.phase = .dedup_style_textures_donor;
+                    } else {
+                        w.dedup_keys.clearRetainingCapacity();
+                        self.phase = .dedup_styles_target;
+                    }
+                }
+            },
             .dedup_styles_target, .dedup_styles_donor => {
                 const is_target = self.phase == .dedup_styles_target;
                 const side = if (is_target) &w.target else &w.donor;
+                const kinds = if (is_target) self.target_types else self.donor_types;
                 if (self.index < side.style_rows.items.len) {
-                    try w.dedupStyle(side, side.style_rows.items[self.index]);
+                    try w.dedupSurfaceStyle(side, side.style_rows.items[self.index], kinds);
                     self.index += 1;
                 } else {
                     self.index = 0;
                     if (is_target) {
                         self.phase = .dedup_styles_donor;
+                    } else {
+                        w.dedup_keys.clearRetainingCapacity();
+                        self.phase = .dedup_style_assign_target;
+                    }
+                }
+            },
+            .dedup_style_assign_target, .dedup_style_assign_donor => {
+                const is_target = self.phase == .dedup_style_assign_target;
+                const side = if (is_target) &w.target else &w.donor;
+                const kinds = if (is_target) self.target_types else self.donor_types;
+                if (self.index < side.style_assign_rows.items.len) {
+                    try w.dedupStyleAssignment(side, side.style_assign_rows.items[self.index], kinds);
+                    self.index += 1;
+                } else {
+                    self.index = 0;
+                    if (is_target) {
+                        self.phase = .dedup_style_assign_donor;
                     } else {
                         w.dedup_keys.clearRetainingCapacity();
                         self.phase = .dedup_materials_target;
@@ -849,7 +905,12 @@ const Types = struct {
     prop_table: ?u16,
     prop_enum: ?u16,
     prop_enumerated: ?u16,
+    regular_time_series: ?u16,
+    irregular_time_series: ?u16,
+    time_series_value: ?u16,
+    irregular_time_series_value: ?u16,
     colour_rgb: ?u16,
+    surface_texture: ?u16,
     surface_style: ?u16,
     surface_style_shading: ?u16,
     surface_style_lighting: ?u16,
@@ -909,7 +970,12 @@ const Types = struct {
             .prop_table = schema.entityIndex("IFCPROPERTYTABLEVALUE"),
             .prop_enum = schema.entityIndex("IFCPROPERTYENUMERATION"),
             .prop_enumerated = schema.entityIndex("IFCPROPERTYENUMERATEDVALUE"),
+            .regular_time_series = schema.entityIndex("IFCREGULARTIMESERIES"),
+            .irregular_time_series = schema.entityIndex("IFCIRREGULARTIMESERIES"),
+            .time_series_value = schema.entityIndex("IFCTIMESERIESVALUE"),
+            .irregular_time_series_value = schema.entityIndex("IFCIRREGULARTIMESERIESVALUE"),
             .colour_rgb = schema.entityIndex("IFCCOLOURRGB"),
+            .surface_texture = schema.entityIndex("IFCSURFACETEXTURE"),
             .surface_style = schema.entityIndex("IFCSURFACESTYLE"),
             .surface_style_shading = schema.entityIndex("IFCSURFACESTYLESHADING"),
             .surface_style_lighting = schema.entityIndex("IFCSURFACESTYLELIGHTING"),
@@ -938,15 +1004,13 @@ const Types = struct {
         };
     }
 
-    fn isStyleDedup(self: Types, schema: Schema, type_id: u16) bool {
+    fn isStyleAtomDedup(self: Types, schema: Schema, type_id: u16) bool {
         if (self.colour_rgb != null and type_id == self.colour_rgb.?) return true;
-        if (self.surface_style != null and type_id == self.surface_style.?) return true;
+        if (self.surface_texture != null and schema.isA(type_id, self.surface_texture.?)) return true;
         if (self.surface_style_shading != null and schema.isA(type_id, self.surface_style_shading.?)) return true;
         if (self.surface_style_lighting != null and type_id == self.surface_style_lighting.?) return true;
         if (self.surface_style_refraction != null and type_id == self.surface_style_refraction.?) return true;
-        if (self.surface_style_textures != null and type_id == self.surface_style_textures.?) return true;
         if (self.ext_surface_style != null and type_id == self.ext_surface_style.?) return true;
-        if (self.presentation_style_assignment != null and type_id == self.presentation_style_assignment.?) return true;
         return false;
     }
 
@@ -1051,7 +1115,10 @@ const Side = struct {
     canonical: std.AutoHashMapUnmanaged(u64, Digest) = .empty,
     paths: std.AutoHashMapUnmanaged(u64, void) = .empty,
     organization_links: IdMap = .empty,
+    style_atom_rows: std.ArrayList(Row) = .empty,
+    style_texture_rows: std.ArrayList(Row) = .empty,
     style_rows: std.ArrayList(Row) = .empty,
+    style_assign_rows: std.ArrayList(Row) = .empty,
     material_rows: std.ArrayList(Row) = .empty,
     material_set_rows: std.ArrayList(Row) = .empty,
     material_usage_rows: std.ArrayList(Row) = .empty,
@@ -1059,6 +1126,7 @@ const Side = struct {
     material_reps: std.AutoHashMapUnmanaged(u64, std.ArrayList(Row)) = .empty,
     blocked_dedup: std.AutoHashMapUnmanaged(u64, void) = .empty,
     member_owners: IdMap = .empty,
+    timeseries_explicit_unit: std.AutoHashMapUnmanaged(u64, bool) = .empty,
 };
 const OrganizationLink = enum(u5) {
     engages,
@@ -1713,10 +1781,46 @@ const Work = struct {
         try entry.value_ptr.append(self.a, row);
     }
 
+    fn noteTimeSeriesUnit(self: *Work, side: *Side, row: Row) !void {
+        const has_unit = !isOmittedAttr(attr(side.source, row, "Unit") orelse "$");
+        const raw_vals = attr(side.source, row, "Values") orelse return;
+        const ids = refList(self.a, raw_vals) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer self.a.free(ids);
+        for (ids) |vid| {
+            const gop = try side.timeseries_explicit_unit.getOrPut(self.a, vid);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = has_unit;
+            } else {
+                gop.value_ptr.* = gop.value_ptr.* and has_unit;
+            }
+        }
+    }
+
     fn indexDedupRow(self: *Work, side: *Side, row: Row, kinds: Types) !void {
         const schema = side.source.schema();
-        if (kinds.isStyleDedup(schema, row.type_id)) {
+        if ((kinds.regular_time_series != null and row.type_id == kinds.regular_time_series.?) or
+            (kinds.irregular_time_series != null and row.type_id == kinds.irregular_time_series.?))
+        {
+            try self.noteTimeSeriesUnit(side, row);
+            return;
+        }
+        if (kinds.isStyleAtomDedup(schema, row.type_id)) {
+            try side.style_atom_rows.append(self.a, row);
+            return;
+        }
+        if (kinds.surface_style_textures != null and row.type_id == kinds.surface_style_textures.?) {
+            try side.style_texture_rows.append(self.a, row);
+            return;
+        }
+        if (kinds.surface_style != null and row.type_id == kinds.surface_style.?) {
             try side.style_rows.append(self.a, row);
+            return;
+        }
+        if (kinds.presentation_style_assignment != null and row.type_id == kinds.presentation_style_assignment.?) {
+            try side.style_assign_rows.append(self.a, row);
             return;
         }
         if (kinds.material != null and row.type_id == kinds.material.?) {
@@ -1863,6 +1967,8 @@ const Work = struct {
         state: enum { resolved, contextual },
         scale: f64 = 1,
         offset: f64 = 0,
+        /// 7 SI dimensional exponents (L, M, T, I, Θ, N, J) plus (rad, sr).
+        dims: [9]i32 = @splat(0),
     };
 
     fn dupeRole(self: *Work, role: []const u8) ![]const u8 {
@@ -1943,19 +2049,16 @@ const Work = struct {
             const raw_name = attr(source, row, "Name") orelse return .{ .state = .contextual };
             const parsed_name = lazy.scan(raw_name) orelse return .{ .state = .contextual };
             if (parsed_name.kind != .enum_) return .{ .state = .contextual };
-            const name = parsed_name.payload;
-            const base_scale: f64 = if (std.ascii.eqlIgnoreCase(name, "GRAM")) 0.001 else 1.0;
-            const offset: f64 = if (std.ascii.eqlIgnoreCase(name, "DEGREE_CELSIUS")) 273.15 else 0.0;
+            const info = siUnitInfo(parsed_name.payload) orelse return .{ .state = .contextual };
             var prefix_scale: f64 = 1.0;
             if (attr(source, row, "Prefix")) |raw_prefix| if (lazy.scan(raw_prefix)) |p| switch (p.kind) {
                 .enum_ => prefix_scale = siPrefixScale(p.text) orelse return .{ .state = .contextual },
                 .omitted => {},
                 else => return .{ .state = .contextual },
             };
-            const power: f64 = if (std.ascii.startsWithIgnoreCase(name, "SQUARE_")) 2 else if (std.ascii.startsWithIgnoreCase(name, "CUBIC_")) 3 else 1;
-            const scale = base_scale * std.math.pow(f64, prefix_scale, power);
+            const scale = info.base_scale * std.math.pow(f64, prefix_scale, info.power);
             if (!std.math.isFinite(scale) or !(scale > 0)) return .{ .state = .contextual };
-            return .{ .state = .resolved, .scale = scale, .offset = offset };
+            return .{ .state = .resolved, .scale = scale, .offset = info.offset, .dims = info.dims };
         }
         if (isA(schema, row, "IFCCONVERSIONBASEDUNIT")) {
             const factor_id = readRef(attr(source, row, "ConversionFactor") orelse "") catch return .{ .state = .contextual };
@@ -1966,6 +2069,15 @@ const Work = struct {
             const base_row = source.byID(base_id) orelse return .{ .state = .contextual };
             const inner = try self.resolveUnitScale(side, base_row, depth + 1);
             if (inner.state != .resolved) return .{ .state = .contextual };
+            if (readRef(attr(source, row, "Dimensions") orelse "")) |dim_id| {
+                const dim_row = source.byID(dim_id) orelse return .{ .state = .contextual };
+                if (!isA(schema, dim_row, "IFCDIMENSIONALEXPONENTS")) return .{ .state = .contextual };
+                const dim_bytes = source.record(dim_row);
+                for (0..7) |i| {
+                    const ev = lazy.scan(edit.attr(dim_bytes, @intCast(i)) orelse "") orelse return .{ .state = .contextual };
+                    if (ev.kind != .integer or ev.integer != inner.dims[i]) return .{ .state = .contextual };
+                }
+            } else |_| {}
             const scale = factor_val * inner.scale;
             var offset = inner.offset;
             if (isA(schema, row, "IFCCONVERSIONBASEDUNITWITHOFFSET")) {
@@ -1973,7 +2085,7 @@ const Work = struct {
                 offset += extra;
             }
             if (!std.math.isFinite(scale) or !(scale > 0) or !std.math.isFinite(offset)) return .{ .state = .contextual };
-            return .{ .state = .resolved, .scale = scale, .offset = offset };
+            return .{ .state = .resolved, .scale = scale, .offset = offset, .dims = inner.dims };
         }
         if (isA(schema, row, "IFCDERIVEDUNIT")) {
             const ids = refList(self.a, attr(source, row, "Elements") orelse "") catch |err| switch (err) {
@@ -1983,18 +2095,24 @@ const Work = struct {
             defer self.a.free(ids);
             if (ids.len == 0) return .{ .state = .contextual };
             var scale: f64 = 1.0;
+            var dims: [9]i32 = @splat(0);
             for (ids) |elem_id| {
                 const elem = source.byID(elem_id) orelse return .{ .state = .contextual };
                 const unit_id = readRef(edit.attr(source.record(elem), 0) orelse "") catch return .{ .state = .contextual };
                 const exp_val = lazy.scan(edit.attr(source.record(elem), 1) orelse "") orelse return .{ .state = .contextual };
                 if (exp_val.kind != .integer) return .{ .state = .contextual };
+                const exp_i32 = std.math.cast(i32, exp_val.integer) orelse return .{ .state = .contextual };
                 const unit_row = source.byID(unit_id) orelse return .{ .state = .contextual };
                 const inner = try self.resolveUnitScale(side, unit_row, depth + 1);
                 if (inner.state != .resolved or inner.offset != 0) return .{ .state = .contextual };
+                for (0..dims.len) |i| {
+                    const term = std.math.mul(i32, inner.dims[i], exp_i32) catch return .{ .state = .contextual };
+                    dims[i] = std.math.add(i32, dims[i], term) catch return .{ .state = .contextual };
+                }
                 scale *= std.math.pow(f64, inner.scale, @floatFromInt(exp_val.integer));
             }
             if (!std.math.isFinite(scale) or !(scale > 0)) return .{ .state = .contextual };
-            return .{ .state = .resolved, .scale = scale, .offset = 0 };
+            return .{ .state = .resolved, .scale = scale, .offset = 0, .dims = dims };
         }
         return .{ .state = .contextual };
     }
@@ -2004,6 +2122,7 @@ const Work = struct {
         const left = try self.resolveUnitScale(&self.target, t_unit.row, 0);
         const right = try self.resolveUnitScale(&self.donor, d_unit.row, 0);
         if (left.state == .resolved and right.state == .resolved) {
+            if (!std.mem.eql(i32, &left.dims, &right.dims)) return false;
             const tol = 1e-12 * @max(@abs(left.scale), @abs(right.scale));
             if (@abs(left.scale - right.scale) <= tol and left.offset == right.offset) return true;
         }
@@ -2081,6 +2200,13 @@ const Work = struct {
             return;
         }
 
+        // Time-series value rows inherit an explicit Unit from every owning IfcTimeSeries.
+        if ((kinds.time_series_value != null and row.type_id == kinds.time_series_value.?) or
+            (kinds.irregular_time_series_value != null and row.type_id == kinds.irregular_time_series_value.?))
+        {
+            if (side.timeseries_explicit_unit.get(row.id) == true) return;
+        }
+
         // Entities whose optional Unit attribute overrides project units.
         if ((kinds.prop_single != null and row.type_id == kinds.prop_single.?) or
             (kinds.prop_list != null and row.type_id == kinds.prop_list.?))
@@ -2100,10 +2226,18 @@ const Work = struct {
             if (!isOmittedAttr(edit.attr(bytes, unit_col) orelse "$")) return;
         }
 
-        const table_skip_defining = kinds.prop_table != null and row.type_id == kinds.prop_table.? and
-            !isOmittedAttr(edit.attr(bytes, 6) orelse "$");
-        const table_skip_defined = kinds.prop_table != null and row.type_id == kinds.prop_table.? and
-            !isOmittedAttr(edit.attr(bytes, 7) orelse "$");
+        const table_defining_col = if (kinds.prop_table != null and row.type_id == kinds.prop_table.?)
+            schema.attrIndex(row.type_id, "DefiningValues")
+        else
+            null;
+        const table_defined_col = if (kinds.prop_table != null and row.type_id == kinds.prop_table.?)
+            schema.attrIndex(row.type_id, "DefinedValues")
+        else
+            null;
+        const table_skip_defining = table_defining_col != null and
+            !isOmittedAttr(attr(source, row, "DefiningUnit") orelse "$");
+        const table_skip_defined = table_defined_col != null and
+            !isOmittedAttr(attr(source, row, "DefinedUnit") orelse "$");
 
         // Coordinate operations use TargetCRS.MapUnit when specified.
         var skip_map_coords = false;
@@ -2121,8 +2255,8 @@ const Work = struct {
         var col: u16 = 0;
         var buf: [64]u8 = undefined;
         while (attrs.next()) |raw| : (col += 1) {
-            if (table_skip_defining and col == 2) continue;
-            if (table_skip_defined and col == 3) continue;
+            if (table_skip_defining and col == table_defining_col.?) continue;
+            if (table_skip_defined and col == table_defined_col.?) continue;
             if (skip_map_coords and (col == 2 or col == 3 or col == 4)) continue;
             if (isOmittedOrEmptyAttr(raw)) continue;
             if (schema.attributeTypeNameAt(row.type_id, col)) |type_name| {
@@ -2751,14 +2885,36 @@ const Work = struct {
         return hash.finalResult();
     }
 
+    fn hasBlockedDescendant(self: *Work, side: *Side, row: Row, ignore_col: ?u16, depth: u32) anyerror!bool {
+        if (side.blocked_dedup.contains(row.id)) return true;
+        if (depth >= 32 or side.paths.contains(row.id)) return false;
+        try side.paths.put(self.a, row.id, {});
+        defer _ = side.paths.remove(row.id);
+        const bytes = side.source.record(row);
+        try self.charge(bytes.len +| 16);
+        var attrs = cold_host.parser_record_store.AttrIterator.init(bytes);
+        var col: u16 = 0;
+        while (attrs.next()) |raw| : (col += 1) {
+            if (ignore_col != null and col == ignore_col.?) continue;
+            var refs = Scanner.initFragment(raw);
+            while (refs.next()) |child_id| {
+                if (side.blocked_dedup.contains(child_id)) return true;
+                if (side.source.byID(child_id)) |child_row| {
+                    if (try self.hasBlockedDescendant(side, child_row, null, depth + 1)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     fn sortedMaterialProps(self: *Work, side: *Side, owner_id: u64) !?[]const DigestRow {
         const list = side.material_props.get(owner_id) orelse return &.{};
         if (list.items.len == 0) return &.{};
         const schema = side.source.schema();
         const items = try self.a.alloc(DigestRow, list.items.len);
         for (list.items, items) |prop_row, *slot| {
-            if (side.blocked_dedup.contains(prop_row.id)) return null;
             const mat_col = schema.attrIndex(prop_row.type_id, "Material") orelse return null;
+            if (try self.hasBlockedDescendant(side, prop_row, mat_col, 0)) return null;
             const digest = (try self.canonicalIgnoringAttr(side, prop_row, mat_col)) orelse return null;
             slot.* = .{ .digest = digest, .row = prop_row };
         }
@@ -2766,15 +2922,162 @@ const Work = struct {
         return items;
     }
 
-    fn dedupStyle(self: *Work, side: *Side, row: Row) !void {
+    fn dedupStyleAtom(self: *Work, side: *Side, row: Row) !void {
         try self.charge(64);
-        if (side.blocked_dedup.contains(row.id)) return;
+        if (try self.hasBlockedDescendant(side, row, null, 0)) return;
         const is_target = side == &self.target;
         if (!is_target and self.plan.mapping(row.id).kind != .remapped) return;
         const digest = self.canonical(side, row.id, 0) catch |err| switch (err) {
             error.InvalidAnchor => return,
             else => return err,
         };
+        if (is_target) {
+            const gop = try self.dedup_keys.getOrPut(self.plan.allocator, digest);
+            if (!gop.found_existing) gop.value_ptr.* = row.id;
+        } else if (self.dedup_keys.get(digest)) |target_id| {
+            try self.anchor(row, target_id, .unique);
+        }
+    }
+
+    fn dedupStyleWithTextures(self: *Work, side: *Side, row: Row) !void {
+        try self.charge(64);
+        if (side.blocked_dedup.contains(row.id)) return;
+        const is_target = side == &self.target;
+        if (!is_target and self.plan.mapping(row.id).kind != .remapped) return;
+        const raw = attr(side.source, row, "Textures") orelse return;
+        const ids = refList(self.a, raw) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer self.a.free(ids);
+        var hash: Hash = .init(.{});
+        hash.update(std.mem.asBytes(&row.type_id));
+        const count: u64 = ids.len;
+        hash.update(std.mem.asBytes(&count));
+        for (ids) |tid| {
+            if (side.blocked_dedup.contains(tid)) return;
+            const target_tid = if (is_target) tid else blk: {
+                const m = self.plan.mapping(tid);
+                if (m.kind != .unique) return;
+                break :blk m.target;
+            };
+            hash.update(&.{0xf7});
+            hash.update(std.mem.asBytes(&target_tid));
+        }
+        const digest = hash.finalResult();
+        if (is_target) {
+            const gop = try self.dedup_keys.getOrPut(self.plan.allocator, digest);
+            if (!gop.found_existing) gop.value_ptr.* = row.id;
+        } else if (self.dedup_keys.get(digest)) |target_id| {
+            try self.anchor(row, target_id, .unique);
+        }
+    }
+
+    fn dedupSurfaceStyle(self: *Work, side: *Side, row: Row, kinds: Types) !void {
+        try self.charge(64);
+        if (side.blocked_dedup.contains(row.id)) return;
+        const is_target = side == &self.target;
+        if (!is_target and self.plan.mapping(row.id).kind != .remapped) return;
+        const bytes = side.source.record(row);
+        const styles_col = side.source.schema().attrIndex(row.type_id, "Styles") orelse return;
+        var hash: Hash = .init(.{});
+        hash.update(std.mem.asBytes(&row.type_id));
+        var attrs = cold_host.parser_record_store.AttrIterator.init(bytes);
+        var col: u16 = 0;
+        while (attrs.next()) |raw| : (col += 1) {
+            if (col == styles_col) {
+                const ids = refList(self.a, raw) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return,
+                };
+                defer self.a.free(ids);
+                const hashes = try self.a.alloc(Digest, ids.len);
+                defer self.a.free(hashes);
+                for (ids, hashes) |elem_id, *slot| {
+                    const elem_row = side.source.byID(elem_id) orelse return;
+                    if (kinds.surface_style_textures != null and elem_row.type_id == kinds.surface_style_textures.?) {
+                        const target_eid = if (is_target) elem_id else blk: {
+                            const m = self.plan.mapping(elem_id);
+                            if (m.kind != .unique) return;
+                            break :blk m.target;
+                        };
+                        var eh: Hash = .init(.{});
+                        eh.update(&.{0xf7});
+                        eh.update(std.mem.asBytes(&target_eid));
+                        slot.* = eh.finalResult();
+                    } else {
+                        if (try self.hasBlockedDescendant(side, elem_row, null, 0)) return;
+                        slot.* = self.canonical(side, elem_id, 0) catch |err| switch (err) {
+                            error.InvalidAnchor => return,
+                            else => return err,
+                        };
+                    }
+                }
+                wasm_sort.sortUnstable(Digest, hashes, {}, struct {
+                    fn less(_: void, a: Digest, b: Digest) bool {
+                        return std.mem.order(u8, &a, &b) == .lt;
+                    }
+                }.less);
+                hash.update(std.mem.sliceAsBytes(hashes));
+            } else {
+                self.hashTokens(side, &hash, raw, 0) catch |err| switch (err) {
+                    error.InvalidAnchor => return,
+                    else => return err,
+                };
+            }
+            hash.update(&.{0xff});
+        }
+        const digest = hash.finalResult();
+        if (is_target) {
+            const gop = try self.dedup_keys.getOrPut(self.plan.allocator, digest);
+            if (!gop.found_existing) gop.value_ptr.* = row.id;
+        } else if (self.dedup_keys.get(digest)) |target_id| {
+            try self.anchor(row, target_id, .unique);
+        }
+    }
+
+    fn dedupStyleAssignment(self: *Work, side: *Side, row: Row, kinds: Types) !void {
+        try self.charge(64);
+        if (side.blocked_dedup.contains(row.id)) return;
+        const is_target = side == &self.target;
+        if (!is_target and self.plan.mapping(row.id).kind != .remapped) return;
+        const raw = attr(side.source, row, "Styles") orelse return;
+        const ids = refList(self.a, raw) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer self.a.free(ids);
+        const hashes = try self.a.alloc(Digest, ids.len);
+        defer self.a.free(hashes);
+        for (ids, hashes) |elem_id, *slot| {
+            const elem_row = side.source.byID(elem_id) orelse return;
+            if (kinds.surface_style != null and elem_row.type_id == kinds.surface_style.?) {
+                const target_sid = if (is_target) elem_id else blk: {
+                    const m = self.plan.mapping(elem_id);
+                    if (m.kind != .unique) return;
+                    break :blk m.target;
+                };
+                var eh: Hash = .init(.{});
+                eh.update(&.{0xf6});
+                eh.update(std.mem.asBytes(&target_sid));
+                slot.* = eh.finalResult();
+            } else {
+                if (try self.hasBlockedDescendant(side, elem_row, null, 0)) return;
+                slot.* = self.canonical(side, elem_id, 0) catch |err| switch (err) {
+                    error.InvalidAnchor => return,
+                    else => return err,
+                };
+            }
+        }
+        wasm_sort.sortUnstable(Digest, hashes, {}, struct {
+            fn less(_: void, a: Digest, b: Digest) bool {
+                return std.mem.order(u8, &a, &b) == .lt;
+            }
+        }.less);
+        var hash: Hash = .init(.{});
+        hash.update(std.mem.asBytes(&row.type_id));
+        hash.update(std.mem.sliceAsBytes(hashes));
+        const digest = hash.finalResult();
         if (is_target) {
             const gop = try self.dedup_keys.getOrPut(self.plan.allocator, digest);
             if (!gop.found_existing) gop.value_ptr.* = row.id;
@@ -2796,8 +3099,8 @@ const Work = struct {
             if (reps.items.len > 1) return null;
             if (reps.items.len == 1) {
                 const rep_row = reps.items[0];
-                if (side.blocked_dedup.contains(rep_row.id)) return null;
                 const mat_col = side.source.schema().attrIndex(rep_row.type_id, "RepresentedMaterial") orelse return null;
+                if (try self.hasBlockedDescendant(side, rep_row, mat_col, 0)) return null;
                 rep_digest = (try self.canonicalIgnoringAttr(side, rep_row, mat_col)) orelse return null;
                 rep = rep_row;
             }
@@ -3004,13 +3307,15 @@ const Work = struct {
         if (side.blocked_dedup.contains(row.id)) return;
         const is_target = side == &self.target;
         if (!is_target and self.plan.mapping(row.id).kind != .remapped) return;
+        const schema = side.source.schema();
+        const end_set_col = schema.attrIndex(row.type_id, "ForProfileEndSet");
         const bytes = side.source.record(row);
         var hash: Hash = .init(.{});
         hash.update(std.mem.asBytes(&row.type_id));
         var attrs = cold_host.parser_record_store.AttrIterator.init(bytes);
         var col: u16 = 0;
         while (attrs.next()) |raw| : (col += 1) {
-            if (col == 0) {
+            if (col == 0 or (end_set_col != null and col == end_set_col.? and !isOmittedAttr(raw))) {
                 const set_id = readRef(raw) catch return;
                 const target_set_id = if (is_target) set_id else blk: {
                     const m = self.plan.mapping(set_id);
@@ -3037,14 +3342,73 @@ const Work = struct {
     }
 };
 
+const SiUnitInfo = struct {
+    dims: [9]i32,
+    base_scale: f64 = 1.0,
+    offset: f64 = 0.0,
+    power: f64 = 1.0,
+};
+
+fn siUnitInfo(name: []const u8) ?SiUnitInfo {
+    const entries = [_]struct { []const u8, SiUnitInfo }{
+        .{ "METRE", .{ .dims = .{ 1, 0, 0, 0, 0, 0, 0, 0, 0 } } },
+        .{ "SQUARE_METRE", .{ .dims = .{ 2, 0, 0, 0, 0, 0, 0, 0, 0 }, .power = 2 } },
+        .{ "CUBIC_METRE", .{ .dims = .{ 3, 0, 0, 0, 0, 0, 0, 0, 0 }, .power = 3 } },
+        .{ "GRAM", .{ .dims = .{ 0, 1, 0, 0, 0, 0, 0, 0, 0 }, .base_scale = 0.001 } },
+        .{ "SECOND", .{ .dims = .{ 0, 0, 1, 0, 0, 0, 0, 0, 0 } } },
+        .{ "AMPERE", .{ .dims = .{ 0, 0, 0, 1, 0, 0, 0, 0, 0 } } },
+        .{ "KELVIN", .{ .dims = .{ 0, 0, 0, 0, 1, 0, 0, 0, 0 } } },
+        .{ "DEGREE_CELSIUS", .{ .dims = .{ 0, 0, 0, 0, 1, 0, 0, 0, 0 }, .offset = 273.15 } },
+        .{ "MOLE", .{ .dims = .{ 0, 0, 0, 0, 0, 1, 0, 0, 0 } } },
+        .{ "CANDELA", .{ .dims = .{ 0, 0, 0, 0, 0, 0, 1, 0, 0 } } },
+        .{ "RADIAN", .{ .dims = .{ 0, 0, 0, 0, 0, 0, 0, 1, 0 } } },
+        .{ "STERADIAN", .{ .dims = .{ 0, 0, 0, 0, 0, 0, 0, 0, 1 } } },
+        .{ "HERTZ", .{ .dims = .{ 0, 0, -1, 0, 0, 0, 0, 0, 0 } } },
+        .{ "NEWTON", .{ .dims = .{ 1, 1, -2, 0, 0, 0, 0, 0, 0 } } },
+        .{ "PASCAL", .{ .dims = .{ -1, 1, -2, 0, 0, 0, 0, 0, 0 } } },
+        .{ "JOULE", .{ .dims = .{ 2, 1, -2, 0, 0, 0, 0, 0, 0 } } },
+        .{ "WATT", .{ .dims = .{ 2, 1, -3, 0, 0, 0, 0, 0, 0 } } },
+        .{ "COULOMB", .{ .dims = .{ 0, 0, 1, 1, 0, 0, 0, 0, 0 } } },
+        .{ "VOLT", .{ .dims = .{ 2, 1, -3, -1, 0, 0, 0, 0, 0 } } },
+        .{ "FARAD", .{ .dims = .{ -2, -1, 4, 2, 0, 0, 0, 0, 0 } } },
+        .{ "OHM", .{ .dims = .{ 2, 1, -3, -2, 0, 0, 0, 0, 0 } } },
+        .{ "SIEMENS", .{ .dims = .{ -2, -1, 3, 2, 0, 0, 0, 0, 0 } } },
+        .{ "WEBER", .{ .dims = .{ 2, 1, -2, -1, 0, 0, 0, 0, 0 } } },
+        .{ "TESLA", .{ .dims = .{ 0, 1, -2, -1, 0, 0, 0, 0, 0 } } },
+        .{ "HENRY", .{ .dims = .{ 2, 1, -2, -2, 0, 0, 0, 0, 0 } } },
+        .{ "LUMEN", .{ .dims = .{ 0, 0, 0, 0, 0, 0, 1, 0, 1 } } },
+        .{ "LUX", .{ .dims = .{ -2, 0, 0, 0, 0, 0, 1, 0, 1 } } },
+        .{ "BECQUEREL", .{ .dims = .{ 0, 0, -1, 0, 0, 0, 0, 0, 0 } } },
+        .{ "GRAY", .{ .dims = .{ 2, 0, -2, 0, 0, 0, 0, 0, 0 } } },
+        .{ "SIEVERT", .{ .dims = .{ 2, 0, -2, 0, 0, 0, 0, 0, 0 } } },
+    };
+    for (entries) |entry| {
+        if (std.ascii.eqlIgnoreCase(name, entry[0])) return entry[1];
+    }
+    return null;
+}
+
 fn isOmittedAttr(raw: []const u8) bool {
-    const trimmed = std.mem.trim(u8, raw, " \r\n\t");
-    return trimmed.len == 0 or std.mem.eql(u8, trimmed, "$") or std.mem.eql(u8, trimmed, "*");
+    var tokens = Tokens.init(raw);
+    const first = tokens.next() catch return false;
+    return switch (first) {
+        .omitted, .asterisk, .eof => (tokens.next() catch return false) == .eof,
+        else => false,
+    };
 }
 
 fn isOmittedOrEmptyAttr(raw: []const u8) bool {
-    const trimmed = std.mem.trim(u8, raw, " \r\n\t");
-    return trimmed.len == 0 or std.mem.eql(u8, trimmed, "$") or std.mem.eql(u8, trimmed, "*") or std.mem.eql(u8, trimmed, "()");
+    var tokens = Tokens.init(raw);
+    const first = tokens.next() catch return false;
+    return switch (first) {
+        .omitted, .asterisk, .eof => (tokens.next() catch return false) == .eof,
+        .l_paren => blk: {
+            const second = tokens.next() catch return false;
+            if (second != .r_paren) break :blk false;
+            break :blk (tokens.next() catch return false) == .eof;
+        },
+        else => false,
+    };
 }
 
 fn numericValueOf(source: Source, row: Row, column: u16) ?f64 {
@@ -3162,12 +3526,100 @@ fn mint(seed: [16]u8, id: u64, attempt: u32) [22]u8 {
     return guid;
 }
 
-fn rewrite(plan: *const Plan, row: Row, bytes: []const u8, out: *std.Io.Writer) !void {
+fn rewriteDedupRefSet(plan: *const Plan, tokens: *Tokens, out: *std.Io.Writer) !bool {
+    var peek = tokens.*;
+    var stack_ids: [16]u64 = undefined;
+    var heap_ids: std.ArrayList(u64) = .empty;
+    defer heap_ids.deinit(plan.allocator);
+    var count: usize = 0;
+    var has_dup = false;
+
+    while (true) {
+        const item = try peek.next();
+        if (item == .r_paren and count == 0) return false;
+        if (item != .ref_) return false;
+        const id = try parseID(item.ref_);
+        const index = plan.donor_index.get(id) orelse return error.TransformIncomplete;
+        const mapped = plan.mappings.items[index].target;
+        const existing = if (heap_ids.items.len != 0) heap_ids.items else stack_ids[0..count];
+        var dup = false;
+        for (existing) |seen| {
+            if (seen == mapped) {
+                dup = true;
+                has_dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            if (heap_ids.items.len != 0) {
+                try heap_ids.append(plan.allocator, mapped);
+            } else if (count < stack_ids.len) {
+                stack_ids[count] = mapped;
+            } else {
+                try heap_ids.appendSlice(plan.allocator, &stack_ids);
+                try heap_ids.append(plan.allocator, mapped);
+            }
+            count += 1;
+        }
+        switch (try peek.next()) {
+            .comma => {},
+            .r_paren => break,
+            else => return false,
+        }
+    }
+    if (!has_dup) return false;
+    const unique_ids = if (heap_ids.items.len != 0) heap_ids.items else stack_ids[0..count];
+    try out.writeByte('(');
+    for (unique_ids, 0..) |uid, i| {
+        if (i != 0) try out.writeByte(',');
+        try out.print("#{d}", .{uid});
+    }
+    try out.writeByte(')');
+    tokens.* = peek;
+    return true;
+}
+
+fn rewrite(plan: *const Plan, schema: Schema, row: Row, bytes: []const u8, out: *std.Io.Writer) !void {
     var tokens = Tokens.init(bytes);
     var at: usize = 0;
     const guid = plan.new_guids.get(row.id);
     var pending_guid = guid != null;
+    var depth: usize = 0;
+    var attr_col: u16 = 0;
+    var saw_entity_keyword = false;
+    var track_sets = false;
     while (true) switch (try tokens.next()) {
+        .keyword => {
+            if (depth == 0) saw_entity_keyword = true;
+        },
+        .l_paren => {
+            if (depth == 0) {
+                track_sets = saw_entity_keyword and row.type_id < schema.entityCount();
+                attr_col = 0;
+                depth = 1;
+            } else {
+                if (depth == 1 and track_sets and schema.attributeAggregateAt(row.type_id, attr_col) == .set) {
+                    const list_start = tokens.position() - 1;
+                    var peek = tokens;
+                    var scratch_set: std.Io.Writer.Allocating = .init(plan.allocator);
+                    defer scratch_set.deinit();
+                    if (try rewriteDedupRefSet(plan, &peek, &scratch_set.writer)) {
+                        try out.writeAll(bytes[at..list_start]);
+                        try out.writeAll(scratch_set.written());
+                        tokens = peek;
+                        at = tokens.position();
+                        continue;
+                    }
+                }
+                depth += 1;
+            }
+        },
+        .r_paren => {
+            if (depth > 0) depth -= 1;
+        },
+        .comma => {
+            if (depth == 1 and track_sets) attr_col +|= 1;
+        },
         .ref_ => |digits| {
             const start = @intFromPtr(digits.ptr) - @intFromPtr(bytes.ptr);
             const id = try parseID(digits);
@@ -3249,7 +3701,7 @@ const Cursor = struct {
                     const original = self.donor.record(row);
                     self.scratch.writer.writeAll(original[0..try writer.statementEnd(original)]) catch return error.OutOfMemory;
                 } else {
-                    rewrite(self.plan, row, self.donor.record(row), &self.scratch.writer) catch |err|
+                    rewrite(self.plan, self.donor.schema(), row, self.donor.record(row), &self.scratch.writer) catch |err|
                         return if (err == error.WriteFailed) error.OutOfMemory else err;
                 }
                 return self.scratch.written();
