@@ -194,6 +194,35 @@ def test_nearly_parallel_parent_preserves_projected_direction(local, axis, ref, 
         independent(source, source.replace("(10.", "(20."), changed=1, **mm)
 
 
+@pytest.mark.parametrize(("station", "offset"), [("1000.", "0.035"), ("284832.65", "10.")])
+def test_rescaled_parent_cannot_cancel_lateral_move(station, offset):
+    # Both references project onto X. A small error in the parent's rotation
+    # can mimic or cancel a lateral offset far down the child's directrix.
+    source = extra(f"""#10=IFCDIRECTION((0.,1.,3.));
+#11=IFCDIRECTION((1.E-12,0.1,0.3));
+#12=IFCDIRECTION((41.E-12,4.1,12.3));
+#13=IFCAXIS2PLACEMENTLINEAR(#6,#10,#12);
+#14=IFCLINEARPLACEMENT($,#13,$);
+#15=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({station}),$,$,$,#4);
+#16=IFCAXIS2PLACEMENTLINEAR(#15,$,$);
+#17=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({station}),{offset},$,$,#4);
+#18=IFCAXIS2PLACEMENTLINEAR(#17,$,$);
+#20=IFCLINEARPLACEMENT(#8,#16,$);
+#21=IFCLINEARPLACEMENT(#14,#16,$);
+#22=IFCLINEARPLACEMENT(#8,#18,$);
+#23=IFCLINEARPLACEMENT(#14,#18,$);""",
+                   LAMP.replace("100.,0.,0.", "300000.,0.,0.").replace("(#6,$,$)", "(#6,#10,#11)")
+                   .replace("$,#8,$", "$,#20,$"))
+    mm = {"geometry_tolerance_metres": 0.001}
+    with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as base:
+        # Retarget only the product so the automatic comparison uses the census.
+        for placement, changed in [(21, 0), (22, 1), (23, 1)]:
+            independent(source, source.replace("$,#20,$", f"$,#{placement},$"), changed=changed, **mm)
+            model.commit([(9, 5, Ref(placement))])
+            with model.acquire_view() as edited:
+                revisions(base, edited, changed=changed, indexed=True, **mm)
+
+
 @pytest.mark.parametrize("exponent", [-308, 308])
 def test_nearly_parallel_ratios_at_extreme_scales(exponent):
     source = extra("""#10=IFCDIRECTION((1.,1.,1.));
