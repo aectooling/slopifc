@@ -36,6 +36,17 @@ Mesh export also skips `IfcAnnotation` bodies declared as points, point
 clouds, curves, geometric curve sets or 2D annotations. Surface annotations
 such as road markings and solid `IfcProxy` bodies remain in scope.
 
+Physical geometry prefers `Body`. If it finds no supported Body item, it
+can still use `Body-FallBack` or a representation with an unrecognized or
+missing identifier. Using one of these alternatives records
+`representation_fallback`. The fallback skips the other
+[IFC shape representation identifiers](https://ifc43-docs.standards.buildingsmart.org/IFC/RELEASE/IFC4x3/HTML/lexical/IfcShapeRepresentation.htm)
+case-insensitively, including `Axis`, `FootPrint`, `Reference` and `Clearance`.
+An element with only these representations counts as empty and produces
+no item diagnostics, even in strict mode. For example, a wall can supply
+only its axis while its parts supply the bodies. Unsupported Body items
+still count as unsupported. Analytical spaces still prefer `FootPrint`.
+
 ```zig
 var details: [64]geom.diagnostics.Record = undefined;
 var report = geom.diagnostics.Report{
