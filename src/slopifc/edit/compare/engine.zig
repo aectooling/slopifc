@@ -933,6 +933,10 @@ fn prepare(run: *Run) !void {
             s.placements = .{ .evidence = &s.evidence };
             s.placements_ready = true;
         }
+    }
+    // Without geometry the entry reports the root attribute verbatim. Grouping
+    // can still use bounded, exact descent to locate a nested list.
+    if (geometry or (c.contains(.attributes) and run.request.group == .same_change)) {
         const paired = result.counts.paired;
         const visit_limit = run.request.limits.effectiveToleranceVisits(paired);
         const payload_limit = run.request.limits.effectiveTolerancePayloadBytes(paired);
@@ -1284,6 +1288,28 @@ fn pairQuiet(run: *Run, pair: identity.Pair, l: pin.Row, r: pin.Row, is_product:
     return true;
 }
 
+const AttributePair = struct {
+    l: pin.Row,
+    r: pin.Row,
+    index: u16,
+    before: []const u8,
+    after: []const u8,
+
+    fn read(run: *Run, l: pin.Row, r: pin.Row, index: u16) AttributePair {
+        return .{
+            .l = l,
+            .r = r,
+            .index = index,
+            .before = run.sides[0].borrow.attribute(l, index) orelse "",
+            .after = run.sides[1].borrow.attribute(r, index) orelse "",
+        };
+    }
+
+    fn atStep(run: *Run, step: descent.Step) AttributePair {
+        return read(run, run.sides[0].borrow.byId(step.from).?, run.sides[1].borrow.byId(step.to).?, step.attribute);
+    }
+};
+
 fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.Method, fl: result_mod.Locator, tl: result_mod.Locator, product: ?u32, shared: ?u16, pe: *PairEvidence) !void {
     const result = run.result;
     const le = &run.sides[0].evidence;
@@ -1310,14 +1336,11 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
         // items) gets the same descent as representations: equal under
         // tolerance is equal, and an exhausted allowance is unresolved.
         // Property definitions stay exact, as the property category is.
-        const lraw = le.borrow.attribute(l, index) orelse "";
-        var source: result_mod.ValueSource = .{ .from = l.id, .to = r.id, .attribute = index };
-        var before = lraw;
-        var after = re.borrow.attribute(r, index) orelse "";
+        var witness = AttributePair.read(run, l, r, index);
         var path: []const descent.Step = &.{};
-        var leaf_rows: ?[2]pin.Row = null;
         const exact = run.sides[0].table.flagsOf(l.type_id).pset_definition;
-        if (!incomplete and !exact and run.descent_ready and run.length_ok and run.angle_ok and std.mem.indexOfScalar(u8, lraw, '#') != null) {
+        const geometry = run.categories.contains(.representation) or run.categories.contains(.placement);
+        if (!incomplete and !exact and geometry and run.length_ok and run.angle_ok and std.mem.indexOfScalar(u8, witness.before, '#') != null) {
             const outcome = try run.descent.attribute(l, r, index);
             switch (outcome.verdict) {
                 .equal, .within => continue,
@@ -1327,15 +1350,7 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
                     if (outcome.path.len > 1) {
                         path = outcome.path;
                         const attrs = descent.attributePath(path);
-                        if (attrs.len > 1) {
-                            const leaf = attrs[attrs.len - 1];
-                            const left = le.borrow.byId(leaf.from).?;
-                            const right = re.borrow.byId(leaf.to).?;
-                            leaf_rows = .{ left, right };
-                            source = .{ .from = leaf.from, .to = leaf.to, .attribute = leaf.attribute };
-                            before = le.borrow.attribute(left, leaf.attribute) orelse "";
-                            after = re.borrow.attribute(right, leaf.attribute) orelse "";
-                        }
+                        if (attrs.len > 1) witness = AttributePair.atStep(run, attrs[attrs.len - 1]);
                     }
                 },
                 .unresolved => {
@@ -1366,20 +1381,18 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
         if (run.request.group == .same_change) {
             if (incomplete) {
                 group_ov = .{ .canonical = .{
-                    .before_digest = groups_mod.trimmedTextDigest(before),
-                    .after_digest = groups_mod.trimmedTextDigest(after),
-                } };
-            } else if (try groups_mod.computeListDelta(result.arena(), run.a, le, re, before, after, result.preview_bytes, run.request.control)) |delta| {
-                group_ov = .{ .list_delta = delta };
-            } else if (leaf_rows) |rows| {
-                // An empty delta can still be a reorder. Key the full ordered
-                // leaf values without depending on file-local reference IDs.
-                group_ov = .{ .canonical = .{
-                    .before_digest = (try le.attributeDigest(rows[0], source.attribute)).bytes,
-                    .after_digest = (try re.attributeDigest(rows[1], source.attribute)).bytes,
+                    .before_digest = groups_mod.trimmedTextDigest(witness.before),
+                    .after_digest = groups_mod.trimmedTextDigest(witness.after),
                 } };
             } else {
-                group_ov = .{ .canonical = .{ .before_digest = pair[0].bytes, .after_digest = pair[1].bytes } };
+                var list_path = orderedListPath(path);
+                if (!geometry and !exact and !run.descent.stats.exhausted) {
+                    if (lazy.scan(witness.before)) |v| if (v.kind == .ref) {
+                        const outcome = try run.descent.attribute(l, r, index);
+                        if (outcome.verdict == .changed) list_path = orderedListPath(outcome.path);
+                    };
+                }
+                group_ov = try attributeGroup(run, pair, path, list_path, witness);
             }
         }
         const entry: result_mod.Entry = .{
@@ -1391,13 +1404,13 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
             .to = tl,
             .attribute = .{ .index = index, .name = name },
             .path = path,
-            .before = try result.value(before, "", run.request.control),
-            .after = try result.value(after, "", run.request.control),
+            .before = try result.value(witness.before, "", run.request.control),
+            .after = try result.value(witness.after, "", run.request.control),
             .reason = if (incomplete) reason else null,
             .detail = if (incomplete) incompleteDetail(mergedFlags(pair)) else "",
             .subkey = index,
             .products = if (product) |p| try result.arena().dupe(u32, &.{p}) else &.{},
-            .source = source,
+            .source = .{ .from = witness.l.id, .to = witness.r.id, .attribute = witness.index },
         };
         const e = try result.add(entry);
         if (group_ov) |ov| if (e) |entry_idx| try run.group_overrides.put(run.a, entry_idx, ov);
@@ -1405,6 +1418,45 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
             try unresolvedIn(run, product, reason, .attributes, also, e, if (reason == .over_budget) "depth_limit" else "");
         } else if (product) |p| try result.attribute(p, .attributes, index, e);
     }
+}
+
+/// An ordered list can report its length, a mismatched member, or a scalar
+/// deep inside that member. Stop before any position-dependent suffix.
+fn orderedListPath(path: []const descent.Step) ?[]const descent.Step {
+    for (path, 0..) |step, i| {
+        if (step.ordered_list) return path[0 .. i + 1];
+    }
+    return null;
+}
+
+fn attributeGroup(run: *Run, pair: [2]ev.Digest, path: []const descent.Step, list_path: ?[]const descent.Step, witness: AttributePair) !groups_mod.Override {
+    const le = &run.sides[0].evidence;
+    const re = &run.sides[1].evidence;
+    const result = run.result;
+    const control = run.request.control;
+    const attrs = descent.attributePath(path);
+    const scope = list_path orelse attrs;
+    // A scalar witness remains the entry's source, even when its group
+    // describes an insertion, removal or replacement of entire members.
+    const replace = scope.len != attrs.len;
+    const values = if (replace) AttributePair.atStep(run, scope[scope.len - 1]) else witness;
+    if (try groups_mod.computeListDelta(result.arena(), run.a, le, re, values.before, values.after, result.preview_bytes, control)) |delta| {
+        return .{ .list_delta = .{ .delta = delta, .path = if (scope.len > 1) scope else &.{} } };
+    }
+    // Pure reorders have no multiset delta. Key and display both ordered
+    // lists, including members beyond the first mismatching position.
+    const digests = if (scope.len > 1) [2]ev.Digest{
+        try le.attributeDigest(values.l, values.index),
+        try re.attributeDigest(values.r, values.index),
+    } else pair;
+    return .{ .canonical = .{
+        .path = if (list_path != null and scope.len == 1) &.{} else list_path orelse path,
+        .before_digest = digests[0].bytes,
+        .after_digest = digests[1].bytes,
+        .replace_values = replace,
+        .before_value = if (replace) try result.value(values.before, "", control) else null,
+        .after_value = if (replace) try result.value(values.after, "", control) else null,
+    } };
 }
 
 fn setCoverageReason(result: *Result, category: types.Category, reason: []const u8) void {
@@ -1842,7 +1894,7 @@ fn relationships(run: *Run, lslot: u32, rslot: u32, key: []const u8, method: typ
                             rnames,
                             run.request.control,
                         )) |delta| {
-                            rel_ov = .{ .list_delta = delta };
+                            rel_ov = .{ .list_delta = .{ .delta = delta } };
                         } else {
                             rel_ov = .{ .canonical = .{
                                 .before_digest = groups_mod.textDigest(before_keys),
@@ -2097,7 +2149,7 @@ fn propertyGroupOverride(run: *Run, left_opt: ?routing.Field, right_opt: ?routin
                     if (try groups_mod.computeListDelta(result.arena(), run.a, &ls.evidence, &rs.evidence, lraw, rraw, result.preview_bytes, control)) |raw_delta| {
                         var delta = raw_delta;
                         delta.context_digest = ctx_sha.finalResult();
-                        return .{ .list_delta = delta };
+                        return .{ .list_delta = .{ .delta = delta } };
                     }
                 }
             }

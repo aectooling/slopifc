@@ -68,8 +68,12 @@ pub const Subject = struct {
 
 pub const Override = union(enum) {
     shape: ShapePair,
-    list_delta: ListDelta,
+    list_delta: struct {
+        delta: ListDelta,
+        path: []const descent.Step = &.{},
+    },
     canonical: struct {
+        path: []const descent.Step = &.{},
         before_digest: ?[32]u8 = null,
         after_digest: ?[32]u8 = null,
         before_value: ?result_mod.Value = null,
@@ -910,15 +914,10 @@ pub fn buildGroups(
                 key_after_digest = sh.after;
             },
             .list_delta => |ld| {
-                delta = ld;
-                before = try deltaSideValue(a, ld.removed, res.preview_bytes, control);
-                after = try deltaSideValue(a, ld.added, res.preview_bytes, control);
-                if (e.section == .entity) {
-                    // The delta describes the whole list, independent of the
-                    // first mismatching member. Keep its nested attribute path.
-                    const path = descent.attributePath(e.path);
-                    if (path.len > 1) path_steps = try stripPathIds(a, path);
-                }
+                delta = ld.delta;
+                before = try deltaSideValue(a, ld.delta.removed, res.preview_bytes, control);
+                after = try deltaSideValue(a, ld.delta.added, res.preview_bytes, control);
+                path_steps = try stripPathIds(a, ld.path);
             },
             .canonical => |can| {
                 has_canonical_key = true;
@@ -928,9 +927,7 @@ pub fn buildGroups(
                     before = can.before_value;
                     after = can.after_value;
                 }
-                if (e.section == .entity and e.path.len != 0) {
-                    path_steps = try stripPathIds(a, e.path);
-                }
+                path_steps = try stripPathIds(a, can.path);
             },
             .provenance => unreachable,
         } else if (e.section == .entity and e.path.len != 0) {

@@ -252,6 +252,121 @@ def test_nested_material_layer_list_groups(tmp_path: Path, cap: int, change: str
                     assert item["item"].startswith("IFCMATERIALLAYER sha256:")
 
 
+@pytest.mark.parametrize("cap", [1, 4096])
+@pytest.mark.parametrize("categories", [None, ["attributes"]])
+def test_ordered_layer_groups_ignore_first_mismatch(tmp_path: Path, cap: int, categories) -> None:
+    """The same edit can have a list, reference, or scalar as its entry witness."""
+    with slopifc.create("IFC4") as model:
+        model.bootstrap("P")
+        edits = []
+        expected = {}
+        with model.transaction() as tx:
+            def new(kind, *args):
+                return Ref(tx.create_typed(kind, args))
+
+            def case(key, before, after, thickness=0.1):
+                wall = new("IfcWall", slopifc.generate_global_id(), None, "Wall", None, None, None, None, None, None)
+                layers = {}
+                for name in dict.fromkeys(before + after):
+                    material = new("IfcMaterial", name, None, None)
+                    layers[name] = new("IfcMaterialLayer", material, thickness if name == "X" else 0.2,
+                                       None, None, None, None, None)
+                layer_set = new("IfcMaterialLayerSet", [layers[n] for n in before], None, None)
+                edits.append((layer_set.express_id, 0, [layers[n] for n in after]))
+                rel = new("IfcRelAssociatesMaterial", slopifc.generate_global_id(), None, None, None, [wall], layer_set)
+                expected.setdefault(key, set()).add(str(rel.express_id))
+
+            for keep, pos in [("A", 0), ("B", 0), ("AB", 1), ("A", 1)]:
+                with_x = keep[:pos] + "X" + keep[pos:]
+                case("remove", with_x, keep)
+                case("add", keep, with_x)
+                case("replace", with_x, with_x.replace("X", "Y"))
+            # Same name witness, different complete layer identities.
+            case("remove_thick", "XA", "A", 0.5)
+            case("add_thick", "A", "XA", 0.5)
+            case("replace_thick", "XA", "YA", 0.5)
+            # Each reorder first compares A with X. Both the full member
+            # context and the order beyond that witness must discriminate.
+            case("swap", "AXB", "XAB")
+            case("swap", "AXB", "XAB")
+            case("rotate", "AXB", "XBA")
+            case("swap_thick", "AXB", "XAB", 0.5)
+        model.save(tmp_path / "positions.ifc")
+        with model.transaction() as tx:
+            tx.stage_attributes(edits)
+
+        options = dict(categories=categories, limits={"preview_bytes": cap})
+        with (
+            model.compare("saved", "current", **options) as plain,
+            model.compare("saved", "current", group="same_change", **options) as report,
+            model.compare("saved", "current", group="same_change", fast_path_off=True, **options) as full,
+        ):
+            assert report.summary["status"] == "complete"
+            assert report.groups == full.groups
+            entries = report.page(section="entity")["rows"]
+            assert len(entries) == len(edits)
+            assert entries == plain.page(section="entity")["rows"]
+            assert {e["before"]["kind"] for e in entries} == ({"string", "list"} if categories is None else {"ref"})
+            for entry in entries:
+                src = entry["source"]
+                for side, key in [("from", "before"), ("to", "after")]:
+                    raw = report.value(side, int(src[side]), src["attribute"])
+                    assert raw[:cap].decode() == entry[key]["step"]
+                    assert report.value(side, int(src[side]), src["attribute"], offset=1) == raw[1:]
+
+            groups = [g for g in report.groups if g["category"] == "entity"]
+            by_ids = {frozenset(g["products"]): g for g in groups}
+            assert len(groups) == len(by_ids) == len(expected)
+
+            def group(key):
+                g = by_ids[frozenset(expected[key])]
+                assert g["count"] == len(expected[key])
+                return g
+
+            for suffix in ("", "_thick"):
+                removed = group("remove" + suffix)["delta"]
+                added = group("add" + suffix)["delta"]
+                replaced = group("replace" + suffix)["delta"]
+                assert removed["added"] == added["removed"] == []
+                assert removed["removed"] == added["added"] == replaced["removed"]
+                item, = removed["removed"]
+                assert item["count"] == 1 and item["item"].startswith("IFCMATERIALLAYER sha256:")
+                assert len(replaced["added"]) == 1 and replaced["added"] != replaced["removed"]
+            assert group("remove")["delta"] != group("remove_thick")["delta"]
+            assert group("replace")["delta"]["added"] == group("replace_thick")["delta"]["added"]
+            for key in ("swap", "rotate", "swap_thick"):
+                g = group(key)
+                assert "delta" not in g
+                assert g["before"]["kind"] == g["after"]["kind"] == "list"
+
+
+def test_layer_grouping_respects_descent_limits_and_tolerance(tmp_path: Path) -> None:
+    with slopifc.create("IFC4") as model:
+        model.bootstrap("P")
+        with model.transaction() as tx:
+            def new(kind, *args):
+                return Ref(tx.create_typed(kind, args))
+
+            wall = new("IfcWall", slopifc.generate_global_id(), None, "Wall", None, None, None, None, None, None)
+            material = new("IfcMaterial", "X", None, None)
+            layer = new("IfcMaterialLayer", material, 0.1, None, None, None, None, None)
+            layers = new("IfcMaterialLayerSet", [layer], None, None)
+            new("IfcRelAssociatesMaterial", slopifc.generate_global_id(), None, None, None, [wall], layers)
+        model.save(tmp_path / "tolerance.ifc")
+        with model.transaction() as tx:
+            tx.stage_attributes([(layer.express_id, 1, 0.100001)])
+
+        with model.compare("saved", "current", group="same_change", geometry_tolerance_metres=1e-4) as report:
+            assert report.summary["status"] == "complete"
+            assert not any(g["category"] == "entity" for g in report.groups)
+        with model.compare("saved", "current", group="same_change", geometry_tolerance_metres=0) as report:
+            group, = [g for g in report.groups if g["category"] == "entity"]
+            assert group["delta"]["removed"] != group["delta"]["added"]
+        with model.compare("saved", "current", group="same_change", limits={"tolerance_visits": 1}) as report:
+            assert report.summary["coverage"]["attributes"]["reason"] == "tolerance_visits"
+            assert not any(g["category"] == "entity" for g in report.groups)
+
+
 def test_properties_and_large_scale_in_core_grouping(tmp_path: Path) -> None:
     """Hundreds of repeated property and attribute changes collapse into a few groups in core memory."""
     n_products = 1000

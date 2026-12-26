@@ -35,6 +35,9 @@ pub const Same = struct { equal: bool, flags: ev.Flags };
 
 pub const Step = struct {
     attribute: u16,
+    /// Only LIST/ARRAY attributes own ordered member steps. Typed wrappers
+    /// use the same member notation but retain their scalar witness.
+    ordered_list: bool = false,
     member: u32 = none,
     type_name: []const u8,
     from: u64,
@@ -43,7 +46,7 @@ pub const Step = struct {
 pub const none: u32 = std.math.maxInt(u32);
 
 /// A typed value or aggregate can end in member steps. The enclosing
-/// attribute owns the full STEP value used for previews and grouping.
+/// attribute owns the full STEP value used for previews and value chunks.
 pub fn attributePath(path: []const Step) []const Step {
     var end = path.len;
     while (end > 0 and path[end - 1].member != none) end -= 1;
@@ -397,8 +400,15 @@ pub const Descent = struct {
         const lv = lazy.scan(lraw) orelse return if (std.mem.eql(u8, lraw, rraw)) .{} else self.changed(lraw, rraw);
         const rv = lazy.scan(rraw) orelse return self.changed(lraw, rraw);
         const info = self.left.table.of(l.type_id);
-        const outcome = try self.value(lv, rv, bit(info.length, index), bit(info.unordered, index));
-        return self.prefix(.{ .attribute = index, .type_name = self.left.table.typeName(l.type_id), .from = l.id, .to = r.id }, outcome);
+        const unordered = bit(info.unordered, index);
+        const outcome = try self.value(lv, rv, bit(info.length, index), unordered);
+        return self.prefix(.{
+            .attribute = index,
+            .ordered_list = lv.kind == .list and !unordered,
+            .type_name = self.left.table.typeName(l.type_id),
+            .from = l.id,
+            .to = r.id,
+        }, outcome);
     }
 
     fn value(self: *Descent, lv: lazy.Value, rv: lazy.Value, length: bool, unordered: bool) anyerror!Outcome {
