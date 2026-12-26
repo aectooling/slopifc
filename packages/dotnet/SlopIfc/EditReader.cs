@@ -1,5 +1,6 @@
 using System.Buffers.Text;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -373,6 +374,9 @@ internal sealed partial class EditReader(EditModelHandle handle, bool immutable)
         return Encoding.UTF8.GetString(owned.Bytes());
     }
 
+    [LibraryImport(Native.Library, EntryPoint = "slopifc_native_edit_read_value")]
+    private static unsafe partial uint ReadValueNative(EditModelHandle model, ulong id, uint* path, ulong count, out nint result, out nint error);
+
     unsafe IfcValue IEntityBackend.Value(ulong id, ReadOnlySpan<ulong> path)
     {
         if (path.IsEmpty) throw new ArgumentException("An attribute index is required.", nameof(path));
@@ -388,5 +392,185 @@ internal sealed partial class EditReader(EditModelHandle handle, bool immutable)
             EditNative.Check(status, error);
             return value.Copy();
         }
+    }
+
+    unsafe IReadOnlyList<IfcValue> IEntityBackend.ReadList(ulong id, string name, ReadOnlySpan<ulong> basePath)
+    {
+        if (basePath.IsEmpty) throw new ArgumentException("An attribute index is required.", nameof(basePath));
+        Span<uint> indices = basePath.Length <= 16 ? stackalloc uint[basePath.Length] : new uint[basePath.Length];
+        for (var i = 0; i < basePath.Length; i++)
+            indices[i] = basePath[i] <= uint.MaxValue ? (uint)basePath[i] : throw new IfcEditException(IfcEditErrorCode.AttributeIndex, $"Value path index {basePath[i]} is out of range.");
+        // Single locked native read against one committed revision, decoded in one O(N) pass.
+        using var lease = Lease();
+        fixed (uint* p = indices)
+        {
+            var status = ReadValueNative(handle, id, p, (ulong)indices.Length, out var result, out var error);
+            using var owned = new EditResult(result);
+            EditNative.Check(status, error);
+            return DecodeListValueJson(owned.Bytes(), id, name, basePath);
+        }
+    }
+
+    private IReadOnlyList<IfcValue> DecodeListValueJson(ReadOnlySpan<byte> bytes, ulong id, string name, ReadOnlySpan<ulong> basePath)
+    {
+        var json = new Utf8JsonReader(bytes, new JsonReaderOptions { MaxDepth = 256 });
+        if (!json.Read() || json.TokenType != JsonTokenType.StartObject)
+            throw new IfcException("Invalid native value JSON.");
+        IfcValueKind? kind = null;
+        List<IfcValue>? items = null;
+        while (json.Read() && json.TokenType == JsonTokenType.PropertyName)
+        {
+            if (json.ValueTextEquals("kind"u8))
+            {
+                if (!json.Read() || json.TokenType != JsonTokenType.String)
+                    throw new IfcException("Invalid native value kind.");
+                kind = ParseValueKind(ref json);
+                if (kind == IfcValueKind.Omitted) return Array.Empty<IfcValue>();
+                if (kind != IfcValueKind.List)
+                {
+                    var typeName = Row(id, false)?.TypeName ?? "entity";
+                    throw IfcEntityRef.NonListException(name, basePath, typeName, id, kind.Value);
+                }
+            }
+            else if (json.ValueTextEquals("values"u8))
+            {
+                if (!json.Read() || json.TokenType != JsonTokenType.StartArray)
+                    throw new IfcException("Invalid native list values.");
+                items = new List<IfcValue>(Math.Min(1024, bytes.Length / 64));
+                while (json.Read() && json.TokenType != JsonTokenType.EndArray)
+                    items.Add(ReadJsonElement(ref json));
+            }
+            else
+            {
+                if (!json.Read()) throw new IfcException("Incomplete native value JSON.");
+                json.Skip();
+            }
+        }
+        if (kind != IfcValueKind.List || items is null)
+            throw new IfcException("Incomplete native list JSON.");
+        return items.Count == 0 ? Array.Empty<IfcValue>() : items.AsReadOnly();
+    }
+
+    private static IfcValue ReadJsonElement(ref Utf8JsonReader json)
+    {
+        if (json.TokenType != JsonTokenType.StartObject)
+            throw new IfcException("Invalid native list element JSON.");
+        IfcValueKind? kind = null;
+        ulong childCount = 0;
+        long integer = 0;
+        double real = 0;
+        string text = "";
+        ulong refId = 0;
+        byte[]? hexBytes = null;
+        ulong bitLength = 0;
+
+        while (json.Read() && json.TokenType == JsonTokenType.PropertyName)
+        {
+            if (json.ValueTextEquals("kind"u8))
+            {
+                if (!json.Read() || json.TokenType != JsonTokenType.String)
+                    throw new IfcException("Invalid native element kind.");
+                kind = ParseValueKind(ref json);
+            }
+            else if (json.ValueTextEquals("value"u8))
+            {
+                if (!json.Read()) throw new IfcException("Missing native element value.");
+                switch (kind)
+                {
+                    case IfcValueKind.Integer:
+                        if (json.TokenType != JsonTokenType.String ||
+                            !Utf8Parser.TryParse(json.ValueSpan, out integer, out var intConsumed) ||
+                            intConsumed != json.ValueSpan.Length)
+                            throw new IfcException("Invalid native integer value.");
+                        break;
+                    case IfcValueKind.Real:
+                        real = ParseJsonDouble(ref json);
+                        break;
+                    case IfcValueKind.String:
+                        text = json.GetString() ?? "";
+                        break;
+                    case IfcValueKind.Enumeration:
+                        text = (json.GetString() ?? "").Trim('.');
+                        break;
+                    case IfcValueKind.Reference:
+                        if (json.TokenType != JsonTokenType.String ||
+                            !Utf8Parser.TryParse(json.ValueSpan, out refId, out var refConsumed) ||
+                            refConsumed != json.ValueSpan.Length)
+                            throw new IfcException("Invalid native reference value.");
+                        break;
+                    default:
+                        json.Skip();
+                        break;
+                }
+            }
+            else if (json.ValueTextEquals("name"u8))
+            {
+                if (!json.Read() || json.TokenType != JsonTokenType.String)
+                    throw new IfcException("Invalid native typed wrapper name.");
+                text = json.GetString() ?? "";
+            }
+            else if (json.ValueTextEquals("bytes_hex"u8))
+            {
+                if (!json.Read() || json.TokenType != JsonTokenType.String)
+                    throw new IfcException("Invalid native hex payload.");
+                hexBytes = Convert.FromHexString(json.GetString() ?? "");
+            }
+            else if (json.ValueTextEquals("bit_length"u8))
+            {
+                if (!json.Read() || json.TokenType != JsonTokenType.String ||
+                    !Utf8Parser.TryParse(json.ValueSpan, out bitLength, out var bitConsumed) ||
+                    bitConsumed != json.ValueSpan.Length)
+                    throw new IfcException("Invalid native binary bit length.");
+            }
+            else if (json.ValueTextEquals("values"u8))
+            {
+                if (!json.Read() || json.TokenType != JsonTokenType.StartArray)
+                    throw new IfcException("Invalid native nested values.");
+                while (json.Read() && json.TokenType != JsonTokenType.EndArray)
+                {
+                    childCount++;
+                    json.Skip();
+                }
+            }
+            else
+            {
+                if (!json.Read()) throw new IfcException("Incomplete native element JSON.");
+                json.Skip();
+            }
+        }
+        if (json.TokenType != JsonTokenType.EndObject || kind is null)
+            throw new IfcException("Incomplete native element JSON.");
+        if (kind.Value == IfcValueKind.String && hexBytes is not null)
+            return IfcValue.FromNative(IfcValueKind.String, 0, 0, 0, hexBytes, 0, [], 0);
+        if (kind.Value == IfcValueKind.Binary)
+            return new IfcValue(IfcValueKind.Binary, 0, 0, 0, "", 0, hexBytes ?? [], bitLength);
+        return new IfcValue(kind.Value, childCount, integer, real, text, refId, [], 0);
+    }
+
+    private static IfcValueKind ParseValueKind(ref Utf8JsonReader json)
+    {
+        if (json.ValueTextEquals("list"u8)) return IfcValueKind.List;
+        if (json.ValueTextEquals("omitted"u8)) return IfcValueKind.Omitted;
+        if (json.ValueTextEquals("derived"u8)) return IfcValueKind.Derived;
+        if (json.ValueTextEquals("integer"u8)) return IfcValueKind.Integer;
+        if (json.ValueTextEquals("real"u8)) return IfcValueKind.Real;
+        if (json.ValueTextEquals("string"u8)) return IfcValueKind.String;
+        if (json.ValueTextEquals("enumeration"u8)) return IfcValueKind.Enumeration;
+        if (json.ValueTextEquals("reference"u8)) return IfcValueKind.Reference;
+        if (json.ValueTextEquals("typed"u8)) return IfcValueKind.TypedWrapper;
+        if (json.ValueTextEquals("binary"u8)) return IfcValueKind.Binary;
+        throw new IfcException($"Unknown native value kind '{json.GetString()}'.");
+    }
+
+    private static double ParseJsonDouble(ref Utf8JsonReader json)
+    {
+        if (json.TokenType == JsonTokenType.Number) return json.GetDouble();
+        if (json.TokenType == JsonTokenType.String)
+        {
+            if (json.ValueTextEquals("NaN"u8)) return double.NaN;
+            if (json.ValueTextEquals("Infinity"u8)) return double.PositiveInfinity;
+            if (json.ValueTextEquals("-Infinity"u8)) return double.NegativeInfinity;
+        }
+        throw new IfcException("Invalid native real value.");
     }
 }

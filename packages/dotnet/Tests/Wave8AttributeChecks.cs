@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using SlopIfc;
 
@@ -10,8 +11,11 @@ internal static class Wave8AttributeChecks
         CheckIssue266UnitsReproAndReaders(check);
         CheckNestedListsAndEdgeCases(check);
         CheckMutationsAndDisposalLifetime(check);
+        CheckConcurrentEditAtomicity(check);
+        CheckConcurrentEagerDisposalInFlight(check);
+        CheckLargeListLinearScaling(check);
         CheckUnknownSchemaAndExtensionTypes(check);
-        CheckBinaryAndOverloadCompatibility(check);
+        CheckBinaryAndSourceOverloadCompatibility(check);
     }
 
     private static void Throws<T>(Action action, Action<bool, string> check, string message, Func<T, bool>? predicate = null)
@@ -93,38 +97,36 @@ internal static class Wave8AttributeChecks
             $"#266 ({label}): GetAttributes returns indexable, multi-pass list");
     }
 
-    // Nested list paths, empty lists (), omitted $, scalars, derived *, typed wrappers, binary, and out-of-range indices.
+    // Nested list paths, empty lists (), omitted $, scalars, derived *, typed wrappers, binary,
+    // invalid UTF-8 strings inside lists, and out-of-range indices.
     private static void CheckNestedListsAndEdgeCases(Action<bool, string> check)
     {
-        const string step = """
-            ISO-10303-21;
-            HEADER;
-            FILE_DESCRIPTION((''),'2;1');
-            FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');
-            FILE_SCHEMA(('IFC4'));
-            ENDSEC;
-            DATA;
-            #1=IFCPROJECT('0000000000000000000001',$,'Proj',$,$,$,$,$,#2);
-            #2=IFCUNITASSIGNMENT((#3));
-            #3=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
-            #4=IFCCARTESIANPOINTLIST3D(((0.,1.,2.),(3.,4.,5.),(6.,7.,8.)));
-            #5=IFCTRIANGULATEDFACESET(#4,$,.T.,((1,2,3)),$);
-            #6=IFCWALL('0000000000000000000006',$,'MainWall',$,$,#12,$,$,$);
-            #7=IFCWALLTYPE('0000000000000000000007',$,'TypeA',$,$,$,$,$,$,.STANDARD.);
-            #8=IFCPROPERTYSINGLEVALUE('Status',$,IFCLABEL('Checked'),$);
-            #9=IFCDIRECTION(());
-            #10=IFCBUILDINGSTOREY('0000000000000000000010',$,'L1',$,$,$,$,$,.ELEMENT.,3.5);
-            #11=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#13,$);
-            #12=IFCLOCALPLACEMENT($,#13);
-            #13=IFCAXIS2PLACEMENT3D(#14,$,$);
-            #14=IFCCARTESIANPOINT((10.,20.,30.));
-            #15=IFCPIXTEX_DUMMY_SKIP_NO;
-            ENDSEC;
-            END-ISO-10303-21;
-            """;
-        // Replace dummy line with a valid IFC4 entity that holds a binary list (IfcPixelTexture).
-        var bytes = Encoding.UTF8.GetBytes(step.Replace("#15=IFCPIXTEX_DUMMY_SKIP_NO;",
-            "#15=IFCPIXELTEXTURE(.T.,.T.,$,$,$,1,1,1,(\"0FF\"));"));
+        const string head =
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n" +
+            "FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');\n" +
+            "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n";
+        const string body =
+            "#1=IFCPROJECT('0000000000000000000001',$,'Proj',$,$,$,$,$,#2);\n" +
+            "#2=IFCUNITASSIGNMENT((#3));\n" +
+            "#3=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n" +
+            "#4=IFCCARTESIANPOINTLIST3D(((0.,1.,2.),(3.,4.,5.),(6.,7.,8.)));\n" +
+            "#5=IFCTRIANGULATEDFACESET(#4,$,.T.,((1,2,3)),$);\n" +
+            "#6=IFCWALL('0000000000000000000006',$,'MainWall',$,$,#12,$,$,$);\n" +
+            "#7=IFCWALLTYPE('0000000000000000000007',$,'TypeA',$,$,$,$,$,$,.STANDARD.);\n" +
+            "#8=IFCPROPERTYSINGLEVALUE('Status',$,IFCLABEL('Checked'),$);\n" +
+            "#9=IFCDIRECTION(());\n" +
+            "#10=IFCBUILDINGSTOREY('0000000000000000000010',$,'L1',$,$,$,$,$,.ELEMENT.,3.5);\n" +
+            "#11=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#13,$);\n" +
+            "#12=IFCLOCALPLACEMENT($,#13);\n" +
+            "#13=IFCAXIS2PLACEMENT3D(#14,$,$);\n" +
+            "#14=IFCCARTESIANPOINT((10.,20.,30.));\n" +
+            "#15=IFCPIXELTEXTURE(.T.,.T.,$,$,$,1,1,1,(\"0FF\"));\n" +
+            "#16=IFCTELECOMADDRESS(.OFFICE.,$,$,('Südwand','Nordwand','S\\X2\\00FC\\X0\\dwand'),$,$,$,$,$);\n" +
+            "#17=IFCPROPERTYLISTVALUE('Mixed',$,(IFCLABEL('a'),IFCINTEGER(42),IFCBOOLEAN(.T.)),$);\n" +
+            "#18=IFCINDEXEDPOLYGONALFACE((-9223372036854775808,9223372036854775807));\n" +
+            "ENDSEC;\nEND-ISO-10303-21;\n";
+        var bytes = Encoding.Latin1.GetBytes(head + body);
+        byte[] expectedSued = [0x53, 0xFC, 0x64, 0x77, 0x61, 0x6E, 0x64];
 
         void VerifyAll(IIfcReader reader, string label)
         {
@@ -140,6 +142,9 @@ internal static class Wave8AttributeChecks
             var ctx = reader.Find(11)!.Value;
             var pt = reader.Find(14)!.Value;
             var pixelTex = reader.Find(15)!.Value;
+            var telecom = reader.Find(16)!.Value;
+            var listProp = reader.Find(17)!.Value;
+            var polyFace = reader.Find(18)!.Value;
 
             // Nested list reads: IfcCartesianPointList3D.CoordList
             var coordListDesc = pointList.GetAttribute("CoordList");
@@ -170,10 +175,33 @@ internal static class Wave8AttributeChecks
                 faceSet.GetAttributes("CoordIndex", 0).Select(v => v.Integer).SequenceEqual([1L, 2L, 3L]),
                 $"#266 ({label}): nested CoordIndex reads");
 
-            // Simple numeric list on IfcCartesianPoint.Coordinates
+            // Simple numeric list on IfcCartesianPoint.Coordinates & 64-bit integer bounds
             check(pt.GetAttributes("Coordinates").Select(v => v.Real).SequenceEqual([10.0, 20.0, 30.0]) &&
                 pt.GetAttribute("Coordinates", 1).Real == 20.0,
                 $"#266 ({label}): CartesianPoint Coordinates");
+            check(polyFace.GetAttributes("CoordIndex").Select(v => v.Integer).SequenceEqual([long.MinValue, long.MaxValue]),
+                $"#266 ({label}): 64-bit integer bounds in GetAttributes");
+
+            // Invalid UTF-8 & escaped UTF-8 strings inside lists preserve RawTextBytes and HasInvalidUtf8 identically
+            var phones = telecom.GetAttributes("TelephoneNumbers");
+            check(phones.Count == 3 &&
+                phones[0].HasInvalidUtf8 && phones[0].Text == "S\uFFFDdwand" &&
+                phones[0].RawTextBytes.Span.SequenceEqual(expectedSued) &&
+                !phones[0].TryGetUtf8Bytes(out var raw0) && raw0.Span.SequenceEqual(expectedSued) &&
+                phones[0] == telecom.GetAttribute("TelephoneNumbers", 0) &&
+                !phones[1].HasInvalidUtf8 && phones[1].Text == "Nordwand" &&
+                !phones[2].HasInvalidUtf8 && phones[2].Text == "Südwand",
+                $"#266 ({label}): GetAttributes preserves invalid UTF-8 RawTextBytes and decoded escapes");
+
+            // List of TypedWrappers matches GetAttribute element-by-element
+            var mixed = listProp.GetAttributes("ListValues");
+            check(mixed.Count == 3 &&
+                mixed[0] == listProp.GetAttribute("ListValues", 0) &&
+                mixed[1] == listProp.GetAttribute("ListValues", 1) &&
+                mixed[2] == listProp.GetAttribute("ListValues", 2) &&
+                mixed[0] is { Kind: IfcValueKind.TypedWrapper, Text: "IFCLABEL", ChildCount: 1 } &&
+                listProp.GetAttribute("ListValues", 2, 0) is { Kind: IfcValueKind.Enumeration, Text: "T" },
+                $"#266 ({label}): GetAttributes on TypedWrapper list matches GetAttribute");
 
             // Empty list ()
             check(emptyDir.GetAttribute("DirectionRatios") is { Kind: IfcValueKind.List, ChildCount: 0 } &&
@@ -220,8 +248,10 @@ internal static class Wave8AttributeChecks
             Throws<InvalidOperationException>(() => _ = unit.GetAttributes("Dimensions"), check,
                 $"#266 ({label}): GetAttributes rejects Derived",
                 e => e.Message.Contains("Dimensions") && e.Message.Contains("Derived"));
-            check(pixelTex.GetAttributes("Pixel").Count == 1 && pixelTex.GetAttribute("Pixel", 0).Kind == IfcValueKind.Binary,
-                $"#266 ({label}): Binary element readable inside Pixel list");
+            var pixelValues = pixelTex.GetAttributes("Pixel");
+            check(pixelValues.Count == 1 && pixelValues[0].Kind == IfcValueKind.Binary &&
+                pixelValues[0] == pixelTex.GetAttribute("Pixel", 0),
+                $"#266 ({label}): Binary element in GetAttributes matches GetAttribute");
             Throws<InvalidOperationException>(() => _ = pixelTex.GetAttributes("Pixel", 0), check,
                 $"#266 ({label}): GetAttributes rejects Binary leaf",
                 e => e.Message.Contains("Pixel[0]") && e.Message.Contains("Binary"));
@@ -346,6 +376,110 @@ internal static class Wave8AttributeChecks
             "#266: default(IfcEntityRef).GetAttributes(name) throws InvalidOperationException");
     }
 
+    // Round-1 finding #1: concurrent commits on IfcEditModel must never tear GetAttributes across revisions.
+    private static void CheckConcurrentEditAtomicity(Action<bool, string> check)
+    {
+        var bytes = Encoding.ASCII.GetBytes(
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');\n" +
+            "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINT((1.,1.,1.));\nENDSEC;\nEND-ISO-10303-21;\n");
+        using var live = IfcEditModel.Open(bytes);
+        var point = live.Find(1)!.Value;
+        var one = new IfcAttributeEdit(1, 0, new double[] { 1, 1, 1 });
+        var two = new IfcAttributeEdit(1, 0, new double[] { 2, 2, 2 });
+        _ = point.GetAttributes("Coordinates");
+
+        using var barrier = new Barrier(2);
+        var writer = Task.Run(() =>
+        {
+            barrier.SignalAndWait();
+            for (var i = 0; i < 1000; i++)
+            {
+                live.Commit([i % 2 == 0 ? two : one]);
+                Thread.Yield();
+            }
+        });
+
+        barrier.SignalAndWait();
+        var mixed = 0;
+        var reads = 0;
+        do
+        {
+            var result = point.GetAttributes("Coordinates");
+            reads++;
+            if (result.Count != 3 || result.Any(v => v.Real != result[0].Real)) mixed++;
+        } while (!writer.IsCompleted);
+        writer.GetAwaiter().GetResult();
+        check(mixed == 0 && reads > 0, $"#266: GetAttributes never tears across concurrent commits ({mixed} mixed of {reads} reads)");
+    }
+
+    // Round-1 finding #4: disposing an eager IfcModel while GetAttributes is running lets the in-flight read finish.
+    private static void CheckConcurrentEagerDisposalInFlight(Action<bool, string> check)
+    {
+        const int rowCount = 300_000;
+        var sb = new StringBuilder(rowCount * 11 + 256);
+        sb.Append("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');\n");
+        sb.Append("FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINTLIST3D((");
+        for (var i = 0; i < rowCount; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append("(1.,2.,3.)");
+        }
+        sb.Append("));\nENDSEC;\nEND-ISO-10303-21;\n");
+        var bytes = Encoding.ASCII.GetBytes(sb.ToString());
+
+        using var eager = IfcModel.Open(bytes);
+        var points = eager.Find(1)!.Value;
+        _ = points.GetAttribute("CoordList");
+        using var starting = new ManualResetEventSlim();
+        int? completedCount = null;
+        Exception? readError = null;
+        var read = Task.Run(() =>
+        {
+            starting.Set();
+            try { completedCount = points.GetAttributes("CoordList").Count; }
+            catch (Exception error) { readError = error; }
+        });
+        starting.Wait();
+        Thread.Sleep(5);
+        eager.Dispose();
+        read.Wait();
+        check(readError is null && completedCount == rowCount,
+            $"#266: eager Dispose during in-flight GetAttributes lets read finish (count={completedCount}, error={readError?.GetType().Name})");
+        Throws<ObjectDisposedException>(() => _ = points.GetAttributes("CoordList"), check,
+            "#266: subsequent GetAttributes after Dispose throws ObjectDisposedException");
+    }
+
+    // Round-1 finding #3: O(N) list materialization across IfcModel, IfcEditModel, and IfcEditedModel.
+    private static void CheckLargeListLinearScaling(Action<bool, string> check)
+    {
+        const int rowCount = 32_000;
+        var sb = new StringBuilder(rowCount * 11 + 256);
+        sb.Append("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');\n");
+        sb.Append("FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCCARTESIANPOINTLIST3D((");
+        for (var i = 0; i < rowCount; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append("(1.,2.,3.)");
+        }
+        sb.Append("));\nENDSEC;\nEND-ISO-10303-21;\n");
+        var bytes = Encoding.ASCII.GetBytes(sb.ToString());
+
+        using var eager = IfcModel.Open(bytes);
+        using var live = IfcEditModel.Open(bytes);
+        using var frozen = IfcEditBase.Open(bytes);
+        using var edited = frozen.Apply(IfcEditList.Empty);
+        foreach (var (label, reader) in new (string, IIfcReader)[] { ("IfcModel", eager), ("IfcEditModel", live), ("IfcEditedModel", edited) })
+        {
+            var points = reader.Find(1)!.Value;
+            _ = points.GetAttribute("CoordList");
+            var sw = Stopwatch.StartNew();
+            var list = points.GetAttributes("CoordList");
+            sw.Stop();
+            check(list.Count == rowCount && list[0].ChildCount == 3 && list[^1].ChildCount == 3 && sw.ElapsedMilliseconds < 2000,
+                $"#266 ({label}): O(N) GetAttributes on {rowCount} rows finished in {sw.ElapsedMilliseconds}ms");
+        }
+    }
+
     // Unsupported/unknown schemas and opaque extension types fail cleanly on named lookups while numeric paths work.
     private static void CheckUnknownSchemaAndExtensionTypes(Action<bool, string> check)
     {
@@ -411,25 +545,38 @@ internal static class Wave8AttributeChecks
     }
 
     // Verify CLR binary compatibility for existing GetAttribute(string) / GetAttribute(ulong[]) callers
-    // and unambiguous C# overload resolution across all integral types and method groups.
-    private static void CheckBinaryAndOverloadCompatibility(Action<bool, string> check)
+    // and full source compatibility (including Round-1 finding #2 repros) via IfcEntityRefExtensions.
+    private static void CheckBinaryAndSourceOverloadCompatibility(Action<bool, string> check)
     {
         var getAttrString = typeof(IfcEntityRef).GetMethod(nameof(IfcEntityRef.GetAttribute), [typeof(string)]);
         var getAttrUlongs = typeof(IfcEntityRef).GetMethod(nameof(IfcEntityRef.GetAttribute), [typeof(ulong[])]);
-        var getAttrNameInt = typeof(IfcEntityRef).GetMethod(nameof(IfcEntityRef.GetAttribute), [typeof(string), typeof(int)]);
-        var getAttrNameUlongs = typeof(IfcEntityRef).GetMethod(nameof(IfcEntityRef.GetAttribute), [typeof(string), typeof(ulong[])]);
         var getAttrsName = typeof(IfcEntityRef).GetMethod(nameof(IfcEntityRef.GetAttributes), [typeof(string)]);
-        var getAttrsNameInt = typeof(IfcEntityRef).GetMethod(nameof(IfcEntityRef.GetAttributes), [typeof(string), typeof(int)]);
-        var getAttrsNameUlongs = typeof(IfcEntityRef).GetMethod(nameof(IfcEntityRef.GetAttributes), [typeof(string), typeof(ulong[])]);
+        var extAttrNameInt = typeof(IfcEntityRefExtensions).GetMethod(nameof(IfcEntityRefExtensions.GetAttribute), [typeof(IfcEntityRef), typeof(string), typeof(int)]);
+        var extAttrNameUlongs = typeof(IfcEntityRefExtensions).GetMethod(nameof(IfcEntityRefExtensions.GetAttribute), [typeof(IfcEntityRef), typeof(string), typeof(ulong[])]);
+        var extAttrsNameInt = typeof(IfcEntityRefExtensions).GetMethod(nameof(IfcEntityRefExtensions.GetAttributes), [typeof(IfcEntityRef), typeof(string), typeof(int)]);
+        var extAttrsNameUlongs = typeof(IfcEntityRefExtensions).GetMethod(nameof(IfcEntityRefExtensions.GetAttributes), [typeof(IfcEntityRef), typeof(string), typeof(ulong[])]);
 
         check(getAttrString is not null && getAttrString.ReturnType == typeof(IfcValue) &&
             getAttrUlongs is not null && getAttrUlongs.ReturnType == typeof(IfcValue) &&
-            getAttrNameInt is not null && getAttrNameInt.ReturnType == typeof(IfcValue) &&
-            getAttrNameUlongs is not null && getAttrNameUlongs.ReturnType == typeof(IfcValue) &&
             getAttrsName is not null && getAttrsName.ReturnType == typeof(IReadOnlyList<IfcValue>) &&
-            getAttrsNameInt is not null && getAttrsNameInt.ReturnType == typeof(IReadOnlyList<IfcValue>) &&
-            getAttrsNameUlongs is not null && getAttrsNameUlongs.ReturnType == typeof(IReadOnlyList<IfcValue>),
-            "#266: exact CLR signatures exist (binary compatibility preserved)");
+            extAttrNameInt is not null && extAttrNameInt.ReturnType == typeof(IfcValue) &&
+            extAttrNameUlongs is not null && extAttrNameUlongs.ReturnType == typeof(IfcValue) &&
+            extAttrsNameInt is not null && extAttrsNameInt.ReturnType == typeof(IReadOnlyList<IfcValue>) &&
+            extAttrsNameUlongs is not null && extAttrsNameUlongs.ReturnType == typeof(IReadOnlyList<IfcValue>),
+            "#266: exact CLR instance and extension signatures exist (binary compatibility preserved)");
+
+        // Round-1 finding #2: all three pre-existing source-compat patterns compile and keep base semantics.
+        using (var boot = IfcEditModel.Create(IfcEditSchema.Ifc4))
+        {
+            var ids = boot.Bootstrap(new("P")).CreatedIds!.Bootstrap!;
+            var units = boot.Find(ids.Units)!.Value;
+            var expectedSecondUnit = units.GetAttribute(0, 1).ReferenceId;
+            check(units.GetAttribute(default, 1).ReferenceId == expectedSecondUnit &&
+                units.GetAttribute(default, 1UL).ReferenceId == expectedSecondUnit &&
+                new[] { "Units" }.Select(units.GetAttribute).Single().ChildCount > 0 &&
+                new[] { "Units" }.Select(units.GetAttributes).Single().Count > 0,
+                "#266: pre-existing Select(e.GetAttribute) and GetAttribute(default, 1/1UL) preserve base resolution");
+        }
 
         const string step = """
             ISO-10303-21;
@@ -451,7 +598,17 @@ internal static class Wave8AttributeChecks
         check(reflected.Kind == IfcValueKind.List && reflected.ChildCount == 2,
             "#266: legacy GetAttribute(string) works via reflection");
 
-        // Unambiguous compile-time overload resolution across every integral type, collection expression, and method group.
+        // Instance method groups remain unambiguous.
+        Func<string, IfcValue> fnName = pts.GetAttribute;
+        Func<ulong[], IfcValue> fnPath = pts.GetAttribute;
+        Func<string, IReadOnlyList<IfcValue>> fnList = pts.GetAttributes;
+        check(fnName("CoordList").ChildCount == 2 &&
+            fnPath([0, 1, 0]).Real == 40.0 &&
+            fnList("CoordList").Count == 2,
+            "#266: instance method groups resolve unambiguously");
+
+        // Single-index integral types (byte/sbyte/short/ushort/int/uint/ulong) and ulong/literal nested paths
+        // resolve unambiguously via IfcEntityRefExtensions.
         byte b = 0;
         sbyte sb = 0;
         short s = 0;
@@ -460,23 +617,6 @@ internal static class Wave8AttributeChecks
         uint ui = 1;
         ulong ul = 1;
         ulong[] arr = [1, 2];
-
-        Func<string, IfcValue> fnName = pts.GetAttribute;
-        Func<string, int, IfcValue> fnNameInt = pts.GetAttribute;
-        Func<string, ulong[], IfcValue> fnNamePath = pts.GetAttribute;
-        Func<ulong[], IfcValue> fnPath = pts.GetAttribute;
-        Func<string, IReadOnlyList<IfcValue>> fnList = pts.GetAttributes;
-        Func<string, int, IReadOnlyList<IfcValue>> fnListInt = pts.GetAttributes;
-        Func<string, ulong[], IReadOnlyList<IfcValue>> fnListPath = pts.GetAttributes;
-
-        check(fnName("CoordList").ChildCount == 2 &&
-            fnNameInt("CoordList", 0).ChildCount == 3 &&
-            fnNamePath("CoordList", [0, 2]).Real == 30.0 &&
-            fnPath([0, 1, 0]).Real == 40.0 &&
-            fnList("CoordList").Count == 2 &&
-            fnListInt("CoordList", 0).Count == 3 &&
-            fnListPath("CoordList", [1]).Count == 3,
-            "#266: method groups resolve unambiguously");
 
         check(pts.GetAttribute("CoordList", b).ChildCount == 3 &&
             pts.GetAttribute("CoordList", sb).ChildCount == 3 &&
@@ -493,6 +633,6 @@ internal static class Wave8AttributeChecks
             pts.GetAttributes("CoordList", us).Count == 3 &&
             pts.GetAttributes("CoordList", ui).Count == 3 &&
             pts.GetAttributes("CoordList", ul).Count == 3,
-            "#266: all integral index types resolve unambiguously");
+            "#266: single-index integral types and ulong/literal nested paths resolve unambiguously");
     }
 }
