@@ -128,8 +128,12 @@ pub const OpenErrorDetail = struct {
     fn escape(self: *OpenErrorDetail, source: []const u8, payload: []const u8, id: ?u64, err: anyerror) void {
         const start = @intFromPtr(payload.ptr) - @intFromPtr(source.ptr);
         const offset = step_string.failureOffset(payload) orelse return;
+        self.escapeAt(source, start + offset, start + payload.len, id, err);
+    }
+
+    fn escapeAt(self: *OpenErrorDetail, source: []const u8, pos: usize, end: usize, id: ?u64, err: anyerror) void {
         var scratch: [96]u8 = undefined;
-        const rest = std.mem.trimStart(u8, payload[offset + 1 ..], "\r\n");
+        const rest = std.mem.trimStart(u8, source[pos + 1 .. end], "\r\n");
         const reason = if (rest.len == 0) "incomplete STEP string escape" else switch (rest[0]) {
             'X' => "malformed hexadecimal STEP escape (expected hex digits and a valid terminator)",
             'P', 'S', 'N', 'F' => "malformed STEP string directive",
@@ -138,7 +142,7 @@ pub const OpenErrorDetail = struct {
             else
                 "malformed STEP string escape",
         };
-        self.at(source, start + offset, id, err, reason);
+        self.at(source, pos, id, err, reason);
     }
 
     pub fn slice(self: *const OpenErrorDetail) ?[]const u8 {
@@ -315,7 +319,34 @@ pub const RecordStore = struct {
         return initWithLookup(allocator, owned_source, null, true, .reader, null, detail);
     }
 
-    const OpaqueFailure = struct { start: usize, pos: usize, id: ?u64 };
+    const OpaqueFailure = struct {
+        pos: usize,
+        consumed: usize,
+        id: ?u64,
+        expected: []const u8,
+        problem: ?step_tokenizer.Tokenizer.Problem,
+
+        fn report(f: OpaqueFailure, d: *OpenErrorDetail, source: []const u8, err: anyerror) void {
+            var buf: [128]u8 = undefined;
+            const reason = switch (err) {
+                error.ComplexEntityNotEditable => "complex entity instance cannot be edited",
+                error.ValueOutOfRange => parse_error.describe(error.ValueOutOfRange),
+                error.NestingLimit => parse_error.describe(error.NestingLimit),
+                error.MalformedToken, error.UnexpectedEof, error.UnsupportedFeature => if (f.problem) |problem| switch (problem) {
+                    .escape => return d.escapeAt(source, f.pos, f.consumed - 1, f.id, err),
+                    .comment => "unexpected end of file, expected '*/'",
+                    .digits => "expected a decimal STEP id after '#'",
+                    .string => "unexpected end of file, expected a closing apostrophe",
+                    .binary => if (err == error.UnexpectedEof) "unexpected end of file in binary literal" else "malformed STEP binary literal",
+                } else if (f.pos == source.len)
+                    std.fmt.bufPrint(&buf, "unexpected end of file, {s}", .{f.expected}) catch unreachable
+                else
+                    f.expected,
+                else => return,
+            };
+            d.at(source, f.pos, f.id, err, reason);
+        }
+    };
 
     /// Discover extension types using the strict parameter grammar, then build
     /// the usual record index with the complete type table and original bytes.
@@ -337,17 +368,22 @@ pub const RecordStore = struct {
         var row: usize = 0;
         while (true) : (row += 1) {
             if (cancellation) |token| if (row & 1023 == 0) try token.check();
-            const before = tokens.pos;
+            var expected: []const u8 = "expected a STEP record or ENDSEC;";
             var digits: ?[]const u8 = null;
             errdefer failure.* = .{
-                .start = locations.data_start + before,
-                .pos = locations.data_start + tokens.pos,
+                .pos = locations.data_start + tokens.diagnostic_pos,
+                .consumed = locations.data_start + tokens.pos,
+                .problem = tokens.problem,
+                .expected = expected,
                 .id = if (digits) |text| step_tokenizer.parseU64Decimal(text) else null,
             };
             const head = try tokens.next();
-            if (head == .ref_) digits = head.ref_;
             if (head == .keyword and std.ascii.eqlIgnoreCase(head.keyword, "ENDSEC")) break;
-            if (head != .ref_ or try tokens.next() != .equals) return error.MalformedToken;
+            if (head != .ref_) return error.MalformedToken;
+            digits = head.ref_;
+            expected = "expected '=' after STEP id";
+            if (try tokens.next() != .equals) return error.MalformedToken;
+            expected = "expected an entity type after '='";
             const kind = try tokens.next();
             if (kind == .l_paren) return error.ComplexEntityNotEditable;
             if (kind != .keyword or step_tokenizer.isExchangeMarker(kind.keyword)) return error.MalformedToken;
@@ -362,8 +398,11 @@ pub const RecordStore = struct {
                     try names.append(allocator, kind.keyword);
                 }
             }
+            expected = "expected '(' after entity type";
             if (try tokens.next() != .l_paren) return error.MalformedToken;
+            expected = "expected a valid STEP parameter list";
             try @import("entity_instance.zig").validateParameterList(&tokens, 0);
+            expected = "expected ';' to end the record";
             if (try tokens.next() != .semicolon) return error.MalformedToken;
         }
         if (names.items.len == 0) return error.UnknownEntityType;
@@ -394,26 +433,7 @@ pub const RecordStore = struct {
             if (err != error.UnknownEntityType) return err;
             var failure: ?OpaqueFailure = null;
             break :reindex indexOpaqueWithDetail(allocator, source, lookup, editable, cancellation, detail, &failure) catch |cause| {
-                if (failure) |f| if (detail) |d| {
-                    if (cause == error.MalformedToken or cause == error.UnexpectedEof or cause == error.ComplexEntityNotEditable) {
-                        // Strict extension admission can fail before the usual
-                        // index pass. Replay this record alone for lexical errors.
-                        var pos = f.start;
-                        var span: usize = 0;
-                        const bytes = source[d.bom_len..];
-                        // Do not attribute an earlier grammar error to a
-                        // later malformed token in the same record.
-                        _ = nextRecord(true, bytes[0..f.pos], &pos, &span, &span, d) catch |lexical| blk: {
-                            if (lexical != cause) d.len = 0;
-                            break :blk null;
-                        };
-                        if (d.len == 0) d.at(bytes, f.pos, f.id, cause, switch (cause) {
-                            error.ComplexEntityNotEditable => "complex entity instance cannot be edited",
-                            error.UnexpectedEof => "unexpected end of file in DATA section",
-                            else => "expected a valid STEP record and parameter list",
-                        });
-                    }
-                };
+                if (failure) |f| if (detail) |d| f.report(d, source[d.bom_len..], cause);
                 return cause;
             };
         };
@@ -578,7 +598,24 @@ pub const RecordStore = struct {
         while (try scan.scanChunk()) {}
         scan.type_cache.deinit(allocator);
         scan.type_cache = .empty;
-        try validateEpilogue(source, scan.pos, detail);
+        var tail: Boundary = .{ .tk = .init(source) };
+        tail.tk.pos = scan.pos;
+        scanEpilogue(&tail) catch |err| {
+            if (detail) |d| {
+                if (scan.starts.items.len != 0) {
+                    const start = scan.starts.items[scan.starts.items.len - 1];
+                    if (swallowedEndsec(source[start..scan.last_end])) |offset| {
+                        const id: u64 = switch (scan.ids) {
+                            inline else => |ids| ids.items[ids.items.len - 1],
+                        };
+                        d.at(source, start + offset, id, err, "expected ';' to end the record before ENDSEC");
+                        return err;
+                    }
+                }
+                tail.report(d, err);
+            }
+            return err;
+        };
         try scan.starts.append(allocator, scan.last_end);
 
         // Shrink local type_counts to the used prefix when unbound.
@@ -1028,8 +1065,7 @@ const Boundary = struct {
 
     fn next(self: *Boundary, expected: []const u8) !step_tokenizer.Token {
         self.expected = expected;
-        try self.tk.skipTrivia();
-        self.start = self.tk.pos;
+        defer self.start = self.tk.diagnostic_pos;
         return self.tk.next();
     }
 
@@ -1041,7 +1077,9 @@ const Boundary = struct {
         const d = detail orelse return;
         const eof = err == error.UnexpectedEof or self.start == self.tk.buf.len;
         var buf: [160]u8 = undefined;
-        const reason = if (eof and err != error.NotStep)
+        const reason = if (self.tk.problem == .comment)
+            "unexpected end of file, expected '*/'"
+        else if (eof and err != error.NotStep)
             std.fmt.bufPrint(&buf, "unexpected end of file, {s}", .{self.expected}) catch unreachable
         else
             self.expected;
@@ -1106,7 +1144,7 @@ fn scanHeader(scan: *Boundary) !ExchangeLocations {
                         if (err == error.UnexpectedEof) {
                             scan.expected = "expected a complete header entry ending in ');'";
                         } else if (scan.start < scan.tk.buf.len and scan.tk.buf[scan.start] == '(') {
-                            scan.start = scan.tk.pos;
+                            scan.start = scan.tk.diagnostic_pos;
                             scan.expected = if (is_schema) "malformed FILE_SCHEMA in header" else "invalid token in header entry";
                         }
                         return err;
@@ -1337,7 +1375,7 @@ fn scanRecord(
         errdefer failure.* = .{
             .pos = pos,
             .id = record_id,
-            .reason = if (std.mem.startsWith(u8, source[pos..], "/*")) "unexpected end of file, expected '*/'" else reason,
+            .reason = reason,
         };
         var id32: u32 = 0;
         const fast_end = @min(source.len, digits_start +| 9);
@@ -1365,12 +1403,12 @@ fn scanRecord(
         record_id = id;
         reason = "expected '=' after STEP id";
         if (pos >= source.len or source[pos] != '=') {
-            try skipTriviaAt(source, &pos);
+            try skipRecordTrivia(source, &pos, &reason);
             if (pos >= source.len or source[pos] != '=') return error.MalformedToken;
         }
         pos += 1;
         if (pos < source.len and (source[pos] <= ' ' or source[pos] == '/')) {
-            try skipTriviaAt(source, &pos);
+            try skipRecordTrivia(source, &pos, &reason);
         }
         reason = "expected an entity type after '='";
         const type_start = pos;
@@ -1387,7 +1425,7 @@ fn scanRecord(
         }
         reason = "expected '(' after entity type";
         if (strict and (pos >= source.len or source[pos] != '(')) {
-            try skipTriviaAt(source, &pos);
+            try skipRecordTrivia(source, &pos, &reason);
             if (pos >= source.len) return error.UnexpectedEof;
             if (source[pos] != '(') return error.MalformedToken;
         }
@@ -1414,7 +1452,7 @@ fn scanRecord(
                     continue;
                 },
                 '/' => if (pos + 1 < source.len and source[pos + 1] == '*') {
-                    try skipTriviaAt(source, &pos);
+                    try skipRecordTrivia(source, &pos, &reason);
                     continue;
                 },
                 ';' => {
@@ -1609,19 +1647,35 @@ fn scanBinary(source: []const u8, position: *usize) !usize {
     return @intCast((bit_length + 7) / 8);
 }
 
+/// The fast scanner stops at the next unquoted semicolon, which may
+/// actually belong to ENDSEC. Only after a failed epilogue, check whether
+/// this exact marker follows the final record's balanced argument list.
+fn swallowedEndsec(record: []const u8) ?usize {
+    var scan = step_tokenizer.StructuralScanner.init(record, 0);
+    var depth: usize = 0;
+    while (scan.nextTrusted()) |item| switch (item.byte) {
+        '(' => depth += 1,
+        ')' => {
+            if (depth == 0) return null;
+            depth -= 1;
+            if (depth != 0) continue;
+            var pos = scan.pos;
+            skipTriviaAt(record, &pos) catch return null;
+            const marker = pos;
+            if (!startsWithIgnoreCase(record[pos..], "ENDSEC")) return null;
+            pos += "ENDSEC".len;
+            skipTriviaAt(record, &pos) catch return null;
+            return if (std.mem.eql(u8, record[pos..], ";")) marker else null;
+        },
+        else => {},
+    };
+    return null;
+}
+
 /// Validate the tail after the last record: `ENDSEC;` followed by
 /// `END-ISO-10303-21;`, then only whitespace, comments, or NUL padding octets
 /// (ISO 10303-21 §5.2 ignores control octets such as NUL left by disk copies).
 /// Any other trailing text after `END-ISO-10303-21;` is rejected.
-fn validateEpilogue(source: []const u8, start: usize, detail: ?*OpenErrorDetail) !void {
-    var scan: Boundary = .{ .tk = .init(source) };
-    scan.tk.pos = start;
-    scanEpilogue(&scan) catch |err| {
-        scan.report(detail, err);
-        return err;
-    };
-}
-
 fn scanEpilogue(scan: *Boundary) !void {
     const source = scan.tk.buf;
     inline for (.{ "ENDSEC", "END-ISO-10303-21" }) |marker| {
@@ -1631,7 +1685,10 @@ fn scanEpilogue(scan: *Boundary) !void {
         try scan.semi();
     }
     scan.expected = "expected end of file after END-ISO-10303-21;";
-    try skipTrailingTriviaAndNul(source, &scan.tk.pos);
+    skipTrailingTriviaAndNul(source, &scan.tk.pos) catch |err| {
+        scan.tk.problem = .comment;
+        return err;
+    };
     scan.start = scan.tk.pos;
     if (scan.tk.pos != source.len) return error.MalformedToken;
 }
@@ -1651,6 +1708,11 @@ fn skipTrailingTriviaAndNul(source: []const u8, position: *usize) !void {
         }
         return;
     }
+}
+
+fn skipRecordTrivia(source: []const u8, position: *usize, reason: *[]const u8) !void {
+    errdefer reason.* = "unexpected end of file, expected '*/'";
+    try skipTriviaAt(source, position);
 }
 
 fn skipTriviaAt(source: []const u8, position: *usize) !void {

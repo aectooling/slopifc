@@ -24,10 +24,23 @@ internal static class OpenDiagnosticChecks
             try { IfcEditModel.Open(data).Dispose(); check(false, "expected edit open failure"); }
             catch (IfcException e) { check(e.Message.Contains(location) && e.Message.Contains(reason), e.Message); }
         }
-        var source = head + "#73=IFCDIRECTION((nan,0.));" + end;
-        using var model = IfcModel.Open(Encoding.UTF8.GetBytes(source));
-        var issue = model.Validate().GetProperty("diagnostics")[0];
-        check(issue.GetProperty("instance_id").GetString() == "73" &&
-            issue.GetProperty("byte_offset").GetInt32() == source.IndexOf("nan", StringComparison.Ordinal), issue.ToString());
+        foreach (var (prefix, bad) in new[]
+        {
+            ("(", "nan\r\n,0.));"),
+            ("(", "1E999,0.));"),
+            ("(1. ", "'wrong\r\nextra',0.));"),
+            ("(1.,0.)", ";#74=IFCWALL();"),
+        })
+        {
+            var before = "\uFEFF" + head + "#1=VENDOR('ok');\r\n#73=IFCDIRECTION(" + prefix;
+            var bytes = Encoding.UTF8.GetBytes(before + bad + end);
+            var offset = Encoding.UTF8.GetByteCount(before);
+            using var model = IfcModel.Open(bytes);
+            var issue = model.Validate().GetProperty("diagnostics")[0];
+            check(issue.GetProperty("instance_id").GetString() == "73" &&
+                issue.GetProperty("byte_offset").GetInt32() == offset, issue.ToString());
+            try { IfcEditModel.Open(bytes).Dispose(); check(false, "expected extension admission failure"); }
+            catch (IfcException e) { check(e.Message.Contains($"line 7, byte offset {offset}, #73"), e.Message); }
+        }
     }
 }

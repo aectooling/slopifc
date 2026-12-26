@@ -39,7 +39,7 @@ fn write(allocator: std.mem.Allocator, writer: *std.Io.Writer, source: *IndexSou
             .code = diagnostic.codeForParserError(malformed),
             .phase = .parse,
             .severity = .error_,
-            .byte_offset = if (source.instance_id != null) source.tokens.position() + (source.file.store.owned.len - source.file.store.source.len) else null,
+            .byte_offset = if (source.instance_id != null) source.tokens.diagnostic_pos + (source.file.store.owned.len - source.file.store.source.len) else null,
             .instance_id = source.instance_id,
             .message = parse_error.describe(malformed),
         }}),

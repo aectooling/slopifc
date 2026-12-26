@@ -76,3 +76,69 @@ def test_validation_identifies_the_malformed_value():
     issue, = report["diagnostics"]
     assert issue["instance_id"] == "87"
     assert issue["byte_offset"] == source.index(b"nan")
+
+
+@pytest.mark.parametrize(("before", "after", "category", "reason"), [
+    ("(", "nan /* #99 */\n,0.)", "parse_error", "parameter list"),
+    ("(", "1E999,0.)", "invalid_value", "outside the supported range"),
+    ("(" * 64, "(1.)" + ")" * 64, "resource_limit", "nesting limit"),
+    ("('text\\\\ok", "\\Office\nextra',0.)", "parse_error", r"\O is not"),
+    ("(1. ", "'wrong\nextra',0.)", "parse_error", "parameter list"),
+])
+def test_extension_admission_locates_the_rejected_value(before, after, category, reason):
+    prefix = HEAD + "#1=VENDOR('ok');\n#73=IFCDIRECTION(" + before
+    start = b"\xef\xbb\xbf" + prefix.replace("\n", "\r\n").encode()
+    data = start + (after + ");\n" + END).replace("\n", "\r\n").encode()
+    with pytest.raises(slopifc.IfcEditError) as caught:
+        slopifc.open_for_edit_bytes(data)
+    assert caught.value.code == category
+    assert f"line 9, byte offset {len(start)}, #73" in str(caught.value)
+    assert reason in str(caught.value)
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("(1.,0.)", ";#74=IFCWALL();"),
+    ("(1. ", "'wrong\r\nextra',0.));"),
+    ("(1.,", "));"),
+    ("(", "1E999,0.));"),
+    ("(" * 64, "(1.)" + ")" * 65 + ";"),
+])
+def test_validation_offset_is_the_rejected_token_start(before, after):
+    prefix = (HEAD + "#73=IFCDIRECTION(" + before).encode()
+    with slopifc.open_bytes(prefix + (after + END).encode()) as model:
+        issue, = model.validate()["diagnostics"]
+        assert (issue["instance_id"], issue["byte_offset"]) == ("73", len(prefix))
+
+
+@pytest.mark.parametrize("prior", ["", "#1=VENDOR('ok');\n"])
+def test_endsec_consumed_by_record_and_unfinished_data(prior):
+    prefix = HEAD + prior + "#73=IFCWALL(('ENDSEC;')) /* ; */\n"
+    for open_ifc, error in [(slopifc.open_bytes, OSError), (slopifc.open_for_edit_bytes, slopifc.IfcEditError)]:
+        with pytest.raises(error) as caught:
+            open_ifc((prefix + "endsec /* ; */ ;\nEND-ISO-10303-21;").encode())
+        assert f"byte offset {len(prefix)}, #73: expected ';'" in str(caught.value)
+        data = (HEAD + prior + "#73=IFCWALL();\n").encode()
+        with pytest.raises(error) as caught:
+            open_ifc(data)
+        assert f"byte offset {len(data)}:" in str(caught.value)
+        assert "unexpected end of file" in str(caught.value) and "ENDSEC" in str(caught.value)
+
+
+@pytest.mark.parametrize("prefix", [
+    "ISO-10303-21;\n", HEAD.split("FILE_SCHEMA")[0] + "FILE_SCHEMA(",
+    HEAD, HEAD + "#73=", HEAD + "#73=IFCWALL(", HEAD + "ENDSEC",
+    HEAD + "ENDSEC;", HEAD + END, HEAD + "#1=VENDOR(1);\n#73=IFCWALL(",
+])
+def test_unterminated_comment_has_its_own_reason(prefix):
+    data = (prefix + "/* cut").encode()
+    for open_ifc, error in [(slopifc.open_bytes, OSError), (slopifc.open_for_edit_bytes, slopifc.IfcEditError)]:
+        with pytest.raises(error) as caught:
+            open_ifc(data)
+        assert f"byte offset {len(data)}" in str(caught.value)
+        assert "expected '*/'" in str(caught.value)
+
+
+def test_closed_comment_does_not_replace_missing_id_diagnostic():
+    message = failure((HEAD + "#/* closed */=IFCWALL();" + END).encode())
+    assert "expected a decimal STEP id" in message
+    assert "end of file" not in message

@@ -58,6 +58,12 @@ fn TokenizerWithWhitespace(comptime extended: bool) type {
         buf: []const u8,
         pos: usize,
         validate_value_payloads: bool,
+        /// Keep the rejected token (or directive) separate from the consumed
+        /// boundary. Lookahead may cross comments and physical lines.
+        diagnostic_pos: usize = 0,
+        problem: ?Problem = null,
+
+        pub const Problem = enum { comment, escape, string, binary, digits };
 
         pub fn init(buf: []const u8) Self {
             return .{ .buf = buf, .pos = 0, .validate_value_payloads = false };
@@ -98,6 +104,7 @@ fn TokenizerWithWhitespace(comptime extended: bool) type {
         /// Pull the next token. Skips whitespace and `/* ... */` comments.
         pub fn next(self: *Self) Error!Token {
             try self.skipTrivia();
+            self.diagnostic_pos = self.pos;
             if (self.pos >= self.buf.len) return .eof;
 
             const start = self.pos;
@@ -140,7 +147,11 @@ fn TokenizerWithWhitespace(comptime extended: bool) type {
                     self.pos += 1;
                     const digits_start = self.pos;
                     self.pos += digitRunLen(self.buf, self.pos);
-                    if (self.pos == digits_start) return Error.MalformedToken;
+                    if (self.pos == digits_start) {
+                        self.problem = .digits;
+                        self.diagnostic_pos = digits_start;
+                        return Error.MalformedToken;
+                    }
                     return .{ .ref_ = self.buf[digits_start..self.pos] };
                 },
                 '\'' => return .{ .string = try self.readString() },
@@ -197,6 +208,8 @@ fn TokenizerWithWhitespace(comptime extended: bool) type {
                         self.pos += 1;
                     } else {
                         self.pos = self.buf.len;
+                        self.diagnostic_pos = self.pos;
+                        self.problem = .comment;
                         return Error.UnexpectedEof;
                     }
                     continue;
@@ -258,23 +271,39 @@ fn TokenizerWithWhitespace(comptime extended: bool) type {
                 // A rejected directive still consumed this complete token.
                 self.pos = quote + 1;
                 if (self.validate_value_payloads) {
-                    try validateStringPayload(self.buf[start + 1 .. quote]);
+                    const payload = self.buf[start + 1 .. quote];
+                    validateStringPayload(payload) catch |err| {
+                        if (step_string.failureOffset(payload)) |offset| {
+                            self.diagnostic_pos = start + 1 + offset;
+                            self.problem = .escape;
+                        }
+                        return err;
+                    };
                 }
                 return self.buf[start..self.pos];
             }
             self.pos = self.buf.len;
+            self.diagnostic_pos = self.pos;
+            self.problem = .string;
             return Error.UnexpectedEof;
         }
 
         fn readBinary(self: *Self) Error![]const u8 {
+            errdefer self.problem = .binary;
             const start = self.pos;
             self.pos += 1;
             while (self.pos < self.buf.len and self.buf[self.pos] != '"') {
                 const c = self.buf[self.pos];
-                if (!isHex(c)) return Error.MalformedToken;
+                if (!isHex(c)) {
+                    self.diagnostic_pos = self.pos;
+                    return Error.MalformedToken;
+                }
                 self.pos += 1;
             }
-            if (self.pos >= self.buf.len) return Error.UnexpectedEof;
+            if (self.pos >= self.buf.len) {
+                self.diagnostic_pos = self.pos;
+                return Error.UnexpectedEof;
+            }
             self.pos += 1;
             const raw = self.buf[start..self.pos];
             if (self.validate_value_payloads) _ = try step_binary.inspect(raw);

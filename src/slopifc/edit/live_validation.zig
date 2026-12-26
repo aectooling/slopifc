@@ -44,6 +44,7 @@ const header_parser = cold_host.parser_header;
 
 const Argument = entity.Argument;
 const Tokenizer = tokenizer.Tokenizer;
+const OpenErrorDetail = cold_host.parser_record_store.OpenErrorDetail;
 
 pub const Options = validator.Options;
 
@@ -83,6 +84,7 @@ pub const LiveSource = struct {
     /// argument list once `head` has read the type keyword.
     record: []const u8 = &.{},
     tokens: Tokenizer = undefined,
+    failed_row: ?pin.Row = null,
     encoding: EncodingScan,
     retained_row_bytes: usize = default_retained_row_bytes,
     /// Set by `begin` for a memory-limited run: retain nothing.
@@ -150,6 +152,7 @@ pub const LiveSource = struct {
     pub fn head(self: *LiveSource, row: pin.Row) !validator.RecordHead {
         self.record = self.borrow.record(row);
         self.tokens = Tokenizer.init(self.record);
+        errdefer self.failed_row = row;
         if (try self.tokens.next() != .ref_) return error.MalformedToken;
         if (try self.tokens.next() != .equals) return error.MalformedToken;
         const kind = try self.tokens.next();
@@ -161,7 +164,8 @@ pub const LiveSource = struct {
 
     /// Decode the record's arguments into the row arena, as the eager parser
     /// does for the same statement.
-    pub fn args(self: *LiveSource, _: pin.Row) ![]const Argument {
+    pub fn args(self: *LiveSource, row: pin.Row) ![]const Argument {
+        errdefer self.failed_row = row;
         const arena = self.row_arena.allocator();
         var top: std.ArrayListUnmanaged(Argument) = .empty;
         var nested: std.ArrayListUnmanaged(Argument) = .empty;
@@ -169,6 +173,23 @@ pub const LiveSource = struct {
         if (try self.tokens.next() != .semicolon) return error.MalformedToken;
         return top.items;
     }
+    /// Only an unchanged snapshot and a tokenizer borrowing the indexed
+    /// row itself can give a physical position in the input file.
+    fn describeFailure(self: *const LiveSource, detail: *OpenErrorDetail, err: anyerror) void {
+        const row = self.failed_row orelse return;
+        const reader = self.borrow.reader();
+        if (reader.overlay) |overlay| if (!overlay.baseReadable() or overlay.header != null) return;
+        const store = reader.file;
+        const original = store.recordAt(row.slot) orelse return;
+        if (original.ptr != self.tokens.buf.ptr or original.len != self.tokens.buf.len) return;
+        const reason = switch (err) {
+            inline error.MalformedToken, error.UnexpectedEof, error.NestingLimit, error.ValueOutOfRange, error.UnsupportedFeature, error.InvalidEncoding => |cause| cold_host.parser.Error_.describe(cause),
+            else => return,
+        };
+        detail.bom_len = store.owned.len - store.source.len;
+        detail.at(store.source, store.recordStart(row.slot) + self.tokens.diagnostic_pos, row.id, err, reason);
+    }
+
     pub fn endRow(self: *LiveSource) void {
         _ = self.row_arena.reset(if (self.limited) .free_all else .{ .retain_with_limit = self.retained_row_bytes });
         self.record = &.{};
@@ -301,18 +322,29 @@ pub fn bind(borrow: *const pin.Borrow) !validator.BoundSchema {
 /// Write the JSON report of `options.budget_version` (format 1 or 2),
 /// identical to validating the saved file, apart from v2's input stamp.
 pub fn writeJson(allocator: std.mem.Allocator, writer: *std.Io.Writer, borrow: *const pin.Borrow, options: Options) !void {
+    return writeJsonWithDetail(allocator, writer, borrow, options, null);
+}
+
+fn writeJsonWithDetail(allocator: std.mem.Allocator, writer: *std.Io.Writer, borrow: *const pin.Borrow, options: Options, detail: ?*OpenErrorDetail) !void {
     var source = try LiveSource.init(allocator, borrow);
     defer source.deinit();
     var request = options;
     request.input = inputOf(borrow);
-    return validator.writeSourceJson(LiveSource, allocator, writer, borrow.schemaName(), &source, request);
+    validator.writeSourceJson(LiveSource, allocator, writer, borrow.schemaName(), &source, request) catch |err| {
+        if (detail) |d| source.describeFailure(d, err);
+        return err;
+    };
 }
 
 /// Owned JSON, independent of the pin. Writer failure means OOM here.
 pub fn json(allocator: std.mem.Allocator, borrow: *const pin.Borrow, options: Options) ![:0]u8 {
+    return jsonWithDetail(allocator, borrow, options, null);
+}
+
+pub fn jsonWithDetail(allocator: std.mem.Allocator, borrow: *const pin.Borrow, options: Options, detail: ?*OpenErrorDetail) ![:0]u8 {
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    writeJson(allocator, &output.writer, borrow, options) catch |err| switch (err) {
+    writeJsonWithDetail(allocator, &output.writer, borrow, options, detail) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         else => return err,
     };

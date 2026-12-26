@@ -11,7 +11,7 @@ const Argument = entity.Argument;
 pub fn validate(allocator: std.mem.Allocator, source: []const u8, failure_offset: *u64) Error!void {
     var tk = Tokenizer.initStrict(source);
     validateInner(allocator, &tk) catch |err| {
-        failure_offset.* = std.math.cast(u64, tk.position()) orelse std.math.maxInt(u64);
+        failure_offset.* = std.math.cast(u64, tk.diagnostic_pos) orelse std.math.maxInt(u64);
         return err;
     };
     failure_offset.* = std.math.cast(u64, tk.position()) orelse std.math.maxInt(u64);
@@ -142,4 +142,13 @@ fn unsupportedSection(name: []const u8) Error {
         return Error.UnsupportedFeature;
     }
     return Error.MalformedToken;
+}
+
+test "strict validation locates a rejected directive within a multiline token" {
+    const source = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n" ++
+        "FILE_NAME('','',(''),(''),'','','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n" ++
+        "#7=IFCWALL('prefix\\\\ok\\Office\nsecond line');\nENDSEC;\nEND-ISO-10303-21;\n";
+    var offset: u64 = undefined;
+    try std.testing.expectError(error.MalformedToken, validate(std.testing.allocator, source, &offset));
+    try std.testing.expectEqual(std.mem.indexOf(u8, source, "\\Office").?, offset);
 }

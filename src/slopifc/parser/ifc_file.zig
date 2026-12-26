@@ -703,7 +703,7 @@ pub const IfcFile = struct {
         }
         var tk = Tokenizer.init(self.source);
         parseInto(self, &tk, preserve_duplicate_ids) catch |err| {
-            self.diagnostic_offset = std.math.cast(u64, tk.position()) orelse std.math.maxInt(u64);
+            self.diagnostic_offset = std.math.cast(u64, tk.diagnostic_pos) orelse std.math.maxInt(u64);
             return err;
         };
     }
@@ -746,7 +746,7 @@ pub const IfcFile = struct {
         }
         var tk = Tokenizer.init(self.source);
         parseInto(self, &tk, preserve_duplicate_ids) catch |err| {
-            self.diagnostic_offset = std.math.cast(u64, tk.position()) orelse std.math.maxInt(u64);
+            self.diagnostic_offset = std.math.cast(u64, tk.diagnostic_pos) orelse std.math.maxInt(u64);
             return err;
         };
     }
@@ -768,7 +768,7 @@ pub const IfcFile = struct {
         }
 
         var tk = Tokenizer.init(self.source);
-        errdefer self.diagnostic_offset = tk.position();
+        errdefer self.diagnostic_offset = tk.diagnostic_pos;
         try parseInto(self, &tk, false);
     }
 

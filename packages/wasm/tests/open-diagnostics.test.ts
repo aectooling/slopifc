@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
 import { createSlopIfc, IfcParseError } from '../src/index.js'
@@ -53,3 +55,26 @@ it('identifies the bad value when validation decodes the full file', async () =>
     model.close()
   }
 })
+
+it('preserves token starts through strict extension admission', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const start = "\uFEFF" + head + "#1=VENDOR('ok');\r\n#73=IFCDIRECTION("
+  for (const [prefix, rest, reason] of [
+    ['(', 'nan\r\n,0.))', 'MalformedToken'],
+    ['(', '1E999,0.))', 'ValueOutOfRange'],
+    ['('.repeat(64), '(1.)' + ')'.repeat(65), 'NestingLimit'],
+    ["'prefix", "\\Office\r\nextra')", 'MalformedToken'],
+  ] as const) {
+    const before = start + prefix
+    await expect(runtime.open(encode(before + rest + ';' + end))).rejects.toThrow(
+      reason + ' at line 7, byte offset ' + encode(before).length + ', #73',
+    )
+  }
+  await expect(runtime.open(encode(head + '#73=IFCWALL()' + end))).rejects.toThrow(
+    "line 7, byte offset " + (head.length + '#73=IFCWALL()\r\n'.length) + ", #73: expected ';'",
+  )
+})
+
+it('locates validation failures in the model, local session and packaged worker', () => {
+  execFileSync('bun', [fileURLToPath(new URL('fixtures/validation-location.mjs', import.meta.url))], { timeout: 30000 })
+}, 35000)

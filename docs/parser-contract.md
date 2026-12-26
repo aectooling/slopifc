@@ -51,7 +51,9 @@ header entries and schema-neutral reads of unknown schema names remain supported
 Opening builds an index. Validation may be the first operation to decode a
 malformed value. For an unedited model, Python and .NET report a parse
 diagnostic with `instance_id` and `byte_offset` when known. WASM rejects
-`model.validate()` with the parse location in the error message.
+`model.validate()` and unedited `session.validate()` with the parse location in
+the error message. A session reports physical offsets only when the pinned
+revision is unchanged and the failed record still borrows the original bytes.
 
 ## Supported strict exchange profile
 

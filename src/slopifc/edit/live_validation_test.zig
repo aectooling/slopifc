@@ -249,3 +249,30 @@ test "live validation equals save/reopen on IFC2X3, IFC4 and IFC4X3 at every bud
     try runEdits(.ifc4);
     try runEdits(.ifc4x3_add2);
 }
+
+test "only the unchanged pin reports physical validation offsets" {
+    const model = try Model.open(a, document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((1.,0.));",
+        "#73=IFCDIRECTION((nan,0.));",
+    }), 73);
+    defer model.deinit();
+    const original = try model.acquire();
+    defer original.releaseLocked();
+    try model.overlay.begin();
+    try model.replace(1, "#1=IFCCARTESIANPOINT((12345.,0.));");
+    _ = try model.overlay.commit(model.base());
+    const changed = try model.acquire();
+    defer changed.releaseLocked();
+
+    for ([_]*pin.Snapshot{ original, changed }) |snapshot| {
+        var borrow = try pin.Borrow.begin(snapshot);
+        defer borrow.end();
+        var detail: @import("../parser/record_store.zig").OpenErrorDetail = .{};
+        try t.expectError(error.MalformedToken, live.jsonWithDetail(a, &borrow, .{}, &detail));
+        if (snapshot == original) {
+            try t.expect(std.mem.indexOf(u8, detail.slice().?, "#73") != null);
+        } else {
+            try t.expect(detail.slice() == null);
+        }
+    }
+}
