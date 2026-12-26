@@ -38,7 +38,7 @@ def boxes(count):
     return "\n".join(rows).encode("ascii"), products
 
 
-def measure(data, warmup, ids, batch):
+def measure(data, warmup, ids, batch, expected_removed):
     with slopifc.open_for_edit_bytes(data) as model:
         model.remove_product(warmup)  # Prepare indexes outside the timed region.
         start = perf_counter()
@@ -49,7 +49,8 @@ def measure(data, warmup, ids, batch):
                 model.remove_product(product)
         elapsed = (perf_counter() - start) * 1000
         if batch:
-            assert result.editing.undo_count == 2 and len(result.removed_ids) == 5 * len(ids)
+            assert result.editing.undo_count == 2
+            assert result.removed_ids == expected_removed
         return elapsed, model.save_buffered().bytes
 
 
@@ -62,11 +63,16 @@ def main():
     if not 0 < args.remove < args.boxes or args.repeat < 1:
         parser.error("use 0 < remove < boxes (one box for warmup) and repeat >= 1")
     data, products = boxes(args.boxes)
+    ids = products[:args.remove]
+    # The warmup removes one box. Removing the last user also frees the
+    # shared direction and profile. The context still owns the placement axis.
+    shared = (1, 2) if args.remove == args.boxes - 1 else ()
+    expected_removed = shared + tuple(row for product in ids for row in range(product - 4, product + 1))
     samples = {False: [], True: []}
     for trial in range(args.repeat):
         outputs = []
         for batch in (False, True) if trial % 2 == 0 else (True, False):
-            elapsed, output = measure(data, products[-1], products[:args.remove], batch)
+            elapsed, output = measure(data, products[-1], ids, batch, expected_removed)
             samples[batch].append(elapsed)
             outputs.append(output)
         assert outputs[0] == outputs[1], "saved IFC differs between batch and sequential removal"
