@@ -6,6 +6,7 @@ const vec = @import("vec.zig");
 const tax = @import("taxonomy.zig");
 const curve_quality = @import("curve_quality.zig");
 const trimmed = @import("trimmed_surface.zig");
+const Rulings = @import("advanced_ruling.zig").Rulings;
 const Work = @import("work.zig").Work;
 const Corrections = @import("advanced_intersection.zig").Corrections;
 const IfcFile = @import("../parser/ifc_file.zig").IfcFile;
@@ -77,6 +78,7 @@ pub const Context = struct {
     edges: std.AutoHashMapUnmanaged(u64, Edge) = .empty,
     /// The buffers of the last trimmed face, for the next one.
     spare: ?trimmed.Face = null,
+    rulings: Rulings = .{},
 
     /// Start again with fresh work, but in the same memory: the arena below
     /// may not take any back.
@@ -85,6 +87,7 @@ pub const Context = struct {
         const chord = q.chord_error orelse return false;
         if (!std.math.isFinite(4 * chord) or ctx.work.cancelled()) return false;
         ctx.quality.?.chord_error = 4 * chord;
+        ctx.rulings.reset();
         ctx.work.* = .{ .cancellation = ctx.work.cancellation };
         inline for (.{ "verts", "tris", "vertices", "edges" }) |name| @field(ctx, name).clearRetainingCapacity();
         return true;
@@ -438,6 +441,8 @@ pub const Context = struct {
                 if (e.params != null) e.params = new_params.items;
             }
         }
+        if (surf == .spline and bounds.len == 1 and edge_ids.items.len == 4 and surface.isType("IFCBSPLINESURFACEWITHKNOTS"))
+            try ctx.rulings.inspect(ctx, surf.spline.net, edge_ids.items);
     }
 
     fn isVertexLoop(ctx: *const Context, bound: Entity, surface: Entity) Error!bool {
@@ -667,6 +672,7 @@ fn planeArea(ctx: *Context, surface: Entity, sense: bool, loop: []const u32) Err
 }
 
 fn plane(ctx: *Context, surface: Entity, sense: bool, loops: []const []const u32, outer: ?usize, split: bool) Error!void {
+    if (loops.len == 1) ctx.rulings.noteCap(loops[0]);
     const frame = try placement(ctx.file, surface);
     const origin = frame.transformPoint(@splat(0));
     const n = frame.transformVec(.{ 0, 0, if (sense) 1 else -1 });
@@ -861,6 +867,7 @@ fn collectShells(ctx: *Context, item: Entity, faces: []const entity.Argument, op
     var unpaired: usize = 0;
     while (edges.next()) |e| unpaired += @intFromBool(e.uses != 2);
     if ((unpaired != 0) != open) return malformed;
+    try ctx.rulings.finish(ctx);
     try checkSides(ctx, open);
 }
 

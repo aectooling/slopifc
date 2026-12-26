@@ -1656,6 +1656,44 @@ test "closed ruled 3x1 B-spline face matches 6-face volume and scales linearly (
     }
 }
 
+test "crossed cubic rails get a bounded display retry and stay out of solids (#363)" {
+    const src = @embedFile("../testing/advanced_step.ifc.txt");
+    var file = try @import("../parser/parser.zig").parseBytes(testing.allocator, src, "step.ifc");
+    defer file.deinit();
+    const item = file.byId(173).?;
+    const quality = Quality{ .chord_error = 0.0005, .max_angle = 0.35, .max_segments = 4096 };
+    const Scratch = @import("../reusable_scratch_allocator.zig").ReusableScratchAllocator;
+    var scratch = Scratch.init(testing.allocator, 1 << 20, 1 << 16);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var work: Work = .{};
+    try testing.expectError(error.MalformedGeometry, brep.collect(&file, a, item, .identity(), quality, &work));
+    try testing.expect((1 << 29) - work.remaining < 1 << 20);
+
+    scratch.reset();
+    var culprit: ?u64 = null;
+    work = .{};
+    const solid = (try brep.collectForDisplay(&file, a, item, .identity(), quality, &work, &culprit)).?;
+    try testing.expectEqual(@as(?u64, 84), culprit);
+    try testing.expect((1 << 29) - work.remaining < 1 << 21);
+    try testing.expect(solid.tris.len < 1024);
+    // Integral of the repaired cubic thickness times the plan Jacobian.
+    try closed_mesh.expect(testing.allocator, solid, 0.34931853, .{ 2.553522577, -4.832610295, 2.618481323 }, .{ 4.467274722, -2.522524299, 2.86875 }, 0.0005);
+
+    // Even two retries cannot cover the 1.52 mm crossing at this chord.
+    scratch.reset();
+    var tight = quality;
+    tight.chord_error = 0.00005;
+    work = .{};
+    culprit = null;
+    try testing.expectError(error.GeometryTooLarge, brep.collectForDisplay(&file, a, item, .identity(), tight, &work, &culprit));
+    try testing.expectEqual(@as(?u64, 84), culprit);
+    scratch.reset();
+    var token = @import("work.zig").Cancellation.init(1);
+    work = .{ .cancellation = &token };
+    try testing.expectError(error.GeometryTooLarge, brep.collectForDisplay(&file, a, item, .identity(), quality, &work, &culprit));
+}
+
 test "standalone B-spline and rectangular trimmed surfaces (#295)" {
     const trimmed = @import("trimmed_surface.zig");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
