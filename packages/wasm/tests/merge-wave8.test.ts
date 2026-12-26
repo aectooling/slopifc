@@ -67,21 +67,35 @@ const makeUnitFile = (what: string, units: string, extra = '') => new TextEncode
 )
 
 describe('merge unit union and conflict diagnostics (#249)', () => {
-  it('checks offset direction before combining implicit temperatures', async () => {
+  it('checks offset direction and cancellation before combining implicit temperatures', async () => {
     const reading = "#40=IFCPROPERTYSINGLEVALUE('T',$,IFCTHERMODYNAMICTEMPERATUREMEASURE(300.),$);\n"
-    const celsius = makeUnitFile('1', '#20,#30',
-      '#30=IFCSIUNIT(*,.THERMODYNAMICTEMPERATUREUNIT.,$,.DEGREE_CELSIUS.);\n' + reading)
-    for (const offset of ['-273.15', '273.15', '0.']) {
-      const shifted = makeUnitFile('2', '#20,#33',
-        '#30=IFCSIUNIT(*,.THERMODYNAMICTEMPERATUREUNIT.,$,.KELVIN.);\n' +
-        '#31=IFCDIMENSIONALEXPONENTS(0,0,0,0,1,0,0);\n' +
-        '#32=IFCMEASUREWITHUNIT(IFCTHERMODYNAMICTEMPERATUREMEASURE(1.),#30);\n' +
-        `#33=IFCCONVERSIONBASEDUNITWITHOFFSET(#31,.THERMODYNAMICTEMPERATUREUNIT.,'Shifted',#32,${offset});\n` + reading)
-      for (const [a, b] of [[celsius, shifted], [shifted, celsius]] as const) {
+    const model = (tag: string, base: string, ...shifts: string[]) => {
+      let unit = 30
+      let rows = `#30=IFCSIUNIT(*,.THERMODYNAMICTEMPERATUREUNIT.,$,.${base}.);\n`
+      if (shifts.length) rows += '#29=IFCDIMENSIONALEXPONENTS(0,0,0,0,1,0,0);\n'
+      for (const shift of shifts) {
+        rows += `#${unit + 1}=IFCMEASUREWITHUNIT(IFCTHERMODYNAMICTEMPERATUREMEASURE(1.),#${unit});\n` +
+          `#${unit + 2}=IFCCONVERSIONBASEDUNITWITHOFFSET(#29,.THERMODYNAMICTEMPERATUREUNIT.,'Shift ${unit + 2}',#${unit + 1},${shift});\n`
+        unit += 2
+      }
+      return makeUnitFile(tag, `#20,#${unit}`, rows + reading)
+    }
+    const celsius = model('1', 'DEGREE_CELSIUS')
+    const cancelled = model('2', 'DEGREE_CELSIUS', '2.E18', '-2.E18')
+    for (const [left, right, compatible] of [
+      [celsius, model('2', 'KELVIN', '-273.15'), true],
+      [celsius, model('2', 'KELVIN', '273.15'), false],
+      [celsius, model('2', 'KELVIN', '0.'), false],
+      [celsius, cancelled, true],
+      [model('1', 'KELVIN', '-256.'), cancelled, false],
+      [model('1', 'KELVIN', '-273.150000000000001'), cancelled, false],
+    ] as const) {
+      for (const [a, b] of [[left, right], [right, left]] as const) {
         const result = await mergeAndValidate(a, b)
-        if (offset === '-273.15') {
+        if (compatible) {
           expect(result.conflict).toBeNull()
           expect(countType(result.text!, 'IFCPROPERTYSINGLEVALUE')).toBe(2)
+          expect(result.text!.split('IFCTHERMODYNAMICTEMPERATUREMEASURE(300.),$')).toHaveLength(3)
         } else {
           expect(result.conflict).toMatchObject({ kind: 'incompatible_units', role: 'THERMODYNAMICTEMPERATUREUNIT' })
         }

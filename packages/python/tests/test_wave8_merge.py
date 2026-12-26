@@ -516,6 +516,43 @@ def base_ifc(tag: str, units: str, extra: str, shape_ref: str = "$") -> bytes:
     )
 
 
+def test_issue_249_cancelled_temperature_shifts_preserve_implicit_readings():
+    def model(tag: str, base: str, *shifts: str) -> bytes:
+        unit = 22
+        rows = [f"#22=IFCSIUNIT(*,.THERMODYNAMICTEMPERATUREUNIT.,$,.{base}.);"]
+        if shifts:
+            rows.append("#21=IFCDIMENSIONALEXPONENTS(0,0,0,0,1,0,0);")
+        for shift in shifts:
+            rows.append(f"#{unit+1}=IFCMEASUREWITHUNIT(IFCTHERMODYNAMICTEMPERATUREMEASURE(1.),#{unit});")
+            rows.append(
+                f"#{unit+2}=IFCCONVERSIONBASEDUNITWITHOFFSET(#21,.THERMODYNAMICTEMPERATUREUNIT.,"
+                f"'Shift {unit+2}',#{unit+1},{shift});"
+            )
+            unit += 2
+        return base_ifc(
+            tag, f"#20,#{unit}", "\n".join(rows) + "\n"
+            "#30=IFCPROPERTYSINGLEVALUE('Temperature',$,IFCTHERMODYNAMICTEMPERATUREMEASURE(300.),$);\n"
+            f"#31=IFCPROPERTYSET('{tag}000000000000000000031',$,'P',$,(#30));\n"
+            f"#32=IFCRELDEFINESBYPROPERTIES('{tag}000000000000000000032',$,$,$,(#14),#31);\n",
+        )
+
+    cancelled = model("1", "DEGREE_CELSIUS", "2.E18", "-2.E18")
+    celsius = model("2", "DEGREE_CELSIUS")
+    rounded = model("2", "KELVIN", "-256.")
+    for data in (cancelled, celsius, rounded):
+        _validate_ifcopenshell(data)
+    for left, right in ((cancelled, rounded), (rounded, cancelled)):
+        report, out = _merge_bytes(left, right)
+        assert out is None
+        assert report["conflict"]["kind"] == "incompatible_units"
+        assert report["conflict"]["role"] == "THERMODYNAMICTEMPERATUREUNIT"
+    for left, right in ((cancelled, celsius), (celsius, cancelled)):
+        report, out = _merge_bytes(left, right)
+        assert report["conflict"] is None
+        assert out.count(b"IFCTHERMODYNAMICTEMPERATUREMEASURE(300.),$") == 2
+        _validate_ifcopenshell(out)
+
+
 def test_round1_review_regressions_units_and_dedup_express_valid():
     """Round-1 regression suite covering all 8 findings with full IfcOpenShell EXPRESS validation."""
     ifcopenshell = pytest.importorskip("ifcopenshell")

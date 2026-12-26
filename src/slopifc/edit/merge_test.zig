@@ -414,6 +414,12 @@ test "merge compares offset units in SI without changing implicit temperatures" 
                 "#33=IFCCONVERSIONBASEDUNITWITHOFFSET(#31,.THERMODYNAMICTEMPERATUREUNIT.,'Converted',#32," ++ shift ++ ");\n";
         }
 
+        fn chained(comptime base: []const u8, comptime factor: []const u8, comptime shift: []const u8) []const u8 {
+            return base ++
+                "#34=IFCMEASUREWITHUNIT(IFCTHERMODYNAMICTEMPERATUREMEASURE(" ++ factor ++ "),#33);\n" ++
+                "#35=IFCCONVERSIONBASEDUNITWITHOFFSET(#31,.THERMODYNAMICTEMPERATUREUNIT.,'Chained',#34," ++ shift ++ ");\n";
+        }
+
         fn model(file: []const u8, rows: []const u8, id: []const u8) ![]u8 {
             const units = try std.fmt.allocPrint(a, "(#3,#{s})", .{id});
             defer a.free(units);
@@ -459,9 +465,42 @@ test "merge compares offset units in SI without changing implicit temperatures" 
     try Temp.check(fahrenheit, "33", Temp.converted(Temp.celsius, factor, "-32."), "33", false);
     try Temp.check(fahrenheit, "33", Temp.kelvin, "30", false);
     try Temp.check(fahrenheit, "33", Temp.celsius, "30", false);
-    const via_f = fahrenheit ++ "#34=IFCMEASUREWITHUNIT(IFCTHERMODYNAMICTEMPERATUREMEASURE(1.8),#33);\n";
-    try Temp.check(Temp.celsius, "30", via_f ++ "#35=IFCCONVERSIONBASEDUNITWITHOFFSET(#31,.THERMODYNAMICTEMPERATUREUNIT.,'C',#34,-17.77777777777778);\n", "35", true);
-    try Temp.check(Temp.kelvin, "30", via_f ++ "#35=IFCCONVERSIONBASEDUNITWITHOFFSET(#31,.THERMODYNAMICTEMPERATUREUNIT.,'K',#34,255.3722222222222);\n", "35", true);
+    try Temp.check(Temp.celsius, "30", Temp.chained(fahrenheit, "1.8", "-17.77777777777778"), "35", true);
+    try Temp.check(Temp.kelvin, "30", Temp.chained(fahrenheit, "1.8", "255.3722222222222"), "35", true);
+    try Temp.check(Temp.kelvin, "30", Temp.chained(fahrenheit, "1.8", "255.37222222222221"), "35", false);
+    const split = comptime Temp.converted(Temp.celsius, factor, "16.");
+    try Temp.check(fahrenheit, "33", Temp.chained(split, "1.", "16."), "35", true);
+    try Temp.check(fahrenheit, "33", Temp.chained(split, "1.", "16.000000000000001"), "35", false);
+    const from_c = comptime Temp.converted(Temp.celsius, factor, "32.");
+    const rankine = comptime Temp.chained(fahrenheit, "1.", "459.67");
+    try Temp.check(rankine, "35", Temp.chained(from_c, "1.", "459.67"), "35", true);
+    try Temp.check(rankine, "35", Temp.chained(from_c, "1.", "459.67000000000001"), "35", false);
+    try Temp.check(rankine, "35", Temp.converted(Temp.kelvin, factor, "1.E-20"), "33", false);
+
+    // An unrelated recurring factor is not permission to round its product.
+    const recurring = "0.1122222222222222";
+    const exact_origin = comptime Temp.converted(Temp.kelvin, "1.", "-1.01");
+    try Temp.check(Temp.converted(Temp.kelvin, recurring, "-9."), "33", Temp.chained(exact_origin, recurring, "0."), "35", false);
+
+    // The binary64 origin after the two shifts is 256 K, not 273.15 K.
+    // Neither the final magnitude nor a nearly equal scale proves equality.
+    const large = comptime Temp.converted(Temp.celsius, "1.", "2.E18");
+    const cancelled = comptime Temp.chained(large, "1.", "-2.E18");
+    try Temp.check(cancelled, "35", Temp.celsius, "30", true);
+    try Temp.check(cancelled, "35", Temp.converted(Temp.kelvin, "1.", "-256."), "33", false);
+    try Temp.check(cancelled, "35", Temp.converted(Temp.kelvin, "1.0000000000000001", "-256."), "33", false);
+    try Temp.check(cancelled, "35", Temp.converted(Temp.kelvin, "1.", "-273.150000000000001"), "33", false);
+    try Temp.check(Temp.chained(large, "1.", "-2000000000000000001."), "35", Temp.celsius, "30", false);
+    const mixed = comptime Temp.converted(Temp.celsius, "2.", "500000.");
+    try Temp.check(Temp.chained(mixed, "0.5", "-999727."), "35", Temp.converted(Temp.kelvin, "1.", "-0.15"), "33", true);
+    try Temp.check(Temp.chained(mixed, "0.5", "-999727."), "35", Temp.converted(Temp.kelvin, "1.", "-0.15000000000000001"), "33", false);
+    const swallowed = comptime Temp.converted(Temp.celsius, "1.", "1.E20");
+    try Temp.check(Temp.chained(swallowed, "1.", "-1.E20"), "35", Temp.celsius, "30", true);
+    const unsupported = comptime Temp.converted(Temp.celsius, "1.", "1.E60");
+    try Temp.check(Temp.chained(unsupported, "1.", "-1.E60"), "35", Temp.kelvin, "30", false);
+    const large_kelvin = comptime Temp.converted(Temp.kelvin, "1.", "-1.E18");
+    try Temp.check(Temp.chained(large_kelvin, "1.0000000000000001", "1.E18"), "35", Temp.kelvin, "30", false);
+    try Temp.check(Temp.chained(large_kelvin, "1.", "999999999999999999."), "35", Temp.converted(Temp.kelvin, "1.", "-1."), "33", true);
 
     // Cancellation error is measured in kelvin, independent of the local scale.
     const millikelvin = "#30=IFCSIUNIT(*,.THERMODYNAMICTEMPERATUREUNIT.,.MILLI.,.KELVIN.);\n";

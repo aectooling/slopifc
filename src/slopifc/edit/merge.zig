@@ -2158,42 +2158,21 @@ const Work = struct {
     const ResolvedScale = struct {
         state: enum { resolved, contextual },
         scale: f64 = 1,
-        offset: f64 = 0,
-        /// Largest offset term before cancellation, in SI units.
-        offset_magnitude: f64 = 0,
+        // A scale-only unit (including a derived unit) can have a known
+        // zero origin even when its scale has no bounded decimal form.
         decimal: ?DecimalTransform = null,
         /// 7 SI dimensional exponents (L, M, T, I, Θ, N, J) plus (rad, sr).
         dims: [9]i32 = @splat(0),
 
-        fn offsetTolerance(self: ResolvedScale) f64 {
-            // Cancellation occurs in SI, even for a tiny local unit such
-            // as millikelvin. Bound the allowance for large offset terms.
-            return @min(1e-12, 8 * std.math.floatEps(f64) * self.offset_magnitude);
+        fn zeroOrigin(self: ResolvedScale) bool {
+            const value = self.decimal orelse return true;
+            return value.exact.offset.coefficient == 0;
         }
 
         fn sameOrigin(left: ResolvedScale, right: ResolvedScale) bool {
-            const a = left.offsetTolerance();
-            const b = right.offsetTolerance();
-            // A small, directly specified shift must not inherit the other
-            // unit's cancellation error when comparing it with zero.
-            const left_zero = @abs(left.offset) <= a;
-            const right_zero = @abs(right.offset) <= b;
-            // At large magnitudes even a single binary64 step can be
-            // greater than our entire SI error allowance.
-            const coarse = std.math.floatEps(f64) * @max(@abs(left.offset), @abs(right.offset)) > 1e-12;
-            if (left_zero or right_zero or coarse) {
-                if (left.offset_magnitude == 0 and right.offset_magnitude == 0) return left_zero and right_zero;
-                // A product rounded to 1 can erase a nonzero decimal
-                // remainder. When factors compose to the same exact scale,
-                // compare the original STEP decimal origins, including zero.
-                const lhs = left.decimal orelse return false;
-                const rhs = right.decimal orelse return false;
-                if (std.meta.eql(lhs.scale, rhs.scale)) return std.meta.eql(lhs.offset, rhs.offset);
-                // A rounded reciprocal factor (e.g. 1/1.8) can legitimately
-                // leave both a scale error and a small offset error.
-                return left_zero and right_zero;
-            }
-            return @abs(left.offset - right.offset) <= @max(a, b);
+            const lhs = left.decimal orelse return right.zeroOrigin();
+            const rhs = right.decimal orelse return left.zeroOrigin();
+            return lhs.sameOrigin(rhs);
         }
     };
 
@@ -2287,7 +2266,6 @@ const Work = struct {
             return .{
                 .state = .resolved,
                 .scale = scale,
-                .offset = info.offset,
                 .decimal = DecimalTransform.si(scale, info.offset),
                 .dims = info.dims,
             };
@@ -2311,24 +2289,17 @@ const Work = struct {
                 }
             } else |_| {}
             const scale = factor_val.number * inner.scale;
-            var offset = inner.offset;
-            var magnitude = inner.offset_magnitude;
+            if (!std.math.isFinite(scale) or !(scale > 0)) return .{ .state = .contextual };
             var shift_text: ?[]const u8 = null;
             if (isA(schema, row, "IFCCONVERSIONBASEDUNITWITHOFFSET")) {
                 const conversion = numericValueOf(source, row, 4) orelse return .{ .state = .contextual };
-                const extra = conversion.number;
                 shift_text = conversion.text;
-                // IFC defines local = base / factor + ConversionOffset.
-                // Undo the shift in local units before converting to SI.
-                const shift = extra * scale;
-                offset -= shift;
-                if ((extra != 0 and offset == inner.offset) or
-                    (inner.offset != 0 and offset == -shift)) return .{ .state = .contextual };
-                magnitude = @max(magnitude, @abs(inner.offset), @abs(shift));
             }
-            if (!std.math.isFinite(scale) or !(scale > 0) or !std.math.isFinite(offset)) return .{ .state = .contextual };
             const decimal = if (inner.decimal) |base| base.converted(factor_val.text, shift_text) else null;
-            return .{ .state = .resolved, .scale = scale, .offset = offset, .offset_magnitude = magnitude, .decimal = decimal, .dims = inner.dims };
+            // A rounded intermediate can lose a shift even when the final
+            // origin is small and nonzero. Never infer it from binary64.
+            if (decimal == null and (shift_text != null or !inner.zeroOrigin())) return .{ .state = .contextual };
+            return .{ .state = .resolved, .scale = scale, .decimal = decimal, .dims = inner.dims };
         }
         if (isA(schema, row, "IFCDERIVEDUNIT")) {
             const ids = refList(self.a, attr(source, row, "Elements") orelse "") catch |err| switch (err) {
@@ -2347,9 +2318,7 @@ const Work = struct {
                 const exp_i32 = std.math.cast(i32, exp_val.integer) orelse return .{ .state = .contextual };
                 const unit_row = source.byID(unit_id) orelse return .{ .state = .contextual };
                 const inner = try self.resolveUnitScale(side, unit_row, depth + 1);
-                if (inner.state != .resolved or inner.offset != 0) return .{ .state = .contextual };
-                if (inner.offset_magnitude != 0 and (inner.decimal == null or inner.decimal.?.offset.coefficient != 0))
-                    return .{ .state = .contextual };
+                if (inner.state != .resolved or !inner.zeroOrigin()) return .{ .state = .contextual };
                 for (0..dims.len) |i| {
                     const term = std.math.mul(i32, inner.dims[i], exp_i32) catch return .{ .state = .contextual };
                     dims[i] = std.math.add(i32, dims[i], term) catch return .{ .state = .contextual };
@@ -2357,7 +2326,7 @@ const Work = struct {
                 scale *= std.math.pow(f64, inner.scale, @floatFromInt(exp_val.integer));
             }
             if (!std.math.isFinite(scale) or !(scale > 0)) return .{ .state = .contextual };
-            return .{ .state = .resolved, .scale = scale, .offset = 0, .dims = dims };
+            return .{ .state = .resolved, .scale = scale, .dims = dims };
         }
         return .{ .state = .contextual };
     }
@@ -3857,12 +3826,33 @@ fn isOmittedOrEmptyAttr(raw: []const u8) bool {
     };
 }
 
-// A bounded decimal calculation alongside the binary transform resolves
-// cancellation without accepting a nonzero remainder as zero. Exhausting
-// the coefficient width leaves the comparison unproven, never truncated.
+// Compose the STEP decimals before comparing origins. Exhausting the
+// coefficient width leaves the comparison unproven, never truncated.
 const DecimalTransform = struct {
-    scale: Decimal,
-    offset: Decimal,
+    exact: Affine,
+    // A rounded 1/1.8 factor also admits a representation in ninths
+    // of an SI unit. Keep it separate from the literal STEP transform.
+    ninths: ?Affine = null,
+
+    const nine = Decimal.normalized(9, 0);
+
+    const Affine = struct {
+        scale: Decimal,
+        offset: Decimal,
+
+        fn inNinths(self: Affine) ?Affine {
+            return .{
+                .scale = self.scale.times(nine) orelse return null,
+                .offset = self.offset.times(nine) orelse return null,
+            };
+        }
+
+        fn shifted(scale: Decimal, offset: Decimal, shift: Decimal) ?Affine {
+            // IFC defines local = base / factor + ConversionOffset.
+            const delta = scale.times(shift) orelse return null;
+            return .{ .scale = scale, .offset = offset.minus(delta) orelse return null };
+        }
+    };
 
     const Decimal = struct {
         coefficient: i128,
@@ -3919,25 +3909,82 @@ const DecimalTransform = struct {
             const right = b.aligned(power) orelse return null;
             return normalized(std.math.sub(i128, left, right) catch return null, power);
         }
+
+        // Require at least 15 significant digits and correct rounding at
+        // the supplied last place. Multiplying by nine leaves at most four
+        // units of error there. The Fahrenheit ratio and inverse shifts
+        // (5, 5 * 32 and 5 * 459.67) need at most two decimal places.
+        fn roundedNinths(self: Decimal) ?Decimal {
+            if (@abs(self.coefficient) < 100_000_000_000_000) return null;
+            const product = std.math.mul(i128, self.coefficient, 9) catch return null;
+            const last = @mod(product, 10);
+            if (last == 5) return null;
+            const error_units = if (last < 5) last else last - 10;
+            const numerator = normalized(std.math.sub(i128, product, error_units) catch return null, self.exponent);
+            if (numerator.exponent < -2) return null;
+            return numerator;
+        }
+
+        fn withinOriginLimit(self: Decimal) bool {
+            if (self.coefficient == 0) return true;
+            if (self.exponent > -12) return false;
+            // If the aligned bound exceeds i128 it exceeds every possible
+            // coefficient at this exponent.
+            const limit = normalized(1, -12).aligned(self.exponent) orelse return true;
+            return @abs(self.coefficient) <= limit;
+        }
     };
 
     fn si(scale: f64, offset: f64) DecimalTransform {
         // All SI scales here are powers of ten. The only nonzero origin
         // is Celsius, defined to hundredths of a kelvin.
-        return .{
+        return .{ .exact = .{
             .scale = Decimal.normalized(1, @intFromFloat(@round(@log10(scale)))),
             .offset = Decimal.normalized(@intFromFloat(@round(offset * 100)), -2),
+        } };
+    }
+
+    fn converted(self: DecimalTransform, factor_text: []const u8, shift_text: ?[]const u8) ?DecimalTransform {
+        const factor = Decimal.parse(factor_text) orelse return null;
+        const shift = Decimal.parse(shift_text orelse "0") orelse return null;
+        const scale = self.exact.scale.times(factor) orelse return null;
+        return .{
+            .exact = Affine.shifted(scale, self.exact.offset, shift) orelse return null,
+            .ninths = self.convertNinths(factor, shift),
         };
     }
 
-    fn converted(self: DecimalTransform, factor: []const u8, shift: ?[]const u8) ?DecimalTransform {
-        const scale = self.scale.times(Decimal.parse(factor) orelse return null) orelse return null;
-        var offset = self.offset;
-        if (shift) |text| {
-            const delta = scale.times(Decimal.parse(text) orelse return null) orelse return null;
-            offset = offset.minus(delta) orelse return null;
+    fn convertNinths(self: DecimalTransform, factor: Decimal, shift: Decimal) ?Affine {
+        if (self.ninths) |base| {
+            const scale = base.scale.times(factor) orelse return null;
+            // Converting back through 1.8 can also require a rounded
+            // shift, e.g. 459.67 / 1.8. Cancel its denominator exactly.
+            if (@rem(scale.coefficient, 9) == 0 and @rem(base.offset.coefficient, 9) != 0) {
+                if (shift.roundedNinths()) |numerator| {
+                    const units = Decimal.normalized(@divExact(scale.coefficient, 9), scale.exponent);
+                    const delta = units.times(numerator) orelse return null;
+                    const offset = base.offset.minus(delta) orelse return null;
+                    if (@rem(offset.coefficient, 9) == 0) return .{ .scale = scale, .offset = offset };
+                }
+            }
+            return Affine.shifted(scale, base.offset, shift);
         }
-        return .{ .scale = scale, .offset = offset };
+        const numerator = factor.roundedNinths() orelse return null;
+        if (!std.meta.eql(numerator, Decimal.normalized(5, 0))) return null;
+        const scale = self.exact.scale.times(numerator) orelse return null;
+        return Affine.shifted(scale, self.exact.offset.times(nine) orelse return null, shift);
+    }
+
+    fn sameOrigin(left: DecimalTransform, right: DecimalTransform) bool {
+        if (std.meta.eql(left.exact.offset, right.exact.offset)) return true;
+        if (left.ninths == null and right.ninths == null) return false;
+        // Only allow a bounded discrepancy explained by the reciprocal.
+        // Compare the complete maps, including any later shifts, exactly.
+        const difference = left.exact.offset.minus(right.exact.offset) orelse return false;
+        if (!difference.withinOriginLimit()) return false;
+        const lhs = left.ninths orelse left.exact.inNinths() orelse return false;
+        const rhs = right.ninths orelse right.exact.inNinths() orelse return false;
+        return std.meta.eql(lhs, rhs);
     }
 };
 
