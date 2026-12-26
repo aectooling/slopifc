@@ -441,6 +441,68 @@ def test_factor_order_before_common_shift(explicit):
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_exact_identity_factors_do_not_change_a_shift(explicit):
+    # Half of this scale looks like a rounded reciprocal. The half and
+    # double together must leave the declared scale and all its digits alone.
+    scale = "1.1111111111111112"
+    direct = _scaled_shift((scale,), "125.")
+    for factors in permutations(("0.5", "2.", scale)):
+        _assert_both_orders(direct, _scaled_shift(factors, "125."), explicit)
+        _assert_both_orders(direct, _scaled_shift(factors, "125.00000000000001"), explicit, "different")
+
+    # A unit product need not be a pair, or adjacent in the declaration.
+    origin = "-273.15"
+    direct = _scaled_shift((scale,), "125.", origin)
+    grouped = ("0.5", scale, "0.25", "8.")
+    _assert_both_orders(direct, _scaled_shift(grouped, "125.", origin), explicit)
+    _assert_both_orders(direct, _scaled_shift(grouped, "125.00000000000001", origin), explicit, "different")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_opposite_translations_use_one_effective_scale(explicit):
+    factor, third = "0.5555555555555556", "0.3333333333333333"
+
+    def unit(origin, *shifts):
+        number = 20 + 3 * len(shifts)
+        base = _conversion(factor, origin, _si("KELVIN", number + 6), number + 3)
+        result = _conversion(third, None, base, number)
+        for multiplier, offset in shifts:
+            number -= 3
+            result = _conversion(multiplier, offset, result, number)
+        return result
+
+    # The declared product of a rounded third and three is just below
+    # one. Switching to the recovered ratio mid-pair can erase a whole degree.
+    for origin, changed in [("-450.", "-451."), ("-459.67", "-460.67")]:
+        plain = unit(origin, ("3.", None))
+        different = unit(changed, ("3.", None))
+        for tail in [(("1.", "-1.E16"),), (("2.", None), ("0.5", "-1.E16"))]:
+            cancelled = unit(origin, ("3.", "1.E16"), *tail)
+            _assert_both_orders(cancelled, plain, explicit)
+            _assert_both_orders(cancelled, different, explicit, "different")
+
+    direct = unit("-459.67", ("3.", "3."))
+    split = unit("-459.67", ("3.", "1."), ("1.", "2."))
+    _assert_both_orders(split, direct, explicit)
+    _assert_both_orders(split, unit("-459.67", ("3.", "3.0000000000000001")), explicit, "different")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_cancelled_translations_leave_factors_for_later_shifts(explicit):
+    # The third and the final multiplier still form a single product
+    # after the intervening translations cancel at a nonzero origin.
+    first = _conversion("0.5555555555555556", "-459.67", _si("KELVIN", 32), 29)
+    third = "0.3333333333333333"
+    plain = _conversion(third, None, first, 26)
+    shifted = _conversion(third, "-6.", first, 26)
+    for multiplier, opposite in [("1.", "6."), ("2.", "3.")]:
+        direct = _conversion("3.", "3.", _conversion(multiplier, None, plain, 23))
+        cancelled = _conversion(multiplier, opposite, shifted, 23)
+        _assert_both_orders(direct, _conversion("3.", "3.", cancelled), explicit)
+        _assert_both_orders(direct, _conversion("3.", "3.000000000000001", cancelled), explicit, "different")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
 def test_declared_product_at_nonzero_origin(explicit):
     third = "0.3333333333333333"
     for factor, literal, shift, prefix, one_kelvin in [
