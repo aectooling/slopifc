@@ -55,18 +55,18 @@ async function mergeAndValidate(targetBytes: Uint8Array, donorBytes: Uint8Array)
   }
 }
 
-describe('merge unit union and conflict diagnostics (#249)', () => {
-  const makeUnitFile = (what: string, units: string, extra = '') => new TextEncoder().encode(
-    `ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;DATA;\n` +
-    `#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);#3=IFCUNITASSIGNMENT((${units}));\n` +
-    `#4=IFCAXIS2PLACEMENT3D(#6,$,$);#6=IFCCARTESIANPOINT((0.,0.,0.));#7=IFCLOCALPLACEMENT($,#4);\n` +
-    `#20=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);#21=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);${units.includes('#22') ? '#22=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);' : ''}\n` +
-    extra +
-    `#10=IFCBUILDING('0000000000000000000010',$,'House',$,$,#7,$,$,.ELEMENT.,$,$,$);\n` +
-    `#13=IFCRELAGGREGATES('${what}000000000000000000013',$,$,$,#1,(#10));#14=IFCDOOR('${what}000000000000000000014',$,'Door',$,$,#7,$,$,2100.,900.,.DOOR.,.SINGLE_SWING_LEFT.,$);\n` +
-    `#15=IFCRELCONTAINEDINSPATIALSTRUCTURE('${what}000000000000000000015',$,$,$,(#14),#10);ENDSEC;END-ISO-10303-21;\n`,
-  )
+const makeUnitFile = (what: string, units: string, extra = '') => new TextEncoder().encode(
+  `ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;DATA;\n` +
+  `#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);#3=IFCUNITASSIGNMENT((${units}));\n` +
+  `#4=IFCAXIS2PLACEMENT3D(#6,$,$);#6=IFCCARTESIANPOINT((0.,0.,0.));#7=IFCLOCALPLACEMENT($,#4);\n` +
+  `#20=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);#21=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);${units.includes('#22') ? '#22=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);' : ''}\n` +
+  extra +
+  `#10=IFCBUILDING('0000000000000000000010',$,'House',$,$,#7,$,$,.ELEMENT.,$,$,$);\n` +
+  `#13=IFCRELAGGREGATES('${what}000000000000000000013',$,$,$,#1,(#10));#14=IFCDOOR('${what}000000000000000000014',$,'Door',$,$,#7,$,$,2100.,900.,.DOOR.,.SINGLE_SWING_LEFT.,$);\n` +
+  `#15=IFCRELCONTAINEDINSPATIALSTRUCTURE('${what}000000000000000000015',$,$,$,(#14),#10);ENDSEC;END-ISO-10303-21;\n`,
+)
 
+describe('merge unit union and conflict diagnostics (#249)', () => {
   it('merges files whose unit lists differ in length when no unit contradicts', async () => {
     for (const [a, b, expectedUnits] of [
       ['#20,#21', '#20,#21', 2],
@@ -82,7 +82,7 @@ describe('merge unit union and conflict diagnostics (#249)', () => {
     }
   })
 
-  it('reuses a density enumeration when the derived unit precedes its dependencies', async () => {
+  it('reuses a density enumeration when a component is assigned last, first or only on one side', async () => {
     const extra =
       '#23=IFCDERIVEDUNITELEMENT(#22,1);\n' +
       '#24=IFCDERIVEDUNITELEMENT(#20,-3);\n' +
@@ -90,11 +90,14 @@ describe('merge unit union and conflict diagnostics (#249)', () => {
       "#41=IFCPROPERTYENUMERATION('Density',(IFCMASSDENSITYMEASURE(700.)),#25);\n"
     const a = makeUnitFile('1', '#25,#20,#22', extra)
     const b = makeUnitFile('2', '#22,#20,#25', extra)
-    for (const [target, donor] of [[a, b], [b, a]] as const) {
+    const subset = makeUnitFile('2', '#20,#25', extra + '#22=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);\n')
+    for (const [target, donor] of [[a, b], [b, a], [a, subset], [subset, a]] as const) {
       const res = await mergeAndValidate(target, donor)
       expect(res.conflict).toBeNull()
+      expect(countType(res.text!, 'IFCSIUNIT')).toBe(3)
       expect(countType(res.text!, 'IFCDERIVEDUNIT')).toBe(1)
       expect(countType(res.text!, 'IFCPROPERTYENUMERATION')).toBe(1)
+      expect(res.text).toContain("=IFCPROPERTYENUMERATION('Density',(IFCMASSDENSITYMEASURE(700.)),#25)")
     }
   })
 
@@ -152,6 +155,28 @@ describe('merge unit union and conflict diagnostics (#249)', () => {
 })
 
 describe('merge material and surface style deduplication (#248)', () => {
+  it('matches an existing usage through equal copies of its set and material', async () => {
+    const model = (tag: string, offset: string, copies: string) => makeUnitFile(tag, '#20',
+      copies +
+      "#50=IFCMATERIAL('Oak',$,'wood');#51=IFCMATERIALLAYER(#50,0.1,$,$,$,$,$);#52=IFCMATERIALLAYERSET((#51),'Panel',$);\n" +
+      `#53=IFCMATERIALLAYERSETUSAGE(#52,.AXIS2.,.POSITIVE.,${offset},$);\n` +
+      `#55=IFCRELASSOCIATESMATERIAL('${tag}000000000000000000055',$,$,$,(#14),#53);\n`,
+    )
+    const target = model('1', '0.2',
+      "#40=IFCMATERIAL('Oak',$,'wood');#41=IFCMATERIALLAYER(#40,0.1,$,$,$,$,$);#42=IFCMATERIALLAYERSET((#41),'Panel',$);\n" +
+      '#43=IFCMATERIALLAYERSETUSAGE(#42,.AXIS2.,.POSITIVE.,0.1,$);\n' +
+      "#44=IFCWALL('1000000000000000000044',$,'Wall A',$,$,#7,$,$,$);\n" +
+      "#45=IFCRELASSOCIATESMATERIAL('1000000000000000000045',$,$,$,(#44),#43);\n")
+    for (const [offset, usages] of [['0.2', 2], ['0.3', 3]] as const) {
+      const res = await mergeAndValidate(target, model('2', offset, ''))
+      expect(res.conflict).toBeNull()
+      expect(countType(res.text!, 'IFCMATERIAL')).toBe(2)
+      expect(countType(res.text!, 'IFCMATERIALLAYERSET')).toBe(2)
+      expect(countType(res.text!, 'IFCMATERIALLAYERSETUSAGE')).toBe(usages)
+      expect(res.text).toContain('#53=IFCMATERIALLAYERSETUSAGE(#52,.AXIS2.,.POSITIVE.,0.2,$);')
+    }
+  })
+
   it('matches Ash and Oak slabs independently when their RGBA values are identical', async () => {
     const runtime = await createSlopIfc({ wasmBinary })
     const build = async (name: string, finishes: string[]) => {

@@ -388,7 +388,7 @@ test "merge anchors chained conversion and derived units in dependency order" {
     defer a.free(rhs);
     const left = try std.mem.replaceOwned(u8, a, lhs, "(#3)", "(#39,#35,#32,#36,#3)");
     defer a.free(left);
-    for ([_][]const u8{ "(#3,#32,#35,#36,#39)", "(#35,#36,#39,#3,#32)", "(#39,#35,#32,#36,#3)" }) |order| {
+    for ([_][]const u8{ "(#3,#32,#35,#36,#39)", "(#35,#36,#39,#3,#32)", "(#39,#35,#32,#36,#3)", "(#39,#3)", "(#3)" }) |order| {
         const right = try std.mem.replaceOwned(u8, a, rhs, "(#3)", order);
         defer a.free(right);
         for ([_]bool{ false, true }) |reverse| {
@@ -397,7 +397,34 @@ test "merge anchors chained conversion and derived units in dependency order" {
             try eq(@as(usize, 2), countTag(bytes, "=IFCCONVERSIONBASEDUNIT("));
             try eq(@as(usize, 1), countTag(bytes, "=IFCDERIVEDUNIT("));
             try eq(@as(usize, 1), countTag(bytes, "=IFCPROPERTYENUMERATION("));
+            try eq(@as(usize, 2), countTag(bytes, "=IFCSIUNIT("));
         }
+    }
+}
+
+test "merge uses equivalent explicit unit copies without changing the target default" {
+    const kg = "=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);\n";
+    const weight =
+        \\#40=IFCPROPERTYENUMERATION('Weight',(IFCMASSMEASURE(2.)),#30);
+        \\
+    ;
+    const right = try withMergeRows(donor, weight ++ "#30" ++ kg ++
+        "#41=IFCPROPERTYSINGLEVALUE('Other',$,IFCMASSMEASURE(3.),#30);\n");
+    defer a.free(right);
+    for ([_][]const u8{ "#30" ++ kg ++ "#80" ++ kg, "#80" ++ kg ++ "#30" ++ kg }) |units| {
+        const rows = try std.mem.concat(a, u8, &.{ units, weight });
+        defer a.free(rows);
+        const file = try withMergeRows(target, rows);
+        defer a.free(file);
+        const left = try std.mem.replaceOwned(u8, a, file, "(#3)", "(#3,#80)");
+        defer a.free(left);
+        const bytes = try mergeChecked(left, right);
+        defer a.free(bytes);
+        try eq(@as(usize, 3), countTag(bytes, "=IFCSIUNIT("));
+        try eq(@as(usize, 1), countTag(bytes, "=IFCPROPERTYENUMERATION("));
+        try expect(std.mem.indexOf(u8, bytes, weight) != null);
+        try expect(std.mem.indexOf(u8, bytes, "IFCUNITASSIGNMENT((#3,#80))") != null);
+        try expect(std.mem.indexOf(u8, bytes, "IFCPROPERTYSINGLEVALUE('Other',$,IFCMASSMEASURE(3.),#80)") != null);
     }
 }
 
@@ -617,6 +644,57 @@ test "merge compares equal target styles through assignments and material repres
         try eq(@as(usize, 3), countTag(bytes, tag));
     }
     try expect(std.mem.indexOf(u8, bytes, "IFCSTYLEDITEM($,(#63),'extra')") != null);
+}
+
+test "merge compares equal material and set copies through profiles, usages, constituents and lists" {
+    const shared =
+        \\#50=IFCMATERIAL('Oak',$,'wood');
+        \\#51=IFCMATERIAL('Steel',$,'metal');
+        \\#52=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.1,0.2);
+        \\#53=IFCMATERIALPROFILE('Core',$,#50,#52,$,$);
+        \\#54=IFCMATERIALPROFILESET('Panel',$,(#53),$);
+        \\#55=IFCMATERIALPROFILESETUSAGE(#54,2,$);
+        \\#56=IFCMATERIALCONSTITUENT('Core',$,#50,$,$);
+        \\#57=IFCMATERIALCONSTITUENT('Skin',$,#51,$,$);
+        \\#58=IFCMATERIALLIST((#50,#51));
+        \\#60=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.3,0.4);
+        \\#61=IFCMATERIALPROFILE('Start',$,#51,#60,$,$);
+        \\#62=IFCMATERIALPROFILESET('Start',$,(#61),$);
+        \\#63=IFCMATERIALPROFILESETUSAGETAPERING(#62,1,$,#54,2);
+        \\
+    ;
+    const copies =
+        \\#40=IFCMATERIAL('Oak',$,'wood');
+        \\#42=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.1,0.2);
+        \\#43=IFCMATERIALPROFILE('Core',$,#40,#42,$,$);
+        \\#44=IFCMATERIALPROFILESET('Panel',$,(#43),$);
+        \\#45=IFCMATERIALPROFILESETUSAGE(#44,1,$);
+        \\#46=IFCMATERIALPROFILESETUSAGETAPERING(#62,1,$,#44,1);
+        \\#59=IFCMATERIALCONSTITUENTSET('Panel',$,(#56,#57));
+        \\
+    ;
+    // Constituents form a SET. The reversed LIST and changed cardinal
+    // point are distinct, even though their child records all match.
+    const right = try withMergeRows(donor, shared ++
+        \\#59=IFCMATERIALCONSTITUENTSET('Panel',$,(#57,#56));
+        \\#70=IFCMATERIALLIST((#51,#50));
+        \\#71=IFCMATERIALPROFILESETUSAGE(#54,3,$);
+    );
+    defer a.free(right);
+    for ([_][]const u8{ copies ++ shared, shared ++ copies }) |rows| {
+        const left = try withMergeRows(target, rows);
+        defer a.free(left);
+        const bytes = try mergeChecked(left, right);
+        defer a.free(bytes);
+        try eq(@as(usize, 3), countTag(bytes, "=IFCMATERIAL("));
+        try eq(@as(usize, 3), countTag(bytes, "=IFCMATERIALPROFILESET("));
+        try eq(@as(usize, 3), countTag(bytes, "=IFCMATERIALPROFILESETUSAGE("));
+        try eq(@as(usize, 2), countTag(bytes, "=IFCMATERIALPROFILESETUSAGETAPERING("));
+        try eq(@as(usize, 1), countTag(bytes, "=IFCMATERIALCONSTITUENTSET("));
+        try eq(@as(usize, 2), countTag(bytes, "=IFCMATERIALLIST("));
+        try expect(std.mem.indexOf(u8, bytes, "#55=IFCMATERIALPROFILESETUSAGE(#54,2,$)") != null);
+        try expect(std.mem.indexOf(u8, bytes, "IFCMATERIALLIST((#51,#40))") != null);
+    }
 }
 
 test "merge deduplicates equal surface styles, colours, materials, and material sets (#248)" {

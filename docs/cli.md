@@ -328,8 +328,11 @@ joins compatible shared spatial anchors. Georeferenced merges require matching
 coordinate operations: the same origin, rotation, and scale, not only the same
 map/CRS. Project unit lists may differ in length as long as no assigned
 `UnitType` contradicts; the merged `IfcUnitAssignment` contains the union of
-both files' units. Merge matches the dependencies of derived and conversion
-units first, regardless of their order in the assignment.
+both files' assigned units. Explicit units and their derived or conversion
+dependencies can match even when only one project assigns them, or neither
+does. Merge compares their subtypes, values and bindings independently of
+statement order. An explicit unit becomes a project default only if at least
+one input project assigns it.
 Merge refuses with `incompatible_units` (naming the
 conflicting `UnitType` in `role`) when both files assign incompatible units for
 the same `UnitType`, or when one file omits a `UnitType` assigned by the other
@@ -350,7 +353,11 @@ lighting, refraction, and texture elements), `IfcPresentationStyleAssignment`,
 and `IfcMaterial` (and composite material sets and usages) when their attached
 `IfcMaterialProperties` and `IfcMaterialDefinitionRepresentation` also match.
 Named styles can match whether they share identical colours and shading
-or use separate copies. Merge retains the target's existing palette.
+or use separate copies. Layers, profiles, constituents and material lists
+can likewise refer to separate copies of equivalent materials. Usages can
+match through equivalent sets, including both ends of a tapered profile.
+Merge preserves list order and keeps the target's existing palette and
+material assemblies intact.
 Where any value, colour, or attached property differs, both records stay
 separate. Merge checks whether each attachment owns its descendants or
 refers to a record already matched to the same target. For example, a

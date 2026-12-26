@@ -903,15 +903,19 @@ def _both_orders(model):
     ("#22,#20,#25", "#25,#22,#20", False),
     ("#20,#25,#22", "#22,#25,#20", True),
     ("#25,#20", "#25,#20,#26", True),
+    ("#25,#20,#22", "#20,#25", True),
+    ("#22,#20,#25", "#25,#20", False),
+    ("#25,#20,#22", "#20", False),
 ])
 def test_explicit_density_uses_project_unit_in_any_assignment_order(left, right, enumeration):
     def model(tag):
         units = left if tag == "1" else right
+        elements = "#23,#24" if tag == "1" else "#24,#23"
         extra = (
             "#22=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);\n"
             "#23=IFCDERIVEDUNITELEMENT(#22,1);\n"
             "#24=IFCDERIVEDUNITELEMENT(#20,-3);\n"
-            "#25=IFCDERIVEDUNIT((#23,#24),.MASSDENSITYUNIT.,$);\n"
+            f"#25=IFCDERIVEDUNIT(({elements}),.MASSDENSITYUNIT.,$);\n"
         )
         if "#26" in units:
             extra += "#26=IFCSIUNIT(*,.TIMEUNIT.,$,.SECOND.);\n"
@@ -936,6 +940,9 @@ def test_explicit_density_uses_project_unit_in_any_assignment_order(left, right,
         density, = merged.by_type("IfcDerivedUnit")
         assignment, = merged.by_type("IfcUnitAssignment")
         assert density in assignment.Units
+        mass, = [u for u in merged.by_type("IfcSIUnit") if u.UnitType == "MASSUNIT"]
+        assert (mass in assignment.Units) == ("#22" in left or "#22" in right)
+        assert {e.Unit for e in density.Elements if e.Exponent == 1} == {mass}
         owner, = merged.by_type("IfcPropertyEnumeration" if enumeration else "IfcMaterial")
         for wall in merged.by_type("IfcWall"):
             if enumeration:
@@ -944,6 +951,105 @@ def test_explicit_density_uses_project_unit_in_any_assignment_order(left, right,
             else:
                 assert wall.HasAssociations[0].RelatingMaterial == owner
                 assert owner.HasProperties[0].Properties[0].Unit == density
+
+
+@pytest.mark.parametrize("assign", ["1", ""])
+def test_reuse_explicit_mass_across_enum_material_and_wall(assign):
+    def model(tag):
+        unit = "#22=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);\n"
+        rows = (
+            "#41=IFCPROPERTYENUMERATION('Weight',(IFCMASSMEASURE(2.)),#22);\n"
+            "#42=IFCPROPERTYENUMERATEDVALUE('Weight',$,(IFCMASSMEASURE(2.)),#41);\n"
+            "#43=IFCPROPERTYSINGLEVALUE('Other',$,IFCMASSMEASURE(5.),#22);\n"
+            f"#44=IFCPROPERTYSET('{tag}000000000000000000044',$,'P',$,(#42,#43));\n"
+            f"#45=IFCRELDEFINESBYPROPERTIES('{tag}000000000000000000045',$,$,$,(#14),#44);\n"
+            "#50=IFCMATERIAL('Oak',$,'wood');\n"
+            "#51=IFCPROPERTYSINGLEVALUE('Weight',$,IFCMASSMEASURE(2.),#22);\n"
+            "#52=IFCMATERIALPROPERTIES('P',$,(#51),#50);\n"
+            f"#53=IFCRELASSOCIATESMATERIAL('{tag}000000000000000000053',$,$,$,(#14),#50);\n"
+        )
+        return base_ifc(tag, "#20,#22" if tag in assign else "#20", unit + rows if tag == "1" else rows + unit)
+
+    for left, right in _both_orders(model):
+        merged = _merged_model(left, right)
+        enum, = merged.by_type("IfcPropertyEnumeration")
+        material, = merged.by_type("IfcMaterial")
+        assignment, = merged.by_type("IfcUnitAssignment")
+        assert len(assignment.Units) == 1 + bool(assign)
+        assert (enum.Unit in assignment.Units) == bool(assign)
+        assert enum.Unit.Prefix == "KILO"
+        assert material.HasProperties[0].Properties[0].Unit == enum.Unit
+        assert len(merged.by_type("IfcSIUnit")) == 2
+        for wall in merged.by_type("IfcWall"):
+            assert wall.HasAssociations[0].RelatingMaterial == material
+            props = {p.Name: p for p in wall.IsDefinedBy[0].RelatingPropertyDefinition.HasProperties}
+            assert props["Weight"].EnumerationReference == enum
+            assert props["Other"].Unit == enum.Unit
+
+        if assign:
+            # An explicit kilogram elsewhere does not supply a missing default.
+            def implicit(data):
+                if b"IFCUNITASSIGNMENT((#20))" in data:
+                    return data.replace(b"IFCMASSMEASURE(5.),#22", b"IFCMASSMEASURE(5.),$")
+                return data
+
+            report, data = _merge_bytes(implicit(left), implicit(right))
+            assert data is None and report["conflict"]["kind"] == "incompatible_units"
+            assert report["conflict"]["role"] == "MASSUNIT"
+
+
+@pytest.mark.parametrize("change", ["none", "thickness", "property", "external"])
+def test_layer_assembly_matches_through_equal_material_copies(change):
+    def assembly(tag, n, name, wall, thickness):
+        return (
+            f"#{n+1}=IFCMATERIALLAYER(#{n},{thickness},$,$,$,$,$);\n"
+            f"#{n+2}=IFCMATERIALLAYERSET((#{n+1}),'Assembly {name}',$);\n"
+            f"#{n+3}=IFCMATERIALLAYERSETUSAGE(#{n+2},.AXIS2.,.POSITIVE.,0.,$);\n"
+            f"#{n+4}=IFCRELASSOCIATESMATERIAL('{tag}{n+4:021}',$,$,$,(#{wall}),#{n+3});\n"
+        )
+
+    def oak(n):
+        return f"#{n}=IFCMATERIAL('Oak',$,'wood');\n"
+
+    rows = (
+        assembly("1", 40, "A", 60, "0.1") + assembly("1", 50, "B", 14, "0.1")
+        + "#60=IFCWALL('1000000000000000000060',$,'Wall A',$,$,#7,$,$,$);\n"
+    )
+    if change == "property":
+        rows += (
+            "#61=IFCPROPERTYSINGLEVALUE('Finish',$,IFCLABEL('Gloss'),$);\n"
+            "#62=IFCMATERIALPROPERTIES('P',$,(#61),#50);\n"
+        )
+    if change == "external":
+        rows += (
+            "#61=IFCCLASSIFICATIONREFERENCE('https://example.org/','B','Board',$,$,$);\n"
+            "#62=IFCEXTERNALREFERENCERELATIONSHIP($,$,#61,(#50));\n"
+        )
+    thickness = "0.3" if change == "thickness" else "0.1"
+    donor = base_ifc("2", "#20", oak(50) + assembly("2", 50, "B", 14, thickness))
+    _validate_ifcopenshell(donor)
+    for declarations in (oak(40) + oak(50), oak(50) + oak(40)):
+        target = base_ifc("1", "#20", declarations + rows).replace(b"(#14),#10", b"(#14,#60),#10")
+        _validate_ifcopenshell(target)
+        merged = _merged_model(target, donor)
+        expected = 2 if change == "none" else 3
+        assert len(merged.by_type("IfcMaterialLayerSet")) == expected
+        assert len(merged.by_type("IfcMaterialLayerSetUsage")) == expected
+        assert len(merged.by_type("IfcMaterial")) == 2
+        assert merged[43].ForLayerSet.MaterialLayers[0].Material == merged[40]
+        assert merged[53].ForLayerSet.MaterialLayers[0].Material == merged[50]
+        wall, = (w for w in merged.by_type("IfcWall") if w.GlobalId.startswith("2"))
+        usage = wall.HasAssociations[0].RelatingMaterial
+        assert (usage == merged[53]) == (change == "none")
+        assert usage.ForLayerSet.LayerSetName == "Assembly B"
+        layer, = usage.ForLayerSet.MaterialLayers
+        assert layer.LayerThickness == float(thickness)
+        if change in ("property", "external"):
+            assert layer.Material == merged[40]
+            if change == "property":
+                assert merged[62].Material == merged[50]
+            else:
+                assert merged[62].RelatedResourceObjects == (merged[50],)
 
 
 @pytest.mark.parametrize("first,second,size", [
