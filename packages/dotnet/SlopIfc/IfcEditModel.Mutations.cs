@@ -147,10 +147,12 @@ public sealed partial class IfcEditModel
         }
     }
 
+    /// <summary>Edit a scalar or select one value from an enumerated property. A referenced enumeration constrains both type and value.</summary>
     public IfcMutationResult SetProperty(ulong id, string set, string property, IfcEditValue value,
         IfcNamedPropertyOptions? options = null, ulong? expectedRevision = null, CancellationToken cancellationToken = default) =>
         SetPropertyCore(id, default, false, set, property, value, options, expectedRevision, cancellationToken);
 
+    /// <summary>Edit a scalar or select one enumerated value atomically across the selected products.</summary>
     public IfcMutationResult SetProperty(ReadOnlySpan<ulong> products, string set, string property, IfcEditValue value,
         IfcNamedPropertyOptions? options = null, ulong? expectedRevision = null, CancellationToken cancellationToken = default) =>
         SetPropertyCore(0, products, true, set, property, value, options, expectedRevision, cancellationToken);

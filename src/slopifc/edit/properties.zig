@@ -5,6 +5,7 @@ const wasm_sort = cold_host.wasm_sort;
 const edit = cold_host.overlay;
 const checks = cold_host.checks;
 const Value = edit.values.Value;
+const lazy = cold_host.parser_lazy_value;
 const Tokenizer = cold_host.parser_step_tokenizer.LazyTokenizer;
 const strings = cold_host.parser_step_string;
 const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
@@ -1298,8 +1299,16 @@ pub const Batch = struct {
         return self.problem(id, error.NotPropertySet, "IFCPROPERTYSET");
     }
 
-    fn writeValue(self: *Batch, kind: SetKind, id: u64, request: Edit) !void {
-        if (kind == .quantity) return self.o.setAttribute(self.base, id, 3, request.value);
+    fn checkPropertyType(self: *Batch, kind: SetKind, id: u64) !bool {
+        if (kind == .property and self.o.stagedState(self.base, try rowFor(self.o, self.base, id)).record.type_id == self.base.schema.entityIndex("IFCPROPERTYENUMERATEDVALUE")) return true;
+        try self.requireType(id, if (kind == .quantity) "IFCPHYSICALSIMPLEQUANTITY" else "IFCPROPERTYSINGLEVALUE", error.NotSingleValue);
+        return false;
+    }
+
+    fn writeValue(self: *Batch, checked: Checked, id: u64, request: Edit) !void {
+        if (checked.enumerated and request.value != .omitted)
+            return self.o.setAttribute(self.base, id, 2, .{ .list = &.{request.value} });
+        if (checked.kind == .quantity) return self.o.setAttribute(self.base, id, 3, request.value);
         return self.o.setPropertyValue(self.base, id, request.value, request.value_type);
     }
 
@@ -1325,7 +1334,7 @@ pub const Batch = struct {
         // Resolve existence before testing membership: an absent property is
         // different from an existing property belonging to another definition.
         const property_text = try record(self.o, self.base, request.property);
-        try self.requireType(request.property, if (kind == .quantity) "IFCPHYSICALSIMPLEQUANTITY" else "IFCPROPERTYSINGLEVALUE", error.NotSingleValue);
+        _ = try self.checkPropertyType(kind, request.property);
         const members = try references(self.a(), edit.EditOverlay.attr(original, member_index) orelse return error.NotPropertySet);
         const source = try self.source_properties.getOrPut(self.a(), request.set);
         if (!source.found_existing) source.value_ptr.* = members;
@@ -1445,20 +1454,26 @@ pub const Batch = struct {
         return .{ .typed = .{ .name = wrapper, .value = boxed } };
     }
 
-    const Checked = struct { kind: SetKind, set_text: []const u8, property_ids: []const u64 };
+    const Checked = struct { kind: SetKind, enumerated: bool, set_text: []const u8, property_ids: []const u64 };
     /// Value, set and property checks shared by the product and type paths.
     fn checkValueRequest(self: *Batch, request: *Edit, missing: bool) !Checked {
         try self.sync();
         const kind = try self.setKind(request.set);
-        try self.requireType(request.property, if (kind == .quantity) "IFCPHYSICALSIMPLEQUANTITY" else "IFCPROPERTYSINGLEVALUE", error.NotSingleValue);
-        if (kind == .property) {
+        const enumerated = try self.checkPropertyType(kind, request.property);
+        if (enumerated) {
+            const choices = try Enumeration.read(self.o, self.base, request.property);
+            var input = request.*;
+            if (input.value_type == null) input.value_type = choices.wrapper;
+            request.value = try self.wrapSingleValue(input, 0);
+            try choices.validate(self.o, request.*);
+        } else if (kind == .property) {
             request.value = try self.wrapSingleValue(request.*, request.property);
             try singleValue(self.o, self.base, request.property, request.value);
         } else switch (request.value) {
             .real32, .real64, .integer => {},
             else => return error.InvalidPropertyRequest,
         }
-        if (request.value == .typed) {
+        if (!enumerated and request.value == .typed) {
             const previous = cold_host.parser_lazy_value.scan(edit.EditOverlay.attr(try record(self.o, self.base, request.property), 2) orelse return error.InvalidPropertyGraph) orelse return error.InvalidPropertyGraph;
             if (request.value_type) |explicit| {
                 if (!std.ascii.eqlIgnoreCase(explicit, request.value.typed.name)) {
@@ -1473,7 +1488,7 @@ pub const Batch = struct {
         const set_text = try record(self.o, self.base, request.set);
         const property_ids = try references(self.a(), edit.EditOverlay.attr(set_text, kind.memberIndex()) orelse return error.InvalidPropertyGraph);
         if (!missing and !contains(property_ids, request.property)) return error.PropertyNotInSet;
-        return .{ .kind = kind, .set_text = set_text, .property_ids = property_ids };
+        return .{ .kind = kind, .enumerated = enumerated, .set_text = set_text, .property_ids = property_ids };
     }
     fn otherHolders(self: *Batch, set: u64, owners: []const Owner) !bool {
         for (try self.holders(set)) |holder| {
@@ -1512,7 +1527,7 @@ pub const Batch = struct {
             if (shared or !other) return self.writeShared(request, missing, owners, checked, other);
         }
         const replacement = if (missing and request.new_property) request.property else try self.clone(request.property);
-        try self.writeValue(checked.kind, replacement, request);
+        try self.writeValue(checked, replacement, request);
         const owner = try self.ownerValue(set_text, request.owner_history);
         const new_set = try self.clone(request.set);
         const new_guid = try self.guid(.split_pset, 0);
@@ -1599,10 +1614,10 @@ pub const Batch = struct {
         };
         var final_property = request.property;
         if (sole_owner) {
-            try self.writeValue(checked.kind, request.property, request);
+            try self.writeValue(checked, request.property, request);
         } else {
             const replacement = if (missing and request.new_property) request.property else try self.clone(request.property);
-            try self.writeValue(checked.kind, replacement, request);
+            try self.writeValue(checked, replacement, request);
             final_property = replacement;
             const ids = try self.a().alloc(u64, property_ids.len + @intFromBool(missing));
             @memcpy(ids[0..property_ids.len], property_ids);
@@ -1721,15 +1736,15 @@ pub const Batch = struct {
             return;
         };
         var req: Edit = .{ .products = &.{}, .set = set, .property = existing, .value = property.value, .value_type = property.value_type };
-        _ = try self.checkValueRequest(&req, false);
+        const checked = try self.checkValueRequest(&req, false);
         const property_holders = try self.holders(existing);
         const kept = if (self.keep_records) |records| records.contains(existing) else false;
         if (!kept and property_holders.len == 1 and property_holders[0] == set) {
-            try self.o.setPropertyValue(self.base, existing, req.value, req.value_type);
+            try self.writeValue(checked, existing, req);
             return;
         }
         const replacement = try self.clone(existing);
-        try self.o.setPropertyValue(self.base, replacement, req.value, req.value_type);
+        try self.writeValue(checked, replacement, req);
         const ids = try self.a().dupe(u64, try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, set), 4) orelse return error.InvalidPropertyGraph));
         for (ids) |*id| if (id.* == existing) {
             id.* = replacement;
@@ -2003,6 +2018,88 @@ pub const Batch = struct {
         try self.sync();
     }
 };
+/// A named edit selects one IfcValue. Borrow the definition from the staged
+/// graph so a preceding command in this transaction is visible too.
+pub const Enumeration = struct {
+    wrapper: ?[]const u8,
+    allowed: ?lazy.Value,
+
+    pub fn read(o: *edit.EditOverlay, base: edit.Base, id: u64) !Enumeration {
+        const body = try record(o, base, id);
+        const ref = lazy.scan(edit.EditOverlay.attr(body, 3) orelse "$") orelse return error.InvalidPropertyGraph;
+        const allowed = switch (ref.kind) {
+            .omitted => null,
+            .ref => blk: {
+                const row = try rowFor(o, base, ref.ref);
+                const definition = o.stagedState(base, row).record;
+                if (definition.type_id != base.schema.entityIndex("IFCPROPERTYENUMERATION")) return error.InvalidPropertyGraph;
+                const raw = edit.EditOverlay.attr(o.bytes(base, definition), 1) orelse return error.InvalidPropertyGraph;
+                const list = lazy.scan(raw) orelse return error.InvalidPropertyGraph;
+                if (list.kind != .list) return error.InvalidPropertyGraph;
+                break :blk list;
+            },
+            else => return error.InvalidPropertyGraph,
+        };
+        const values = allowed orelse lazy.scan(edit.EditOverlay.attr(body, 2) orelse "$") orelse return error.InvalidPropertyGraph;
+        const first = values.child(0);
+        return .{ .wrapper = if (first != null and first.?.kind == .typed) first.?.payload else null, .allowed = allowed };
+    }
+
+    fn refuse(o: *edit.EditOverlay, id: u64, reason: checks.Reason, expected: []const u8, received: []const u8) anyerror {
+        o.last_write_failure = .{ .entity = id, .attribute = 2, .reason = reason, .entity_type = "IFCPROPERTYENUMERATEDVALUE", .attribute_name = "EnumerationValues", .expected_kind = expected, .received_kind = received };
+        return error.WriteCheckFailed;
+    }
+
+    fn validate(self: Enumeration, o: *edit.EditOverlay, request: Edit) !void {
+        const value = request.value;
+        if (value == .omitted) return; // The schema checks optionality on write.
+        const id = request.property;
+        const typed = value.typed;
+        switch (typed.value.*) {
+            .list, .typed, .ref, .derived, .omitted => return refuse(o, id, .value_kind, "typed scalar", @tagName(typed.value.*)),
+            else => {},
+        }
+        if (request.value_type) |explicit| {
+            if (!std.ascii.eqlIgnoreCase(explicit, typed.name)) return refuse(o, id, .value_kind, explicit, typed.name);
+        }
+        // Even an explicit conversion cannot change the referenced domain.
+        if (self.allowed != null or request.value_type == null) {
+            if (self.wrapper) |expected| {
+                if (!std.ascii.eqlIgnoreCase(expected, typed.name)) return refuse(o, id, .property_type_change, expected, typed.name);
+            }
+        }
+        const allowed = self.allowed orelse return;
+        const encoded = try edit.values.stepAlloc(o.allocator, typed.value.*);
+        defer o.allocator.free(encoded);
+        const proposed = lazy.scan(encoded) orelse return error.InvalidPropertyRequest;
+        var it = lazy.ElementIterator.init(allowed.inner);
+        while (try it.nextChecked()) |raw| {
+            const candidate = lazy.scan(raw) orelse return error.InvalidPropertyGraph;
+            if (candidate.kind != .typed or !std.ascii.eqlIgnoreCase(candidate.payload, typed.name)) continue;
+            const child = lazy.scan(candidate.inner) orelse return error.InvalidPropertyGraph;
+            if (try sameScalar(o.allocator, proposed, child)) return;
+        }
+        return refuse(o, id, .invalid_value, "a member of EnumerationReference.EnumerationValues", typed.name);
+    }
+
+    fn sameScalar(a: std.mem.Allocator, x: lazy.Value, y: lazy.Value) !bool {
+        if (x.kind == .integer and y.kind == .real) return @as(f128, @floatFromInt(x.integer)) == y.real;
+        if (y.kind == .integer and x.kind == .real) return @as(f128, @floatFromInt(y.integer)) == x.real;
+        if (x.kind != y.kind) return false;
+        return switch (x.kind) {
+            .integer => x.integer == y.integer,
+            .real => x.real == y.real,
+            .enum_, .binary => std.ascii.eqlIgnoreCase(x.payload, y.payload),
+            .string => blk: {
+                const buf = try a.alloc(u8, x.payload.len + y.payload.len);
+                defer a.free(buf);
+                break :blk std.mem.eql(u8, try strings.decodeStringPayloadStrict(x.payload, buf[0..x.payload.len]), try strings.decodeStringPayloadStrict(y.payload, buf[x.payload.len..]));
+            },
+            else => false,
+        };
+    }
+};
+
 fn singleValue(o: *edit.EditOverlay, base: edit.Base, id: u64, value: Value) !void {
     if (value != .typed and value != .omitted) return error.ExpectedTypedPropertyValue;
     if (value == .typed) {

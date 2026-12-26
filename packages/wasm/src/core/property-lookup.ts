@@ -1,7 +1,24 @@
 import { IfcInvalidArgumentError } from '../errors.js'
 import { editEntityId } from '../abi/edit-values.js'
-import type { IfcEntityStore } from './entities.types.js'
+import type { IfcEntity, IfcEntityStore } from './entities.types.js'
 import type { IfcValue } from './values.types.js'
+
+/** Infer the scalar wrapper. Zig checks the actual member against the staged definition. */
+export function propertyWrapper(property: IfcEntity | undefined): string | undefined {
+  let value: IfcValue | undefined
+  switch (property?.getTypeName().toUpperCase()) {
+    case 'IFCPROPERTYSINGLEVALUE':
+      value = property.get('NominalValue')
+      break
+    case 'IFCPROPERTYENUMERATEDVALUE': {
+      const definition = property.getRef('EnumerationReference')
+      const choices = (definition ?? property).get('EnumerationValues')
+      if (choices.kind === 'list') value = choices.values[0]
+      break
+    }
+  }
+  return value?.kind === 'typed' ? value.typeName.toUpperCase() : undefined
+}
 
 /** Owned IDs from a read-only name lookup; reacquire after mutations. */
 export interface IfcNamedProperty {

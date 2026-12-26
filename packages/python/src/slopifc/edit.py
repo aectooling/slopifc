@@ -2832,8 +2832,10 @@ class EditableFile(_Builders):
                      cancellation: Optional[CancellationToken] = None) -> NamedEditResult:
         """Edit a named scalar property, preserving its wrapper (TS ``setProperty``).
 
-        Plain values keep the current IFC wrapper type. ``convert=True`` with
-        ``value_type`` changes it; ``create=True`` with ``value_type`` adds a
+        An enumerated property takes one selection. Its referenced list, if
+        present, constrains both the wrapper and value even with ``convert=True``.
+        Plain values keep the current wrapper. Use ``convert=True`` with
+        ``value_type`` to change it. ``create=True`` with ``value_type`` adds a
         missing property inside an existing set. ``scope`` is ``only-this``
         (default, isolates the selected occurrences) or ``shared``.
         """
