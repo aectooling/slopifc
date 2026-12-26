@@ -42,7 +42,7 @@ def check(report, changed=0, unresolved=0):
     return rows
 
 
-def independent(before, after, changed=0, **options):
+def independent(before, after, changed=0, unresolved=0, **options):
     with (
         slopifc.open_for_edit_bytes(before.encode()) as a,
         slopifc.open_for_edit_bytes(after.encode()) as b,
@@ -50,7 +50,7 @@ def independent(before, after, changed=0, **options):
         b.acquire_view() as y,
         slopifc.compare(x, y, **options) as report,
     ):
-        return check(report, changed)
+        return check(report, changed, unresolved)
 
 
 def revisions(left, right, changed=0, unresolved=0, indexed=False):
@@ -104,6 +104,78 @@ def test_offsets_axes_and_mixed_parents():
     assert row["after"]["value"].startswith("origin_m (95, 203, 309)")
     independent(source, source.replace("100.,200.", "101.,200."), changed=1)
     independent(source, source.replace("(#6,$,$)", "(#6,#13,$)"), changed=1)
+
+
+def unsupported_placement(source, target, edits):
+    row, = independent(source, target, unresolved=1)
+    assert row["kind"] == "unsupported"
+    with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as base:
+        # A quiet base comparison must validate the placement in the census.
+        row, = revisions(base, base, unresolved=1, indexed=True)
+        assert row["kind"] == "unsupported"
+        model.commit(edits)
+        with model.acquire_view() as edited:
+            row, = revisions(base, edited, unresolved=1)
+            assert row["kind"] == "unsupported"
+
+
+@pytest.mark.parametrize("ratios", ["5000.,5000.,0.", "6000.,6000.,6000."])
+def test_parallel_local_parent_cannot_hide_linear_move(ratios):
+    source = extra(f"""#10=IFCDIRECTION(({ratios}));
+#11=IFCAXIS2PLACEMENT3D(#2,#10,#10);
+#12=IFCLOCALPLACEMENT($,#11);""", LAMP.replace("($,#7,$)", "(#12,#7,$)")
+                   .replace("100.,0.,0.", "0.,100.,0."))
+    unsupported_placement(source, source.replace("(10.)", "(20.)"),
+                          [(6, 0, TypedValue("IfcLengthMeasure", 20.0))])
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("sign", [1, -1])
+def test_collinear_ratios_are_unsupported_at_any_scale(local, sign):
+    source = extra(f"""#10=IFCDIRECTION((1.,3.,0.));
+#11=IFCDIRECTION(({sign * 0.1},{sign * 0.3},0.));
+#12=IFCLOCALPLACEMENT($,#5);""")
+    if local:
+        source = source.replace("(#2,$,$)", "(#2,#10,#11)").replace("($,#7,$)", "(#12,#7,$)")
+    else:
+        source = source.replace("(#6,$,$)", "(#6,#10,#11)")
+    target = source.replace(f"{sign * 0.1},{sign * 0.3}", f"{sign * 4.1},{sign * 12.3}")
+    unsupported_placement(source, target, [(11, 0, [sign * 4.1, sign * 12.3, 0.0])])
+    row, = independent(target, target, unresolved=1)
+    assert row["kind"] == "unsupported"
+
+
+def test_valid_rescaling_mixed_chain_and_omitted_reference():
+    source = extra("""#10=IFCDIRECTION((1.,3.,0.));
+#11=IFCDIRECTION((0.1,0.3,1.));
+#12=IFCLOCALPLACEMENT($,#5);""", LAMP.replace("(#2,$,$)", "(#2,#10,#11)")
+                   .replace("(#6,$,$)", "(#6,#10,#11)").replace("($,#7,$)", "(#12,#7,$)"))
+    scaled = source.replace("1.,3.,0.", "1.E200,3.E200,0.").replace("0.1,0.3,1.", "1.E-200,3.E-200,1.E-199")
+    independent(source, scaled)
+    independent(scaled, scaled.replace("(10.)", "(20.)"), changed=1)
+    omitted = extra("""#10=IFCDIRECTION((1.,0.,0.));
+#11=IFCDIRECTION((0.,1.,0.));""", LAMP.replace("(#6,$,$)", "(#6,#10,$)"))
+    independent(omitted, omitted.replace("(#6,#10,$)", "(#6,#10,#11)"))
+
+
+def test_local_chain_overflow_in_census_and_full_comparison():
+    source = extra("#10=IFCLOCALPLACEMENT($,#5);",
+                   LAMP.replace("IFCLINEARPLACEMENT($,#7,$)", "IFCLOCALPLACEMENT(#10,#5)")
+                   .replace("((0.,0.,0.))", "((1.E308,0.,0.))"))
+    finite = source.replace("1.E308", "8.E307")
+    independent(finite, finite)
+    unsupported_placement(source, finite, [(2, 0, [8e307, 0.0, 0.0])])
+
+
+@pytest.mark.parametrize("links", [256, 257])
+def test_local_parents_at_linear_chain_depth_limit(links):
+    parents = ["#10=IFCLOCALPLACEMENT($,#5);"]
+    parents.extend(f"#{i}=IFCLOCALPLACEMENT(#{i-1},#5);" for i in range(11, 10 + links))
+    source = extra("\n".join(parents), LAMP.replace("($,#7,$)", f"(#{9 + links},#7,$)"))
+    with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as pin:
+        rows = revisions(pin, pin, unresolved=int(links > 256), indexed=True)
+        if links > 256:
+            assert [row["kind"] for row in rows] == ["cycle_unresolved"]
 
 
 def test_model_units_and_tolerance():

@@ -21,6 +21,9 @@ share these station rules.
 * Apply the optional 3D Axis and RefDirection in this moving frame, then
   compose the parent placements. If present, a valid CartesianPosition is
   redundant. Comparison never substitutes it for an unknown station.
+* Normalize direction ratios before testing their angle. Positive rescaling
+  preserves orientation. An omitted linear RefDirection defaults to local X,
+  or local Y when the axis is parallel to local X.
 
 Moving a lamp from 10 m to 20 m on a straight line emits `placement_changed`.
 Changing a point or direction also emits this entry when the resulting
@@ -42,7 +45,12 @@ records and the records they reference for the station and axes are limited
 to 64 KiB each, including trivia. Parent cycles and chains beyond 256 parent
 links report `cycle_unresolved`. A work limit can also make coverage partial.
 
-Same-file comparison validates linear placements when it builds the base
-census. A product edit can reuse the census. Edits to anonymous geometry,
+The base census and full comparison both validate the composed placement,
+including local parents. Parallel or anti-parallel directions are
+`unsupported` when the cross product of the normalized directions has
+length at most 1e-12. A non-rigid basis or an origin that overflows in
+model units or metres also yields `unsupported`.
+
+A product edit can reuse the census. Edits to anonymous geometry,
 including the station expression, axes and polyline vertices, use the
 existing full scan so that every product sharing the edited row is checked.

@@ -10,7 +10,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const pin = @import("../pin.zig");
-const records = @import("../../parser/record_store.zig");
 const lazy = @import("../../parser/lazy_value.zig");
 const ref_scan = @import("../ref_scan.zig");
 const Control = @import("control.zig").Control;
@@ -256,10 +255,29 @@ pub const Census = struct {
         defer unresolved.deinit(a);
 
         if (has_products) {
-            var placements: placement.Placements = .{ .allocator = a, .borrow = base, .table = table, .work = &work, .length_scale = length_scale };
+            // Use the full placement evaluator, including composition, scale
+            // and depth checks. A bit per row avoids caching a transform for
+            // every single-use local placement in a large base model.
+            var seen = try std.DynamicBitSetUnmanaged.initEmpty(a, if (has_local_placements) count else 0);
+            defer seen.deinit(a);
+            var placements: placement.Placements = .{
+                .allocator = a,
+                .borrow = base,
+                .table = table,
+                .work = &work,
+                .length_scale = length_scale,
+                .census_seen = &seen,
+            };
             defer placements.deinit();
-            const deep_placement = try validatePlacements(&placements, self.roots, has_local_placements, &unresolved, control);
-            if (deep_placement) return .{ .needs_full_audit = true };
+            for (self.roots, 0..) |root, i| {
+                try control.rows(.traversal, i);
+                if (!table.flagsOf(root.type_id).product) continue;
+                const row: pin.Row = .{ .slot = root.slot, .id = root.id, .type_id = root.type_id };
+                switch ((try placements.ofProduct(row)).status) {
+                    .ok, .absent => {},
+                    else => try unresolved.put(a, root.slot, {}),
+                }
+            }
         }
 
         if (has_uncovered_anomaly) {
@@ -595,123 +613,6 @@ fn verifyAnonDepth(a: std.mem.Allocator, base: *const pin.Borrow, table: *const 
                     if (ch > parent.max_child) parent.max_child = ch;
                     if (parent.max_child > 190) return true;
                 }
-            }
-        }
-    }
-    return false;
-}
-
-/// Certify ordinary local chains without retaining transforms. For chains
-/// containing a linear placement, use the same evaluator as full comparison,
-/// including composition with any local parents or children.
-/// Returns true only if a placement chain exceeds 252 levels (rare fallback).
-fn validatePlacements(
-    placements: *placement.Placements,
-    roots: []const identity.Root,
-    has_local_placements: bool,
-    unresolved: *std.AutoHashMapUnmanaged(u32, void),
-    control: Control,
-) !bool {
-    const a = placements.allocator;
-    const base = placements.borrow;
-    const table = placements.table;
-    const store = base.snapshot.reader.file;
-    const count = store.count();
-    // 0 = unvisited, 1 = on stack, 2 = needs evaluation, 3..255 = valid (height = state - 3)
-    const pstate: []u8 = if (has_local_placements) try a.alloc(u8, count) else &.{};
-    defer if (has_local_placements) a.free(pstate);
-    if (has_local_placements) @memset(pstate, 0);
-
-    var resolver: Resolver = .{};
-    var stack: std.ArrayList(u32) = .empty;
-    defer stack.deinit(a);
-
-    for (roots, 0..) |root, i| {
-        try control.rows(.traversal, i);
-        const info = table.of(root.type_id);
-        if (!info.flags.product or info.placement == ev.none16) continue;
-        const row: pin.Row = .{ .slot = root.slot, .id = root.id, .type_id = root.type_id };
-        const raw = base.attribute(row, info.placement) orelse continue;
-        const value = lazy.scan(raw) orelse {
-            try unresolved.put(a, root.slot, {});
-            continue;
-        };
-        if (value.kind == .omitted) continue;
-        if (value.kind != .ref) {
-            try unresolved.put(a, root.slot, {});
-            continue;
-        }
-        const target = resolver.baseSlot(base, value.ref) orelse {
-            try unresolved.put(a, root.slot, {});
-            continue;
-        };
-        if (!table.is(store.type_ids[target], table.ids.local_placement) or pstate[target] == 2) {
-            if ((try placements.ofProduct(row)).status != .ok) try unresolved.put(a, root.slot, {});
-            continue;
-        }
-        if (pstate[target] >= 3) continue;
-        // Walk the IfcLocalPlacement chain iteratively.
-        stack.clearRetainingCapacity();
-        var cur = target;
-        var result_state: u8 = 3; // height 0 valid
-        while (true) {
-            const st = pstate[cur];
-            if (st >= 3) {
-                result_state = st;
-                break;
-            }
-            if (st == 1 or st == 2) {
-                result_state = 2;
-                break;
-            }
-            if (stack.items.len > 252) return true;
-            pstate[cur] = 1;
-            try stack.append(a, cur);
-            const precord = store.recordAt(cur) orelse {
-                result_state = 2;
-                break;
-            };
-            var pattrs = records.AttrIterator.init(precord);
-            const parent_raw = pattrs.next();
-            const rel_raw = pattrs.next() orelse {
-                result_state = 2;
-                break;
-            };
-            if (pattrs.next() != null or placements.localAxis(rel_raw) == null) {
-                result_state = 2;
-                break;
-            }
-            const p_raw = parent_raw orelse {
-                result_state = 2;
-                break;
-            };
-            const parent_val = lazy.scan(p_raw) orelse {
-                result_state = 2;
-                break;
-            };
-            if (parent_val.kind != .ref) {
-                result_state = if (parent_val.kind == .omitted) 3 else 2;
-                break;
-            }
-            const parent_slot = resolver.baseSlot(base, parent_val.ref) orelse {
-                result_state = 2;
-                break;
-            };
-            if (!table.is(store.type_ids[parent_slot], table.ids.local_placement)) {
-                result_state = 2;
-                break;
-            }
-            cur = parent_slot;
-        }
-        if (result_state == 2) {
-            for (stack.items) |s| pstate[s] = 2;
-            if ((try placements.ofProduct(row)).status != .ok) try unresolved.put(a, root.slot, {});
-        } else {
-            var height: u16 = result_state - 3;
-            while (stack.pop()) |s| {
-                if (height > 252) return true;
-                pstate[s] = @intCast(height + 3);
-                height += 1;
             }
         }
     }

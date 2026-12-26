@@ -85,15 +85,7 @@ fn direction(p: *Placements, row: pin.Row, index: u32) !?V3 {
     if (value.kind != .ref) return error.Unsupported;
     const ratios = try coordinates(p, value.ref, "IFCDIRECTION");
     if (ratios.dimension != 3) return error.Unsupported;
-    return try unit(ratios.values);
-}
-
-// Direction ratios have arbitrary magnitude. Scale before squaring, as in
-// geometry's strictPlacementDirection, even for subnormal input.
-fn unit(v: V3) !V3 {
-    const m = @max(@abs(v[0]), @abs(v[1]), @abs(v[2]));
-    if (!(m > 0) or !std.math.isFinite(m)) return error.Unsupported;
-    return vec.normalize(.{ v[0] / m, v[1] / m, v[2] / m }) orelse error.Unsupported;
+    return ratios.values;
 }
 
 fn orientation(p: *Placements, row: pin.Row, linear: bool) !Transform {
@@ -101,14 +93,7 @@ fn orientation(p: *Placements, row: pin.Row, linear: bool) !Transform {
     const ref = try direction(p, row, 2);
     if (axis == null and ref == null) return .{};
     if (!linear and (axis == null or ref == null)) return error.Unsupported;
-    const z = axis orelse V3{ 0, 0, 1 };
-    var cross = vec.cross(z, ref orelse V3{ 1, 0, 0 });
-    // As in geometry's linearRelative, only an omitted reference permits
-    // choosing local Y when the supplied axis is parallel to local X.
-    if (ref == null and vec.length(cross) <= 1e-12) cross = vec.cross(z, .{ 0, 1, 0 });
-    const y = try unit(cross);
-    if (@abs(vec.dot(y, z)) > 1e-9) return error.Unsupported;
-    return .{ .axes = .{ vec.cross(y, z), y, z } };
+    return placement.axisTransform(.{ 0, 0, 0 }, axis orelse V3{ 0, 0, 1 }, ref) orelse error.Unsupported;
 }
 
 pub fn evaluate(p: *Placements, row: pin.Row) !Transform {
@@ -129,7 +114,7 @@ pub fn evaluate(p: *Placements, row: pin.Row) !Transform {
     var local = try orientation(p, position, true);
     // Offsets are in the moving station frame, before the optional axes.
     local.origin = .{ try offset(p, expr, 3), try offset(p, expr, 1), try offset(p, expr, 2) };
-    return Transform.compose(station, local);
+    return station.checkedCompose(local) orelse error.Unsupported;
 }
 
 test "linear placement on a pin agrees with the geometry reader (#158)" {

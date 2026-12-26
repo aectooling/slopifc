@@ -8,6 +8,7 @@
 const std = @import("std");
 const pin = @import("../pin.zig");
 const lazy = @import("../../parser/lazy_value.zig");
+const vec = @import("../../geom/vec.zig");
 const ev = @import("evidence.zig");
 const linear = @import("linear_placement.zig");
 
@@ -25,6 +26,23 @@ pub const Transform = struct {
         for (0..3) |i| out.origin[i] = moved[i] + parent.origin[i];
         return out;
     }
+
+    pub fn checkedCompose(parent: Transform, local: Transform) ?Transform {
+        const out = parent.compose(local);
+        return if (out.rigidBasis()) out else null;
+    }
+
+    // Match geometry's rigidity tolerance, including after parent composition.
+    fn rigidBasis(self: Transform) bool {
+        for (self.axes, 0..) |axis, i| {
+            if (!(@abs(vec.dot(axis, axis) - 1) <= 1e-9)) return false;
+            for (self.axes[0..i]) |other| {
+                if (!(@abs(vec.dot(axis, other)) <= 1e-9)) return false;
+            }
+        }
+        return true;
+    }
+
     fn apply(self: Transform, v: [3]f64) [3]f64 {
         var out: [3]f64 = .{ 0, 0, 0 };
         for (0..3) |c| {
@@ -52,6 +70,8 @@ pub const Placements = struct {
     resolver: @import("resolve.zig").Resolver = .{},
     memo: std.AutoHashMapUnmanaged(u32, Result) = .empty,
     active: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// During the base census, retain local transforms only on reuse.
+    census_seen: ?*std.DynamicBitSetUnmanaged = null,
     visits: u64 = 0,
 
     pub fn deinit(self: *Placements) void {
@@ -94,10 +114,16 @@ pub const Placements = struct {
         if (parent.kind == .ref) {
             const up = try self.ofPlacement(parent.ref, depth + 1);
             if (up.status != .ok) return self.store(row.slot, up);
-            result.transform = Transform.compose(up.transform, local);
+            result.transform = up.transform.checkedCompose(local) orelse return self.store(row.slot, invalid);
             result.height = up.height + 1;
         } else if (parent.kind != .omitted) return self.store(row.slot, invalid);
         for (result.transform.origin) |v| if (!std.math.isFinite(v * self.length_scale)) return self.store(row.slot, invalid);
+        if (self.census_seen) |seen| {
+            if (self.table.is(row.type_id, self.table.ids.local_placement) and !seen.isSet(row.slot)) {
+                seen.set(row.slot);
+                return result;
+            }
+        }
         return self.store(row.slot, result);
     }
 
@@ -118,9 +144,7 @@ pub const Placements = struct {
         return result;
     }
 
-    /// Use the same validation when certifying a local chain in the census
-    /// and when resolving it as the parent or child of a linear placement.
-    pub fn localAxis(self: *Placements, raw: []const u8) ?Transform {
+    fn localAxis(self: *Placements, raw: []const u8) ?Transform {
         const value = lazy.scan(raw) orelse return null;
         if (value.kind != .ref) return null;
         const row = self.resolver.row(self.borrow, value.ref) orelse return null;
@@ -175,26 +199,27 @@ pub fn coordinateList(raw: []const u8) ?Coordinates {
     return .{ .values = out, .dimension = i };
 }
 
-pub fn axisTransform(origin: [3]f64, axis: [3]f64, direction: [3]f64) ?Transform {
-    const z = normalize(axis) orelse return null;
-    var x = direction;
-    // Project RefDirection onto the plane normal to Axis.
-    const d = dot(x, z);
-    for (0..3) |i| x[i] -= d * z[i];
-    x = normalize(x) orelse return null;
-    return .{ .origin = origin, .axes = .{ x, cross(z, x), z } };
+/// Direction ratios have arbitrary magnitude. Scale before squaring, as in
+/// geometry's strictPlacementDirection, even for subnormal input.
+fn unit(v: vec.Vec3) ?vec.Vec3 {
+    const m = @max(@abs(v[0]), @abs(v[1]), @abs(v[2]));
+    if (!(m > 0) or !std.math.isFinite(m)) return null;
+    return vec.normalize(.{ v[0] / m, v[1] / m, v[2] / m });
 }
 
-fn dot(x: [3]f64, y: [3]f64) f64 {
-    return x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
-}
-fn cross(x: [3]f64, y: [3]f64) [3]f64 {
-    return .{ x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0] };
-}
-fn normalize(v: [3]f64) ?[3]f64 {
-    const n = @sqrt(dot(v, v));
-    if (!(n > 1e-12) or !std.math.isFinite(n)) return null;
-    return .{ v[0] / n, v[1] / n, v[2] / n };
+pub fn axisTransform(origin: vec.Vec3, axis: vec.Vec3, direction: ?vec.Vec3) ?Transform {
+    const z = unit(axis) orelse return null;
+    const x = if (direction) |d| unit(d) orelse return null else vec.Vec3{ 1, 0, 0 };
+    var cross = vec.cross(z, x);
+    // For unit inputs this is the sine of the angle. Don't amplify rounding
+    // noise into a basis. Only an omitted linear reference permits local Y.
+    if (vec.length(cross) <= 1e-12) {
+        if (direction != null) return null;
+        cross = vec.cross(z, .{ 0, 1, 0 });
+    }
+    const y = unit(cross) orelse return null;
+    const result: Transform = .{ .origin = origin, .axes = .{ vec.cross(y, z), y, z } };
+    return if (result.rigidBasis()) result else null;
 }
 
 pub const Delta = struct {
