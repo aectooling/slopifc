@@ -1,5 +1,6 @@
 import {byogEditor, type IfcByogEditor} from './byog-editor.js'
 import { requireEditTarget, requireEditableType, attributeDescriptor, targetContext, validateAttributeInput, validateEditInput, isSchemaSubtype, type EditValidationContext } from './edit-validation.js'
+import { propertyWrapper } from './property-lookup.js'
 import { checkExpectedRevision, copyMutationOptions, createNamedEditor, type IfcMutationOptions, type IfcNamedEditor } from './named-editor.js'
 import { copyArray, copyBytes, copyEditValue, editEntityId, encodeEditAttributes, encodeEditValue, validateEditString, type EditValue, type EditValueInput } from '../abi/edit-values.js'
 import type { IfcAttributeEdit, IfcDeleteTarget } from '../snapshot/editing.types.js'
@@ -591,7 +592,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
     }
     return editErrorContext(error, request === undefined ? {} : {
       propertyId: request.createName === undefined ? editEntityId(request.property) : undefined, propertySetId: editEntityId(request.propertySet),
-      propertyName: request.createName ?? readName(request.property, 0, 'IFCPROPERTYSINGLEVALUE'), setName: readName(request.propertySet, 2, 'IFCPROPERTYSET'),
+      propertyName: request.createName ?? readName(request.property, 0, 'IFCPROPERTYSINGLEVALUE') ?? readName(request.property, 0, 'IFCPROPERTYENUMERATEDVALUE'), setName: readName(request.propertySet, 2, 'IFCPROPERTYSET'),
     })
   }
   const setValues = (input: readonly IfcPropertyEdit<EditValueInput>[], supplied?: Uint8Array, options?: IfcMutationOptions, routes?: import('../abi/raw-api.types.js').RawEditPropertyRoute[]) => {
@@ -610,18 +611,17 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
           const info = context?.()
           const quantity = info?.entities.get(request.propertySet)?.getTypeName().toUpperCase() === 'IFCELEMENTQUANTITY'
           if (!quantity) requireEditTarget(info, request.propertySet, 'IFCPROPERTYSET')
-          if (request.createName === undefined) requireEditTarget(info, request.property, quantity ? 'IFCPHYSICALSIMPLEQUANTITY' : 'IFCPROPERTYSINGLEVALUE')
-          const propertyEntity = request.createName ? undefined : info?.entities.get(request.property)
-          const singleValue = propertyEntity?.getTypeName().toUpperCase() === 'IFCPROPERTYSINGLEVALUE' ? propertyEntity : undefined
+          const propertyEntity = request.createName === undefined ? info?.entities.get(request.property) : undefined
+          const enumerated = propertyEntity?.getTypeName().toUpperCase() === 'IFCPROPERTYENUMERATEDVALUE'
+          if (request.createName === undefined) requireEditTarget(info, request.property, quantity ? 'IFCPHYSICALSIMPLEQUANTITY' : enumerated ? 'IFCPROPERTYENUMERATEDVALUE' : 'IFCPROPERTYSINGLEVALUE')
           const setEntity = info?.entities.get(request.propertySet)
           const propertySet = setEntity?.getTypeName().toUpperCase() === 'IFCPROPERTYSET' ? setEntity : undefined
-          const nominal = singleValue?.get('NominalValue')
           const normalizedValue = request.value as EditValue
-          const expectedType = request.valueType ?? (nominal?.kind === 'typed' ? nominal.typeName : normalizedValue.kind === 'typed' ? normalizedValue.name : undefined)
+          const expectedType = request.valueType ?? propertyWrapper(propertyEntity) ?? (normalizedValue.kind === 'typed' ? normalizedValue.name : undefined)
           validateEditInput(normalizedValue, info, {
             ...targetContext(info, request.products[0]), requestIndex, productIndex: 0,
             propertyId: request.createName ? undefined : editEntityId(request.property), propertySetId: editEntityId(request.propertySet),
-            propertyName: request.createName ?? singleValue?.getString('Name'), setName: propertySet?.getString('Name'),
+            propertyName: request.createName ?? propertyEntity?.getString('Name'), setName: propertySet?.getString('Name'),
           }, expectedType ? { typeName: expectedType, kind: info?.table?.wrappers[expectedType.toUpperCase()] ?? expectedType } : undefined)
           return list([products(request.products), ref(request.propertySet), request.createName === undefined ? ref(request.property) : { kind: 'string', value: request.createName }, normalizedValue, { kind: 'integer', value: (request.scope === 'shared-definition' || request.scope === 'shared') ? 1n : 0n }, history(request.ownerHistory), request.valueType === undefined ? { kind: 'omitted' } : { kind: 'string', value: request.valueType }])
         } catch (error) {

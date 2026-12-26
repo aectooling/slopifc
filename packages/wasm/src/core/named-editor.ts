@@ -2,7 +2,7 @@ import { requireEditTarget, type EditValidationContext } from './edit-validation
 import { copyArray, copyBytes, copyEditValue, editEntityId, type EditValue, type EditValueInput } from '../abi/edit-values.js'
 import { IfcInvalidArgumentError, IfcError, editErrorContext, namedEditError } from '../errors.js'
 import type { EditSchema, IfcAttributeName, IfcEntityName, IfcSchemaRelease } from './edit-schema.js'
-import { createPropertyNameLookup } from './property-lookup.js'
+import { createPropertyNameLookup, propertyWrapper } from './property-lookup.js'
 import type { IfcPropertyEditor, IfcPropertyEdit, IfcOwnerHistory } from './property-editor.js'
 
 export type { IfcAttributeName, IfcEntityName, IfcSchemaRelease } from './edit-schema.js'
@@ -40,7 +40,7 @@ export interface IfcNamedEditor<Result = IfcNamedEditResult> {
   setAttribute<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease>(id: IfcEditTarget, name: IfcAttributeName<T, R>, value: string | EditValueInput, options?: IfcNamedEditOptions): Result
   /** Resolve every name before committing the entire selection as one transaction and undo step. */
   setAttributes<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease>(edits: readonly IfcNamedAttributeEdit<T, R>[], options?: IfcNamedEditOptions): Result
-  /** Edit a named scalar property. Defaults to only-this occurrence isolation, preserving its IFC wrapper. */
+  /** Edit a scalar or select one enumerated value. Referenced choices constrain conversions too. Defaults to only-this occurrence isolation. */
   setProperty(id: IfcEditTarget, psetName: string, propName: string, value: IfcPropertyInput, options?: IfcNamedPropertyOptions): Result
 }
 
@@ -251,8 +251,7 @@ export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'ge
           const quantity = entities.get(found.propertySet)?.getTypeName().toUpperCase() === 'IFCELEMENTQUANTITY'
           if (quantity && (options.convert || options.valueType || found.property === undefined))
             throw new IfcInvalidArgumentError('Changing the measure type or adding a quantity requires a new quantity definition.')
-          const nominal = quantity || found.property === undefined ? { kind: 'omitted' as const } : entities.get(found.property)!.get('NominalValue')
-          const expected = nominal.kind === 'typed' ? nominal.typeName.toUpperCase() : undefined
+          const expected = quantity || found.property === undefined ? undefined : propertyWrapper(entities.get(found.property))
           const details = { entityId: expressID, entityType, propertyId: found.property, propertySetId: found.propertySet, setName: psetName, propertyName: propName }
           if (options.convert && !options.valueType) namedEditError('invalid_argument', 'convert requires valueType.', details, 'Supply the target wrapper explicitly for the intentional conversion.')
           const hint = options.valueType?.toUpperCase()

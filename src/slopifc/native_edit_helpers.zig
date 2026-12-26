@@ -543,9 +543,10 @@ fn validateEdit(model: *Owner, request: requests.ValueRequest, scratch: std.mem.
     try requireTarget(model, request.set, "IFCPROPERTYSET", context);
     if (request.create_name == null) {
         if (request.property == 0) return error.InvalidEntityId;
-        try requireTarget(model, request.property, "IFCPROPERTYSINGLEVALUE", context);
+        if (named.typeOf(model, request.property) != model.schema.entityIndex("IFCPROPERTYENUMERATEDVALUE"))
+            try requireTarget(model, request.property, "IFCPROPERTYSINGLEVALUE", context);
     }
-    const nominal_type = if (request.create_name == null) named.nominalType(model, request.property, scratch) else null;
+    const nominal_type = if (request.create_name == null) try named.propertyType(model, request.property, scratch) else null;
     const expected_type = request.value_type orelse nominal_type orelse if (request.value == .typed) request.value.typed.name else null;
     checkDomain(model, request.value, expected_type, context) catch |err| {
         schemaKind(model, err, expected_type, context);
@@ -563,7 +564,7 @@ fn propertyNamesContext(model: *Owner, request: ?requests.ValueRequest, scratch:
     const r = request orelse return;
     if (context.property_id == 0 and r.create_name == null) context.property_id = r.property;
     if (context.property_set_id == 0) context.property_set_id = r.set;
-    if (context.property_name == null) context.property_name = r.create_name orelse namedAs(model, r.property, "IFCPROPERTYSINGLEVALUE", 0, scratch);
+    if (context.property_name == null) context.property_name = r.create_name orelse namedAs(model, r.property, if (named.typeOf(model, r.property) == model.schema.entityIndex("IFCPROPERTYENUMERATEDVALUE")) "IFCPROPERTYENUMERATEDVALUE" else "IFCPROPERTYSINGLEVALUE", 0, scratch);
     if (context.set_name == null) context.set_name = namedAs(model, r.set, "IFCPROPERTYSET", 2, scratch);
 }
 

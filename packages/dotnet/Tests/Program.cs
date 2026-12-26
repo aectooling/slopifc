@@ -984,6 +984,7 @@ using (var m = IfcEditModel.Create(IfcEditSchema.Ifc4,
 
 SlopIfc.Tests.Wave7BindingChecks.Run(Check);
 SlopIfc.Tests.Wave8AttributeChecks.Run(Check);
+SlopIfc.Tests.EnumeratedPropertyChecks.Run(Check);
 
 // #339: GeometryDiagnosticRecord exposes optional ChordErrorMetres with JSON round-trip and omitted-when-null behavior.
 {

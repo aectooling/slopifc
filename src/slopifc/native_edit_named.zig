@@ -163,12 +163,17 @@ fn namedIndex(model: *Owner, id: u64, name: []const u8) ?u16 {
     const t = typeOf(model, id) orelse return null;
     return model.schema.attrIndex(t, name);
 }
-/// The typed wrapper name of a single value's NominalValue, upper-cased.
-pub fn nominalType(model: *Owner, property: u64, scratch: std.mem.Allocator) ?[]const u8 {
-    if (typeOf(model, property) != model.schema.entityIndex("IFCPROPERTYSINGLEVALUE")) return null;
+/// Infer the scalar wrapper from the value or the referenced enumeration.
+pub fn propertyType(model: *Owner, property: u64, scratch: std.mem.Allocator) !?[]const u8 {
+    const kind = typeOf(model, property);
+    if (kind == model.schema.entityIndex("IFCPROPERTYENUMERATEDVALUE")) {
+        const choices = try properties.Enumeration.read(&model.overlay, model.base(), property);
+        return try std.ascii.allocUpperString(scratch, choices.wrapper orelse return null);
+    }
+    if (kind != model.schema.entityIndex("IFCPROPERTYSINGLEVALUE")) return null;
     const value = attributeValue(model, property, 2) orelse return null;
     if (value.kind != .typed) return null;
-    return std.ascii.allocUpperString(scratch, value.payload) catch null;
+    return try std.ascii.allocUpperString(scratch, value.payload);
 }
 
 // ---------------------------------------------------------------- name lookup
@@ -778,7 +783,7 @@ fn setPropertyNamed(model: *Owner, id: u64, set_name: []const u8, property_name:
         }
         const quantity = typeOf(model, found.set) == model.schema.entityIndex("IFCELEMENTQUANTITY");
         if (quantity and (convert or hint != null or found.property == 0)) return error.InvalidPropertyRequest;
-        const expected_wrapper = if (found.property != 0) nominalType(model, found.property, scratch) else null;
+        const expected_wrapper = if (found.property != 0) try propertyType(model, found.property, scratch) else null;
         context.entity = product;
         context.property_id = found.property;
         context.property_set_id = found.set;
