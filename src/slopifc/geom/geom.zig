@@ -4992,7 +4992,7 @@ fn walkElementGroupedImpl(
     if (context.projections.features.contains(inst.id)) return null;
     errdefer if (markers) |sink| sink.rollback(checkpoint);
     if (opts.diagnostics) |report| {
-        var observer = diagnostics.Product{ .report = report, .id = inst.id, .diagnostic_allocator = if (markers) |sink| sink.allocator else context.allocator };
+        var observer = diagnostics.Product{ .report = report, .id = inst.id, .unit_scale = context.strict_unit_scale, .diagnostic_allocator = if (markers) |sink| sink.allocator else context.allocator };
         if (file.damage) |damage| {
             const unreadable = try damage.neededBy(inst);
             if (unreadable != 0) {
@@ -5923,6 +5923,14 @@ fn walkElementGroupedCore(
         if (sheet) item_issues.addDetail(.invalid_geometry, .invalid_attribute, bi.item.id);
         if (observer) |observed| {
             if (mapped) |mesh| {
+                // Compare after cache lookup and any local rebasing retry. The
+                // precision belongs to the item's representation paths, while
+                // the measurement belongs to its untransformed source.
+                // Allow for cancellation at the inclusive boundary (e.g.
+                // 1.00001 - 1 is just above 1e-5 in binary64).
+                if (item_issues.face_deviation > (ordinary_precision orelse 1e-5) * (1 + 1e-10) and
+                    (bi.item.isType("IFCPOLYGONALFACESET") or mapping_mod.isFacetedBrep(bi.item)))
+                    item_issues.addDetail(.invalid_geometry, .non_planar_face, bi.item.id);
                 const outcome: diagnostics.Outcome = if (mesh.nt == 0 or mesh.nv == 0) .empty else if (item_issues.incomplete()) .partial else .complete;
                 observed.item(bi.item.id, outcome, item_issues);
             } else {

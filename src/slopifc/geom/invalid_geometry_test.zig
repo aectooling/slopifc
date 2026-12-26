@@ -656,6 +656,69 @@ test "BRP003 non-planar bounds have one outcome with and without a unit" {
     }
 }
 
+test "warped faces report each solid in render and text output, including a lifted hole (#278)" {
+    const source = model(millimetres, "1.", "1.,0.,0.", "#40,#41",
+        \\#20=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1000.,0.,0.),(1000.,1000.,0.),(0.,1000.,0.),(250.,250.,2.),(250.,750.,2.),(750.,750.,2.),(750.,250.,2.)));
+        \\#21=IFCINDEXEDPOLYGONALFACEWITHVOIDS((1,2,3,4),((5,6,7,8)));
+        \\#22=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1000.,0.,0.),(1500.,500.,8.),(1000.,1000.,0.),(0.,1000.,0.)));
+        \\#23=IFCINDEXEDPOLYGONALFACE((1,2,3,4,5));
+        \\#40=IFCPOLYGONALFACESET(#20,.F.,(#21),$);
+        \\#41=IFCPOLYGONALFACESET(#22,.F.,(#23),$);
+    );
+    var file = try parser.parseBytes(a, source, "warped.ifc");
+    defer file.deinit();
+    for ([_]?conversion.Format{ null, .obj }) |format| {
+        var records: [2]diag.Record = undefined;
+        var report: diag.Report = .{ .records = &records };
+        if (format) |fmt| {
+            var output: std.Io.Writer.Allocating = .init(a);
+            defer output.deinit();
+            var sidecar: std.Io.Writer.Allocating = .init(a);
+            defer sidecar.deinit();
+            _ = try conversion.write(&file, fmt, .{ .main = &output.writer, .sidecar = &sidecar.writer, .sidecar_name = "case.mtl" }, .{ .diagnostics = &report });
+            try std.testing.expectEqual(11, std.mem.count(u8, output.written(), "\nf "));
+        } else {
+            var result = try native.buildReported(a, &file, flags, null, &report);
+            defer result.render_storage.deinit(a);
+            try std.testing.expectEqual(2, result.render.instance_count);
+        }
+        try std.testing.expectEqual(2, report.details().len);
+        try std.testing.expectEqual(1, report.counts.reasons[@backingInt(diag.Reason.invalid_geometry)]);
+        for (report.details(), 0..) |record, i| {
+            try std.testing.expectEqual(diag.Detail.non_planar_face, record.detail);
+            try std.testing.expectEqual(40 + i, record.sub_id);
+            try std.testing.expectEqual(record.item_id, record.sub_id);
+            if (i == 0) try std.testing.expectApproxEqAbs(0.002, record.max_deviation_metres, 1e-12) else try std.testing.expect(record.max_deviation_metres > 0.001);
+        }
+    }
+}
+
+test "warped face measurement survives a mapped master but uses each product's own precision (#278)" {
+    const source = model(metres, "0.01", "1.,0.,0.", "#83",
+        \\#20=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(1.,1.,0.002),(0.,1.,0.)));
+        \\#21=IFCINDEXEDPOLYGONALFACE((1,2,3,4));
+        \\#40=IFCPOLYGONALFACESET(#20,.F.,(#21),$);
+    ++ mapped ++
+        \\#50=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,0.001,#2,$);
+        \\#51=IFCSHAPEREPRESENTATION(#50,'Body','MappedRepresentation',(#83));
+        \\#52=IFCPRODUCTDEFINITIONSHAPE($,$,(#51));
+        \\#53=IFCPLATE('fine',$,$,$,$,#7,#52,$,$);
+    );
+    var file = try parser.parseBytes(a, source, "mapped.ifc");
+    defer file.deinit();
+    var records: [2]diag.Record = undefined;
+    var report: diag.Report = .{ .records = &records };
+    var result = try native.buildReported(a, &file, flags, null, &report);
+    defer result.render_storage.deinit(a);
+    try std.testing.expectEqual(2, result.render.instance_count);
+    try std.testing.expectEqual(1, report.details().len);
+    try std.testing.expectEqual(53, records[0].product_id);
+    try std.testing.expectEqual(83, records[0].item_id);
+    try std.testing.expectEqual(81, records[0].source_id);
+    try std.testing.expectEqual(40, records[0].sub_id);
+    try std.testing.expectApproxEqAbs(0.002, records[0].max_deviation_metres, 1e-12);
+}
+
 test "BRP003 closed shell of one distant face remains a precision loss" {
     inline for (.{ "", metres }) |units| {
         const source = comptime model(units, "1.E-5", "1.,0.,0.", "#40",

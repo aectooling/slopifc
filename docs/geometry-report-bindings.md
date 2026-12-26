@@ -67,6 +67,10 @@ and remain available even with record capacity zero. Counts describe observed
 work, which can be incomplete after a fatal error.
 
 `observed_count` counts distinct `(product_id, reason, detail)` keys.
+For `invalid_geometry` / `non_planar_face` the key also includes `sub_id`,
+the source solid. Its optional `max_deviation_metres` number gives the
+[largest face deviation](geometry-diagnostics.md#warped-polygon-faces)
+on that solid. Repeated maps of one solid still share a record per product.
 `counts.reasons` counts distinct affected products per reason, and `origins`
 counts distinct affected products per origin. A product can belong to multiple
 reasons/origins. `fallback_products` counts products using any fallback.
@@ -92,7 +96,7 @@ Cache hits preserve the same details and nested IDs.
 | Flat `counts.*_items` | `counts.occurrences.*_items` |
 | `counts.fallback_count` | `counts.occurrences.fallback_events` |
 | Number of failures inferred from records/items | Use `counts.reasons[r]` for affected elements; use outcomes for failed/partial products. |
-| One record per leaf/reason | One record per product/reason/detail, with `occurrences` and first IDs. |
+| One record per leaf/reason | One record per product/reason/detail (also per solid for `non_planar_face`), with `occurrences` and first IDs. |
 | `record.item_id` always a leaf | It can be the outer mapped item; use `source_id` for the map or direct leaf and `sub_id` for the nested defect. |
 
 Do not sum record occurrences to reconstruct a reason's occurrence counter:

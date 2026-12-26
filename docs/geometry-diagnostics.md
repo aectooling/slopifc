@@ -97,7 +97,7 @@ The command line reads every value on opening, so it refuses such a file.
 
 The caller owns the report and record storage. An empty record slice requests
 counters only. `observed_count` counts **distinct `(product_id, reason, detail)`
-keys**, `stored_count` is the number retained, and `truncated()` says that some
+keys** (also keyed by solid ID for `non_planar_face`). `stored_count` is the number retained, and `truncated()` says that some
 keys did not fit. Exhausting record storage neither stops preparation nor loses
 counter accuracy. Records aggregate before storage is capped, so repeated mapped
 geometry cannot consume the capacity with copies of the same product's cause.
@@ -120,10 +120,12 @@ Each record identifies the **first affected occurrence** of its cause:
 | `origin` | Attribution from the single pure Zig `origin(reason, detail)` function: `model`, `engine`, `tolerance`, or `unknown`. |
 | `occurrences` | Item/edge occurrences in **this product** with this reason/detail, including cache replay. Nested faces/points do not each increment it. |
 | `chord_error_metres` | Optional positive float (omitted when zero/not applicable). When adaptive Boolean coarsening recovers from a `resource_limit`, reports the largest allowed curve chord deviation in metres across the coarsened items of this product. |
+| `max_deviation_metres` | Optional positive float. For `non_planar_face`, the largest measured deviation among the solid's faces in metres. Omitted when a physical length cannot be established. |
 
 The first IDs remain stable when more occurrences merge. A product can have
-several details for the same reason. There is never more than one retained
-record per product/reason/detail. `absent_representation` keeps its existing
+several details for the same reason. Each product/reason/detail has one record,
+except that [warped faces](#warped-polygon-faces) have one per source solid.
+`absent_representation` keeps its existing
 meaning and remains a product-level record; it does not make an empty element
 an error. The [binding contract](geometry-report-bindings.md#version-2-contract)
 defines the exact JSON and migration from v1.
@@ -400,6 +402,49 @@ retain per-vertex diagnostics, or run another model-wide diagnostic pass.
 Render representability is checked after origin rebasing, so finite large world
 coordinates are accepted when the final local buffers and matrices are finite.
 
+## Warped polygon faces
+
+For an emitted `IfcPolygonalFaceSet` or `IfcFacetedBrep` (including the subtype
+with voids), `invalid_geometry` / `non_planar_face` identifies a model defect.
+Best effort keeps the mesh and counts the item and product as partial. Strict
+preparation rejects it. The record's `sub_id` is the source solid ID. Distinct
+solids on the same product get separate records in first-use order. Reusing
+one solid through several maps increments its `occurrences`. Several warped
+faces on that solid contribute a single maximum per occurrence.
+
+The measurement uses the original binary64 coordinates before welding, product
+placement or mapping, so scaling an instance does not change the reported
+fabrication dimension. For a four-corner face without holes, measure the
+perpendicular distance of each corner to the plane through the other three
+and take the largest. A rectangular pane with one corner lifted 10 mm thus
+reports `0.01` m. For other polygons and faces with holes, choose the
+lexicographically first outer vertex, the vertex farthest from it, then the
+outer vertex making the largest triangle with those two. Break ties by
+lexicographic order. Measure every outer and inner vertex against that plane.
+This takes linear work in the number of corners. It estimates the departure
+from an authored plane, not the minimum thickness of a slab enclosing the points.
+
+Compare the maximum to the finest declared precision on the product's paths
+to the item, including parent contexts. The fallback is `1e-5` project units.
+The diagnostic requires a strict excess, allowing `1e-10` relative rounding
+at equality. For a reference triangle with edge vectors `u,v`, let `A` be
+the length of their cross product, `L²` their larger squared length and
+`e` 32 times binary64 machine epsilon. Skip a plane if `A ≤ e L²`.
+Ignore distances up to `e` times the larger of the tested point's maximum
+absolute coordinate and the largest absolute component of the reference
+points and edges multiplied by `max(1, L²/A)`. Convert the reported maximum
+with the project length unit. Absent units mean metres.
+
+With diagnostics on or off, a measurably warped quad with two safe interior
+diagonals uses the shorter source-space diagonal, even below file precision.
+Squared lengths within `e` times the larger are tied. The diagonal through
+the lexicographically first corner wins. A concave or nearly degenerate
+projection keeps the existing ear and sliver checks. Planar faces, hole
+bridging and larger polygons keep their triangulation. This rule does not
+pair faces or guarantee thickness for unrelated polygons. Failed cuts keep
+their existing diagnostics. The check applies to these representation items,
+excluding Boolean operands, surface models and advanced surface definitions.
+
 ## Reason/detail attribution reference
 
 This is the complete supported pair catalog in `geom/diagnostics.zig`.
@@ -593,6 +638,7 @@ places it, and refuses a failure as `render_precision`.
 | `invalid_geometry` | `all_degenerate_triangles` | engine | No triangles survived the final stored-coordinate topology proof. | — |
 | `invalid_geometry` | `self_intersecting_loop` | model | Non-adjacent loop edges cross. | Repair crossing edges in the named face/profile loop; rebuild its boundary and re-export. |
 | `invalid_geometry` | `non_planar_loop` | model | Loop vertices exceed the documented plane tolerance. | Flatten/rebuild the named loop in its intended plane; check point coordinates and units. |
+| `invalid_geometry` | `non_planar_face` | model | An emitted polygon exceeds its representation precision. `sub_id` names the solid and `max_deviation_metres` gives the largest deviation. | Check the corners and units. Flatten the faces or model intentional folds as separate planar faces. |
 | `invalid_geometry` | `source_walk` | unknown | The source walk produced no usable geometry without a more specific observable cause. | — |
 | `invalid_geometry` | `hole_outside_boundary` | model | A hole crosses, lies outside, or encloses the outer boundary beyond declared precision. | Rebuild the named inner bound fully inside its outer boundary. |
 | `invalid_geometry` | `overlapping_holes` | model | Inner bounds cross, penetrate or share an interior beyond declared precision. | Separate or combine the named overlapping inner bounds. |

@@ -657,13 +657,15 @@ const ProductDiagnostics = struct {
     }
     fn record(raw: *anyopaque, entry: geom.diagnostics.Record) void {
         const self: *ProductDiagnostics = @ptrCast(@alignCast(raw));
-        for (self.records.items) |*stored| {
+        // The walker already merged all uses of each warped solid. There
+        // are no late corrections for this detail, and many solids may share it.
+        if (entry.detail != .non_planar_face) for (self.records.items) |*stored| {
             if (stored.product_id == entry.product_id and stored.reason == entry.reason and stored.detail == entry.detail) {
                 stored.occurrences += entry.occurrences;
                 if (entry.chord_error_metres > stored.chord_error_metres) stored.chord_error_metres = entry.chord_error_metres;
                 return;
             }
-        }
+        };
         if (self.records.items.len < self.limit) self.records.append(self.allocator, entry) catch {
             self.oom = true;
         };

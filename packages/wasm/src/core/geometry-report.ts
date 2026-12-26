@@ -1,6 +1,6 @@
 export type GeometryOrigin = 'model' | 'engine' | 'tolerance' | 'unknown'
 
-/** One cause per product. IDs name the first affected occurrence; IFC IDs are decimal strings. */
+/** One cause per product, or per solid for non_planar_face. IDs name the first occurrence. */
 export interface GeometryDiagnosticRecord {
   readonly product_id: string
   readonly item_id: string
@@ -12,6 +12,8 @@ export interface GeometryDiagnosticRecord {
   readonly occurrences: number
   /** Largest curve chord deviation allowed when adaptive Boolean coarsening recovered from a resource limit, in metres. */
   readonly chord_error_metres?: number
+  /** Largest face deviation on the source solid named by sub_id, in metres. */
+  readonly max_deviation_metres?: number
 }
 
 /** Owned, bounded v2 coverage. Product counters remain exact when records are truncated. */
@@ -21,7 +23,7 @@ export interface GeometryReport {
   readonly failure: string | null
   readonly failure_product_id: string
   readonly failure_item_id: string
-  /** Distinct (product_id, reason, detail) keys, including records beyond capacity. */
+  /** Distinct cause keys, also keyed by sub_id for non_planar_face, including those beyond capacity. */
   readonly observed_count: number
   readonly stored_count: number
   readonly truncated: boolean

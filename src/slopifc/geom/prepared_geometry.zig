@@ -448,6 +448,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 mesh: LimitedAllocator = undefined,
                 report: geom.diagnostics.Report = .{},
                 records: []geom.diagnostics.Record = &.{},
+                // A product with many different warped solids can exceed the
+                // fixed cause catalog. Grow only that worker slot, on demand.
+                extended: std.ArrayListUnmanaged(geom.diagnostics.Record) = .empty,
+                record_limit: usize = 0,
+                record_oom: bool = false,
                 markers: SourceMarkers,
                 measurements: absolute.Groups,
                 headers: std.ArrayListUnmanaged(geom.ItemMesh) = .empty,
@@ -456,6 +461,20 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
 
                 fn init(allocator: std.mem.Allocator) Walked {
                     return .{ .markers = .{ .allocator = allocator }, .measurements = .{ .allocator = allocator } };
+                }
+
+                fn extendRecords(raw: *anyopaque, _: geom.diagnostics.Record) void {
+                    const self: *Walked = @ptrCast(@alignCast(raw));
+                    const used = self.report.stored_count;
+                    if (used < self.report.records.len or used >= self.record_limit or self.record_oom) return;
+                    const size = @min(self.record_limit, used *| 2);
+                    self.extended.ensureTotalCapacityPrecise(self.measurements.allocator, size) catch {
+                        self.record_oom = true;
+                        return;
+                    };
+                    if (self.extended.items.len == 0) self.extended.appendSliceAssumeCapacity(self.records);
+                    self.extended.items.len = size;
+                    self.report.records = self.extended.items;
                 }
 
                 fn discard(self: *Walked) void {
@@ -477,6 +496,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 /// Return everything a thread allocated for this product.
                 fn forget(self: *Walked) void {
                     self.discard();
+                    self.extended.deinit(self.measurements.allocator);
                     self.masters.clearAndFree(self.measurements.allocator);
                     self.markers.entries.clearAndFree(self.markers.allocator);
                     self.headers.clearAndFree(self.measurements.allocator);
@@ -506,6 +526,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             prep: *geom.PreparationContext,
             options: geom.ConvertGeomOptions,
             mode: geom.diagnostics.Mode,
+            record_limit: usize,
             extrusions: ?*pure.ExtrudeCache,
             cancellation: ?*const std.atomic.Value(u32),
             own: Walked,
@@ -545,6 +566,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     .prep = context.preparation,
                     .options = opts,
                     .mode = report.mode,
+                    .record_limit = if (report.record_observer != null) std.math.maxInt(usize) else report.records.len,
                     .extrusions = pure.extrude_cache,
                     .cancellation = cancellation,
                     .own = .init(shared),
@@ -601,7 +623,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 arena.restart();
                 scratch.masters.begin(&item.masters);
                 item.mesh = LimitedAllocator.init(self.shared, product_mesh_budget_bytes);
-                item.report = .{ .mode = self.mode, .capture_details = item.records.len != 0, .records = item.records };
+                item.report = .{ .mode = self.mode, .capture_details = item.records.len != 0, .records = if (item.extended.items.len != 0) item.extended.items else item.records };
+                item.record_oom = false;
+                item.record_limit = self.record_limit;
+                if (item.records.len != 0 and item.report.records.len < self.record_limit)
+                    item.report.record_observer = .{ .context = item, .notify = Walked.extendRecords };
                 item.markers.rollback(0);
                 clearProductLimits(arena, &item.mesh, backing_limit);
                 var opts = self.options;
@@ -691,6 +717,10 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
 
                 const item = self.current;
                 errdefer item.discard();
+                if (item.record_oom) {
+                    report.fatal(.out_of_memory);
+                    return error.OutOfMemory;
+                }
                 const walked = (WalkCounts{ .products = @splat(0), .exported = 0 }).since(&item.report, id);
                 report.absorb(&item.report, item.report.details(), id, walked.outcome, walked.exported);
                 const groups = try item.result;
