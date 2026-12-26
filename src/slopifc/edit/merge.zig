@@ -1688,6 +1688,7 @@ const Work = struct {
     metadata_digest_end: ?usize = null,
     anchor_keys: AnchorKeyIndex = .empty,
     dedup_keys: DedupIndex = .empty,
+    style_classes: std.AutoHashMapUnmanaged(u64, *u64) = .empty,
     material_keys: MaterialDedupIndex = .empty,
     material_set_keys: MaterialSetDedupIndex = .empty,
     claimed_textures: std.AutoHashMapUnmanaged(u64, void) = .empty,
@@ -2293,20 +2294,37 @@ const Work = struct {
         var donor_map: std.StringHashMapUnmanaged(UnitEntry) = .empty;
         const target_units = try self.parseUnitList(t, target_assignment, &target_map);
         const donor_units = try self.parseUnitList(d, donor_assignment, &donor_map);
+        // Units is a SET. Every dependency has a strictly smaller graph
+        // height, even through intermediate measures and derived elements.
+        // Bucket the candidates once and leave union additions in input order.
+        const UnitPair = struct { target: Row, donor: Row };
+        var by_height: [max_dedup_height + 1]std.ArrayList(UnitPair) = @splat(.empty);
         for (donor_units) |du_entry| {
             if (target_map.get(du_entry.key)) |tu_entry| {
                 // Scale equivalence suffices for the project default. Explicit
                 // references can require a particular subtype or carry inverse
                 // bindings. Pruning removes unused, unanchored declarations.
                 if (try self.sameCanonical(t, tu_entry.id, d, du_entry.id)) {
-                    if (try self.sameDedup(tu_entry.row, du_entry.row))
-                        try self.anchor(du_entry.row, tu_entry.id, .units);
+                    const info = try self.dedupHeight(d, du_entry.row, null, max_dedup_height) orelse continue;
+                    if (info.height != 0) try by_height[info.height].append(self.a, .{
+                        .target = tu_entry.row,
+                        .donor = du_entry.row,
+                    });
                 } else if (!try self.unitScalesCompatible(tu_entry, du_entry)) {
                     return self.fail(d, .incompatible_units, du_entry.id, .{ .target = tu_entry.id }, try self.dupeRole(du_entry.label));
                 }
             } else {
                 try self.unit_additions.append(self.a, du_entry.id);
                 if (du_entry.is_standard) try self.donor_only_units.put(self.a, du_entry.label, du_entry.id);
+            }
+        }
+        // An assigned dependency has inbound edges from both the assignment
+        // and its parent. Cached heights therefore already require a fresh
+        // ownership walk, which sees the anchors from lower buckets.
+        for (&by_height) |*bucket| {
+            for (bucket.items) |pair| {
+                if (try self.sameDedup(pair.target, pair.donor))
+                    try self.anchor(pair.donor, pair.target.id, .units);
             }
         }
         for (target_units) |tu_entry| {
@@ -3050,6 +3068,7 @@ const Work = struct {
         return hash.finalResult();
     }
 
+    const max_dedup_height = 32;
     const blocked: DedupInfo = .{ .height = 0 };
 
     fn dedupHeight(self: *Work, side: *Side, row: Row, ignore_col: ?u16, remaining: u8) anyerror!?DedupInfo {
@@ -3092,7 +3111,8 @@ const Work = struct {
                 if (sub.height == 0) return blocked;
                 info.height = @max(info.height, 1 + sub.height);
                 const inbound = side.inbound[child.slot];
-                info.needs_ownership = info.needs_ownership or sub.needs_ownership or inbound.count > 1 or inbound.anchored;
+                info.needs_ownership = info.needs_ownership or sub.needs_ownership or inbound.count > 1 or
+                    self.anchoredTarget(side, child) != null;
             }
         }
         return info;
@@ -3143,10 +3163,9 @@ const Work = struct {
             const inbound = side.inbound[child.slot];
             self.hash.update(&.{1});
             self.hash.update(std.mem.asBytes(&col));
-            // A prior pass may already have matched a context, unit or
-            // style. Require the exact same endpoint on both sides.
-            if (inbound.anchored) {
-                const target_id = if (side == &work.target) id else work.plan.mapping(id).target;
+            // Compare endpoints established by an earlier pass. Equivalent
+            // target styles can have different IDs in different parents.
+            if (work.anchoredTarget(side, child)) |target_id| {
                 self.hash.update(&.{1});
                 self.hash.update(std.mem.asBytes(&target_id));
                 return true;
@@ -3174,7 +3193,7 @@ const Work = struct {
     };
 
     fn dedupDigest(self: *Work, side: *Side, row: Row, ignore_col: ?u16) !?Digest {
-        const info = try self.dedupHeight(side, row, ignore_col, 32) orelse return null;
+        const info = try self.dedupHeight(side, row, ignore_col, max_dedup_height) orelse return null;
         if (info.height == 0) return null;
         const digest = if (ignore_col != null)
             (try self.canonicalIgnoringAttr(side, row, ignore_col)) orelse return null
@@ -3217,6 +3236,40 @@ const Work = struct {
         return items;
     }
 
+    // Only rows accepted by the style-specific checks enter a class. Keep
+    // every target record intact, but compare references through the lowest
+    // ID in each class. A shared cell avoids chains when IDs arrive backwards.
+    fn indexStyle(self: *Work, id: u64, digest: Digest) !void {
+        const entry = try self.dedup_keys.getOrPut(self.plan.allocator, digest);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = id;
+            return;
+        }
+        const previous = entry.value_ptr.*;
+        const class = try self.style_classes.getOrPut(self.a, previous);
+        if (!class.found_existing) class.value_ptr.* = try self.a.create(u64);
+        const representative = class.value_ptr.*;
+        representative.* = @min(previous, id);
+        entry.value_ptr.* = representative.*;
+        try self.style_classes.put(self.a, id, representative);
+    }
+
+    fn anchoredTarget(self: *Work, side: *Side, row: Row) ?u64 {
+        if (side.inbound[row.slot].anchored)
+            return if (side == &self.target) row.id else self.plan.mapping(row.id).target;
+        if (side != &self.target) return null;
+        const representative = self.style_classes.get(row.id) orelse return null;
+        const peer = side.source.byID(representative.*).?;
+        return if (side.inbound[peer.slot].anchored) peer.id else null;
+    }
+
+    fn styleEndpoint(self: *Work, side: *Side, id: u64) ?u64 {
+        if (side == &self.target)
+            return if (self.style_classes.get(id)) |representative| representative.* else id;
+        const m = self.plan.mapping(id);
+        return if (m.kind == .unique) m.target else null;
+    }
+
     fn dedupStyleAtom(self: *Work, side: *Side, row: Row, kinds: Types) !void {
         try self.charge(64);
         const is_target = side == &self.target;
@@ -3230,6 +3283,9 @@ const Work = struct {
             break :blk h.finalResult();
         } else raw_digest;
         if (is_target) {
+            if (!is_texture) return self.indexStyle(row.id, digest);
+            // Texture IDs carry their individual UV bindings. Never create
+            // equivalence classes for them, even for identical forward values.
             const gop = try self.dedup_keys.getOrPut(self.plan.allocator, digest);
             if (!gop.found_existing) gop.value_ptr.* = row.id;
         } else if (self.dedup_keys.get(digest)) |target_id| {
@@ -3268,8 +3324,7 @@ const Work = struct {
         }
         const digest = hash.finalResult();
         if (is_target) {
-            const gop = try self.dedup_keys.getOrPut(self.plan.allocator, digest);
-            if (!gop.found_existing) gop.value_ptr.* = row.id;
+            try self.indexStyle(row.id, digest);
         } else if (self.dedup_keys.get(digest)) |target_id| {
             try self.anchor(row, target_id, .unique);
         }
@@ -3298,11 +3353,7 @@ const Work = struct {
                 for (ids, hashes) |elem_id, *slot| {
                     // Every supported element has its own earlier pass.
                     // Never bypass a failed match with a forward-only hash.
-                    const target_eid = if (is_target) elem_id else blk: {
-                        const m = self.plan.mapping(elem_id);
-                        if (m.kind != .unique) return;
-                        break :blk m.target;
-                    };
+                    const target_eid = self.styleEndpoint(side, elem_id) orelse return;
                     var eh: Hash = .init(.{});
                     eh.update(std.mem.asBytes(&target_eid));
                     slot.* = eh.finalResult();
@@ -3323,8 +3374,7 @@ const Work = struct {
         }
         const digest = hash.finalResult();
         if (is_target) {
-            const gop = try self.dedup_keys.getOrPut(self.plan.allocator, digest);
-            if (!gop.found_existing) gop.value_ptr.* = row.id;
+            try self.indexStyle(row.id, digest);
         } else if (self.dedup_keys.get(digest)) |target_id| {
             try self.anchor(row, target_id, .unique);
         }
@@ -3346,11 +3396,7 @@ const Work = struct {
         for (ids, hashes) |elem_id, *slot| {
             const elem_row = side.source.byID(elem_id) orelse return;
             if (kinds.surface_style != null and elem_row.type_id == kinds.surface_style.?) {
-                const target_sid = if (is_target) elem_id else blk: {
-                    const m = self.plan.mapping(elem_id);
-                    if (m.kind != .unique) return;
-                    break :blk m.target;
-                };
+                const target_sid = self.styleEndpoint(side, elem_id) orelse return;
                 var eh: Hash = .init(.{});
                 eh.update(&.{0xf6});
                 eh.update(std.mem.asBytes(&target_sid));
@@ -3369,8 +3415,7 @@ const Work = struct {
         hash.update(std.mem.sliceAsBytes(hashes));
         const digest = hash.finalResult();
         if (is_target) {
-            const gop = try self.dedup_keys.getOrPut(self.plan.allocator, digest);
-            if (!gop.found_existing) gop.value_ptr.* = row.id;
+            try self.indexStyle(row.id, digest);
         } else if (self.dedup_keys.get(digest)) |target_id| {
             try self.anchor(row, target_id, .unique);
         }

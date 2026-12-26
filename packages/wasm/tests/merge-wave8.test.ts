@@ -82,6 +82,22 @@ describe('merge unit union and conflict diagnostics (#249)', () => {
     }
   })
 
+  it('reuses a density enumeration when the derived unit precedes its dependencies', async () => {
+    const extra =
+      '#23=IFCDERIVEDUNITELEMENT(#22,1);\n' +
+      '#24=IFCDERIVEDUNITELEMENT(#20,-3);\n' +
+      '#25=IFCDERIVEDUNIT((#23,#24),.MASSDENSITYUNIT.,$);\n' +
+      "#41=IFCPROPERTYENUMERATION('Density',(IFCMASSDENSITYMEASURE(700.)),#25);\n"
+    const a = makeUnitFile('1', '#25,#20,#22', extra)
+    const b = makeUnitFile('2', '#22,#20,#25', extra)
+    for (const [target, donor] of [[a, b], [b, a]] as const) {
+      const res = await mergeAndValidate(target, donor)
+      expect(res.conflict).toBeNull()
+      expect(countType(res.text!, 'IFCDERIVEDUNIT')).toBe(1)
+      expect(countType(res.text!, 'IFCPROPERTYENUMERATION')).toBe(1)
+    }
+  })
+
   it('names the conflicting UnitType and catches omitted-unit measures and quantities', async () => {
     // 1. Contradicting LENGTHUNIT (mm vs m).
     const donorMetre = new TextEncoder().encode(
@@ -136,6 +152,40 @@ describe('merge unit union and conflict diagnostics (#249)', () => {
 })
 
 describe('merge material and surface style deduplication (#248)', () => {
+  it('matches Ash and Oak slabs independently when their RGBA values are identical', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const build = async (name: string, finishes: string[]) => {
+      const model = await runtime.createModel({ schema: 'IFC4', timestamp: '2026-01-01T00:00:00Z' })
+      try {
+        const { spatial } = model.edit.bootstrap({ projectName: name, spatial: { site: 'S', building: 'B', storey: name } })
+        for (const [i, finish] of finishes.entries()) {
+          model.edit.createSlab({
+            storeyId: spatial!.storey,
+            outline: [[0, 0], [1, 0], [1, 1], [0, 1]],
+            baseZ: i,
+            thickness: 0.2,
+            name: finish,
+            bodyRgba: [0.8, 0.7, 0.6, 1],
+            bodyStyleName: finish,
+          })
+        }
+        return model.edit.save()
+      } finally {
+        model.close()
+      }
+    }
+    const a = await build('House', ['Ash', 'Oak'])
+    const b = await build('Stairs', ['Oak', 'Ash'])
+    for (const [target, donor] of [[a, b], [b, a]] as const) {
+      const res = await mergeAndValidate(target, donor)
+      expect(res.conflict).toBeNull()
+      expect(countType(res.text!, 'IFCSLAB')).toBe(4)
+      expect(countType(res.text!, 'IFCSURFACESTYLE')).toBe(2)
+      expect(res.text).toContain("=IFCSURFACESTYLE('Ash',")
+      expect(res.text).toContain("=IFCSURFACESTYLE('Oak',")
+    }
+  })
+
   it('writes equal materials, surface styles, and colours once across merged models', async () => {
     const runtime = await createSlopIfc({ wasmBinary })
     const stamp = '2026-01-01T00:00:00Z'

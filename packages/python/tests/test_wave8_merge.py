@@ -898,6 +898,101 @@ def _both_orders(model):
     yield two, one
 
 
+@pytest.mark.parametrize("left,right,enumeration", [
+    ("#25,#20,#22", "#20,#22,#25", True),
+    ("#22,#20,#25", "#25,#22,#20", False),
+    ("#20,#25,#22", "#22,#25,#20", True),
+    ("#25,#20", "#25,#20,#26", True),
+])
+def test_explicit_density_uses_project_unit_in_any_assignment_order(left, right, enumeration):
+    def model(tag):
+        units = left if tag == "1" else right
+        extra = (
+            "#22=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);\n"
+            "#23=IFCDERIVEDUNITELEMENT(#22,1);\n"
+            "#24=IFCDERIVEDUNITELEMENT(#20,-3);\n"
+            "#25=IFCDERIVEDUNIT((#23,#24),.MASSDENSITYUNIT.,$);\n"
+        )
+        if "#26" in units:
+            extra += "#26=IFCSIUNIT(*,.TIMEUNIT.,$,.SECOND.);\n"
+        if enumeration:
+            extra += (
+                "#41=IFCPROPERTYENUMERATION('Density',(IFCMASSDENSITYMEASURE(700.)),#25);\n"
+                "#42=IFCPROPERTYENUMERATEDVALUE('Density',$,(IFCMASSDENSITYMEASURE(700.)),#41);\n"
+                f"#51=IFCPROPERTYSET('{tag}000000000000000000051',$,'Pset_Panel{tag}',$,(#42));\n"
+                f"#52=IFCRELDEFINESBYPROPERTIES('{tag}000000000000000000052',$,$,$,(#14),#51);\n"
+            )
+        else:
+            extra += (
+                f"#39=IFCRELASSOCIATESMATERIAL('{tag}000000000000000000039',$,$,$,(#14),#40);\n"
+                "#40=IFCMATERIAL('Oak',$,'wood');\n"
+                "#41=IFCPROPERTYSINGLEVALUE('Density',$,IFCMASSDENSITYMEASURE(700.),#25);\n"
+                "#42=IFCMATERIALPROPERTIES('P',$,(#41),#40);\n"
+            )
+        return base_ifc(tag, units, extra)
+
+    for target, donor in _both_orders(model):
+        merged = _merged_model(target, donor)
+        density, = merged.by_type("IfcDerivedUnit")
+        assignment, = merged.by_type("IfcUnitAssignment")
+        assert density in assignment.Units
+        owner, = merged.by_type("IfcPropertyEnumeration" if enumeration else "IfcMaterial")
+        for wall in merged.by_type("IfcWall"):
+            if enumeration:
+                prop = wall.IsDefinedBy[0].RelatingPropertyDefinition.HasProperties[0]
+                assert prop.EnumerationReference == owner and owner.Unit == density
+            else:
+                assert wall.HasAssociations[0].RelatingMaterial == owner
+                assert owner.HasProperties[0].Properties[0].Unit == density
+
+
+@pytest.mark.parametrize("first,second,size", [
+    ("colour", "colour", 10),
+    ("copies", "shading", 2),
+    ("colour", "copies", 2),
+    ("copies", "different", 2),
+])
+def test_palette_reuses_named_styles_across_equal_colours_and_shading(first, second, size):
+    names = ["Oak", "Ash"] + [f"Wood{i}" for i in range(2, size)]
+
+    def model(tag):
+        mode = first if tag == "1" else second
+        rows = []
+        for i, name in enumerate(names):
+            n = 100 + 10 * i
+            colour = 100 if mode in ("colour", "shading") else n
+            shade = 101 if mode == "shading" else n + 1
+            transparency = "0.3" if mode == "different" and name == "Ash" else "$"
+            rows.append(
+                (f"#{n}=IFCCOLOURRGB($,0.5,0.5,0.5);\n" if colour == n else "")
+                + (f"#{shade}=IFCSURFACESTYLESHADING(#{colour},{transparency});\n" if shade == n + 1 else "")
+                + f"#{n+2}=IFCSURFACESTYLE('{name}',.BOTH.,(#{shade}));\n"
+                f"#{n+3}=IFCSTYLEDITEM($,(#{n+2}),$);\n"
+                f"#{n+4}=IFCSTYLEDREPRESENTATION(#2,'Style','Material',(#{n+3}));\n"
+                f"#{n+5}=IFCMATERIALDEFINITIONREPRESENTATION($,$,(#{n+4}),#{n+6});\n"
+                f"#{n+6}=IFCMATERIAL('{name}',$,'wood');\n"
+            )
+        if tag == "1":
+            rows.reverse()
+        return base_ifc(
+            tag, "#20",
+            f"#39=IFCRELASSOCIATESMATERIAL('{tag}000000000000000000039',$,$,$,(#14),#106);\n"
+            + "".join(rows),
+        )
+
+    for target, donor in _both_orders(model):
+        merged = _merged_model(target, donor)
+        expected = sorted(names + (["Ash"] if second == "different" else []))
+        materials = merged.by_type("IfcMaterial")
+        assert sorted(m.Name for m in materials) == expected
+        assert sorted(s.Name for s in merged.by_type("IfcSurfaceStyle")) == expected
+        oak, = (m for m in materials if m.Name == "Oak")
+        assert all(w.HasAssociations[0].RelatingMaterial == oak for w in merged.by_type("IfcWall"))
+        for material in materials:
+            rep, = material.HasRepresentation[0].Representations
+            assert rep.Items[0].Styles[0].Name == material.Name
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_material_density_stays_shared_with_its_wall(nested):
     def model(tag):

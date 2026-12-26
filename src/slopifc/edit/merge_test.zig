@@ -368,6 +368,39 @@ test "merge preserves first occurrence order across the reference SET spill boun
     try expect(std.mem.indexOf(u8, merged, "IFCSTYLEDITEM($,(#107,#100,#101,#102,#103,#104,#105,#106,#108,#109,#110,#111,#112,#113,#114,#115,#116,#117,#118,#119,#120,#121,#122,#123,#124,#125,#126,#127,#128,#129,#130,#131),$)") != null);
 }
 
+test "merge anchors chained conversion and derived units in dependency order" {
+    const rows =
+        \\#30=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);
+        \\#31=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(0.1),#3);
+        \\#32=IFCCONVERSIONBASEDUNIT(#30,.USERDEFINED.,'decimetre',#31);
+        \\#33=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);
+        \\#34=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(0.1),#32);
+        \\#35=IFCCONVERSIONBASEDUNIT(#33,.USERDEFINED.,'centimetre',#34);
+        \\#36=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);
+        \\#37=IFCDERIVEDUNITELEMENT(#36,1);
+        \\#38=IFCDERIVEDUNITELEMENT(#35,-3);
+        \\#39=IFCDERIVEDUNIT((#37,#38),.MASSDENSITYUNIT.,$);
+        \\#40=IFCPROPERTYENUMERATION('Density',(IFCMASSDENSITYMEASURE(700.)),#39);
+    ;
+    const lhs = try withMergeRows(target, rows);
+    defer a.free(lhs);
+    const rhs = try withMergeRows(donor, rows);
+    defer a.free(rhs);
+    const left = try std.mem.replaceOwned(u8, a, lhs, "(#3)", "(#39,#35,#32,#36,#3)");
+    defer a.free(left);
+    for ([_][]const u8{ "(#3,#32,#35,#36,#39)", "(#35,#36,#39,#3,#32)", "(#39,#35,#32,#36,#3)" }) |order| {
+        const right = try std.mem.replaceOwned(u8, a, rhs, "(#3)", order);
+        defer a.free(right);
+        for ([_]bool{ false, true }) |reverse| {
+            const bytes = if (reverse) try mergeChecked(right, left) else try mergeChecked(left, right);
+            defer a.free(bytes);
+            try eq(@as(usize, 2), countTag(bytes, "=IFCCONVERSIONBASEDUNIT("));
+            try eq(@as(usize, 1), countTag(bytes, "=IFCDERIVEDUNIT("));
+            try eq(@as(usize, 1), countTag(bytes, "=IFCPROPERTYENUMERATION("));
+        }
+    }
+}
+
 test "merge unions non-contradicting unit lists and patches IfcUnitAssignment (#249)" {
     const base_t =
         \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);
@@ -556,6 +589,34 @@ test "merge names conflicting UnitType and catches omitted-unit measures (#249)"
         try eq(@as(u64, 30), plan.conflict.?.entity);
         try std.testing.expectEqualStrings("MASSUNIT", plan.conflict.?.role);
     }
+}
+
+test "merge compares equal target styles through assignments and material representations" {
+    // Each material has its own copy of the same finish. The lowest IDs
+    // arrive last, and all target statements must remain intact.
+    var rows: std.ArrayList(u8) = .empty;
+    defer rows.deinit(a);
+    for ([_]usize{ 80, 70, 60 }) |id| {
+        try rows.print(a, "#{d}=IFCCOLOURRGB($,0.4,0.5,0.6);\n", .{id});
+        try rows.print(a, "#{d}=IFCSURFACESTYLESHADING(#{d},$);\n", .{ id + 1, id });
+        try rows.print(a, "#{d}=IFCSURFACESTYLE('Finish',.BOTH.,(#{d}));\n", .{ id + 2, id + 1 });
+        try rows.print(a, "#{d}=IFCPRESENTATIONSTYLEASSIGNMENT((#{d}));\n", .{ id + 3, id + 2 });
+        try rows.print(a, "#{d}=IFCSTYLEDITEM($,(#{d}),$);\n", .{ id + 4, id + 3 });
+        try rows.print(a, "#{d}=IFCSTYLEDREPRESENTATION(#5,'Style','Material',(#{d}));\n", .{ id + 5, id + 4 });
+        try rows.print(a, "#{d}=IFCMATERIALDEFINITIONREPRESENTATION($,$,(#{d}),#{d});\n", .{ id + 6, id + 5, id + 7 });
+        try rows.print(a, "#{d}=IFCMATERIAL('Wood {d}',$,$);\n", .{ id + 7, id });
+    }
+    const left = try withMergeRows(target, rows.items);
+    defer a.free(left);
+    try rows.appendSlice(a, "#90=IFCSTYLEDITEM($,(#83),'extra');\n");
+    const right = try withMergeRows(donor, rows.items);
+    defer a.free(right);
+    const bytes = try mergeChecked(left, right);
+    defer a.free(bytes);
+    for ([_][]const u8{ "=IFCCOLOURRGB(", "=IFCSURFACESTYLESHADING(", "=IFCSURFACESTYLE(", "=IFCPRESENTATIONSTYLEASSIGNMENT(", "=IFCMATERIAL(", "=IFCMATERIALDEFINITIONREPRESENTATION(" }) |tag| {
+        try eq(@as(usize, 3), countTag(bytes, tag));
+    }
+    try expect(std.mem.indexOf(u8, bytes, "IFCSTYLEDITEM($,(#63),'extra')") != null);
 }
 
 test "merge deduplicates equal surface styles, colours, materials, and material sets (#248)" {

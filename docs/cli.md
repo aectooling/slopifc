@@ -328,7 +328,9 @@ joins compatible shared spatial anchors. Georeferenced merges require matching
 coordinate operations: the same origin, rotation, and scale, not only the same
 map/CRS. Project unit lists may differ in length as long as no assigned
 `UnitType` contradicts; the merged `IfcUnitAssignment` contains the union of
-both files' units. Merge refuses with `incompatible_units` (naming the
+both files' units. Merge matches the dependencies of derived and conversion
+units first, regardless of their order in the assignment.
+Merge refuses with `incompatible_units` (naming the
 conflicting `UnitType` in `role`) when both files assign incompatible units for
 the same `UnitType`, or when one file omits a `UnitType` assigned by the other
 while using a measure or quantity of that type without an explicit unit.
@@ -347,6 +349,8 @@ including `IfcColourRgb`, `IfcSurfaceStyle` (with its shading, rendering,
 lighting, refraction, and texture elements), `IfcPresentationStyleAssignment`,
 and `IfcMaterial` (and composite material sets and usages) when their attached
 `IfcMaterialProperties` and `IfcMaterialDefinitionRepresentation` also match.
+Named styles can match whether they share identical colours and shading
+or use separate copies. Merge retains the target's existing palette.
 Where any value, colour, or attached property differs, both records stay
 separate. Merge checks whether each attachment owns its descendants or
 refers to a record already matched to the same target. For example, a
