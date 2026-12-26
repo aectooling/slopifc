@@ -253,7 +253,13 @@ with slopifc.open_for_edit("input.ifc") as model:
   transaction. Builders (`add_triangle_meshes`, `add_swept_solids`,
   `add_products`, `add_mapped_items`, `add_analytic_breps`) pin C-contiguous
   NumPy columns of the stated dtype and report dtype, byte order or
-  contiguity mismatches instead of copying.
+  contiguity mismatches instead of copying. Polyline profiles in
+  `add_swept_solids` take `ring_points` (`ringPoints`), `ring_offsets`, and
+  `profile_ring_offsets` (outer outline first, then optional void holes for
+  extrusions) with at most 100,000 corners without holes, or 16,384 corners
+  with holes, and coordinates within the binary32 range. In `add_products`,
+  `predefined_types` populates `PredefinedType`, `ShapeType`, or (in IFC2X3)
+  `OperationType` (such as on `IfcTransportElement`).
 - `add_storeys(building_id, [{"name": "Upper", "elevation": 3.5}])` adds
   storeys at building-local Z elevations in project units and returns their
   IDs in `created_ids.row_ids`. In `add_products`, kind `8` creates an

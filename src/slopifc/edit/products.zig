@@ -245,6 +245,7 @@ const Layout = struct {
 
     const Field = enum { none, tag, predefined, long_name, height, width };
     const Slot = struct {
+        name: []const u8,
         field: Field,
         fallback: ?[]const u8,
         enumeration: ?u16,
@@ -273,16 +274,30 @@ const Layout = struct {
         for (slots, 7..) |*slot, offset| {
             const index: u16 = @intCast(offset);
             if (index < 64 and derived & (@as(u64, 1) << @intCast(index)) != 0) {
-                slot.* = .{ .field = .none, .fallback = "*", .enumeration = null };
+                slot.* = .{ .name = "", .field = .none, .fallback = "*", .enumeration = null };
                 continue;
             }
             const key = schema.attributeNameAt(t, index) orelse return error.UnsupportedAuthoringType;
             const eq = std.ascii.eqlIgnoreCase;
-            const field: Field = if (eq(key, "Tag")) .tag else if (eq(key, "PredefinedType") or eq(key, "ShapeType")) .predefined else if (eq(key, "LongName")) .long_name else if (eq(key, "OverallHeight")) .height else if (eq(key, "OverallWidth")) .width else .none;
+            // In IFC2X3, classes such as IfcTransportElement name their
+            // predefined-type enum attribute `OperationType` (renamed to
+            // `PredefinedType` in IFC4); map it to `predefinedTypes`.
+            const field: Field = if (eq(key, "Tag"))
+                .tag
+            else if (eq(key, "PredefinedType") or eq(key, "ShapeType") or (schema == .ifc2x3 and eq(key, "OperationType")))
+                .predefined
+            else if (eq(key, "LongName"))
+                .long_name
+            else if (eq(key, "OverallHeight"))
+                .height
+            else if (eq(key, "OverallWidth"))
+                .width
+            else
+                .none;
             const type_id = schema.validationTypeAt(t, index);
             const node = table.node(type_id);
             const fallback: ?[]const u8 = if (space and eq(key, "CompositionType")) ".ELEMENT." else if (eq(key, "InteriorOrExteriorSpace")) ".INTERNAL." else if (schema.attributeOptionalAt(t, index)) "$" else if (node.kind == .enumeration and table.enumContains(node, "NOTDEFINED")) ".NOTDEFINED." else null;
-            slot.* = .{ .field = field, .fallback = fallback, .enumeration = if (node.kind == .enumeration) type_id else null };
+            slot.* = .{ .name = key, .field = field, .fallback = fallback, .enumeration = if (node.kind == .enumeration) type_id else null };
         }
         const layout = try a.create(Layout);
         layout.* = .{ .type_id = t, .slots = slots, .space = space, .voids = voids, .surface_feature = surface_feature };
@@ -290,13 +305,39 @@ const Layout = struct {
     }
 
     fn validate(layout: *const Layout, o: *edit.EditOverlay, base: edit.Base, attrs: *const Attributes, row_index: u32) !void {
+        const entity_name = base.schema.entityName(layout.type_id);
+        var missing_count: usize = 0;
+        for (layout.slots) |slot| {
+            if (slot.value(attrs) == .omitted and slot.fallback == null) missing_count += 1;
+        }
+        if (missing_count != 0) {
+            const schema_name: []const u8 = switch (base.schema) {
+                .ifc2x3 => "IFC2X3",
+                .ifc4 => "IFC4",
+                .ifc4x3_add2 => "IFC4X3_ADD2",
+            };
+            var buf: [256]u8 = undefined;
+            var w = std.Io.Writer.fixed(&buf);
+            w.print("{s} in {s} requires ", .{ entity_name, schema_name }) catch {};
+            var first = true;
+            for (layout.slots) |slot| {
+                if (slot.value(attrs) == .omitted and slot.fallback == null) {
+                    if (!first) w.writeAll(", ") catch {};
+                    w.writeAll(slot.name) catch {};
+                    first = false;
+                }
+            }
+            w.writeAll(", which addProducts has no column for") catch {};
+            return c.fail(o, error.UnsupportedAuthoringType, (c.Failure{
+                .row = row_index,
+                .column = if (attrs.type_name == .string) "typeNames" else "kinds",
+                .entity_type = entity_name,
+            }).withMessage(buf[0..w.end]));
+        }
         var matched: [5]bool = .{ false, false, false, false, false };
         for (layout.slots) |slot| {
             const value = slot.value(attrs);
-            if (value == .omitted) {
-                if (slot.fallback == null) return error.UnsupportedAuthoringType;
-                continue;
-            }
+            if (value == .omitted) continue;
             switch (slot.field) {
                 .tag => matched[0] = true,
                 .predefined => matched[1] = true,
@@ -307,16 +348,27 @@ const Layout = struct {
             }
             if (value == .enumeration) {
                 const table = base.schema.validationTable();
-                if (slot.enumeration == null or !table.enumContains(table.node(slot.enumeration), value.enumeration)) {
-                    return c.fail(o, error.InvalidProductColumns, (c.Failure{ .row = row_index, .column = "predefinedTypes", .entity_type = base.schema.entityName(layout.type_id) }).withDetail(value.enumeration));
+                if (slot.enumeration == null or !table.enumContains(table.node(slot.enumeration.?), value.enumeration)) {
+                    return c.fail(o, error.InvalidProductColumns, (c.Failure{
+                        .row = row_index,
+                        .column = "predefinedTypes",
+                        .entity_type = entity_name,
+                    }).withDetail(value.enumeration));
                 }
             }
         }
         const values_arr = [_]Value{ attrs.tag, attrs.predefined, attrs.long_name, attrs.height, attrs.width };
         const names_arr = [_][]const u8{ "tags", "predefinedTypes", "longNames", "overallHeights", "overallWidths" };
-        for (values_arr, names_arr, matched) |v, col_name, ok| {
+        const ifc_names_arr = [_][]const u8{ "Tag", "PredefinedType", "LongName", "OverallHeight", "OverallWidth" };
+        for (values_arr, names_arr, ifc_names_arr, matched) |v, col_name, ifc_name, ok| {
             if (v != .omitted and !ok) {
-                return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = col_name, .entity_type = base.schema.entityName(layout.type_id) });
+                var buf: [128]u8 = undefined;
+                const msg = std.fmt.bufPrint(&buf, "{s} has no {s}", .{ entity_name, ifc_name }) catch "";
+                return c.fail(o, error.InvalidProductColumns, (c.Failure{
+                    .row = row_index,
+                    .column = col_name,
+                    .entity_type = entity_name,
+                }).withMessage(msg));
             }
         }
     }
@@ -434,7 +486,8 @@ fn checkAttributes(o: *edit.EditOverlay, base: edit.Base, cache: *LayoutCache, s
         if (v[3] == .enumeration and std.ascii.eqlIgnoreCase(v[3].enumeration, "USERDEFINED") and v[2] == .omitted)
             return c.fail(o, error.InvalidProductColumns, (c.Failure{ .row = row_index, .column = "objectTypes" }).withDetail("USERDEFINED"));
         for (v[5..7], [_][]const u8{ "overallHeights", "overallWidths" }) |dim, col| {
-            if (dim != .omitted and (dim != .real64 or dim.real64 <= 0)) return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = col });
+            if (dim != .omitted and (dim != .real64 or !std.math.isFinite(dim.real64) or dim.real64 <= 0))
+                return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = col });
         }
         if (v[7] != .list and v[7] != .omitted) return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = "extraRepresentations" });
     }
@@ -477,7 +530,7 @@ pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: [
     var decoded = if (input.attributes) |bytes| try edit.values.decode(o.allocator, bytes) else null;
     defer if (decoded) |*tree| tree.deinit();
     const attributes: []const Value = if (decoded) |tree| blk: {
-        if (tree.value != .list or tree.value.list.len != count) return error.InvalidProductColumns;
+        if (tree.value != .list or tree.value.list.len != count) return c.fail(o, error.InvalidProductColumns, .{ .column = "attributes" });
         break :blk tree.value.list;
     } else &.{};
     // Cache the schema lookup and constant suffix per kind on the common

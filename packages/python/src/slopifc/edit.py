@@ -20,6 +20,7 @@ import ctypes
 import difflib
 import hashlib
 import json
+import math
 import os
 import threading
 from collections import deque
@@ -89,7 +90,7 @@ class IfcEditError(RuntimeError):
         self.reason = reason
         self.details = dict(details or {})
         text = message or reason or code
-        if self.details.get("entityType"):
+        if self.details.get("entityType") and not (self.details.get("column") and self.details["entityType"] in text):
             context = self.details["entityType"]
             if self.details.get("attributeName"):
                 context += "." + self.details["attributeName"]
@@ -1662,6 +1663,10 @@ class _Builders:
         ``profile_parameters``, ``placements``, ``kinds`` (or ``sweep_kinds``),
         ``directions``, ``depths_or_angles``, and optional ``axis_origins``,
         ``ring_points``, ``ring_offsets``, ``profile_ring_offsets``.
+
+        A polyline profile in ``ring_points`` has at most 100,000 corners
+        without holes, or 16,384 corners with holes (extrusions only), and
+        coordinates within the binary32 range.
         """
         _require("swept")
         _check_columns(columns, _SWEPT_SOLID_COLUMNS, "add_swept_solids", _SWEPT_SOLID_ALIASES)
@@ -1728,6 +1733,8 @@ class _Builders:
         the kind for that row. The optional ``tags``, ``object_types``,
         ``predefined_types``, ``long_names``, ``overall_heights``, ``overall_widths``
         and ``extra_representations`` have one entry per row. Use None to omit.
+        ``predefined_types`` populates ``PredefinedType``, ``ShapeType``, or
+        (in IFC2X3) ``OperationType`` (for example on ``IfcTransportElement``).
         A parent element in ``containers`` aggregates its parts. ``random_bytes`` holds 16
         bytes per product, then 16 per distinct (container, relationship kind)
         pair in first appearance order. Each opening needs its own void relationship.
@@ -2435,7 +2442,17 @@ def _product_attributes(keep, columns, count):
         if key in ("overall_heights", "overall_widths"):
             if isinstance(value, bool) or not isinstance(value, Real):
                 raise _invalid(f"{key}[{row}] must be a real number")
-            return float(value)
+            dim = float(value)
+            if not math.isfinite(dim):
+                col = _camel(key)
+                raise IfcEditError(
+                    "invalid_columns",
+                    f'InvalidProductColumns: column "{col}", row {row}: non-finite dimension',
+                    {"column": col, "requestIndex": row},
+                    status=72,
+                    reason="InvalidProductColumns",
+                )
+            return dim
         if key == "predefined_types":
             if not isinstance(value, (Enumeration, str)):
                 raise _invalid(f"{key}[{row}] must be an enumeration or string")

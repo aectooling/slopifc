@@ -70,12 +70,15 @@ pub const Operation = enum { create, replace, delete };
 /// `ring` indexes the swept-solid ring offsets column (the batch-wide ring
 /// index, not the ring's position within its row).
 pub const BuilderFailure = struct {
+    pub const DetailKind = enum { none, value, message };
+
     row: ?u32 = null,
     column: []const u8 = "",
     entity: u64 = 0,
     entity_type: []const u8 = "",
-    detail_buf: [64]u8 = undefined,
-    detail_len: u8 = 0,
+    detail_buf: [256]u8 = undefined,
+    detail_len: u16 = 0,
+    detail_kind: DetailKind = .none,
     required_bytes: u64 = 0,
     ring: ?u32 = null,
     table_row: ?u32 = null,
@@ -85,6 +88,16 @@ pub const BuilderFailure = struct {
         const n = @min(text.len, out.detail_buf.len);
         @memcpy(out.detail_buf[0..n], text[0..n]);
         out.detail_len = @intCast(n);
+        out.detail_kind = if (n == 0) .none else .value;
+        return out;
+    }
+
+    pub fn withMessage(self: BuilderFailure, text: []const u8) BuilderFailure {
+        var out = self;
+        const n = @min(text.len, out.detail_buf.len);
+        @memcpy(out.detail_buf[0..n], text[0..n]);
+        out.detail_len = @intCast(n);
+        out.detail_kind = if (n == 0) .none else .message;
         return out;
     }
 

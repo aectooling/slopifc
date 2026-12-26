@@ -619,19 +619,37 @@ pub fn fail(out: ?*?*Error, err: anyerror, context: Context) Status {
     // Builder columns are static names; the view borrows them.
     if (context.column.len != 0) {
         owned.view.column = .from(context.column);
+        var extra_buf: [320]u8 = undefined;
+        const extra: []const u8 = if (context.detail_message) |msg|
+            msg
+        else if (context.received_kind) |val| blk: {
+            if (std.mem.eql(u8, context.column, "predefinedTypes")) {
+                if (context.entity_type) |et|
+                    break :blk std.fmt.bufPrint(&extra_buf, "{s} has no {s}", .{ et, val }) catch val;
+            }
+            if (std.mem.eql(u8, context.column, "objectTypes") and std.ascii.eqlIgnoreCase(val, "USERDEFINED")) {
+                break :blk "USERDEFINED requires objectTypes";
+            }
+            break :blk val;
+        } else "";
         owned.view.reason = .from(if (context.request_index) |row|
-            std.fmt.bufPrint(&owned.message, "{s}: column \"{s}\", row {d}", .{ @errorName(err), context.column, row }) catch unreachable
+            if (extra.len != 0)
+                std.fmt.bufPrint(&owned.message, "{s}: column \"{s}\", row {d}: {s}", .{ @errorName(err), context.column, row, extra }) catch unreachable
+            else
+                std.fmt.bufPrint(&owned.message, "{s}: column \"{s}\", row {d}", .{ @errorName(err), context.column, row }) catch unreachable
+        else if (extra.len != 0)
+            std.fmt.bufPrint(&owned.message, "{s}: column \"{s}\": {s}", .{ @errorName(err), context.column, extra }) catch unreachable
         else
             std.fmt.bufPrint(&owned.message, "{s}: column \"{s}\"", .{ @errorName(err), context.column }) catch unreachable);
     }
     if (context.file) |file| if (file_error.describe(&owned.message, err, file.action, file.path)) |reason| {
         owned.view.reason = .from(reason);
     };
-    if (context.detail_message) |msg| {
+    if (context.column.len == 0) if (context.detail_message) |msg| {
         const n = @min(msg.len, owned.message.len);
         @memcpy(owned.message[0..n], msg[0..n]);
         owned.view.reason = .from(owned.message[0..n]);
-    }
+    };
     const unknown: ?struct { []const u8, []const u8 } = switch (err) {
         error.UnknownEntity => if (context.guid) |guid| .{ "GlobalId ", guid } else null,
         error.UnknownAttribute => if (context.attribute_name) |name| .{ "", name } else null,

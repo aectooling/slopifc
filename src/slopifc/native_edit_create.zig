@@ -109,7 +109,11 @@ fn builderContext(model: *Owner, context: *Context) void {
     if (detail.column.len != 0) context.column = detail.column;
     if (detail.entity != 0) context.entity = detail.entity;
     if (detail.entity_type.len != 0) context.entity_type = detail.entity_type;
-    if (detail.detail_len != 0) context.received_kind = detail.detailText();
+    switch (detail.detail_kind) {
+        .none => {},
+        .value => context.received_kind = detail.detailText(),
+        .message => context.detail_message = detail.detailText(),
+    }
     if (detail.required_bytes != 0) context.required_bytes = detail.required_bytes;
     if (detail.ring) |ring| context.ring = ring;
     if (detail.table_row) |row| context.table_row = row;
