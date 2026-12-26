@@ -18,10 +18,31 @@ it('reports the public BIM input path and constraint without publishing a revisi
     const invalid = (patch: Record<string, unknown>) => () => e.createWall({ ...wall, ...patch } as IfcWallInput)
     refused(invalid({ thickness: undefined }), 'invalid_value', /createWall\.thickness.*number/)
     refused(invalid({ storeyId: null }), 'invalid_entity_id', /createWall\.storeyId.*positive entity ID/)
-    refused(invalid({ height: '3600' }), 'invalid_value', /createWall\.height.*number/)
-    refused(invalid({ start: [1, 2, 3] }), 'invalid_value', /createWall\.start.*2D point/)
-    refused(invalid({ justification: 'middle' }), 'invalid_value', /createWall\.justification.*center, left, right/)
+    for (const height of ['3600', null, true])
+      refused(invalid({ height }), 'invalid_value', /createWall\.height.*finite number/)
+    for (const start of [null, '12', { 0: 1, 1: 2, length: 2 }, [1], [1, 2, 3]])
+      refused(invalid({ start }), 'invalid_value', /createWall\.start.*2D point/)
+    for (const x of [null, false, '1', [1], {}, 1n, undefined, NaN, Infinity])
+      refused(invalid({ start: [x, 0] }), 'invalid_value', /createWall\.start\[0\].*finite number/)
+    for (const justification of ['middle', 'left-aligned', '', null, ['left']])
+      refused(invalid({ justification }), 'invalid_value', /createWall\.justification.*center, left, right/)
     refused(invalid({ height: -1 }), 'invalid_dimensions', /createWall\.height.*positive/)
+    const { wallId } = e.createWall({ ...wall, justification: 'center' })
+    refused(() => e.updateWall({ wallId, end: null as never }), 'invalid_value', /updateWall\.end.*2D point/)
+    refused(() => e.updateWall({ wallId, end: [6000, false as never] }),
+      'invalid_value', /updateWall\.end\[1\].*finite number/)
+    expect(e.recognizeWall(wallId).endLocal).toEqual(wall.end)
+    refused(() => e.joinWalls({ wallAId: wallId, wallBId: wallId, mode: 'l-butt' as never }),
+      'invalid_value', /joinWalls\.mode.*auto, l_miter, l_butt, t_butt/)
+    const slab = { storeyId: 17, outline: [[0, 0], [1000, 0], [0, 1000]], thickness: 100, baseZ: 0, name: 'Slab' } as const
+    refused(() => e.createSlab({ ...slab, predefinedType: 'BASE-SLAB' as never }),
+      'invalid_value', /createSlab\.predefinedType.*FLOOR, ROOF, LANDING, BASESLAB, NOTDEFINED/)
+    refused(() => e.createSlab({ ...slab, voids: [[wall.start, null as never]] }),
+      'invalid_value', /createSlab\.voids\[0\]\[1\].*2D point/)
+    refused(() => e.createSlab({ ...slab, voids: [null as never] }),
+      'invalid_value', /createSlab\.voids\[0\].*array/)
+    refused(() => e.createGrid({ containerId: 17, name: 'Grid', uAxes: [null as never], vAxes: [] }),
+      'invalid_value', /createGrid\.uAxes\[0\].*object/)
     const front = {
       storeyId: 17, start: [0, 0], end: [6000, 0], baseZ: 0, height: 3600, columns: 4, rows: 2,
       mullionWidth: 80, mullionDepth: 150, transomHeight: 60, panelThickness: 400, name: 'Front',
