@@ -176,7 +176,15 @@ pub fn resolveUnit(evidence: *ev.Evidence, row: pin.Row, depth: u32) anyerror!Un
 
 // Scale-only chains keep their wide products, even through an intermediate
 // subnormal f64. A shift needs the exact decimal product of all its factors.
-const Scale = union(enum) { plain: f128, exact: Decimal };
+const Scale = union(enum) {
+    plain: f128,
+    exact: struct {
+        // The scale at the last shift is numerator / Unit.divisor.
+        // Only the factors since that shift can form a new reciprocal.
+        numerator: Decimal = Decimal.one,
+        pending: Decimal = Decimal.one,
+    },
+};
 
 fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale) !Unit {
     const borrow = evidence.borrow;
@@ -201,7 +209,7 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
             // All SI prefixes are powers of ten.
             const exponent: i32 = @intFromFloat(@round(@log10(prefix_scale)));
             const decimal: Decimal = .{ .coefficient = 1, .exponent = power * exponent - @as(i32, if (base == 1) 0 else 3) };
-            if (scale.* == .exact) scale.exact = decimal else scale.plain = decimal.toFloat(f128);
+            if (scale.* == .exact) scale.exact.pending = decimal else scale.plain = decimal.toFloat(f128);
         }
         unit.state = .resolved;
         return unit;
@@ -217,8 +225,14 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
         const component = lazy.scan(component_raw) orelse return unit;
         if (component.kind != .ref) return unit;
         const inner_row = borrow.byId(component.ref) orelse return unit;
-        const with_offset = table.is(row.type_id, table.ids.conversion_offset_unit);
-        if (with_offset) scale.* = .{ .exact = .{} };
+        const local: Decimal = if (table.is(row.type_id, table.ids.conversion_offset_unit)) blk: {
+            const offset_raw = borrow.attribute(row, 4) orelse return unit;
+            const offset = lazy.scan(offset_raw) orelse return unit;
+            if (offset.kind != .real and offset.kind != .integer) return unit;
+            break :blk Decimal.parse(offset.text) orelse return unit;
+        } else .{};
+        const shifted = local.coefficient != 0;
+        if (shifted) scale.* = .{ .exact = .{} };
         const inner = try resolveScale(evidence, inner_row, depth + 1, scale);
         if (inner.state != .resolved) return unit;
         unit.offset = inner.offset;
@@ -226,17 +240,19 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
         unit.divisor = inner.divisor;
         switch (scale.*) {
             .exact => |*s| {
-                const multiplier = Decimal.parse(value) orelse return unit;
-                // For a reciprocal, multiply the existing constant and the
-                // denominator instead of rounding each shift independently.
-                // E.g. Celsius to Fahrenheit gives (273.15 * 1.8 - 32) / 1.8.
-                if (multiplier.roundedDivisor()) |divisor| {
+                // Compose the SI prefix and intervening factors exactly.
+                // Zero shifts must not affect reciprocal recognition.
+                s.pending = s.pending.mul(Decimal.parse(value) orelse return unit) orelse return unit;
+                const reciprocal = if (shifted) s.pending.roundedDivisor() else null;
+                if (reciprocal) |divisor| {
+                    // Preserve the earlier offset as we divide the scale.
                     unit.divisor = inner.divisor.mul(divisor) orelse return unit;
                     unit.exact_offset = inner.exact_offset.mul(divisor) orelse return unit;
-                } else {
-                    s.* = s.mul(multiplier) orelse return unit;
+                    s.pending = Decimal.one;
                 }
-                unit.scale = s.ratio(unit.divisor);
+                const numerator = s.numerator.mul(s.pending) orelse return unit;
+                unit.scale = numerator.ratio(unit.divisor);
+                if (shifted) s.* = .{ .numerator = numerator };
             },
             .plain => |*s| {
                 s.* *= std.fmt.parseFloat(f128, value) catch return unit;
@@ -244,20 +260,16 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
             },
         }
         if (!std.math.isFinite(unit.scale) or unit.scale <= 0) return unit;
-        if (with_offset) {
-            const offset_raw = borrow.attribute(row, 4) orelse return unit;
-            const offset = lazy.scan(offset_raw) orelse return unit;
-            if (offset.kind != .real and offset.kind != .integer) return unit;
+        if (shifted) {
             // IFC defines local = component / factor + ConversionOffset.
             // Undo the local offset before scaling into SI.
-            const local = Decimal.parse(offset.text) orelse return unit;
-            const shift = local.mul(scale.exact) orelse return unit;
+            const shift = local.mul(scale.exact.numerator) orelse return unit;
             const rounded_shift = shift.ratio(unit.divisor);
             unit.exact_offset = unit.exact_offset.sub(shift) orelse return unit;
             unit.offset = unit.exact_offset.ratio(unit.divisor);
             // Both contributions must survive in the reported f64 transform.
             if (!std.math.isFinite(rounded_shift) or !std.math.isFinite(unit.offset) or
-                (local.coefficient != 0 and unit.offset == inner.offset) or
+                unit.offset == inner.offset or
                 (inner.offset != 0 and unit.offset == -rounded_shift) or
                 (unit.exact_offset.coefficient != 0 and unit.offset == 0)) return unit;
         }
@@ -286,7 +298,7 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
             derived *= std.math.pow(f64, resolved.scale, @floatFromInt(exponent.integer));
         }
         unit.scale = derived;
-        if (scale.* == .exact) scale.exact = Decimal.fromFloat(derived) orelse return unit else scale.plain = derived;
+        if (scale.* == .exact) scale.exact.pending = Decimal.fromFloat(derived) orelse return unit else scale.plain = derived;
         unit.state = .resolved;
         return unit;
     }

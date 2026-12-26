@@ -59,8 +59,9 @@ pub fn fromFloat(value: f64) ?Decimal {
 }
 
 /// Recover a short decimal divisor only when its reciprocal reproduces
-/// the entire declared decimal, both at its last digit and as the shortest
-/// binary64 spelling. For c * 10^e, try 10^k / d rounded to integer c.
+/// all significant digits of the composed scale, both at its last digit and
+/// as the shortest binary64 spelling of its mantissa in [0.1, 1).
+/// For c * 10^e, try 10^k / d rounded to integer c.
 /// With d² <= c there is at most one such rational: distinct fractions
 /// with these denominators differ by >= 1/c after scaling c into [0.1,1).
 /// This excludes apparent reciprocals such as (1+x)(1-x) losing x².
@@ -69,11 +70,12 @@ pub fn roundedDivisor(self: Decimal) ?Decimal {
     if (self.coefficient <= 1 or self.coefficient >= 100_000_000_000_000_000) return null;
     const c: u128 = @intCast(self.coefficient);
     var power: u128 = 1;
-    var exponent = -self.exponent;
+    var mantissa: Decimal = .{ .coefficient = self.coefficient };
     while (power < c) {
         power *= 10;
-        exponent -= 1;
+        mantissa.exponent -= 1;
     }
+    var exponent: i32 = 0;
     while (true) : ({
         power *= 10;
         exponent -= 1;
@@ -84,9 +86,13 @@ pub fn roundedDivisor(self: Decimal) ?Decimal {
         if (product == power) return null; // Already exact.
         const error_digits = @max(power, product) - @min(power, product);
         if (2 * error_digits > d) continue;
-        const divisor: Decimal = .{ .coefficient = @intCast(d), .exponent = exponent };
+        // A power of ten can change how the binary64 division rounds.
+        // Check the mantissa once and restore the decimal exponent exactly.
+        var divisor: Decimal = .{ .coefficient = @intCast(d), .exponent = exponent };
         const roundtrip = fromFloat(1 / divisor.toFloat(f64)) orelse return null;
-        return if (std.meta.eql(roundtrip, self)) divisor else null;
+        if (!std.meta.eql(roundtrip, mantissa)) return null;
+        divisor.exponent += mantissa.exponent - self.exponent;
+        return divisor;
     }
 }
 

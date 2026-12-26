@@ -236,6 +236,51 @@ def test_fahrenheit_from_kelvin_or_celsius(explicit):
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_reciprocal_uses_the_composed_scale(explicit):
+    factor = "0.5555555555555556"
+    direct = _conversion(factor, "-459.67", _si("KELVIN", 23))
+    for prefix, multiplier in [
+        (".MILLI.", "555.5555555555556"),
+        (".CENTI.", "55.55555555555556"),
+        (".KILO.", "0.0005555555555555556"),
+    ]:
+        kelvin = _si("KELVIN", 23, prefix=prefix)
+        _assert_both_orders(direct, _conversion(multiplier, "-459.67", kelvin), explicit)
+        _assert_both_orders(direct, _conversion(multiplier + "1", "-459.67", kelvin), explicit, "different")
+
+    # Neither the order of factors nor a zero shift changes their product.
+    for inner, outer in [("0.5", "1.1111111111111112"), ("1.1111111111111112", "0.5")]:
+        for shift in (None, "-0."):
+            half = _conversion(inner, shift, _si("KELVIN", 26), 23)
+            _assert_both_orders(direct, _conversion(outer, "-459.67", half), explicit)
+    half_c = _conversion("0.5", "0.", _si("DEGREE_CELSIUS", 26), 23)
+    _assert_both_orders(direct, _conversion("1.1111111111111112", "32.", half_c), explicit)
+    _assert_both_orders(direct, _conversion("1.1111111111111112", "32.000000000000001", half_c), explicit, "different")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_reciprocal_after_an_earlier_shift(explicit):
+    factor = "0.5555555555555556"
+    first = _conversion(factor, "16.", _si("DEGREE_CELSIUS", 26), 23)
+    direct = _conversion(factor, "9.", first)
+    base = _conversion(factor, "16.", _si("DEGREE_CELSIUS", 29), 26)
+    split = _conversion("1.1111111111111112", "0.", base, 23)
+    _assert_both_orders(direct, _conversion("0.5", "9.", split), explicit)
+    _assert_both_orders(direct, _conversion("0.5", "9.000000000000001", split), explicit, "different")
+
+    # Shift in a unit 1000 times as large and restore the scale afterwards.
+    large = _conversion("555.5555555555556", "0.009", base, 23)
+    _assert_both_orders(direct, _conversion("0.001", None, large), explicit)
+
+    # Two earlier shifts restore kelvin with a scale of 3/3. Its numerator
+    # must not change whether the next factor is a rounded reciprocal.
+    third = _conversion("0.3333333333333333", "3.", _si("KELVIN", 29), 26)
+    restored = _conversion("3.", "-1.", third, 23)
+    fahrenheit = _conversion(factor, "-459.67", _si("KELVIN", 23))
+    _assert_both_orders(fahrenheit, _conversion(factor, "-459.67", restored), explicit)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
 def test_reciprocal_composes_through_splits_and_rescaling(explicit):
     factor = "0.5555555555555556"
     direct = _conversion(factor, "-459.67", _si("KELVIN", 23))
@@ -276,10 +321,20 @@ def test_rounded_reciprocal_requires_the_declared_digits(explicit):
     _assert_both_orders(direct, _conversion("0.3333333333333333", "-3.", one), explicit)
     _assert_both_orders(direct, _conversion("0.33333333333333331", "-3.", one), explicit, "different")
 
-    # Both numerators fit in i128, but their cross products do not.
+    # A zero offset must not turn an intermediate rounded third into 1/3.
+    third = _conversion("0.3333333333333333", "0.", _si("KELVIN", 26), 23)
+    product = _conversion("3.", "1.", third)
+    _assert_both_orders(product, _conversion("0.9999999999999999", "1.", kelvin), explicit)
+    _assert_both_orders(product, _conversion("1.", "1.", kelvin), explicit, "different")
+
+    # 3 * 1/9 is the same declared scale as 1/3.
     large = "30000000000000000000000000000000000001."
     ninth = _conversion("0.1111111111111111", None, _si("KELVIN", 26), 23)
     _assert_both_orders(_conversion("0.3333333333333333", large, kelvin), _conversion("3.", large, ninth), explicit)
+    # Shift before rescaling so the denominators differ. Both numerators fit
+    # in i128, but their cross products do not.
+    shifted = _conversion("0.1111111111111111", "90000000000000000000000000000000000003.", _si("KELVIN", 26), 23)
+    _assert_both_orders(_conversion("0.3333333333333333", large, kelvin), _conversion("3.", None, shifted), explicit)
 
 
 def test_nested_offsets_use_the_composed_scale():
