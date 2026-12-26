@@ -17,6 +17,8 @@
 //!   with its tag byte, so the end marker is unambiguous), `U` u32 count +
 //!   the sorted SHA-256 of each member's encoding for SET/BAG (multiplicity
 //!   preserved).
+//! - unit factors and offsets: `d` u8 sign, i32 decimal exponent, u32
+//!   length + significant digits, or `v` u32 length + out-of-bounds text.
 //! - references: `G` + 22-byte GlobalId for a valid unique root, `Q` +
 //!   GlobalId for a duplicated key, `I` u32 length + raw text for an invalid
 //!   key, `D` + child digest for an anonymous row, `C` u32 stack distance for
@@ -73,6 +75,7 @@ const binary = @import("../../parser/step_binary.zig");
 const types = @import("types.zig");
 const ref_scan = @import("../ref_scan.zig");
 const Resolver = @import("resolve.zig").Resolver;
+const Decimal = @import("unit_decimal.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -151,6 +154,8 @@ pub const TypeInfo = struct {
     placement: u16 = none16,
     representation: u16 = none16,
     attachment_target: u16 = none16,
+    /// IfcMeasureWithUnit.ValueComponent or ConversionOffset.
+    unit_decimal: u16 = none16,
 };
 
 pub const none16: u16 = std.math.maxInt(u16);
@@ -287,6 +292,12 @@ pub const TypeTable = struct {
             };
             const n = s.totalAttributeCount(t);
             info.attribute_count = n;
+            if (ids.measure_with_unit) |id| if (s.isA(t, id)) {
+                info.unit_decimal = 0;
+            };
+            if (ids.conversion_offset_unit) |id| if (s.isA(t, id)) {
+                info.unit_decimal = 4;
+            };
             for (0..@min(n, 64)) |index| {
                 const i: u16 = @intCast(index);
                 const bit = @as(u64, 1) << @intCast(index);
@@ -593,6 +604,18 @@ const Encoder = struct {
         var bytes: [@sizeOf(T)]u8 = undefined;
         std.mem.writeInt(T, &bytes, value, .little);
         try self.append(&bytes);
+    }
+
+    fn unitNumber(self: *Encoder, text: []const u8) !void {
+        const p = Decimal.parts(text) orelse {
+            try self.taggedInt('v', u32, @intCast(text.len));
+            return self.append(text);
+        };
+        try self.taggedInt('d', u8, @intFromBool(p.negative));
+        try self.int(i32, p.exponent);
+        try self.int(u32, @intCast(p.high.len + p.low.len));
+        try self.append(p.high);
+        try self.append(p.low);
     }
 
     inline fn taggedInt(self: *Encoder, tag: u8, comptime T: type, value: T) !void {
@@ -1077,7 +1100,7 @@ pub const Evidence = struct {
                 const record = self.borrow.record(row);
                 const mark = self.tokens.items.len;
                 defer self.tokens.items.len = mark;
-                if (try self.tokenize(record)) |tape| {
+                if (try self.tokenize(row, record)) |tape| {
                     var cursor = tape.start;
                     var index: u16 = 0;
                     while (index < bound and self.tokens.items[cursor] != .r_paren) : (index += 1) {
@@ -1150,7 +1173,7 @@ pub const Evidence = struct {
         defer encoder.deinit();
         const h = &encoder;
         var acc: Acc = .{};
-        try self.encodeValue(h, value, false, 0, &acc);
+        try self.encodeValue(h, value, false, false, 0, &acc);
         return .{ .bytes = try h.digest(), .flags = acc.flags };
     }
 
@@ -1171,13 +1194,16 @@ pub const Evidence = struct {
             try h.append("?");
             return;
         };
-        try self.encodeValue(h, value, hasAttribute(info.unordered, index), depth, acc);
+        try self.encodeValue(h, value, hasAttribute(info.unordered, index), index == info.unit_decimal, depth, acc);
     }
 
     /// Stage one record's tokens. Indexed STEP can contain malformed values
     /// with valid record boundaries. A failed grammar check happens before
     /// any references resolve, so the v1 best-effort value path can take over.
-    fn tokenize(self: *Evidence, record: []const u8) !?Tape {
+    fn tokenize(self: *Evidence, row: pin.Row, record: []const u8) !?Tape {
+        // The tape keeps only f64 reals. Unit resolution needs the original
+        // digits, both for property signatures and unresolved unit digests.
+        if (self.table.of(row.type_id).unit_decimal != none16) return null;
         if (record.len > max_tape_bytes) return null;
         const start = records.argumentListStart(record) orelse return null;
         var scanner = step.LazyTokenizer.init(record[start..]);
@@ -1331,8 +1357,9 @@ pub const Evidence = struct {
         try h.append(std.mem.sliceAsBytes(members));
     }
 
-    fn encodeValue(self: *Evidence, h: *Encoder, value: lazy.Value, unordered: bool, depth: u32, acc: *Acc) anyerror!void {
+    fn encodeValue(self: *Evidence, h: *Encoder, value: lazy.Value, unordered: bool, unit_decimal: bool, depth: u32, acc: *Acc) anyerror!void {
         try self.work.checkNow(self.borrow);
+        if (unit_decimal and (value.kind == .real or value.kind == .integer)) return h.unitNumber(value.text);
         switch (value.kind) {
             .omitted => try h.append("$"),
             .derived => try h.append("*"),
@@ -1365,7 +1392,7 @@ pub const Evidence = struct {
                         try h.append("?");
                         continue;
                     };
-                    try self.encodeValue(h, child, false, depth, acc);
+                    try self.encodeValue(h, child, false, unit_decimal, depth, acc);
                 }
                 try h.append("]");
             },
@@ -1379,7 +1406,7 @@ pub const Evidence = struct {
                             try h.append("?");
                             continue;
                         };
-                        try self.encodeValue(h, child, false, depth, acc);
+                        try self.encodeValue(h, child, false, false, depth, acc);
                     }
                     try h.append("]");
                     return;
@@ -1390,7 +1417,7 @@ pub const Evidence = struct {
                     var member = Encoder.init(self);
                     defer member.deinit();
                     if (h.streaming) try member.stream();
-                    if (lazy.scan(element)) |child| try self.encodeValue(&member, child, false, depth, acc) else try member.append("?");
+                    if (lazy.scan(element)) |child| try self.encodeValue(&member, child, false, false, depth, acc) else try member.append("?");
                     try self.set_members.append(self.allocator, try member.digest());
                 }
                 try self.emitSet(h, first);
@@ -1462,7 +1489,7 @@ pub const Evidence = struct {
         const start = h.bytes.items.len;
         const record = self.borrow.record(row);
         if (!try self.encodeCoordinateLeaf(h, row, record)) {
-            prepared.* = try self.tokenize(record);
+            prepared.* = try self.tokenize(row, record);
             const leaf = if (prepared.*) |tape| !tape.references else blk: {
                 // For best-effort v1 parsing even references in malformed
                 // attributes count against leaf status.
@@ -1625,7 +1652,7 @@ pub const Evidence = struct {
                 const record = self.borrow.record(row);
                 const mark = self.tokens.items.len;
                 defer self.tokens.items.len = mark;
-                const tape = try self.tokenize(record);
+                const tape = try self.tokenize(row, record);
                 if (tape == null) try h.stream();
                 try self.encodeRecord(h, row, depth, &acc, tape, record);
             }
@@ -1777,7 +1804,7 @@ pub const Evidence = struct {
         const mark = self.tokens.items.len;
         defer self.tokens.items.len = mark;
         var index: u32 = 0;
-        if (try self.tokenize(record)) |tape| {
+        if (try self.tokenize(row, record)) |tape| {
             try h.nodeHeader(self.table.typeName(row.type_id), tape.attributes);
             var cursor = tape.start;
             while (self.tokens.items[cursor] != .r_paren) : (index += 1) {
@@ -1862,7 +1889,7 @@ pub const Evidence = struct {
         if (value.kind == .ref) {
             if (self.topologicalTarget(value.ref)) |target| return self.labelled(h, target, depth + 1, labels, acc);
         }
-        if (value.kind != .list) return self.encodeValue(h, value, false, depth, acc);
+        if (value.kind != .list) return self.encodeValue(h, value, false, false, depth, acc);
         var elements = lazy.ElementIterator.init(value.inner);
         if (!unordered) {
             try h.taggedInt('L', u32, value.childCount());
@@ -1885,7 +1912,7 @@ pub const Evidence = struct {
                 if (target) |row| {
                     const standalone = try self.hashNode(row, depth + 1, null);
                     try key.append(if (standalone.back != null) "C" else &standalone.digest.bytes);
-                } else try self.encodeValue(&key, child, false, depth, acc);
+                } else try self.encodeValue(&key, child, false, false, depth, acc);
             } else try key.append("?");
             try members.append(self.allocator, .{ .key = try key.digest(), .position = @intCast(members.items.len), .value = element });
         }
