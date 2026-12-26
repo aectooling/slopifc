@@ -904,6 +904,24 @@ fn identityEntries(run: *Run) !void {
 // ---------------------------------------------------------------------------
 // Preparation: units, tolerance, routing, fast path
 
+fn initDescent(run: *Run, tolerance: f64) descent.Descent {
+    const paired = run.result.counts.paired;
+    const limits = run.request.limits;
+    return .{
+        .left = &run.sides[0].evidence,
+        .right = &run.sides[1].evidence,
+        .arena = run.result.arena(),
+        .scratch = run.a,
+        .tolerance = tolerance,
+        .left_scale = run.sides[0].length_scale orelse 1,
+        .right_scale = run.sides[1].length_scale orelse 1,
+        .visit_limit = limits.effectiveToleranceVisits(paired),
+        .payload_limit = limits.effectiveTolerancePayloadBytes(paired),
+        .preview = limits.preview_bytes,
+        .depth_limit = limits.depth,
+    };
+}
+
 fn prepare(run: *Run) !void {
     const a = run.a;
     const result = run.result;
@@ -934,25 +952,10 @@ fn prepare(run: *Run) !void {
             s.placements_ready = true;
         }
     }
-    // Without geometry the entry reports the root attribute verbatim. Grouping
-    // can still use bounded, exact descent to locate a nested list.
+    // Without comparable geometry the entry reports the root attribute verbatim.
+    // Grouping can still use bounded, exact descent to locate a nested aggregate.
     if (geometry or (c.contains(.attributes) and run.request.group == .same_change)) {
-        const paired = result.counts.paired;
-        const visit_limit = run.request.limits.effectiveToleranceVisits(paired);
-        const payload_limit = run.request.limits.effectiveTolerancePayloadBytes(paired);
-        run.descent = .{
-            .left = &run.sides[0].evidence,
-            .right = &run.sides[1].evidence,
-            .arena = result.arena(),
-            .scratch = a,
-            .tolerance = result.tolerance,
-            .left_scale = run.sides[0].length_scale orelse 1,
-            .right_scale = run.sides[1].length_scale orelse 1,
-            .visit_limit = visit_limit,
-            .payload_limit = payload_limit,
-            .preview = run.request.limits.preview_bytes,
-            .depth_limit = run.request.limits.depth,
-        };
+        run.descent = initDescent(run, if (run.length_ok and run.angle_ok) result.tolerance else 0);
         run.descent_ready = true;
     }
     if (c.contains(.attributes)) run.equal_from = try std.DynamicBitSetUnmanaged.initEmpty(a, run.sides[0].borrow.slotBound());
@@ -1308,6 +1311,27 @@ const AttributePair = struct {
     fn atStep(run: *Run, step: descent.Step) AttributePair {
         return read(run, run.sides[0].borrow.byId(step.from).?, run.sides[1].borrow.byId(step.to).?, step.attribute);
     }
+
+    fn references(self: AttributePair) bool {
+        const left = lazy.scan(self.before) orelse return false;
+        if (left.kind != .ref) return false;
+        const right = lazy.scan(self.after) orelse return false;
+        return right.kind == .ref;
+    }
+
+    /// Group-only descent must share the comparison's allowances, even when a
+    /// property definition needs exact answers and geometry uses tolerance.
+    fn groupOutcome(self: AttributePair, run: *Run) !descent.Outcome {
+        if (run.descent.stats.exhausted) return run.descent.exhausted();
+        if (run.descent.tolerance == 0) return run.descent.attribute(self.l, self.r, self.index);
+
+        // Keep tolerance-dependent memoized verdicts separate.
+        var exact = initDescent(run, 0);
+        defer exact.deinit();
+        exact.stats = run.descent.stats;
+        defer run.descent.stats = exact.stats;
+        return exact.attribute(self.l, self.r, self.index);
+    }
 };
 
 fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.Method, fl: result_mod.Locator, tl: result_mod.Locator, product: ?u32, shared: ?u16, pe: *PairEvidence) !void {
@@ -1323,6 +1347,9 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
     const also: ?types.Category = if (run.sides[0].table.flagsOf(l.type_id).relationship and run.categories.contains(.relationships)) .relationships else null;
     const info = run.sides[0].table.of(l.type_id);
     const rinfo = run.sides[1].table.of(r.type_id);
+    const exact = run.sides[0].table.flagsOf(l.type_id).pset_definition;
+    const geometry = run.categories.contains(.representation) or run.categories.contains(.placement);
+    const verify = !exact and geometry and run.length_ok and run.angle_ok;
     const count = shared orelse @max(le.borrow.attributeCount(l), re.borrow.attributeCount(r));
     var index: u16 = 0;
     while (index < count) : (index += 1) {
@@ -1338,16 +1365,25 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
         // Property definitions stay exact, as the property category is.
         var witness = AttributePair.read(run, l, r, index);
         var path: []const descent.Step = &.{};
-        const exact = run.sides[0].table.flagsOf(l.type_id).pset_definition;
-        const geometry = run.categories.contains(.representation) or run.categories.contains(.placement);
-        if (!incomplete and !exact and geometry and run.length_ok and run.angle_ok and std.mem.indexOfScalar(u8, witness.before, '#') != null) {
-            const outcome = try run.descent.attribute(l, r, index);
+        var aggregate_path: ?[]const descent.Step = null;
+        // Direct aggregates are already available to grouping. Only paired
+        // references need a separate search when the entry stays at the root.
+        const descend = !incomplete and (if (verify)
+            std.mem.indexOfScalar(u8, witness.before, '#') != null
+        else
+            run.request.group == .same_change and witness.references());
+        if (descend) {
+            const outcome = if (verify)
+                try run.descent.attribute(l, r, index)
+            else
+                try witness.groupOutcome(run);
             switch (outcome.verdict) {
-                .equal, .within => continue,
+                .equal, .within => if (verify) continue,
                 .changed => {
+                    if (run.request.group == .same_change) aggregate_path = aggregatePath(outcome.path);
                     // A nested attribute is a verifiable witness. Read its full
                     // text so previews and valueChunk share the same source.
-                    if (outcome.path.len > 1) {
+                    if (verify and outcome.path.len > 1) {
                         path = outcome.path;
                         const attrs = descent.attributePath(path);
                         if (attrs.len > 1) witness = AttributePair.atStep(run, attrs[attrs.len - 1]);
@@ -1385,14 +1421,7 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
                     .after_digest = groups_mod.trimmedTextDigest(witness.after),
                 } };
             } else {
-                var list_path = orderedListPath(path);
-                if (!geometry and !exact and !run.descent.stats.exhausted) {
-                    if (lazy.scan(witness.before)) |v| if (v.kind == .ref) {
-                        const outcome = try run.descent.attribute(l, r, index);
-                        if (outcome.verdict == .changed) list_path = orderedListPath(outcome.path);
-                    };
-                }
-                group_ov = try attributeGroup(run, pair, path, list_path, witness);
+                group_ov = try attributeGroup(run, pair, path, aggregate_path, witness);
             }
         }
         const entry: result_mod.Entry = .{
@@ -1420,22 +1449,22 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
     }
 }
 
-/// An ordered list can report its length, a mismatched member, or a scalar
-/// deep inside that member. Stop before any position-dependent suffix.
-fn orderedListPath(path: []const descent.Step) ?[]const descent.Step {
+/// Group at the first aggregate. An ordered position or a SET/BAG matching
+/// witness below it identifies only part of the changed member.
+fn aggregatePath(path: []const descent.Step) ?[]const descent.Step {
     for (path, 0..) |step, i| {
-        if (step.ordered_list) return path[0 .. i + 1];
+        if (step.aggregate) return path[0 .. i + 1];
     }
     return null;
 }
 
-fn attributeGroup(run: *Run, pair: [2]ev.Digest, path: []const descent.Step, list_path: ?[]const descent.Step, witness: AttributePair) !groups_mod.Override {
+fn attributeGroup(run: *Run, pair: [2]ev.Digest, path: []const descent.Step, aggregate_path: ?[]const descent.Step, witness: AttributePair) !groups_mod.Override {
     const le = &run.sides[0].evidence;
     const re = &run.sides[1].evidence;
     const result = run.result;
     const control = run.request.control;
     const attrs = descent.attributePath(path);
-    const scope = list_path orelse attrs;
+    const scope = aggregate_path orelse attrs;
     // A scalar witness remains the entry's source, even when its group
     // describes an insertion, removal or replacement of entire members.
     const replace = scope.len != attrs.len;
@@ -1450,7 +1479,7 @@ fn attributeGroup(run: *Run, pair: [2]ev.Digest, path: []const descent.Step, lis
         try re.attributeDigest(values.r, values.index),
     } else pair;
     return .{ .canonical = .{
-        .path = if (list_path != null and scope.len == 1) &.{} else list_path orelse path,
+        .path = if (aggregate_path != null and scope.len == 1) &.{} else aggregate_path orelse path,
         .before_digest = digests[0].bytes,
         .after_digest = digests[1].bytes,
         .replace_values = replace,

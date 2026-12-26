@@ -253,8 +253,12 @@ def test_nested_material_layer_list_groups(tmp_path: Path, cap: int, change: str
 
 
 @pytest.mark.parametrize("cap", [1, 4096])
-@pytest.mark.parametrize("categories", [None, ["attributes"]])
-def test_ordered_layer_groups_ignore_first_mismatch(tmp_path: Path, cap: int, categories) -> None:
+@pytest.mark.parametrize("categories", [
+    None, ["attributes"], ["attributes", "relationships"], ["attributes", "properties"],
+    ["attributes", "placement"], ["attributes", "representation"],
+])
+@pytest.mark.parametrize("unordered", [False, True], ids=["layers", "constituents"])
+def test_material_groups_ignore_first_mismatch(tmp_path: Path, cap: int, categories, unordered: bool) -> None:
     """The same edit can have a list, reference, or scalar as its entry witness."""
     with slopifc.create("IFC4") as model:
         model.bootstrap("P")
@@ -264,33 +268,51 @@ def test_ordered_layer_groups_ignore_first_mismatch(tmp_path: Path, cap: int, ca
             def new(kind, *args):
                 return Ref(tx.create_typed(kind, args))
 
-            def case(key, before, after, thickness=0.1):
+            def case(key, before, after, variant=False):
                 wall = new("IfcWall", slopifc.generate_global_id(), None, "Wall", None, None, None, None, None, None)
-                layers = {}
+                members = {}
                 for name in dict.fromkeys(before + after):
                     material = new("IfcMaterial", name, None, None)
-                    layers[name] = new("IfcMaterialLayer", material, thickness if name == "X" else 0.2,
-                                       None, None, None, None, None)
-                layer_set = new("IfcMaterialLayerSet", [layers[n] for n in before], None, None)
-                edits.append((layer_set.express_id, 0, [layers[n] for n in after]))
-                rel = new("IfcRelAssociatesMaterial", slopifc.generate_global_id(), None, None, None, [wall], layer_set)
-                expected.setdefault(key, set()).add(str(rel.express_id))
+                    if unordered:
+                        category = ("Plastic" if variant else "Steel") if name == "X" else None
+                        members[name] = new("IfcMaterialConstituent", name, None, material, None, category)
+                    else:
+                        thickness = (0.5 if variant else 0.1) if name == "X" else 0.2
+                        members[name] = new("IfcMaterialLayer", material, thickness, None, None, None, None, None)
+                values = [members[n] for n in before] or None
+                if unordered:
+                    target = new("IfcMaterialConstituentSet", None, None, values)
+                else:
+                    target = new("IfcMaterialLayerSet", values, None, None)
+                edits.append((target.express_id, 2 if unordered else 0, [members[n] for n in after] or None))
+                rel = new("IfcRelAssociatesMaterial", slopifc.generate_global_id(), None, None, None, [wall], target)
+                if key is not None:
+                    expected.setdefault(key, set()).add(str(rel.express_id))
 
             for keep, pos in [("A", 0), ("B", 0), ("AB", 1), ("A", 1)]:
                 with_x = keep[:pos] + "X" + keep[pos:]
                 case("remove", with_x, keep)
                 case("add", keep, with_x)
                 case("replace", with_x, with_x.replace("X", "Y"))
-            # Same name witness, different complete layer identities.
-            case("remove_thick", "XA", "A", 0.5)
-            case("add_thick", "A", "XA", 0.5)
-            case("replace_thick", "XA", "YA", 0.5)
-            # Each reorder first compares A with X. Both the full member
-            # context and the order beyond that witness must discriminate.
-            case("swap", "AXB", "XAB")
-            case("swap", "AXB", "XAB")
-            case("rotate", "AXB", "XBA")
-            case("swap_thick", "AXB", "XAB", 0.5)
+                case("reverse", with_x.replace("X", "Y"), with_x)
+            # The same name witness can hide a different thickness or category.
+            case("remove_variant", "XA", "A", True)
+            case("add_variant", "A", "XA", True)
+            case("replace_variant", "XA", "YA", True)
+            case("reverse_variant", "YA", "XA", True)
+            if unordered:
+                case(None, "AX", "XA")  # A SET permutation is unchanged.
+                case("add", "", "X")
+                case("remove", "X", "")
+                case("replace", "AX", "YA")
+                case("replace_variant", "AX", "AY", True)
+            else:
+                # Each reorder first compares A with X. Both the full member
+                # context and the order beyond that witness must discriminate.
+                case("swap", "AXB", "XAB")
+                case("swap", "AXB", "XAB")
+                case("rotate", "AXB", "XBA")
+                case("swap_variant", "AXB", "XAB", True)
         model.save(tmp_path / "positions.ifc")
         with model.transaction() as tx:
             tx.stage_attributes(edits)
@@ -304,9 +326,12 @@ def test_ordered_layer_groups_ignore_first_mismatch(tmp_path: Path, cap: int, ca
             assert report.summary["status"] == "complete"
             assert report.groups == full.groups
             entries = report.page(section="entity")["rows"]
-            assert len(entries) == len(edits)
+            assert len(entries) == sum(map(len, expected.values()))
             assert entries == plain.page(section="entity")["rows"]
-            assert {e["before"]["kind"] for e in entries} == ({"string", "list"} if categories is None else {"ref"})
+            if categories is not None and not {"placement", "representation"}.intersection(categories):
+                assert {e["before"]["kind"] for e in entries} == {"ref"}
+            else:
+                assert {"string", "list"} <= {e["before"]["kind"] for e in entries}
             for entry in entries:
                 src = entry["source"]
                 for side, key in [("from", "before"), ("to", "after")]:
@@ -323,21 +348,135 @@ def test_ordered_layer_groups_ignore_first_mismatch(tmp_path: Path, cap: int, ca
                 assert g["count"] == len(expected[key])
                 return g
 
-            for suffix in ("", "_thick"):
+            member_type = "IFCMATERIALCONSTITUENT" if unordered else "IFCMATERIALLAYER"
+            for suffix in ("", "_variant"):
                 removed = group("remove" + suffix)["delta"]
                 added = group("add" + suffix)["delta"]
                 replaced = group("replace" + suffix)["delta"]
+                reverse = group("reverse" + suffix)["delta"]
                 assert removed["added"] == added["removed"] == []
                 assert removed["removed"] == added["added"] == replaced["removed"]
+                assert reverse == {"added": replaced["removed"], "removed": replaced["added"]}
                 item, = removed["removed"]
-                assert item["count"] == 1 and item["item"].startswith("IFCMATERIALLAYER sha256:")
+                assert item["count"] == 1 and item["item"].startswith(member_type + " sha256:")
                 assert len(replaced["added"]) == 1 and replaced["added"] != replaced["removed"]
-            assert group("remove")["delta"] != group("remove_thick")["delta"]
-            assert group("replace")["delta"]["added"] == group("replace_thick")["delta"]["added"]
-            for key in ("swap", "rotate", "swap_thick"):
-                g = group(key)
-                assert "delta" not in g
-                assert g["before"]["kind"] == g["after"]["kind"] == "list"
+            assert group("remove")["delta"] != group("remove_variant")["delta"]
+            assert group("replace")["delta"]["added"] == group("replace_variant")["delta"]["added"]
+            if not unordered:
+                for key in ("swap", "rotate", "swap_variant"):
+                    g = group(key)
+                    assert "delta" not in g
+                    assert g["before"]["kind"] == g["after"]["kind"] == "list"
+
+
+@pytest.mark.parametrize("cap", [1, 4096])
+@pytest.mark.parametrize("categories", [None, ["attributes"]])
+def test_exact_aggregate_and_typed_witnesses(tmp_path: Path, cap: int, categories) -> None:
+    """Property definitions stay exact, including edits inside a geometric member."""
+    with slopifc.create("IFC4") as model:
+        context = Ref(model.bootstrap("P").created_ids.bootstrap.body_context)
+        edits = []
+        with model.transaction() as tx:
+            def new(kind, *args):
+                return Ref(tx.create_typed(kind, args))
+
+            def shape(point):
+                return new("IfcShapeRepresentation", context, "Body", "Point", [point])
+
+            def label(value):
+                return slopifc.TypedValue("IfcLabel", (value,))
+
+            for keep, value in [(1.0, "Y"), (2.0, "Z")]:
+                first = shape(new("IfcCartesianPoint", [keep, 0.0, 0.0]))
+                point = new("IfcCartesianPoint", [3.0, 0.0, 0.0])
+                aspect = new("IfcShapeAspect", [first, shape(point)], None, None, True, None)
+                new("IfcDoorPanelProperties", slopifc.generate_global_id(), None, "Panel", None,
+                    None, E("FIXEDPANEL"), None, E("LEFT"), aspect)
+                edits.append((point.express_id, 0, [3.000001, 0.0, 0.0]))
+
+                wall = new("IfcWall", slopifc.generate_global_id(), None, "Wall", None, None, None, None, None, None)
+                metric = new("IfcMetric", "Metric", None, E("HARD"), None, None, None, None,
+                             E("EQUALTO"), None, label("X"), None)
+                new("IfcRelAssociatesConstraint", slopifc.generate_global_id(), None, None, None, [wall], None, metric)
+                edits.append((metric.express_id, 9, label(value)))
+        model.save(tmp_path / "witnesses.ifc")
+        with model.transaction() as tx:
+            tx.stage_attributes(edits)
+
+        options = dict(categories=categories, limits={"preview_bytes": cap}, geometry_tolerance_metres=1e-4)
+        with (
+            model.compare("saved", "current", **options) as plain,
+            model.compare("saved", "current", group="same_change", **options) as report,
+            model.compare("saved", "current", group="same_change", fast_path_off=True, **options) as full,
+        ):
+            assert report.summary["status"] == "complete"
+            assert report.groups == full.groups
+            assert report.page(section="entity")["rows"] == plain.page(section="entity")["rows"]
+            panel, = [g for g in report.groups if g["type"] == "IFCDOORPANELPROPERTIES"]
+            assert panel["count"] == 2
+            for side in ["removed", "added"]:
+                item, = panel["delta"][side]
+                assert item["item"].startswith("IFCSHAPEREPRESENTATION sha256:")
+            assert panel["delta"]["removed"] != panel["delta"]["added"]
+            metrics = [g for g in report.groups if g["type"] == "IFCRELASSOCIATESCONSTRAINT"]
+            assert len(metrics) == 2
+            for metric in metrics:
+                assert "delta" not in metric
+                assert metric["before"]["kind"] == metric["after"]["kind"] == ("typed" if categories is None else "ref")
+
+
+@pytest.mark.parametrize("cap", [1, 4096])
+@pytest.mark.parametrize("categories", [["attributes"], ["attributes", "relationships"]])
+@pytest.mark.parametrize("limit,amount,proved", [
+    ("tolerance_visits", 5, 1),
+    ("tolerance_payload_bytes", 120, 1),
+    ("tolerance_visits", 1, 0),
+])
+def test_group_descent_exhaustion(tmp_path: Path, cap: int, categories, limit: str, amount: int, proved: int) -> None:
+    """The edit crossing the limit and all later unverified edits are unresolved."""
+    with slopifc.create("IFC4") as model:
+        model.bootstrap("P")
+        edits = []
+        with model.transaction() as tx:
+            def new(kind, *args):
+                return Ref(tx.create_typed(kind, args))
+
+            for _ in range(3):
+                wall = new("IfcWall", slopifc.generate_global_id(), None, "Wall", None, None, None, None, None, None)
+                a, x = [new("IfcMaterialLayer", new("IfcMaterial", name, None, None), 0.1,
+                            None, None, None, None, None) for name in "AX"]
+                layers = new("IfcMaterialLayerSet", [a, x], None, None)
+                new("IfcRelAssociatesMaterial", slopifc.generate_global_id(), None, None, None, [wall], layers)
+                edits.append((layers.express_id, 0, [a]))
+        model.save(tmp_path / "budget.ifc")
+        with model.transaction() as tx:
+            tx.stage_attributes(edits)
+
+        options = dict(categories=categories, limits={limit: amount, "preview_bytes": cap})
+        with (
+            model.compare("saved", "current", **options) as plain,
+            model.compare("saved", "current", group="same_change", **options) as report,
+            model.compare("saved", "current", group="same_change", fast_path_off=True, **options) as full,
+        ):
+            assert plain.summary["status"] == "complete"
+            assert plain.summary["execution"]["descent_visits"] == 0
+            assert report.groups == full.groups
+            assert report.summary["coverage"] == full.summary["coverage"]
+            assert report.summary["status"] == full.summary["status"] == "partial"
+            execution = report.summary["execution"]
+            assert execution["tolerance_exhausted"]
+            assert execution["unverified_scopes"] == 3 - proved
+            for category in categories:
+                assert report.summary["coverage"][category] == {
+                    "state": "partial", "reason": limit, "unresolved": 3 - proved,
+                }
+            unresolved, = [g for g in report.groups if g["category"] == "unresolved"]
+            assert unresolved["kind"] == "tolerance_unresolved" and unresolved["count"] == 3 - proved
+            groups = [g for g in report.groups if g["category"] == "entity"]
+            assert len(groups) == proved
+            if proved:
+                assert groups[0]["count"] == 1
+                assert groups[0]["delta"]["removed"][0]["item"].startswith("IFCMATERIALLAYER sha256:")
 
 
 def test_layer_grouping_respects_descent_limits_and_tolerance(tmp_path: Path) -> None:

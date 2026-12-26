@@ -35,9 +35,9 @@ pub const Same = struct { equal: bool, flags: ev.Flags };
 
 pub const Step = struct {
     attribute: u16,
-    /// Only LIST/ARRAY attributes own ordered member steps. Typed wrappers
-    /// use the same member notation but retain their scalar witness.
-    ordered_list: bool = false,
+    /// LIST/ARRAY and SET/BAG attributes own their full member delta. Typed
+    /// wrappers can also produce member steps, but remain scalar witnesses.
+    aggregate: bool = false,
     member: u32 = none,
     type_name: []const u8,
     from: u64,
@@ -352,7 +352,7 @@ pub const Descent = struct {
         return s.equal and !s.flags.incomplete();
     }
 
-    fn exhausted(self: *Descent) Outcome {
+    pub fn exhausted(self: *Descent) Outcome {
         self.stats.exhausted = true;
         self.volatile_events += 1;
         return .{ .verdict = .unresolved, .reason = .tolerance_unresolved, .exhausted_limit = self.stats.exhausted_limit };
@@ -404,7 +404,7 @@ pub const Descent = struct {
         const outcome = try self.value(lv, rv, bit(info.length, index), unordered);
         return self.prefix(.{
             .attribute = index,
-            .ordered_list = lv.kind == .list and !unordered,
+            .aggregate = lv.kind == .list or rv.kind == .list,
             .type_name = self.left.table.typeName(l.type_id),
             .from = l.id,
             .to = r.id,
