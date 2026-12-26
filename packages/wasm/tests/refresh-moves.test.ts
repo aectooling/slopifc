@@ -333,6 +333,63 @@ it('checks projected RefDirection in both revisions against the rendered basis',
   }
 })
 
+// Every individual projected X has a residual below 1e-10. The composed
+// X/Z dot exceeds the renderer's 1e-9 limit at the eleventh placement.
+function nestedPlate(depth: number, extra: 'none' | 'map' | 'solid' = 'none', reverse = false) {
+  const chain = Array.from({ length: depth }, (_, i) =>
+    `#${20 + i}=IFCLOCALPLACEMENT(${i ? '#' + (19 + i) : '$'},#19);`).join('\n')
+  return document(`
+#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.5,2.);
+#11=IFCEXTRUDEDAREASOLID(#10,${extra === 'solid' ? '#41' : '#3'},#2,3.);
+#15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#11));
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#${extra === 'map' ? 45 : 15}));
+#17=IFCDIRECTION((1.,0.,0.1));
+#18=IFCDIRECTION((${reverse ? '1.,0.,0.1000022' : '0.,1.,0.'}));
+#19=IFCAXIS2PLACEMENT3D(#1,#17,#18);
+${chain}
+#40=IFCDIRECTION((1.,0.,0.1000022));
+#41=IFCAXIS2PLACEMENT3D(#1,#17,#40);
+${extra === 'map' ? `#42=IFCREPRESENTATIONMAP(#41,#15);
+#43=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);
+#44=IFCMAPPEDITEM(#42,#43);
+#45=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#44));` : ''}
+#100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Plate',$,$,#${19 + depth},#16,$,$);`)
+}
+
+it('checks renderer rigidity after the entire placement chain and each local transform', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const [depth, extra, reverse] of [
+    [10, 'none', false], [11, 'none', false], [10, 'solid', false], [10, 'solid', true], [10, 'map', false],
+  ] as const) {
+    const model = await runtime.open(nestedPlate(depth, extra, reverse))
+    try {
+      const options = { modelOrigin: [0, 0, 0] }
+      const { renderData: data, stats } = model.prepareEditedGeometry(options)
+      expect(data.instances.count).toBe(1)
+      const scene = model.openGeometryRefreshScene({
+        ...options, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+      })
+      model.edit.commit([reverse ? xyz(18n, 0, 1, 0) : xyz(18n, 1, 0, 0.1000022)])
+      const patch = model.refreshGeometry(scene)
+      const fresh = model.prepareEditedGeometry(options).renderData
+      if (depth === 10 && extra === 'none') {
+        apply(data, moves(patch))
+        expect(fresh.instances.count).toBe(1)
+        for (const [i, value] of fresh.instances.matrices.entries()) expect(data.instances.matrices[i]).toBeCloseTo(value, 6)
+      } else {
+        if (patch.kind !== 'patch') throw new Error(`${depth}/${extra}: ${patch.kind}`)
+        expect(patch.renderData!.instances.matrices).toEqual(fresh.instances.matrices)
+        if (depth === 11) {
+          expect(patch.removed).toEqual([100n])
+          expect(fresh.instances.count).toBe(0)
+        }
+      }
+      model.publishGeometryRefresh(scene, patch)
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})
+
 it('accounts for the distance from the placement to a rebased solid or mapped item', async () => {
   const runtime = await createSlopIfc({ wasmBinary })
   for (const mapped of [false, true]) {

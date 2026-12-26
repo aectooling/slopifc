@@ -7,6 +7,7 @@ const pin = host.pin;
 const roles = host.role_index;
 const placement = host.compare_placement;
 const vec = host.geom.PolyContext.vec;
+const Mat4 = host.geom.PolyContext.mapping.Mat4;
 const Transform = placement.Transform;
 const Frame = host.geom_prepared_geometry.RenderFrame;
 const Allocator = std.mem.Allocator;
@@ -98,14 +99,35 @@ fn linked(analysis: anytype, row: pin.Row, attr: u32) !?pin.Row {
     return p.byId(reference(p, row, attr) orelse return null);
 }
 
+/// Sharing and localization use the f64 transforms, before serialization to
+/// the instance table. A pair of rigid matrices need not pass when composed.
+const Rotation = struct {
+    before: Mat4,
+    after: Mat4,
+
+    fn accepts(self: *const Rotation, local: Mat4) bool {
+        return local.isRigid() and self.before.mul(local).isRigid() and self.after.mul(local).isRigid();
+    }
+};
+
 /// Only accept leaves whose vertices do not depend on the sampling tolerance.
 /// In particular an arbitrary profile may contain arcs, even on an extrusion.
-fn fixedItem(analysis: anytype, item: pin.Row) !bool {
+fn fixedItem(analysis: anytype, item: pin.Row, rotation: *const Rotation, mapped: Mat4) !bool {
     const p = analysis.pins[1];
     const name = typeName(p, item);
     if (std.mem.eql(u8, name, "IFCTRIANGULATEDFACESET") or std.mem.eql(u8, name, "IFCPOLYGONALFACESET") or
         std.mem.eql(u8, name, "IFCFACETEDBREP") or std.mem.eql(u8, name, "IFCFACETEDBREPWITHVOIDS")) return true;
     if (!std.mem.eql(u8, name, "IFCEXTRUDEDAREASOLID")) return false;
+    // Structural instancing can factor Position out of the solid and put
+    // it in the instance transform. Check that path as well as a baked one.
+    const position = p.value(item, &.{1}) catch return false;
+    if (position.kind != .omitted) {
+        if (position.kind != .ref) return false;
+        const axis = try linked(analysis, item, 1) orelse return false;
+        if (kind(p, axis) != .axis3) return false;
+        const local = try axisMatrix(p, axis, analysis) orelse return false;
+        if (!rotation.accepts(mapped.mul(local))) return false;
+    }
     const profile = try linked(analysis, item, 0) orelse return false;
     const profile_name = typeName(p, profile);
     if (std.mem.eql(u8, profile_name, "IFCRECTANGLEPROFILEDEF")) return true;
@@ -114,9 +136,35 @@ fn fixedItem(analysis: anytype, item: pin.Row) !bool {
     return std.mem.eql(u8, typeName(p, curve), "IFCPOLYLINE");
 }
 
+/// The renderer composes MappingTarget * inverse(MappingOrigin) at each
+/// level. For a default-axis, unit-scale target only the translation varies.
+/// Leave other operators to the renderer's IfcBaseAxis and scale handling.
+fn mapLevel(analysis: anytype, item: pin.Row, map: pin.Row) !?Mat4 {
+    const p = analysis.pins[1];
+    const target = try linked(analysis, item, 1) orelse return null;
+    if (!std.mem.eql(u8, typeName(p, target), "IFCCARTESIANTRANSFORMATIONOPERATOR3D")) return null;
+    for ([_]u32{ 0, 1, 4 }) |i| {
+        if ((p.value(target, &.{i}) catch return null).kind != .omitted) return null;
+    }
+    const scale = p.value(target, &.{3}) catch return null;
+    switch (scale.kind) {
+        .omitted => {},
+        .real => if (scale.real != 1) return null,
+        .integer => if (scale.integer != 1) return null,
+        else => return null,
+    }
+    try analysis.visit();
+    const point = vector(p, target, 2, 3, null) orelse return null;
+    var translation = Mat4.identity();
+    for (0..3) |i| translation.m[4 * i + 3] = point[i];
+    const axis = try linked(analysis, map, 0) orelse return null;
+    const origin = try axisMatrix(p, axis, analysis) orelse return null;
+    return translation.mul(origin.invertOrthonormal());
+}
+
 /// Follow every occurrence, including repeated mappings. The renderer's
 /// 16-map depth limit also bounds cycles, and every edge costs a visit.
-fn fixedRepresentation(analysis: anytype, rep: pin.Row, depth: u8, remaining: *u32) error{ ClosedModel, Cancelled, Routed }!bool {
+fn fixedRepresentation(analysis: anytype, rep: pin.Row, depth: u8, remaining: *u32, rotation: *const Rotation, transform: Mat4) error{ ClosedModel, Cancelled, Routed }!bool {
     const p = analysis.pins[1];
     if (!std.mem.eql(u8, typeName(p, rep), "IFCSHAPEREPRESENTATION")) return false;
     const list = p.value(rep, &.{3}) catch return false;
@@ -128,10 +176,13 @@ fn fixedRepresentation(analysis: anytype, rep: pin.Row, depth: u8, remaining: *u
             if (depth == 16) return false;
             const map = try linked(analysis, item, 0) orelse return false;
             if (!std.mem.eql(u8, typeName(p, map), "IFCREPRESENTATIONMAP")) return false;
+            const level = try mapLevel(analysis, item, map) orelse return false;
+            const combined = transform.mul(level);
+            if (!rotation.accepts(combined)) return false;
             const mapped = try linked(analysis, map, 1) orelse return false;
-            if (!try fixedRepresentation(analysis, mapped, depth + 1, remaining)) return false;
+            if (!try fixedRepresentation(analysis, mapped, depth + 1, remaining, rotation, combined)) return false;
         } else {
-            if (remaining.* == 0 or !try fixedItem(analysis, item)) return false;
+            if (remaining.* == 0 or !try fixedItem(analysis, item, rotation, transform)) return false;
             remaining.* -= 1;
         }
     }
@@ -141,7 +192,7 @@ fn fixedRepresentation(analysis: anytype, rep: pin.Row, depth: u8, remaining: *u
 /// A rotation can change transformedQuality by one ulp, enough to cross
 /// a segment count or maxSegments boundary. Check the unchanged source
 /// graph, not just displayed rows: an omitted sibling could reappear.
-fn fixedSampling(analysis: anytype, product: pin.Row, rows: u32) !bool {
+fn fixedSampling(analysis: anytype, product: pin.Row, rows: u32, rotation: *const Rotation) !bool {
     const p = analysis.pins[1];
     const shape = try linked(analysis, product, 6) orelse return false;
     if (!std.mem.eql(u8, typeName(p, shape), "IFCPRODUCTDEFINITIONSHAPE")) return false;
@@ -151,7 +202,7 @@ fn fixedSampling(analysis: anytype, product: pin.Row, rows: u32) !bool {
     while (reps.next() catch return false) |id| {
         try analysis.visit();
         const rep = p.byId(id) orelse return false;
-        if (!try fixedRepresentation(analysis, rep, 0, &remaining)) return false;
+        if (!try fixedRepresentation(analysis, rep, 0, &remaining, rotation, Mat4.identity())) return false;
     }
     return remaining == 0;
 }
@@ -161,7 +212,7 @@ fn vector(p: *const pin.Borrow, axis: pin.Row, index: u32, dim: usize, default: 
     if (value.kind == .omitted) return default;
     if (value.kind != .ref) return null;
     const row = p.byId(value.ref) orelse return null;
-    const expected: Kind = if (index == 0) .point else .direction;
+    const expected: Kind = if (default == null) .point else .direction;
     if (kind(p, row) != expected) return null;
     const raw = p.attribute(row, 0) orelse return null;
     const coordinates = host.parser_lazy_value.scan(raw) orelse return null;
@@ -171,38 +222,56 @@ fn vector(p: *const pin.Borrow, axis: pin.Row, index: u32, dim: usize, default: 
     return v;
 }
 
+fn axisMatrix(p: *const pin.Borrow, axis: pin.Row, budget: anytype) !?Mat4 {
+    const dim: usize = switch (kind(p, axis)) {
+        .axis3 => 3,
+        .axis2 => 2,
+        else => return null,
+    };
+    // One point and at most two directions.
+    if (comptime @TypeOf(budget) != @TypeOf(null)) for (0..dim) |_| try budget.visit();
+    const point = vector(p, axis, 0, dim, null) orelse return null;
+    const z = if (dim == 3) vector(p, axis, 1, dim, .{ 0, 0, 1 }) orelse return null else Vec{ 0, 0, 1 };
+    const x = vector(p, axis, if (dim == 3) 2 else 1, dim, .{ 1, 0, 0 }) orelse return null;
+    // Match mapping.placement3Basis, including the renderer's rejection
+    // of a short projected RefDirection. The compare reader accepts
+    // shorter vectors, for which the rendered placement can be absent.
+    const zn = vec.normalize(z) orelse return null;
+    const xn = vec.normalize(vec.sub(x, vec.scale(zn, vec.dot(x, zn)))) orelse return null;
+    if (@abs(vec.dot(xn, zn)) > vec.normalization_tolerance) return null;
+    return Mat4.fromBasis(.{ .origin = point, .x = xn, .y = vec.cross(zn, xn), .z = zn });
+}
+
+fn asMatrix(t: Transform) Mat4 {
+    return Mat4.fromBasis(.{ .origin = t.origin, .x = t.axes[0], .y = t.axes[1], .z = t.axes[2] });
+}
+
 /// Match mapping.productPlacementCached's leaf-to-root order, accepting only
 /// well-formed local chains. A bounded loop also refuses cycles.
 fn resolve(p: *const pin.Borrow, product: pin.Row, budget: anytype) !?Transform {
     var id = reference(p, product, 5) orelse return null;
-    var result: Transform = .{};
+    var result = Mat4.identity();
     for (0..64) |_| {
         if (comptime @TypeOf(budget) != @TypeOf(null)) {
-            // One placement, its basis, point and at most two directions.
-            for (0..5) |_| try budget.visit();
+            try budget.visit(); // placement
+            try budget.visit(); // basis
         }
         const local = p.byId(id) orelse return null;
         if (kind(p, local) != .local) return null;
         const axis = p.byId(reference(p, local, 1) orelse return null) orelse return null;
-        const dim: usize = switch (kind(p, axis)) {
-            .axis3 => 3,
-            .axis2 => 2,
-            else => return null,
-        };
-        const point = vector(p, axis, 0, dim, null) orelse return null;
-        const z = if (dim == 3) vector(p, axis, 1, dim, .{ 0, 0, 1 }) orelse return null else Vec{ 0, 0, 1 };
-        const x = vector(p, axis, if (dim == 3) 2 else 1, dim, .{ 1, 0, 0 }) orelse return null;
-        // Match mapping.placement3Basis, including the renderer's rejection
-        // of a short projected RefDirection. The compare reader accepts
-        // shorter vectors, for which the rendered placement can be absent.
-        const zn = vec.normalize(z) orelse return null;
-        const xn = vec.normalize(vec.sub(x, vec.scale(zn, vec.dot(x, zn)))) orelse return null;
-        const basis: Transform = .{ .origin = point, .axes = .{ xn, vec.cross(zn, xn), zn } };
-        // Near-parallel axes can leave an ill-conditioned projected X.
-        if (@abs(vec.dot(xn, zn)) > vec.normalization_tolerance) return null;
-        result = Transform.compose(basis, result);
+        const basis = try axisMatrix(p, axis, budget) orelse return null;
+        result = basis.mul(result);
         const parent = p.value(local, &.{0}) catch return null;
-        if (parent.kind == .omitted) return result;
+        if (parent.kind == .omitted) {
+            // Even small projection residuals can accumulate past the
+            // renderer's rigidity test. Check both registration and target.
+            if (!result.isRigid()) return null;
+            const m = result.m;
+            return .{
+                .origin = .{ m[3], m[7], m[11] },
+                .axes = .{ .{ m[0], m[4], m[8] }, .{ m[1], m[5], m[9] }, .{ m[2], m[6], m[10] } },
+            };
+        }
         if (parent.kind != .ref) return null;
         id = parent.ref;
     }
@@ -416,7 +485,10 @@ pub const Layout = struct {
             if (!analysis.visited.contains(reference(p, row, 5).?)) continue;
             const target = try resolve(p, row, analysis) orelse return null;
             // Translation leaves every composed linear map exactly unchanged.
-            if (!std.meta.eql(product.original.?.axes, target.axes) and !try fixedSampling(analysis, row, product.count)) return null;
+            if (!std.meta.eql(product.original.?.axes, target.axes)) {
+                const rotation: Rotation = .{ .before = asMatrix(product.original.?), .after = asMatrix(target) };
+                if (!try fixedSampling(analysis, row, product.count, &rotation)) return null;
+            }
             var index = product.first;
             while (index != end) : (index = self.next[index]) {
                 try analysis.visit();

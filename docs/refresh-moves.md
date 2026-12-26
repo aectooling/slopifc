@@ -72,8 +72,17 @@ removal or full stream publishes, the host chooses how to pack its tables.
 Pending moves fail to publish with `stale_revision` even when a full
 stream leaves the displayed revision unchanged.
 The scene then uses ordinary refresh until a fresh full preparation is
-registered. Selected preparations, mismatched options or origins, and
-scenes without a matching full table also use ordinary refresh.
+registered. Closing and reopening the scene with the same revision, flags
+and origin cannot restore the previous row order. A discarded or refused
+publication leaves existing registrations intact.
+
+For a fresh full edited preparation, pass its own `renderData.modelOrigin`
+array when registering the table. The SDK uses that array to identify the
+preparation if multiple tables can share a revision and frame. A copied
+origin or an omitted origin for unrebased geometry then gives ordinary
+refresh. Use the stream summary's frame when registering streamed rows.
+Selected preparations, mismatched options or origins, and scenes without
+a matching full table also use ordinary refresh.
 
 The fast path accepts existing local placements, 2D and 3D axis placements,
 Cartesian points and directions. Both revisions' reference graphs must
@@ -84,6 +93,11 @@ instances retain ordinary patch or full-refresh routing. Local and
 aggregation chains are limited to 64 levels. Both the original and target
 placement axes must normalize under the renderer's rules, including the
 projection of the reference direction onto the plane normal to the axis.
+The full placement chain in each revision must also pass the renderer's
+rigidity test. Rotations check the composed mapping origins and extrusion
+positions in double precision. Mapping targets with explicit axes, scale
+other than one or a type other than `IfcCartesianTransformationOperator3D`
+use ordinary refresh for rotations. Translations preserve the linear map.
 
 Curve sampling depends on the linear part of the composed transform.
 Translation leaves it unchanged. Even a rigid rotation can round the

@@ -6,7 +6,7 @@ import { withCleanup } from '../cleanup.js'
 import { IfcError, IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
 import { createOwnedBatchRenderData } from '../tables/render-data.js'
 import { liveBatchReader, prepareEditedGeometry } from './edited-geometry.js'
-import { positive, resolveBatchLimits, resolveRequestCap, validateRefreshOptions, resolveWindowBytes } from './geometry-options.js'
+import { positive, refreshLayoutIDs, resolveBatchLimits, resolveRequestCap, validateRefreshOptions, resolveWindowBytes } from './geometry-options.js'
 import { createEditedGeometryStream } from './geometry-stream.js'
 import { captureRefreshPrecision } from './refresh-precision.js'
 import type { IfcEditedGeometryStats } from './edited-geometry.types.js'
@@ -28,6 +28,7 @@ const reasons: readonly (IfcGeometryRefreshReason | undefined)[] = [
 export const DEFAULT_FULL_REFRESH_BYTES = 128n * 1024n * 1024n
 
 const cacheStates = ['unknown', 'enabled', 'disabled'] as const
+let nextLayoutID = 1
 
 /** Keep the full preparation's instance columns and precision summaries. The render data itself
  * may be detached by enterEditing or transferred out of the worker. */
@@ -36,7 +37,9 @@ export function captureRefreshInstances(data: IfcRenderData, revision: bigint, f
   const { expressIDs } = data.entities
   const products = new BigUint64Array(entityIndices.length)
   for (let i = 0; i < products.length; i++) products[i] = expressIDs[entityIndices[i]!]!
-  return { revision, flags, quality, origin: data.modelOrigin.slice(), products, matrices: matrices.slice(), precision: captureRefreshPrecision(data) }
+  const layout = { id: nextLayoutID++, revision, flags, quality, origin: data.modelOrigin.slice(), products, matrices: matrices.slice(), precision: captureRefreshPrecision(data) }
+  refreshLayoutIDs.set(data.modelOrigin, layout.id)
+  return layout
 }
 
 export function preparationKey(flags: number, info: RawRefreshSceneInfo): string {

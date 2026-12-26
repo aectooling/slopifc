@@ -1167,8 +1167,10 @@ the unmodified instance order from a full snapshot after `enterEditing()`
 or from the latest full `prepareEditedGeometry()`. Keep that order across
 move publications and update any derived bounds, pick indices and GPU
 buffers. Geometry replacements can reorder the table, so publication of a
-replacement patch or full stream disables moves for that scene. Open a new
-scene from a full preparation to enable them again. See
+replacement patch or full stream disables moves for that scene. To enable
+them again, open a new scene from a fresh full preparation and pass its
+original `renderData.modelOrigin` array. This identifies the table when
+several row orders share the same revision and frame. See
 [placement refresh](../../docs/refresh-moves.md) for eligibility and limits.
 
 A `patch` is owned geometry in the scene's own frame (its `modelOrigin` and

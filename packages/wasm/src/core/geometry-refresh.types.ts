@@ -7,7 +7,11 @@ import type { IfcEditedGeometry, IfcEditedGeometryOptions, IfcEditedGeometryStat
  * rebased (the default), and how many products it renders.
  */
 export interface IfcGeometryRefreshSceneOptions extends Omit<IfcEditedGeometryOptions, 'expressIDs' | 'entityTypes' | 'includeSubtypes' | 'maxRequestBytes'> {
-  /** The displayed scene's `renderData.modelOrigin` (rebase origin, metres). */
+  /**
+   * The displayed scene's `renderData.modelOrigin` (rebase origin, metres).
+   * Pass the original array from a full edited preparation to identify its
+   * row order when other tables exist at the same revision and frame.
+   */
   modelOrigin?: ArrayLike<number>
   /** Rendered products of the displayed scene; enables the 5% ceiling. */
   sceneProducts?: number

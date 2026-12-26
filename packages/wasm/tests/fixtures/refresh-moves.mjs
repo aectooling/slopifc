@@ -5,11 +5,11 @@ import { createSlopIfc } from '../../dist/index.js'
 const wasmBinary = await readFile(new URL('../../dist/slopifc.wasm', import.meta.url))
 const runtime = await createSlopIfc({ wasmBinary })
 const ids = data => Array.from(data.instances.entityIndices, i => data.entities.expressIDs[i])
+const source = await readFile(new URL('../../../../examples/ifc-viewer/tests/fixtures/viewer-simple.ifc.txt', import.meta.url))
 const point = x => ({ expressID: 60n, attribute: 0, value: {
   kind: 'list', values: [x, -2.9, 0.25].map(value => ({ kind: 'real64', value })),
 } })
 for (const worker of [false, true]) {
-  const source = await readFile(new URL('../../../../examples/ifc-viewer/tests/fixtures/viewer-simple.ifc.txt', import.meta.url))
   const session = await runtime.openSession(source, { worker })
   try {
     const { renderData: data } = await session.prepareSnapshot()
@@ -114,4 +114,97 @@ for (const worker of [false, true]) {
     }
     await plates.closeGeometryRefreshScene(scene)
   } finally { plates.dispose() }
+}
+
+// The full preparation groups mapped walls #77 and #83 together. Single
+// product windows emit #78 between them, even in the very same frame.
+const walls = new TextEncoder().encode(source.toString('utf8')
+  .replace('#80=IFCCARTESIANPOINT', "#78=IFCWALL('3t0PFb5fT24xHq4hB8b0C4',#5,'Extra wall',$,$,#62,#66,$);\n#80=IFCCARTESIANPOINT")
+  .replace('#76=IFCPRODUCTDEFINITIONSHAPE($,$,(#75));', `#200=IFCREPRESENTATIONMAP(#23,#75);
+#201=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#20,1.,$);
+#202=IFCMAPPEDITEM(#200,#201);
+#203=IFCSHAPEREPRESENTATION(#26,'Body','MappedRepresentation',(#202));
+#76=IFCPRODUCTDEFINITIONSHAPE($,$,(#203));`))
+const route = { windowBytes: 1, maxVisits: 1, fullRefresh: 'stream' }
+for (const mode of ['direct', 'local', 'worker']) {
+  const model = mode === 'direct' ? await runtime.open(walls) : await runtime.openSession(walls, { worker: mode === 'worker' })
+  const commit = edits => mode === 'direct' ? model.edit.commit(edits) : model.commit(edits)
+  try {
+    const initial = await model.prepareEditedGeometry()
+    let scene = await model.openGeometryRefreshScene({ modelOrigin: initial.renderData.modelOrigin, sceneProducts: 5 })
+    await commit([{ expressID: 50n, attribute: 3, value: { kind: 'real64', value: 9 } }])
+    const frame = { modelOrigin: scene.frame.origin }
+    const other = await model.prepareEditedGeometry(frame)
+    assert.deepEqual(ids(other.renderData), [54n, 67n, 77n, 83n, 78n])
+
+    // Refusal before draining and discard must leave the one-shot usable.
+    const refused = await model.refreshGeometry(scene, route)
+    assert.equal(refused.kind, 'full_stream')
+    await assert.rejects(async () => model.publishGeometryRefresh(scene, refused), /drain/)
+    await model.discardGeometryRefresh(refused)
+    const independent = await model.openGeometryRefreshScene(frame)
+
+    const stale = await model.refreshGeometry(scene, route)
+    for await (const _ of stale.stream) { /* drain but do not publish yet */ }
+    const patch = await model.refreshGeometry(scene, route)
+    assert.equal(patch.kind, 'full_stream')
+    const shown = []
+    for await (const batch of patch.stream) shown.push(...ids(batch))
+    const summary = patch.stream.getSummary()
+    assert.equal(summary.finished, true)
+    assert.equal(summary.resourceExclusions, 0)
+    assert.deepEqual(shown, [54n, 67n, 77n, 78n, 83n])
+    scene = await model.publishGeometryRefresh(scene, patch)
+    const options = {
+      expectedRevision: summary.revision, modelOrigin: summary.frame.origin, sceneProducts: summary.renderedProducts,
+      cacheState: summary.cache.enabled ? 'enabled' : 'disabled', cacheBailedOut: summary.cache.bailedOut,
+    }
+    const reopened = await model.openGeometryRefreshScene(options)
+    const reused = await model.openGeometryRefreshScene({ ...options, modelOrigin: other.renderData.modelOrigin })
+    // A later one-shot can register its own table without re-enabling row
+    // inference for the stream. Both registrations outlive that preparation.
+    const fresh = await model.prepareEditedGeometry(frame)
+    await assert.rejects(async () => model.publishGeometryRefresh(scene, stale), error => error.code === 'stale_revision')
+    await model.closeGeometryRefreshScene(scene)
+    const oneShot = await model.openGeometryRefreshScene({ ...options, modelOrigin: fresh.renderData.modelOrigin })
+    const again = await model.openGeometryRefreshScene({ ...options, modelOrigin: [...options.modelOrigin] })
+    await commit([{ expressID: 80n, attribute: 0, value: {
+      kind: 'list', values: [66, 1, 0].map(value => ({ kind: 'real64', value })),
+    } }])
+    for (const active of [reopened, reused, again]) {
+      const result = await model.refreshGeometry(active, { scenePercent: 100 })
+      assert.equal(result.kind, 'patch')
+      assert.deepEqual(ids(result.renderData), [77n, 83n])
+      await model.discardGeometryRefresh(result)
+      await model.closeGeometryRefreshScene(active)
+    }
+    for (const [active, data] of [[independent, other.renderData], [oneShot, fresh.renderData]]) {
+      const result = await model.refreshGeometry(active)
+      assert.equal(result.kind, 'moves')
+      assert.deepEqual(Array.from(result.rows, row => ids(data)[row]), [83n])
+      await model.publishGeometryRefresh(active, result)
+      await model.closeGeometryRefreshScene(active)
+    }
+
+    // No origin is required for an unrebased stream. Equal flags and
+    // revision alone cannot identify the order in that case either.
+    const unrebased = { coordinateToOrigin: false }
+    await model.prepareEditedGeometry(unrebased)
+    const stream = await model.streamEditedGeometry({ ...unrebased, windowBytes: 1 })
+    const streamed = []
+    for await (const batch of stream) streamed.push(...ids(batch))
+    assert.deepEqual(streamed, shown)
+    const { cache } = stream.getSummary()
+    const streamedScene = await model.openGeometryRefreshScene({
+      ...unrebased, sceneProducts: 5, cacheState: cache.enabled ? 'enabled' : 'disabled', cacheBailedOut: cache.bailedOut,
+    })
+    await commit([{ expressID: 80n, attribute: 0, value: {
+      kind: 'list', values: [12, 1, 0].map(value => ({ kind: 'real64', value })),
+    } }])
+    const result = await model.refreshGeometry(streamedScene)
+    assert.equal(result.kind, 'full_refresh_required')
+    assert.equal(result.reason, 'product_ceiling')
+    await model.discardGeometryRefresh(result)
+    await model.closeGeometryRefreshScene(streamedScene)
+  } finally { if (mode === 'direct') model.close(); else model.dispose() }
 }
