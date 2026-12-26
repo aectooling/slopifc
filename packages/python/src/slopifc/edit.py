@@ -34,6 +34,7 @@ from typing import Any, Iterable, Iterator, List, Mapping, Optional, Literal, Pr
 from . import (_lib, Entity, File, TypedValue, BinaryValue, _NUMPY, _LOGICAL, _encode_guid, _encode_type_name, _id, _id_array,
                _require_entity_type)
 from . import _edit_abi as abi
+from .clash import ClashReport, detect_clashes as _detect_clashes
 from .edit_values import encode_value, encode_attributes, DERIVED, Enumeration, Ref, _utf8
 
 __all__ = [
@@ -1460,6 +1461,7 @@ class IfcReader(Protocol):
     def table(self, type_or_ids, columns) -> dict: ...
     def query_analytic(self, express_ids, *, kinds=None) -> dict: ...
     def get_georeferencing(self) -> dict: ...
+    def detect_clashes(self, set_a=None, set_b=None, **options) -> ClashReport: ...
     def prepare_geometry(self, options=None, *, copy: bool = True, workers: int | None = None): ...
     def iter_geometry(self, options=None, *, batches=None, copy: bool = True, workers: int | None = None): ...
     def validate(self, *, max_diagnostics: int = 1000, work_budget: Optional[int] = None) -> dict: ...
@@ -3590,17 +3592,22 @@ class EditableFile(_Builders):
         by the native save, so ``content_revision`` names the saved bytes; a
         racing commit retries once with the new revision.
         """
+        return self._buffered_snapshot(expected_revision, None)
+
+    def _buffered_snapshot(self, expected_revision, token) -> BufferedSave:
+        """The caller holds any cancellation token borrowed through the save."""
         for attempt in range(3):
             revision = self._pinned_revision(expected_revision)
             try:
-                return self._save_buffered(revision)
+                return self._save_buffered(revision, token)
             except StaleRevisionError:
                 if expected_revision is not None or attempt == 2:
                     raise
         raise AssertionError("unreachable")
 
-    def _save_buffered(self, revision: int) -> BufferedSave:
+    def _save_buffered(self, revision: int, token) -> BufferedSave:
         options = _options(revision)
+        options.cancellation = token
         out, save, err = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
         pointer = self._acquire()
         try:
@@ -3952,6 +3959,8 @@ class EditableFile(_Builders):
 
     def get_georeferencing(self) -> dict:
         return self._base_projection("get_georeferencing").get_georeferencing()
+
+    detect_clashes = _detect_clashes
 
     def _geometry_options(self, options):
         # The projection is another file, so it would refuse this model's entities.
