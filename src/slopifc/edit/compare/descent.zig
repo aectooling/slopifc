@@ -35,12 +35,23 @@ pub const Same = struct { equal: bool, flags: ev.Flags };
 
 pub const Step = struct {
     attribute: u16,
+    /// LIST/ARRAY and SET/BAG attributes own their full member delta. Typed
+    /// wrappers can also produce member steps, but remain scalar witnesses.
+    aggregate: bool = false,
     member: u32 = none,
     type_name: []const u8,
     from: u64,
     to: u64,
 };
 pub const none: u32 = std.math.maxInt(u32);
+
+/// A typed value or aggregate can end in member steps. The enclosing
+/// attribute owns the full STEP value used for previews and value chunks.
+pub fn attributePath(path: []const Step) []const Step {
+    var end = path.len;
+    while (end > 0 and path[end - 1].member != none) end -= 1;
+    return path[0..end];
+}
 
 pub const ExhaustedLimit = enum(u8) {
     none,
@@ -102,7 +113,6 @@ pub const Stats = struct {
     changed_leaves: u64 = 0,
     payload_bytes: u64 = 0,
     memo_hits: u64 = 0,
-    exhausted: bool = false,
     exhausted_limit: ExhaustedLimit = .none,
 };
 
@@ -159,9 +169,8 @@ pub const Descent = struct {
     /// Shallowest active-stack depth hit by any coinductive cycle check in the
     /// current subtree (`none` = no open ancestor cycle assumption).
     cycle_low: u32 = none,
-    /// Over-budget and exhausted outcomes so far: an outcome below which one
-    /// happened depends on this run (depth reached, allowance left), so it is
-    /// never memoised unless it is a proved change.
+    /// Depth cutoffs so far. A result that encountered one depends on the
+    /// traversal depth and is never memoised unless it is a proved change.
     volatile_events: u64 = 0,
     stats: Stats = .{},
     memo: std.AutoHashMapUnmanaged(u64, Memo) = .empty,
@@ -341,25 +350,20 @@ pub const Descent = struct {
         return s.equal and !s.flags.incomplete();
     }
 
-    fn exhausted(self: *Descent) Outcome {
-        self.stats.exhausted = true;
-        self.volatile_events += 1;
-        return .{ .verdict = .unresolved, .reason = .tolerance_unresolved, .exhausted_limit = self.stats.exhausted_limit };
-    }
-
-    fn charge(self: *Descent, bytes: u64) !bool {
+    /// Reject the first visit that does not fit. Unwind through all recursive
+    /// comparisons and speculative matches before merging or memoising a verdict.
+    fn charge(self: *Descent, bytes: u64) !void {
         try self.left.work.charge(1, self.left.borrow);
+        if (self.stats.visits >= self.visit_limit) {
+            self.stats.exhausted_limit = .tolerance_visits;
+            return error.ToleranceExhausted;
+        }
+        if (bytes > self.payload_limit - self.stats.payload_bytes) {
+            self.stats.exhausted_limit = .tolerance_payload_bytes;
+            return error.ToleranceExhausted;
+        }
         self.stats.visits += 1;
         self.stats.payload_bytes += bytes;
-        if (self.stats.visits > self.visit_limit) {
-            if (self.stats.exhausted_limit == .none) self.stats.exhausted_limit = .tolerance_visits;
-            return false;
-        }
-        if (self.stats.payload_bytes > self.payload_limit) {
-            if (self.stats.exhausted_limit == .none) self.stats.exhausted_limit = .tolerance_payload_bytes;
-            return false;
-        }
-        return true;
     }
 
     fn leaf(self: *Descent, text: []const u8) []const u8 {
@@ -381,20 +385,35 @@ pub const Descent = struct {
         return out;
     }
 
-    /// Compare one attribute of two rows (the root entry point).
+    /// Only the root turns a shared allowance cutoff into a reportable outcome.
     pub fn attribute(self: *Descent, l: pin.Row, r: pin.Row, index: u16) !Outcome {
+        return self.compareAttribute(l, r, index) catch |err| switch (err) {
+            error.ToleranceExhausted => .{ .verdict = .unresolved, .reason = .tolerance_unresolved, .exhausted_limit = self.stats.exhausted_limit },
+            else => return err,
+        };
+    }
+
+    fn compareAttribute(self: *Descent, l: pin.Row, r: pin.Row, index: u16) !Outcome {
         try self.left.work.checkNow(self.left.borrow);
+        if (self.stats.exhausted_limit != .none) return error.ToleranceExhausted;
         const lraw = self.left.borrow.attribute(l, index) orelse "";
         const rraw = self.right.borrow.attribute(r, index) orelse "";
         const lv = lazy.scan(lraw) orelse return if (std.mem.eql(u8, lraw, rraw)) .{} else self.changed(lraw, rraw);
         const rv = lazy.scan(rraw) orelse return self.changed(lraw, rraw);
         const info = self.left.table.of(l.type_id);
-        const outcome = try self.value(lv, rv, bit(info.length, index), bit(info.unordered, index));
-        return self.prefix(.{ .attribute = index, .type_name = self.left.table.typeName(l.type_id), .from = l.id, .to = r.id }, outcome);
+        const unordered = bit(info.unordered, index);
+        const outcome = try self.value(lv, rv, bit(info.length, index), unordered);
+        return self.prefix(.{
+            .attribute = index,
+            .aggregate = lv.kind == .list or rv.kind == .list,
+            .type_name = self.left.table.typeName(l.type_id),
+            .from = l.id,
+            .to = r.id,
+        }, outcome);
     }
 
     fn value(self: *Descent, lv: lazy.Value, rv: lazy.Value, length: bool, unordered: bool) anyerror!Outcome {
-        if (!try self.charge(16)) return self.exhausted();
+        try self.charge(16);
         if (lv.kind != rv.kind) return self.changed(lv.text, rv.text);
         switch (lv.kind) {
             .omitted, .derived => return .{},
@@ -573,7 +592,6 @@ pub const Descent = struct {
                     const a = lazy.scan(pair.l) orelse continue;
                     const b = lazy.scan(pair.r) orelse continue;
                     const outcome = try self.value(a, b, length, false);
-                    if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
                     if (outcome.verdict == .changed) {
                         if (self.tolerance > 0 and total > 1) {
                             self.labels.?.rollback(label_mark);
@@ -598,7 +616,6 @@ pub const Descent = struct {
             const a = lazy.scan(pair.l) orelse continue;
             const b = lazy.scan(pair.r) orelse continue;
             const outcome = try self.value(a, b, length, false);
-            if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
             if (outcome.verdict == .changed) {
                 if (self.tolerance > 0) {
                     self.labels.?.rollback(label_mark);
@@ -627,7 +644,6 @@ pub const Descent = struct {
                 if (final.verdict == .equal or final.verdict == .within) keep_labels = true;
                 return final;
             }
-            if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
             // Exact-pair cancellation is only transitive when tolerance is 0.
             // Under active numeric tolerance, recheck the full set before
             // returning changed so tolerance chains across cancelled members
@@ -651,7 +667,6 @@ pub const Descent = struct {
                 return final;
             }
             if (self.labels) |labels| labels.rollback(label_mark);
-            if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
             if (outcome.verdict == .changed and self.labels != null and tie) return .{ .verdict = .unresolved, .reason = .topology_unresolved };
             if (cancelled_any and self.tolerance > 0) {
                 const full = try self.recheckFullSet(lv, rv, total, ls.items, rs.items, length, tie, &keep_labels);
@@ -688,7 +703,6 @@ pub const Descent = struct {
             const a = lazy.scan(x.text) orelse return self.changed(lv.text, rv.text);
             const b = lazy.scan(y.text) orelse return self.changed(lv.text, rv.text);
             const outcome = try self.value(a, b, length, false);
-            if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
             if (outcome.verdict != .equal and outcome.verdict != .within) return outcome;
             witness.merge(outcome);
         }
@@ -771,7 +785,6 @@ pub const Descent = struct {
                 for (all_r.items) |y| {
                     const b = lazy.scan(y.text) orelse return self.changed(lv.text, rv.text);
                     const outcome = try self.value(fa, b, length, false);
-                    if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
                     if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
                     if (outcome.verdict != .changed) {
                         left_possible = true;
@@ -786,7 +799,6 @@ pub const Descent = struct {
                 for (all_l.items) |x| {
                     const a = lazy.scan(x.text) orelse return self.changed(lv.text, rv.text);
                     const outcome = try self.value(a, fb, length, false);
-                    if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
                     if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
                     if (outcome.verdict != .changed) {
                         right_possible = true;
@@ -821,7 +833,6 @@ pub const Descent = struct {
                 }
                 const b = lazy.scan(y.text) orelse return self.changed(lv.text, rv.text);
                 const outcome = try self.value(fa, b, length, false);
-                if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
                 if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
                 if (grid) |g| g[row * total + col] = edgeOf(outcome);
                 if (outcome.verdict != .changed) {
@@ -848,7 +859,6 @@ pub const Descent = struct {
                 }
                 const a = lazy.scan(x.text) orelse return self.changed(lv.text, rv.text);
                 const outcome = try self.value(a, fb, length, false);
-                if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
                 if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
                 if (grid) |g| g[row * total + col] = edgeOf(outcome);
                 if (outcome.verdict != .changed) {
@@ -880,7 +890,6 @@ pub const Descent = struct {
             const a = lazy.scan(x.text) orelse return self.changed(lv.text, rv.text);
             const b = lazy.scan(y.text) orelse return self.changed(lv.text, rv.text);
             const outcome = try self.value(a, b, length, false);
-            if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
             if (outcome.verdict != .equal and outcome.verdict != .within) {
                 fail_idx = idx;
                 fail_outcome = outcome;
@@ -915,7 +924,6 @@ pub const Descent = struct {
                     const j = (i + rstep) % k;
                     const b = lazy.scan(rs[j].text) orelse return self.changed(lv.text, rv.text);
                     const outcome = try self.value(a, b, length, false);
-                    if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
                     if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
                     if (outcome.verdict != .changed) {
                         left_possible = true;
@@ -932,7 +940,6 @@ pub const Descent = struct {
                     const i = (j + lstep) % k;
                     const a = lazy.scan(ls[i].text) orelse return self.changed(lv.text, rv.text);
                     const outcome = try self.value(a, b, length, false);
-                    if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
                     if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
                     if (outcome.verdict != .changed) {
                         right_possible = true;
@@ -964,7 +971,6 @@ pub const Descent = struct {
                 if (j == fi) continue;
                 const b = lazy.scan(y.text) orelse return self.changed(lv.text, rv.text);
                 const outcome = try self.value(fa, b, length, false);
-                if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
                 if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
                 if (grid) |g| g[fi * k + j] = edgeOf(outcome);
                 if (outcome.verdict != .changed) {
@@ -980,7 +986,6 @@ pub const Descent = struct {
                 if (i == fi) continue;
                 const a = lazy.scan(x.text) orelse return self.changed(lv.text, rv.text);
                 const outcome = try self.value(a, fb, length, false);
-                if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
                 if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
                 if (grid) |g| g[i * k + fi] = edgeOf(outcome);
                 if (outcome.verdict != .changed) {
@@ -1008,7 +1013,6 @@ pub const Descent = struct {
                     }
                     const b = lazy.scan(y.text) orelse return self.changed(lv.text, rv.text);
                     const outcome = try self.value(a, b, length, false);
-                    if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
                     if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
                     if (outcome.verdict != .changed) {
                         row_possible = true;
@@ -1031,7 +1035,6 @@ pub const Descent = struct {
                     }
                     const a = lazy.scan(x.text) orelse return self.changed(lv.text, rv.text);
                     const outcome = try self.value(a, b, length, false);
-                    if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
                     if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
                     if (outcome.verdict != .changed) {
                         col_possible = true;
@@ -1056,7 +1059,6 @@ pub const Descent = struct {
                 if (g[idx] == .unknown) {
                     const b = lazy.scan(rs[col].text) orelse return self.changed(lv.text, rv.text);
                     const outcome = try self.value(a, b, length, false);
-                    if (outcome.verdict == .unresolved and outcome.reason == .tolerance_unresolved) return outcome;
                     if (outcome.verdict == .unresolved and first_unresolved == null) first_unresolved = outcome;
                     g[idx] = edgeOf(outcome);
                 }
@@ -1244,7 +1246,7 @@ pub const Descent = struct {
             self.volatile_events += 1;
             return .{ .verdict = .unresolved, .reason = .over_budget };
         }
-        if (!try self.charge(@sizeOf(Step))) return self.exhausted();
+        try self.charge(@sizeOf(Step));
         const events = self.volatile_events;
         const entry_depth = self.depth;
         const parent_cycle_low = self.cycle_low;
@@ -1267,7 +1269,7 @@ pub const Descent = struct {
             const count = @max(self.left.borrow.attributeCount(l), self.right.borrow.attributeCount(r));
             var index: u16 = 0;
             while (index < count) : (index += 1) {
-                const step = try self.attribute(l, r, index);
+                const step = try self.compareAttribute(l, r, index);
                 if (step.verdict == .changed) {
                     outcome = step;
                     break;
@@ -1276,9 +1278,8 @@ pub const Descent = struct {
             }
         }
         if (outcome.verdict != .changed) outcome.merge(try self.attachments(l, r));
-        // An exhausted allowance, depth bound, or coinductive assumption on an
-        // active ancestor cycle is a property of this traversal stack, not the
-        // pair itself.
+        // Depth bounds and assumptions on active ancestor cycles depend on
+        // this traversal stack.
         if (memoise and self.cycle_low >= entry_depth and (outcome.verdict == .changed or self.volatile_events == events)) {
             self.remember(key, outcome) catch {};
         }
@@ -1295,7 +1296,7 @@ pub const Descent = struct {
         var a: ?pin.Row = null;
         var b: ?pin.Row = null;
         while (i < left.len or j < right.len) {
-            if (!try self.charge(1)) return self.exhausted();
+            try self.charge(1);
             const order: std.math.Order = if (i == left.len) .gt else if (j == right.len) .lt else std.mem.order(u8, &left[i].payload.bytes, &right[j].payload.bytes);
             if (order == .lt and a == null) a = self.left.borrow.rowAt(left[i].holder);
             if (order == .gt and b == null) b = self.right.borrow.rowAt(right[j].holder);
@@ -1309,7 +1310,7 @@ pub const Descent = struct {
             var index: u16 = 0;
             while (index < info.attribute_count) : (index += 1) {
                 if (index == info.attachment_target) continue;
-                const step = try self.attribute(a.?, b.?, index);
+                const step = try self.compareAttribute(a.?, b.?, index);
                 if (step.verdict == .changed or step.verdict == .unresolved) return step;
             }
         }

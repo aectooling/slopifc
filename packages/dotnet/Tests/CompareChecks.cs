@@ -90,10 +90,177 @@ internal static class CompareChecks
             check(fast.FastPathRan && fast.HashedBaseRows <= 2 &&
                 fast.ContentSummaryBytes.Span.SequenceEqual(full.ContentSummaryBytes.Span),
                 $"#296: first fast compare matches full with hashed_base_rows={fast.HashedBaseRows}");
+
+            // #343: 25,000 swapped shared shapes collapse into 1 group of 25,000 in core memory.
+            using (var groupedPanels = IfcComparison.Compare(from, to, new() { Group = IfcCompareGroupMode.SameChange }))
+            {
+                check(groupedPanels.Status == IfcCompareStatus.Complete &&
+                    groupedPanels.Groups is not null &&
+                    groupedPanels.Groups.Count == 1 &&
+                    groupedPanels.Groups[0].GetProperty("count").GetInt64() == panels &&
+                    groupedPanels.Groups[0].GetProperty("type").GetString() == "IFCSOLARDEVICE" &&
+                    groupedPanels.Groups[0].GetProperty("kind").GetString() == "representation_changed" &&
+                    groupedPanels.Groups[0].GetProperty("products").GetArrayLength() == panels,
+                    $"#343: {panels} identical shape changes collapse into 1 group of {panels}");
+            }
         }
         finally
         {
             if (File.Exists(savedPath)) File.Delete(savedPath);
+        }
+
+        // #343: 20-home kitchen remodel (40 entries -> 4 groups of 10, including list multiset delta).
+        RunGroupingChecks(check);
+    }
+
+    private static void RunGroupingChecks(Action<bool, string> check)
+    {
+        using var model = IfcEditModel.Create(IfcEditSchema.Ifc4, new IfcBootstrapOptions("P"), out var ids);
+        V R(ulong id) => V.Reference(id);
+        V MakeShape(IfcEditTransaction tx, double high)
+        {
+            V New(string type, params V?[] attrs) => R(tx.CreateTyped(type, attrs));
+            var solid = New("IfcExtrudedAreaSolid",
+                New("IfcRectangleProfileDef", V.Enumeration("AREA"), null, null, 1.0, 0.6),
+                null,
+                New("IfcDirection", new[] { 0.0, 0.0, 1.0 }),
+                high);
+            return New("IfcProductDefinitionShape", null, null,
+                new[] { New("IfcShapeRepresentation", R(ids.BodyContext), "Body", "SweptSolid", new[] { solid }) });
+        }
+        var counters = new List<ulong>();
+        var walls = new List<ulong>();
+        V lowShape, highShape;
+        using (var tx = model.BeginTransaction())
+        {
+            lowShape = MakeShape(tx, 0.84);
+            highShape = MakeShape(tx, 0.90);
+            for (int n = 0; n < 20; n++)
+            {
+                var room = tx.CreateTyped("IfcSpace", [IfcEditModel.GenerateGlobalId(), null, "Kitchen", null, null, null, null, null, null, null, null]);
+                var counter = tx.CreateTyped("IfcFurniture", [IfcEditModel.GenerateGlobalId(), null, "Counter", null, null, null, lowShape, null, null]);
+                var wall = tx.CreateTyped("IfcWall", [IfcEditModel.GenerateGlobalId(), null, "Wall", null, null, null, lowShape, null, null]);
+                tx.CreateTyped("IfcRelContainedInSpatialStructure", [IfcEditModel.GenerateGlobalId(), null, null, null, new[] { R(counter), R(wall) }, R(room)]);
+                counters.Add(counter);
+                walls.Add(wall);
+            }
+            tx.Publish();
+        }
+        var path = Path.Combine(Path.GetTempPath(), $"slopifc-compare-343-{Guid.NewGuid():N}.ifc");
+        try
+        {
+            model.Save(path);
+            using (var tx = model.BeginTransaction())
+            {
+                var edits = new List<IfcAttributeEdit>();
+                for (int i = 0; i < counters.Count; i += 2)
+                {
+                    edits.Add(new IfcAttributeEdit(counters[i], 2, "Counter of oak"));
+                    edits.Add(new IfcAttributeEdit(counters[i], 6, highShape));
+                }
+                tx.StageAttributes([.. edits]);
+                tx.Publish();
+            }
+            for (int i = 0; i < walls.Count; i += 2) model.RemoveProduct(walls[i]);
+
+            using IfcEditView from = model.AcquireView(IfcViewSelector.Saved), to = model.AcquireView(IfcViewSelector.Current);
+            using (var ungrouped = IfcComparison.Compare(from, to))
+            {
+                check(ungrouped.Groups is null && !ungrouped.Summary.TryGetProperty("group", out _),
+                    "#343: default ungrouped compare leaves Groups null and summary unchanged");
+            }
+            using (var grouped = IfcComparison.Compare(from, to, new() { Group = IfcCompareGroupMode.SameChange }))
+            using (var full = IfcComparison.Compare(from, to, new() { Group = IfcCompareGroupMode.SameChange, FastPathOff = true }))
+            {
+                check(grouped.ContentSummaryBytes.Span.SequenceEqual(full.ContentSummaryBytes.Span),
+                    "#343: grouped fast path matches full path");
+                check(grouped.Groups is not null && grouped.Groups.Count == 4 &&
+                    grouped.Groups.All(g => g.GetProperty("count").GetInt64() == 10 && g.GetProperty("products").GetArrayLength() == 10),
+                    "#343: 20-home kitchen remodel collapses 40 entries into 4 groups of 10");
+                var relGroup = grouped.Groups!.Single(g =>
+                    g.GetProperty("type").GetString() == "IFCRELCONTAINEDINSPATIALSTRUCTURE" &&
+                    g.TryGetProperty("attribute", out var attr) && attr.GetProperty("name").GetString() == "RelatedElements");
+                check(relGroup.GetProperty("before").GetProperty("value").GetString() == "1 IFCWALL" &&
+                    relGroup.GetProperty("after").ValueKind == System.Text.Json.JsonValueKind.Null &&
+                    relGroup.GetProperty("delta").GetProperty("removed")[0].GetProperty("item").GetString() == "IFCWALL",
+                    "#343: RelatedElements list delta collapses 10 rooms into '1 IFCWALL' removed");
+                var page = grouped.GetPage(IfcComparePageKind.Groups, new() { Section = IfcCompareSection.Representation });
+                check(page.Total == 1 && page.Rows.GetArrayLength() == 1,
+                    "#343: GetPage(Groups) supports section filter");
+            }
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+
+        // Regression checks for PR #356 review findings (truncation, bounded/list properties, provenance, duplicates).
+        RunGroupingRegressionChecks(check);
+    }
+
+    private static void RunGroupingRegressionChecks(Action<bool, string> check)
+    {
+        const string head =
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n" +
+            "FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');\n" +
+            "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n" +
+            "#1=IFCPROJECT('0Cmp000000000000000001',$,'P',$,$,$,$,(#2),#3);\n" +
+            "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n" +
+            "#3=IFCUNITASSIGNMENT((#5));\n#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n" +
+            "#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n#6=IFCCARTESIANPOINT((0.,0.,0.));\n";
+        const string tail = "ENDSEC;\nEND-ISO-10303-21;\n";
+
+        IfcComparison Run(string a, string b, IfcCompareOptions opts)
+        {
+            using var ma = IfcEditModel.Open(System.Text.Encoding.UTF8.GetBytes(head + a + tail));
+            using var mb = IfcEditModel.Open(System.Text.Encoding.UTF8.GetBytes(head + b + tail));
+            using var va = ma.AcquireView(IfcViewSelector.Current);
+            using var vb = mb.AcquireView(IfcViewSelector.Current);
+            return IfcComparison.Compare(va, vb, opts);
+        }
+
+        // 1. preview_bytes=1 must not merge distinct property changes.
+        string pBefore =
+            "#10=IFCWALL('0Cmp000000000000000010',$,'W',$,$,$,$,$,$);\n" +
+            "#11=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('F30'),$);\n" +
+            "#12=IFCPROPERTYSET('0Cmp000000000000000012',$,'Pset_WallCommon',$,(#11));\n" +
+            "#13=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000013',$,$,$,(#10),#12);\n" +
+            "#20=IFCWALL('0Cmp000000000000000020',$,'W',$,$,$,$,$,$);\n" +
+            "#21=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('F30'),$);\n" +
+            "#22=IFCPROPERTYSET('0Cmp000000000000000022',$,'Pset_WallCommon',$,(#21));\n" +
+            "#23=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000023',$,$,$,(#20),#22);\n";
+        string pAfter = pBefore.Replace("11=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('F30')", "11=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('F60')")
+            .Replace("21=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('F30')", "21=IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL('F90')");
+        using (var r = Run(pBefore, pAfter, new() { Group = IfcCompareGroupMode.SameChange, Categories = IfcCompareCategories.Properties, Limits = new() { PreviewBytes = 1 } }))
+        {
+            check(r.Groups is not null && r.Groups.Count == 2 && r.Groups.All(g => g.GetProperty("count").GetInt64() == 1),
+                "#343: preview_bytes=1 keeps distinct property changes separate");
+        }
+
+        // 2. IfcPropertyListValue multiset delta collapses [A, X]->[A] and [B, X]->[B].
+        string lBefore =
+            "#10=IFCWALL('0Cmp000000000000000010',$,'W',$,$,$,$,$,$);\n" +
+            "#11=IFCPROPERTYLISTVALUE('Data',$,(IFCLABEL('A'),IFCLABEL('X')),$);\n" +
+            "#12=IFCPROPERTYSET('0Cmp000000000000000012',$,'Pset_Test',$,(#11));\n" +
+            "#13=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000013',$,$,$,(#10),#12);\n" +
+            "#20=IFCWALL('0Cmp000000000000000020',$,'W',$,$,$,$,$,$);\n" +
+            "#21=IFCPROPERTYLISTVALUE('Data',$,(IFCLABEL('B'),IFCLABEL('X')),$);\n" +
+            "#22=IFCPROPERTYSET('0Cmp000000000000000022',$,'Pset_Test',$,(#21));\n" +
+            "#23=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000023',$,$,$,(#20),#22);\n";
+        string lAfter =
+            "#10=IFCWALL('0Cmp000000000000000010',$,'W',$,$,$,$,$,$);\n" +
+            "#11=IFCPROPERTYLISTVALUE('Data',$,(IFCLABEL('A')),$);\n" +
+            "#12=IFCPROPERTYSET('0Cmp000000000000000012',$,'Pset_Test',$,(#11));\n" +
+            "#13=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000013',$,$,$,(#10),#12);\n" +
+            "#20=IFCWALL('0Cmp000000000000000020',$,'W',$,$,$,$,$,$);\n" +
+            "#21=IFCPROPERTYLISTVALUE('Data',$,(IFCLABEL('B')),$);\n" +
+            "#22=IFCPROPERTYSET('0Cmp000000000000000022',$,'Pset_Test',$,(#21));\n" +
+            "#23=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000023',$,$,$,(#20),#22);\n";
+        using (var r = Run(lBefore, lAfter, new() { Group = IfcCompareGroupMode.SameChange, Categories = IfcCompareCategories.Properties }))
+        {
+            check(r.Groups is not null && r.Groups.Count == 1 && r.Groups[0].GetProperty("count").GetInt64() == 2 &&
+                r.Groups[0].GetProperty("delta").GetProperty("removed")[0].GetProperty("item").GetString() == "IFCLABEL('X')",
+                "#343: IfcPropertyListValue multiset delta collapses shared removed element");
         }
     }
 }

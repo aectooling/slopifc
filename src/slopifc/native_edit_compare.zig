@@ -497,7 +497,7 @@ pub export fn slopifc_native_edit_compare_views(from: ?*const View, to: ?*const 
         };
     } else null;
     const opts = if (input) |value| value.* else CompareRequest{};
-    const request = wire.request(opts.base, opts.base.size, wire.flag_tolerance | wire.flag_fast_path_off | wire.flag_head) catch |err| return abi.fail(err_out, err, .{});
+    const request = wire.request(opts.base, opts.base.size, wire.flag_tolerance | wire.flag_fast_path_off | wire.flag_head | wire.flag_group_same_change) catch |err| return abi.fail(err_out, err, .{});
     const from_name = endpointName(opts.from_name) catch |err| return abi.fail(err_out, err, .{});
     const to_name = endpointName(opts.to_name) catch |err| return abi.fail(err_out, err, .{});
     target.* = compare(

@@ -14,6 +14,7 @@ const polling = @import("control.zig");
 const Control = polling.Control;
 const types = @import("types.zig");
 const descent = @import("descent.zig");
+const groups_mod = @import("groups.zig");
 const lazy = @import("../../parser/lazy_value.zig");
 const step_string = @import("../../parser/step_string.zig");
 const pin = @import("../pin.zig");
@@ -54,6 +55,8 @@ pub const FieldInfo = struct {
     source_to: []const u8 = "",
 };
 
+pub const AttributeInfo = struct { index: u16, name: []const u8 };
+
 pub const Entry = struct {
     section: types.Section,
     kind: types.Kind,
@@ -62,7 +65,7 @@ pub const Entry = struct {
     key: []const u8,
     from: ?Locator = null,
     to: ?Locator = null,
-    attribute: ?struct { index: u16, name: []const u8 } = null,
+    attribute: ?AttributeInfo = null,
     field: ?FieldInfo = null,
     role: []const u8 = "",
     path: []const descent.Step = &.{},
@@ -193,6 +196,7 @@ pub const Result = struct {
     arena_state: std.heap.ArenaAllocator,
     id: u64,
     mode: types.Mode,
+    group_mode: types.GroupMode = .none,
     categories: types.Categories,
     status: Status = .complete,
     endpoints: [2]EndpointInfo,
@@ -207,6 +211,7 @@ pub const Result = struct {
     order: []u32 = &.{},
     materialized: ?[]Entry = null,
     products: std.ArrayList(Product) = .empty,
+    groups: []groups_mod.Group = &.{},
     counts: struct {
         roots: [2]u64 = .{ 0, 0 },
         paired: u64 = 0,
@@ -467,7 +472,7 @@ pub const Result = struct {
     // -----------------------------------------------------------------------
     // Pages
 
-    pub const PageKind = enum(u8) { entries = 1, products = 2 };
+    pub const PageKind = enum(u8) { entries = 1, products = 2, groups = 3 };
 
     pub const Filter = struct {
         section: ?types.Section = null,
@@ -544,6 +549,12 @@ pub const Result = struct {
         return true;
     }
 
+    fn matchesGroup(group: *const groups_mod.Group, filter: Filter) bool {
+        if (filter.section) |s| if (group.section != s) return false;
+        if (filter.kind) |k| if (group.kind != k) return false;
+        return true;
+    }
+
     /// Write one page as JSON. `cursor` null starts the sequence.
     pub fn page(self: *const Result, w: *std.Io.Writer, kind: PageKind, filter: Filter, rows: u32, cursor: ?[]const u8) !void {
         _ = try self.pageWithCursor(w, kind, filter, rows, cursor);
@@ -573,6 +584,10 @@ pub const Result = struct {
         }
         if (kind == .products and (filter.section != null or filter.kind != null or filter.product != null)) return error.InvalidArgument;
         if (kind == .entries and (filter.status != null or filter.category != null)) return error.InvalidArgument;
+        if (kind == .groups) {
+            if (self.group_mode == .none) return error.InvalidArgument;
+            if (filter.product != null or filter.side != null or filter.status != null or filter.category != null) return error.InvalidArgument;
+        }
         const filters = filterDigest(kind, filter, limit);
         var position: u64 = 0;
         if (cursor) |encoded| {
@@ -640,6 +655,30 @@ pub const Result = struct {
                     if (matchesProduct(product, filter)) count += 1;
                 };
             },
+            .groups => {
+                const total: u64 = self.groups.len;
+                if (position > total) return error.InvalidCursor;
+                var i = position;
+                while (i < total) : (i += 1) {
+                    try control.rows(.paging, @intCast(i - position));
+                    const group = &self.groups[@intCast(i)];
+                    if (!matchesGroup(group, filter)) continue;
+                    if (emitted == limit) {
+                        next = i;
+                        break;
+                    }
+                    try control.check(.page_entry, emitted);
+                    if (emitted != 0) try w.writeByte(',');
+                    try groups_mod.writeGroup(w, @intCast(i), group, control);
+                    emitted += 1;
+                }
+                if (filter.section == null and filter.kind == null) {
+                    count = total;
+                } else for (self.groups, 0..) |*group, k| {
+                    try control.rows(.paging, k);
+                    if (matchesGroup(group, filter)) count += 1;
+                }
+            },
         }
         if (self.status == .head) {
             try w.writeAll("],\"total\":null,\"next\":null}");
@@ -687,7 +726,9 @@ pub const Result = struct {
 
     fn writeSummaryJson(self: *const Result, w: *std.Io.Writer, content_only: bool, control: Control) !void {
         try control.check(.finalization, 0);
-        try w.print("{{\"version\":{d},\"evidence_version\":{d},\"mode\":\"{s}\",\"status\":\"{s}\",\"categories\":[", .{ types.contract_version, types.evidence_version, @tagName(self.mode), @tagName(self.status) });
+        try w.print("{{\"version\":{d},\"evidence_version\":{d},\"mode\":\"{s}\"", .{ types.contract_version, types.evidence_version, @tagName(self.mode) });
+        if (self.group_mode != .none) try w.print(",\"group\":\"{s}\"", .{@tagName(self.group_mode)});
+        try w.print(",\"status\":\"{s}\",\"categories\":[", .{@tagName(self.status)});
         var first = true;
         inline for (comptime std.enums.values(types.Category)) |f_value| {
             const f = .{ .name = @tagName(f_value), .value = @backingInt(f_value) };
@@ -747,7 +788,9 @@ pub const Result = struct {
                 if (i != 0) try w.writeByte(',');
                 try w.print("\"{s}\":{d}", .{ f.name, sections[i] });
             }
-            try w.print("}},\"issues_dropped\":{d}}},\"coverage\":{{", .{self.execution.issues_dropped});
+            try w.print("}},\"issues_dropped\":{d}", .{self.execution.issues_dropped});
+            if (self.group_mode != .none) try w.print(",\"groups\":{d}", .{self.groups.len});
+            try w.writeAll("},\"coverage\":{");
             inline for (comptime std.enums.values(types.Category), 0..) |f_value, i| {
                 const f = .{ .name = @tagName(f_value), .value = @backingInt(f_value) };
                 if (i != 0) try w.writeByte(',');
@@ -790,7 +833,7 @@ pub const Result = struct {
         try w.writeByte('}');
     }
 
-    fn writeValue(w: *std.Io.Writer, v: ?Value) !void {
+    pub fn writeValue(w: *std.Io.Writer, v: ?Value) !void {
         const x = v orelse return w.writeAll("null");
         try w.print("{{\"kind\":\"{s}\",\"type\":", .{@tagName(x.kind)});
         if (x.wrapper.len == 0) try w.writeAll("null") else try str(w, x.wrapper);

@@ -172,6 +172,7 @@ pub const flag_fast_path_off = wire.flag_fast_path_off;
 /// cancellation: at the run's first engine check, every 1,024 checks after
 /// it, and once after the engine returns.
 pub const flag_host_poll = wire.flag_host_poll;
+pub const flag_group_same_change = wire.flag_group_same_change;
 pub const categories_default = wire.categories_default;
 
 /// Compare request: the shared 112-byte prefix (`edit/compare/wire.zig`,
@@ -746,7 +747,7 @@ pub export fn slopifc_wasm_edit_compare_run(handle: u32, request: *align(1) cons
     out_job.* = 0;
     if (!mem.validSlice(RequestV1, request, 1)) return fail(.invalid_argument, "invalid compare request", .{});
     const input = request.*;
-    const decoded = wire.request(input.prefix, @sizeOf(RequestV1), flag_tolerance | flag_fast_path_off | flag_host_poll | wire.flag_head) catch |err| return failure(err);
+    const decoded = wire.request(input.prefix, @sizeOf(RequestV1), flag_tolerance | flag_fast_path_off | flag_host_poll | wire.flag_head | flag_group_same_change) catch |err| return failure(err);
     const names: [2][]const u8 = .{ spanBytes(input.from.name) orelse return failure(error.InvalidArgument), spanBytes(input.to.name) orelse return failure(error.InvalidArgument) };
     if (registry.next_job == std.math.maxInt(u32)) return failure(error.ResourceLimit);
     registry.jobs.ensureUnusedCapacity(allocator, 1) catch return failure(error.OutOfMemory);

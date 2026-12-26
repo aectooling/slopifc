@@ -22,6 +22,7 @@ pub const flag_fast_path_off: u32 = 1 << 1;
 /// C ABI keeps bit 2 reserved and refuses it.
 pub const flag_host_poll: u32 = 1 << 2;
 pub const flag_head: u32 = 1 << 3;
+pub const flag_group_same_change: u32 = 1 << 4;
 pub const categories_default: u32 = std.math.maxInt(u32);
 
 /// The request fields every transport shares, bytes 0–111. Limit fields of
@@ -59,7 +60,7 @@ pub const RequestV1 = extern struct {
 pub const PageRequestV1 = extern struct {
     version: u32 = contract_version,
     size: u32 = @sizeOf(PageRequestV1),
-    /// 1 entries, 2 products.
+    /// 1 entries, 2 products, 3 groups.
     kind: u32 = 1,
     /// 0 is the result's page size; at most `types.max_page_rows`.
     rows: u32 = 0,
@@ -133,6 +134,7 @@ pub fn request(p: RequestV1, carrier_size: u32, allowed_flags: u32) Error!engine
         .limits = limits(p),
         .fast_path = if (p.flags & flag_fast_path_off != 0) .off else .auto,
         .head = p.flags & flag_head != 0,
+        .group = if (p.flags & flag_group_same_change != 0) .same_change else .none,
         .cancel_at_work = p.cancel_at_work,
     };
 }
@@ -153,6 +155,7 @@ pub fn page(p: PageRequestV1) Error!Page {
     const kind: result.Result.PageKind = switch (p.kind) {
         1 => .entries,
         2 => .products,
+        3 => .groups,
         else => return error.InvalidArgument,
     };
     return .{ .kind = kind, .rows = p.rows, .filter = .{

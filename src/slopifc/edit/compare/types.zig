@@ -10,6 +10,8 @@ pub const evidence_version: u32 = 1;
 
 pub const Mode = enum(u8) { semantic, guid_only };
 
+pub const GroupMode = enum(u8) { none, same_change };
+
 /// Request categories. Root identity and type matching always run.
 pub const Category = enum(u8) {
     attributes,

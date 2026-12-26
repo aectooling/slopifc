@@ -1211,6 +1211,7 @@ from .edit import (
     ExternalOutcomeUnknownError, IfcEditCancelledError, IfcEditError, IfcReader,
     BimResult, MutationResult, NamedEditResult, PathPublication,
     ReferencedEntityError, SaveReceipt, StaleRevisionError, Transaction, TransactionAbortedError,
-    UnsupportedOperationError, ViewStamp, compare, create, edit_features, generate_global_id, ifc_enumeration_values,
+    UnsupportedOperationError, ViewStamp, create, edit_features, generate_global_id, ifc_enumeration_values,
     open_for_edit, open_for_edit_bytes,
 )
+from .compare import Comparison, compare
