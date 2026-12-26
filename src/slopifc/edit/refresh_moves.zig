@@ -75,7 +75,7 @@ pub const MeshPrecision = struct {
     /// AB vs CD, or ABC vs D. A gap along *any* axis is a lower bound
     /// on clearance. Project all endpoints even on a computed normal:
     /// an inaccurate axis for near-parallel features is still safe.
-    fn gap(comptime edges: bool, a: Vec, b: Vec, c: Vec, d: Vec, axis: Vec) f64 {
+    inline fn gap(comptime edges: bool, a: Vec, b: Vec, c: Vec, d: Vec, axis: Vec) f64 {
         const p = vec.dot(a, axis);
         const q = vec.dot(b, axis);
         const r = vec.dot(c, axis);
@@ -89,7 +89,7 @@ pub const MeshPrecision = struct {
         return if (length > 0) separation / length else 0;
     }
 
-    fn clearance(comptime edges: bool, a: Vec, b: Vec, c: Vec, d: Vec, target: f64) f64 {
+    inline fn clearance(comptime edges: bool, a: Vec, b: Vec, c: Vec, d: Vec, target: f64) f64 {
         const u = vec.sub(b, a);
         const v = vec.sub(if (edges) d else a, c);
         const n = vec.cross(u, v);
@@ -133,7 +133,9 @@ pub const MeshPrecision = struct {
                 max[j] = @max(max[j], x);
             }
         }
-        host.wasm_sort.sortUnstable(u16, order[0..count], self, less);
+        // These two sorts run once per mesh. Keep the heapsort bounded
+        // but specialize its comparisons and swaps for the hot WASM path.
+        std.sort.heap(u16, order[0..count], self, less);
         var distinct: usize = 0;
         for (order[0..count]) |i| {
             if (distinct == 0 or !std.meta.eql(self.point(i), self.point(order[distinct - 1]))) {
@@ -210,7 +212,7 @@ pub const MeshPrecision = struct {
             }
         }
 
-        host.wasm_sort.sortUnstable(u32, edges[0..indices.len], {}, std.sort.asc(u32));
+        std.sort.heap(u32, edges[0..indices.len], {}, std.sort.asc(u32));
         var size: usize = 0;
         for (edges[0..indices.len]) |edge| {
             if (size != 0 and edge == edges[size - 1]) continue;
@@ -232,8 +234,12 @@ pub const MeshPrecision = struct {
                 if (ia == ic or ia == id or ib == ic or ib == id) continue;
                 const d = self.point(order[id]);
                 inline for (1..3) |k| {
-                    if (@max(a[k], b[k]) + 4 * radius < @min(c[k], d[k]) or
-                        @max(c[k], d[k]) + 4 * radius < @min(a[k], b[k])) continue :candidates;
+                    // Coordinates were checked finite above. Ordered selects
+                    // avoid general NaN handling in the WASM inner loop.
+                    const lo = if (c[k] < d[k]) c[k] else d[k];
+                    const hi = if (c[k] > d[k]) c[k] else d[k];
+                    if (@max(a[k], b[k]) + 4 * radius < lo or
+                        hi + 4 * radius < @min(a[k], b[k])) continue :candidates;
                 }
                 radius = @min(radius, (clearance(true, a, b, c, d, 4 * radius + margin) - margin) / 4);
                 if (!(radius > 0)) return unknown;
