@@ -77,12 +77,19 @@ and origin cannot restore the previous row order. A discarded or refused
 publication leaves existing registrations intact.
 
 For a fresh full edited preparation, pass its own `renderData.modelOrigin`
-array when registering the table. The SDK uses that array to identify the
-preparation if multiple tables can share a revision and frame. A copied
-origin or an omitted origin for unrebased geometry then gives ordinary
-refresh. Use the stream summary's frame when registering streamed rows.
-Selected preparations, mismatched options or origins, and scenes without
-a matching full table also use ordinary refresh.
+array when registering the table, even for unrebased geometry. The SDK
+uses that array to identify the preparation if multiple tables can share a
+revision and frame. A copied or omitted origin then gives ordinary refresh.
+Use the stream summary's frame when registering streamed rows.
+
+Immutable and edited iterators, streams, selected preparations and read
+views can place two products in a different order from a one-shot table,
+even at the same revision, origin and product count. Starting an iterator
+or stream, or preparing a selection or view, therefore rules out inferring
+row order for that revision. This also applies to an owned snapshot when
+its order is ambiguous. Already registered scenes keep their row mappings.
+Mismatched options or origins and scenes without a matching full table
+use ordinary refresh.
 
 The fast path accepts existing local placements, 2D and 3D axis placements,
 Cartesian points and directions. Both revisions' reference graphs must
@@ -95,20 +102,29 @@ placement axes must normalize under the renderer's rules, including the
 projection of the reference direction onto the plane normal to the axis.
 The full placement chain in each revision must also pass the renderer's
 rigidity test. Rotations check the composed mapping origins and extrusion
-positions in double precision. Mapping targets with explicit axes, scale
-other than one or a type other than `IfcCartesianTransformationOperator3D`
-use ordinary refresh for rotations. Translations preserve the linear map.
+positions in double precision. Mapping targets must be default-axis
+`IfcCartesianTransformationOperator3D` operators with positive uniform
+scale. Rotations also require unit scale.
 
-Curve sampling depends on the linear part of the composed transform.
-Translation leaves it unchanged. Even a rigid rotation can round the
-stretch differently, change the segment count or push a curve over
-`maxSegments`. When the composed placement axes change, moves are limited
-to faceted BReps, triangulated and polygonal face sets, and straight
-extrusions of rectangles or arbitrary closed profiles made from an
-`IfcPolyline`. The check follows every representation and mapped occurrence
-up to 16 mapping levels. It requires one registered row per leaf item.
-An unrecognized item, an extra representation without matching rows or
-a previously omitted item sends the entire update through ordinary refresh.
+Every move checks all representations and mapped occurrences up to 16
+mapping levels, including pure translations. The check requires one
+registered row per leaf item. An unrecognized item, an extra representation
+without matching rows or a previously omitted item sends the entire update
+through ordinary refresh.
+
+Eligible items are faceted BReps, triangulated and polygonal face sets,
+and perpendicular extrusions of rectangles or arbitrary closed profiles
+made from an `IfcPolyline`. The extrusion direction must be parallel to the
+solid's local Z axis in either direction. An oblique sweep can close a
+narrow gap between nonadjacent edges after float32 rounding while keeping
+every vertex distinct. The renderer checks the placed prism for this
+failure. The mesh summary cannot prove that check or the separate source
+checks for voided profiles, so both use ordinary refresh.
+
+Translations can also move perpendicular extrusions of circles and
+ellipses because their sampling stays fixed. A rotation can round the
+composed stretch differently, change the segment count or push a curve
+over `maxSegments`.
 
 Before the full table is released, the SDK checks each unique mesh once.
 It stores four float32 values per instance (16 bytes) for the local
@@ -129,8 +145,8 @@ but still in scope with a representation gets a fresh preparation so it
 can reappear.
 
 Moves bypass `maxProducts` and `scenePercent`. The reverse index and
-`maxVisits` still apply, including placement resolution, the representation
-and profile checks for rotations, and instance rows.
+`maxVisits` still apply, including placement resolution, representation,
+direction and profile checks, and instance rows.
 `maxRequestBytes` limits the result to 68 bytes per row. The first refresh
 may build the index. Use `prepareDeleteIndex()` before interaction to warm
 it. The refresh WASM ABI is version 4.

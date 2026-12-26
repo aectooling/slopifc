@@ -474,3 +474,88 @@ it('distinguishes a full-size mapped plate from a scaled foil at the same scene 
     } finally { model.close() }
   }
 })
+
+it('requires a complete representation walk even when only the placement point changes', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const source = new TextDecoder().decode(plate({})).replace(
+    '#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#15));',
+    `#40=IFCSHAPEREPRESENTATION(#6,'Axis','SweptSolid',(#11));
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#15,#40));`,
+  )
+  const model = await runtime.open(new TextEncoder().encode(source))
+  try {
+    const { renderData } = model.prepareEditedGeometry()
+    expect(renderData.instances.count).toBe(1)
+    const scene = model.openGeometryRefreshScene({ modelOrigin: renderData.modelOrigin })
+    model.edit.commit([xyz(17n, 7, 4, 1)])
+    const result = model.refreshGeometry(scene)
+    expect(result).toMatchObject({ kind: 'patch', products: [100n] })
+    model.discardGeometryRefresh(result)
+    model.closeGeometryRefreshScene(scene)
+  } finally { model.close() }
+})
+
+// At Y=512.125 the 25 μm gap between two nonadjacent edges rounds to
+// zero. No distinct vertices merge and no triangle loses its altitude.
+function slottedPlate(mapped: boolean, turn: boolean, mixed: boolean) {
+  return document(`
+#8=IFCDIRECTION((2.,0.,1.));
+#9=IFCPOLYLINE((#30,#31,#32,#33,#34,#35,#36,#37,#30));
+#10=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#9);
+#11=IFCEXTRUDEDAREASOLID(#10,#3,#8,1.);
+#12=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);
+#13=IFCEXTRUDEDAREASOLID(#12,#3,#2,2.);
+#15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(${mixed ? '#13,' : ''}#11));
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#${mapped ? 43 : 15}));
+#17=IFCCARTESIANPOINT((0.,${turn ? 512.125 : 511.875},0.));
+#18=IFCDIRECTION((${turn ? '0.,1.' : '1.,0.'},0.));
+#19=IFCAXIS2PLACEMENT3D(#17,#2,#18);
+#20=IFCLOCALPLACEMENT($,#19);
+#30=IFCCARTESIANPOINT((-1.,-1.));
+#31=IFCCARTESIANPOINT((1.,-1.));
+#32=IFCCARTESIANPOINT((1.,0.));
+#33=IFCCARTESIANPOINT((-0.5,0.));
+#34=IFCCARTESIANPOINT((-0.5,0.5));
+#35=IFCCARTESIANPOINT((0.25,0.000025));
+#36=IFCCARTESIANPOINT((1.25,0.000025));
+#37=IFCCARTESIANPOINT((-1.,1.));
+${mapped ? `#40=IFCREPRESENTATIONMAP(#3,#15);
+#41=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);
+#42=IFCMAPPEDITEM(#40,#41);
+#43=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#42));` : ''}
+#80=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,8.,1400.);
+#81=IFCEXTRUDEDAREASOLID(#80,#3,#2,1.);
+#82=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#81));
+#83=IFCPRODUCTDEFINITIONSHAPE($,$,(#82));
+#84=IFCLOCALPLACEMENT($,#3);
+#90=IFCPLATE('0YvctVUKr0kugbFTf53O9N',$,'Stationary',$,$,#84,#83,$,$);
+#100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Slotted',$,$,#20,#16,$,$);`)
+}
+
+it('rechecks placed prism topology for translations and rotations in both directions', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const ids = (data: IfcRenderData) => Array.from(data.instances.entityIndices, i => data.entities.expressIDs[i])
+  for (const mapped of [false, true]) for (const turn of [false, true]) for (const mixed of [false, true]) {
+    const model = await runtime.open(slottedPlate(mapped, turn, mixed))
+    try {
+      const visible = mixed ? [90n, 100n, 100n] : [90n, 100n]
+      for (const reverse of [false, true]) {
+        const { renderData, stats } = model.prepareEditedGeometry()
+        expect(ids(renderData)).toEqual(reverse ? [90n] : visible)
+        const scene = model.openGeometryRefreshScene({
+          modelOrigin: renderData.modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+        })
+        if (reverse) model.edit.undo()
+        else model.edit.commit([turn ? xyz(18n, 1, 0, 0) : xyz(17n, 0, 512.125, 0)])
+        const patch = model.refreshGeometry(scene)
+        if (patch.kind !== 'patch') throw new Error(patch.kind)
+        expect(patch.removed).toEqual(reverse ? [] : [100n])
+        const shown = [90n, ...ids(patch.renderData!)]
+        expect(shown).toEqual(reverse ? visible : [90n])
+        expect(shown).toEqual(ids(model.prepareEditedGeometry().renderData))
+        model.publishGeometryRefresh(scene, patch)
+        model.closeGeometryRefreshScene(scene)
+      }
+    } finally { model.close() }
+  }
+})

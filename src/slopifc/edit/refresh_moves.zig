@@ -110,14 +110,18 @@ const Rotation = struct {
     }
 };
 
-/// Only accept leaves whose vertices do not depend on the sampling tolerance.
-/// In particular an arbitrary profile may contain arcs, even on an extrusion.
-fn fixedItem(analysis: anytype, item: pin.Row, rotation: *const Rotation, mapped: Mat4) !bool {
+/// The mesh summary cannot certify the renderer's placed-prism test:
+/// nonadjacent edges can meet without merging any pair of vertices. Require
+/// a perpendicular sweep in the solid's own frame even for translations.
+fn movableItem(analysis: anytype, item: pin.Row, rotation: ?*const Rotation, mapped: Mat4) !bool {
     const p = analysis.pins[1];
     const name = typeName(p, item);
     if (std.mem.eql(u8, name, "IFCTRIANGULATEDFACESET") or std.mem.eql(u8, name, "IFCPOLYGONALFACESET") or
         std.mem.eql(u8, name, "IFCFACETEDBREP") or std.mem.eql(u8, name, "IFCFACETEDBREPWITHVOIDS")) return true;
     if (!std.mem.eql(u8, name, "IFCEXTRUDEDAREASOLID")) return false;
+    try analysis.visit();
+    const direction = vector(p, item, 2, 3, .{ 0, 0, 0 }) orelse return false;
+    if (direction[0] != 0 or direction[1] != 0 or vec.normalize(direction) == null) return false;
     // Structural instancing can factor Position out of the solid and put
     // it in the instance transform. Check that path as well as a baked one.
     const position = p.value(item, &.{1}) catch return false;
@@ -126,20 +130,26 @@ fn fixedItem(analysis: anytype, item: pin.Row, rotation: *const Rotation, mapped
         const axis = try linked(analysis, item, 1) orelse return false;
         if (kind(p, axis) != .axis3) return false;
         const local = try axisMatrix(p, axis, analysis) orelse return false;
-        if (!rotation.accepts(mapped.mul(local))) return false;
+        if (rotation) |turn| {
+            if (!turn.accepts(mapped.mul(local))) return false;
+        }
     }
     const profile = try linked(analysis, item, 0) orelse return false;
     const profile_name = typeName(p, profile);
     if (std.mem.eql(u8, profile_name, "IFCRECTANGLEPROFILEDEF")) return true;
+    // Translation preserves sampling. Voided profiles have a separate
+    // final source witness and must go back through preparation.
+    if (rotation == null and (std.mem.eql(u8, profile_name, "IFCCIRCLEPROFILEDEF") or
+        std.mem.eql(u8, profile_name, "IFCELLIPSEPROFILEDEF"))) return true;
     if (!std.mem.eql(u8, profile_name, "IFCARBITRARYCLOSEDPROFILEDEF")) return false;
     const curve = try linked(analysis, profile, 2) orelse return false;
     return std.mem.eql(u8, typeName(p, curve), "IFCPOLYLINE");
 }
 
-/// The renderer composes MappingTarget * inverse(MappingOrigin) at each
-/// level. For a default-axis, unit-scale target only the translation varies.
-/// Leave other operators to the renderer's IfcBaseAxis and scale handling.
-fn mapLevel(analysis: anytype, item: pin.Row, map: pin.Row) !?Mat4 {
+/// A nonuniform map can turn a normal sweep into an oblique one. For a
+/// translation we need only certify the operator is a similarity. For a
+/// rotation compose MappingTarget * inverse(MappingOrigin) at every level.
+fn mapLevel(analysis: anytype, item: pin.Row, map: pin.Row, rotating: bool) !?Mat4 {
     const p = analysis.pins[1];
     const target = try linked(analysis, item, 1) orelse return null;
     if (!std.mem.eql(u8, typeName(p, target), "IFCCARTESIANTRANSFORMATIONOPERATOR3D")) return null;
@@ -147,24 +157,26 @@ fn mapLevel(analysis: anytype, item: pin.Row, map: pin.Row) !?Mat4 {
         if ((p.value(target, &.{i}) catch return null).kind != .omitted) return null;
     }
     const scale = p.value(target, &.{3}) catch return null;
-    switch (scale.kind) {
-        .omitted => {},
-        .real => if (scale.real != 1) return null,
-        .integer => if (scale.integer != 1) return null,
+    const factor: f64 = switch (scale.kind) {
+        .omitted => 1,
+        .real => scale.real,
+        .integer => @floatFromInt(scale.integer),
         else => return null,
-    }
+    };
+    if (!std.math.isFinite(factor) or factor <= 0 or (rotating and factor != 1)) return null;
     try analysis.visit();
     const point = vector(p, target, 2, 3, null) orelse return null;
-    var translation = Mat4.identity();
-    for (0..3) |i| translation.m[4 * i + 3] = point[i];
     const axis = try linked(analysis, map, 0) orelse return null;
     const origin = try axisMatrix(p, axis, analysis) orelse return null;
+    if (!rotating) return Mat4.identity();
+    var translation = Mat4.identity();
+    for (0..3) |i| translation.m[4 * i + 3] = point[i];
     return translation.mul(origin.invertOrthonormal());
 }
 
 /// Follow every occurrence, including repeated mappings. The renderer's
 /// 16-map depth limit also bounds cycles, and every edge costs a visit.
-fn fixedRepresentation(analysis: anytype, rep: pin.Row, depth: u8, remaining: *u32, rotation: *const Rotation, transform: Mat4) error{ ClosedModel, Cancelled, Routed }!bool {
+fn movableRepresentation(analysis: anytype, rep: pin.Row, depth: u8, remaining: *u32, rotation: ?*const Rotation, transform: Mat4) error{ ClosedModel, Cancelled, Routed }!bool {
     const p = analysis.pins[1];
     if (!std.mem.eql(u8, typeName(p, rep), "IFCSHAPEREPRESENTATION")) return false;
     const list = p.value(rep, &.{3}) catch return false;
@@ -176,23 +188,25 @@ fn fixedRepresentation(analysis: anytype, rep: pin.Row, depth: u8, remaining: *u
             if (depth == 16) return false;
             const map = try linked(analysis, item, 0) orelse return false;
             if (!std.mem.eql(u8, typeName(p, map), "IFCREPRESENTATIONMAP")) return false;
-            const level = try mapLevel(analysis, item, map) orelse return false;
+            const level = try mapLevel(analysis, item, map, rotation != null) orelse return false;
             const combined = transform.mul(level);
-            if (!rotation.accepts(combined)) return false;
+            if (rotation) |turn| {
+                if (!turn.accepts(combined)) return false;
+            }
             const mapped = try linked(analysis, map, 1) orelse return false;
-            if (!try fixedRepresentation(analysis, mapped, depth + 1, remaining, rotation, combined)) return false;
+            if (!try movableRepresentation(analysis, mapped, depth + 1, remaining, rotation, combined)) return false;
         } else {
-            if (remaining.* == 0 or !try fixedItem(analysis, item, rotation, transform)) return false;
+            if (remaining.* == 0 or !try movableItem(analysis, item, rotation, transform)) return false;
             remaining.* -= 1;
         }
     }
     return items.saw_ref;
 }
 
-/// A rotation can change transformedQuality by one ulp, enough to cross
-/// a segment count or maxSegments boundary. Check the unchanged source
-/// graph, not just displayed rows: an omitted sibling could reappear.
-fn fixedSampling(analysis: anytype, product: pin.Row, rows: u32, rotation: *const Rotation) !bool {
+/// An omitted sibling could reappear even on translation. Check the whole
+/// unchanged source graph. Rotation can also change transformedQuality by
+/// one ulp, enough to cross a segment count or maxSegments boundary.
+fn movableShape(analysis: anytype, product: pin.Row, rows: u32, rotation: ?*const Rotation) !bool {
     const p = analysis.pins[1];
     const shape = try linked(analysis, product, 6) orelse return false;
     if (!std.mem.eql(u8, typeName(p, shape), "IFCPRODUCTDEFINITIONSHAPE")) return false;
@@ -202,7 +216,7 @@ fn fixedSampling(analysis: anytype, product: pin.Row, rows: u32, rotation: *cons
     while (reps.next() catch return false) |id| {
         try analysis.visit();
         const rep = p.byId(id) orelse return false;
-        if (!try fixedRepresentation(analysis, rep, 0, &remaining, rotation, Mat4.identity())) return false;
+        if (!try movableRepresentation(analysis, rep, 0, &remaining, rotation, Mat4.identity())) return false;
     }
     return remaining == 0;
 }
@@ -484,11 +498,11 @@ pub const Layout = struct {
             const row = p.byId(id.*).?;
             if (!analysis.visited.contains(reference(p, row, 5).?)) continue;
             const target = try resolve(p, row, analysis) orelse return null;
-            // Translation leaves every composed linear map exactly unchanged.
-            if (!std.meta.eql(product.original.?.axes, target.axes)) {
-                const rotation: Rotation = .{ .before = asMatrix(product.original.?), .after = asMatrix(target) };
-                if (!try fixedSampling(analysis, row, product.count, &rotation)) return null;
-            }
+            const rotation: ?*const Rotation = if (std.meta.eql(product.original.?.axes, target.axes)) null else &.{
+                .before = asMatrix(product.original.?),
+                .after = asMatrix(target),
+            };
+            if (!try movableShape(analysis, row, product.count, rotation)) return null;
             var index = product.first;
             while (index != end) : (index = self.next[index]) {
                 try analysis.visit();

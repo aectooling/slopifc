@@ -121,6 +121,15 @@ function prepareFlags(resolved: ReturnType<typeof resolvePrepareOptions>) {
   return flags
 }
 
+// Batches, selections and published tables can share a one-shot preparation's
+// revision and frame but use a different row order. Read views prepare outside
+// createIfcModel, so keep this evidence with their owning model too. Only the
+// head can be registered. An older pin must not hide a newer competing table.
+const alternateLayoutRevisions = new WeakMap<IfcModel, bigint>()
+function noteAlternateLayout(model: IfcModel, at: bigint) {
+  if (at > (alternateLayoutRevisions.get(model) ?? -1n)) alternateLayoutRevisions.set(model, at)
+}
+
 export function createIfcModel(
   initialRaw: WasmRawApi,
   initialMemory: WebAssembly.Memory,
@@ -169,16 +178,8 @@ export function createIfcModel(
   let snapshotRenderFlags: number | undefined
   let snapshotLayout: ReturnType<typeof captureRefreshInstances> | undefined
   let editedLayout: ReturnType<typeof captureRefreshInstances> | undefined
-  // Streams, selections and published tables can have the same revision,
-  // flags and origin as a one-shot preparation, with different row orders.
-  // Only the head can be registered. A late publication of an older pin
-  // must not erase evidence of a competing table at a newer revision.
-  let alternateLayoutRevision = -1n
-  const noteAlternateLayout = (at: bigint) => {
-    if (at > alternateLayoutRevision) alternateLayoutRevision = at
-  }
   const rememberEditedLayout = (layout: ReturnType<typeof captureRefreshInstances>) => {
-    if (editedLayout?.revision === layout.revision || snapshotLayout?.revision === layout.revision) noteAlternateLayout(layout.revision)
+    if (editedLayout?.revision === layout.revision || snapshotLayout?.revision === layout.revision) noteAlternateLayout(model, layout.revision)
     editedLayout = layout
   }
   let subtypeQueriesSupported: boolean | undefined
@@ -583,6 +584,7 @@ export function createIfcModel(
       activeRaw.beginBatches(handle, prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, selected, limits)
       try {
         activeBatchIterator = createGeometryBatchIterator(activeRaw, requireMemory(), handle, () => { activeBatchIterator = undefined })
+        noteAlternateLayout(model, 0n)
         return activeBatchIterator
       } catch (error) {
         activeRaw.closeBatchIterator(handle)
@@ -596,7 +598,7 @@ export function createIfcModel(
       applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
       const result = prepareEditedGeometry(activeRaw, requireMemory(), handle, request.flags, request.ids, request.cap, request.expected, request.options.modelOrigin)
       if (result.scope === 'full') rememberEditedLayout(captureRefreshInstances(result.renderData, result.revision, request.flags, request.curveQuality))
-      else noteAlternateLayout(result.revision)
+      else noteAlternateLayout(model, result.revision)
       return result
     },
     iterEditedGeometry(caller: IfcEditedGeometryBatchOptions = {}) {
@@ -614,7 +616,7 @@ export function createIfcModel(
         detachEditedIterator = undefined
       })
       activeEditedIterator = created.iterator
-      noteAlternateLayout(created.iterator.revision)
+      noteAlternateLayout(model, created.iterator.revision)
       detachEditedIterator = created.detach
       return created.iterator
     },
@@ -647,7 +649,7 @@ export function createIfcModel(
         },
       }, () => { activeStreams.delete(created.stream) })
       activeStreams.set(created.stream, created.detach)
-      noteAlternateLayout(pin.revision)
+      noteAlternateLayout(model, pin.revision)
       return created.stream
     },
     getGeometryAdmission() {
@@ -670,7 +672,7 @@ export function createIfcModel(
       applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
       const snapshot = options.cacheState === 'snapshot'
       let layout = snapshot ? snapshotLayout : editedLayout
-      if (!snapshot && layout?.revision === alternateLayoutRevision &&
+      if (layout && layout.revision === alternateLayoutRevisions.get(model) &&
           (options.modelOrigin === undefined || refreshLayoutIDs.get(options.modelOrigin) !== layout.id)) layout = undefined
       const scene = openGeometryRefreshScene(activeRaw, handle, request.flags, options, request.expected,
         state !== 'sealed' && layout && sameCurveQuality(layout.quality, request.curveQuality) ? layout : undefined)
@@ -726,7 +728,7 @@ export function createIfcModel(
       // Do this only after native publication succeeds. A pending, discarded
       // or stale patch has no authority over registrations for another scene.
       const info = activeRaw.refreshSceneInfo(handle, scene.id, scene.owner)
-      noteAlternateLayout(info.revision)
+      noteAlternateLayout(model, info.revision)
       // Native scenes already registered retain their own copies. A newly
       // displayed table must not inherit an intervening preparation, even
       // if the caller reuses that preparation's origin object.
@@ -779,6 +781,7 @@ export function createIfcModel(
         if (selected === undefined) activeRaw.prepare(handle, prepareFlags(resolved))
         else activeRaw.prepareSelected(handle, prepareFlags(resolved), selected)
         if (render && selected === undefined) snapshotRenderFlags = prepareFlags({ render, metadata: undefined, semanticIndex: false }) & ~PREPARE_FLAG_RENDER
+        if (render && selected !== undefined) noteAlternateLayout(model, 0n)
         const report = diagnosticsConfigured ? activeRaw.geometryReport(handle) : undefined
         state = 'sealed'
         const activeMemory = requireMemory()
@@ -1186,7 +1189,7 @@ export function createIfcModel(
         const data = sealedMemory?.buffer === requireMemory().buffer ? displayed
           : createRenderData(new SealedMemory(requireMemory().buffer), requireRaw().renderDescriptor(handle))
         snapshotLayout = captureRefreshInstances(data, 0n, snapshotRenderFlags, configuredQuality ?? null)
-        if (editedLayout?.revision === snapshotLayout.revision) noteAlternateLayout(snapshotLayout.revision)
+        if (editedLayout?.revision === snapshotLayout.revision) noteAlternateLayout(model, snapshotLayout.revision)
       }
       // Without a prepared index, editing builds one on the first rich query.
       const index = preparedControl?.prepared.getSemanticIndex()
@@ -1319,10 +1322,12 @@ export function prepareSelectedViewGeometry(model: IfcModel, selection: ViewSele
   try {
     applyLiveCurveQuality(resolved.render!.curveQuality, options.curveQuality !== undefined)
     const view = acquired ? acquireSelectedView(raw, handle, selection) : selection
-    return withCleanup(
+    const result = withCleanup(
       () => prepareEditedGeometry(raw, memory, handle, prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, ids, cap, undefined, options.modelOrigin, view),
       () => { if (acquired) raw.viewRelease(handle, view) },
     )
+    noteAlternateLayout(model, result.revision)
+    return result
   } catch (error) {
     throw readViewError(error)
   }
