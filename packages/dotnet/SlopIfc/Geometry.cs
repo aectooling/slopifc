@@ -7,7 +7,13 @@ namespace SlopIfc;
 public enum GeometryDiagnosticMode { Off, BestEffort, Strict }
 /// <summary>One cause per product. IFC IDs are decimal strings; occurrences count affected items in this product.</summary>
 public sealed record GeometryDiagnosticRecord(string ProductId, string ItemId, string SourceId, string SubId,
-    string Reason, string Detail, string Origin, ulong Occurrences);
+    string Reason, string Detail, string Origin, ulong Occurrences)
+{
+    /// <summary>Largest curve chord deviation allowed when adaptive Boolean coarsening recovered from a resource limit, in metres; null when not applicable.</summary>
+    [JsonPropertyName("chord_error_metres")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? ChordErrorMetres { get; init; }
+}
 /// <summary>Version 2 coverage. Counts.reasons counts products; Counts.occurrences retains item/event counts. Counts.origins excludes absent_representation (no fault).</summary>
 public sealed record GeometryDiagnosticReport(int Version, string Mode, string? Failure,
     string FailureProductId, string FailureItemId,

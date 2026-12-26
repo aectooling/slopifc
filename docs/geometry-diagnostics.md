@@ -104,6 +104,7 @@ Each record identifies the **first affected occurrence** of its cause:
 | `reason` / `detail` | Broad category and snake_case cause. `unspecified` means that the site cannot establish a more precise cause. |
 | `origin` | Attribution from the single pure Zig `origin(reason, detail)` function: `model`, `engine`, `tolerance`, or `unknown`. |
 | `occurrences` | Item/edge occurrences in **this product** with this reason/detail, including cache replay. Nested faces/points do not each increment it. |
+| `chord_error_metres` | Optional positive float (omitted when zero/not applicable). When adaptive Boolean coarsening recovers from a `resource_limit`, reports the largest allowed curve chord deviation in metres across the coarsened items of this product. |
 
 The first IDs remain stable when more occurrences merge. A product can have
 several details for the same reason. There is never more than one retained
@@ -562,7 +563,7 @@ places it, and refuses a failure as `render_precision`.
 | `out_of_memory` | `unspecified` | engine | No more precise cause was observable at this site. | — |
 | `out_of_memory` | `out_of_memory` | engine | The caller allocator could not provide memory. | — |
 | `resource_limit` | `unspecified` | engine | No more precise cause was observable at this site. | — |
-| `resource_limit` | `resource_limit` | engine | An engine work, size or scratch/output budget was reached. | — |
+| `resource_limit` | `resource_limit` | engine | An engine work, size or scratch/output budget was reached. When adaptive Boolean coarsening recovers with a coarser mesh, `chord_error_metres` records the allowed curve chord deviation in metres. | — |
 | `resource_limit` | `product_scratch_limit` | engine | The product exceeded its temporary geometry memory limit. | — |
 | `resource_limit` | `product_mesh_limit` | engine | The product exceeded its mesh memory limit. | — |
 | `resource_limit` | `sweep_intersection_limit` | engine | The swept disk exceeded 2,828 sampled segments for intersection checks. | — |

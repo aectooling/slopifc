@@ -660,6 +660,7 @@ const ProductDiagnostics = struct {
         for (self.records.items) |*stored| {
             if (stored.product_id == entry.product_id and stored.reason == entry.reason and stored.detail == entry.detail) {
                 stored.occurrences += entry.occurrences;
+                if (entry.chord_error_metres > stored.chord_error_metres) stored.chord_error_metres = entry.chord_error_metres;
                 return;
             }
         }
