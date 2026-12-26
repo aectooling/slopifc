@@ -170,6 +170,19 @@ and `geometry.world_from_model` restores them for raw matrices. See the
 [runnable OBJ/MTL and PNG example](../../examples/python/README.md#geometry-example).
 Parsing has no required Python dependencies; geometry requires NumPy.
 
+### Drawn bodies
+
+```python
+facts = geometry.bodies()
+for i in range(len(facts)):
+    print(i, facts.area[i], facts.volume[i] if facts.closed[i] else "open")
+```
+
+Each row measures one instance in `geometry.instances` order, with the opening
+cuts present in the drawing. Area is in m². Volume is in m³ and is NaN for
+open or invalid bodies. See [drawn bodies](../../docs/drawn-bodies.md) for the
+closure test and how multiple shapes of one product are handled.
+
 ### Workers and implicit instancing
 
 ```python
