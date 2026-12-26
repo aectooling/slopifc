@@ -50,11 +50,19 @@ links report `cycle_unresolved`. A work limit can also make coverage partial.
 The base census and full comparison both validate the composed placement,
 including local parents. Parallel or anti-parallel directions are
 `unsupported` when the cross product of the normalized directions has
-length at most 1e-12. For nearly parallel directions and extreme magnitudes,
-comparison computes the cross product from the pinned STEP decimals in
-higher precision before normalizing it. This keeps roundoff in a parent
-frame from appearing as movement of a distant child. A non-rigid basis or
-an origin that overflows in model units or metres also yields `unsupported`.
+length at most 1e-12. This angular cutoff is independent of the placement
+tolerance. Even when two directions are well separated, rounding their
+ratios before taking the cross product can create a small rotation that
+moves a distant child. Comparison uses exact products for small integer
+ratios and otherwise reads the pinned STEP decimals at higher precision.
+
+Near the cutoff, comparison evaluates
+`10^24 * |Axis × RefDirection|² > |Axis|² * |RefDirection|²` with integers.
+It aligns each vector's components to a common decimal scale and keeps 38
+digits starting at the largest component's first significant digit. When
+further digits could change the result, the placement is `unsupported`.
+A non-rigid basis or an origin that overflows in model units or metres
+also yields `unsupported`.
 
 A product edit can reuse the census. Edits to anonymous geometry,
 including the station expression, axes and polyline vertices, use the

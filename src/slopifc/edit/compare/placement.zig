@@ -11,6 +11,7 @@ const lazy = @import("../../parser/lazy_value.zig");
 const vec = @import("../../geom/vec.zig");
 const ev = @import("evidence.zig");
 const linear = @import("linear_placement.zig");
+const cutoff = @import("direction_cutoff.zig");
 
 pub const Status = enum(u8) { ok, absent, unsupported, cycle, dangling };
 
@@ -182,17 +183,29 @@ pub const Coordinates = struct {
     values: vec.Vec3,
     dimension: usize = 3,
     // Borrowed from the pin only for the duration of frame construction.
-    inner: ?[]const u8 = null,
+    text: ?[3][]const u8 = null,
 
-    fn wide(self: Coordinates) ?[3]f128 {
-        var out: [3]f128 = .{ self.values[0], self.values[1], self.values[2] };
-        if (self.inner) |inner| {
-            var elements = lazy.ElementIterator.init(inner);
-            for (out[0..self.dimension]) |*v| {
-                const value = lazy.scan(elements.next() orelse return null) orelse return null;
-                v.* = std.fmt.parseFloat(f128, value.text) catch return null;
+    // Integer products and differences are exact in f64 here. A nonzero
+    // cross has length >= 1, while |a||b| <= 3 * 2^38 < 10^12. Check the
+    // spelling too: a non-integer STEP ratio can round to an integer.
+    fn smallIntegers(self: Coordinates) bool {
+        for (self.values, 0..) |v, i| {
+            if (v == 0) continue;
+            if (!(@abs(v) <= 0x1p19) or @trunc(v) != v) return false;
+            if (self.text) |tokens| {
+                const s = tokens[i];
+                if (std.mem.indexOfAny(u8, s, ".eE")) |pos| {
+                    if (s[pos] != '.' or !std.mem.allEqual(u8, s[pos + 1 ..], '0')) return false;
+                }
             }
         }
+        return true;
+    }
+
+    fn wide(self: Coordinates) ?[3]f128 {
+        const tokens = self.text orelse return .{ self.values[0], self.values[1], self.values[2] };
+        var out: [3]f128 = undefined;
+        for (&out, tokens) |*v, token| v.* = std.fmt.parseFloat(f128, token) catch return null;
         return out;
     }
 };
@@ -201,11 +214,13 @@ pub fn coordinateList(raw: []const u8) ?Coordinates {
     const list = lazy.scan(raw) orelse return null;
     if (list.kind != .list) return null;
     var out: [3]f64 = .{ 0, 0, 0 };
+    var tokens: [3][]const u8 = @splat("0");
     var elements = lazy.ElementIterator.init(list.inner);
     var i: usize = 0;
     while (elements.nextChecked() catch return null) |element| : (i += 1) {
         if (i == 3) return null;
         const value = lazy.scan(element) orelse return null;
+        tokens[i] = value.text;
         out[i] = switch (value.kind) {
             .real => value.real,
             .integer => @floatFromInt(value.integer),
@@ -213,7 +228,7 @@ pub fn coordinateList(raw: []const u8) ?Coordinates {
         };
     }
     if (i < 2) return null;
-    return .{ .values = out, .dimension = i, .inner = list.inner };
+    return .{ .values = out, .dimension = i, .text = tokens };
 }
 
 /// Numeric callers (merge and authoring) have no STEP text to revisit.
@@ -222,21 +237,14 @@ pub fn axisTransform(origin: vec.Vec3, axis: vec.Vec3, direction: ?vec.Vec3) ?Tr
 }
 
 pub fn placementFrame(origin: vec.Vec3, axis: ?Coordinates, direction: ?Coordinates) ?Transform {
-    const a = axis orelse Coordinates{ .values = .{ 0, 0, 1 } };
-    const b = direction orelse Coordinates{ .values = .{ 1, 0, 0 } };
-    // Cross the original ratios before rounding either to unit length. Keep
-    // squared products in range and use f64 only for well-conditioned angles.
-    if (ordinaryScale(a.values) and ordinaryScale(b.values)) {
+    const a = axis orelse Coordinates{ .values = .{ 0, 0, 1 }, .text = .{ "0", "0", "1" } };
+    const b = direction orelse Coordinates{ .values = .{ 1, 0, 0 }, .text = .{ "1", "0", "0" } };
+    // Even a well-separated pair can have a cancelling cross component.
+    if (a.smallIntegers() and b.smallIntegers()) {
         const cross = vec.cross(a.values, b.values);
-        const scale = vec.dot(a.values, a.values) * vec.dot(b.values, b.values);
-        if (vec.dot(cross, cross) > 1e-8 * scale) return frame(origin, a.values, cross);
+        if (vec.dot(cross, cross) != 0) return frame(origin, a.values, cross);
     }
     return preciseFrame(origin, a, b, direction == null);
-}
-
-fn ordinaryScale(v: vec.Vec3) bool {
-    const m = @max(@abs(v[0]), @abs(v[1]), @abs(v[2]));
-    return m >= 0x1p-200 and m <= 0x1p200;
 }
 
 fn normSquared(v: [3]f128) f128 {
@@ -256,7 +264,17 @@ noinline fn preciseFrame(origin: vec.Vec3, axis: Coordinates, ref: Coordinates, 
     };
     // |a x b| / (|a| |b|) is the sine of the angle. Only an omitted
     // linear reference permits a fallback to local Y.
-    if (normSquared(cross) <= 1e-24 * normSquared(a) * normSquared(b)) {
+    const squared = normSquared(cross);
+    const limit = 1e-24 * normSquared(a) * normSquared(b);
+    // In f128 a cross component can lose ~12 decimal places at the
+    // cutoff. Use the original decimals to decide close calls on either
+    // side. The filter only selects the arithmetic, never the tolerance.
+    const usable = if (axis.text != null and ref.text != null and limit > 0 and
+        squared >= limit / 2 and squared <= limit * 2)
+        cutoff.above(axis.text.?, ref.text.?) orelse return null
+    else
+        squared > limit;
+    if (!usable) {
         if (!omitted) return null;
         cross = .{ -a[2], 0, a[0] };
     }

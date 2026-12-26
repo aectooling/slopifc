@@ -194,13 +194,17 @@ def test_nearly_parallel_parent_preserves_projected_direction(local, axis, ref, 
         independent(source, source.replace("(10.", "(20."), changed=1, **mm)
 
 
-@pytest.mark.parametrize(("station", "offset"), [("1000.", "0.035"), ("284832.65", "10.")])
-def test_rescaled_parent_cannot_cancel_lateral_move(station, offset):
+@pytest.mark.parametrize(("station", "offset", "x", "scaled_x"), [
+    ("1000.", "0.035", "1.E-12", "41.E-12"),
+    ("284832.65", "10.", "1.E-12", "41.E-12"),
+    ("284832.65", "0.0010002", "0.000035", "0.001435"),
+])
+def test_rescaled_parent_cannot_cancel_lateral_move(station, offset, x, scaled_x):
     # Both references project onto X. A small error in the parent's rotation
     # can mimic or cancel a lateral offset far down the child's directrix.
     source = extra(f"""#10=IFCDIRECTION((0.,1.,3.));
-#11=IFCDIRECTION((1.E-12,0.1,0.3));
-#12=IFCDIRECTION((41.E-12,4.1,12.3));
+#11=IFCDIRECTION(({x},0.1,0.3));
+#12=IFCDIRECTION(({scaled_x},4.1,12.3));
 #13=IFCAXIS2PLACEMENTLINEAR(#6,#10,#12);
 #14=IFCLINEARPLACEMENT($,#13,$);
 #15=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({station}),$,$,$,#4);
@@ -213,14 +217,14 @@ def test_rescaled_parent_cannot_cancel_lateral_move(station, offset):
 #23=IFCLINEARPLACEMENT(#14,#18,$);""",
                    LAMP.replace("100.,0.,0.", "300000.,0.,0.").replace("(#6,$,$)", "(#6,#10,#11)")
                    .replace("$,#8,$", "$,#20,$"))
-    mm = {"geometry_tolerance_metres": 0.001}
     with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as base:
         # Retarget only the product so the automatic comparison uses the census.
         for placement, changed in [(21, 0), (22, 1), (23, 1)]:
-            independent(source, source.replace("$,#20,$", f"$,#{placement},$"), changed=changed, **mm)
+            options = {"geometry_tolerance_metres": 0.001} if changed else {}
+            independent(source, source.replace("$,#20,$", f"$,#{placement},$"), changed=changed, **options)
             model.commit([(9, 5, Ref(placement))])
             with model.acquire_view() as edited:
-                revisions(base, edited, changed=changed, indexed=True, **mm)
+                revisions(base, edited, changed=changed, indexed=True, **options)
 
 
 @pytest.mark.parametrize("exponent", [-308, 308])
@@ -241,6 +245,35 @@ def test_nearly_parallel_cutoff_uses_the_decimal_ratios():
     row, = independent(source, source, unresolved=1)
     assert row["kind"] == "unsupported"
     independent(valid, valid)
+
+
+@pytest.mark.parametrize(("axis", "ref", "valid"), [
+    # With t = 1e-12 the first pair has sin² = t²/(1+t²), just below t².
+    ("1.,1.,0.", "1.000000000001,0.999999999999,0.", False),
+    ("1.,1.,0.", "3.000000000003,2.999999999997,0.", False),
+    ("3.,3.,0.", "3.000000000003,2.999999999997,0.", False),
+    # The next pair has sin² = 4t²/(4-16t²+25t⁴), just above t².
+    ("1.000000000002,1.000000000001,0.", "0.999999999998,0.999999999999,0.", True),
+    ("3.000000000006,3.000000000003,0.", "2.999999999994,2.999999999997,0.", True),
+    ("1.,1.,0.", "3.0000000000029,2.9999999999971,0.", False),
+    ("1.,1.,0.", "3.0000000000031,2.9999999999969,0.", True),
+])
+def test_rescaling_across_direction_cutoff(axis, ref, valid):
+    source = extra(f"""#10=IFCDIRECTION(({axis}));
+#11=IFCDIRECTION(({ref}));
+#12=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(20.),$,$,$,#4);
+#13=IFCAXIS2PLACEMENTLINEAR(#12,#10,#11);
+#14=IFCLINEARPLACEMENT($,#13,$);""", LAMP.replace("(#6,$,$)", "(#6,#10,#11)"))
+    moved = source.replace("$,#8,$", "$,#14,$")
+    with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as base:
+        model.commit([(9, 5, Ref(14))])
+        with model.acquire_view() as edited:
+            for target, view, changed in [(source, base, 0), (moved, edited, int(valid))]:
+                rows = independent(source, target, changed=changed, unresolved=int(not valid))
+                pinned = revisions(base, view, changed=changed, unresolved=int(not valid), indexed=True)
+                if not valid:
+                    for entries in (rows, pinned):
+                        assert [row["kind"] for row in entries] == ["unsupported"]
 
 
 def test_local_chain_overflow_in_census_and_full_comparison():
