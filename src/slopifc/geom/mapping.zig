@@ -3782,6 +3782,19 @@ const RepresentationWalker = struct {
     }
 };
 
+/// Match an explicit request first (including analytical FootPrint). On the
+/// fallback pass, keep Body-FallBack and unnamed or misnamed bodies, but never
+/// use the other IFC IfcShapeRepresentation Table A identifiers as bodies.
+/// Only the product's root representation determines the role of mapped items.
+fn selectsRepresentation(rep: EntityInstance, identifier: ?[]const u8) bool {
+    const name = rep.stringAt(1) orelse return identifier == null;
+    if (identifier) |wanted| return std.ascii.eqlIgnoreCase(name, wanted);
+    for ([_][]const u8{ "CoG", "Box", "Annotation", "Axis", "FootPrint", "Profile", "Surface", "Reference", "Clearance", "Lighting" }) |non_body| {
+        if (std.ascii.eqlIgnoreCase(name, non_body)) return false;
+    }
+    return true;
+}
+
 fn findFirstRepresentationItem(
     file: *const IfcFile,
     reps: []const entity_mod.Argument,
@@ -3793,10 +3806,7 @@ fn findFirstRepresentationItem(
             .ref_ => |id| file.byId(id) orelse continue,
             else => continue,
         };
-        if (identifier) |wanted| {
-            const got = rep.stringAt(1) orelse continue;
-            if (!std.ascii.eqlIgnoreCase(got, wanted)) continue;
-        }
+        if (!selectsRepresentation(rep, identifier)) continue;
 
         var walker = RepresentationWalker.init(file, rep);
         while (walker.next()) |walked| {
@@ -3828,7 +3838,7 @@ fn resolveProductSolidMatching(file: *const IfcFile, product: EntityInstance, id
     return .{ .solid = walked.item, .transform = walked.transform };
 }
 
-/// Product -> first mappable extrude. Prefer Body rep over Axis/symbol reps.
+/// Product -> first mappable extrusion, preferring Body.
 pub fn resolveProductSolid(file: *const IfcFile, product: EntityInstance) ?ResolvedSolid {
     return resolveProductSolidMatching(file, product, "Body", true);
 }
@@ -4054,10 +4064,7 @@ fn collectRepresentationItems(
             .ref_ => |id| file.byId(id) orelse continue,
             else => continue,
         };
-        if (identifier) |wanted| {
-            const got = rep.stringAt(1) orelse continue;
-            if (!std.ascii.eqlIgnoreCase(got, wanted)) continue;
-        }
+        if (!selectsRepresentation(rep, identifier)) continue;
         var walker = RepresentationWalker.init(file, rep);
         walker.colors = colors;
         while (walker.next()) |walked| {
@@ -4071,11 +4078,23 @@ pub fn resolveProductBodyItems(file: *const IfcFile, alloc: std.mem.Allocator, p
 }
 
 pub fn resolveStyledBodyItems(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, colors: ?*const ColorIndex) !?[]BodyItem {
+    return resolveStyledProductItems(file, alloc, product, false, colors);
+}
+
+fn preferredRepresentation(file: *const IfcFile, reps: []const entity_mod.Argument, analytical: bool) []const u8 {
+    if (analytical) for (reps) |arg| {
+        const rep = file.byId(arg.value.asRef() orelse continue) orelse continue;
+        if (selectsRepresentation(rep, "FootPrint")) return "FootPrint";
+    };
+    return "Body";
+}
+
+pub fn resolveStyledProductItems(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, analytical: bool, colors: ?*const ColorIndex) !?[]BodyItem {
     var out: std.ArrayListUnmanaged(BodyItem) = .empty;
     defer out.deinit(alloc);
     const pds = file.refAt(product, 6) orelse return null;
     const reps = pds.listAt(2) orelse return null;
-    try collectRepresentationItems(file, reps, "Body", alloc, &out, colors);
+    try collectRepresentationItems(file, reps, preferredRepresentation(file, reps, analytical), alloc, &out, colors);
     if (out.items.len == 0) try collectRepresentationItems(file, reps, null, alloc, &out, colors);
 
     if (out.items.len == 0) return null;
@@ -4083,7 +4102,7 @@ pub fn resolveStyledBodyItems(file: *const IfcFile, alloc: std.mem.Allocator, pr
 }
 
 /// Observe every selected representation leaf before the supported-type filter.
-/// Fall back only after recording the Body's coverage, without visiting it twice.
+/// Record the preferred representation's coverage before trying alternatives.
 pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, observer: *diagnostics.Product, analytical: bool, colors: ?*const ColorIndex) !?[]BodyItem {
     var out: std.ArrayListUnmanaged(BodyItem) = .empty;
     defer out.deinit(alloc);
@@ -4116,15 +4135,7 @@ pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocato
         observer.item(0, .failed, issues);
         return null;
     }
-    const preferred = preferred: {
-        if (analytical) for (reps) |arg| {
-            const id = arg.value.asRef() orelse continue;
-            const rep = file.byId(id) orelse continue;
-            const name = rep.stringAt(1) orelse continue;
-            if (std.ascii.eqlIgnoreCase(name, "FootPrint")) break :preferred "FootPrint";
-        };
-        break :preferred "Body";
-    };
+    const preferred = preferredRepresentation(file, reps, analytical);
     for (0..2) |pass| {
         for (reps) |arg| {
             const rep_id = switch (arg.value) {
@@ -4139,7 +4150,7 @@ pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocato
                 }
                 continue;
             };
-            const matches = if (rep.stringAt(1)) |name| std.ascii.eqlIgnoreCase(name, preferred) else false;
+            const matches = selectsRepresentation(rep, preferred);
             if ((pass == 0) != matches) continue;
             var walker = RepresentationWalker.init(file, rep);
             walker.observer = observer;
@@ -4149,6 +4160,7 @@ pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocato
                 continue;
             }
             if (rep.listAt(3) == null or rep.listAt(3).?.len == 0) walker.rejected(rep.id, .invalid_representation);
+            if (pass == 1 and !selectsRepresentation(rep, null)) continue;
             while (walker.next()) |walked| {
                 if (isGeometryItem(walked.item)) {
                     try out.append(alloc, walked);
@@ -8094,6 +8106,72 @@ test "Cartesian mapped transforms follow IFC bases and per-axis scales" {
         const sparse_transform = cartesianTransform(&sparse, sparse.byId(case.id).?, &sparse_issues);
         try std.testing.expectEqual(@as(u32, 0), sparse_issues.bits);
         try std.testing.expectEqualSlices(f64, &reported.m, &sparse_transform.m);
+    }
+}
+
+test "physical selection skips non-body roots but explicit FootPrint and alternate bodies still resolve (#134)" {
+    const a = std.testing.allocator;
+    const src = step_fixture.document("IFC4", &.{
+        "#1=IFCDIRECTION((0.,0.,1.));",
+        "#2=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,3.);",
+        "#3=IFCEXTRUDEDAREASOLID(#2,$,#1,4.);",
+        "#4=IFCEXTRUDEDAREASOLID(#2,$,#1,5.);",
+        "#5=IFCEXTRUDEDAREASOLID(#2,$,#1,6.);",
+        "#10=IFCSHAPEREPRESENTATION($,'aXiS','SweptSolid',(#3));",
+        "#11=IFCSHAPEREPRESENTATION($,'CoG','SweptSolid',(#3));",
+        "#12=IFCSHAPEREPRESENTATION($,'Box','SweptSolid',(#3));",
+        "#13=IFCSHAPEREPRESENTATION($,'Annotation','SweptSolid',(#3));",
+        "#14=IFCSHAPEREPRESENTATION($,'FOOTPRINT','SweptSolid',(#4));",
+        "#15=IFCSHAPEREPRESENTATION($,'Profile','SweptSolid',(#3));",
+        "#16=IFCSHAPEREPRESENTATION($,'Surface','SweptSolid',(#3));",
+        "#17=IFCSHAPEREPRESENTATION($,'Reference','SweptSolid',(#3));",
+        "#18=IFCSHAPEREPRESENTATION($,'clearance','SweptSolid',(#3));",
+        "#19=IFCSHAPEREPRESENTATION($,'Lighting','SweptSolid',(#3));",
+        "#20=IFCSHAPEREPRESENTATION($,'Body-FallBack','SweptSolid',(#5));",
+        "#21=IFCSHAPEREPRESENTATION($,'Bdy','SweptSolid',(#5));",
+        "#22=IFCSHAPEREPRESENTATION($,$,'SweptSolid',(#5));",
+        "#23=IFCSHAPEREPRESENTATION($,'bOdY','SweptSolid',(#5));",
+        "#30=IFCPRODUCTDEFINITIONSHAPE($,$,(#10,#11,#12,#13,#14,#15,#16,#17,#18,#19));",
+        "#31=IFCPRODUCTDEFINITIONSHAPE($,$,(#10,#20,#18));",
+        "#32=IFCPRODUCTDEFINITIONSHAPE($,$,(#18,#21,#14));",
+        "#33=IFCPRODUCTDEFINITIONSHAPE($,$,(#22,#18));",
+        "#34=IFCPRODUCTDEFINITIONSHAPE($,$,(#14,#21,#23,#18));",
+        "#40=IFCSPACE('s',$,$,$,$,$,#30,$,$,$,$);",
+        "#41=IFCWALL('a',$,$,$,$,$,#31,$,$);",
+        "#42=IFCWALL('b',$,$,$,$,$,#32,$,$);",
+        "#43=IFCWALL('c',$,$,$,$,$,#33,$,$);",
+        "#44=IFCSPACE('d',$,$,$,$,$,#34,$,$,$,$);",
+    });
+    var file = try parser.parseBytes(a, src, "identifier.ifc");
+    defer file.deinit();
+    for (40..45) |id| {
+        const product = file.byId(id).?;
+        const solid = resolveProductSolid(&file, product);
+        const items = try resolveProductBodyItems(&file, a, product);
+        defer if (items) |owned| a.free(owned);
+        var report: diagnostics.Report = .{ .capture_details = false };
+        var observer = diagnostics.Product{ .report = &report, .id = id };
+        const reported = try resolveProductItemsReported(&file, a, product, &observer, false, null);
+        defer if (reported) |owned| a.free(owned);
+        try std.testing.expectEqual(0, observer.counts.attempted_items);
+        try std.testing.expectEqual(id >= 41 and id <= 43, observer.issues.has(.representation_fallback));
+        if (id == 40) {
+            try std.testing.expect(solid == null and items == null and reported == null);
+        } else {
+            try std.testing.expectEqual(5, solid.?.solid.id);
+            for ([_][]const BodyItem{ items.?, reported.? }) |resolved| {
+                try std.testing.expectEqual(1, resolved.len);
+                try std.testing.expectEqual(5, resolved[0].item.id);
+            }
+        }
+        if (product.isType("IFCSPACE")) {
+            try std.testing.expect(hasAnalyticalFootprint(&file, product));
+            const analytical = (try resolveProductItemsReported(&file, a, product, &observer, true, null)).?;
+            defer a.free(analytical);
+            try std.testing.expectEqual(1, analytical.len);
+            try std.testing.expectEqual(4, analytical[0].item.id);
+            try std.testing.expectEqual(0, observer.issues.bits);
+        }
     }
 }
 
