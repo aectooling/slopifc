@@ -523,6 +523,15 @@ pub fn updateGrid(g: *const Graph, i: GridUpdate) !GridIds {
     return .{ .grid_id = i.grid_id, .u_axis_ids = u_ids, .v_axis_ids = v_ids };
 }
 
+pub const max_columns = 64;
+pub const max_rows = 32;
+pub const column_limit = std.fmt.comptimePrint("columns: expected an integer from 1 to {d}", .{max_columns});
+pub const row_limit = std.fmt.comptimePrint("rows: expected an integer from 1 to {d}", .{max_rows});
+
+fn dimensionError(g: *const Graph, message: []const u8) error{InvalidDimensions} {
+    return deps.construct.fail(g.o.?, error.InvalidDimensions, (deps.construct.Failure{}).withMessage(message));
+}
+
 pub const CurtainWallInput = struct { storey_id: u64, start: XY, end: XY, base_z: f64, height: f64, columns: u32, rows: u32, mullion_width: f64, mullion_depth: f64, transom_height: f64, panel_thickness: f64, name: []const u8, frame_rgba: ?c.Color = null, glass_rgba: ?c.Color = null, owner_history: ?u64 = null, random_bytes: []const u8 };
 pub const CurtainWallUpdate = struct { curtain_wall_id: u64, start: ?XY = null, end: ?XY = null, base_z: ?f64 = null, height: ?f64 = null, columns: ?u32 = null, rows: ?u32 = null, mullion_width: ?f64 = null, mullion_depth: ?f64 = null, transom_height: ?f64 = null, panel_thickness: ?f64 = null, name: ?[]const u8 = null, random_bytes: ?[]const u8 = null };
 const CurtainWallIds = struct { curtain_wall_id: u64, member_ids: []const u64, plate_ids: []const u64 };
@@ -549,7 +558,7 @@ const Bay = struct {
         return .{ .{ b.mw, b.md, b.height }, .{ w, b.md, b.th }, .{ w, b.pt, h } };
     }
     fn validate(b: Bay, require_panel_thickness: bool) !void {
-        if (b.columns == 0 or b.columns > 64 or b.rows == 0 or b.rows > 32) return error.InvalidDimensions;
+        if (b.columns == 0 or b.columns > max_columns or b.rows == 0 or b.rows > max_rows) return error.InvalidDimensions;
         const s = b.sizes();
         try c.positive(&s[0]);
         try c.positive(&s[1]);
@@ -873,10 +882,19 @@ fn writeCurtain(g: *const Graph, i: CurtainWallInput, old: ?Assembly, explicit_p
     @branchHint(.cold);
     errdefer g.o.?.abort();
     if (!g.isA(i.storey_id, "IFCBUILDINGSTOREY")) return error.InvalidContainer;
-    if (i.columns == 0 or i.columns > 64 or i.rows == 0 or i.rows > 32) return error.InvalidDimensions;
+    if (i.columns == 0 or i.columns > max_columns) return dimensionError(g, column_limit);
+    if (i.rows == 0 or i.rows > max_rows) return dimensionError(g, row_limit);
     const context = try ctx.resolveWithOwner(g, i.storey_id, i.owner_history);
-    const frame = try c.layout(i.start, i.end, i.base_z, i.mullion_width, i.height);
-    try c.positive(&.{ i.mullion_depth, i.transom_height });
+    const frame = c.layout(i.start, i.end, i.base_z, i.mullion_width, i.height) catch |err| {
+        if (err != error.InvalidDimensions) return err;
+        if (i.mullion_width <= 0) return dimensionError(g, "mullion_width: expected a positive number");
+        if (i.height <= 0) return dimensionError(g, "height: expected a positive number");
+        return dimensionError(g, "end: expected a point distinct from start");
+    };
+    c.positive(&.{ i.mullion_depth, i.transom_height }) catch |err| {
+        if (err != error.InvalidDimensions) return err;
+        return dimensionError(g, if (i.mullion_depth <= 0) "mullion_depth: expected a positive number" else "transom_height: expected a positive number");
+    };
     const old_cols: usize = if (old) |a| a.info.columns else 0;
     const old_rows: usize = if (old) |a| a.info.rows else 0;
     const new_cols: usize = i.columns;
@@ -906,7 +924,13 @@ fn writeCurtain(g: *const Graph, i: CurtainWallInput, old: ?Assembly, explicit_p
         active_counts[2] = kept_plates + new_counts[2];
         canonical_plate_active = kept_canonical + new_counts[2];
     }
-    try b.validate(explicit_panel_thickness or canonical_plate_active > 0);
+    b.validate(explicit_panel_thickness or canonical_plate_active > 0) catch |err| {
+        if (err != error.InvalidDimensions) return err;
+        const size = b.sizes();
+        if (size[1][0] <= 0) return dimensionError(g, "mullion_width: (columns + 1) * mullion_width must be less than the wall length for positive bay widths");
+        if (size[2][2] <= 0) return dimensionError(g, "transom_height: (rows + 1) * transom_height must be less than height for positive bay heights");
+        return dimensionError(g, "panel_thickness: expected a positive number");
+    };
     const needed: usize = (if (old == null) @as(usize, 3) else 0) + new_counts[0] + new_counts[1] + new_counts[2];
     try checkGuids(g.o.?, g.base, i.random_bytes, needed, needed);
     const changes_start = g.o.?.pending.?.changes.items.len;
@@ -1103,7 +1127,10 @@ pub fn updateCurtainWall(g: *const Graph, i: CurtainWallUpdate) !CurtainWallIds 
     errdefer g.o.?.abort();
     const a = try assembly(g, i.curtain_wall_id);
     const p = a.info;
-    if (i.panel_thickness) |pt| try c.positive(&.{pt});
+    if (i.panel_thickness) |pt| c.positive(&.{pt}) catch |err| {
+        if (err == error.InvalidDimensions) return dimensionError(g, "panel_thickness: expected a positive number");
+        return err;
+    };
     if (i.name) |n| {
         try validateName(g.base.schema, n);
         try g.set(p.curtain_wall_id, 2, str(n));
