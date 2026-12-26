@@ -2769,14 +2769,18 @@ export function createWasmRawApi(
       const version = exports.slopifc_wasm_edit_refresh_version
       return typeof version === 'function' && version() === SLOPIFC_REFRESH_ABI_VERSION
     },
-    refreshPrecision(vertices: Float32Array, indices: Uint32Array, stride: number, first: number, out: Float32Array, offset: number) {
+    refreshPrecision(vertices: Float32Array, indices: Uint32Array, stride: number, first: number, out: Float32Array, offset: number, sealed: boolean) {
       const measure = exports.slopifc_wasm_edit_refresh_precision
       if (!measure || !this.refreshSupported()) return
-      // A sealed snapshot is already in WASM and must not be detached by
-      // allocation. An owned edited table lends one bounded mesh at a time.
+      // Borrow a snapshot in place. An owned edited batch can also be
+      // prepared while sealed, when only the existing scratch is writable.
       const borrowed = vertices.buffer === memory.buffer
+      const bytes = vertices.byteLength + indices.byteLength
+      const allocate = !borrowed && bytes > scratchLen - 16
+      if (allocate && sealed) return
       try {
-        withIDs(borrowed ? 0 : Math.ceil((vertices.length + indices.length) / 2), ptr => {
+        withIDs(allocate ? Math.ceil(bytes / 8) : 0, transfer => {
+          const ptr = transfer || scratchPtr + 16
           const indexPtr = borrowed ? indices.byteOffset : ptr + vertices.byteLength
           if (!borrowed) {
             new Float32Array(memory.buffer, ptr, vertices.length).set(vertices)

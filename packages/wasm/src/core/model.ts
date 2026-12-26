@@ -598,7 +598,7 @@ export function createIfcModel(
       const activeRaw = requireRaw()
       applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
       const result = prepareEditedGeometry(activeRaw, requireMemory(), handle, request.flags, request.ids, request.cap, request.expected, request.options.modelOrigin)
-      if (result.scope === 'full') rememberEditedLayout(captureRefreshInstances(activeRaw, result.renderData, result.revision, request.flags, request.curveQuality))
+      if (result.scope === 'full') rememberEditedLayout(captureRefreshInstances(activeRaw, result.renderData, result.revision, request.flags, request.curveQuality, state === 'sealed'))
       else noteAlternateLayout(model, result.revision)
       return result
     },
@@ -702,7 +702,7 @@ export function createIfcModel(
       })
       if (result.kind === 'full') {
         const saved = sceneQualities.get(scene.id)
-        if (saved) rememberEditedLayout(captureRefreshInstances(activeRaw, result.geometry.renderData, result.contentRevision, scene.flags, saved.quality))
+        if (saved) rememberEditedLayout(captureRefreshInstances(activeRaw, result.geometry.renderData, result.contentRevision, scene.flags, saved.quality, state === 'sealed'))
       }
       return result
     },
@@ -1079,8 +1079,8 @@ export function createIfcModel(
   }))
   editingControls.set(model, {
     rebindSessionPrepared() {
-      // Only the session owns these borrowed tables. Its public snapshot was
-      // copied before a clash run was allowed to allocate working memory.
+      // Reborrow the sealed descriptors after a clash run or intervening
+      // live preparation has grown memory and detached the old views.
       if (!sealedMemory || !preparedControl || sealedMemory.buffer === requireMemory().buffer) return
       const old = preparedControl.prepared
       const raw = requireRaw()
@@ -1183,13 +1183,10 @@ export function createIfcModel(
       if (!['owned', 'retain-projection', 'none'].includes(policy)) throw new IfcInvalidArgumentError('unknown anchor policy')
       // All fallible host allocations precede release of the sealed owners.
       const nextAnchors = policy === 'owned' ? ownProductAnchors(model) : undefined
+      modelEditingControl(model).rebindSessionPrepared()
       const displayed = preparedControl?.prepared.renderData
       if (displayed && snapshotRenderFlags !== undefined) {
-        // An intervening live preparation can grow memory while the original
-        // descriptor still names the sealed table. Reborrow its columns.
-        const data = sealedMemory?.buffer === requireMemory().buffer ? displayed
-          : createRenderData(new SealedMemory(requireMemory().buffer), requireRaw().renderDescriptor(handle))
-        snapshotLayout = captureRefreshInstances(requireRaw(), data, BigInt(nativeRevision), snapshotRenderFlags, configuredQuality ?? null)
+        snapshotLayout = captureRefreshInstances(requireRaw(), displayed, BigInt(nativeRevision), snapshotRenderFlags, configuredQuality ?? null, true)
         if (editedLayout?.revision === snapshotLayout.revision) noteAlternateLayout(model, snapshotLayout.revision)
       }
       // Without a prepared index, editing builds one on the first rich query.

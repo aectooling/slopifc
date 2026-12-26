@@ -243,6 +243,30 @@ ${maps.join('\n')}
 #100=IFCCOLUMN('0YvctVUKr0kugbFTf53O9M',$,'Column',$,$,#20,#16,$,$);`)
 }
 
+it('can prepare an owned mesh larger than scratch while sealed and register again after entering editing', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.open(column(0.10383626555797539))
+  try {
+    await model.prepare({ render: {}, semanticIndex: true })
+    const options = { modelOrigin: [0, 0, 0] }
+    const sealed = model.prepareEditedGeometry(options).renderData
+    expect(sealed.vertexChunks[0]!.byteLength).toBeGreaterThan(1024)
+    await model.enterEditing()
+    const before = model.openGeometryRefreshScene({ modelOrigin: sealed.modelOrigin })
+    const current = model.prepareEditedGeometry(options).renderData
+    const after = model.openGeometryRefreshScene({ modelOrigin: current.modelOrigin })
+    model.edit.commit([xyz(21n, 1, 2, 3)])
+    const ordinary = model.refreshGeometry(before)
+    if (ordinary.kind !== 'patch') throw new Error(ordinary.kind)
+    const moved = moves(model.refreshGeometry(after))
+    expect(moved.matrices).toEqual(ordinary.renderData!.instances.matrices)
+    model.discardGeometryRefresh(moved)
+    model.discardGeometryRefresh(ordinary)
+    model.closeGeometryRefreshScene(before)
+    model.closeGeometryRefreshScene(after)
+  } finally { model.close() }
+})
+
 it('resamples a rotating column at the default chord boundary but can translate it', async () => {
   const runtime = await createSlopIfc({ wasmBinary })
   const model = await runtime.open(column(0.10383626555797539))

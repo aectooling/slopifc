@@ -164,7 +164,8 @@ for (const mode of ['direct', 'local', 'worker']) {
   // previously detected layout can mask a missing registration guard.
   const paths = ['iterGeometry', 'iterEditedGeometry', 'selected', 'selectedSnapshot']
   if (mode !== 'direct') paths.push('original', 'pinned')
-  for (const path of paths) for (const order of ['initial', 'undo-first', 'undo-last']) {
+  for (const path of paths) for (const order of ['initial', 'undo-first', 'undo-last', 'undo-sealed']) {
+    if (order === 'undo-sealed' && path !== 'selectedSnapshot') continue
     if (order !== 'initial' && !['iterGeometry', 'selectedSnapshot', 'original', 'pinned'].includes(path)) continue
     const model = mode === 'direct' ? await runtime.open(walls) : await runtime.openSession(walls, { worker: mode === 'worker' })
     try {
@@ -176,7 +177,7 @@ for (const mode of ['direct', 'local', 'worker']) {
       }
       const batches = path.startsWith('iter')
       const options = { coordinateToOrigin: !afterUndo && !batches && path !== 'selectedSnapshot' }
-      const full = order === 'undo-last' ? undefined : await model.prepareEditedGeometry(options)
+      let full = order === 'initial' || order === 'undo-first' ? await model.prepareEditedGeometry(options) : undefined
       const shown = []
       let origin
       const append = data => {
@@ -191,6 +192,9 @@ for (const mode of ['direct', 'local', 'worker']) {
         // Keep the last wall from the one-shot and replace the other four.
         append(prepared.renderData)
         if (mode === 'direct') origin = origin.slice() // enterEditing detaches this borrowed table
+        // A full preparation while sealed can detach the borrowed index,
+        // and cannot allocate an ID transfer buffer for its precision check.
+        if (order === 'undo-sealed') full = await model.prepareEditedGeometry(options)
         await model.enterEditing()
       } else {
         try {

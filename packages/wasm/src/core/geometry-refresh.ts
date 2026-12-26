@@ -32,12 +32,12 @@ let nextLayoutID = 1
 
 /** Keep the full preparation's instance columns and precision summaries. The render data itself
  * may be detached by enterEditing or transferred out of the worker. */
-export function captureRefreshInstances(raw: WasmRawApi, data: IfcRenderData, revision: bigint, flags: number, quality: Required<CurveQualityOptions> | null) {
+export function captureRefreshInstances(raw: WasmRawApi, data: IfcRenderData, revision: bigint, flags: number, quality: Required<CurveQualityOptions> | null, sealed: boolean) {
   const { entityIndices, matrices } = data.instances
   const { expressIDs } = data.entities
   const products = new BigUint64Array(entityIndices.length)
   for (let i = 0; i < products.length; i++) products[i] = expressIDs[entityIndices[i]!]!
-  const layout = { id: nextLayoutID++, revision, flags, quality, origin: data.modelOrigin.slice(), products, matrices: matrices.slice(), precision: captureRefreshPrecision(raw, data) }
+  const layout = { id: nextLayoutID++, revision, flags, quality, origin: data.modelOrigin.slice(), products, matrices: matrices.slice(), precision: captureRefreshPrecision(raw, data, sealed) }
   refreshLayoutIDs.set(data.modelOrigin, layout.id)
   return layout
 }

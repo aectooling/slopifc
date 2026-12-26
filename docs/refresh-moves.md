@@ -139,9 +139,12 @@ one position and bounds gaps between vertices and faces and between
 disjoint edges by projecting their endpoints onto separating axes.
 
 WASM reads a sealed snapshot in place. For owned edited data the SDK
-temporarily copies one mesh at a time into WASM. The check accepts up to
-4,096 vertices and 6,144 indices per mesh and examines at most 200,000
-candidate pairs. A larger or inconclusive mesh gets a zero radius.
+temporarily copies one mesh at a time into WASM. If the model is still
+sealed, only meshes that fit in the existing scratch block can be checked.
+Prepare the edited table after entering editing to avoid that restriction.
+The check accepts up to 4,096 vertices and 6,144 indices per mesh.
+It examines at most 200,000 candidate pairs. A larger or inconclusive
+mesh gets a zero radius.
 No vertex or index buffers are retained or transferred for a move.
 
 On each move, the core bounds float32 rounding using the original and
