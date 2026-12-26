@@ -2163,6 +2163,23 @@ const Work = struct {
         offset_magnitude: f64 = 0,
         /// 7 SI dimensional exponents (L, M, T, I, Θ, N, J) plus (rad, sr).
         dims: [9]i32 = @splat(0),
+
+        fn offsetTolerance(self: ResolvedScale) f64 {
+            // Cancellation occurs in SI, even for a tiny local unit such
+            // as millikelvin. Bound the allowance for large offset terms.
+            return @min(1e-12, 8 * std.math.floatEps(f64) * self.offset_magnitude);
+        }
+
+        fn sameOrigin(left: ResolvedScale, right: ResolvedScale) bool {
+            const a = left.offsetTolerance();
+            const b = right.offsetTolerance();
+            // A small, directly specified shift must not inherit the other
+            // unit's cancellation error when comparing it with zero.
+            const left_zero = @abs(left.offset) <= a;
+            const right_zero = @abs(right.offset) <= b;
+            if (left_zero or right_zero) return left_zero and right_zero;
+            return @abs(left.offset - right.offset) <= @max(a, b);
+        }
     };
 
     fn dupeRole(self: *Work, role: []const u8) ![]const u8 {
@@ -2324,11 +2341,7 @@ const Work = struct {
         if (left.state == .resolved and right.state == .resolved) {
             if (!std.mem.eql(i32, &left.dims, &right.dims)) return false;
             const tol = 1e-12 * @max(@abs(left.scale), @abs(right.scale));
-            // Equivalent chains (e.g. Fahrenheit via Celsius or Kelvin) can
-            // differ by a few ulps. Cap the allowance in local units too, so
-            // cancellation of large terms cannot mask a real displacement.
-            const roundoff = 8 * std.math.floatEps(f64) * @max(left.offset_magnitude, right.offset_magnitude);
-            return @abs(left.scale - right.scale) <= tol and @abs(left.offset - right.offset) <= @min(tol, roundoff);
+            return @abs(left.scale - right.scale) <= tol and left.sameOrigin(right);
         }
         return false;
     }

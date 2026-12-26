@@ -463,7 +463,17 @@ test "merge compares offset units in SI without changing implicit temperatures" 
     try Temp.check(Temp.celsius, "30", via_f ++ "#35=IFCCONVERSIONBASEDUNITWITHOFFSET(#31,.THERMODYNAMICTEMPERATUREUNIT.,'C',#34,-17.77777777777778);\n", "35", true);
     try Temp.check(Temp.kelvin, "30", via_f ++ "#35=IFCCONVERSIONBASEDUNITWITHOFFSET(#31,.THERMODYNAMICTEMPERATUREUNIT.,'K',#34,255.3722222222222);\n", "35", true);
 
+    // Cancellation error is measured in kelvin, independent of the local scale.
+    const millikelvin = "#30=IFCSIUNIT(*,.THERMODYNAMICTEMPERATUREUNIT.,.MILLI.,.KELVIN.);\n";
+    const milli_from_c = Temp.converted(Temp.celsius, "0.001", "273150.");
+    try Temp.check(Temp.converted(Temp.kelvin, "1.", "-0.15"), "33", Temp.converted(Temp.celsius, "1.", "273."), "33", true);
+    try Temp.check(millikelvin, "30", milli_from_c, "33", true);
+    try Temp.check(millikelvin, "30", Temp.converted(Temp.celsius, "0.001", "273150.00000001"), "33", false);
+    try Temp.check(Temp.kelvin, "30", Temp.converted(Temp.kelvin, "1.", "1.E-20"), "33", false);
+    try Temp.check(milli_from_c, "33", Temp.converted(Temp.kelvin, "0.001", "1.E-20"), "33", false);
+
     // Overflow, underflow and a swallowed shift cannot prove equivalence.
+    try Temp.check(Temp.converted(Temp.kelvin, "1.", "1.E20"), "33", Temp.converted(Temp.celsius, "1.", "1.E20"), "33", false);
     try Temp.check(Temp.converted(Temp.kelvin, "1.E200", "1.E200"), "33", Temp.converted(Temp.kelvin, "1.E200", "2.E200"), "33", false);
     try Temp.check(Temp.converted(Temp.kelvin, "1.E-200", "0."), "33", Temp.converted(Temp.kelvin, "1.E-200", "1.E-200"), "33", false);
     try Temp.check(Temp.celsius, "30", Temp.converted(Temp.celsius, "1.", "1.E-20"), "33", false);
