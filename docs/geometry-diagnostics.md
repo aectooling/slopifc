@@ -412,8 +412,9 @@ solids on the same product get separate records in first-use order. Reusing
 one solid through several maps increments its `occurrences`. Several warped
 faces on that solid contribute a single maximum per occurrence. A host
 retains opening defects such as `invalid_direction` with the cutter's ID.
-Only the host's own faces contribute to its deviation, whether or not
-openings are subtracted.
+Only the host's own faces contribute to its deviation. An occurrence fully
+removed by opening subtraction contributes no face diagnostic or occurrence
+count to a surviving copy's record.
 
 The measurement uses the original binary64 coordinates before welding, product
 placement or mapping, so scaling an instance does not change the reported

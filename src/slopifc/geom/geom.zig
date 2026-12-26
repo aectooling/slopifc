@@ -5928,10 +5928,11 @@ fn walkElementGroupedCore(
                 // the measurement belongs to its untransformed source.
                 // Each lift accounts for its own coordinate rounding before
                 // aggregation. The report still gives the unadjusted maximum.
-                if (item_issues.face_deviation.lower_bound > (ordinary_precision orelse 1e-5) * (1 + 1e-10) and
+                const empty = mesh.nt == 0 or mesh.nv == 0;
+                if (!empty and item_issues.face_deviation.lower_bound > (ordinary_precision orelse 1e-5) * (1 + 1e-10) and
                     (bi.item.isType("IFCPOLYGONALFACESET") or mapping_mod.isFacetedBrep(bi.item)))
                     item_issues.addDetail(.invalid_geometry, .non_planar_face, bi.item.id);
-                const outcome: diagnostics.Outcome = if (mesh.nt == 0 or mesh.nv == 0) .empty else if (item_issues.incomplete()) .partial else .complete;
+                const outcome: diagnostics.Outcome = if (empty) .empty else if (item_issues.incomplete()) .partial else .complete;
                 observed.item(bi.item.id, outcome, item_issues);
             } else {
                 if (item_issues.bits == 0) item_issues.addDetail(.invalid_geometry, .source_walk, bi.item.id);

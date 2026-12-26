@@ -226,6 +226,46 @@ def test_reversed_opening_does_not_supply_host_deviation(brep, lift):
                     if r["detail"] == "non_planar_face"] == ([("40", pytest.approx(lift))] if lift else [])
 
 
+@pytest.mark.parametrize("brep", [False, True])
+def test_fully_subtracted_occurrences_do_not_report_warp(brep):
+    # The opening covers the first mapped pane, but misses its translated copy.
+    body = pane(brep, 0.001) + """
+    #61=IFCCARTESIANPOINTLIST3D(((-1.,-1.,-1.),(2.,-1.,-1.),(2.,2.,-1.),(-1.,2.,-1.),
+                                (-1.,-1.,1.),(2.,-1.,1.),(2.,2.,1.),(-1.,2.,1.)));
+    #62=IFCINDEXEDPOLYGONALFACE((4,3,2,1));
+    #63=IFCINDEXEDPOLYGONALFACE((5,6,7,8));
+    #64=IFCINDEXEDPOLYGONALFACE((1,2,6,5));
+    #65=IFCINDEXEDPOLYGONALFACE((2,3,7,6));
+    #66=IFCINDEXEDPOLYGONALFACE((3,4,8,7));
+    #67=IFCINDEXEDPOLYGONALFACE((4,1,5,8));
+    #60=IFCPOLYGONALFACESET(#61,.T.,(#62,#63,#64,#65,#66,#67),$);
+    #70=IFCSHAPEREPRESENTATION(#8,'Body','Mixed',(#40));
+    #71=IFCREPRESENTATIONMAP(#2,#70);
+    #72=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);
+    #73=IFCMAPPEDITEM(#71,#72);
+    #74=IFCCARTESIANPOINT((5.,0.,0.));
+    #75=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#74,1.,$);
+    #76=IFCMAPPEDITEM(#71,#75);
+    #80=IFCSHAPEREPRESENTATION(#8,'Body','Tessellation',(#60));
+    #81=IFCPRODUCTDEFINITIONSHAPE($,$,(#80));
+    #82=IFCOPENINGELEMENT('cut',$,$,$,$,#4,#81,$,.OPENING.);
+    #83=IFCRELVOIDSELEMENT('rel',$,$,$,#10000,#82);"""
+    options = GeometryOptions(diagnostics="best_effort", diagnostic_capacity=8, subtract_openings=True)
+    with slopifc.open_bytes(document(body, "#73,#76")) as model:
+        g = model.prepare_geometry(options)
+        assert len(g.instances) == g.report["counts"]["occurrences"]["empty_items"] == 1
+        record, = g.report["records"]
+        assert record["detail"] == "non_planar_face"
+        assert (record["item_id"], record["sub_id"], record["occurrences"]) == ("76", "40", 1)
+    with slopifc.open_bytes(document(body, "#73")) as model:
+        for mode in ("best_effort", "strict"):
+            g = model.prepare_geometry(GeometryOptions(
+                diagnostics=mode, diagnostic_capacity=8, subtract_openings=True))
+            assert len(g.instances) == 0
+            assert g.report["counts"]["products"]["empty"] == 1
+            assert g.report["records"] == []
+
+
 def test_indexed_colours_follow_the_two_cap_triangles():
     body = pane(False, 0.01) + """
     #41=IFCCOLOURRGBLIST(((1.,0.,0.),(0.,1.,0.),(0.,0.,1.)));
