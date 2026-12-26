@@ -1,13 +1,73 @@
-import type { IfcRenderData } from '@aectooling/slopifc-wasm'
+import { readFileSync } from 'node:fs'
+import { createSlopIfc, type IfcModelSession, type IfcRenderData } from '@aectooling/slopifc-wasm'
 import { Matrix4 } from 'three'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { LoadedIfc } from '../types'
-import { createViewerRenderResources } from './batched-mesh-groups'
+import { createViewerRenderResources, rootTransformFromRenderData } from './batched-mesh-groups'
+import { buildInstances, VIEWER_SNAPSHOT_OPTIONS } from './load-ifc'
 import { streamRenderData } from './patch-render-data'
 import { SectionOutlineController } from './section-outline-controller'
 import { createViewerSceneRefresh } from './viewer-scene-refresh'
 
 afterEach(() => vi.unstubAllGlobals())
+
+it('stages moves without touching the displayed rows, then updates bounds and clash IDs on publication', async () => {
+  const runtime = await createSlopIfc({ wasmBinary: readFileSync(new URL('../../../../packages/wasm/dist/slopifc.wasm', import.meta.url)) })
+  const sample = readFileSync(new URL('../../tests/fixtures/viewer-simple.ifc.txt', import.meta.url))
+  const session = await runtime.openSession(sample, { worker: false })
+  const snapshot = await session.prepareSnapshot(VIEWER_SNAPSHOT_OPTIONS)
+  const base = snapshot.renderData!
+  const initial = base.instances.matrices.slice()
+  const root = rootTransformFromRenderData(base)
+  await session.enterEditing()
+  const kinds: string[] = []
+  let refuse = true
+  const wrapper: IfcModelSession = {
+    ...session,
+    async publishGeometryRefresh(scene, patch) {
+      kinds.push(patch.kind)
+      if (refuse) throw new Error('publish refused')
+      return session.publishGeometryRefresh(scene, patch)
+    },
+  }
+  const model = {
+    session: wrapper, sceneRenderData: base, snapshot, revision: 0, levels: [], grids: [],
+    instances: buildInstances(base, snapshot.typeNames, root).instances,
+    renderResources: createViewerRenderResources(base, root), sectionOutlines: new SectionOutlineController(base, root),
+  } as unknown as LoadedIfc
+  const controller = createViewerSceneRefresh(model, () => true, () => {})!
+  try {
+    await controller.indexReady
+    const change = async (x: number) => {
+      const result = await session.commit([{ expressID: 60n, attribute: 0, value: {
+        kind: 'list', values: [x, -2.9, 0.25].map(value => ({ kind: 'real64', value })),
+      } }])
+      model.revision = Number(result.contentRevision)
+      await controller.refresh(result.contentRevision)
+    }
+    const original = model.renderResources
+    await change(12)
+    expect(model.sceneStatus).toMatchObject({ kind: 'stale', message: 'publish refused' })
+    expect(model.sceneRenderData).toBe(base)
+    expect(model.renderResources).toBe(original)
+    expect(base.instances.matrices).toEqual(initial)
+    expect(model.sceneChanges).toBeUndefined()
+    refuse = false
+    await controller.refresh(BigInt(model.revision!))
+    expect(model.sceneStatus?.kind).toBe('current')
+    expect(model.bounds.maxX).toBeCloseTo(16)
+    expect(model.instances.find(row => row.expressID === 67)?.maxX).toBeCloseTo(16)
+    expect(model.sceneRenderData!.vertexChunks).toBe(base.vertexChunks)
+    expect(model.sceneRenderData!.indexChunks).toBe(base.indexChunks)
+    expect(model.sceneRenderData!.instances.entityIndices).toBe(base.instances.entityIndices)
+    expect([...model.sceneChanges!.products]).toEqual([67])
+    expect(base.instances.matrices).toEqual(initial)
+    await change(1)
+    expect(model.instances.find(row => row.expressID === 67)?.maxX).toBeCloseTo(5)
+    expect(model.bounds.maxX).toBeCloseTo(Math.max(...model.instances.map(row => row.maxX)))
+    expect(kinds).toEqual(['moves', 'moves', 'moves'])
+  } finally { model.disposeScene!(); session.dispose() }
+})
 
 it('defers replaced meshes and outlines across a frame and flushes pending scenes on disposal', async () => {
   const frames: FrameRequestCallback[] = []

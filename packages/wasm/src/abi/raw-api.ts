@@ -97,7 +97,7 @@ export type {
  */
 export const SLOPIFC_LIVE_ABI_VERSION = 3
 /** The refresh exports (`slopifc_wasm_edit_refresh_version`) this package speaks. */
-export const SLOPIFC_REFRESH_ABI_VERSION = 2
+export const SLOPIFC_REFRESH_ABI_VERSION = 3
 
 export const RENDER_DESCRIPTOR_SIZE = 280
 export const METADATA_DESCRIPTOR_SIZE = 48
@@ -2778,7 +2778,7 @@ export function createWasmRawApi(
       if (options.origin !== undefined && (options.origin.length !== 3 || options.origin.some(v => typeof v !== 'number' || !Number.isFinite(v)))) throw new IfcInvalidArgumentError('refresh scene origin must be three finite numbers')
       const base = scratchPtr + 512
       const view = dataView()
-      view.setUint32(base, 1, true)
+      view.setUint32(base, 2, true)
       view.setUint32(base + 4, options.flags >>> 0, true)
       view.setUint32(base + 8, options.origin === undefined ? 0 : 1, true)
       view.setUint32(base + 12, options.cache, true)
@@ -2786,9 +2786,19 @@ export function createWasmRawApi(
       view.setBigUint64(base + 40, BigInt.asUintN(64, options.products), true)
       view.setBigUint64(base + 48, BigInt.asUintN(64, options.limitBytes), true)
       view.setUint32(base + 56, options.bail, true)
-      view.setUint32(base + 60, 0, true)
-      check(requiredLiveExport('slopifc_wasm_edit_refresh_scene_open')(handle, pin, BigInt.asUintN(64, owner), base, scratchPtr))
-      return readRefreshScene()
+      const instances = options.instances
+      const count = instances?.products.length ?? 0
+      if (instances && instances.matrices.length !== 16 * count) throw new IfcInvalidArgumentError('refresh requires 16 matrix entries per instance')
+      return withIDs(9 * count, ptr => {
+        if (instances) {
+          new BigUint64Array(memory.buffer, ptr, count).set(instances.products)
+          new Float32Array(memory.buffer, ptr + 8 * count, 16 * count).set(instances.matrices)
+        }
+        dataView().setUint32(base + 60, ptr, true)
+        dataView().setUint32(base + 64, count, true)
+        check(requiredLiveExport('slopifc_wasm_edit_refresh_scene_open')(handle, pin, BigInt.asUintN(64, owner), base, scratchPtr))
+        return readRefreshScene()
+      })
     },
     /** `owner` is the identity the scene reported (`RawRefreshSceneInfo.owner`); another model's is refused. */
     refreshSceneInfo(handle: number, scene: number, owner: bigint): import('./raw-api.types.js').RawRefreshSceneInfo {
@@ -2813,7 +2823,7 @@ export function createWasmRawApi(
       const word = (offset: number) => out.getUint32(scratchPtr + offset, true)
       const big = (offset: number) => out.getBigUint64(scratchPtr + offset, true)
       const size = (offset: number) => Number(big(offset))
-      if (word(0) !== 1 || word(4) !== 176) throw new IfcAbiError('incompatible refresh result layout')
+      if (word(0) !== 2 || word(4) !== 192) throw new IfcAbiError('incompatible refresh result layout')
       return {
         patch: word(8), reason: word(12), batch: word(16), metadataOnly: word(20) === 1, indexBuilt: word(24) === 1,
         prepareCount: word(28), removedCount: word(32), companionCount: word(36),
@@ -2821,6 +2831,7 @@ export function createWasmRawApi(
         changedRows: size(80), geometryRows: size(88), metadataRows: size(96), overlayRows: size(104), visits: size(112),
         affected: size(120), maps: size(128), deleted: size(136), peakBytes: size(144), retainedBytes: size(152), indexBytes: size(160),
         pagesBefore: word(168), pagesAfter: word(172),
+        moveCount: word(176), moveRows: word(180), moveMatrices: word(184),
       }
     },
     /** Copied patch product IDs: 0 prepared, 1 removed, 2 companions, 3 deleted, 4 relabeled. */

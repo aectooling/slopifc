@@ -1,5 +1,7 @@
 import type { WasmRawApi } from '../abi/raw-api.js'
 import type { RawRefreshInfo, RawRefreshSceneInfo } from '../abi/raw-api.types.js'
+import type { IfcRenderData } from '../tables/render-data.types.js'
+import type { CurveQualityOptions } from './prepare-options.types.js'
 import { withCleanup } from '../cleanup.js'
 import { IfcError, IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
 import { createOwnedBatchRenderData } from '../tables/render-data.js'
@@ -26,6 +28,16 @@ export const DEFAULT_FULL_REFRESH_BYTES = 128n * 1024n * 1024n
 
 const cacheStates = ['unknown', 'enabled', 'disabled'] as const
 
+/** Keep only the full preparation's instance columns. The render data itself
+ * may be detached by enterEditing or transferred out of the worker. */
+export function captureRefreshInstances(data: IfcRenderData, revision: bigint, flags: number, quality: Required<CurveQualityOptions> | null) {
+  const { entityIndices, matrices } = data.instances
+  const { expressIDs } = data.entities
+  const products = new BigUint64Array(entityIndices.length)
+  for (let i = 0; i < products.length; i++) products[i] = expressIDs[entityIndices[i]!]!
+  return { revision, flags, quality, origin: data.modelOrigin.slice(), products, matrices: matrices.slice() }
+}
+
 export function preparationKey(flags: number, info: RawRefreshSceneInfo): string {
   const frame = info.hasFrame ? `${info.reference.join(',')}|${info.origin.join(',')}` : 'unrebased'
   return `v1|flags=${flags}|normals=legacy_cached|preflight=${info.preflightEnabled ? 1 : 0}|frame=${frame}`
@@ -51,7 +63,7 @@ export function sceneOf(flags: number, info: RawRefreshSceneInfo): IfcGeometryRe
  * Open a refresh scene for the full scene displayed at the current revision
  * (or `expected`). `flags` are the scene's prepare flags.
  */
-export function openGeometryRefreshScene(raw: WasmRawApi, handle: number, flags: number, options: IfcGeometryRefreshSceneOptions, expected: bigint | undefined): IfcGeometryRefreshScene {
+export function openGeometryRefreshScene(raw: WasmRawApi, handle: number, flags: number, options: IfcGeometryRefreshSceneOptions, expected: bigint | undefined, layout?: ReturnType<typeof captureRefreshInstances>): IfcGeometryRefreshScene {
   const rebased = (flags & 0x40) !== 0
   if (rebased && options.modelOrigin === undefined) throw new IfcInvalidArgumentError('a rebased scene (coordinateToOrigin) requires its modelOrigin')
   const products = options.sceneProducts === undefined ? 0 : positive(options.sceneProducts, 'sceneProducts', 0, Number.MAX_SAFE_INTEGER)
@@ -66,6 +78,8 @@ export function openGeometryRefreshScene(raw: WasmRawApi, handle: number, flags:
     const info = raw.refreshSceneOpen(handle, pin.id, pin.owner, {
       flags,
       origin,
+      instances: layout && layout.revision === pin.revision && layout.flags === flags &&
+        (origin === undefined || origin.every((value, i) => value === layout.origin[i])) ? layout : undefined,
       cache: cache as 0 | 1 | 2 | 3,
       products: BigInt(products),
       limitBytes: resolveRequestCap(options.maxRequestBytes),
@@ -114,6 +128,15 @@ export function refreshEditedGeometry(raw: WasmRawApi, memory: WebAssembly.Memor
         if (!(error instanceof IfcError) || error.code !== 'resource_limit') throw error
         return Object.freeze({ kind: 'stale' as const, owner: scene.owner, fromRenderedRevision: info.fromRevision, contentRevision: info.toRevision, reason: 'capacity' as const, cause: routed, message: error.message })
       }
+    }
+    if (info.moveCount !== 0) {
+      const rows = new Uint32Array(memory.buffer, info.moveRows, info.moveCount).slice()
+      const matrices = new Float32Array(memory.buffer, info.moveMatrices, 16 * info.moveCount).slice()
+      return Object.freeze({
+        kind: 'moves' as const, token: info.patch, owner: scene.owner, scene: scene.id,
+        fromRenderedRevision: info.fromRevision, contentRevision: info.toRevision, preparationKey: scene.preparationKey,
+        rows, matrices, counts,
+      })
     }
     const renderData = info.batch === 0 ? undefined : withCleanup(() => createOwnedBatchRenderData(liveBatchReader(raw), memory, info.batch), () => raw.liveCloseBatch(info.batch))
     return Object.freeze({

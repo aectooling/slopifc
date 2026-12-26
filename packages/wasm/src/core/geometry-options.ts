@@ -327,8 +327,8 @@ export function copySceneOptions(options: IfcGeometryRefreshSceneOptions | undef
  * Refuse a patch for another scene before it reaches WASM, which refuses it
  * too (`SceneMismatch`): its geometry is in that scene's frame.
  */
-export function assertPatchScene(scene: IfcGeometryRefreshScene, refresh: IfcGeometryRefresh | import('./geometry-refresh.types.js').IfcAsyncGeometryRefresh): asserts refresh is import('./geometry-refresh.types.js').IfcGeometryPatch | import('./geometry-refresh.types.js').IfcGeometryFullStream | import('./geometry-refresh.types.js').IfcAsyncGeometryFullStream {
-  if (refresh.kind !== 'patch' && refresh.kind !== 'full_stream') throw new IfcInvalidArgumentError('only a patch or a full stream can be published; open a new scene after a full refresh')
+export function assertPatchScene(scene: IfcGeometryRefreshScene, refresh: IfcGeometryRefresh | import('./geometry-refresh.types.js').IfcAsyncGeometryRefresh): asserts refresh is Extract<typeof refresh, { kind: 'patch' | 'moves' | 'full_stream' }> {
+  if (refresh.kind !== 'patch' && refresh.kind !== 'moves' && refresh.kind !== 'full_stream') throw new IfcInvalidArgumentError('only a patch, moves or a full stream can be published; open a new scene after a full refresh')
   if (refresh.owner !== scene.owner) throw new IfcInvalidStateError('another model refreshed this patch; publish it on that model\'s scene')
   if (refresh.scene !== scene.id || refresh.preparationKey !== scene.preparationKey) {
     throw new IfcInvalidStateError(`another refresh scene refreshed this patch (scene ${refresh.scene}, not ${scene.id}); publish it on its own scene`)

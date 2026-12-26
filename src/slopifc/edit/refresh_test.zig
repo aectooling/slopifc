@@ -181,6 +181,23 @@ const Session = struct {
         return &self.cache.index.?;
     }
 
+    fn registerInstances(self: *Session) !void {
+        const storage = self.displayed.render_storage;
+        const products = try a.alloc(u64, storage.instance_entity_indices.len);
+        defer a.free(products);
+        for (storage.instance_entity_indices, products) |entity, *id| id.* = storage.entity_express_ids[entity];
+        const scene = try refresh.Scene.open(a, self.scene.snapshot, self.context(), .{
+            .flags = flags,
+            .origin = self.frame.origin,
+            .bail = self.scene.bail,
+            .cache = self.scene.cache,
+            .products = storage.entity_express_ids.len,
+            .instances = .{ .products = products, .matrices = std.mem.bytesAsSlice([16]f32, std.mem.sliceAsBytes(storage.instance_matrices)) },
+        });
+        self.scene.close();
+        self.scene = scene;
+    }
+
     /// Refresh to the current revision.
     fn refreshNow(self: *Session) !*refresh.Patch {
         const snapshot = try self.model().acquire();
@@ -243,6 +260,58 @@ fn print(buffer: []u8, comptime format: []const u8, args: anytype) ![]const u8 {
 
 fn commit(s: *Session) !void {
     _ = try s.model().overlay.commit(s.model().base());
+}
+
+test "refresh: mapped placements move only their rows in the displayed millimetre frame" {
+    const s = try Session.open(document("IFC4", &sg.base_rows));
+    defer s.deinit();
+    try s.registerInstances();
+    const model = s.model();
+    try model.overlay.begin();
+    try model.replace(94, "#94=IFCCARTESIANPOINT((5000.,3500.,250.));");
+    try commit(s);
+    s.options.limits.max_visits = 1;
+    try s.expectRoute(.routing_budget);
+    s.options.limits = .{ .max_products = 1, .scene_percent = 1 };
+    const patch = try s.refreshNow();
+    defer patch.destroy();
+    const moves = patch.plan.moves orelse return error.TestUnexpectedResult;
+    try t.expect(patch.batch == null);
+    try t.expectEqual(0, patch.plan.prepare.len);
+    try t.expectEqual(0, patch.plan.companions.len);
+    try t.expectEqual(1, moves.rows.len);
+    var expected = try s.oracle(patch.target.?);
+    defer expected.render_storage.deinit(a);
+    const row = moves.rows[0];
+    const data = expected.render_storage;
+    try t.expectEqual(97, data.entity_express_ids[data.instance_entity_indices[row]]);
+    for (data.instance_matrices[16 * row ..][0..16], moves.matrices[0]) |want, got|
+        try t.expectApproxEqAbs(want, got, 1e-6);
+    try s.scene.publish(patch);
+    try t.expect(s.scene.layout != null);
+}
+
+test "refresh: moving a cut host or a shared shape point retains ordinary routing" {
+    const s = try Session.open(document("IFC4", &sg.base_rows));
+    defer s.deinit();
+    try s.registerInstances();
+    const model = s.model();
+    try model.overlay.begin();
+    try model.replace(20, "#20=IFCCARTESIANPOINT((1200.,0.,0.));");
+    try commit(s);
+    s.options.limits.scene_percent = 100;
+    const patch = try s.refreshNow();
+    defer patch.destroy();
+    try t.expect(patch.plan.moves == null and patch.batch != null);
+    try t.expect(s.scene.layout != null);
+    try s.scene.publish(patch);
+    try t.expect(s.scene.layout == null);
+    try model.overlay.begin();
+    try model.replace(72, "#72=IFCCARTESIANPOINT((700.,700.,0.));");
+    try commit(s);
+    const shape = try s.refreshNow();
+    defer shape.destroy();
+    try t.expect(shape.plan.moves == null);
 }
 
 test "refresh: patched scenes equal the full oracle and save/reopen" {

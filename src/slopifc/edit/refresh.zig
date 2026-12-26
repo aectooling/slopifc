@@ -4,7 +4,8 @@
 //!
 //! A `Scene` records one displayed full scene: its revision pin, prepare
 //! flags, rebase frame and mapped-mesh cache state. `refresh` compares the
-//! displayed pin with a target pin and either returns a `Patch` (owned
+//! displayed pin with a target pin and either returns moves (scene rows
+//! and matrices for proven rigid edits), a `Patch` (owned
 //! geometry of the changed products in the scene's frame, plus removals) or
 //! a full-refresh reason. `Scene.publish` swaps the displayed pin to the
 //! patch's target only while the scene still shows the patch's source
@@ -64,6 +65,8 @@ const prepared = cold_host.geom_prepared_geometry;
 const geom = cold_host.geom;
 const Schema = cold_host.schema_metadata.Schema;
 const AttrIterator = cold_host.parser_record_store.AttrIterator;
+const motion = @import("refresh_moves.zig");
+pub const Instances = motion.Instances;
 
 pub const RenderFrame = prepared.RenderFrame;
 const Set = roles.LiveMap(u64, void);
@@ -121,7 +124,9 @@ pub const Kinds = struct {
         space: bool = false,
         site: bool = false,
         annotation: bool = false,
-        _: u5 = 0,
+        placement: motion.Kind = .other,
+        placement_dependent: bool = false,
+        _: u1 = 0,
     };
 
     kinds: []Kind,
@@ -171,6 +176,9 @@ pub const Kinds = struct {
                 .space = deps.isA(schema, t, &cold_host.geom_scope.analytical_types),
                 .site = deps.isA(schema, t, &.{"IFCSITE"}),
                 .annotation = deps.isA(schema, t, &.{"IFCANNOTATION"}),
+                .placement = motion.Kind.of(schema.entityName(t)),
+                .placement_dependent = deps.isA(schema, t, &.{ "IFCFEATUREELEMENT", "IFCGRID", "IFCRELPOSITIONS" }) or
+                    std.mem.startsWith(u8, schema.entityName(t), "IFCALIGNMENT"),
             };
             if (product) {
                 for (deps.product_attributes) |name| self.geometry[t] |= attrBit(schema, t, name);
@@ -267,6 +275,7 @@ pub const Counts = struct {
 /// The analysis of one displayed/target pair.
 pub const Plan = struct {
     reason: Reason = .none,
+    moves: ?motion.Moves = null,
     /// Products to prepare from the target, ascending: affected products
     /// live in the target, users of a map whose master moved, companions.
     prepare: []u64 = &.{},
@@ -293,6 +302,7 @@ pub const Plan = struct {
     counts: Counts = .{},
 
     pub fn deinit(self: *Plan, a: std.mem.Allocator) void {
+        if (self.moves) |moves| moves.deinit(a);
         a.free(self.prepare);
         a.free(self.companions);
         a.free(self.deleted);
@@ -415,6 +425,8 @@ pub const Bail = enum(u8) {
 
 pub const AnalysisOptions = struct {
     limits: Limits = .{},
+    layout: ?*const motion.Layout = null,
+    limit_bytes: usize = std.math.maxInt(usize),
     /// Rendered products of the displayed scene (for the percentage ceiling).
     scene_products: u64 = 0,
     /// Cache preflight of the displayed scene; null skips the map analysis.
@@ -500,6 +512,7 @@ const Analysis = struct {
     index: *const delete_index.Index,
     base: edit.Base,
     options: AnalysisOptions,
+    moving: bool,
     plan: Plan = .{},
     edges: std.ArrayList(OverlayEdge) = .empty,
     visited: Set = .empty,
@@ -536,13 +549,17 @@ const Analysis = struct {
         return self.kinds.of(row.type_id) orelse self.route(.unsupported, row.id);
     }
 
-    fn visit(self: *Analysis) !void {
+    pub fn visit(self: *Analysis) !void {
         self.plan.counts.visits += 1;
         if (self.plan.counts.visits > self.options.limits.max_visits) return self.route(.routing_budget, 0);
         if (self.plan.counts.visits & 1023 == 0) {
             for (self.pins) |p| try p.check();
             if (self.options.cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
         }
+    }
+
+    pub fn checkRemaining(self: *Analysis, rows: usize) !void {
+        if (rows > self.options.limits.max_visits - self.plan.counts.visits) return self.route(.routing_budget, 0);
     }
 
     // -- 1. Changes -------------------------------------------------------
@@ -570,6 +587,7 @@ const Analysis = struct {
         self.plan.counts.changed_rows += 1;
         if (rd != null and rt != null and rd.?.id == rt.?.id and rd.?.type_id == rt.?.type_id) {
             const kind = try self.kindOf(rt.?);
+            if (!kind.placement.seed()) self.moving = false;
             if (!kind.relevant) {
                 self.plan.counts.metadata_rows += 1;
                 return;
@@ -587,6 +605,7 @@ const Analysis = struct {
             try self.seed(rt.?.id);
             return;
         }
+        self.moving = false;
         var geometric = false;
         for ([_]?pin.Row{ rd, rt }) |maybe| {
             const row = maybe orelse continue;
@@ -602,6 +621,7 @@ const Analysis = struct {
     fn seed(self: *Analysis, id: u64) !void {
         const entry = try self.visited.getOrPut(self.a, id);
         if (entry.found_existing) return;
+        if (self.moving and self.visited.count() > self.options.limits.max_visits) return self.route(.routing_budget, 0);
         try self.stack.append(self.a, id);
     }
 
@@ -653,9 +673,14 @@ const Analysis = struct {
     /// Follow `holder` (a live row on `side`) of `target` when the render
     /// closure would expand the edge.
     fn holder(self: *Analysis, borrow: *const pin.Borrow, row: pin.Row, target: u64, visited: *Set, stack: *std.ArrayList(u64)) !void {
-        if (visited.contains(row.id)) return;
         const kind = self.kinds.of(row.type_id) orelse return self.route(.unsupported, row.id);
+        if (kind.placement_dependent) self.moving = false;
         if (kind.inert) return;
+        if (self.moving and kind.product) {
+            const at = borrow.value(row, &.{5}) catch null;
+            if (at == null or at.?.kind != .ref or at.?.ref != target) self.moving = false;
+        }
+        if (visited.contains(row.id)) return;
         const skip = self.kinds.skip[row.type_id];
         if (skip != 0) {
             const side: u64 = @intFromBool(borrow == self.pins[1] and borrow != self.pins[0]);
@@ -667,6 +692,7 @@ const Analysis = struct {
             }
             if (!Delta.contains(entry.value_ptr.*, target)) return;
         }
+        if (self.moving and visited.count() >= self.options.limits.max_visits) return self.route(.routing_budget, 0);
         try visited.put(self.a, row.id, {});
         try stack.append(self.a, row.id);
     }
@@ -717,6 +743,7 @@ const Analysis = struct {
                 var scanner = ref_scan.Scanner.initFragment(raw);
                 while (scanner.next()) |target| {
                     if (visited.contains(target)) continue;
+                    if (self.moving and visited.count() >= self.options.limits.max_visits) return self.route(.routing_budget, 0);
                     try visited.put(self.a, target, {});
                     try stack.append(self.a, target);
                 }
@@ -731,10 +758,13 @@ const Analysis = struct {
                 const row = p.byId(id) orelse continue;
                 const kind = try self.kindOf(row);
                 if (kind.global) return self.route(.scene_wide, id);
+                // Any path through a representation, opening, projection,
+                // grid or linear placement forfeits the ceiling exemption.
+                if (kind.placement_dependent or (!kind.product and kind.placement == .other)) self.moving = false;
                 if (kind.product) try self.products.put(self.a, id, {});
             }
             try self.expand(id, 0b11, &self.visited, &self.stack);
-            if (self.products.count() > self.ceiling()) return self.route(.product_ceiling, 0);
+            if (!self.moving and self.products.count() > self.ceiling()) return self.route(.product_ceiling, 0);
         }
     }
 
@@ -949,7 +979,7 @@ const Analysis = struct {
     }
 
     /// In scope and with a representation, by the scene's flags.
-    fn renderable(self: *const Analysis, borrow: *const pin.Borrow, id: u64, flags: u32) bool {
+    pub fn renderable(self: *const Analysis, borrow: *const pin.Borrow, id: u64, flags: u32) bool {
         const row = borrow.byId(id) orelse return false;
         if (!self.kinds.matches(borrow, row, flags)) return false;
         const attribute = borrow.schema().attrIndex(row.type_id, "Representation") orelse return false;
@@ -1004,6 +1034,7 @@ pub fn analyse(a: std.mem.Allocator, displayed: *const pin.Borrow, target: *cons
         .index = index,
         .base = target.snapshot.reader.editBase(),
         .options = options,
+        .moving = options.layout != null and options.flags != null,
     };
     defer self.deinit();
     errdefer self.plan.deinit(a);
@@ -1021,7 +1052,7 @@ pub fn analyse(a: std.mem.Allocator, displayed: *const pin.Borrow, target: *cons
         self.plan.masters = &.{};
         return self.plan;
     }
-    try self.finish();
+    if (self.plan.moves == null) try self.finish();
     self.plan.metadata_only = self.plan.counts.changed_rows != 0 and self.plan.counts.geometry_rows == 0;
     return self.plan;
 }
@@ -1054,6 +1085,15 @@ fn run(self: *Analysis) !void {
     try self.changes();
     if (self.plan.reason != .none) return;
     try self.walk();
+    if (self.moving and self.products.count() != 0) {
+        if (try self.options.layout.?.build(self)) |moves| {
+            self.plan.moves = moves;
+            self.plan.counts.affected = self.products.count();
+            return;
+        }
+        self.moving = false;
+        if (self.products.count() > self.ceiling()) return self.route(.product_ceiling, 0);
+    }
     try self.sharedMaps();
 }
 
@@ -1062,6 +1102,8 @@ fn run(self: *Analysis) !void {
 
 pub const SceneOptions = struct {
     flags: u32,
+    /// Table of the displayed full preparation, in host instance order.
+    instances: ?Instances = null,
     /// The displayed scene's rebase origin in metres (its `model_origin`).
     /// Required when `flags` rebase to the origin.
     origin: ?[3]f64 = null,
@@ -1116,6 +1158,7 @@ pub const Scene = struct {
     kinds: Kinds,
     /// First occurrence of every map at the displayed revision.
     masters: Masters = .empty,
+    layout: ?motion.Layout = null,
     /// Published patches since open.
     generation: u64 = 0,
 
@@ -1166,7 +1209,15 @@ pub const Scene = struct {
         errdefer self.kinds.deinit(a);
         self.masters = try buildMasters(a, &borrow, &self.kinds);
         errdefer self.masters.deinit(a);
-        if (options.origin) |origin| try self.captureFrame(&borrow, context, origin, options);
+        if (options.origin != null or options.instances != null) {
+            var delta = try roles.Delta.build(context.delta_allocator, &borrow, context.role_base);
+            defer delta.deinit(context.delta_allocator);
+            const view: roles.View = .{ .base = context.role_base, .delta = &delta, .borrow = &borrow };
+            if (options.origin) |origin| try self.captureFrame(&borrow, view, origin, options);
+            if (options.instances) |instances| {
+                if (!rebased or self.frame != null) self.layout = try motion.Layout.init(a, view, instances, self.frame orelse .{});
+            }
+        }
         snapshot.retain();
         return self;
     }
@@ -1175,11 +1226,8 @@ pub const Scene = struct {
     /// order, whose first group uploads. Prepare the products the scope
     /// renders alone in that order until one does. If none does within
     /// `max_frame_attempts`, the scene keeps no frame.
-    fn captureFrame(self: *Scene, borrow: *const pin.Borrow, context: Context, origin: [3]f64, options: SceneOptions) !void {
+    fn captureFrame(self: *Scene, borrow: *const pin.Borrow, view: roles.View, origin: [3]f64, options: SceneOptions) !void {
         const product = borrow.schema().entityIndex("IFCPRODUCT") orelse return;
-        var delta = try roles.Delta.build(context.delta_allocator, borrow, context.role_base);
-        defer delta.deinit(context.delta_allocator);
-        const view: roles.View = .{ .base = context.role_base, .delta = &delta, .borrow = borrow };
         var rows = borrow.rowsOfType(product, true);
         var attempts: u32 = 0;
         while (try rows.next()) |row| {
@@ -1218,7 +1266,13 @@ pub const Scene = struct {
         self.snapshot.releaseLocked();
         self.kinds.deinit(a);
         self.masters.deinit(a);
+        self.dropLayout();
         a.destroy(self);
+    }
+
+    fn dropLayout(self: *Scene) void {
+        if (self.layout) |*layout| layout.deinit(self.allocator);
+        self.layout = null;
     }
 
     pub fn stamp(self: *const Scene) pin.Stamp {
@@ -1244,6 +1298,9 @@ pub const Scene = struct {
         self.snapshot.releaseLocked();
         self.snapshot = next;
         self.preflight_enabled = patch.preflight_enabled;
+        // Replacement geometry may be packed in any order by the host.
+        // Keep the original row map only across moves and metadata edits.
+        if (patch.plan.prepare.len != 0 or patch.removed.len != 0) self.dropLayout();
         if (self.products != 0) {
             const count = @as(i128, self.products) + patch.plan.rendered_delta;
             self.products = @intCast(@max(1, count));
@@ -1273,6 +1330,7 @@ pub const Scene = struct {
         if (rebased and !windows.frame.fixed and windows.stats.rendered_products != 0) return error.FrameUnavailable;
         self.masters.deinit(self.allocator);
         self.masters = masters;
+        self.dropLayout();
         patch.target = null;
         self.snapshot.releaseLocked();
         self.snapshot = next;
@@ -1358,6 +1416,8 @@ pub fn refresh(a: std.mem.Allocator, scene: *const Scene, target: *pin.Snapshot,
     } else if (index) |reverse| {
         self.plan = try analyse(a, &displayed, &borrow, &scene.kinds, reverse, .{
             .limits = options.limits,
+            .layout = if (scene.layout) |*layout| layout else null,
+            .limit_bytes = options.limit_bytes,
             .scene_products = scene.products,
             .preflight_enabled = scene.preflight_enabled,
             .cache = scene.cache,
@@ -1371,7 +1431,9 @@ pub fn refresh(a: std.mem.Allocator, scene: *const Scene, target: *pin.Snapshot,
     }
     errdefer self.plan.deinit(a);
     if (self.plan.reason == .none and scene.flags & prepared.prepare_flag_coordinate_to_origin != 0 and scene.frame == null) self.plan.reason = .frame;
-    if (self.plan.reason == .none and self.plan.prepare.len != 0) {
+    if (self.plan.moves) |moves| {
+        self.stats.peak_bytes = moves.bytes();
+    } else if (self.plan.reason == .none and self.plan.prepare.len != 0) {
         var delta = try roles.Delta.build(context.delta_allocator, &borrow, context.role_base);
         defer delta.deinit(context.delta_allocator);
         var frame: ?RenderFrame = scene.frame;

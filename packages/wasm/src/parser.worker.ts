@@ -449,7 +449,9 @@ async function handleSession(
     case 'refreshGeometry': {
       if (!model) throw new IfcInvalidStateError('the parser session is not open')
       const refresh = model.refreshGeometry(message.scene, message.options)
-      if (refresh.kind === 'patch') {
+      if (refresh.kind === 'moves') {
+        postResponse({ type: 'refreshGeometry', requestID, refresh }, { transfer: [refresh.rows.buffer, refresh.matrices.buffer] })
+      } else if (refresh.kind === 'patch') {
         const transfer = refresh.renderData === undefined ? [] : collectSnapshotTransferables({ renderData: refresh.renderData, metadata: undefined, grids: undefined })
         postResponse({ type: 'refreshGeometry', requestID, refresh: { ...refresh, renderData: refresh.renderData === undefined ? undefined : toRenderDataWire(refresh.renderData) } }, { transfer })
       } else if (refresh.kind === 'full') {
@@ -481,7 +483,7 @@ async function handleSession(
       // The model refuses an undrained stream before reaching WASM; keep
       // the patch for a later publish or discard then.
       if (full && full.stream.getSummary()?.finished !== true) throw new IfcInvalidStateError('drain the full refresh stream before publishing it')
-      const request = full ?? { kind: 'patch', token: message.token, owner: message.owner, scene: message.patchScene, preparationKey: message.preparationKey } as import('./core/geometry-refresh.types.js').IfcGeometryRefresh
+      const request = full ?? { kind: message.kind ?? 'patch', token: message.token, owner: message.owner, scene: message.patchScene, preparationKey: message.preparationKey } as import('./core/geometry-refresh.types.js').IfcGeometryRefresh
       try {
         const scene = model.publishGeometryRefresh(message.scene, request)
         postResponse({ type: 'refreshScene', requestID, scene })

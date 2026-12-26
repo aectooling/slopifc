@@ -420,6 +420,7 @@ async function openWorkerSession(
       const response = await request({ type: 'refreshGeometry', requestID: nextRequestID++, scene, options: copied })
       if (response.type !== 'refreshGeometry') throw new IfcParseError('unexpected geometry refresh response')
       const wire = response.refresh
+      if (wire.kind === 'moves') return Object.freeze(wire)
       if (wire.kind === 'patch') return Object.freeze({ ...wire, renderData: wire.renderData === undefined ? undefined : fromRenderDataWire(wire.renderData) })
       if (wire.kind === 'full') return Object.freeze({ ...wire, geometry: Object.freeze({ ...wire.geometry, renderData: fromRenderDataWire(wire.geometry.renderData) }) })
       if (wire.kind === 'full_stream') {
@@ -457,7 +458,7 @@ async function openWorkerSession(
       return response.scene
     },
     async discardGeometryRefresh(refresh) {
-      if (refresh.kind !== 'patch' && refresh.kind !== 'full_refresh_required' && refresh.kind !== 'full_stream') return
+      if (refresh.kind !== 'moves' && refresh.kind !== 'patch' && refresh.kind !== 'full_refresh_required' && refresh.kind !== 'full_stream') return
       assertWorkerOwned(refresh)
       if (refresh.kind === 'full_stream') {
         if (workerSettled.has(refresh) || workerCancelled.has(refresh)) return

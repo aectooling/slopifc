@@ -8,6 +8,7 @@
 // leaves the displayed scene intact.
 import type {
   IfcEditedGeometry,
+  IfcGeometryMoves,
   IfcGeometryPatch,
   IfcAsyncGeometryRefresh,
   IfcGeometryRefreshOptions,
@@ -29,7 +30,7 @@ export type GeometryRefreshStatus =
 
 export interface GeometryPatchSink {
   /** Apply to an owned candidate, then install it when native publication succeeds. */
-  apply(patch: IfcGeometryPatch): AppliedGeometryPatch | false | Promise<AppliedGeometryPatch | false>
+  apply(patch: IfcGeometryPatch | IfcGeometryMoves): AppliedGeometryPatch | false | Promise<AppliedGeometryPatch | false>
   /** Stage a drained full stream's batches (the whole scene, in stream order) at `revision` as a candidate, the same way. */
   applyFull(batches: readonly IfcRenderData[], revision: bigint): AppliedGeometryPatch | false | Promise<AppliedGeometryPatch | false>
 }
@@ -150,7 +151,7 @@ export async function createGeometryRefresher(
       }
       return publish(current, refresh, () => sink.applyFull(batches, refresh.contentRevision))
     }
-    if (refresh.kind !== 'patch') {
+    if (refresh.kind !== 'patch' && refresh.kind !== 'moves') {
       await discard(refresh)
       set({ kind: 'stale', revision: current.revision, reason: refresh.reason, ...(refresh.kind === 'stale' ? { message: refresh.message } : {}) })
       return

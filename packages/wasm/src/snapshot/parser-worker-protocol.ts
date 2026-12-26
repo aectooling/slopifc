@@ -7,7 +7,7 @@ type Refresh = import('../core/geometry-refresh.types.js').IfcGeometryRefresh
 /** A refresh result with its owned arrays in transfer form. */
 export type GeometryRefreshWire =
   | (Omit<Extract<Refresh, { kind: 'patch' }>, 'renderData'> & { renderData?: RenderDataWire | undefined })
-  | Extract<Refresh, { kind: 'full_refresh_required' | 'stale' }>
+  | Extract<Refresh, { kind: 'moves' | 'full_refresh_required' | 'stale' }>
   | (Omit<Extract<Refresh, { kind: 'full' }>, 'geometry'> & { geometry: EditedGeometryWire })
   | (Omit<Extract<Refresh, { kind: 'full_stream' }>, 'stream'> & { summary: StreamSummary | undefined })
 
@@ -105,7 +105,7 @@ export type ParserWorkerSessionRequest =
   | { type: 'nextEditedGeometryBatch' | 'closeEditedGeometryBatches' | 'editedGeometryStats' | 'geometryAdmission'; requestID: number }
   | { type: 'openRefreshScene'; requestID: number; options: import('../core/geometry-refresh.types.js').IfcGeometryRefreshSceneOptions }
   | { type: 'refreshGeometry'; requestID: number; scene: import('../core/geometry-refresh.types.js').IfcGeometryRefreshScene; options: import('../core/geometry-refresh.types.js').IfcGeometryRefreshOptions }
-  | { type: 'publishRefresh'; requestID: number; scene: import('../core/geometry-refresh.types.js').IfcGeometryRefreshScene; token: number; owner: bigint; patchScene: number; preparationKey: string; kind?: 'patch' | 'full_stream' }
+  | { type: 'publishRefresh'; requestID: number; scene: import('../core/geometry-refresh.types.js').IfcGeometryRefreshScene; token: number; owner: bigint; patchScene: number; preparationKey: string; kind?: 'patch' | 'moves' | 'full_stream' }
   | { type: 'beginEditedGeometryStream'; requestID: number; options: import('../core/geometry-stream.types.js').IfcEditedGeometryStreamOptions }
   | ({ type: 'nextEditedGeometryStream' | 'closeEditedGeometryStream'; requestID: number } & StreamTarget)
   /**
