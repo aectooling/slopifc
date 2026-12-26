@@ -44,6 +44,7 @@ fn expectParity(base: *pin.Snapshot, head: *pin.Snapshot, request: compare.Reque
     try t.expect(full.execution.fast_path_eligible);
     // The descent made the same decisions: the same visits and leaves.
     try t.expectEqual(full.execution.descent_visits, fast.execution.descent_visits);
+    try t.expectEqual(full.execution.tolerance_payload_bytes, fast.execution.tolerance_payload_bytes);
     try t.expectEqual(full.execution.verified_coordinates, fast.execution.verified_coordinates);
     const x = try ct.content(a, fast, 3);
     defer a.free(x);
@@ -117,6 +118,33 @@ test "compare: inverse attachments reach only the owning column in live and reop
                 try t.expectEqualStrings("IFCMASSDENSITYMEASURE(2500.)", entry.after.?.step);
             }
         }
+    }
+}
+
+test "compare: exhaustion inside an attached profile's SET and typed value stops the whole descent" {
+    const source = try ct.Fixture.source(a, .{ .material = "S355", .extra_records = column_attachments });
+    defer a.free(source);
+    const model = try ct.openModel(source, 1);
+    defer model.deinit();
+    const base = try model.acquire();
+    defer base.releaseLocked();
+    try edit(model, &.{"#82=IFCPROPERTYSINGLEVALUE('MomentOfInertiaY',$,IFCMOMENTOFINERTIAMEASURE(1.),$);"});
+    const head = try model.acquire();
+    defer head.releaseLocked();
+    const proved = try expectParity(base, head, .{});
+    defer proved.destroy();
+    try t.expectEqual(compare.result.Status.complete, proved.status);
+    try t.expectEqual(compare.types.ProductStatus.changed, proved.products.items[0].status);
+
+    // Cut off each successive visit, including the final numeric leaf.
+    var limit: u64 = 1;
+    while (limit < proved.execution.descent_visits) : (limit += 1) {
+        const result = try expectParity(base, head, .{ .limits = .{ .tolerance_visits = limit } });
+        defer result.destroy();
+        try t.expectEqual(limit, result.execution.descent_visits);
+        try t.expectEqual(compare.result.Status.partial, result.status);
+        try t.expectEqual(compare.types.ProductStatus.unresolved, result.products.items[0].status);
+        try t.expectEqualStrings("tolerance_visits", result.coverage[@backingInt(compare.types.Category.representation)].reason);
     }
 }
 
@@ -623,6 +651,7 @@ test "compare (#239): tolerance limits name the exhausted limit in coverage.reas
     defer by_visits.destroy();
     try t.expectEqual(compare.result.Status.partial, by_visits.status);
     try t.expect(by_visits.execution.tolerance_exhausted);
+    try t.expectEqual(@as(u64, 20), by_visits.execution.descent_visits);
     const rep_v = by_visits.coverage[@backingInt(compare.types.Category.representation)];
     try t.expectEqual(compare.types.CoverageState.partial, rep_v.state);
     try t.expectEqualStrings("tolerance_visits", rep_v.reason);
@@ -632,6 +661,7 @@ test "compare (#239): tolerance limits name the exhausted limit in coverage.reas
     defer by_bytes.destroy();
     try t.expectEqual(compare.result.Status.partial, by_bytes.status);
     try t.expect(by_bytes.execution.tolerance_exhausted);
+    try t.expect(by_bytes.execution.tolerance_payload_bytes <= 400);
     const rep_b = by_bytes.coverage[@backingInt(compare.types.Category.representation)];
     try t.expectEqual(compare.types.CoverageState.partial, rep_b.state);
     try t.expectEqualStrings("tolerance_payload_bytes", rep_b.reason);

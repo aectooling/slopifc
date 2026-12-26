@@ -635,7 +635,7 @@ fn execute(run: *Run) !void {
 
 fn checkHeadBudget(run: *const Run) !void {
     if (run.result.issues != 0 or run.result.execution.issues_dropped != 0 or
-        (run.descent_ready and (run.descent.stats.visits != 0 or run.descent.stats.exhausted)))
+        (run.descent_ready and (run.descent.stats.visits != 0 or run.descent.stats.exhausted_limit != .none)))
         return error.HeadDeclined;
 }
 
@@ -759,7 +759,7 @@ fn collectExecution(run: *Run) void {
         x.verified_coordinates = d.verified_leaves;
         x.changed_coordinates = d.changed_leaves;
         x.tolerance_payload_bytes = d.payload_bytes;
-        x.tolerance_exhausted = d.exhausted;
+        x.tolerance_exhausted = d.exhausted_limit != .none;
     }
     x.work = run.work.total();
 }
@@ -1322,7 +1322,6 @@ const AttributePair = struct {
     /// Group-only descent must share the comparison's allowances, even when a
     /// property definition needs exact answers and geometry uses tolerance.
     fn groupOutcome(self: AttributePair, run: *Run) !descent.Outcome {
-        if (run.descent.stats.exhausted) return run.descent.exhausted();
         if (run.descent.tolerance == 0) return run.descent.attribute(self.l, self.r, self.index);
 
         // Keep tolerance-dependent memoized verdicts separate.

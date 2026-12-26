@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -477,6 +478,64 @@ def test_group_descent_exhaustion(tmp_path: Path, cap: int, categories, limit: s
             if proved:
                 assert groups[0]["count"] == 1
                 assert groups[0]["delta"]["removed"][0]["item"].startswith("IFCMATERIALLAYER sha256:")
+
+
+@pytest.mark.parametrize("width", [1, 10_000])
+def test_layer_descent_stops_at_allowance(tmp_path: Path, width: int) -> None:
+    """Neither the end of the list nor a later attribute can prove an edit after cutoff."""
+    path = tmp_path / "layers.ifc"
+    with slopifc.create("IFC4") as model:
+        model.bootstrap("P")
+        with model.transaction() as tx:
+            def new(kind, *args):
+                return Ref(tx.create_typed(kind, args))
+
+            def layer(material):
+                return new("IfcMaterialLayer", material, 0.1, None, None, None, None, None)
+
+            wall = new("IfcWall", slopifc.generate_global_id(), None, "Wall", None, None, None, None, None, None)
+            material = new("IfcMaterial", "A", None, None)
+            keep = [layer(material) for _ in range(width)]
+            extra = layer(new("IfcMaterial", "X", None, None))
+            before = new("IfcMaterialLayerSet", [*keep, extra], None, None)
+            late = new("IfcMaterialLayerSet", keep, None, None)
+            early = new("IfcMaterialLayerSet", [extra, *keep], None, None)
+            rel = new("IfcRelAssociatesMaterial", slopifc.generate_global_id(), None, None, None, [wall], before)
+        model.save(path)
+
+    modes = [(["attributes"], "same_change"), (None, "same_change"), (None, None)]
+    budgets = [("tolerance_visits", 3), ("tolerance_payload_bytes", 80)]
+    with slopifc.open_for_edit(path) as model:
+        for target in (late, early):
+            model.commit([(rel.express_id, 5, target)])
+            for cap, (limit, amount), (categories, group) in product((1, 4096), budgets, modes):
+                limits = {limit: amount, "preview_bytes": cap}
+                options = dict(categories=categories, group=group, limits=limits)
+                with model.compare(**options) as fast, model.compare(fast_path_off=True, **options) as full:
+                    assert fast.fast_path and not full.fast_path
+                    assert fast.content_summary_bytes == full.content_summary_bytes
+                    assert fast.groups == full.groups
+                    for report in (fast, full):
+                        assert report.summary["status"] == "partial"
+                        assert report.summary["coverage"]["attributes"] == {
+                            "state": "partial", "reason": limit, "unresolved": 1,
+                        }
+                        execution = report.summary["execution"]
+                        assert execution["tolerance_exhausted"] and execution["unverified_scopes"] == 1
+                        assert execution["descent_visits"] == 3
+                        assert execution["tolerance_payload_bytes"] <= 80
+                        assert not report.page(section="entity")["rows"]
+                        if group:
+                            unresolved, = [g for g in report.groups if g["category"] == "unresolved"]
+                            assert unresolved["kind"] == "tolerance_unresolved"
+
+            # The final permitted visit can still prove a removal or a first-member edit.
+            visits = width + 3 if target == late else 8
+            with model.compare(categories=["attributes"], group="same_change", limits={"tolerance_visits": visits}) as exact:
+                assert exact.summary["status"] == "complete"
+                assert exact.summary["execution"]["descent_visits"] == visits
+                assert not exact.summary["execution"]["tolerance_exhausted"]
+                assert exact.groups[0]["kind"] == "attribute_changed"
 
 
 def test_layer_grouping_respects_descent_limits_and_tolerance(tmp_path: Path) -> None:
