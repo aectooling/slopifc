@@ -1241,6 +1241,24 @@ with alphabet `0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$`
 left-padded to 22 characters. The first character is `0` through `3`. No UUID
 version/variant bits are overwritten and WASM supplies no entropy.
 
+In TypeScript, `runtime.generateGlobalId(randomBytes?: Uint8Array): string`
+works synchronously before opening a model and after closing it. It uses the
+same encoding as `model.edit.generateGlobalId` without loading the model engine
+or allocating model memory. This lets an exporter assign IDs before writing
+cross-references between files.
+
+```ts
+const runtime = await createSlopIfc()
+const id = runtime.generateGlobalId() // uses crypto.getRandomValues
+const seed = new Uint8Array(16).fill(7)
+runtime.generateGlobalId(seed) // "071mS71mS71mS71mS71mS7"
+```
+
+Both methods require exactly 16 bytes when supplied. Short inputs report
+`insufficient_entropy`, and longer inputs or other input types report
+`invalid_argument`. If host randomness is unavailable, omitting the input
+reports `missing_entropy`. Both entropy errors include `requiredRandomBytes: 16`.
+
 ## Authoring helpers (additive ABI 10)
 
 `slopifc_wasm_edit_create_model(schema: u32, timestamp: *const u8,
