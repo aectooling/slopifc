@@ -39,7 +39,7 @@ from .edit_values import encode_value, encode_attributes, DERIVED, Enumeration, 
 __all__ = [
     "IfcReader", "EditableFile", "EditEntity", "Transaction", "CancellationToken",
     "open_for_edit", "open_for_edit_bytes", "create", "ifc_enumeration_values",
-    "generate_global_id", "edit_features",
+    "generate_global_id", "edit_features", "mesh_asset",
     "EditState", "ModelState", "RevisionChange", "MutationResult", "BimResult", "NamedEditResult", "ProductRoute",
     "CreatedEntity", "CreatedIds", "BootstrapIds", "ClearHistoryPreflight",
     "ReferenceIndexInfo", "NamedProperty", "EditDiff", "RecordChange", "AttributeChange",
@@ -1928,10 +1928,17 @@ class Transaction(_Builders):
     def create_typed_many(self, rows: Iterable) -> List[int]:
         keep = _Keep(self._model)
         structures = self._typed_rows(keep, rows, with_ids=False)
-        ids = (ctypes.c_uint64 * max(len(structures), 1))()
-        self._staged("slopifc_native_edit_create_typed", ctypes.cast(structures, ctypes.c_void_p) if len(structures) else None,
-                     len(structures), ctypes.cast(ids, ctypes.c_void_p))
-        return [int(ids[i]) for i in range(len(structures))]
+        count = len(structures)
+        ids = (ctypes.c_uint64 * max(count, 1))()
+        # cast(array, c_void_p) makes the array own a reference to itself.
+        # Pass borrowed addresses and keep their owners through the call, but
+        # out of any failure traceback retained by the transaction.
+        try:
+            self._staged("slopifc_native_edit_create_typed",
+                         ctypes.addressof(structures) if count else None, count, ctypes.addressof(ids))
+            return ids[:count]
+        finally:
+            del structures, ids, keep
 
     @_staging_operation
     def create_typed_at(self, express_id: Union[int, Entity, Ref], type_name: str,
@@ -1945,8 +1952,11 @@ class Transaction(_Builders):
     def create_typed_at_many(self, rows: Iterable) -> None:
         keep = _Keep(self._model)
         structures = self._typed_rows(keep, rows, with_ids=True)
-        self._staged("slopifc_native_edit_create_typed_at",
-                     ctypes.cast(structures, ctypes.c_void_p) if len(structures) else None, len(structures))
+        try:
+            self._staged("slopifc_native_edit_create_typed_at",
+                         ctypes.addressof(structures) if len(structures) else None, len(structures))
+        finally:
+            del structures, keep
 
     @staticmethod
     def _typed_rows(keep: _Keep, rows, with_ids: bool):
@@ -1954,7 +1964,6 @@ class Transaction(_Builders):
         n = len(rows)
         array = (abi.TypedCreate * n)()
         if not n:
-            keep.keep(array)
             return array
         struct_size = ctypes.sizeof(abi.TypedCreate)
         wire_version = abi.VALUE_WIRE_VERSION
@@ -1983,14 +1992,11 @@ class Transaction(_Builders):
             encoded = encode_attributes(attributes, model)
             blobs.append(encoded)
             lengths.append(len(encoded))
-        packed = b"".join(blobs)
-        base_ptr = ctypes.c_char_p(packed)
-        base_addr = ctypes.cast(base_ptr, ctypes.c_void_p).value or 0
+        base_addr = keep.bytes(b"".join(blobs)).ptr or 0
         offset = 0
         for slot, length in zip(array, lengths):
             slot.attributes = abi.Bytes(ctypes.c_void_p(base_addr + offset) if length else None, length)
             offset += length
-        keep.keep((array, packed, base_ptr))
         return array
 
     @_staging_operation
@@ -2496,6 +2502,22 @@ def _frames(keep: _Keep, frames, name: str, required=True) -> abi.Frames:
         _span(keep, _field(frames, "positions"), "f8", 3, f"{name}.positions"),
         _span(keep, _field(frames, "axes"), "f8", 3, f"{name}.axes", required=False),
         _span(keep, _field(frames, "ref_directions", "refDirections"), "f8", 3, f"{name}.refDirections", required=False))
+
+
+def mesh_asset(positions, indices, *, closed: bool = False, rgba=None, double_sided: bool = True) -> dict:
+    """Build a single-part asset for place_geometry or replace_product_geometry.
+
+    Supply Z-up XYZ vertices in metres and zero-based triangle indices, flat
+    or in triples. Set closed=True for a watertight, consistently wound solid.
+    Optional rgba is four floats in [0, 1] (alpha 1 is opaque). A colour
+    applies to both sides by default. The returned mapping borrows the input
+    sequences and is validated when placed or used for replacement.
+    """
+    asset = dict(positions=positions, indices=indices, offsets=[0, 0], closed=[closed],
+                 parts=[0], groups=[0, 1], materials=[-1], name_offsets=[0])
+    if rgba is not None:
+        asset.update(materials=[0], rgba=rgba, material_flags=[double_sided], name_offsets=[0, 0])
+    return asset
 
 
 # ---------------------------------------------------------------- the model
@@ -3408,7 +3430,28 @@ class EditableFile(_Builders):
                        axis=None, ref_direction=None, ifc_class="IfcBuildingElementProxy",
                        description=None, object_type=None, tag=None, property_sets=(),
                        owner_history=None, random_bytes=None, expected_revision=None, cancellation=None):
-        """Place a prepared Z-up metre asset. Product ID is the first result row ID."""
+        """Place a Z-up metre asset. The product ID is result.created_ids.row_ids[0].
+
+        For one mesh use ``slopifc.edit.mesh_asset(positions, indices)``.
+        A prepared mapping requires the following columns.
+
+        * positions (float XYZ metres), indices (uint32 triangles, zero-based
+          within each part), offsets (uint32 start vertex/triangle pairs,
+          starting at (0, 0), no end pair), closed (0/1 per part).
+        * materials (int32 per part, -1 or a zero-based colour index),
+          name_offsets (uint64 UTF-8 byte boundaries, [0] without colours).
+        * parts (uint32 part indices), groups (uint64 boundaries into parts,
+          including the end). One part uses parts=[0], groups=[0, 1].
+
+        Optional rgba (float64 quadruples in [0, 1]) needs one material_flags
+        byte per colour (0 positive side, 1 both) and one more name offset
+        than colours. Supply names as concatenated UTF-8 bytes. Each group
+        appears once by default. For explicit instances, pair nodes (uint32
+        group indices) with positions_xyz (XYZ metres). Supply axes and refs
+        together for Z and X directions, scales for XYZ factors and mirrored
+        to reverse Y. See docs/python-geometry-assets.md for shapes, defaults,
+        validation and a complete example.
+        """
         frame = [list(map(float, position)), None if axis is None else list(map(float, axis)),
                  None if ref_direction is None else list(map(float, ref_direction))]
         sets = [[s["name"], [[p["name"], p["value"]] for p in s["properties"]]] for s in property_sets]
@@ -3420,7 +3463,15 @@ class EditableFile(_Builders):
     def replace_product_geometry(self, product_id: Union[int, Entity, Ref], asset: Mapping, *, local_placement=None,
                                  preserve_non_body_representations=True, allow_voided_product=False,
                                  owner_history=None, expected_revision=None, cancellation=None):
-        """Replace a single occurrence body, preserving its product identity."""
+        """Replace a single occurrence body, preserving its product identity.
+
+        Use ``slopifc.edit.mesh_asset(positions, indices)`` for one Z-up mesh
+        in metres with zero-based triangles. As in :meth:`place_geometry`,
+        positions, indices, offsets, closed,
+        materials, name_offsets, parts and groups are required. Optional
+        columns are rgba, material_flags, names, nodes, positions_xyz, axes,
+        refs, scales and mirrored. See docs/python-geometry-assets.md.
+        """
         frame = None
         if local_placement is not None:
             frame = [None if local_placement.get(k) is None else list(map(float, local_placement[k]))
@@ -3431,25 +3482,47 @@ class EditableFile(_Builders):
 
     def _byog(self, asset, meta, mode, flags, expected_revision, cancellation):
         _require("byog")
+        if not isinstance(asset, Mapping):
+            raise _invalid("asset must be a mapping")
+        required = ("positions", "indices", "offsets", "closed", "materials", "name_offsets", "parts", "groups")
+        missing = [key for key in required if asset.get(key) is None]
+        if missing:
+            raise _invalid(f"asset requires {', '.join(missing)}. "
+                           "Use slopifc.edit.mesh_asset(positions, indices) for one mesh")
         keep = _Keep(self)
         c = abi.init(abi.ByogRequest())
         dtype = "f4" if _NUMPY is not None and getattr(asset["positions"], "dtype", None) == _NUMPY.float32 else "f8"
         c.mode, c.flags = mode, flags | (4 if dtype == "f4" else 0)
-        c.products_count, c.maps_count = 1, len(asset["groups"])-1
+        c.products_count = 1
         for name, kind, width in (
-            ("positions", dtype, 1), ("indices", "u4", 1), ("offsets", "u4", 1), ("closed", "u1", 1),
+            ("positions", dtype, 3), ("indices", "u4", 3), ("offsets", "u4", 2), ("closed", "u1", 1),
             ("materials", "i4", 1), ("rgba", "f8", 4), ("material_flags", "u1", 1), ("names", "u1", 1),
             ("name_offsets", "u8", 1), ("parts", "u4", 1), ("groups", "u8", 1), ("nodes", "u4", 1),
             ("positions_xyz", "f8", 3), ("axes", "f8", 3), ("refs", "f8", 3), ("scales", "f8", 3), ("mirrored", "u1", 1),
         ):
-            setattr(c, name, _span(keep, asset.get(name), kind, width, name, required=False))
+            span = _span(keep, asset.get(name), kind, width, name, required=False)
+            # The native mesh spans count scalars. Other spans count rows.
+            if name in ("positions", "indices", "offsets"):
+                span.count *= width
+            setattr(c, name, span)
+        if c.groups.count < 2:
+            raise _invalid("asset groups must include a start and an end offset")
+        c.maps_count = c.groups.count - 1
         wire = keep.value(meta)
         c.wire = abi.Span(ctypes.cast(wire.ptr, ctypes.c_void_p), wire.len)
         options = _options(expected_revision)
-        with _borrow_token(cancellation, options), self._call(
-            "slopifc_native_edit_byog", ctypes.byref(c), ctypes.byref(options),
-        ) as result:
-            return _mutation(result, created=True)
+        try:
+            with _borrow_token(cancellation, options), self._call(
+                "slopifc_native_edit_byog", ctypes.byref(c), ctypes.byref(options),
+            ) as result:
+                return _mutation(result, created=True)
+        except IfcEditError as error:
+            if error.column != "flags":
+                raise
+            raise IfcEditError(
+                error.code, 'column "material_flags" requires one 0 (positive) or 1 (both) per rgba row',
+                {**error.details, "column": "material_flags"}, status=error.status, reason=error.reason,
+            ) from None
 
     # --------------------------------------------------- saving
 
