@@ -388,6 +388,8 @@ pub const Owner = struct {
     /// Active explicit transaction token, or zero. Tokens increase per owner.
     transaction: u64 = 0,
     transaction_counter: u64 = 0,
+    /// Only optional reads consult this. Typed creates always check uniqueness.
+    guid_read_refusal: ?struct { revision: u64, headroom: u64 } = null,
     /// Helper caches, owner-budgeted: immutable base property names, the
     /// visibility cohorts (synchronized by the overlay) and inspection templates.
     property_names: ?@import("edit/properties.zig").PropertyNames = null,
@@ -633,6 +635,34 @@ pub const Owner = struct {
         return &self.reader;
     }
 
+    /// Hold the owner lock. Do not consume a capped transaction's remaining
+    /// write budget to accelerate a read. A failed optional build is a scan.
+    pub fn findRootGuid(self: *Owner, guid: []const u8) ?u32 {
+        if (guid.len != 22) return null;
+        const o = &self.overlay;
+        if (o.guid_index.revision == o.revision) return o.guid_index.findIndexed(o, guid[0..22].*);
+        if (self.budget.cap != 0) {
+            if (o.pending != null) return self.committedReader().findRootGuid(guid);
+            if (self.guid_read_refusal) |prior| {
+                if (prior.revision == o.revision and self.budget.headroom() <= prior.headroom)
+                    return self.committedReader().findRootGuid(guid);
+            }
+        }
+        // Isolate this build's refusal from any earlier budget failure.
+        const refused = self.budget.refused_capacity;
+        self.budget.refused_capacity = false;
+        defer self.budget.refused_capacity = refused;
+        self.guid_read_refusal = null;
+        o.guid_index.ensure(o, self.base()) catch {
+            // ensure has already freed the partial map. A heap failure alone
+            // says nothing about whether a retry can fit under this cap.
+            if (self.budget.refused_capacity)
+                self.guid_read_refusal = .{ .revision = o.revision, .headroom = self.budget.headroom() };
+            return self.committedReader().findRootGuid(guid);
+        };
+        return o.guid_index.findIndexed(o, guid[0..22].*);
+    }
+
     // Hold the owner lock through query and extraction. Mutation can free the
     // cached index and the context borrows this owner's mutable reader.
     pub fn semanticContext(self: *Owner) *semantic.Context {
@@ -678,6 +708,7 @@ pub const Owner = struct {
     /// memory that can be evicted so an OutOfMemory mutation can retry.
     pub fn hasReclaimableCaches(self: *const Owner) bool {
         return self.property_index != null or
+            (self.overlay.guid_index.revision != null and self.overlay.pending == null) or
             self.prepared_semantics != null or
             self.overlay.reference_index != null or
             self.overlay.arena.hasFreeIndexRuns();
@@ -688,6 +719,7 @@ pub const Owner = struct {
     pub fn reclaimCachesForRetry(self: *Owner) bool {
         if (!self.hasReclaimableCaches()) return false;
         self.invalidatePropertyIndex();
+        if (self.overlay.pending == null) self.overlay.guid_index.clear(self.overlay.allocator);
         if (self.prepared_semantics) |*prepared| prepared.deinit();
         self.prepared_semantics = null;
         if (self.overlay.reference_index != null) {

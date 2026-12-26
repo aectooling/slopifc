@@ -1185,7 +1185,7 @@ pub const Batch = struct {
     }
     fn relationship(self: *Batch, ids: []const u64, set: u64, owner: Value, role: GuidRole) !u64 {
         const id = try self.guid(role, 0);
-        return self.o.createTyped(self.base, "IFCRELDEFINESBYPROPERTIES", &.{ .{ .string = &id }, owner, .omitted, .omitted, try self.refsValue(ids), .{ .ref = set } });
+        return checks.create(.property_batch, self.o, self.base, "IFCRELDEFINESBYPROPERTIES", &.{ .{ .string = &id }, owner, .omitted, .omitted, try self.refsValue(ids), .{ .ref = set } });
     }
     fn isType(self: *Batch, id: u64) !bool {
         const row = try rowFor(self.o, self.base, id);
@@ -1259,8 +1259,8 @@ pub const Batch = struct {
         const guid_value = try self.guid(.pset, 0);
         const members = try self.refsValue(properties_ids);
         const set = switch (kind) {
-            .property => try self.o.createTyped(self.base, "IFCPROPERTYSET", &.{ .{ .string = &guid_value }, owner, .{ .string = set_name }, .omitted, members }),
-            .quantity => try self.o.createTyped(self.base, "IFCELEMENTQUANTITY", &.{ .{ .string = &guid_value }, owner, .{ .string = set_name }, .omitted, .omitted, members }),
+            .property => try checks.create(.property_batch, self.o, self.base, "IFCPROPERTYSET", &.{ .{ .string = &guid_value }, owner, .{ .string = set_name }, .omitted, members }),
+            .quantity => try checks.create(.property_batch, self.o, self.base, "IFCELEMENTQUANTITY", &.{ .{ .string = &guid_value }, owner, .{ .string = set_name }, .omitted, .omitted, members }),
         };
         try self.assign(ids, null, set, owner, .rel_defines);
         try self.sync();
@@ -1717,7 +1717,7 @@ pub const Batch = struct {
             id.* = try self.o.createTyped(self.base, "IFCPROPERTYSINGLEVALUE", &.{ .{ .string = property.name }, .omitted, property.value, .omitted });
         }
         const guid_value = try self.guid(.type_pset, 0);
-        const created = try self.o.createTyped(self.base, "IFCPROPERTYSET", &.{ .{ .string = &guid_value }, owner, .{ .string = set_name }, .omitted, try self.refsValue(ids) });
+        const created = try checks.create(.property_batch, self.o, self.base, "IFCPROPERTYSET", &.{ .{ .string = &guid_value }, owner, .{ .string = set_name }, .omitted, try self.refsValue(ids) });
         try listed.append(self.a(), created);
         try self.o.setAttribute(self.base, holder, 5, try self.refsValue(listed.items));
         try self.sync();
