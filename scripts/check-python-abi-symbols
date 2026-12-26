@@ -14,7 +14,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ALLOWLIST = {
+    "slopifc_python_cancellation_flag",
+    "slopifc_native_clash_detect",
+    "slopifc_native_clash_report_json",
+    "slopifc_native_clash_report_close",
     "slopifc_native_geometry_prepare",
+    "slopifc_native_geometry_bodies",
     "slopifc_native_geometry_report_json",
     "slopifc_native_geometry_report_close",
     "slopifc_native_geometry_iterator_create",
@@ -53,6 +58,7 @@ ALLOWLIST = {
     "slopifc_close",
     "slopifc_python_close_owned",
     "slopifc_python_file_schema",
+    "slopifc_python_file_schema_bytes",
     "slopifc_python_entity_type",
     "slopifc_python_is_entity_type",
     "slopifc_python_text",
@@ -105,6 +111,7 @@ ALLOWLIST = {
     "slopifc_native_edit_is_closed",
     "slopifc_native_edit_get_revision",
     "slopifc_native_edit_get_state",
+    "slopifc_native_edit_read_state",
     "slopifc_native_edit_get_change_summary",
     "slopifc_native_edit_commit",
     "slopifc_native_edit_undo",
@@ -209,6 +216,7 @@ ALLOWLIST = {
     "slopifc_native_edit_delete",
     "slopifc_native_edit_delete_index",
     "slopifc_native_edit_remove_product",
+    "slopifc_native_edit_remove_products",
     "slopifc_native_edit_remove_relationship_member",
     "slopifc_native_edit_drop_property_set",
     "slopifc_native_edit_purge_unreferenced",

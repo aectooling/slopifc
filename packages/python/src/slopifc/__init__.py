@@ -54,6 +54,9 @@ __all__ = [
     "GeometryIterator",
     "CurveQuality",
     "GeometryError",
+    "Clash",
+    "ClashElement",
+    "ClashReport",
     "Mesh",
     "ProductCounts",
     "IfcReader",
@@ -603,6 +606,9 @@ def _require_entity_type(type_name: str) -> None:
         raise ValueError(f"unknown IFC entity type {type_name!r}")
 
 
+from .clash import Clash, ClashElement, ClashReport, detect_clashes as _detect_clashes
+
+
 class File:
     """A parsed IFC file.
 
@@ -634,6 +640,8 @@ class File:
         if not handle:  # None after close(), null once a garbage cycle freed the file
             raise RuntimeError("file is closed")
         return handle
+
+    detect_clashes = _detect_clashes
 
     def prepare_geometry(self, options: GeometryOptions | None = None, *, copy: bool = True,
                          workers: int | None = None, implicit_instancing: bool = False) -> Geometry:

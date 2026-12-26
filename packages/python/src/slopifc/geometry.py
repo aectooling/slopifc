@@ -543,6 +543,27 @@ def _selected_ids(model: File, options: GeometryOptions) -> set[int] | None:
     return selected
 
 
+def _prepare_native(model, file, options, workers, snapshot_owner, *, instancing=False, cancellation=None):
+    """Prepare into the caller's owner under the model lock, without materializing arrays."""
+    from . import _lib, _last_error, _NativeOwner, _OWNED_GEOMETRY_REPORT
+
+    _configure(_lib)
+    native = _native_options(model, options, workers, instancing)
+    diagnostics = _NativeOwner(_OWNED_GEOMETRY_REPORT)
+    try:
+        status = _lib.slopifc_native_geometry_prepare(
+            file, ctypes.byref(native), cancellation, ctypes.byref(snapshot_owner.pointer),
+            ctypes.byref(diagnostics.pointer))
+        message = _last_error() if status else ""
+        report = _report_dict(_lib, diagnostics.pointer) if diagnostics.pointer else None
+        if status:
+            _raise_status(status, message, report)
+        return report
+    finally:
+        if diagnostics.pointer:
+            diagnostics.close()
+
+
 def prepare_geometry(model: File, options: GeometryOptions | None = None, *, copy: bool = True,
                      workers: int | None = None, implicit_instancing: bool = False) -> Geometry:
     """Tessellate a model into owned arrays. Requires ``slopifc[numpy]``.
@@ -554,7 +575,7 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
         import numpy as np
     except ImportError as exc:
         raise ImportError('Python geometry requires NumPy: pip install "slopifc[numpy]"') from exc
-    from . import _lib, _last_error, _NativeOwner, _OWNED_GEOMETRY_SNAPSHOT, _OWNED_GEOMETRY_REPORT
+    from . import _lib, _NativeOwner, _OWNED_GEOMETRY_SNAPSHOT
 
     if options is None:
         options = GeometryOptions()
@@ -566,24 +587,13 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
     if not isinstance(implicit_instancing, bool):
         raise TypeError("implicit_instancing must be bool")
     snapshot_owner = _NativeOwner(_OWNED_GEOMETRY_SNAPSHOT)
-    report_owner = _NativeOwner(_OWNED_GEOMETRY_REPORT)
     handle = snapshot_owner.pointer
-    report_handle = report_owner.pointer
-    report = None
     try:
         # Guard the native call too: a pending signal can raise as ctypes returns.
         # ctypes releases the GIL: serialize preparation and close on this file.
         with model._lock:
             file = model._open()  # keeps the native file if another thread closes it
-            _configure(_lib)
-            native = _native_options(model, options, workers, implicit_instancing)
-            status = _lib.slopifc_native_geometry_prepare(
-                file, ctypes.byref(native), None, ctypes.byref(handle), ctypes.byref(report_handle))
-            message = _last_error() if status else ""
-            if report_handle:
-                report = _report_dict(_lib, report_handle)
-            if status:
-                _raise_status(status, message, report)
+            report = _prepare_native(model, file, options, workers, snapshot_owner, instancing=implicit_instancing)
         retained = None
         if not copy:
             retained = _RetainedOwner(snapshot_owner, model._lock)
@@ -592,12 +602,8 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
                                 opening_fallbacks=_lib.slopifc_geometry_opening_fallbacks(handle))
         return _instance_shared_ranges(result) if implicit_instancing else result
     finally:
-        try:
-            if snapshot_owner is not None and handle:
-                snapshot_owner.close()
-        finally:
-            if report_handle:
-                report_owner.close()
+        if snapshot_owner is not None and handle:
+            snapshot_owner.close()
 
 
 def _instance_shared_ranges(snapshot: Geometry) -> Geometry:
