@@ -416,3 +416,73 @@ def test_review_356_regressions_truncation_bounded_list_provenance_duplicates_wo
         work=19,
     )
     assert st19 == "complete" and len(grps19) == 1 and grps19[0]["delta"] is not None
+
+    # 6. Round-2 regressions: stable Unit / EnumerationReference / subtype on list properties
+    #    and preview_bytes-independent canonical numeric list multiplicity & ordering.
+    def list_prop_models(kind: str, vals: list[str], refs: tuple[str, str], extra: str = "") -> str:
+        return extra + "".join(
+            wall(k)
+            + f"#{k+1}=IFCPROPERTY{kind}('Data',$,({v}),{ref});\n"
+            + f"#{k+2}=IFCPROPERTYSET('{g(k+2)}',$,'Pset_Test',$,(#{k+1}));\n"
+            + f"#{k+3}=IFCRELDEFINESBYPROPERTIES('{g(k+3)}',$,$,$,(#{k}),#{k+2});\n"
+            for k, v, ref in zip([10, 20], vals, refs)
+        )
+
+    units = (
+        "#100=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);\n"
+        "#101=IFCSIUNIT(*,.LENGTHUNIT.,.CENTI.,.METRE.);\n"
+    )
+    enums = (
+        "#100=IFCPROPERTYENUMERATION('Colors',(IFCLABEL('A'),IFCLABEL('X')),$);\n"
+        "#101=IFCPROPERTYENUMERATION('Sizes',(IFCLABEL('A'),IFCLABEL('X')),$);\n"
+    )
+    # Same Unit -> 1 group of 2; different Unit (mm vs cm) -> 2 groups of 1
+    st, grps = run_cmp(
+        "unit_same",
+        list_prop_models("LISTVALUE", ["IFCLENGTHMEASURE(1.),IFCLENGTHMEASURE(9.)"] * 2, ("#100", "#100"), units),
+        list_prop_models("LISTVALUE", ["IFCLENGTHMEASURE(1.)"] * 2, ("#100", "#100"), units),
+        "properties",
+    )
+    assert st == "complete" and len(grps) == 1 and grps[0]["count"] == 2
+    st, grps = run_cmp(
+        "unit_diff",
+        list_prop_models("LISTVALUE", ["IFCLENGTHMEASURE(1.),IFCLENGTHMEASURE(9.)"] * 2, ("#100", "#101"), units),
+        list_prop_models("LISTVALUE", ["IFCLENGTHMEASURE(1.)"] * 2, ("#100", "#101"), units),
+        "properties",
+    )
+    assert st == "complete" and len(grps) == 2 and all(q["count"] == 1 for q in grps)
+
+    # Same EnumerationReference -> 1 group of 2; Colors vs Sizes -> 2 groups of 1
+    st, grps = run_cmp(
+        "enum_same",
+        list_prop_models("ENUMERATEDVALUE", ["IFCLABEL('A'),IFCLABEL('X')"] * 2, ("#100", "#100"), enums),
+        list_prop_models("ENUMERATEDVALUE", ["IFCLABEL('A')"] * 2, ("#100", "#100"), enums),
+        "properties",
+    )
+    assert st == "complete" and len(grps) == 1 and grps[0]["count"] == 2
+    st, grps = run_cmp(
+        "enum_diff",
+        list_prop_models("ENUMERATEDVALUE", ["IFCLABEL('A'),IFCLABEL('X')"] * 2, ("#100", "#101"), enums),
+        list_prop_models("ENUMERATEDVALUE", ["IFCLABEL('A')"] * 2, ("#100", "#101"), enums),
+        "properties",
+    )
+    assert st == "complete" and len(grps) == 2 and all(q["count"] == 1 for q in grps)
+
+    # Numeric spelling variants [1., 1.0] vs [1., 1.] and [2.5, 2.E0] vs [2.5, 2.] stay 1 group at both preview_bytes=1 and 4096
+    for cap in (1, 4096):
+        st, grps = run_cmp(
+            f"mult_{cap}",
+            list_prop_models("LISTVALUE", ["IFCREAL(7.),IFCREAL(1.),IFCREAL(1.0)", "IFCREAL(7.),IFCREAL(1.),IFCREAL(1.)"], ("$", "$")),
+            list_prop_models("LISTVALUE", ["IFCREAL(7.)"] * 2, ("$", "$")),
+            "properties",
+            preview_bytes=cap,
+        )
+        assert st == "complete" and len(grps) == 1 and grps[0]["count"] == 2 and grps[0]["delta"]["removed"][0]["count"] == 2
+        st, grps = run_cmp(
+            f"ord_{cap}",
+            list_prop_models("LISTVALUE", ["IFCREAL(7.),IFCREAL(2.5),IFCREAL(2.E0)", "IFCREAL(7.),IFCREAL(2.5),IFCREAL(2.)"], ("$", "$")),
+            list_prop_models("LISTVALUE", ["IFCREAL(7.)"] * 2, ("$", "$")),
+            "properties",
+            preview_bytes=cap,
+        )
+        assert st == "complete" and len(grps) == 1 and grps[0]["count"] == 2 and len(grps[0]["delta"]["removed"]) == 2

@@ -2079,6 +2079,11 @@ fn propertyGroupOverride(run: *Run, left_opt: ?routing.Field, right_opt: ?routin
                 const lcount = ls.borrow.attributeCount(lrow);
                 const rcount = rs.borrow.attributeCount(rrow);
                 var extra_equal = lcount == rcount;
+                var ctx_sha = std.crypto.hash.sha2.Sha256.init(.{});
+                const type_len: u32 = @intCast(ltype.len);
+                ctx_sha.update(std.mem.asBytes(&type_len));
+                ctx_sha.update(ltype);
+                ctx_sha.update(std.mem.asBytes(&lcount));
                 if (extra_equal) {
                     var ai: u16 = 3;
                     while (ai < lcount) : (ai += 1) {
@@ -2088,12 +2093,15 @@ fn propertyGroupOverride(run: *Run, left_opt: ?routing.Field, right_opt: ?routin
                             extra_equal = false;
                             break;
                         }
+                        ctx_sha.update(&ld.bytes);
                     }
                 }
                 if (extra_equal) {
                     const lraw = ls.borrow.attribute(lrow, 2) orelse "";
                     const rraw = rs.borrow.attribute(rrow, 2) orelse "";
-                    if (try groups_mod.computeListDelta(result.arena(), run.a, &ls.evidence, &rs.evidence, lraw, rraw, result.preview_bytes, control)) |delta| {
+                    if (try groups_mod.computeListDelta(result.arena(), run.a, &ls.evidence, &rs.evidence, lraw, rraw, result.preview_bytes, control)) |raw_delta| {
+                        var delta = raw_delta;
+                        delta.context_digest = ctx_sha.finalResult();
                         return .{ .list_delta = delta };
                     }
                 }

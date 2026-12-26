@@ -45,6 +45,9 @@ pub const DeltaItem = struct {
 pub const ListDelta = struct {
     removed: []const DeltaItem = &.{},
     added: []const DeltaItem = &.{},
+    /// Optional canonical context digest (e.g., list property subtype + stable
+    /// extra attributes such as Unit or EnumerationReference).
+    context_digest: ?[32]u8 = null,
 };
 
 pub const PathStep = struct {
@@ -264,20 +267,26 @@ const RawDeltaEntry = struct {
     label: []const u8,
     digest: ?[32]u8,
 
+    /// Sort digest-bearing items strictly by canonical digest (completely
+    /// independent of display label / preview_bytes); label is only a
+    /// deterministic tie-breaker for choosing the representative display text.
     fn less(_: void, x: RawDeltaEntry, y: RawDeltaEntry) bool {
-        const ord = std.mem.order(u8, x.label, y.label);
-        if (ord != .eq) return ord == .lt;
-        if (x.digest == null and y.digest == null) return false;
-        if (x.digest == null) return true;
-        if (y.digest == null) return false;
-        return std.mem.order(u8, &x.digest.?, &y.digest.?) == .lt;
+        if (x.digest != null or y.digest != null) {
+            if (x.digest == null) return true;
+            if (y.digest == null) return false;
+            const dig_ord = std.mem.order(u8, &x.digest.?, &y.digest.?);
+            if (dig_ord != .eq) return dig_ord == .lt;
+            return std.mem.order(u8, x.label, y.label) == .lt;
+        }
+        return std.mem.order(u8, x.label, y.label) == .lt;
     }
 
     fn eql(x: RawDeltaEntry, y: RawDeltaEntry) bool {
-        if (!std.mem.eql(u8, x.label, y.label)) return false;
-        if (x.digest == null and y.digest == null) return true;
-        if (x.digest == null or y.digest == null) return false;
-        return std.mem.eql(u8, &x.digest.?, &y.digest.?);
+        if (x.digest != null or y.digest != null) {
+            if (x.digest == null or y.digest == null) return false;
+            return std.mem.eql(u8, &x.digest.?, &y.digest.?);
+        }
+        return std.mem.eql(u8, x.label, y.label);
     }
 };
 
@@ -534,6 +543,7 @@ fn valueEql(a_opt: ?result_mod.Value, b_opt: ?result_mod.Value) bool {
 fn hashDelta(h: *std.hash.Wyhash, d_opt: ?ListDelta) void {
     if (d_opt) |d| {
         h.update(&.{1});
+        hashOptDigest(h, d.context_digest);
         for ([_][]const DeltaItem{ d.removed, d.added }) |side| {
             const len: u64 = side.len;
             h.update(std.mem.asBytes(&len));
@@ -570,7 +580,9 @@ fn deltaSliceEql(x: []const DeltaItem, y: []const DeltaItem) bool {
 fn deltaEql(a_opt: ?ListDelta, b_opt: ?ListDelta) bool {
     if (a_opt == null and b_opt == null) return true;
     if (a_opt == null or b_opt == null) return false;
-    return deltaSliceEql(a_opt.?.removed, b_opt.?.removed) and deltaSliceEql(a_opt.?.added, b_opt.?.added);
+    return optDigestEql(a_opt.?.context_digest, b_opt.?.context_digest) and
+        deltaSliceEql(a_opt.?.removed, b_opt.?.removed) and
+        deltaSliceEql(a_opt.?.added, b_opt.?.added);
 }
 
 fn optDigestEql(a_opt: ?[32]u8, b_opt: ?[32]u8) bool {
@@ -984,6 +996,10 @@ fn groupLess(_: void, x: Group, y: Group) bool {
     if (bd_ord != .eq) return bd_ord == .lt;
     const ad_ord = optDigestOrder(x.key_after_digest, y.key_after_digest);
     if (ad_ord != .eq) return ad_ord == .lt;
+    const x_ctx: ?[32]u8 = if (x.delta) |d| d.context_digest else null;
+    const y_ctx: ?[32]u8 = if (y.delta) |d| d.context_digest else null;
+    const ctx_ord = optDigestOrder(x_ctx, y_ctx);
+    if (ctx_ord != .eq) return ctx_ord == .lt;
     return x.first_entry < y.first_entry;
 }
 
@@ -1420,5 +1436,69 @@ test "compare groups: preview truncation, bounded/list properties, provenance, d
             }
         }
         _ = a;
+    }
+
+    // 6. Round-2 regressions: list property stable Unit/EnumerationReference/subtype &
+    //    preview_bytes-independent numeric list multiplicity/ordering.
+    {
+        const units =
+            "#100=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);\n" ++
+            "#101=IFCSIUNIT(*,.LENGTHUNIT.,.CENTI.,.METRE.);\n";
+        const before_units = header ++ units ++
+            "#10=IFCWALL('0Cmp000000000000000010',$,'W',$,$,$,$,$,$);\n" ++
+            "#11=IFCPROPERTYLISTVALUE('Data',$,(IFCLENGTHMEASURE(1.),IFCLENGTHMEASURE(9.)),#100);\n" ++
+            "#12=IFCPROPERTYSET('0Cmp000000000000000012',$,'Pset_Test',$,(#11));\n" ++
+            "#13=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000013',$,$,$,(#10),#12);\n" ++
+            "#20=IFCWALL('0Cmp000000000000000020',$,'W',$,$,$,$,$,$);\n" ++
+            "#21=IFCPROPERTYLISTVALUE('Data',$,(IFCLENGTHMEASURE(1.),IFCLENGTHMEASURE(9.)),#101);\n" ++
+            "#22=IFCPROPERTYSET('0Cmp000000000000000022',$,'Pset_Test',$,(#21));\n" ++
+            "#23=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000023',$,$,$,(#20),#22);\n" ++ footer;
+        const after_units = header ++ units ++
+            "#10=IFCWALL('0Cmp000000000000000010',$,'W',$,$,$,$,$,$);\n" ++
+            "#11=IFCPROPERTYLISTVALUE('Data',$,(IFCLENGTHMEASURE(1.)),#100);\n" ++
+            "#12=IFCPROPERTYSET('0Cmp000000000000000012',$,'Pset_Test',$,(#11));\n" ++
+            "#13=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000013',$,$,$,(#10),#12);\n" ++
+            "#20=IFCWALL('0Cmp000000000000000020',$,'W',$,$,$,$,$,$);\n" ++
+            "#21=IFCPROPERTYLISTVALUE('Data',$,(IFCLENGTHMEASURE(1.)),#101);\n" ++
+            "#22=IFCPROPERTYSET('0Cmp000000000000000022',$,'Pset_Test',$,(#21));\n" ++
+            "#23=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000023',$,$,$,(#20),#22);\n" ++ footer;
+        const res = try ct.compareSources(before_units, after_units, .{
+            .group = .same_change,
+            .categories = types.Categories.init(.{ .properties = true }),
+        });
+        defer res.destroy();
+        try t.expectEqual(@as(usize, 2), res.groups.len);
+    }
+
+    {
+        const before_num = header ++
+            "#10=IFCWALL('0Cmp000000000000000010',$,'W',$,$,$,$,$,$);\n" ++
+            "#11=IFCPROPERTYLISTVALUE('Data',$,(IFCREAL(7.),IFCREAL(1.),IFCREAL(1.0)),$);\n" ++
+            "#12=IFCPROPERTYSET('0Cmp000000000000000012',$,'Pset_Test',$,(#11));\n" ++
+            "#13=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000013',$,$,$,(#10),#12);\n" ++
+            "#20=IFCWALL('0Cmp000000000000000020',$,'W',$,$,$,$,$,$);\n" ++
+            "#21=IFCPROPERTYLISTVALUE('Data',$,(IFCREAL(7.),IFCREAL(1.),IFCREAL(1.)),$);\n" ++
+            "#22=IFCPROPERTYSET('0Cmp000000000000000022',$,'Pset_Test',$,(#21));\n" ++
+            "#23=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000023',$,$,$,(#20),#22);\n" ++ footer;
+        const after_num = header ++
+            "#10=IFCWALL('0Cmp000000000000000010',$,'W',$,$,$,$,$,$);\n" ++
+            "#11=IFCPROPERTYLISTVALUE('Data',$,(IFCREAL(7.)),$);\n" ++
+            "#12=IFCPROPERTYSET('0Cmp000000000000000012',$,'Pset_Test',$,(#11));\n" ++
+            "#13=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000013',$,$,$,(#10),#12);\n" ++
+            "#20=IFCWALL('0Cmp000000000000000020',$,'W',$,$,$,$,$,$);\n" ++
+            "#21=IFCPROPERTYLISTVALUE('Data',$,(IFCREAL(7.)),$);\n" ++
+            "#22=IFCPROPERTYSET('0Cmp000000000000000022',$,'Pset_Test',$,(#21));\n" ++
+            "#23=IFCRELDEFINESBYPROPERTIES('0Cmp000000000000000023',$,$,$,(#20),#22);\n" ++ footer;
+        for ([_]u32{ 1, 4096 }) |cap| {
+            const res = try ct.compareSources(before_num, after_num, .{
+                .group = .same_change,
+                .categories = types.Categories.init(.{ .properties = true }),
+                .limits = .{ .preview_bytes = cap },
+            });
+            defer res.destroy();
+            try t.expectEqual(@as(usize, 1), res.groups.len);
+            try t.expectEqual(@as(u64, 2), res.groups[0].count);
+            try t.expectEqual(@as(u32, 2), res.groups[0].delta.?.removed[0].count);
+        }
     }
 }
