@@ -257,7 +257,8 @@ with slopifc.open_for_edit("input.ifc") as model:
   `add_swept_solids` take `ring_points` (`ringPoints`), `ring_offsets`, and
   `profile_ring_offsets` (outer outline first, then optional void holes for
   extrusions) with at most 100,000 corners without holes, or 16,384 corners
-  with holes, and coordinates within the binary32 range. In `add_products`,
+  with holes (bounded by 4,000,000 edge comparisons and 16,000,000 sweep
+  steps), and coordinates within the binary32 range. In `add_products`,
   `predefined_types` populates `PredefinedType`, `ShapeType`, or (in IFC2X3)
   `OperationType` (such as on `IfcTransportElement`).
 - `add_storeys(building_id, [{"name": "Upper", "elevation": 3.5}])` adds

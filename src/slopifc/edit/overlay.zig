@@ -83,22 +83,35 @@ pub const BuilderFailure = struct {
     ring: ?u32 = null,
     table_row: ?u32 = null,
 
-    pub fn withDetail(self: BuilderFailure, text: []const u8) BuilderFailure {
+    fn setDetail(self: BuilderFailure, text: []const u8, kind: DetailKind) BuilderFailure {
         var out = self;
-        const n = @min(text.len, out.detail_buf.len);
-        @memcpy(out.detail_buf[0..n], text[0..n]);
-        out.detail_len = @intCast(n);
-        out.detail_kind = if (n == 0) .none else .value;
+        if (text.len == 0) {
+            out.detail_len = 0;
+            out.detail_kind = .none;
+            return out;
+        }
+        if (text.len <= out.detail_buf.len) {
+            @memcpy(out.detail_buf[0..text.len], text);
+            out.detail_len = @intCast(text.len);
+        } else {
+            // Cut at a valid UTF-8 codepoint boundary and append "..." so long
+            // identifiers or attribute lists are never silently clipped.
+            var n: usize = out.detail_buf.len - 3;
+            while (n > 0 and (text[n] & 0xC0) == 0x80) n -= 1;
+            @memcpy(out.detail_buf[0..n], text[0..n]);
+            @memcpy(out.detail_buf[n..][0..3], "...");
+            out.detail_len = @intCast(n + 3);
+        }
+        out.detail_kind = kind;
         return out;
     }
 
+    pub fn withDetail(self: BuilderFailure, text: []const u8) BuilderFailure {
+        return self.setDetail(text, .value);
+    }
+
     pub fn withMessage(self: BuilderFailure, text: []const u8) BuilderFailure {
-        var out = self;
-        const n = @min(text.len, out.detail_buf.len);
-        @memcpy(out.detail_buf[0..n], text[0..n]);
-        out.detail_len = @intCast(n);
-        out.detail_kind = if (n == 0) .none else .message;
-        return out;
+        return self.setDetail(text, .message);
     }
 
     pub fn detailText(self: *const BuilderFailure) []const u8 {

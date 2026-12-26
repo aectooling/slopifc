@@ -348,15 +348,15 @@ const sweepKindCount = Object.keys(IfcSweepKind).length
 const productKindCount = Object.keys(IfcProductKind).length
 
 /** A real array, read once by index. Each entry is a string, null or undefined. */
-function copyNames(builder: string, names: unknown): (string | undefined)[] {
-  if (!Array.isArray(names)) invalidColumn(builder, 'names', 'names must be an array', 'Pass names as an array with one string, null or undefined per row, or omit it.')
+function copyNames(builder: string, names: unknown, col = 'names'): (string | undefined)[] {
+  if (!Array.isArray(names)) invalidColumn(builder, col, `${col} must be an array`, `Pass ${col} as an array with one string, null or undefined per row, or omit it.`)
   const length = names.length
   const copy = new Array<string | undefined>(length)
   for (let index = 0; index < length; index++) {
     const name: unknown = names[index]
     if (name === undefined || name === null) { copy[index] = undefined; continue }
-    if (typeof name !== 'string') invalidColumn(builder, 'names', `name ${index} is a ${typeof name}, not a string`, 'Pass one string, null or undefined per row.', index)
-    try { validateEditString(name) } catch { invalidColumn(builder, 'names', `name ${index} contains a lone UTF-16 surrogate`, 'Pass well-formed Unicode names.', index) }
+    if (typeof name !== 'string') invalidColumn(builder, col, `${col}[${index}] is a ${typeof name}, not a string`, 'Pass one string, null or undefined per row.', index)
+    try { validateEditString(name) } catch { invalidColumn(builder, col, `${col}[${index}] contains a lone UTF-16 surrogate`, `Pass well-formed Unicode text in ${col}.`, index) }
     copy[index] = name
   }
   return copy
@@ -460,15 +460,27 @@ function copyAttributes(input: IfcProductAttributes, rows: number): IfcProductAt
     const values = input[key]
     if (values === undefined) continue
     rowsMatch('products', key, values.length, rows)
-    copy[key] = copyNames('products', values)
+    const copied = copyNames('products', values, key)
+    if (key === 'predefinedTypes') {
+      for (let row = 0; row < copied.length; row++) {
+        const item = copied[row]
+        if (item !== undefined && !/^[A-Za-z][A-Za-z0-9_]*$/.test(item)) {
+          const shown = JSON.stringify(item.length > 64 ? `${item.slice(0, 64)}...` : item)
+          invalidColumn('products', 'predefinedTypes', `predefinedTypes[${row}] has invalid enumeration identifier ${shown}`, 'Use an ASCII IFC enumeration identifier (letters, digits and underscores, starting with a letter), or null to omit.', row)
+        }
+      }
+    }
+    copy[key] = copied
   }
   for (const key of ['overallHeights', 'overallWidths'] as const) {
     const values = input[key]
     if (values === undefined) continue
     rowsMatch('products', key, values.length, rows)
-    copy[key] = copyArray<number | null | undefined, number | undefined>(values, value => {
+    copy[key] = copyArray<number | null | undefined, number | undefined>(values, (value, row) => {
       if (value == null) return undefined
-      if (!Number.isFinite(value) || value <= 0) throw new IfcInvalidArgumentError(`${key} must contain positive finite dimensions`)
+      if (!Number.isFinite(value) || value <= 0) {
+        invalidColumn('products', key, `${key} must contain positive finite dimensions`, `Pass positive finite numbers in ${key}, or null to omit.`, row)
+      }
       return value
     })
   }

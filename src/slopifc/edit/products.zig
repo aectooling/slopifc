@@ -483,10 +483,16 @@ fn checkAttributes(o: *edit.EditOverlay, base: edit.Base, cache: *LayoutCache, s
             validateName(schema, v[k].string) catch |err| return c.fail(o, err, .{ .row = row_index, .column = col });
         }
         if (v[3] != .omitted and v[3] != .enumeration) return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = "predefinedTypes" });
+        if (v[3] == .enumeration and !edit.values.identifier(v[3].enumeration))
+            return c.fail(o, error.InvalidProductColumns, (c.Failure{ .row = row_index, .column = "predefinedTypes" }).withMessage("invalid enumeration identifier"));
         if (v[3] == .enumeration and std.ascii.eqlIgnoreCase(v[3].enumeration, "USERDEFINED") and v[2] == .omitted)
             return c.fail(o, error.InvalidProductColumns, (c.Failure{ .row = row_index, .column = "objectTypes" }).withDetail("USERDEFINED"));
         for (v[5..7], [_][]const u8{ "overallHeights", "overallWidths" }) |dim, col| {
-            if (dim != .omitted and (dim != .real64 or !std.math.isFinite(dim.real64) or dim.real64 <= 0))
+            if (dim == .omitted) continue;
+            if (dim != .real64) return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = col });
+            if (!std.math.isFinite(dim.real64))
+                return c.fail(o, error.InvalidProductColumns, (c.Failure{ .row = row_index, .column = col }).withMessage("non-finite dimension"));
+            if (dim.real64 <= 0)
                 return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = col });
         }
         if (v[7] != .list and v[7] != .omitted) return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = "extraRepresentations" });
@@ -495,7 +501,7 @@ fn checkAttributes(o: *edit.EditOverlay, base: edit.Base, cache: *LayoutCache, s
     const layout = cache.resolve(base, kind, attrs.type_name) catch |err| return c.fail(o, err, .{ .row = row_index, .column = if (attrs.type_name == .string) "typeNames" else "kinds" });
     if ((kind == .space) != layout.space) return c.fail(o, error.UnsupportedAuthoringType, .{ .row = row_index, .column = "typeNames" });
     for (attrs.shapes) |shape| {
-        if (shape != .ref) return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = "extraRepresentations" });
+        if (shape != .ref or shape.ref == 0) return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = "extraRepresentations" });
         const entry = c.lookup(o, base, shape.ref) orelse return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = "extraRepresentations", .entity = shape.ref });
         if (entry.type_id != schema.entityIndex("IFCSHAPEREPRESENTATION").?) return c.fail(o, error.InvalidProductColumns, .{ .row = row_index, .column = "extraRepresentations", .entity = shape.ref, .entity_type = if (entry.type_id != edit.unknown_type) schema.entityName(entry.type_id) else "" });
         const slot = try shapes.getOrPut(o.allocator, shape.ref);
@@ -527,7 +533,10 @@ pub fn addProducts(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids: [
     if (input.items.len != 0 or input.body_context != 0) try c.bodyContext(o, base, input.body_context);
     try checkOwnerHistory(o, base, input.owner_history);
 
-    var decoded = if (input.attributes) |bytes| try edit.values.decode(o.allocator, bytes) else null;
+    var decoded = if (input.attributes) |bytes|
+        edit.values.decodeUnchecked(o.allocator, bytes) catch |err| return c.fail(o, err, .{ .column = "attributes" })
+    else
+        null;
     defer if (decoded) |*tree| tree.deinit();
     const attributes: []const Value = if (decoded) |tree| blk: {
         if (tree.value != .list or tree.value.list.len != count) return c.fail(o, error.InvalidProductColumns, .{ .column = "attributes" });

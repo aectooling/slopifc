@@ -332,7 +332,8 @@ subclasses are read through their internal slots.
   `IfcLocalPlacement`) remain subject to binary32 coordinate precision
   against `IfcGeometricRepresentationContext.Precision` under strict
   geometry preparation, the same as `createTyped`. A
-  profile has at most 100,000 corners (points), or 16,384 with voids/holes,
+  profile has at most 100,000 corners (points), or 16,384 with voids/holes
+  (bounded by 4,000,000 edge comparisons and 16,000,000 sweep steps),
   and coordinates within the binary32 range. Only extrusions take voids. A voided slab:
 
   ```ts

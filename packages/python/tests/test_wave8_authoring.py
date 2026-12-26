@@ -81,17 +81,65 @@ def test_voided_plate_accepts_500_holes_and_validates_and_renders(tmp_path):
 
 
 def test_voided_plate_over_limit_names_both_actual_corners_and_limit():
-    """#279: Exceeding max_voided_points (16,384) includes both actual count and limit."""
+    """#279: Exceeding corner, sweep-step, and edge-comparison limits each report their exact ceiling."""
     with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
         model.bootstrap("P")
+        # 1) Voided corner limit (16,388 > 16,384).
         with pytest.raises(slopifc.IfcEditError) as exc_info:
             _make_voided_plate(model, 2048)  # 4 + 2048 * 8 = 16388 corners
         err = exc_info.value
         assert err.code == "invalid_profile"
         assert err.column == "ringPoints"
         assert err.request_index == 0
-        msg = str(err)
-        assert "16388 corners, at most 16384 in an outline with holes" in msg
+        assert "16388 corners, at most 16384 in an outline with holes" in str(err)
+
+        # 2) Sweep-step limit: 2,000 stacked horizontal slots (8,004 corners).
+        stacked_rings = [[(0.0, 0.0), (100.0, 0.0), (100.0, 50.0), (0.0, 50.0)]]
+        for k in range(2000):
+            y0 = 0.02 + k * 0.024
+            y1 = y0 + 0.01
+            stacked_rings.append([(1.0, y0), (99.0, y0), (99.0, y1), (1.0, y1)])
+        with pytest.raises(slopifc.IfcEditError) as exc_sweep:
+            model.add_swept_solids({
+                "profile_kinds": np.array([IfcProfileKind.POLYLINE], np.uint8),
+                "profile_parameters": np.zeros((1, 4)),
+                "placements": {"positions": np.zeros((1, 3))},
+                "kinds": np.array([IfcSweepKind.EXTRUSION], np.uint8),
+                "directions": np.array([[0.0, 0.0, 1.0]]),
+                "depths_or_angles": np.array([0.1]),
+                "ring_points": np.array([p for ring in stacked_rings for p in ring], dtype=np.float64),
+                "ring_offsets": np.cumsum([0, *map(len, stacked_rings)]).astype(np.uint64),
+                "profile_ring_offsets": np.array([0, len(stacked_rings)], np.uint64),
+            })
+        assert exc_sweep.value.code == "invalid_profile"
+        assert exc_sweep.value.column == "ringPoints"
+        assert "8004 corners, exceeded 16000000 sweep steps" in str(exc_sweep.value)
+
+        # 3) Edge-comparison limit: 1,500 parallel diagonal slots whose 2D AABBs all overlap (6,004 corners).
+        diag_rings = [[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]]
+        for k in range(1500):
+            off = k * 0.02
+            diag_rings.append([
+                (1.0 + off, 50.0 - off),
+                (41.0 + off, 90.0 - off),
+                (41.0 + off + 0.006, 90.0 - off - 0.006),
+                (1.0 + off + 0.006, 50.0 - off - 0.006),
+            ])
+        with pytest.raises(slopifc.IfcEditError) as exc_cmp:
+            model.add_swept_solids({
+                "profile_kinds": np.array([IfcProfileKind.POLYLINE], np.uint8),
+                "profile_parameters": np.zeros((1, 4)),
+                "placements": {"positions": np.zeros((1, 3))},
+                "kinds": np.array([IfcSweepKind.EXTRUSION], np.uint8),
+                "directions": np.array([[0.0, 0.0, 1.0]]),
+                "depths_or_angles": np.array([0.1]),
+                "ring_points": np.array([p for ring in diag_rings for p in ring], dtype=np.float64),
+                "ring_offsets": np.cumsum([0, *map(len, diag_rings)]).astype(np.uint64),
+                "profile_ring_offsets": np.array([0, len(diag_rings)], np.uint64),
+            })
+        assert exc_cmp.value.code == "invalid_profile"
+        assert exc_cmp.value.column == "ringPoints"
+        assert "6004 corners, exceeded 4000000 edge comparisons" in str(exc_cmp.value)
 
 
 def test_add_products_reports_exact_columns_and_invalid_enum_values():
@@ -150,6 +198,29 @@ def test_add_products_reports_exact_columns_and_invalid_enum_values():
             model.add_products(door | {"predefined_types": ["USERDEFINED"]})
         assert exc_userdef.value.column == "objectTypes"
         assert "USERDEFINED" in str(exc_userdef.value)
+
+        # Malformed enum identifiers in multi-row batch preserve exact column and row index (not bare ValueError).
+        two_doors = {
+            "type_names": ["IfcDoor", "IfcDoor"],
+            "containers": [ids.storey, ids.storey],
+            "body_context": ids.body_context,
+            "placements": [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+            "items": np.array([solid, solid], np.uint64),
+            "item_offsets": [0, 1, 2],
+        }
+        for bad_enum in ("DOOR ", 'DOOR"', "DOOR\n", "DOOR\x00", "D\u00d6\u00d6R", ""):
+            with pytest.raises(slopifc.IfcEditError) as exc_malformed:
+                model.add_products(two_doors | {"predefined_types": ["DOOR", bad_enum]})
+            assert exc_malformed.value.code == "invalid_columns"
+            assert exc_malformed.value.column == "predefinedTypes"
+            assert exc_malformed.value.request_index == 1
+            assert 'column "predefinedTypes", row 1' in str(exc_malformed.value)
+
+        # Over-256-char unknown ASCII enum identifier reports ellipsis instead of silent clipping.
+        with pytest.raises(slopifc.IfcEditError) as exc_long:
+            model.add_products(door | {"predefined_types": ["A" * 300]})
+        assert exc_long.value.column == "predefinedTypes"
+        assert "..." in str(exc_long.value)
 
 
 def test_add_products_ifc2x3_operation_type_and_required_attribute_diagnostics(tmp_path):

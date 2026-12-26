@@ -2346,3 +2346,23 @@ test "addProducts reports exact columns, invalid enum values, IFC2X3 required at
         }
     }
 }
+
+test "BuilderFailure truncates overlong details with ellipsis on a valid UTF-8 boundary" {
+    const long_ascii: [300]u8 = @splat('Z');
+    const f_ascii = (edit.BuilderFailure{}).withDetail(&long_ascii);
+    try t.expectEqual(@as(usize, 256), f_ascii.detailText().len);
+    try t.expect(std.mem.endsWith(u8, f_ascii.detailText(), "..."));
+
+    // 252 'a' bytes + 2-byte 'é' (0xC3 0xA9) + 10 'b' bytes = 264 bytes (> 256).
+    // Cutting at 253 would split 'é'; must step back to 252 and append "...".
+    var utf8_buf: [264]u8 = undefined;
+    @memset(utf8_buf[0..252], 'a');
+    utf8_buf[252] = 0xC3;
+    utf8_buf[253] = 0xA9;
+    @memset(utf8_buf[254..], 'b');
+    const f_utf8 = (edit.BuilderFailure{}).withMessage(&utf8_buf);
+    const out = f_utf8.detailText();
+    try t.expect(std.unicode.utf8ValidateSlice(out));
+    try t.expectEqual(@as(usize, 255), out.len);
+    try t.expect(std.mem.endsWith(u8, out, "..."));
+}

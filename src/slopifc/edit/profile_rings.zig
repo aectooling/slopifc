@@ -22,17 +22,19 @@ pub const min_separation_metres: f64 = 1e-5;
 pub const min_separation_ratio: f64 = 2e-5;
 /// The reader's hole-aware extrusion refuses more points than this.
 pub const max_points: usize = 100_000;
-/// Bound on candidate edge pairs examined per profile. Profiles beyond it
-/// return `ProfileTooComplex` rather than spending quadratic time. A sweep
-/// along the profile's longer extent still pairs long parallel edges, so a
-/// valid comb or louvre with a few thousand long teeth along that extent
-/// refuses.
+/// Bound on candidate edge-pair distance and containment evaluations per
+/// profile (4,000,000). Profiles beyond it return `ProfileTooComplex` rather
+/// than spending quadratic time.
 pub const max_comparisons: usize = 4_000_000;
-const max_sweep_steps: usize = 4 * max_comparisons;
-/// Points of a profile with voids. Edge separation, outer containment and
-/// void-in-void checks all sweep-prune by bounding interval and remain
-/// strictly work-bounded by `max_comparisons`, matching the geometry reader's
-/// spatial hole triangulator.
+/// Bound on 1D sweep-interval overlap steps per profile (16,000,000). Profiles
+/// with thousands of long parallel edges along the sweep axis (such as dense
+/// stacked horizontal slots or louvres) return `ProfileTooComplex` before
+/// scanning quadratic pairs.
+pub const max_sweep_steps: usize = 4 * max_comparisons;
+/// Points of a profile with voids (16,384). Edge separation, outer containment
+/// and void-in-void checks all sweep-prune by bounding interval and remain
+/// strictly work-bounded by `max_comparisons` and `max_sweep_steps`, matching
+/// the geometry reader's spatial hole triangulator.
 pub const max_voided_points: usize = 16_384;
 
 comptime {
@@ -99,20 +101,24 @@ pub const Error = error{
 };
 
 pub const Complexity = struct {
+    pub const Cause = enum { none, corner_limit, edge_comparisons, sweep_steps };
+
+    cause: Cause = .none,
     corners: usize = 0,
     limit: usize = 0,
     has_voids: bool = false,
-    exceeded_comparisons: bool = false,
 
     pub fn format(self: Complexity, buf: []u8) ?[]const u8 {
         if (self.limit == 0) return null;
-        if (self.exceeded_comparisons) {
-            return std.fmt.bufPrint(buf, "{d} corners, exceeded {d} edge comparisons", .{ self.corners, self.limit }) catch null;
-        }
-        if (self.has_voids) {
-            return std.fmt.bufPrint(buf, "{d} corners, at most {d} in an outline with holes", .{ self.corners, self.limit }) catch null;
-        }
-        return std.fmt.bufPrint(buf, "{d} corners, at most {d} in an outline", .{ self.corners, self.limit }) catch null;
+        return switch (self.cause) {
+            .none => null,
+            .corner_limit => if (self.has_voids)
+                std.fmt.bufPrint(buf, "{d} corners, at most {d} in an outline with holes", .{ self.corners, self.limit }) catch null
+            else
+                std.fmt.bufPrint(buf, "{d} corners, at most {d} in an outline", .{ self.corners, self.limit }) catch null,
+            .edge_comparisons => std.fmt.bufPrint(buf, "{d} corners, exceeded {d} edge comparisons", .{ self.corners, self.limit }) catch null,
+            .sweep_steps => std.fmt.bufPrint(buf, "{d} corners, exceeded {d} sweep steps", .{ self.corners, self.limit }) catch null,
+        };
     }
 };
 
@@ -146,13 +152,13 @@ pub fn validateRingDetail(a: std.mem.Allocator, rings: []const []const Point, me
     return validateRingWithFloor(a, rings, metres_per_unit, 0, failed, complexity);
 }
 
-fn failTooComplex(complexity: ?*Complexity, corners: usize, limit: usize, has_voids: bool, exceeded_comparisons: bool) Error {
+fn failTooComplex(complexity: ?*Complexity, cause: Complexity.Cause, corners: usize, limit: usize, has_voids: bool) Error {
     if (complexity) |out| {
         out.* = .{
+            .cause = cause,
             .corners = corners,
             .limit = limit,
             .has_voids = has_voids,
-            .exceeded_comparisons = exceeded_comparisons,
         };
     }
     return error.ProfileTooComplex;
@@ -169,8 +175,8 @@ fn validateRingWithFloor(a: std.mem.Allocator, rings: []const []const Point, met
         }
         total += ring.len;
     }
-    if (rings.len > 1 and total > max_voided_points) return failTooComplex(complexity, total, max_voided_points, true, false);
-    if (total > max_points) return failTooComplex(complexity, total, max_points, false, false);
+    if (rings.len > 1 and total > max_voided_points) return failTooComplex(complexity, .corner_limit, total, max_voided_points, true);
+    if (total > max_points) return failTooComplex(complexity, .corner_limit, total, max_points, false);
     for (rings, 0..) |ring, r| {
         if (ring.len < 3) return refuse(failed, r, error.DegenerateProfileRing);
     }
@@ -243,10 +249,10 @@ fn validateRingWithFloor(a: std.mem.Allocator, rings: []const []const Point, met
         for (edges[i + 1 ..]) |f| {
             if (f.low - e.high > floor) break;
             sweep_steps += 1;
-            if (sweep_steps > max_sweep_steps) return failTooComplex(complexity, total, max_comparisons, rings.len > 1, true);
+            if (sweep_steps > max_sweep_steps) return failTooComplex(complexity, .sweep_steps, total, max_sweep_steps, rings.len > 1);
             if (f.other_low - e.other_high > floor or e.other_low - f.other_high > floor) continue;
             comparisons += 1;
-            if (comparisons > max_comparisons) return failTooComplex(complexity, total, max_comparisons, rings.len > 1, true);
+            if (comparisons > max_comparisons) return failTooComplex(complexity, .edge_comparisons, total, max_comparisons, rings.len > 1);
             const ring_e = local_rings[e.ring];
             const ring_f = local_rings[f.ring];
             if (e.ring == f.ring) {
@@ -317,7 +323,7 @@ fn validateRingWithFloor(a: std.mem.Allocator, rings: []const []const Point, met
             const p = voids[vi][0];
             if (p[1] >= y_hi) break;
             comparisons += 1;
-            if (comparisons > max_comparisons) return failTooComplex(complexity, total, max_comparisons, true, true);
+            if (comparisons > max_comparisons) return failTooComplex(complexity, .edge_comparisons, total, max_comparisons, true);
             const x = pa[0] + (p[1] - pa[1]) / (pb[1] - pa[1]) * (pb[0] - pa[0]);
             if (p[0] < x) parity[vi] = !parity[vi];
         }
@@ -361,14 +367,14 @@ fn validateRingWithFloor(a: std.mem.Allocator, rings: []const []const Point, met
             const box = boxes[i];
             if (box.low[axis] > other_box.high[axis]) break;
             sweep_steps += 1;
-            if (sweep_steps > max_sweep_steps) return failTooComplex(complexity, total, max_comparisons, true, true);
+            if (sweep_steps > max_sweep_steps) return failTooComplex(complexity, .sweep_steps, total, max_sweep_steps, true);
             if (other_box.contains(box)) {
                 comparisons += voids[j].len;
-                if (comparisons > max_comparisons) return failTooComplex(complexity, total, max_comparisons, true, true);
+                if (comparisons > max_comparisons) return failTooComplex(complexity, .edge_comparisons, total, max_comparisons, true);
                 if (inside(voids[j], voids[i][0])) return refuse(failed, @max(i, j) + 1, error.ProfileVoidsIntersect);
             } else if (box.contains(other_box)) {
                 comparisons += voids[i].len;
-                if (comparisons > max_comparisons) return failTooComplex(complexity, total, max_comparisons, true, true);
+                if (comparisons > max_comparisons) return failTooComplex(complexity, .edge_comparisons, total, max_comparisons, true);
                 if (inside(voids[i], voids[j][0])) return refuse(failed, @max(i, j) + 1, error.ProfileVoidsIntersect);
             }
         }
@@ -683,12 +689,71 @@ test "ring validation accepts high hole counts up to max_voided_points and repor
     var complexity: Complexity = .{};
     try t.expectError(error.ProfileTooComplex, validateRingDetail(t.allocator, rings_over, 1.0, &failed, &complexity));
     try t.expectEqual(@as(?u32, null), failed);
+    try t.expectEqual(Complexity.Cause.corner_limit, complexity.cause);
     try t.expectEqual(4 + holes_over * 8, complexity.corners);
     try t.expectEqual(max_voided_points, complexity.limit);
     try t.expect(complexity.has_voids);
-    try t.expect(!complexity.exceeded_comparisons);
     var msg_buf: [128]u8 = undefined;
     try t.expectEqualStrings("16388 corners, at most 16384 in an outline with holes", complexity.format(&msg_buf).?);
+
+    // 2,000 stacked horizontal rectangular holes (8,004 corners) hits max_sweep_steps
+    // (16,000,000) rather than max_comparisons, and reports sweep_steps accurately.
+    {
+        const stacked_holes: usize = 2000;
+        const stacked_outer = [_]Point{ .{ 0.0, 0.0 }, .{ 100.0, 0.0 }, .{ 100.0, 50.0 }, .{ 0.0, 50.0 } };
+        const stacked_pts = try t.allocator.alloc(Point, stacked_holes * 4);
+        defer t.allocator.free(stacked_pts);
+        const stacked_rings = try t.allocator.alloc([]const Point, stacked_holes + 1);
+        defer t.allocator.free(stacked_rings);
+        stacked_rings[0] = &stacked_outer;
+        for (0..stacked_holes) |k| {
+            const y0 = 0.02 + @as(f64, @floatFromInt(k)) * 0.024;
+            const y1 = y0 + 0.01;
+            stacked_pts[k * 4 + 0] = .{ 1.0, y0 };
+            stacked_pts[k * 4 + 1] = .{ 99.0, y0 };
+            stacked_pts[k * 4 + 2] = .{ 99.0, y1 };
+            stacked_pts[k * 4 + 3] = .{ 1.0, y1 };
+            stacked_rings[k + 1] = stacked_pts[k * 4 ..][0..4];
+        }
+        var stacked_failed: ?u32 = null;
+        var stacked_cx: Complexity = .{};
+        try t.expectError(error.ProfileTooComplex, validateRingDetail(t.allocator, stacked_rings, 1.0, &stacked_failed, &stacked_cx));
+        try t.expectEqual(@as(?u32, null), stacked_failed);
+        try t.expectEqual(Complexity.Cause.sweep_steps, stacked_cx.cause);
+        try t.expectEqual(@as(usize, 8004), stacked_cx.corners);
+        try t.expectEqual(max_sweep_steps, stacked_cx.limit);
+        try t.expectEqualStrings("8004 corners, exceeded 16000000 sweep steps", stacked_cx.format(&msg_buf).?);
+    }
+
+    // Parallel diagonal stripes whose 2D bounding boxes all overlap hit max_comparisons
+    // (4,000,000) before max_sweep_steps and report edge_comparisons accurately.
+    {
+        const stripes: usize = 1500;
+        const diag_outer = [_]Point{ .{ 0.0, 0.0 }, .{ 100.0, 0.0 }, .{ 100.0, 100.0 }, .{ 0.0, 100.0 } };
+        const diag_pts = try t.allocator.alloc(Point, stripes * 4);
+        defer t.allocator.free(diag_pts);
+        const diag_rings = try t.allocator.alloc([]const Point, stripes + 1);
+        defer t.allocator.free(diag_rings);
+        diag_rings[0] = &diag_outer;
+        for (0..stripes) |k| {
+            const off = @as(f64, @floatFromInt(k)) * 0.02;
+            // Thin diagonal parallelogram spanning [1+off, 40+off] x [1+off, 40+off]
+            // so every stripe's 2D edge AABBs overlap all ~3,000 other long edges.
+            diag_pts[k * 4 + 0] = .{ 1.0 + off, 50.0 - off };
+            diag_pts[k * 4 + 1] = .{ 41.0 + off, 90.0 - off };
+            diag_pts[k * 4 + 2] = .{ 41.0 + off + 0.006, 90.0 - off - 0.006 };
+            diag_pts[k * 4 + 3] = .{ 1.0 + off + 0.006, 50.0 - off - 0.006 };
+            diag_rings[k + 1] = diag_pts[k * 4 ..][0..4];
+        }
+        var diag_failed: ?u32 = null;
+        var diag_cx: Complexity = .{};
+        try t.expectError(error.ProfileTooComplex, validateRingDetail(t.allocator, diag_rings, 1.0, &diag_failed, &diag_cx));
+        try t.expectEqual(@as(?u32, null), diag_failed);
+        try t.expectEqual(Complexity.Cause.edge_comparisons, diag_cx.cause);
+        try t.expectEqual(@as(usize, 4 + stripes * 4), diag_cx.corners);
+        try t.expectEqual(max_comparisons, diag_cx.limit);
+        try t.expectEqualStrings("6004 corners, exceeded 4000000 edge comparisons", diag_cx.format(&msg_buf).?);
+    }
 
     // Equal-interval-on-primary-axis nested voids must still be rejected by sweep-pruned containment.
     const big: []const Point = &.{ .{ 0, 0 }, .{ 10, 0 }, .{ 10, 4 }, .{ 0, 4 } };

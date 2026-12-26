@@ -2427,6 +2427,15 @@ def _resolve_product_kinds(keep, kinds, type_names):
     return resolved
 
 
+def _is_enum_identifier(name: str) -> bool:
+    return (
+        len(name) > 0
+        and name.isascii()
+        and name[0].isalpha()
+        and all(ch.isalnum() or ch == "_" for ch in name[1:])
+    )
+
+
 def _product_attributes(keep, columns, count):
     for key, values in columns.items():
         if values is not None and (isinstance(values, (str, bytes)) or len(values) != count):
@@ -2456,7 +2465,17 @@ def _product_attributes(keep, columns, count):
         if key == "predefined_types":
             if not isinstance(value, (Enumeration, str)):
                 raise _invalid(f"{key}[{row}] must be an enumeration or string")
-            return Enumeration(value) if isinstance(value, str) else value
+            raw = value.value if isinstance(value, Enumeration) else value
+            if not isinstance(raw, str) or not _is_enum_identifier(raw):
+                shown = repr(raw[:64] + "..." if isinstance(raw, str) and len(raw) > 64 else raw)
+                raise IfcEditError(
+                    "invalid_columns",
+                    f'InvalidProductColumns: column "predefinedTypes", row {row}: invalid enumeration identifier {shown}',
+                    {"column": "predefinedTypes", "requestIndex": row},
+                    status=72,
+                    reason="InvalidProductColumns",
+                )
+            return Enumeration(raw)
         if not isinstance(value, str):
             raise _invalid(f"{key}[{row}] must be a string")
         return value
