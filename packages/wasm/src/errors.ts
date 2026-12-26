@@ -391,6 +391,17 @@ function formatEditMessage(error: IfcError): void {
     error.message = `Cannot prepare edited geometry: ${text}${error.entityId === undefined ? '' : ` (#${error.entityId})`}. ${recovery === undefined ? editRecovery(error.code) : `Recovery: ${recovery}`}`
     return
   }
+  const bim = /; bim ([^;]+)/.exec(native)?.[1]
+  if (bim !== undefined) {
+    // The tuple decoder reports wire names. Show the public method and input
+    // names, preserving enum literals such as l_miter verbatim.
+    const camel = (s: string) => s.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase())
+    const [path, description] = bim.split(': ')
+    const method = camel(path!.replace(/^create_straight_wall\./, 'createWall.'))
+    const detail = description?.replace(/mullion_width|transom_height/g, camel)
+    error.message = `${method}: ${detail}. ${editRecovery(error.code)}`
+    return
+  }
   const builder = /; builder ([a-z_]+)/.exec(native)?.[1]
   if (builder !== undefined) {
     const reason = nativeEditPrefix.exec(native)?.[1] ?? ''
@@ -458,7 +469,7 @@ function formatEditMessage(error: IfcError): void {
   const gap = error.requestedAttributeName === undefined ? '' : ` Requested ${error.requestedAttributeName} (index ${error.requestedAttributeIndex}); required gap ${attribute} (index ${error.attributeIndex}).`
   const context = [error.propertyName === undefined ? undefined : `property '${error.propertyName}'`, error.setName === undefined ? undefined : `set '${error.setName}'`].filter(Boolean)
   const nativeReason = nativeEditPrefix.exec(native)?.[1]
-  const readableReason = nativeReason === undefined ? undefined : nativeReason.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replaceAll('_', ' ').toLowerCase()
+  const readableReason = nativeReason === undefined ? undefined : nativeReason.replace(/^NotA(?=[A-Z])/, 'Not A ').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replaceAll('_', ' ').toLowerCase()
   error.message = `Cannot edit ${target}: ${reasons[error.code] ?? readableReason ?? error.code.replaceAll('_', ' ')}.${kinds}${gap}${context.length === 0 ? '' : ` (${context.join(', ')})`} ${error.code === 'stale_revision' && !/expected revision/.test(native) ? 'Recovery: Save again and persist the current bytes before marking saved.' : editRecovery(error.code)}`
 }
 

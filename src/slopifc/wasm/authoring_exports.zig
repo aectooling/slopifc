@@ -448,6 +448,15 @@ pub export fn slopifc_wasm_edit_create_product(handle: u32, ptr: [*]const u8, le
         return types.ok;
     }
 }
+fn bimFailure(model: *models.Model, err: anyerror, command: bool) i32 {
+    if (command) if (model.overlay.?.last_builder_failure) |*detail| {
+        if (detail.detail_kind == .message and (err == error.MalformedValue or err == error.InvalidDimensions or
+            err == error.InsufficientEntropy or err == error.InvalidEntropyColumns))
+            return mem.fail(editing.failureStatus(err), "edit: {s}; bim {s}", .{ @errorName(err), detail.detailText() });
+    };
+    return editing.typedFailure(model, err);
+}
+
 fn bim(handle: u32, version: u32, ptr: [*]const u8, len: u32, out: [*]u8, capacity: u32, needed: *align(1) u32, command: bool) i32 {
     @import("../edit/memory.zig").last_request = 0;
     if (version != 1) return mem.fail(.abi_version, "unsupported BIM version", .{});
@@ -485,8 +494,7 @@ fn bim(handle: u32, version: u32, ptr: [*]const u8, len: u32, out: [*]u8, capaci
                 if (command) if (model.overlay) |o| o.restoreIdCursor(id_mark);
                 continue;
             }
-            if (err == error.InsufficientEntropy) return editing.insufficientEntropy(@intCast(model.overlay.?.last_builder_failure.?.required_bytes), .{});
-            return editing.typedFailure(model, err);
+            return bimFailure(model, err, command);
         };
         needed.* = @intCast(bytes.len);
         if (bytes.len > capacity) {
@@ -564,8 +572,7 @@ pub export fn slopifc_wasm_edit_bim_exec(handle: u32, version: u32, ptr: [*]cons
                 if (is_command) if (model.overlay) |o| o.restoreIdCursor(id_mark);
                 continue;
             }
-            if (err == error.InsufficientEntropy) return editing.insufficientEntropy(@intCast(model.overlay.?.last_builder_failure.?.required_bytes), .{});
-            return editing.typedFailure(model, err);
+            return bimFailure(model, err, is_command);
         };
         const owned = mem.abi_allocator.dupe(u8, bytes) catch {
             if (is_command) model.abortTransaction();

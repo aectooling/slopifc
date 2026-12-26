@@ -81,6 +81,19 @@ with slopifc.open_for_edit_bytes(data) as model:
   needs three blocks plus one per member and plate on creation, and one per
   newly created member or plate on update.
 
+## Diagnosing a rejected command
+
+Catch `slopifc.IfcEditError` and branch on `error.code`. The message identifies
+the input to correct. For example, `create_straight_wall.thickness` expects a
+finite number and `create_grid.u_axes[0].start` expects a two-number point.
+Array indexes start at zero. The same paths appear in .NET
+`IfcEditException.Message` for `ExecuteBimCommand`. A rejected command leaves
+the revision unchanged.
+
+If the entropy pool is too short, `error.required_random_bytes` gives the
+minimum total byte count (`Details.RequiredRandomBytes` in .NET). For example,
+a new curtain wall with four columns and two rows needs 448 bytes.
+
 ## Walls and connections
 
 | Command | Required fields | Optional fields | Output IDs |
@@ -172,6 +185,10 @@ to the returned IfcRoof.
 | `update_curtain_wall` | `curtain_wall_id` | `start`, `end`, `base_z`, `height`, `columns`, `rows`, `mullion_width`, `mullion_depth`, `transom_height`, `panel_thickness`, `name`, `random_bytes` | `curtain_wall_id`, `member_ids`, `plate_ids` |
 
 Use integer panel counts of 1–64 `columns` and 1–32 `rows`.
+For positive bay widths, `(columns + 1) * mullion_width` must be less
+than the distance between `start` and `end`. For positive bay heights,
+`(rows + 1) * transom_height` must be less than `height`. Updates use
+the existing dimensions for omitted fields.
 `member_ids` identifies the frame members and `plate_ids` the panels.
 
 ## Native output compatibility
