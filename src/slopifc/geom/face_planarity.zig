@@ -93,14 +93,33 @@ pub fn deviation(outer: []const V, holes: []const []const V) f64 {
     return max;
 }
 
-/// Only called when both diagonals are inside the projected polygon. In a
-/// numerical tie use the diagonal containing the lexicographically first
-/// corner, independent of enumeration, winding, point IDs and translation.
+/// In a numerical tie use the diagonal containing the lexicographically first
+/// corner, independent of enumeration, winding and point IDs. A long translation
+/// can round coordinates before we subtract them to get the diagonal.
 pub fn prefer02(p: *const [4]V) bool {
     const a = vec.sub(p[0], p[2]);
     const b = vec.sub(p[1], p[3]);
     const x = vec.dot(a, a);
     const y = vec.dot(b, b);
-    if (@abs(x - y) > eps * @max(x, y)) return x < y;
+    const length = @sqrt(@max(x, y));
+    const scale = @max(length, magnitude(p[0]), magnitude(p[1]), magnitude(p[2]), magnitude(p[3]));
+    if (@abs(x - y) > eps * scale * length) return x < y;
     return before(if (before(p[0], p[2])) p[0] else p[2], if (before(p[1], p[3])) p[1] else p[3]);
+}
+
+test "translated quad chooses the shorter diagonal just outside the tie tolerance (#278)" {
+    // At this offset the squared-length allowance is about 4.52e-12.
+    // The first diagonal includes the least corner, but is slightly longer.
+    for ([_]f64{ 1e-12, 2e-12 }, [_]bool{ true, false }) |shift, tie| {
+        const points = [4]V{
+            .{ 100, 200, 300.01 },             .{ 101.5, 200, 300 },
+            .{ 101.5 + shift, 201.5, 300.01 }, .{ 100, 201.5, 300 },
+        };
+        try std.testing.expect(quad(&points) > 0);
+        for (0..4) |start| for ([_]usize{ 1, 3 }) |step| {
+            var ring: [4]V = undefined;
+            for (&ring, 0..) |*p, i| p.* = points[(start + i * step) % 4];
+            try std.testing.expectEqual(tie == (start % 2 == 0), prefer02(&ring));
+        };
+    }
 }

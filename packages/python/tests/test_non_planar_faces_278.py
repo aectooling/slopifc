@@ -30,11 +30,15 @@ FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
 ENDSEC;END-ISO-10303-21;""".encode()
 
 
-def pane(brep, lift, start=0, tied=False):
+def pane(brep, lift, start=0, tied=False, moved=False):
     # The same 1.5 m square and 16 mm thickness as the issue. The saddle
     # variant has equally long diagonals and two lifted opposite corners.
     low = [(0., 0., lift if tied else 0.), (1.5, 0., 0.), (1.5, 1.5, lift), (0., 1.5, 0.)]
     points = low + [(x, y, z + 0.016) for x, y, z in low]
+    if moved:
+        c, s = 0.5, np.sqrt(3.) / 2.
+        rotation = np.array(((c, s*s, s*c), (0., c, -s), (-s, s*c, c*c)))
+        points = [tuple(map(float, p)) for p in np.array(points) @ rotation.T + (100., 200., 300.)]
     top = (5, 6, 7, 8)
     faces = [(4, 3, 2, 1), top[start:] + top[:start],
              (1, 2, 6, 5), (2, 3, 7, 6), (3, 4, 8, 7), (4, 1, 5, 8)]
@@ -109,6 +113,16 @@ def test_cyclic_starts_and_equal_diagonals(brep, tied):
     for start in range(4):
         with slopifc.open_bytes(document(pane(brep, 0.1, start, tied))) as model:
             check_pane(model.prepare_geometry(), 0.1, tied)
+
+
+@pytest.mark.parametrize("brep", [False, True])
+def test_tie_survives_roundoff_in_translated_coordinates(brep):
+    # Subtracting rounded source coordinates makes the nominally equal
+    # diagonals compare in opposite orders on the two sides of this pane.
+    with slopifc.open_bytes(document(pane(brep, 0.01, tied=True, moved=True))) as model:
+        mesh = model.prepare_geometry().instance_mesh(0)
+    local = mesh.vertices - mesh.vertices[0]
+    assert np.linalg.det(local[mesh.triangles]).sum() / 6 == pytest.approx(0.036, abs=2e-5)
 
 
 def test_indexed_colours_follow_the_two_cap_triangles():

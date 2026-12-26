@@ -437,7 +437,8 @@ with the project length unit. Absent units mean metres.
 
 With diagnostics on or off, a measurably warped quad with two safe interior
 diagonals uses the shorter source-space diagonal, even below file precision.
-Squared lengths within `e` times the larger are tied. The diagonal through
+For the longer length `D`, squared lengths within `e × D × max(D,M)` are
+tied, where `M` is the largest absolute corner coordinate. The diagonal through
 the lexicographically first corner wins. A concave or nearly degenerate
 projection keeps the existing ear and sliver checks. Planar faces, hole
 bridging and larger polygons keep their triangulation. This rule does not
