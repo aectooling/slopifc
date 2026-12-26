@@ -423,8 +423,8 @@ pub const Planner = struct {
         // Allocate them outside the arena so growth frees each old table.
         self.work.target.guids.deinit(self.plan.allocator);
         self.work.donor.guids.deinit(self.plan.allocator);
-        self.work.target.unblocked_heights.deinit(self.plan.allocator);
-        self.work.donor.unblocked_heights.deinit(self.plan.allocator);
+        self.work.target.dedup_heights.deinit(self.plan.allocator);
+        self.work.donor.dedup_heights.deinit(self.plan.allocator);
         self.work.anchor_keys.deinit(self.plan.allocator);
         self.work.dedup_keys.deinit(self.plan.allocator);
         self.work.material_keys.deinit(self.plan.allocator);
@@ -902,6 +902,7 @@ const Types = struct {
     quantity_volume: ?u16,
     quantity_weight: ?u16,
     quantity_time: ?u16,
+    prop_reference: ?u16,
     prop_single: ?u16,
     prop_list: ?u16,
     prop_bounded: ?u16,
@@ -937,6 +938,7 @@ const Types = struct {
     material_profile_set: ?u16,
     material_profile_set_usage: ?u16,
     material_list: ?u16,
+    profile_def: u16,
     profile_properties: ?u16,
     property_dependency: ?u16,
     presentation_layer: ?u16,
@@ -973,6 +975,7 @@ const Types = struct {
             .quantity_volume = schema.entityIndex("IFCQUANTITYVOLUME"),
             .quantity_weight = schema.entityIndex("IFCQUANTITYWEIGHT"),
             .quantity_time = schema.entityIndex("IFCQUANTITYTIME"),
+            .prop_reference = schema.entityIndex("IFCPROPERTYREFERENCEVALUE"),
             .prop_single = schema.entityIndex("IFCPROPERTYSINGLEVALUE"),
             .prop_list = schema.entityIndex("IFCPROPERTYLISTVALUE"),
             .prop_bounded = schema.entityIndex("IFCPROPERTYBOUNDEDVALUE"),
@@ -1008,6 +1011,7 @@ const Types = struct {
             .material_profile_set = schema.entityIndex("IFCMATERIALPROFILESET"),
             .material_profile_set_usage = schema.entityIndex("IFCMATERIALPROFILESETUSAGE"),
             .material_list = schema.entityIndex("IFCMATERIALLIST"),
+            .profile_def = schema.entityIndex("IFCPROFILEDEF").?,
             .profile_properties = schema.entityIndex("IFCPROFILEPROPERTIES"),
             .property_dependency = schema.entityIndex("IFCPROPERTYDEPENDENCYRELATIONSHIP"),
             .presentation_layer = schema.entityIndex("IFCPRESENTATIONLAYERASSIGNMENT"),
@@ -1155,8 +1159,9 @@ const Side = struct {
     material_props: std.AutoHashMapUnmanaged(u64, std.ArrayList(Row)) = .empty,
     material_reps: std.AutoHashMapUnmanaged(u64, std.ArrayList(Row)) = .empty,
     blocked_dedup: std.AutoHashMapUnmanaged(u64, void) = .empty,
-    unblocked_heights: IdMap = .empty,
+    dedup_heights: IdMap = .empty,
     member_owners: IdMap = .empty,
+    referenced_profiles: std.AutoHashMapUnmanaged(u64, void) = .empty,
     timeseries_explicit_unit: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     table_units: std.AutoHashMapUnmanaged(u64, TableUnits) = .empty,
     mapped_textures: std.AutoHashMapUnmanaged(u64, void) = .empty,
@@ -1741,8 +1746,15 @@ const Work = struct {
         while (refs.nextChecked() catch return self.fail(side, .id_overflow, row.id, null, "Express reference")) |id| {
             self.spent +|= 32;
             if (target) side.highest = @max(side.highest, id);
-            if (side.source.byID(id) == null)
+            const referenced = side.source.byID(id) orelse
                 return self.fail(side, .missing_reference, id, .{ .same = row.id }, "");
+            // Replacing a set also replaces its members' profile references.
+            // A second use anywhere (including a derived parent or composite
+            // member) would lose that sharing if only the set were rebound.
+            if (kinds.material_profile != null and schema.isA(referenced.type_id, kinds.profile_def)) {
+                const first = try side.referenced_profiles.getOrPut(self.a, id);
+                if (first.found_existing) try self.noteBlocked(side, id);
+            }
         }
         if (schema.isA(row.type_id, kinds.root)) {
             var guid_buf: [22]u8 = undefined;
@@ -1889,6 +1901,14 @@ const Work = struct {
         }
         if (kinds.table_column != null and row.type_id == kinds.table) {
             try self.noteTableUnits(side, row, kinds);
+            return;
+        }
+        if (row.type_id == kinds.prop_reference) {
+            // IfcObjectReferenceSelect identifies a resource. Its forward
+            // attributes cannot establish ownership or inverse associations.
+            // Keep both the resource and any material reaching it distinct.
+            const id = readRef(attr(side.source, row, "PropertyReference") orelse "") catch return;
+            try self.noteBlocked(side, id);
             return;
         }
         if (row.type_id == kinds.property_dependency) {
@@ -2218,8 +2238,7 @@ const Work = struct {
         return .{ .state = .contextual };
     }
 
-    fn unitsCompatible(self: *Work, t_unit: UnitEntry, d_unit: UnitEntry) !bool {
-        if (try self.sameCanonical(&self.target, t_unit.id, &self.donor, d_unit.id)) return true;
+    fn unitScalesCompatible(self: *Work, t_unit: UnitEntry, d_unit: UnitEntry) !bool {
         const left = try self.resolveUnitScale(&self.target, t_unit.row, 0);
         const right = try self.resolveUnitScale(&self.donor, d_unit.row, 0);
         if (left.state == .resolved and right.state == .resolved) {
@@ -2250,9 +2269,16 @@ const Work = struct {
         const donor_units = try self.parseUnitList(d, donor_assignment, &donor_map);
         for (donor_units) |du_entry| {
             if (target_map.get(du_entry.key)) |tu_entry| {
-                if (!try self.unitsCompatible(tu_entry, du_entry))
+                // Scale equivalence suffices for the project default. Explicit
+                // references can require a particular subtype or carry inverse
+                // bindings. Pruning removes unused, unanchored declarations.
+                if (try self.sameCanonical(t, tu_entry.id, d, du_entry.id)) {
+                    if (!try self.hasBlockedDescendant(t, tu_entry.row, null) and
+                        !try self.hasBlockedDescendant(d, du_entry.row, null))
+                        try self.anchor(du_entry.row, tu_entry.id, .units);
+                } else if (!try self.unitScalesCompatible(tu_entry, du_entry)) {
                     return self.fail(d, .incompatible_units, du_entry.id, .{ .target = tu_entry.id }, try self.dupeRole(du_entry.label));
-                try self.anchor(du_entry.row, tu_entry.id, .units);
+                }
             } else {
                 try self.unit_additions.append(self.a, du_entry.id);
                 if (du_entry.is_standard) try self.donor_only_units.put(self.a, du_entry.label, du_entry.id);
@@ -2998,17 +3024,28 @@ const Work = struct {
     }
 
     fn hasBlockedDescendant(self: *Work, side: *Side, row: Row, ignore_col: ?u16) !bool {
-        return try self.unblockedHeight(side, row, ignore_col, 32) == null;
+        const height = try self.dedupHeight(side, row, ignore_col, 32) orelse return true;
+        return height == blocked_height;
     }
 
-    // Cache only complete, acyclic subtrees, never a root with an omitted
-    // owner edge. A shared subtree may fit on one path but exceed the depth
-    // budget on another, so a cached boolean would be insufficient.
-    fn unblockedHeight(self: *Work, side: *Side, row: Row, ignore_col: ?u16, remaining: u32) anyerror!?u32 {
-        if (remaining == 0 or side.paths.contains(row.id) or side.blocked_dedup.contains(row.id)) return null;
+    // Every clear tree has positive height. Zero is an intrinsic blocker,
+    // while null means this path ran into a cycle or exhausted its budget.
+    const blocked_height = 0;
+
+    fn dedupHeight(self: *Work, side: *Side, row: Row, ignore_col: ?u16, remaining: u32) anyerror!?u32 {
+        if (side.blocked_dedup.contains(row.id)) return blocked_height;
+        if (remaining == 0 or side.paths.contains(row.id)) return null;
+        // A walk omitting an owner edge must neither consume nor populate
+        // the full-row cache. Its children still get normal memoization.
         if (ignore_col == null) {
-            if (side.unblocked_heights.get(row.id)) |height| return if (height <= remaining) height else null;
+            if (side.dedup_heights.get(row.id)) |height| return if (height <= remaining) height else null;
         }
+        const height = try self.scanDedupRefs(side, row, ignore_col, remaining) orelse return null;
+        if (ignore_col == null) try side.dedup_heights.put(self.plan.allocator, row.id, height);
+        return height;
+    }
+
+    fn scanDedupRefs(self: *Work, side: *Side, row: Row, ignore_col: ?u16, remaining: u32) !?u32 {
         try side.paths.put(self.a, row.id, {});
         defer _ = side.paths.remove(row.id);
         const bytes = side.source.record(row);
@@ -3024,13 +3061,13 @@ const Work = struct {
                 // material and texture passes can match the resource itself,
                 // but an ancestor must not bypass those binding decisions.
                 if (side.material_props.contains(child_id) or side.material_reps.contains(child_id) or
-                    side.mapped_textures.contains(child_id)) return null;
+                    side.mapped_textures.contains(child_id)) return blocked_height;
                 const child = side.source.byID(child_id) orelse return null;
-                const child_height = (try self.unblockedHeight(side, child, null, remaining - 1)) orelse return null;
+                const child_height = try self.dedupHeight(side, child, null, remaining - 1) orelse return null;
+                if (child_height == blocked_height) return blocked_height;
                 height = @max(height, 1 + child_height);
             }
         }
-        if (ignore_col == null) try side.unblocked_heights.put(self.plan.allocator, row.id, height);
         return height;
     }
 

@@ -868,12 +868,16 @@ def test_round2_review_regressions_express_valid():
     assert rep["conflict"]["role"] == "TIMEUNIT"
 
 
-def _merged_walls(target: bytes, donor: bytes):
+def _merged_model(target: bytes, donor: bytes):
     ifcopenshell = pytest.importorskip("ifcopenshell")
     report, data = _merge_bytes(target, donor)
     assert report["conflict"] is None and data is not None
     _validate_ifcopenshell(data)
-    model = ifcopenshell.file.from_string(data.decode())
+    return ifcopenshell.file.from_string(data.decode())
+
+
+def _merged_walls(target: bytes, donor: bytes):
+    model = _merged_model(target, donor)
     # Keep the IfcOpenShell file alive while callers follow inverse references.
     yield from sorted(model.by_type("IfcWall"), key=lambda wall: wall.GlobalId)
 
@@ -928,6 +932,147 @@ def test_material_representation_keeps_texture_and_layer_bindings():
             layers = [item.Name for item in texture.TextureTransform.LayerAssignment]
             bindings.append((maps, modes, layers))
         assert bindings == expected
+
+
+@pytest.mark.parametrize("converted,linked", [("2", "2"), ("2", ""), ("12", "2"), ("12", "12")])
+def test_project_unit_union_preserves_explicit_units_and_external_bindings(converted, linked):
+    # Tags select which files declare a conversion unit and which attach a classification.
+    def model(tag):
+        unit = "#32" if tag in converted else "#20"
+        conversion = (
+            "#30=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);\n"
+            "#31=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(1.),#20);\n"
+            "#32=IFCCONVERSIONBASEDUNIT(#30,.LENGTHUNIT.,'metre',#31);\n"
+        )
+        classification = (
+            f"#33=IFCCLASSIFICATIONREFERENCE('https://example.org/','{tag}','Class',$,$,$);\n"
+            "#34=IFCEXTERNALREFERENCERELATIONSHIP($,$,#33,(#32));\n"
+        )
+        return base_ifc(
+            tag, unit + (",#35" if tag == "2" else ""),
+            (conversion if tag in converted else "")
+            + (classification if tag in linked else "")
+            + ("#35=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);\n" if tag == "2" else "")
+            + f"#36=IFCPROPERTYSINGLEVALUE('L{tag}',$,IFCLENGTHMEASURE(1.),{unit});\n"
+            f"#37=IFCPROPERTYSET('{tag}000000000000000000037',$,'P',$,(#36));\n"
+            f"#38=IFCRELDEFINESBYPROPERTIES('{tag}000000000000000000038',$,$,$,(#14),#37);\n",
+        )
+
+    one, two = model("1"), model("2")
+    for target, donor, tag in [(one, two, "1"), (two, one, "2")]:
+        merged = _merged_model(target, donor)
+        units = {p.Name: p.Unit for p in merged.by_type("IfcPropertySingleValue")}
+        assert units["L1"].is_a() == ("IfcConversionBasedUnit" if "1" in converted else "IfcSIUnit")
+        assert units["L2"].is_a("IfcConversionBasedUnit")
+        assert units["L1"] != units["L2"]
+        assignment, = merged.by_type("IfcUnitAssignment")
+        assert len(assignment.Units) == 2 and units["L" + tag] in assignment.Units
+        assert {u.UnitType for u in assignment.Units} == {"LENGTHUNIT", "MASSUNIT"}
+        links = merged.by_type("IfcExternalReferenceRelationship")
+        assert sorted(r.RelatingReference.Identification for r in links) == list(linked)
+        for link in links:
+            assert link.RelatedResourceObjects == (units["L" + link.RelatingReference.Identification],)
+
+
+@pytest.mark.parametrize("kind", ["layer", "document", "organization"])
+def test_material_property_reference_keeps_resource_owner(kind):
+    def model(tag):
+        resource = {
+            "layer": (
+                "#50=IFCMATERIALLAYER($,0.1,$,'Veneer',$,$,$);\n"
+                f"#51=IFCMATERIALLAYERSET((#50),'Panel {tag}',$);\n"
+            ),
+            "document": (
+                "#50=IFCDOCUMENTREFERENCE('spec.pdf',$,'Product spec',$,$);\n"
+                f"#51=IFCRELASSOCIATESDOCUMENT('{tag}000000000000000000051',$,$,$,(#14),#50);\n"
+            ),
+            "organization": (
+                "#50=IFCORGANIZATION($,'Oak division',$,$,$);\n"
+                f"#51=IFCORGANIZATION($,'Parent {tag}',$,$,$);\n"
+                "#52=IFCORGANIZATIONRELATIONSHIP($,$,#51,(#50));\n"
+            ),
+        }[kind]
+        return _oak(
+            tag,
+            "#41=IFCPROPERTYREFERENCEVALUE('Resource',$,$,#50);\n"
+            "#42=IFCMATERIALPROPERTIES('P',$,(#43),#40);\n"
+            "#43=IFCCOMPLEXPROPERTY('Outer',$,'Usage',(#41));\n" + resource,
+        )
+
+    one, two = model("1"), model("2")
+    for left, right in [(one, two), (two, one)]:
+        for wall in _merged_walls(left, right):
+            tag = wall.GlobalId[0]
+            mat, = (r.RelatingMaterial for r in wall.HasAssociations if r.is_a("IfcRelAssociatesMaterial"))
+            ref = mat.HasProperties[0].Properties[0].HasProperties[0].PropertyReference
+            if kind == "layer":
+                assert ref.ToMaterialLayerSet[0].LayerSetName == f"Panel {tag}"
+            elif kind == "document":
+                assert ref.DocumentRefForObjects[0].RelatedObjects == (wall,)
+            else:
+                assert ref.IsRelatedBy[0].RelatingOrganization.Name == f"Parent {tag}"
+
+
+@pytest.mark.parametrize("kind,first_shared", [
+    ("direct", True), ("direct", False), ("parent", False), ("composite", False), ("component", False),
+])
+def test_material_profile_sharing_with_geometry(kind, first_shared):
+    def model(tag, shared):
+        profile = "#41"
+        composite = "$"
+        swept = "#41" if shared else "#49"
+        extra = "" if shared else "#49=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.2,0.3);\n"
+        if kind == "parent":
+            profile = "#47"
+            extra += (
+                "#45=IFCCARTESIANPOINT((0.,0.));\n"
+                "#46=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#45,2.);\n"
+                "#47=IFCDERIVEDPROFILEDEF(.AREA.,$,#41,#46,$);\n"
+            )
+        elif kind in ("composite", "component"):
+            profile = "#45"
+            composite = "#47"
+            if kind == "composite" and shared:
+                swept = "#47"
+            extra += (
+                "#45=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.4,0.5);\n"
+                "#46=IFCCIRCLEPROFILEDEF(.AREA.,$,$,0.1);\n"
+                "#47=IFCCOMPOSITEPROFILEDEF(.AREA.,$,(#41,#46),$);\n"
+            )
+        return base_ifc(
+            tag, "#20",
+            f"#39=IFCRELASSOCIATESMATERIAL('{tag}000000000000000000039',$,$,$,(#14),#44);\n"
+            "#40=IFCMATERIAL('Oak',$,'wood');\n"
+            "#41=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.2,0.3);\n"
+            f"#42=IFCMATERIALPROFILE($,$,#40,{profile},$,$);\n"
+            f"#43=IFCMATERIALPROFILESET('Panel',$,(#42),{composite});\n"
+            "#44=IFCMATERIALPROFILESETUSAGE(#43,$,$);\n"
+            "#50=IFCDIRECTION((0.,0.,1.));\n"
+            f"#51=IFCEXTRUDEDAREASOLID({swept},#4,#50,2.);\n"
+            "#52=IFCSHAPEREPRESENTATION(#2,'Body','SweptSolid',(#51));\n"
+            "#53=IFCPRODUCTDEFINITIONSHAPE($,$,(#52));\n"
+            "#60=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.2,0.3);\n"
+            "#61=IFCMATERIALPROFILE($,$,#40,#60,$,$);\n"
+            "#62=IFCMATERIALPROFILESET('Private',$,(#61),$);\n" + extra, "#53",
+        )
+
+    one, two = model("1", first_shared), model("2", True)
+    for left, right in [(one, two), (two, one)]:
+        merged = _merged_model(left, right)
+        assert len(merged.by_type("IfcMaterial")) == 1
+        sets = merged.by_type("IfcMaterialProfileSet")
+        assert sorted(s.Name for s in sets) == ["Panel", "Panel", "Private"]
+        for wall in merged.by_type("IfcWall"):
+            panel = wall.HasAssociations[0].RelatingMaterial.ForProfileSet
+            profile = panel.MaterialProfiles[0].Profile
+            swept = wall.Representation.Representations[0].Items[0].SweptArea
+            if kind == "parent":
+                profile = profile.ParentProfile
+            elif kind == "composite":
+                profile = panel.CompositeProfile
+            elif kind == "component":
+                profile, = (p for p in panel.CompositeProfile.Profiles if p.is_a("IfcRectangleProfileDef"))
+            assert (profile == swept) == (first_shared or wall.GlobalId[0] == "2")
 
 
 def test_material_reference_keeps_nested_inverse_properties():
