@@ -58,12 +58,11 @@ pub fn fromFloat(value: f64) ?Decimal {
     return parse(std.fmt.bufPrint(&buf, "{e}", .{value}) catch unreachable);
 }
 
-/// Write this ratio as n / d with a decimal n and the smallest integer d.
-/// Return the factor shared with the offset's divisor separately, since
-/// that factor need not divide the offset numerator.
-pub fn reduce(self: Decimal, divisor: Decimal) ?struct { numerator: Decimal, denominator: Decimal, shared: Decimal } {
+/// Divide without rounding. A ratio terminates exactly when its reduced
+/// denominator has no prime factors other than two and five.
+pub fn divideExact(self: Decimal, divisor: Decimal) ?Decimal {
     if (divisor.coefficient <= 0) return null;
-    if (self.coefficient == 0) return .{ .numerator = .{}, .denominator = one, .shared = divisor };
+    if (self.coefficient == 0) return .{};
     const common: i128 = @intCast(std.math.gcd(@abs(self.coefficient), @abs(divisor.coefficient)));
     var n: Decimal = .{
         .coefficient = @divExact(self.coefficient, common),
@@ -77,67 +76,7 @@ pub fn reduce(self: Decimal, divisor: Decimal) ?struct { numerator: Decimal, den
             n = n.mul(.{ .coefficient = 10 / prime, .exponent = -1 }) orelse return null;
         }
     }
-    return .{
-        .numerator = n,
-        .denominator = .{ .coefficient = d },
-        .shared = .{ .coefficient = @divExact(divisor.coefficient, d), .exponent = divisor.exponent },
-    };
-}
-
-/// Only a terminating decimal can be carried into the next local unit
-/// without rounding. Otherwise the contribution stays in SI.
-pub fn divideExact(self: Decimal, divisor: Decimal) ?Decimal {
-    const reduced = self.reduce(divisor) orelse return null;
-    return if (reduced.denominator.coefficient == 1) reduced.numerator else null;
-}
-
-// Shortest binary64 decimals have at most 17 significant digits. Work
-// with the mantissa in [0.1, 1) so SI prefixes cannot change the test.
-fn shortMantissa(self: Decimal) ?struct { value: Decimal, power: u128 } {
-    if (self.coefficient <= 0 or self.coefficient >= 100_000_000_000_000_000) return null;
-    var value: Decimal = .{ .coefficient = self.coefficient };
-    var power: u128 = 1;
-    while (power <= self.coefficient) : (power *= 10) value.exponent -= 1;
-    return .{ .value = value, .power = power };
-}
-
-pub fn hasShortestMantissa(self: Decimal) bool {
-    const mantissa = self.shortMantissa() orelse return false;
-    const roundtrip = fromFloat(mantissa.value.toFloat(f64)) orelse return false;
-    return std.meta.eql(roundtrip, mantissa.value);
-}
-
-/// Recover a short decimal divisor only when its reciprocal reproduces
-/// all significant digits of the composed scale, both at its last digit and
-/// as the shortest binary64 spelling of its mantissa in [0.1, 1).
-/// For c * 10^e, try 10^k / d rounded to integer c.
-/// With d² <= c there is at most one such rational: distinct fractions
-/// with these denominators differ by >= 1/c after scaling c into [0.1,1).
-/// This excludes apparent reciprocals such as (1+x)(1-x) losing x².
-pub fn roundedDivisor(self: Decimal) ?Decimal {
-    if (self.coefficient == 1) return null;
-    const mantissa = self.shortMantissa() orelse return null;
-    const c: u128 = @intCast(self.coefficient);
-    var power = mantissa.power;
-    var exponent: i32 = 0;
-    while (true) : ({
-        power *= 10;
-        exponent -= 1;
-    }) {
-        const d = (power + c / 2) / c;
-        if (d * d > c) return null;
-        const product = d * c;
-        if (product == power) return null; // Already exact.
-        const error_digits = @max(power, product) - @min(power, product);
-        if (2 * error_digits > d) continue;
-        // A power of ten can change how the binary64 division rounds.
-        // Check the mantissa once and restore the decimal exponent exactly.
-        var divisor: Decimal = .{ .coefficient = @intCast(d), .exponent = exponent };
-        const roundtrip = fromFloat(1 / divisor.toFloat(f64)) orelse return null;
-        if (!std.meta.eql(roundtrip, mantissa.value)) return null;
-        divisor.exponent += mantissa.value.exponent - self.exponent;
-        return divisor;
-    }
+    return if (d == 1) n else null;
 }
 
 pub fn ratio(self: Decimal, divisor: Decimal) f64 {
@@ -178,19 +117,11 @@ fn aligned(self: Decimal, exponent: i32) ?i128 {
 }
 
 pub fn sub(a: Decimal, b: Decimal) ?Decimal {
-    return combine(a, b, true);
-}
-
-pub fn add(a: Decimal, b: Decimal) ?Decimal {
-    return combine(a, b, false);
-}
-
-fn combine(a: Decimal, b: Decimal, comptime subtract: bool) ?Decimal {
     if (b.coefficient == 0) return a;
     const exponent = if (a.coefficient == 0) b.exponent else @min(a.exponent, b.exponent);
     const lhs = if (a.coefficient == 0) 0 else a.aligned(exponent) orelse return null;
     const rhs = b.aligned(exponent) orelse return null;
-    const result = if (subtract) std.math.sub(i128, lhs, rhs) else std.math.add(i128, lhs, rhs);
+    const result = std.math.sub(i128, lhs, rhs);
     return normalized(result catch return null, exponent);
 }
 

@@ -1,4 +1,4 @@
-"""Public comparison of IFC4 temperature units with affine conversions."""
+"""Public comparison of IFC4 units with affine conversions."""
 
 import re
 from decimal import Decimal
@@ -7,6 +7,10 @@ from itertools import permutations
 import pytest
 
 import slopifc
+
+
+def _dimension(unit: str) -> str:
+    return re.search(r"\.(\w+)UNIT\.", unit)[1]
 
 
 def _model(unit: str, *, explicit: bool = False) -> bytes:
@@ -26,7 +30,7 @@ DATA;
 #5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
 #6=IFCCARTESIANPOINT((0.,0.,0.));
 #7=IFCWALL('0000000000000000000007',$,'Wall',$,$,$,$,$,$);
-#8=IFCPROPERTYSINGLEVALUE('Temperature',$,IFCTHERMODYNAMICTEMPERATUREMEASURE(300.),{property_unit});
+#8=IFCPROPERTYSINGLEVALUE('Reading',$,IFC{_dimension(unit)}MEASURE(300.),{property_unit});
 #9=IFCPROPERTYSET('0000000000000000000009',$,'Conditions',$,(#8));
 #10=IFCRELDEFINESBYPROPERTIES('0000000000000000000010',$,$,$,(#7),#9);
 {unit}
@@ -92,7 +96,7 @@ def _assert_both_orders(left, right, explicit, reason=None):
             continue
         assert [unit["reason"] for unit in units] == ([] if explicit else [reason])
         assert [entry["kind"] for entry in entries] == ["unit_mismatch"] * (1 if explicit else 2)
-        assert all(entry["detail"].startswith(f"THERMODYNAMICTEMPERATUREUNIT {reason}") for entry in entries)
+        assert all(entry["detail"].startswith(f"{_dimension(before)}UNIT {reason}") for entry in entries)
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
@@ -275,12 +279,17 @@ def test_reciprocal_spans_offset_conversions(explicit):
         near = _conversion("1.11111111111111121", final, restored)
         _assert_both_orders(direct, near, explicit, "different")
 
-    # The first two shifts leave 4/3 K at the origin and a scale of
-    # (1.5 / 3) K. The last shift accounts for those 4/3 K as 2.4 F.
+    # With the literal third t, the first two shifts leave 4t K at
+    # the origin. Both the final scale and origin are 3t times direct.
     third = _conversion("0.3333333333333333", "-1.", _si("KELVIN", 29), 26)
     half = _conversion("1.5", "-2.", third, 23)
-    _assert_both_orders(direct, _conversion("1.1111111111111112", "-457.27", half), explicit)
-    _assert_both_orders(direct, _conversion("1.1111111111111112", "-457.27000000000001", half), explicit, "different")
+    folded = _scaled_shift(("0.9999999999999999", factor), "-459.67")
+    shifted = _conversion("1.1111111111111112", "-457.27", half)
+    near = _conversion("1.1111111111111112", "-457.27000000000001", half)
+    _assert_both_orders(folded, shifted, explicit)
+    _assert_both_orders(direct, shifted, explicit, "different")
+    _assert_both_orders(direct, near, explicit, "different")
+    _assert_both_orders(folded, near, explicit, "different")
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
@@ -307,8 +316,8 @@ def test_split_reciprocal_carries_local_translations(explicit):
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
 def test_reciprocal_after_rescaling_and_cancellation(explicit):
-    # Restore half-kelvin from 0.9/1.8 or 2.25/4.5, cancelling a shift
-    # of 1 K. Split the next scale across two factors and shift again.
+    # Both pairs of translations cancel. Only the first scale is exactly
+    # half a kelvin. The second carries the literal factor 0.2222222222222222.
     factor = "0.5555555555555556"
     direct = _conversion(factor, "-1.8", _si("KELVIN", 26), 23)
     zero = _conversion("2.", "0.9", direct)
@@ -320,7 +329,12 @@ def test_reciprocal_after_rescaling_and_cancellation(explicit):
         shifted = _conversion("2.2222222222222224", "-1.8", quarter, 23)
         residual = _conversion("2.", "0.90000000000000001", shifted)
         _assert_both_orders(zero, _conversion("2.", "0.9", shifted), explicit)
-        _assert_both_orders(tiny, residual, explicit)
+        if multiplier == factor:
+            _assert_both_orders(tiny, residual, explicit)
+        else:
+            folded = _kelvin_chain(("0.9999999999999999", None), (factor, "-1.8"), ("2.", "0.90000000000000001"))
+            _assert_both_orders(folded, residual, explicit)
+            _assert_both_orders(tiny, residual, explicit, "different")
         _assert_both_orders(zero, residual, explicit, "different")
 
     # Two successive reciprocal factors give 1/3.24. The second shift
@@ -344,12 +358,13 @@ def test_reciprocal_after_an_earlier_shift(explicit):
     large = _conversion("555.5555555555556", "0.009", base, 23)
     _assert_both_orders(direct, _conversion("0.001", None, large), explicit)
 
-    # Two earlier shifts restore kelvin with a scale of 3/3. Its numerator
-    # must not change whether the next factor is a rounded reciprocal.
+    # The shifts restore the origin. The scale is still three literal thirds.
     third = _conversion("0.3333333333333333", "3.", _si("KELVIN", 29), 26)
     restored = _conversion("3.", "-1.", third, 23)
     fahrenheit = _conversion(factor, "-459.67", _si("KELVIN", 23))
-    _assert_both_orders(fahrenheit, _conversion(factor, "-459.67", restored), explicit)
+    shifted = _conversion(factor, "-459.67", restored)
+    _assert_both_orders(_scaled_shift(("0.9999999999999999", factor), "-459.67"), shifted, explicit)
+    _assert_both_orders(fahrenheit, shifted, explicit, "different")
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
@@ -429,6 +444,92 @@ def _scaled_shift(factors, offset, origin=None):
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+@pytest.mark.parametrize(
+    "factors",
+    [
+        ("1.1111111111111112", "0.5"),
+        ("0.5", "1.1111111111111112"),
+        ("0.2777777777777778", "2."),
+        ("2.", "0.2777777777777778"),
+        ("2.2222222222222224", "0.25"),
+        ("0.25", "2.2222222222222224"),
+    ],
+)
+def test_common_suffix_preserves_si_origins(explicit, factors):
+    # The two factors make one Rankine degree in either order. No outer
+    # scale may pair up with a factor inside an already applied shift.
+    factor = "0.5555555555555556"
+    origin = ("1.", "-1.25E16")
+    for suffix in [
+        [],
+        [("2.", None)],
+        [("2.", "0.")],
+        [("2.", "3.6")],
+        [("2.", "1.8"), ("1.", "1.8")],
+        [("2.", "3."), ("0.5", "-6.")],
+        [("0.5", None), ("2.", None), ("7.", "3.")],
+        [("2.", "0."), ("0.5", None), ("0.25", "-4."), ("4.", "1.")],
+    ]:
+        # The prefix leaves exactly zero or -1 K. The larger values make a
+        # one-digit change in the interpretation of the factor observable.
+        split = _kelvin_chain(origin, (factors[0], None), (factors[1], "2.25E16"), *suffix)
+        direct = _kelvin_chain(origin, (factor, "2.25E16"), *suffix)
+        changed = _kelvin_chain(origin, (factor, "22500000000000001.8"), *suffix)
+        _assert_both_orders(split, direct, explicit)
+        _assert_both_orders(split, changed, explicit, "different")
+        _assert_both_orders(direct, changed, explicit, "different")
+        _assert_both_orders(split, _kelvin_chain((factor, None), *suffix), explicit)
+        _assert_both_orders(changed, _kelvin_chain(("1.", "1."), (factor, None), *suffix), explicit)
+
+        fahrenheit = _kelvin_chain((factors[0], None), (factors[1], "-459.67"), *suffix)
+        via_celsius = _kelvin_chain((factors[0], None), (factors[1], "32."), *suffix)
+        _assert_both_orders(fahrenheit, _kelvin_chain((factor, "-459.67"), *suffix), explicit)
+        _assert_both_orders(fahrenheit, via_celsius.replace(".KELVIN.", ".DEGREE_CELSIUS."), explicit)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_only_exact_rescalings_of_the_rankine_spelling_are_recognized(explicit):
+    direct = _kelvin_chain(("0.5555555555555556", "-459.67"))
+    for factor in ("0.5555555555555555", "0.55555555555555559", "0.55555555555555561"):
+        _assert_both_orders(direct, _kelvin_chain((factor, "-459.67")), explicit, "different")
+
+    # Powers of ten only change the exponent. A final extra digit must
+    # survive even when the factor and its inverse span 300 decades.
+    for exponent in (-300, 300):
+        offset = f"-459.67E{-exponent}"
+        restore = (f"1.E{-exponent}", None)
+        scaled = _kelvin_chain((f"0.5555555555555556E{exponent}", offset), restore)
+        near = _kelvin_chain((f"0.55555555555555561E{exponent}", offset), restore)
+        _assert_both_orders(direct, scaled, explicit)
+        _assert_both_orders(direct, near, explicit, "different")
+
+    # Three times the printed factor is outside the power-of-two/ten
+    # convention. Its exact product with 0.6 is 1.00000000000000008.
+    origin = ("1.", "-1.25E16")
+    literal = _kelvin_chain(origin, ("1.6666666666666668", None), ("0.6", "1.25E16"))
+    _assert_both_orders(literal, _kelvin_chain(("1.", "1.")), explicit)
+    _assert_both_orders(literal, _si("KELVIN"), explicit, "different")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_rankine_spelling_is_literal_outside_temperature(explicit):
+    def seconds(*steps):
+        return (
+            _kelvin_chain(*steps)
+            .replace("THERMODYNAMICTEMPERATURE", "TIME")
+            .replace(".KELVIN.", ".SECOND.")
+            .replace("(0,0,0,0,1,0,0)", "(0,0,1,0,0,0,0)")
+        )
+
+    # The literal product is 12500000000000001 seconds, one more than
+    # the corresponding number of kelvins for a Rankine conversion.
+    factor = "0.5555555555555556"
+    literal = seconds(("1.", "-1.25E16"), (factor, "2.25E16"))
+    _assert_both_orders(literal, seconds(("1.", "1."), (factor, None)), explicit)
+    _assert_both_orders(literal, seconds((factor, None)), explicit, "different")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
 def test_factor_order_before_common_shift(explicit):
     rankine = "0.5555555555555556"
     celsius = _si("DEGREE_CELSIUS")
@@ -447,8 +548,8 @@ def test_factor_order_before_common_shift(explicit):
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
 def test_exact_identity_factors_do_not_change_a_shift(explicit):
-    # Half of this scale looks like a rounded reciprocal. The half and
-    # double together must leave the declared scale and all its digits alone.
+    # A half and double must leave the two-degree scale unchanged, even
+    # when they occur on opposite sides of the temperature factor.
     scale = "1.1111111111111112"
     direct = _scaled_shift((scale,), "125.")
     for factors in permutations(("0.5", "2.", scale)):
@@ -627,19 +728,20 @@ def test_nested_weighted_cancellation_at_depth_limit(explicit):
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
 def test_cancellation_preserves_intermediate_scale_and_validation(explicit):
-    # The shifted third still restores 3/3 before the Fahrenheit conversion
-    # if both offsets are split into several declarations.
+    # Splitting or delaying the shifts leaves the same literal product as
+    # an unshifted third times three, including before a new conversion.
     fahrenheit = ("0.5555555555555556", "-459.67")
-    split = [("0.3333333333333333", "-2."), ("1.", "-1."), ("3.", "0.75"), ("1.", "0.25")]
-    _assert_both_orders(_kelvin_chain(fahrenheit), _kelvin_chain(*split, fahrenheit), explicit)
-    delayed = [("0.3333333333333333", None), ("1.", "-3."), ("3.", "1.")]
-    _assert_both_orders(_kelvin_chain(fahrenheit), _kelvin_chain(*delayed, fahrenheit), explicit)
-
-    # Two separate pairs close at their own scales. Neither restores a
-    # shifted third across the multiplication by three.
     plain = _kelvin_chain(("0.3333333333333333", None), ("3.", None), fahrenheit)
+    _assert_both_orders(plain, _kelvin_chain(fahrenheit), explicit, "different")
+    split = [("0.3333333333333333", "-2."), ("1.", "-1."), ("3.", "0.75"), ("1.", "0.25")]
+    delayed = [("0.3333333333333333", None), ("1.", "-3."), ("3.", "1.")]
     pairs = [("0.3333333333333333", "-3."), ("1.", "3."), ("3.", "1."), ("1.", "-1.")]
-    _assert_both_orders(plain, _kelvin_chain(*pairs, fahrenheit), explicit)
+    for prefix in (split, delayed, pairs):
+        restored = _kelvin_chain(*prefix, fahrenheit)
+        near = _kelvin_chain(*prefix, ("0.5555555555555556", "-459.67000000000001"))
+        _assert_both_orders(plain, restored, explicit)
+        _assert_both_orders(_kelvin_chain(fahrenheit), restored, explicit, "different")
+        _assert_both_orders(plain, near, explicit, "different")
 
     # Neither a lost shift nor a lost origin is repaired by its opposite.
     origin = ("1.", "-273.15")
@@ -698,11 +800,15 @@ def test_declared_product_at_nonzero_origin(explicit):
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
-def test_rounded_reciprocal_requires_the_declared_digits(explicit):
+def test_thirds_keep_the_declared_digits(explicit):
     kelvin = _si("KELVIN", 23)
     one = _conversion("1.", "-1.", _si("KELVIN", 26), 23)
     direct = _conversion("0.3333333333333333", "-6.", kelvin)
-    _assert_both_orders(direct, _conversion("0.3333333333333333", "-3.", one), explicit)
+    # 6t = 1.9999999999999998 and 1 + 3t = 1.9999999999999999.
+    split = _conversion("0.3333333333333333", "-3.", one)
+    _assert_both_orders(direct, split, explicit, "different")
+    _assert_both_orders(direct, _kelvin_chain(("1.", "-1.9999999999999998"), ("0.3333333333333333", None)), explicit)
+    _assert_both_orders(split, _kelvin_chain(("1.", "-1.9999999999999999"), ("0.3333333333333333", None)), explicit)
     _assert_both_orders(direct, _conversion("0.33333333333333331", "-3.", one), explicit, "different")
 
     # A zero offset must not turn an intermediate rounded third into 1/3.
@@ -718,14 +824,27 @@ def test_rounded_reciprocal_requires_the_declared_digits(explicit):
     restored = _conversion("3.", "1.", shifted_third, 23)
     _assert_both_orders(product, _conversion("1.", "1.", restored), explicit)
 
-    # 3 * 1/9 is the same declared scale as 1/3.
-    large = "30000000000000000000000000000000000001."
+    # The literal ninth times three is the literal third. Keep both
+    # orderings, including the original values whose exact products exceed
+    # the coefficient bound now that neither factor is inferred as a ratio.
     ninth = _conversion("0.1111111111111111", None, _si("KELVIN", 26), 23)
-    _assert_both_orders(_conversion("0.3333333333333333", large, kelvin), _conversion("3.", large, ninth), explicit)
-    # Shift before rescaling so the denominators differ. Both numerators fit
-    # in i128, but their cross products do not.
-    shifted = _conversion("0.1111111111111111", "90000000000000000000000000000000000003.", _si("KELVIN", 26), 23)
-    _assert_both_orders(_conversion("0.3333333333333333", large, kelvin), _conversion("3.", None, shifted), explicit)
+    for value, reason in [(3 * 10**21 + 1, None), (3 * 10**37 + 1, "unresolved")]:
+        third = _conversion("0.3333333333333333", f"{value}.", kelvin)
+        shifted = _conversion("0.1111111111111111", f"{3 * value}.", _si("KELVIN", 26), 23)
+        _assert_both_orders(third, _conversion("3.", f"{value}.", ninth), explicit, reason)
+        _assert_both_orders(third, _conversion("3.", None, shifted), explicit, reason)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_cross_products_can_exceed_the_coefficient_bound(explicit):
+    # The same offset over divisors 1.8 and 3.24. Both numerators fit in
+    # i128, but multiplying either by the opposite divisor would overflow.
+    factor = "0.5555555555555556"
+    value = 8 * 10**36 + 1
+    direct = _kelvin_chain((factor, f"{value}."))
+    shifted = _kelvin_chain((factor, None), (factor, f"{18 * value}.E-1"), ("1.8", None))
+    _assert_both_orders(direct, shifted, explicit)
+    _assert_both_orders(_kelvin_chain((factor, f"{value + 1}.")), shifted, explicit, "different")
 
 
 def test_nested_offsets_use_the_composed_scale():
