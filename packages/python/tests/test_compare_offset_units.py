@@ -259,6 +259,69 @@ def test_reciprocal_uses_the_composed_scale(explicit):
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_reciprocal_spans_offset_conversions(explicit):
+    factor = "0.5555555555555556"
+    direct = _conversion(factor, "-459.67", _si("KELVIN", 23))
+
+    # Both chains have a scale of 0.5 K per degree. Restore absolute zero
+    # or the Celsius origin before completing the same Fahrenheit scale.
+    for first, second, final in [("-546.3", "546.3", "-459.67"), ("-600.", "53.7", "32.")]:
+        half = _conversion("0.5", first, _si("KELVIN", 29), 26)
+        restored = _conversion("1.", second, half, 23)
+        split = _conversion("1.1111111111111112", final, restored)
+        _assert_both_orders(direct, split, explicit)
+        near = _conversion("1.11111111111111121", final, restored)
+        _assert_both_orders(direct, near, explicit, "different")
+
+    # The first two shifts leave 4/3 K at the origin and a scale of
+    # (1.5 / 3) K. The last shift accounts for those 4/3 K as 2.4 F.
+    third = _conversion("0.3333333333333333", "-1.", _si("KELVIN", 29), 26)
+    half = _conversion("1.5", "-2.", third, 23)
+    _assert_both_orders(direct, _conversion("1.1111111111111112", "-457.27", half), explicit)
+    _assert_both_orders(direct, _conversion("1.1111111111111112", "-457.27000000000001", half), explicit, "different")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_split_reciprocal_carries_local_translations(explicit):
+    # 1.111... * (x + 1) composed with 0.5 * (y - 2) has zero net
+    # translation. Recognizing the scale must affect both terms equally.
+    for name in ("KELVIN", "DEGREE_CELSIUS"):
+        first = _conversion("1.1111111111111112", "-1.", _si(name, 26), 23)
+        direct = _conversion("0.5555555555555556", None, _si(name, 23))
+        _assert_both_orders(direct, _conversion("0.5", "2.", first), explicit)
+        _assert_both_orders(direct, _conversion("0.5", "2.00000000000000001", first), explicit, "different")
+
+    first = _conversion("1.1111111111111112", "-1.", _si("KELVIN", 26), 23)
+    tiny = _conversion("0.5555555555555556", "1.E-17", _si("KELVIN", 23))
+    _assert_both_orders(tiny, _conversion("0.5", "2.00000000000000001", first), explicit)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_reciprocal_after_rescaling_and_cancellation(explicit):
+    # Restore half-kelvin from 0.9/1.8 or 2.25/4.5, cancelling a shift
+    # of 1 K. Split the next scale across two factors and shift again.
+    factor = "0.5555555555555556"
+    direct = _conversion(factor, "-1.8", _si("KELVIN", 26), 23)
+    zero = _conversion("2.", "0.9", direct)
+    tiny = _conversion("2.", "0.90000000000000001", direct)
+    for multiplier, offset, restore in [(factor, "-1.8", "0.9"), ("0.2222222222222222", "-4.5", "2.25")]:
+        first = _conversion(multiplier, offset, _si("KELVIN", 35), 32)
+        half = _conversion(restore, "2.", first, 29)
+        quarter = _conversion("0.5", None, half, 26)
+        shifted = _conversion("2.2222222222222224", "-1.8", quarter, 23)
+        residual = _conversion("2.", "0.90000000000000001", shifted)
+        _assert_both_orders(zero, _conversion("2.", "0.9", shifted), explicit)
+        _assert_both_orders(tiny, residual, explicit)
+        _assert_both_orders(zero, residual, explicit, "different")
+
+    # Two successive reciprocal factors give 1/3.24. The second shift
+    # must cancel 1 K exactly, even though its digits share factors with 1.8.
+    twice = _conversion(factor, "3.24", direct)
+    scale_only = _conversion(factor, None, _conversion(factor, None, _si("KELVIN", 26), 23))
+    _assert_both_orders(scale_only, twice, explicit)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
 def test_reciprocal_after_an_earlier_shift(explicit):
     factor = "0.5555555555555556"
     first = _conversion(factor, "16.", _si("DEGREE_CELSIUS", 26), 23)
@@ -308,9 +371,10 @@ def test_reciprocal_composes_through_splits_and_rescaling(explicit):
     # A real shift after cancellation must survive, even far below one ulp of the original base.
     inner = _conversion(factor, "32.", _si("DEGREE_CELSIUS", 29), 26)
     zero = _conversion("1.", "459.67", inner, 23)
-    tiny = _conversion("1.", "1.E-25", zero)
-    _assert_both_orders(_conversion(factor, "1.E-25", _si("KELVIN", 23)), tiny, explicit)
-    _assert_both_orders(rankine, tiny, explicit, "different")
+    for offset in ("1.E-25", "1.E-100"):
+        tiny = _conversion("1.", offset, zero)
+        _assert_both_orders(_conversion(factor, offset, _si("KELVIN", 23)), tiny, explicit)
+        _assert_both_orders(rankine, tiny, explicit, "different")
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])

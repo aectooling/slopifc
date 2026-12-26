@@ -58,6 +58,38 @@ pub fn fromFloat(value: f64) ?Decimal {
     return parse(std.fmt.bufPrint(&buf, "{e}", .{value}) catch unreachable);
 }
 
+/// Write this ratio as n / d with a decimal n and the smallest integer d.
+/// Return the factor shared with the offset's divisor separately, since
+/// that factor need not divide the offset numerator.
+pub fn reduce(self: Decimal, divisor: Decimal) ?struct { numerator: Decimal, shared: Decimal } {
+    if (divisor.coefficient <= 0) return null;
+    if (self.coefficient == 0) return .{ .numerator = .{}, .shared = divisor };
+    const common: i128 = @intCast(std.math.gcd(@abs(self.coefficient), @abs(divisor.coefficient)));
+    var n: Decimal = .{
+        .coefficient = @divExact(self.coefficient, common),
+        .exponent = self.exponent - divisor.exponent,
+    };
+    var d = @divExact(divisor.coefficient, common);
+    // Factors of two and five can be absorbed into a finite decimal.
+    inline for (.{ 2, 5 }) |prime| {
+        while (@rem(d, prime) == 0) {
+            d = @divExact(d, prime);
+            n = n.mul(.{ .coefficient = 10 / prime, .exponent = -1 }) orelse return null;
+        }
+    }
+    return .{
+        .numerator = n,
+        .shared = .{ .coefficient = @divExact(divisor.coefficient, d), .exponent = divisor.exponent },
+    };
+}
+
+/// Only a terminating decimal can be carried into the next local unit
+/// without rounding. Otherwise the contribution stays in SI.
+pub fn divideExact(self: Decimal, divisor: Decimal) ?Decimal {
+    const reduced = self.reduce(divisor) orelse return null;
+    return if (std.meta.eql(reduced.shared, divisor)) reduced.numerator else null;
+}
+
 /// Recover a short decimal divisor only when its reciprocal reproduces
 /// all significant digits of the composed scale, both at its last digit and
 /// as the shortest binary64 spelling of its mantissa in [0.1, 1).
