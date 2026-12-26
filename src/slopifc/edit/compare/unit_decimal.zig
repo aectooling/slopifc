@@ -177,11 +177,20 @@ fn aligned(self: Decimal, exponent: i32) ?i128 {
 }
 
 pub fn sub(a: Decimal, b: Decimal) ?Decimal {
+    return combine(a, b, true);
+}
+
+pub fn add(a: Decimal, b: Decimal) ?Decimal {
+    return combine(a, b, false);
+}
+
+fn combine(a: Decimal, b: Decimal, comptime subtract: bool) ?Decimal {
     if (b.coefficient == 0) return a;
     const exponent = if (a.coefficient == 0) b.exponent else @min(a.exponent, b.exponent);
     const lhs = if (a.coefficient == 0) 0 else a.aligned(exponent) orelse return null;
     const rhs = b.aligned(exponent) orelse return null;
-    return normalized(std.math.sub(i128, lhs, rhs) catch return null, exponent);
+    const result = if (subtract) std.math.sub(i128, lhs, rhs) else std.math.add(i128, lhs, rhs);
+    return normalized(result catch return null, exponent);
 }
 
 // Let the float parser round the entire number once, including subnormals.

@@ -1,6 +1,7 @@
 """Public comparison of IFC4 temperature units with affine conversions."""
 
 import re
+from itertools import permutations
 
 import pytest
 
@@ -409,6 +410,75 @@ def test_rankine_composes_identically_after_offset_cancellation(explicit):
     cancelled = _conversion("2.", "1.", shifted, 23)
     _assert_both_orders(_conversion("7.", "3.", double), _conversion("7.", "3.", cancelled), explicit)
     _assert_both_orders(celsius, _conversion("0.9", "-273.15", double), explicit)
+
+
+def _scaled_shift(factors, offset, origin=None):
+    number = 20 + 3 * len(factors)
+    base = _si("KELVIN", number)
+    if origin is not None:
+        base = _conversion("1.", origin, _si("KELVIN", number + 3), number)
+    for factor in factors:
+        number -= 3
+        base = _conversion(factor, offset if number == 20 else None, base, number)
+    return base
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_factor_order_before_common_shift(explicit):
+    rankine = "0.5555555555555556"
+    celsius = _si("DEGREE_CELSIUS")
+    for factors in permutations((rankine, "1.8")):
+        for chain in (factors, (*factors, "1.")):
+            unit = _scaled_shift(chain, "-273.15")
+            _assert_both_orders(celsius, unit, explicit)
+            _assert_both_orders(unit, _scaled_shift(chain, "-273.15000000000001"), explicit, "different")
+        _assert_both_orders(_scaled_shift(factors, "1.E-100"), _scaled_shift(("1.",), "1.E-100"), explicit)
+
+    # The reciprocal itself can be split, even with another factor
+    # between its two parts. The same origin must be restored in all orders.
+    for factors in permutations(("0.5", "1.1111111111111112", "1.8")):
+        _assert_both_orders(_si("KELVIN"), _scaled_shift(factors, "273.15", "-273.15"), explicit)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_declared_product_at_nonzero_origin(explicit):
+    third = "0.3333333333333333"
+    for factor, literal, shift, prefix, one_kelvin in [
+        ("3.", "0.9999999999999999", "1.E16", "$", "-1."),
+        ("0.003", "0.0009999999999999999", "1.E19", ".MILLI.", "-1000."),
+    ]:
+        # 10^16 - 0.9999999999999999 * 10^16 = 1 K.
+        zero = _si("KELVIN", prefix=prefix)
+        one = _conversion("1.", one_kelvin, _si("KELVIN", 23, prefix=prefix))
+        direct = _scaled_shift((literal,), shift, "-1.E16")
+        _assert_both_orders(one, direct, explicit)
+        for factors in permutations((third, factor)):
+            split = _scaled_shift(factors, shift, "-1.E16")
+            _assert_both_orders(split, direct, explicit)
+            _assert_both_orders(split, zero, explicit, "different")
+            _assert_both_orders(_scaled_shift(factors, shift), _scaled_shift((literal,), shift), explicit)
+
+    # The complete decimal product also applies over a previously
+    # recovered divisor. It is still distinct from an exact unit factor.
+    base = _conversion("0.5555555555555556", "-459.67", _si("KELVIN", 26), 23)
+    direct = _conversion("0.9999999999999999", "3.", base)
+    _assert_both_orders(direct, _conversion("1.", "3.", base), explicit, "different")
+    start = _conversion("0.5555555555555556", "-459.67", _si("KELVIN", 29), 26)
+    for inner, outer in permutations((third, "3.")):
+        split = _conversion(outer, "3.", _conversion(inner, None, start, 23))
+        _assert_both_orders(split, direct, explicit)
+
+    # Recovering Rankine before or after the other factors must leave
+    # the same decimal numerator over its divisor.
+    rankine = "0.5555555555555556"
+    literal = _scaled_shift((rankine, "0.9999999999999999"), "3.")
+    for factors in permutations((rankine, third, "3.")):
+        _assert_both_orders(literal, _scaled_shift(factors, "3."), explicit)
+    for first, shift, remaining in [(rankine, "459.67", third), (third, "3.", rankine)]:
+        shifted = _conversion(first, "-" + shift, _si("KELVIN", 32), 29)
+        restored = _conversion("1.", shift, shifted, 26)
+        split = _conversion("3.", "3.", _conversion(remaining, None, restored, 23))
+        _assert_both_orders(literal, split, explicit)
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])

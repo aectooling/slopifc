@@ -181,70 +181,154 @@ const Scale = union(enum) {
     exact: ExactScale,
 };
 
-const ExactScale = struct {
-    // SI scale = product * shared / Unit.divisor. A factor cancelled
-    // from the scale can still be needed by the offset.
-    product: Decimal = Decimal.one,
-    shared: Decimal = Decimal.one,
-    // Keep the spelling before reciprocal recovery across cancelling
-    // translations. A later product may itself be a complete decimal.
-    declared: ?Decimal = null,
-    // Part of the origin expressible in the current local units, with
-    // the same unrounded product as the scale.
-    translation: Decimal = .{},
+const max_depth = 8;
 
-    // Return the part of the previous offset to combine with this shift
-    // over the updated divisor. The rest stays in unit.exact_offset.
-    fn compose(s: *ExactScale, unit: *Unit, multiplier: Decimal, local: Decimal) ?Decimal {
-        s.product = s.product.mul(multiplier) orelse return null;
-        if (s.declared) |previous| s.declared = previous.mul(multiplier);
-        if (unit.exact_offset.coefficient == 0) {
-            s.translation = .{};
-        } else if (s.translation.coefficient != 0) {
-            s.translation = s.translation.divideExact(multiplier) orelse .{};
+const ExactScale = struct {
+    // Keep the declared product alongside the recovered ratio. A complete
+    // decimal at a shift can convey digits absent from the ratio.
+    declared: ?Decimal = Decimal.one,
+    numerator: Decimal = Decimal.one,
+    wide: f128 = 1,
+    // Part of the origin expressible in the current local units.
+    translation: Decimal = .{},
+    // Factors between shifts commute, including the factor on the shift.
+    factors: [max_depth]Decimal = undefined,
+    count: usize = 0,
+
+    fn init(base: Decimal) ExactScale {
+        return .{ .declared = base, .numerator = base, .wide = base.toFloat(f128) };
+    }
+
+    fn append(s: *ExactScale, factor: Decimal) void {
+        s.wide *= factor.toFloat(f128);
+        s.factors[s.count] = factor;
+        s.count += 1;
+    }
+
+    fn lessThan(_: void, a: Decimal, b: Decimal) bool {
+        if (a.coefficient == b.coefficient) return a.exponent < b.exponent;
+        return a.coefficient < b.coefficient;
+    }
+
+    const Group = struct {
+        mask: usize,
+        factor: Decimal,
+        numerator: Decimal,
+        divisor: Decimal = Decimal.one,
+    };
+
+    fn productOf(s: *const ExactScale, mask: usize) ?Decimal {
+        var factor = Decimal.one;
+        var bits = mask;
+        while (bits != 0) : (bits &= bits - 1) {
+            factor = factor.mul(s.factors[@ctz(bits)]) orelse return null;
         }
-        // Check every product before the next factor can hide a rounded
-        // reciprocal, even when this step contributes no shift.
-        var reciprocal = s.product.roundedDivisor();
-        if (reciprocal == null and !std.meta.eql(s.shared, unit.divisor)) {
-            const full = s.product.mul(s.shared) orelse return null;
-            const reduced = full.reduce(unit.divisor) orelse return null;
-            // Only adopt the reduction if it reveals a new reciprocal.
-            // Rewriting 1/1.8 as 5/9 would fold 5 into the next factor.
-            reciprocal = reduced.numerator.roundedDivisor();
-            if (reciprocal != null) {
-                s.product = reduced.numerator;
-                s.shared = reduced.shared;
-            } else if (local.coefficient != 0 and unit.exact_offset.coefficient == 0 and
-                std.meta.eql(reduced.shared, unit.divisor))
-            {
-                // When both scales terminate and no origin depends on
-                // the divisor, preserve a complete decimal spelling of
-                // the product (e.g. 0.333...3 * 3). Only the product at
-                // the shift can supply this evidence, never a prefix.
-                if (s.declared) |literal| if (literal.hasShortestMantissa()) {
-                    s.* = .{ .product = literal };
-                    unit.divisor = Decimal.one;
+        return factor;
+    }
+
+    // Prefer a reciprocal of the complete scale. If it is split across
+    // declarations, an unrelated factor must not hide it in one order
+    // but reveal it in another. Use the fewest factors that establish
+    // a reciprocal, in canonical order. At depth eight there are at
+    // most 255 nonempty subsets, and only one for a single conversion.
+    fn group(s: *const ExactScale, remaining: usize, divisor: Decimal) ?Group {
+        var mask = remaining;
+        var best: ?Group = null;
+        while (mask != 0) : (mask = (mask - 1) & remaining) {
+            const factor = s.productOf(mask) orelse continue;
+            const product = s.numerator.mul(factor) orelse continue;
+            var g: Group = .{ .mask = mask, .factor = factor, .numerator = product };
+            if (product.roundedDivisor()) |d| {
+                g.numerator = Decimal.one;
+                g.divisor = d;
+            } else if (factor.roundedDivisor()) |d| {
+                g.numerator = s.numerator;
+                g.divisor = d;
+            } else {
+                if (mask == remaining) best = g;
+                if (std.meta.eql(divisor, Decimal.one)) continue;
+                const reduced = product.reduce(divisor) orelse continue;
+                g.divisor = reduced.numerator.roundedDivisor() orelse continue;
+                g.numerator = reduced.shared;
+            }
+            if (mask == remaining) return g;
+            if (best == null or std.meta.eql(best.?.divisor, Decimal.one) or
+                @popCount(mask) < @popCount(best.?.mask)) best = g;
+        }
+        return best;
+    }
+
+    // Apply a change of scale to just the translations sharing the
+    // product. The fixed contribution is already in SI.
+    fn rebase(s: *ExactScale, unit: *Unit, numerator: Decimal, divisor: Decimal) ?void {
+        const prior = s.translation.mul(s.numerator) orelse return null;
+        const fixed = unit.exact_offset.sub(prior) orelse return null;
+        const carried = s.translation.mul(numerator) orelse return null;
+        unit.divisor = unit.divisor.mul(divisor) orelse return null;
+        const scaled = fixed.mul(divisor) orelse return null;
+        unit.exact_offset = scaled.add(carried) orelse return null;
+    }
+
+    // Once shifts cancel, a scale reproducible by one rounded reciprocal
+    // is the same input to the next group as its unshifted declaration.
+    fn restore(s: *ExactScale, unit: *Unit) void {
+        s.translation = .{};
+        const literal = s.declared orelse return;
+        const d = literal.roundedDivisor() orelse return;
+        if (!Decimal.equalProducts(s.numerator, d, unit.divisor, Decimal.one)) return;
+        s.factors[s.count] = literal;
+        s.count += 1;
+        s.declared = Decimal.one;
+        s.numerator = Decimal.one;
+        unit.divisor = Decimal.one;
+    }
+
+    fn compose(s: *ExactScale, unit: *Unit, local: Decimal) ?Decimal {
+        if (unit.exact_offset.coefficient == 0) s.restore(unit);
+        const factors = s.factors[0..s.count];
+        std.mem.sort(Decimal, factors, {}, lessThan);
+        for (factors) |factor| {
+            if (s.declared) |previous| s.declared = previous.mul(factor);
+        }
+        // Recovering an independent reciprocal leaves the remaining
+        // factors as a decimal numerator. Preserve its full spelling
+        // whether the reciprocal preceded this shift or is found here.
+        var declared: ?Decimal = null;
+        var divisor = Decimal.one;
+        var remaining = (@as(usize, 1) << @intCast(s.count)) - 1;
+        while (remaining != 0) {
+            if (declared == null) {
+                const product = if (s.productOf(remaining)) |raw| s.numerator.mul(raw) else null;
+                if (product) |p| if (p.hasShortestMantissa()) {
+                    declared = p;
                 };
             }
+            const g = s.group(remaining, unit.divisor) orelse return null;
+            remaining &= ~g.mask;
+            if (s.translation.coefficient != 0) s.translation = s.translation.divideExact(g.factor) orelse .{};
+            s.numerator = s.numerator.mul(g.factor) orelse return null;
+            if (!std.meta.eql(g.divisor, Decimal.one)) {
+                s.rebase(unit, g.numerator, g.divisor) orelse return null;
+                if (declared != null) divisor = divisor.mul(g.divisor) orelse return null;
+                s.numerator = g.numerator;
+            }
         }
-        if (reciprocal) |divisor| {
-            if (std.meta.eql(s.shared, unit.divisor)) s.declared = s.product;
-            // Apply the same reciprocal to the scale and any translations
-            // that share it. Earlier SI contributions keep their value.
-            const carried = s.translation.mul(s.shared) orelse return null;
-            const prior = carried.mul(s.product) orelse return null;
-            const fixed = unit.exact_offset.sub(prior) orelse return null;
-            unit.divisor = unit.divisor.mul(divisor) orelse return null;
-            unit.exact_offset = fixed.mul(divisor) orelse return null;
-            s.product = Decimal.one;
+        s.count = 0;
+
+        // When both forms terminate, use the declared digits at this
+        // shift, irrespective of the earlier SI origin. Leave the ratio
+        // available for later products spanning this shift.
+        for ([_]?Decimal{ s.declared, declared }, [_]Decimal{ unit.divisor, divisor }) |candidate, d| {
+            const literal = candidate orelse continue;
+            if (std.meta.eql(d, Decimal.one) or !literal.hasShortestMantissa() or
+                s.numerator.divideExact(d) == null) continue;
+            const exact = literal.mul(d) orelse return null;
+            s.rebase(unit, exact, Decimal.one) orelse return null;
             s.translation = .{};
-            return carried;
+            return exact;
         }
-        // This local form is optional. If the sum is too wide, keep the
-        // contributions in the checked SI offset instead.
         s.translation = s.translation.sub(local) orelse .{};
-        return .{};
+        return s.numerator;
     }
 };
 
@@ -253,7 +337,7 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
     try evidence.work.checkNow(borrow);
     const table = evidence.table;
     var unit: Unit = .{ .id = row.id, .state = .unresolved };
-    if (depth > 8) return unit;
+    if (depth > max_depth) return unit;
     if (table.is(row.type_id, table.ids.si_unit)) {
         const name = enumAt(borrow, row, 3) orelse return unit;
         const base: f64 = if (std.mem.eql(u8, name, "GRAM")) 0.001 else 1;
@@ -271,7 +355,7 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
             // All SI prefixes are powers of ten.
             const exponent: i32 = @intFromFloat(@round(@log10(prefix_scale)));
             const decimal: Decimal = .{ .coefficient = 1, .exponent = power * exponent - @as(i32, if (base == 1) 0 else 3) };
-            if (scale.* == .exact) scale.exact.product = decimal else scale.plain = decimal.toFloat(f128);
+            if (scale.* == .exact) scale.exact = .init(decimal) else scale.plain = decimal.toFloat(f128);
         }
         unit.state = .resolved;
         return unit;
@@ -300,15 +384,19 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
         unit.offset = inner.offset;
         unit.exact_offset = inner.exact_offset;
         unit.divisor = inner.divisor;
-        var carried: Decimal = .{};
         var numerator = Decimal.one;
         switch (scale.*) {
             .exact => |*s| {
                 const multiplier = Decimal.parse(value) orelse return unit;
                 if (multiplier.coefficient <= 0) return unit;
-                carried = s.compose(&unit, multiplier, local) orelse return unit;
-                numerator = s.product.mul(s.shared) orelse return unit;
-                unit.scale = numerator.ratio(unit.divisor);
+                s.append(multiplier);
+                if (shifted) {
+                    numerator = s.compose(&unit, local) orelse return unit;
+                    s.wide = numerator.toFloat(f128) / unit.divisor.toFloat(f128);
+                    unit.scale = numerator.ratio(unit.divisor);
+                } else {
+                    unit.scale = @floatCast(s.wide);
+                }
             },
             .plain => |*s| {
                 s.* *= std.fmt.parseFloat(f128, value) catch return unit;
@@ -316,18 +404,17 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
             },
         }
         if (!std.math.isFinite(unit.scale) or unit.scale <= 0) return unit;
-        if (shifted or carried.coefficient != 0) {
+        if (shifted) {
             // IFC defines local = component / factor + ConversionOffset.
             // Undo the local offset before scaling into SI.
             const shift = local.mul(numerator) orelse return unit;
             const rounded_shift = shift.ratio(unit.divisor);
-            const net_shift = shift.sub(carried) orelse return unit;
-            unit.exact_offset = unit.exact_offset.sub(net_shift) orelse return unit;
+            unit.exact_offset = unit.exact_offset.sub(shift) orelse return unit;
             unit.offset = unit.exact_offset.ratio(unit.divisor);
             // Both contributions must survive in the reported f64 transform.
             if (!std.math.isFinite(rounded_shift) or !std.math.isFinite(unit.offset) or
-                (shifted and unit.offset == inner.offset) or
-                (shifted and inner.offset != 0 and unit.offset == -rounded_shift) or
+                unit.offset == inner.offset or
+                (inner.offset != 0 and unit.offset == -rounded_shift) or
                 (unit.exact_offset.coefficient != 0 and unit.offset == 0)) return unit;
         }
         unit.state = .resolved;
@@ -355,7 +442,7 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
             derived *= std.math.pow(f64, resolved.scale, @floatFromInt(exponent.integer));
         }
         unit.scale = derived;
-        if (scale.* == .exact) scale.exact.product = Decimal.fromFloat(derived) orelse return unit else scale.plain = derived;
+        if (scale.* == .exact) scale.exact = .init(Decimal.fromFloat(derived) orelse return unit) else scale.plain = derived;
         unit.state = .resolved;
         return unit;
     }
