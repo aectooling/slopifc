@@ -212,11 +212,13 @@ pub const Census = struct {
         defer dummy_dups.deinit(a);
         var work: ev.Work = .{ .control = control };
         const default_limits: types.Limits = .{};
+        var length_scale: f64 = 1;
         {
             var unit_ev = try ev.Evidence.init(a, base, table, &work, &dummy_dups, 0, default_limits.depth);
             defer unit_ev.deinit();
             var units = try units_mod.resolve(a, &unit_ev);
             defer units.deinit(a);
+            length_scale = units.lengthScale() orelse 1;
             for (units.entries.items, 0..) |entry, i| {
                 try control.rows(.traversal, i);
                 if (units_mod.compare(entry.unit, entry.unit) != .equivalent) {
@@ -254,7 +256,9 @@ pub const Census = struct {
         defer unresolved.deinit(a);
 
         if (has_products) {
-            const deep_placement = try validatePlacements(a, base, table, self.roots, has_local_placements, &unresolved, control);
+            var placements: placement.Placements = .{ .allocator = a, .borrow = base, .table = table, .work = &work, .length_scale = length_scale };
+            defer placements.deinit();
+            const deep_placement = try validatePlacements(&placements, self.roots, has_local_placements, &unresolved, control);
             if (deep_placement) return .{ .needs_full_audit = true };
         }
 
@@ -597,21 +601,23 @@ fn verifyAnonDepth(a: std.mem.Allocator, base: *const pin.Borrow, table: *const 
     return false;
 }
 
-/// Validate every product's `ObjectPlacement` and every referenced
-/// `IfcLocalPlacement` chain without building transforms or HashMaps.
+/// Certify ordinary local chains without retaining transforms. For chains
+/// containing a linear placement, use the same evaluator as full comparison,
+/// including composition with any local parents or children.
 /// Returns true only if a placement chain exceeds 252 levels (rare fallback).
 fn validatePlacements(
-    a: std.mem.Allocator,
-    base: *const pin.Borrow,
-    table: *const ev.TypeTable,
+    placements: *placement.Placements,
     roots: []const identity.Root,
     has_local_placements: bool,
     unresolved: *std.AutoHashMapUnmanaged(u32, void),
     control: Control,
 ) !bool {
+    const a = placements.allocator;
+    const base = placements.borrow;
+    const table = placements.table;
     const store = base.snapshot.reader.file;
     const count = store.count();
-    // 0 = unvisited, 1 = on stack (cycle), 2 = invalid, 3..255 = valid (height = state - 3)
+    // 0 = unvisited, 1 = on stack, 2 = needs evaluation, 3..255 = valid (height = state - 3)
     const pstate: []u8 = if (has_local_placements) try a.alloc(u8, count) else &.{};
     defer if (has_local_placements) a.free(pstate);
     if (has_local_placements) @memset(pstate, 0);
@@ -626,7 +632,10 @@ fn validatePlacements(
         if (!info.flags.product or info.placement == ev.none16) continue;
         const row: pin.Row = .{ .slot = root.slot, .id = root.id, .type_id = root.type_id };
         const raw = base.attribute(row, info.placement) orelse continue;
-        const value = lazy.scan(raw) orelse continue;
+        const value = lazy.scan(raw) orelse {
+            try unresolved.put(a, root.slot, {});
+            continue;
+        };
         if (value.kind == .omitted) continue;
         if (value.kind != .ref) {
             try unresolved.put(a, root.slot, {});
@@ -636,15 +645,11 @@ fn validatePlacements(
             try unresolved.put(a, root.slot, {});
             continue;
         };
-        if (!table.is(store.type_ids[target], table.ids.local_placement)) {
-            try unresolved.put(a, root.slot, {});
+        if (!table.is(store.type_ids[target], table.ids.local_placement) or pstate[target] == 2) {
+            if ((try placements.ofProduct(row)).status != .ok) try unresolved.put(a, root.slot, {});
             continue;
         }
         if (pstate[target] >= 3) continue;
-        if (pstate[target] == 2) {
-            try unresolved.put(a, root.slot, {});
-            continue;
-        }
         // Walk the IfcLocalPlacement chain iteratively.
         stack.clearRetainingCapacity();
         var cur = target;
@@ -672,20 +677,20 @@ fn validatePlacements(
                 result_state = 2;
                 break;
             };
-            if (!validAxisPlacementRaw(base, table, &resolver, rel_raw)) {
+            if (pattrs.next() != null or placements.localAxis(rel_raw) == null) {
                 result_state = 2;
                 break;
             }
             const p_raw = parent_raw orelse {
-                result_state = 3;
+                result_state = 2;
                 break;
             };
             const parent_val = lazy.scan(p_raw) orelse {
-                result_state = 3;
+                result_state = 2;
                 break;
             };
             if (parent_val.kind != .ref) {
-                result_state = 3;
+                result_state = if (parent_val.kind == .omitted) 3 else 2;
                 break;
             }
             const parent_slot = resolver.baseSlot(base, parent_val.ref) orelse {
@@ -700,7 +705,7 @@ fn validatePlacements(
         }
         if (result_state == 2) {
             for (stack.items) |s| pstate[s] = 2;
-            try unresolved.put(a, root.slot, {});
+            if ((try placements.ofProduct(row)).status != .ok) try unresolved.put(a, root.slot, {});
         } else {
             var height: u16 = result_state - 3;
             while (stack.pop()) |s| {
@@ -711,69 +716,6 @@ fn validatePlacements(
         }
     }
     return false;
-}
-
-fn validAxisPlacementRaw(base: *const pin.Borrow, table: *const ev.TypeTable, resolver: *Resolver, raw: []const u8) bool {
-    const value = lazy.scan(raw) orelse return false;
-    if (value.kind != .ref) return false;
-    const slot = resolver.baseSlot(base, value.ref) orelse return false;
-    const store = base.snapshot.reader.file;
-    const tid = store.type_ids[slot];
-    const three = table.is(tid, table.ids.axis3d);
-    if (!three and !table.is(tid, table.ids.axis2d)) return false;
-
-    const record = store.recordAt(slot) orelse return false;
-    var attrs = records.AttrIterator.init(record);
-    const a0 = attrs.next() orelse return false;
-    const origin = readPointRaw(base, table, resolver, a0) orelse return false;
-    const a1 = attrs.next();
-    if (three) {
-        const a2 = attrs.next();
-        const o1 = a1 == null or isOmitted(a1.?);
-        const o2 = a2 == null or isOmitted(a2.?);
-        if (o1 and o2) return true;
-        var z: [3]f64 = .{ 0, 0, 1 };
-        var x: [3]f64 = .{ 1, 0, 0 };
-        if (!o1) z = readDirection(base, table, resolver, a1.?) orelse return false;
-        if (!o2) x = readDirection(base, table, resolver, a2.?) orelse return false;
-        return placement.axisTransform(origin, z, x) != null;
-    } else {
-        if (a1 == null or isOmitted(a1.?)) return true;
-        const x = readDirection(base, table, resolver, a1.?) orelse return false;
-        return placement.axisTransform(origin, .{ 0, 0, 1 }, x) != null;
-    }
-}
-
-inline fn isOmitted(raw: []const u8) bool {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == 0 or (trimmed.len == 1 and trimmed[0] == '$')) return true;
-    if (trimmed[0] == '#') return false;
-    const value = lazy.scan(trimmed) orelse return true;
-    return value.kind == .omitted;
-}
-
-fn readPointRaw(base: *const pin.Borrow, table: *const ev.TypeTable, resolver: *Resolver, raw: []const u8) ?[3]f64 {
-    const value = lazy.scan(raw) orelse return null;
-    if (value.kind != .ref) return null;
-    const slot = resolver.baseSlot(base, value.ref) orelse return null;
-    const store = base.snapshot.reader.file;
-    const tid = store.type_ids[slot];
-    if (!table.is(tid, table.ids.cartesian_point)) return null;
-    const record = store.recordAt(slot) orelse return null;
-    var attrs = records.AttrIterator.init(record);
-    return placement.coordinatesFromRaw(attrs.next() orelse return null);
-}
-
-fn readDirection(base: *const pin.Borrow, table: *const ev.TypeTable, resolver: *Resolver, raw: []const u8) ?[3]f64 {
-    const value = lazy.scan(raw) orelse return null;
-    if (value.kind != .ref) return null;
-    const slot = resolver.baseSlot(base, value.ref) orelse return null;
-    const store = base.snapshot.reader.file;
-    const tid = store.type_ids[slot];
-    if (!table.is(tid, table.ids.direction)) return null;
-    const record = store.recordAt(slot) orelse return null;
-    var attrs = records.AttrIterator.init(record);
-    return placement.coordinatesFromRaw(attrs.next() orelse return null);
 }
 
 /// Propagate uncovered anomalies (e.g. a dangling reference inside an anonymous

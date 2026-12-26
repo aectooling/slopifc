@@ -1,0 +1,48 @@
+# Comparing linear placements
+
+Semantic comparison reads each product's composed object placement from its
+pinned view. For IFC4.3 it supports `IfcLinearPlacement` with an
+`IfcAxis2PlacementLinear` whose location is an `IfcPointByDistanceExpression`
+on an `IfcPolyline`. Parents and children can be linear or local placements.
+
+The distance must be a nonnegative `IfcLengthMeasure` or
+`IfcNonNegativeLengthMeasure`. The polyline must have 2 to 4,097 Cartesian
+points of one dimension, either 2D or 3D. The geometry reader and comparison
+share these station rules.
+
+* Measure distance along the segments in 3D, using zero elevation for 2D.
+  A two-point line extends beyond the second point. Longer polylines end
+  at the final vertex.
+* At a bend use the incoming tangent. Distances within
+  `1e-11 * max(1, distance)` model units of a segment end snap to that end.
+* Apply longitudinal, lateral and vertical offsets along the tangent,
+  horizontal left normal and local up direction, respectively. Longitudinal
+  offset translates along the tangent even at a bend.
+* Apply the optional 3D Axis and RefDirection in this moving frame, then
+  compose the parent placements. If present, a valid CartesianPosition is
+  redundant. Comparison never substitutes it for an unknown station.
+
+Moving a lamp from 10 m to 20 m on a straight line emits `placement_changed`.
+Changing a point or direction also emits this entry when the resulting
+origin or orientation changes beyond tolerance. Renumbering entities,
+extending an unused segment or reparenting while preserving the transform
+can leave the placement unchanged.
+
+The existing placement tolerance applies to the origin distance in metres
+and to the largest displacement of a one-metre basis vector. It has a
+1e-9 m floor. Incompatible length units leave placement unresolved.
+
+## Coverage and limits
+
+Other basis curves, parameter-valued stations, grids, invalid references,
+zero-length segments, a vertical tangent at the station, unusable directions
+and out-of-range distances leave placement unresolved. The comparison checks
+the entire polyline, including points beyond the station. Linear placement
+records and the records they reference for the station and axes are limited
+to 64 KiB each, including trivia. Parent cycles and chains beyond 256 parent
+links report `cycle_unresolved`. A work limit can also make coverage partial.
+
+Same-file comparison validates linear placements when it builds the base
+census. A product edit can reuse the census. Edits to anonymous geometry,
+including the station expression, axes and polyline vertices, use the
+existing full scan so that every product sharing the edited row is checked.

@@ -3,13 +3,13 @@
 //! context's world coordinate system are excluded; re-parenting with the same
 //! composed transform is placement-equivalent.
 //!
-//! Supported: `IfcLocalPlacement` chains of `IfcAxis2Placement3D` and
-//! `IfcAxis2Placement2D`. Grid, linear and other placements are
-//! `unsupported`; a cyclic chain is `cycle`.
+//! Local 2D/3D and polyline-based linear placements can be mixed in one
+//! chain. Grid and other placements are `unsupported`; a cycle is `cycle`.
 const std = @import("std");
 const pin = @import("../pin.zig");
 const lazy = @import("../../parser/lazy_value.zig");
 const ev = @import("evidence.zig");
+const linear = @import("linear_placement.zig");
 
 pub const Status = enum(u8) { ok, absent, unsupported, cycle, dangling };
 
@@ -36,113 +36,133 @@ pub const Transform = struct {
 
 pub const Result = struct {
     status: Status,
+    /// A memo hit must not bypass the chain depth limit.
+    height: u16 = 0,
     transform: Transform = .{},
     /// The placement row that stopped the evaluation, for locators.
     at: u64 = 0,
 };
 
 pub const Placements = struct {
-    evidence: *ev.Evidence,
+    allocator: std.mem.Allocator,
+    borrow: *const pin.Borrow,
+    table: *const ev.TypeTable,
+    work: *ev.Work,
+    length_scale: f64,
+    resolver: @import("resolve.zig").Resolver = .{},
     memo: std.AutoHashMapUnmanaged(u32, Result) = .empty,
     active: std.AutoHashMapUnmanaged(u32, void) = .empty,
     visits: u64 = 0,
 
     pub fn deinit(self: *Placements) void {
-        self.memo.deinit(self.evidence.allocator);
-        self.active.deinit(self.evidence.allocator);
+        self.memo.deinit(self.allocator);
+        self.active.deinit(self.allocator);
         self.* = undefined;
     }
 
     /// The product's composed placement.
     pub fn ofProduct(self: *Placements, row: pin.Row) !Result {
-        const info = self.evidence.table.of(row.type_id);
+        const info = self.table.of(row.type_id);
         if (info.placement == ev.none16) return .{ .status = .absent };
-        const raw = self.evidence.borrow.attribute(row, info.placement) orelse return .{ .status = .absent };
-        const value = lazy.scan(raw) orelse return .{ .status = .absent };
+        const raw = self.borrow.attribute(row, info.placement) orelse return .{ .status = .absent };
+        const value = lazy.scan(raw) orelse return .{ .status = .unsupported, .at = row.id };
         if (value.kind == .omitted) return .{ .status = .absent };
         if (value.kind != .ref) return .{ .status = .unsupported, .at = row.id };
         return self.ofPlacement(value.ref, 0);
     }
 
     fn ofPlacement(self: *Placements, id: u64, depth: u32) anyerror!Result {
-        const borrow = self.evidence.borrow;
-        const table = self.evidence.table;
+        const borrow = self.borrow;
         const row = borrow.byId(id) orelse return .{ .status = .dangling, .at = id };
-        if (self.memo.get(row.slot)) |hit| return hit;
         if (self.active.contains(row.slot) or depth > 256) return .{ .status = .cycle, .at = id };
+        if (self.memo.get(row.slot)) |hit| {
+            if (depth + hit.height > 256) return .{ .status = .cycle, .at = id };
+            return hit;
+        }
         self.visits += 1;
-        try self.evidence.work.charge(1, borrow);
-        if (!table.is(row.type_id, table.ids.local_placement)) return .{ .status = .unsupported, .at = id };
-        try self.active.put(self.evidence.allocator, row.slot, {});
+        try self.work.charge(1, borrow);
+        try self.active.put(self.allocator, row.slot, {});
         defer _ = self.active.remove(row.slot);
-        var result: Result = .{ .status = .ok };
-        const local = self.axisPlacement(row, 1) catch return self.store(row.slot, .{ .status = .unsupported, .at = id });
-        result.transform = local;
-        if (borrow.attribute(row, 0)) |raw| if (lazy.scan(raw)) |parent| if (parent.kind == .ref) {
+        const invalid: Result = .{ .status = .unsupported, .at = id };
+        const local = self.relative(row) catch |err| switch (err) {
+            error.Unsupported => return self.store(row.slot, invalid),
+            else => return err,
+        };
+        var result: Result = .{ .status = .ok, .transform = local };
+        const raw = borrow.attribute(row, 0) orelse return self.store(row.slot, invalid);
+        const parent = lazy.scan(raw) orelse return self.store(row.slot, invalid);
+        if (parent.kind == .ref) {
             const up = try self.ofPlacement(parent.ref, depth + 1);
             if (up.status != .ok) return self.store(row.slot, up);
             result.transform = Transform.compose(up.transform, local);
-        };
+            result.height = up.height + 1;
+        } else if (parent.kind != .omitted) return self.store(row.slot, invalid);
+        for (result.transform.origin) |v| if (!std.math.isFinite(v * self.length_scale)) return self.store(row.slot, invalid);
         return self.store(row.slot, result);
     }
 
+    fn relative(self: *Placements, row: pin.Row) !Transform {
+        if (self.table.is(row.type_id, self.table.ids.local_placement)) {
+            var attrs = self.borrow.attributes(row);
+            _ = attrs.next() orelse return error.Unsupported;
+            const raw = attrs.next() orelse return error.Unsupported;
+            if (attrs.next() != null) return error.Unsupported;
+            return self.localAxis(raw) orelse error.Unsupported;
+        }
+        if (std.mem.eql(u8, self.table.typeName(row.type_id), "IFCLINEARPLACEMENT")) return linear.evaluate(self, row);
+        return error.Unsupported;
+    }
+
     fn store(self: *Placements, slot: u32, result: Result) !Result {
-        if (result.status != .cycle) try self.memo.put(self.evidence.allocator, slot, result);
+        if (result.status != .cycle) try self.memo.put(self.allocator, slot, result);
         return result;
     }
 
-    fn axisPlacement(self: *Placements, holder: pin.Row, index: u32) !Transform {
-        const borrow = self.evidence.borrow;
-        const table = self.evidence.table;
-        const raw = borrow.attribute(holder, index) orelse return error.Unsupported;
-        const value = lazy.scan(raw) orelse return error.Unsupported;
-        if (value.kind != .ref) return error.Unsupported;
-        const row = borrow.byId(value.ref) orelse return error.Unsupported;
-        const three = table.is(row.type_id, table.ids.axis3d);
-        if (!three and !table.is(row.type_id, table.ids.axis2d)) return error.Unsupported;
-        const origin = try self.point(row, 0);
-        var z: [3]f64 = .{ 0, 0, 1 };
-        var x: [3]f64 = .{ 1, 0, 0 };
-        if (three) {
-            if (try self.direction(row, 1)) |axis| z = axis;
-            if (try self.direction(row, 2)) |ref| x = ref;
-        } else if (try self.direction(row, 1)) |ref| x = ref;
-        return axisTransform(origin, z, x) orelse error.Unsupported;
-    }
-
-    fn point(self: *Placements, holder: pin.Row, index: u32) ![3]f64 {
-        const borrow = self.evidence.borrow;
-        const raw = borrow.attribute(holder, index) orelse return error.Unsupported;
-        const value = lazy.scan(raw) orelse return error.Unsupported;
-        if (value.kind != .ref) return error.Unsupported;
-        const row = borrow.byId(value.ref) orelse return error.Unsupported;
-        if (!self.evidence.table.is(row.type_id, self.evidence.table.ids.cartesian_point)) return error.Unsupported;
-        return coordinates(borrow, row) orelse error.Unsupported;
-    }
-
-    fn direction(self: *Placements, holder: pin.Row, index: u32) !?[3]f64 {
-        const borrow = self.evidence.borrow;
-        const raw = borrow.attribute(holder, index) orelse return null;
+    /// Use the same validation when certifying a local chain in the census
+    /// and when resolving it as the parent or child of a linear placement.
+    pub fn localAxis(self: *Placements, raw: []const u8) ?Transform {
         const value = lazy.scan(raw) orelse return null;
-        if (value.kind == .omitted) return null;
-        if (value.kind != .ref) return error.Unsupported;
-        const row = borrow.byId(value.ref) orelse return error.Unsupported;
-        if (!self.evidence.table.is(row.type_id, self.evidence.table.ids.direction)) return error.Unsupported;
-        return coordinates(borrow, row) orelse error.Unsupported;
+        if (value.kind != .ref) return null;
+        const row = self.resolver.row(self.borrow, value.ref) orelse return null;
+        const three = self.table.is(row.type_id, self.table.ids.axis3d);
+        if (!three and !self.table.is(row.type_id, self.table.ids.axis2d)) return null;
+        const dim: usize = if (three) 3 else 2;
+        var attrs = self.borrow.attributes(row);
+        const point = lazy.scan(attrs.next() orelse return null) orelse return null;
+        const origin = self.localVector(point, self.table.ids.cartesian_point, dim) orelse return null;
+        const first = lazy.scan(attrs.next() orelse return null) orelse return null;
+        const ref = if (three) lazy.scan(attrs.next() orelse return null) orelse return null else first;
+        if (attrs.next() != null or (first.kind == .omitted) != (ref.kind == .omitted)) return null;
+        if (ref.kind == .omitted) return .{ .origin = origin };
+        const x = self.localVector(ref, self.table.ids.direction, dim) orelse return null;
+        const z = if (three) self.localVector(first, self.table.ids.direction, dim) orelse return null else [3]f64{ 0, 0, 1 };
+        return axisTransform(origin, z, x);
+    }
+
+    fn localVector(self: *Placements, value: lazy.Value, expected: ?u16, dim: usize) ?[3]f64 {
+        if (value.kind != .ref) return null;
+        const row = self.resolver.row(self.borrow, value.ref) orelse return null;
+        if (!self.table.is(row.type_id, expected)) return null;
+        var attrs = self.borrow.attributes(row);
+        const vector = coordinateList(attrs.next() orelse return null) orelse return null;
+        if (vector.dimension != dim or attrs.next() != null) return null;
+        return vector.values;
     }
 };
 
-fn coordinates(borrow: *const pin.Borrow, row: pin.Row) ?[3]f64 {
-    return coordinatesFromRaw(borrow.attribute(row, 0) orelse return null);
+pub fn coordinatesFromRaw(raw: []const u8) ?[3]f64 {
+    return (coordinateList(raw) orelse return null).values;
 }
 
-pub fn coordinatesFromRaw(raw: []const u8) ?[3]f64 {
+pub const Coordinates = struct { values: [3]f64, dimension: usize };
+
+pub fn coordinateList(raw: []const u8) ?Coordinates {
     const list = lazy.scan(raw) orelse return null;
     if (list.kind != .list) return null;
     var out: [3]f64 = .{ 0, 0, 0 };
     var elements = lazy.ElementIterator.init(list.inner);
     var i: usize = 0;
-    while (elements.next()) |element| : (i += 1) {
+    while (elements.nextChecked() catch return null) |element| : (i += 1) {
         if (i == 3) return null;
         const value = lazy.scan(element) orelse return null;
         out[i] = switch (value.kind) {
@@ -152,7 +172,7 @@ pub fn coordinatesFromRaw(raw: []const u8) ?[3]f64 {
         };
     }
     if (i < 2) return null;
-    return out;
+    return .{ .values = out, .dimension = i };
 }
 
 pub fn axisTransform(origin: [3]f64, axis: [3]f64, direction: [3]f64) ?Transform {

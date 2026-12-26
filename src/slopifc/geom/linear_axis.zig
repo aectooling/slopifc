@@ -12,7 +12,9 @@ const V2 = vec.Vec2;
 const V3 = vec.Vec3;
 
 // Bounds the work of a single station lookup even on pathological inputs.
-const max_segments = 4096;
+const polyline_station = @import("polyline_station.zig");
+const max_segments = polyline_station.max_segments;
+const endSlack = polyline_station.endSlack;
 
 pub fn length(e: Entity, index: usize) ?f64 {
     const value = e.valueAt(index) orelse return null;
@@ -65,31 +67,17 @@ pub fn curveFrame(file: *const IfcFile, curve: Entity, station: f64) ?Mat4 {
     return if (rolled) cantFrame(file, curve, station, frame) else frame;
 }
 
-fn endSlack(station: f64) f64 {
-    // Allow roundoff in the STEP decimal representation of the last station.
-    return 1e-11 * @max(1, station);
-}
-
 fn polyline(file: *const IfcFile, line: Entity, station: f64) ?Mat4 {
     const refs = line.listAt(0) orelse return null;
     if (refs.len < 2 or refs.len > max_segments + 1) return null;
     var a = curves.point(file, refs[0].value.asRef() orelse return null) catch return null;
-    var d = station;
+    var lookup = polyline_station.Station.init(station) orelse return null;
     for (refs[1..]) |ref| {
         const b = curves.point(file, ref.value.asRef() orelse return null) catch return null;
-        const delta = vec.sub(b, a);
-        const span = vec.length(delta);
-        if (!(span > 0) or !std.math.isFinite(span)) return null;
-        // A two-point directrix defines a single line. Explicit cross-section
-        // stations can extend along that line past its second control point.
-        if (refs.len == 2 or d <= span + endSlack(station)) {
-            const x = vec.normalize(delta) orelse return null;
-            const y = vec.normalize(.{ -x[1], x[0], 0 }) orelse return null;
-            const p = if (@abs(d - span) <= endSlack(station)) b else vec.add(a, vec.scale(x, d));
-            for (p) |v| if (!std.math.isFinite(v)) return null;
-            return Mat4.fromBasis(.{ .origin = p, .x = x, .y = y, .z = vec.cross(x, y) });
+        lookup.advance(a, b, refs.len == 2) catch return null;
+        if (lookup.frame) |f| {
+            return Mat4.fromBasis(.{ .origin = f.origin, .x = f.x, .y = f.y, .z = f.z });
         }
-        d -= span;
         a = b;
     }
     return null;

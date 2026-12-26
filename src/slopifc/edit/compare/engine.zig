@@ -948,7 +948,7 @@ fn prepare(run: *Run) !void {
         }
         if (!run.length_ok) result.frame = "incompatible";
         for (&run.sides) |*s| {
-            s.placements = .{ .evidence = &s.evidence };
+            s.placements = .{ .allocator = a, .borrow = s.borrow, .table = s.table, .work = &run.work, .length_scale = s.length_scale orelse 1 };
             s.placements_ready = true;
         }
     }
