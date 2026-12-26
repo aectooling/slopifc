@@ -38,7 +38,7 @@ dotnet add package SlopIfc
 | Owned semantic queries (Zig core) | [`docs/semantic-queries.md`](./docs/semantic-queries.md) |
 | WebAssembly (browser) | [`docs/wasm.md`](./docs/wasm.md) |
 | Parser, schema, and validation contract | [`docs/parser-contract.md`](./docs/parser-contract.md) |
-| A house in four steps (Python, C#, TypeScript) | [`examples/house/README.md`](./examples/house/README.md) |
+| A house in four steps (Python, C#, TypeScript, Zig) | [`examples/house/README.md`](./examples/house/README.md) |
 | IFC converter (React + Vite) | [`examples/ifc-converter/README.md`](./examples/ifc-converter/README.md) |
 | IFC viewer (React + R3F) | [`examples/ifc-viewer/README.md`](./examples/ifc-viewer/README.md) |
 | IFC engine comparison demo | [`examples/ifc-bench/README.md`](./examples/ifc-bench/README.md) |
@@ -70,7 +70,7 @@ preserve/trim/omit contract.
 zig build
 ./zig-out/bin/zigcconvert convert testdata/wall_with_opening.ifc --output wall.obj
 
-./examples/house/run.sh python  # or csharp, typescript
+./examples/house/run.sh python  # or csharp, typescript, zig
 ./examples/python/run.sh
 # uv manages the Python example dependencies
 ./examples/python/run-geometry.sh --output /tmp/model.obj

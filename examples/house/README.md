@@ -1,7 +1,7 @@
 # A house in four steps
 
-A small house, written the same way in Python, C# and TypeScript. Each step is
-one file of 15 to 40 lines that uses only the public API.
+A small house, written the same way in Python, C#, TypeScript and Zig. Each step
+is one file of 15 to 55 lines that uses only the public API.
 
 ![The house, and the plan that step 4 draws](house.png)
 
@@ -21,13 +21,14 @@ Python and C#, the .NET 10 SDK for C#, or Bun and Node 22.18 for TypeScript.
 ./examples/house/run.sh python
 ./examples/house/run.sh csharp
 ./examples/house/run.sh typescript
+./examples/house/run.sh zig
 ```
 
 After that, run a single step from this folder with `python 2-read.py`
-(`PYTHONPATH` set to `packages/python/src`), `dotnet run 2-read.cs` or
-`node 2-read.ts`.
+(`PYTHONPATH` set to `packages/python/src`), `dotnet run 2-read.cs`,
+`node 2-read.ts` or `zig build 2-read`.
 
-All three print the same lines and draw the same plan; the order of the lines
+All four print the same lines and draw the same plan; the order of the lines
 in step 3 can change. The IFC files differ only in their time stamp and in the
 GlobalIds, which are random here. Pass your own random bytes to get the same
 file every time.
@@ -37,3 +38,6 @@ file every time.
 - Lengths are metres.
 - In TypeScript an edit makes entities that were read before it out of date.
   Take their IDs first, as step 3 does.
+- `slopifc.zig` is a thin layer over the C interface in
+  `include/slopifc_native.h`. Copy it to use slopifc in a Zig program of your
+  own; `build.zig` shows how to link the library.
