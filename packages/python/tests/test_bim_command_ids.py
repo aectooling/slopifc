@@ -1,7 +1,23 @@
 """Command-specific IDs and native BIM v1 compatibility (#131)."""
 
+from unittest.mock import patch
+
 import slopifc
-from slopifc import bim
+from slopifc import bim, edit
+
+
+def test_committed_command_preserves_encoding_error_and_mutation():
+    with slopifc.create("IFC4") as model:
+        at = model.bootstrap("P", spatial=dict(site="S", building="B", storey="G")).created_ids.bootstrap
+        before = model.get_revision()
+        # Simulate the native fallback bytes while executing a real edit.
+        with patch.object(edit._Result, "data", return_value=b'{"committed":true,"encoding_error":true}'):
+            result = model.execute_bim_command("create_storey", {
+                "building_id": at.building, "name": "Upper", "elevation": 3,
+            })
+        assert result.output == {"committed": True, "encoding_error": True}
+        assert result.mutation.revision == model.get_revision() == before + 1
+        assert [s.Name for s in model.by_type("IfcBuildingStorey")].count("Upper") == 1
 
 
 def test_door_and_join_ids_survive_save_and_reopen():

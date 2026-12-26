@@ -6,6 +6,11 @@ The returned `BimResult` has an `output` dictionary of Express IDs and a
 `mutation` with the revision and change information. Pass the revision you
 read as `expected_revision` to reject stale edits.
 
+If the edit succeeds but the native library cannot encode the IDs, `output`
+is `{"committed": True, "encoding_error": True}`. The mutation still reports
+the published revision. Inspect the updated model before making another
+edit. Retrying the same command could duplicate it.
+
 ## Place a door, join two walls and save
 
 ```python

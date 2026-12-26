@@ -671,6 +671,9 @@ class BimResult:
 
 
 def _bim_command_output(name: str, output: dict) -> dict:
+    # A committed edit can return the native fallback without any IDs.
+    if output.get("encoding_error"):
+        return output
     # ABI v1 reuses the hosted-window tuple for doors, gables and joins.
     # Interpret it by command only, keeping every native field (including zeros).
     match name:
