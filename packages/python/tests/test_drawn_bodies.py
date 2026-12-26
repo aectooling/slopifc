@@ -79,11 +79,28 @@ def test_issue_307(frames, copy, options):
     _check_triangles(drawn)
 
 
+TETRA = [(1, 3, 2), (1, 2, 4), (1, 4, 3), (2, 3, 4)]
+UNIT_VOLUME = "(0.,0.,0.),(1.,0.,0.),(0.,2.,0.),(0.,0.,3.)"
+
+
+def _draw_triangles(coords, triangles, flag=".F."):
+    faces = ",".join(str(x) for x in triangles)
+    source = WALL.read_text().split("#10=")[0] + f"""
+#10=IFCCARTESIANPOINTLIST3D(({coords}));
+#11=IFCTRIANGULATEDFACESET(#10,$,{flag},({faces}),$);
+#12=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#11));
+#13=IFCPRODUCTDEFINITIONSHAPE($,$,(#12));
+#20=IFCWALL('GW',$,'Wall',$,$,#5,#13,$);
+ENDSEC;END-ISO-10303-21;"""
+    with slopifc.open_bytes(source.encode()) as model:
+        return model.prepare_geometry()
+
+
 @pytest.mark.parametrize("variant, expected_closed", [
     ("inward", True), ("flipped_face", False), ("double", False), ("missing", False),
 ])
 def test_triangle_winding_and_incidence_override_ifc_flag(variant, expected_closed):
-    triangles = [(1, 3, 2), (1, 2, 4), (1, 4, 3), (2, 3, 4)]
+    triangles = TETRA.copy()
     if variant == "inward":
         triangles = [face[::-1] for face in triangles]
     elif variant == "flipped_face":
@@ -92,21 +109,57 @@ def test_triangle_winding_and_incidence_override_ifc_flag(variant, expected_clos
         triangles *= 2  # Every edge is balanced, but has four uses.
     else:
         triangles.pop(0)
-    faces = ",".join(str(x) for x in triangles)
-    flag = ".F." if expected_closed else ".T."
-    source = WALL.read_text().split("#10=")[0] + f"""
-#10=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,2.,0.),(0.,0.,3.)));
-#11=IFCTRIANGULATEDFACESET(#10,$,{flag},({faces}),$);
-#12=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#11));
-#13=IFCPRODUCTDEFINITIONSHAPE($,$,(#12));
-#20=IFCWALL('GW',$,'Wall',$,$,#5,#13,$);
-ENDSEC;END-ISO-10303-21;"""
-    with slopifc.open_bytes(source.encode()) as model:
-        drawn = model.prepare_geometry()
+    drawn = _draw_triangles(UNIT_VOLUME, triangles, ".F." if expected_closed else ".T.")
     facts = drawn.bodies()
     assert facts.closed.tolist() == [expected_closed]
     assert facts.area[0] == {"double": 18., "missing": 8.}.get(variant, 9.)
     _check_triangles(drawn)
+
+
+def _check_volume_and_area(drawn, volume):
+    facts = drawn.bodies()
+    assert facts.closed.tolist() == [volume != 0]
+    if volume:
+        assert facts.volume[0] == pytest.approx(volume, rel=1e-12, abs=0)
+    else:
+        assert np.isnan(facts.volume[0])
+    # Transform positions only. A collapsed matrix has no inverse for normals.
+    mesh = drawn.mesh(0)
+    linear = drawn.instances.matrices[0, :3, :3].astype(float)
+    p = mesh.vertices[mesh.triangles] @ linear.T
+    cross = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
+    assert facts.area[0] == pytest.approx(np.linalg.norm(cross, axis=1).sum() / 2, rel=1e-12)
+
+
+@pytest.mark.parametrize("last_face", [(2, 3, 4), (3, 4, 2), (4, 2, 3)])
+@pytest.mark.parametrize("offset", ["0.", "1.E-20"])
+def test_coplanar_and_thin_tetrahedron(last_face, offset):
+    # z = x + y exactly in the render buffer until we perturb the last x.
+    coords = f"(0.,0.,0.),(0.7,0.7,1.4),(0.1,0.,0.1),({offset},0.1,0.1)"
+    drawn = _draw_triangles(coords, TETRA[:-1] + [last_face])
+    a, b, dx = np.array([0.7, 0.1, offset], np.float32).astype(float)
+    _check_volume_and_area(drawn, a * b * dx / 6)
+
+
+@pytest.mark.parametrize("offset", ["0.", "1.E-20"])
+def test_disjoint_opposite_shells(offset):
+    # The second tetrahedron is the point reflection of the first, translated
+    # strictly away from it. Only the small x offset contributes net volume.
+    coords = (f"(0.,0.,0.),(0.1,0.2,0.),(0.,0.1,0.1),({offset},0.,0.3),"
+              "(-0.1,0.,0.),(-0.2,-0.2,0.),(-0.1,-0.1,-0.1),(-0.1,0.,-0.3)")
+    drawn = _draw_triangles(coords, TETRA + [tuple(i + 4 for i in face) for face in TETRA])
+    a, b, dx = np.array([0.2, 0.1, offset], np.float32).astype(float)
+    _check_volume_and_area(drawn, a * b * dx / 6)
+
+
+@pytest.mark.parametrize("last_row", [[0.1, 0.1, 0.], [0., 0., 1.], [0., 1.e-20, 1.]])
+def test_dependent_and_nearly_dependent_placement_columns(last_row):
+    drawn = _draw_triangles(UNIT_VOLUME, TETRA)
+    m = drawn.instances.matrices.copy()
+    m[0, :3, :3] = [[0.1, 0.1, 0.7], [0.1, 0.1, 0.1], last_row]
+    placed = replace(drawn, instances=replace(drawn.instances, matrices=m))
+    a, b, c = m[0, :3, :3].astype(float)
+    _check_volume_and_area(placed, abs(a[0] * (a[2] - b[2]) * (c[1] - c[0])))
 
 
 @pytest.mark.parametrize("copy", [True, False])

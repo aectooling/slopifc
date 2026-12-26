@@ -56,7 +56,11 @@ The first call computes topology and local measurements once per shared
 geometry and caches the table on the snapshot. Computation uses double
 precision around a local vertex, independent of placement translations
 and model rebasing. Volume scales by the absolute determinant of the
-linear transform. Uniform scale multiplies area by its square. For other
+linear transform. When rounding could obscure whether the net volume
+or determinant is zero, the check recomputes it exactly from the render
+buffers. There is no minimum volume cutoff.
+
+Uniform scale multiplies area by its square. For other
 transforms, the calculation reuses the face area vectors and caches the
 area for each distinct linear transform. No measurement work or extra
 mesh storage is needed during geometry preparation.

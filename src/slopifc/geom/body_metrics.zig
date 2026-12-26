@@ -1,6 +1,7 @@
 //! On-demand measurements of the final, local, metre-valued render mesh.
 const std = @import("std");
 const vec = @import("vec.zig");
+const determinant = @import("body_determinant.zig");
 const V = vec.Vec3;
 const none = std.math.maxInt(u32);
 
@@ -80,8 +81,13 @@ pub const Shape = struct {
         const y: V = .{ m[4], m[5], m[6] };
         const z: V = .{ m[8], m[9], m[10] };
         const yz = vec.cross(y, z);
-        const det = @abs(vec.dot(x, yz));
+        var det = @abs(vec.dot(x, yz));
         if (!std.math.isFinite(det)) return error.InvalidGeometry;
+        if (self.local.closed and det <= determinant.errorBound(x, y, z)) {
+            var exact: determinant.Exact = .{};
+            exact.add(m[0..3].*, m[4..7].*, m[8..11].*);
+            det = exact.magnitude();
+        }
         const closed = self.local.closed and det != 0;
         const scale2 = vec.dot(x, x);
         const area = if (scale2 == vec.dot(y, y) and scale2 == vec.dot(z, z) and
@@ -107,6 +113,20 @@ pub const Shape = struct {
     }
 };
 
+// Opposite edge uses cancel the origin terms on a manifold. Summing the
+// original f32 triples directly avoids any rounding in vertex differences.
+fn exactVolume6(vertices: []const f32, stride: usize, base: u32, indices: []const u32) f64 {
+    var exact: determinant.Exact = .{};
+    for (0..indices.len / 3) |i| {
+        var p: [3][3]f32 = undefined;
+        for (&p, 0..) |*xyz, k| {
+            xyz.* = vertices[(indices[3 * i + k] - base) * stride ..][0..3].*;
+        }
+        exact.add(p[0], p[1], p[2]);
+    }
+    return exact.magnitude();
+}
+
 /// The caller resets the scratch arena after the last placement of this shape.
 /// Indices are chunk-relative, while vertices starts at the geometry's base.
 pub fn measure(scratch: std.mem.Allocator, vertices: []const f32, stride: usize, base: u32, indices: []const u32) !Shape {
@@ -121,6 +141,7 @@ pub fn measure(scratch: std.mem.Allocator, vertices: []const f32, stride: usize,
     var origin: V = undefined;
     var area2: Sum = .{};
     var volume6: Sum = .{};
+    var bound: f64 = 0;
     var degenerate = false;
     for (normals, 0..) |*n, i| {
         var p: [3]V = undefined;
@@ -140,14 +161,20 @@ pub fn measure(scratch: std.mem.Allocator, vertices: []const f32, stride: usize,
             ids[3 * i + k] = entry.value_ptr.*;
         }
         if (i == 0) origin = p[0];
-        n.* = vec.cross(vec.sub(p[1], p[0]), vec.sub(p[2], p[0]));
+        const a = vec.sub(p[0], origin);
+        const b = vec.sub(p[1], p[0]);
+        const c = vec.sub(p[2], p[0]);
+        n.* = vec.cross(b, c);
         const length = vec.length(n.*);
         if (length == 0) degenerate = true;
         area2.add(length);
-        volume6.add(vec.dot(vec.sub(p[0], origin), n.*));
+        volume6.add(vec.dot(a, n.*));
+        bound += determinant.errorBound(a, b, c);
     }
-    const volume = @abs(volume6.total()) / 6;
-    const closed = !degenerate and volume != 0 and try manifold(scratch, ids, positions.count());
+    const valid = !degenerate and try manifold(scratch, ids, positions.count());
+    const estimate = @abs(volume6.total());
+    const volume = if (valid and estimate <= bound) exactVolume6(vertices, stride, base, indices) / 6 else estimate / 6;
+    const closed = valid and volume != 0;
     return .{
         .local = .{ .closed = closed, .area = area2.total() / 2, .volume = if (closed) volume else std.math.nan(f64) },
         .normals = normals,
