@@ -10,7 +10,8 @@ model or created earlier in the transaction. An `IfcShapeRepresentation`
 or an `IfcMappedItem` alone is insufficient. The builder rejects missing
 or deleted definitions, zero IDs and IFC2X3 batches. It still generates a
 local placement for every row and groups relationships by parent and kind.
-See the [.NET example](../packages/dotnet/README.md#share-a-shape-between-products).
+See the [Python](python.md#share-a-shape-between-products) and
+[.NET](../packages/dotnet/README.md#share-a-shape-between-products) examples.
 
 ## File size with repeated floor panels
 

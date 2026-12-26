@@ -277,6 +277,7 @@ _ROW_FEATURE = {
     "staged builders": abi.FEATURE_STAGED_BUILDERS,
     "builder IDs": abi.FEATURE_BUILDER_IDS,
     "product attributes": abi.FEATURE_PRODUCT_ATTRIBUTES,
+    "product shapes": abi.FEATURE_PRODUCT_SHAPES,
     "helpers": abi.FEATURE_PROPERTY_HELPERS, "references": abi.FEATURE_REFERENCE_QUERIES,
     "named": abi.FEATURE_NAMED_EDITS, "inspection": abi.FEATURE_INSPECTION,
     "delete": abi.FEATURE_GUARDED_DELETE, "safe_delete": abi.FEATURE_SAFE_DELETE,
@@ -1759,9 +1760,13 @@ class _Builders:
     @_staging_operation
     def add_products(self, columns: ProductColumns | Mapping[str, Any], *, expected_revision=None,
                      cancellation: Optional[CancellationToken] = None) -> MutationResult | CreatedIds:
-        """Append placed products with Body representations (TS ``addProducts`` columns).
+        """Append placed products with generated or existing representations.
 
-        Accepted columns (snake_case or TS camelCase): ``items``, ``item_offsets``,
+        In IFC4 and IFC4X3, ``shapes`` can replace ``items`` and ``item_offsets``.
+        Supply one live IfcProductDefinitionShape ID per row. IDs may repeat.
+        Omit ``extra_representations`` in this mode. ``body_context`` is optional.
+
+        Accepted columns (snake_case or camelCase): ``shapes``, ``items``, ``item_offsets``,
         ``placements``, ``containers``, ``body_context``, ``kinds`` and/or
         ``type_names``, and optional ``owner_history``, ``names``, ``random_bytes``,
         ``global_ids``, ``tags``, ``object_types``, ``predefined_types``,
@@ -1782,9 +1787,20 @@ class _Builders:
         _check_columns(columns, _PRODUCT_COLUMNS, "add_products", _PRODUCT_ALIASES)
         keep = _Keep(self._builder_model)
         c = abi.init(abi.ProductColumns())
-        c.items = _id_span(keep, columns["items"], "items")
+        reuse_shapes = "shapes" in columns
+        if reuse_shapes:
+            _require("product shapes")
+            if any(key in columns for key in ("items", "item_offsets", "itemOffsets",
+                                              "extra_representations", "extraRepresentations")):
+                raise _invalid("shapes cannot be combined with items, item_offsets or extra_representations")
+            if columns["shapes"] is None:
+                raise _invalid("shapes must contain one IfcProductDefinitionShape ID per product")
+            c.flags |= abi.PRODUCT_SHAPES
+            c.items = _id_span(keep, columns["shapes"], "shapes")
+        else:
+            c.items = _id_span(keep, columns["items"], "items")
         body_context = _field(columns, "body_context", "bodyContext")
-        if c.items.count == 0 and body_context in (None, 0):
+        if (reuse_shapes or c.items.count == 0) and body_context in (None, 0):
             c.body_context = 0
         else:
             c.body_context = keep.id(body_context)
@@ -1802,7 +1818,8 @@ class _Builders:
         c.kinds = _span(keep, kinds, "u1", 1, "kinds")
         c.placements = _frames(keep, columns["placements"], "placements")
         c.containers = _id_span(keep, columns["containers"], "containers")
-        c.item_offsets = _span(keep, _field(columns, "item_offsets", "itemOffsets"), "u8", 1, "itemOffsets")
+        if not reuse_shapes:
+            c.item_offsets = _span(keep, _field(columns, "item_offsets", "itemOffsets"), "u8", 1, "itemOffsets")
         names = columns.get("names")
         if names is not None:
             encoded = [None if n is None else _utf8(n) for n in names]
@@ -2216,6 +2233,7 @@ class SweptSolidColumns(TypedDict, total=False):
 class ProductColumns(TypedDict, total=False):
     """Column dictionary accepted by :meth:`EditableFile.add_products`."""
 
+    shapes: Sequence[Any]
     items: Sequence[Any]
     item_offsets: Sequence[int]
     placements: PlacementFrameColumns | Sequence[float] | Sequence[Sequence[float]]
@@ -2410,7 +2428,7 @@ _SWEPT_SOLID_ALIASES = (
     ("profile_ring_offsets", "profileRingOffsets"),
 )
 _PRODUCT_COLUMNS = frozenset({
-    "items",
+    "items", "shapes",
     "body_context", "bodyContext",
     "owner_history", "ownerHistory",
     "kinds",
