@@ -32,6 +32,9 @@ public sealed record IfcMutationResult(IfcEditState State, IfcRevisionChange Cha
     public IReadOnlyList<IfcProductRoute> Routes { get; init; } = [];
     public IReadOnlyList<ulong> RemovedIds { get; init; } = [];
     public IReadOnlyList<ulong> UpdatedIds { get; init; } = [];
+    /// <summary>Sorted unique products that lost a direct decomposition or port owner.
+    /// Null for other operations and older native libraries, empty when none survived.</summary>
+    public IReadOnlyList<ulong>? SurvivingPartIds { get; init; }
     public IReadOnlyList<IfcCreatedEntity> Created { get; init; } = [];
     public IfcCreatedIds? CreatedIds { get; init; }
 }
@@ -272,7 +275,7 @@ public sealed partial class IfcEditModel : IIfcReader
         view.SemanticsChanged != 0, view.GeometryChanged != 0, Native.Copy<ulong>(view.TouchedIds), view.EntityCount, view.SlotHighWater);
 
     internal static unsafe IfcMutationResult Mutation(uint status, nint result, nint error, CancellationToken token,
-        bool helper = false, bool created = false)
+        bool helper = false, bool created = false, bool productRemoval = false)
     {
         using var owned = new EditResult(result);
         EditNative.Check(status, error, token);
@@ -295,9 +298,16 @@ public sealed partial class IfcEditModel : IIfcReader
                 var guid = new ReadOnlySpan<byte>(row.Guid, 22);
                 copiedRows[i] = new(row.Id, guid[0] == 0 ? "" : Encoding.ASCII.GetString(guid));
             }
+            ulong[]? parts = null;
+            if (productRemoval && (NativeFeatures & (1UL << 42)) != 0)
+            {
+                EditNative.CheckView(EditNative.ResultSurvivingPartIds(result, out var ids, out var count));
+                parts = Native.Copy<ulong>(new NativeSpan { Pointer = ids, Length = count });
+            }
             mutation = mutation with
             {
                 PropertySetId = details.PropertySet, Applied = details.Applied != 0, Routes = copiedRoutes,
+                SurvivingPartIds = parts,
                 RemovedIds = Native.Copy<ulong>(details.Removed), UpdatedIds = Native.Copy<ulong>(details.Updated), Created = copiedRows,
             };
         }

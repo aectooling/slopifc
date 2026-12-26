@@ -750,6 +750,12 @@ SlopIfcEditStatus slopifc_native_edit_remove_product(SlopIfcEditModel *, uint64_
    on success, or none on refusal or DRY_RUN. */
 #define SLOPIFC_EDIT_FEATURE_REMOVE_PRODUCTS (UINT64_C(1) << 40)
 SlopIfcEditStatus slopifc_native_edit_remove_products(SlopIfcEditModel *, const uint64_t *ids, uint64_t count, uint32_t flags, const SlopIfcEditHelperOptions *, SlopIfcEditResult **, SlopIfcEditError **);
+/* For either product removal result (including DRY_RUN), borrow the sorted,
+   unique IDs of surviving products that lost a direct decomposition or port
+   owner. Valid until result release. Empty returns NULL and 0. Other result
+   kinds and missing output arguments return INVALID_ARGUMENT. */
+#define SLOPIFC_EDIT_FEATURE_SURVIVING_PART_IDS (UINT64_C(1) << 42)
+SlopIfcEditStatus slopifc_native_edit_result_surviving_part_ids(const SlopIfcEditResult *, const uint64_t **ids, uint64_t *count);
 SlopIfcEditStatus slopifc_native_edit_remove_relationship_member(SlopIfcEditModel *, uint64_t relationship, uint64_t member, uint32_t cascade_dependents, const SlopIfcEditHelperOptions *, SlopIfcEditResult **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_drop_property_set(SlopIfcEditModel *, uint64_t set, uint32_t scope, const uint64_t *owners, uint64_t owner_count, const SlopIfcEditHelperOptions *, SlopIfcEditResult **, SlopIfcEditError **);
 /* types: at most 64 entity names (subtypes included); more returns

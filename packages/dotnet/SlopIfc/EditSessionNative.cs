@@ -511,6 +511,9 @@ internal static unsafe partial class EditNative
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_result_helper_view")]
     internal static partial uint ResultHelperView(nint result, EditHelperView* view, uint capacity);
 
+    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_result_surviving_part_ids")]
+    internal static partial uint ResultSurvivingPartIds(nint result, out nint ids, out ulong count);
+
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_result_created_view")]
     internal static partial uint ResultCreatedView(nint result, EditCreatedView* view, uint capacity);
 

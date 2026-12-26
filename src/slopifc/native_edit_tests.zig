@@ -557,7 +557,82 @@ test "remove_products checks one selection and owns the batch result after close
         try eq(i, view.applied);
         try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, view.removed_ids.?[0..view.removed_count]);
         try std.testing.expectEqualSlices(u64, &.{5}, view.updated_ids.?[0..view.updated_count]);
+        var parts: ?[*]const u64 = undefined;
+        var count: u64 = undefined;
+        try eq(Status.ok, helpers.slopifc_native_edit_result_surviving_part_ids(handle, &parts, &count));
+        try expect(parts == null and count == 0);
     }
+}
+
+const stair_records =
+    \\#24=IFCSTAIR('0000000000000000000024',$,'Stair',$,$,$,$,$,$);
+    \\#26=IFCSTAIRFLIGHT('0000000000000000000026',$,'Flight',$,$,$,$,$,$,$,$,$,$);
+    \\#27=IFCRELAGGREGATES('0000000000000000000027',$,$,$,#24,(#26));
+    \\
+;
+
+test "surviving part IDs belong to the removal result after undo and owner release" {
+    try expect(native.slopifc_native_edit_features() & helpers.feature_surviving_part_ids != 0);
+    const read = helpers.slopifc_native_edit_result_surviving_part_ids;
+    const owner = try openRecords(stair_records);
+    var result: ?*Result = null;
+    var parts: ?[*]const u64 = undefined;
+    var count: u64 = undefined;
+    try eq(Status.invalid_argument, read(null, &parts, &count));
+    try eq(Status.stale_revision, helpers.slopifc_native_edit_remove_product(owner, 24, 0, &.{ .flags = helpers.flag_expected, .expected_revision = 1 }, &result, null));
+    try expect(result == null);
+    try eq(Status.referrers_blocked, helpers.slopifc_native_edit_remove_product(owner, 24, helpers.product_placement, null, &result, null));
+    try expect(result == null);
+    try eq(Status.ok, helpers.slopifc_native_edit_remove_product(owner, 24, 0, &.{ .flags = helpers.flag_dry_run }, &result, null));
+    const preview = result.?;
+    defer preview.release();
+    try eq(Status.ok, helpers.slopifc_native_edit_remove_products(owner, &.{24}, 1, 0, null, &result, null));
+    const applied = result.?;
+    defer applied.release();
+    try eq(2, applied.view.change.touched_count);
+    try eq(Status.ok, native.slopifc_native_edit_undo(owner, null, &result, null));
+    try eq(Status.invalid_argument, read(result, &parts, &count));
+    result.?.release();
+    close(owner);
+    for ([_]*Result{ preview, applied }) |handle| {
+        try eq(Status.invalid_argument, read(handle, null, &count));
+        try eq(Status.invalid_argument, read(handle, &parts, null));
+        try eq(Status.ok, read(handle, &parts, &count));
+        try std.testing.expectEqualSlices(u64, &.{26}, parts.?[0..count]);
+    }
+}
+
+test "survivor result allocation failure cannot publish a partial removal" {
+    const heap = &session.test_heap;
+    defer heap.fail_index = std.math.maxInt(usize);
+    var refused: usize = 0;
+    for (0..1000) |n| {
+        const owner = try openRecords(stair_records);
+        defer close(owner);
+        var result: ?*Result = null;
+        heap.has_induced_failure = false;
+        heap.fail_index = heap.alloc_index + n;
+        const status = helpers.slopifc_native_edit_remove_product(owner, 24, 0, null, &result, null);
+        heap.fail_index = std.math.maxInt(usize);
+        if (status == .ok) {
+            defer result.?.release();
+            var parts: ?[*]const u64 = undefined;
+            var count: u64 = undefined;
+            try eq(Status.ok, helpers.slopifc_native_edit_result_surviving_part_ids(result, &parts, &count));
+            try std.testing.expectEqualSlices(u64, &.{26}, parts.?[0..count]);
+            try eq(1, result.?.view.state.undo_count);
+            if (heap.has_induced_failure) continue;
+            try expect(refused > 0);
+            return;
+        }
+        refused += 1;
+        try eq(Status.out_of_memory, status);
+        try expect(result == null and owner.overlay.pending == null);
+        try eq(0, owner.overlay.revision);
+        try eq(0, owner.state().undo_count);
+        try eq(3, owner.state().entity_count);
+    }
+    return error.TestUnexpectedResult;
 }
 
 test "edits refuse records with missing attributes instead of reading past them" {

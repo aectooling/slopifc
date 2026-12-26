@@ -641,10 +641,14 @@ class MutationResult(_Dto):
     ``property_set_id`` (the resulting, last set); safe-delete helpers report
     sorted ``removed_ids``/``updated_ids`` and split ``created`` rows, with
     ``applied`` False for a dry run; builders and bootstrap set ``created_ids``.
+    Product removals report sorted ``surviving_part_ids`` for live products
+    that lost a direct decomposition or port owner. This is None for older
+    native libraries and other operations, or () for a supported empty report.
     """
 
     _json_names = {"property_set_id": "propertySetID", "removed_ids": "removedIDs",
-                   "updated_ids": "updatedIDs", "created_ids": "createdIDs"}
+                   "updated_ids": "updatedIDs", "created_ids": "createdIDs",
+                   "surviving_part_ids": "survivingPartIDs"}
     _json_omit_empty = ("routes", "removed_ids", "updated_ids", "created")
 
     content_revision: int
@@ -657,6 +661,7 @@ class MutationResult(_Dto):
     updated_ids: tuple = ()
     created: tuple = ()
     created_ids: Optional[CreatedIds] = None
+    surviving_part_ids: Optional[tuple[int, ...]] = None
 
     @property
     def revision(self) -> int:
@@ -1375,7 +1380,8 @@ def _created_ids(result: _Result) -> CreatedIds:
                                       int(created_view.upper_bound), int(created_view.body_bytes), placements)
 
 
-def _mutation(result: _Result, *, helper: bool = False, created: bool = False) -> MutationResult:
+def _mutation(result: _Result, *, helper: bool = False, created: bool = False,
+              product_removal: bool = False) -> MutationResult:
     view = result.view()
     state = EditState._from(view.state)
     change = RevisionChange._from(view.change)
@@ -1397,6 +1403,13 @@ def _mutation(result: _Result, *, helper: bool = False, created: bool = False) -
 
         extra["removed_ids"] = ids(helper_view.removed_ids, helper_view.removed_count)
         extra["updated_ids"] = ids(helper_view.updated_ids, helper_view.updated_count)
+        if product_removal and edit_features() & abi.FEATURE_SURVIVING_PART_IDS:
+            pointer, count = ctypes.c_void_p(), ctypes.c_uint64()
+            status = _lib.slopifc_native_edit_result_surviving_part_ids(
+                result.pointer, ctypes.byref(pointer), ctypes.byref(count))
+            if status:
+                raise _error(status, None)
+            extra["surviving_part_ids"] = ids(pointer, count.value)
         if helper_view.created and helper_view.created_count:
             rows = ctypes.cast(helper_view.created, ctypes.POINTER(abi.Created))
             extra["created"] = tuple(CreatedEntity(int(r.id), bytes(r.global_id).decode("ascii"))
@@ -3326,7 +3339,7 @@ class EditableFile(_Builders):
         keep = _Keep(self)
         options = _helper_options(keep, expected_revision, dry_run=dry_run)
         with self._call("slopifc_native_edit_remove_product", keep.id(product), flags, ctypes.byref(options)) as result:
-            return _mutation(result, helper=True)
+            return _mutation(result, helper=True, product_removal=True)
 
     def remove_products(self, products, *, relationships: bool = True, placement: bool = True,
                         representation: bool = True, property_sets: bool = True,
@@ -3336,7 +3349,7 @@ class EditableFile(_Builders):
 
         Pass a nonempty iterable of product IDs or entities from this file.
         Uses the same cascade options as ``remove_product``. A dry run reports
-        removed and updated IDs without changing the file or history.
+        removed, updated and surviving part IDs without changing the file or history.
         """
         _require("remove_products")
         flags = _product_flags("remove_products", relationships, placement, representation, property_sets,
@@ -3345,7 +3358,7 @@ class EditableFile(_Builders):
         ids, count = keep.ids(products)
         options = _helper_options(keep, expected_revision, dry_run=dry_run)
         with self._call("slopifc_native_edit_remove_products", ids, count, flags, ctypes.byref(options)) as result:
-            return _mutation(result, helper=True)
+            return _mutation(result, helper=True, product_removal=True)
 
     def drop_property_set(self, property_set, scope: str = "products", owners=(), *, random_bytes=None,
                           dry_run: bool = False, expected_revision=None) -> MutationResult:

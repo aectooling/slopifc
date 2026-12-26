@@ -110,12 +110,14 @@ test "safe remove product processes scalar and aggregate relationships, with opt
         defer dry.deinit(a);
         try t.expectEqualSlices(u64, &.{ 5, 6, 7, 8, 9, 10, 12, 31, 32, 33, 34, 36, 38, 39, 41 }, dry.removed_ids);
         try t.expectEqualSlices(u64, &.{ 30, 35, 37, 40 }, dry.updated_ids);
+        try t.expectEqualSlices(u64, &.{11}, dry.surviving_part_ids);
         try t.expectEqual(@as(u64, 0), o.revision);
         try t.expect(o.pending == null and !o.dirty() and dry.summary == null);
         const actual = try safe.removeProduct(&o, base, 10, .{}, a);
         defer actual.deinit(a);
         try t.expectEqualSlices(u64, dry.removed_ids, actual.removed_ids);
         try t.expectEqualSlices(u64, dry.updated_ids, actual.updated_ids);
+        try t.expectEqualSlices(u64, dry.surviving_part_ids, actual.surviving_part_ids);
         try t.expectEqual(@as(u64, 1), actual.revision);
         try t.expect(actual.summary.?.relationship_records_changed and actual.summary.?.geometry_affecting_changed);
         for ([_]u64{ 30, 35, 37, 40 }) |rel| {
@@ -140,6 +142,78 @@ test "safe remove product processes scalar and aggregate relationships, with opt
     const result = try safe.removeProduct(&o, base, 10, .{ .placement = false }, a);
     defer result.deinit(a);
     try t.expectEqualSlices(u64, &.{ 5, 6, 7, 10, 12, 31, 32, 33, 34, 36, 38, 39 }, result.removed_ids);
+}
+
+test "remove products reports only direct live parts across batches and staged edits" {
+    const doc = fixture.document("IFC4", &.{
+        "#1=IFCPIPESEGMENT('0000000000000000000001',$,'A',$,$,$,$,$,.RIGIDSEGMENT.);",
+        "#2=IFCWALL('0000000000000000000002',$,'B',$,$,$,$,$,$);",
+        "#3=IFCWALL('0000000000000000000003',$,'C',$,$,$,$,$,$);",
+        "#4=IFCWALL('0000000000000000000004',$,'D',$,$,$,$,$,$);",
+        "#5=IFCWALL('0000000000000000000005',$,'E',$,$,$,$,$,$);",
+        "#6=IFCGROUP('0000000000000000000006',$,'G',$,$);",
+        "#7=IFCDISTRIBUTIONPORT('0000000000000000000007',$,$,$,$,$,$,.SINK.,.PIPE.,.CHEMICAL.);",
+        "#10=IFCRELAGGREGATES('0000000000000000000010',$,$,$,#1,(#3,/* #5 */#2,#6));",
+        "#11=IFCRELNESTS('0000000000000000000011',$,$,$,#1,(#3));",
+        "#12=IFCRELAGGREGATES('0000000000000000000012',$,$,$,#2,(#4));",
+        "#13=IFCRELAGGREGATES('0000000000000000000013',$,$,$,#5,(#3));",
+        "#14=IFCRELCONNECTSPORTTOELEMENT('0000000000000000000014',$,$,$,#7,#1);",
+    });
+    var store = try fixtureStore(doc);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = schema };
+    for ([_]bool{ false, true }) |indexed| {
+        var o = edit.EditOverlay.init(a, @intCast(store.count()));
+        defer o.deinit();
+        if (indexed) try o.prepareReferenceIndex(base, std.math.maxInt(u64)) else o.releaseReferenceIndex();
+        const single = try safe.removeProduct(&o, base, 1, .{ .dry_run = true, .report_retained = true }, a);
+        defer single.deinit(a);
+        try t.expectEqualSlices(u64, &.{ 2, 3, 7 }, single.surviving_part_ids);
+        try t.expectEqualSlices(u64, &.{}, single.retained_ids);
+        const child = try safe.removeProduct(&o, base, 2, .{ .dry_run = true }, a);
+        defer child.deinit(a);
+        try t.expectEqualSlices(u64, &.{4}, child.surviving_part_ids);
+        const plan = try safe.removeProducts(&o, base, &.{ 2, 1, 7 }, .{ .dry_run = true }, a);
+        defer plan.deinit(a);
+        try t.expectEqualSlices(u64, &.{ 3, 4 }, plan.surviving_part_ids);
+        const result = try safe.removeProducts(&o, base, &.{ 7, 1, 2 }, .{}, a);
+        defer result.deinit(a);
+        try t.expectEqualSlices(u64, plan.surviving_part_ids, result.surviving_part_ids);
+        try t.expectEqualSlices(u64, &.{ 1, 2, 7, 10, 11, 12, 14 }, result.removed_ids);
+        try t.expectEqual(result.removed_ids.len, result.summary.?.touched_ids.len);
+        try validateSave(base, &o, doc);
+        _ = try o.undo();
+        try o.begin();
+        defer o.abort();
+        try o.setAttribute(base, 10, 5, .{ .list = &.{.{ .ref = 4 }} });
+        const staged = try safe.removeProduct(&o, base, 1, .{ .staged = true }, a);
+        defer staged.deinit(a);
+        try t.expectEqualSlices(u64, &.{ 3, 4, 7 }, staged.surviving_part_ids);
+        try t.expect(staged.summary == null);
+    }
+}
+
+test "IFC2X3 required port inverse still cascades or refuses before reporting survivors" {
+    const doc = fixture.document("IFC2X3", &.{
+        "#1=IFCFLOWTERMINAL('0000000000000000000001',$,'Unit',$,$,$,$,$);",
+        "#2=IFCDISTRIBUTIONPORT('0000000000000000000002',$,'Outlet',$,$,$,$,.SOURCE.);",
+        "#3=IFCRELCONNECTSPORTTOELEMENT('0000000000000000000003',$,$,$,#2,#1);",
+    });
+    const legacy = Schema.ifc2x3;
+    var store = try open(a, try a.dupe(u8, doc), &legacy);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = legacy };
+    var o = edit.EditOverlay.init(a, @intCast(store.count()));
+    defer o.deinit();
+    try t.expectError(error.RequiredInverse, safe.removeProduct(&o, base, 1, .{ .cascade_dependents = false }, a));
+    try t.expect(o.pending == null and o.revision == 0);
+    const plan = try safe.removeProduct(&o, base, 1, .{ .dry_run = true }, a);
+    defer plan.deinit(a);
+    const result = try safe.removeProduct(&o, base, 1, .{}, a);
+    defer result.deinit(a);
+    try t.expectEqualSlices(u64, &.{ 1, 2, 3 }, result.removed_ids);
+    try t.expectEqualSlices(u64, &.{}, plan.surviving_part_ids);
+    try t.expectEqualSlices(u64, &.{}, result.surviving_part_ids);
 }
 
 test "safe purge reaches a fixed point, keeps semantic roots and honors type filters" {
