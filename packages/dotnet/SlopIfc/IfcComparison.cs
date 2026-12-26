@@ -12,6 +12,8 @@ public sealed class IfcCompareException : IfcEditException
 
 public enum IfcCompareMode : uint { Semantic, GuidOnly }
 
+public enum IfcCompareGroupMode : uint { None = 0, SameChange = 1 }
+
 /// <summary>Compare categories. A null category mask selects the mode's defaults.</summary>
 [Flags]
 public enum IfcCompareCategories : uint
@@ -61,22 +63,30 @@ public sealed record IfcCompareOptions
     public bool FastPathOff { get; init; }
     /// <summary>Requests a first-page report for a large same-base comparison.</summary>
     public bool Head { get; init; }
+    /// <summary>Collapses identical changes in core memory (<see cref="IfcCompareGroupMode.SameChange"/>).</summary>
+    public IfcCompareGroupMode Group { get; init; }
     public IfcCompareLimits Limits { get; init; } = new();
 
-    internal unsafe EditCompareRequest ToNative() => new()
+    internal unsafe EditCompareRequest ToNative()
     {
-        Version = Version, DescriptorSize = (uint)sizeof(EditCompareRequest), Mode = (uint)Mode,
-        Categories = (uint?)Categories ?? uint.MaxValue,
-        Flags = (GeometryToleranceMetres.HasValue ? 1u : 0u) | (FastPathOff ? 2u : 0u) | (Head ? 8u : 0u),
-        ToleranceMetres = GeometryToleranceMetres.GetValueOrDefault(),
-        Work = Limits.Work, ToleranceVisits = Limits.ToleranceVisits, TolerancePayloadBytes = Limits.TolerancePayloadBytes,
-        Roots = Limits.Roots, WalkRows = Limits.WalkRows, CancelAtWork = Limits.CancelAtWork,
-        ScratchLimitBytes = Limits.ScratchLimitBytes, MemoEntries = Limits.MemoEntries, Issues = Limits.Issues,
-        Depth = Limits.Depth, PageRows = Limits.PageRows, PreviewBytes = Limits.PreviewBytes, WalkPasses = Limits.WalkPasses,
-    };
+        if (Group is not IfcCompareGroupMode.None and not IfcCompareGroupMode.SameChange)
+            throw new IfcCompareException(IfcEditErrorCode.InvalidArgument, $"Unknown compare group mode {Group}.");
+        return new()
+        {
+            Version = Version, DescriptorSize = (uint)sizeof(EditCompareRequest), Mode = (uint)Mode,
+            Categories = (uint?)Categories ?? uint.MaxValue,
+            Flags = (GeometryToleranceMetres.HasValue ? 1u : 0u) | (FastPathOff ? 2u : 0u) | (Head ? 8u : 0u)
+                | (Group == IfcCompareGroupMode.SameChange ? 16u : 0u),
+            ToleranceMetres = GeometryToleranceMetres.GetValueOrDefault(),
+            Work = Limits.Work, ToleranceVisits = Limits.ToleranceVisits, TolerancePayloadBytes = Limits.TolerancePayloadBytes,
+            Roots = Limits.Roots, WalkRows = Limits.WalkRows, CancelAtWork = Limits.CancelAtWork,
+            ScratchLimitBytes = Limits.ScratchLimitBytes, MemoEntries = Limits.MemoEntries, Issues = Limits.Issues,
+            Depth = Limits.Depth, PageRows = Limits.PageRows, PreviewBytes = Limits.PreviewBytes, WalkPasses = Limits.WalkPasses,
+        };
+    }
 }
 
-public enum IfcComparePageKind : uint { Entries = 1, Products = 2 }
+public enum IfcComparePageKind : uint { Entries = 1, Products = 2, Groups = 3 }
 public enum IfcCompareStatus : uint { Complete, Partial, SchemaMismatch, Head }
 public enum IfcCompareSide { From, To }
 public enum IfcCompareSection { Entity, Relationship, Property, Representation, Placement, Provenance, Unresolved }
@@ -164,6 +174,8 @@ public sealed class IfcComparison : IDisposable
     public JsonElement Summary { get; }
     public IfcCompareStatus Status { get; }
     public string SummaryJson { get; }
+    /// <summary>Grouped changes when <see cref="IfcCompareGroupMode.SameChange"/> was requested; null otherwise.</summary>
+    public IReadOnlyList<JsonElement>? Groups { get; }
     /// <summary>The exact UTF-8 summary with execution details and process-local endpoint data omitted.</summary>
     public ReadOnlyMemory<byte> ContentSummaryBytes { get; }
     public bool FastPathRan { get; }
@@ -183,6 +195,18 @@ public sealed class IfcComparison : IDisposable
         ContentSummaryBytes = Native.Copy<byte>(view.ContentSummary);
         FastPathRan = (view.Flags & 1) != 0;
         HashedBaseRows = view.HashedBaseRows;
+        if (Summary.TryGetProperty("group", out var groupProp) && groupProp.GetString() == "same_change")
+        {
+            var collected = new List<JsonElement>();
+            string? cursor = null;
+            do
+            {
+                var page = GetPage(IfcComparePageKind.Groups, new() { Rows = 500 }, cursor);
+                foreach (var row in page.Rows.EnumerateArray()) collected.Add(row.Clone());
+                cursor = page.NextCursor;
+            } while (cursor is not null);
+            Groups = collected;
+        }
     }
 
     /// <summary>Compares two pinned revisions synchronously.</summary>

@@ -55,6 +55,8 @@ export const COMPARE_MAX_PAGE_ROWS = 500
 export const COMPARE_MAX_VALUE_BYTES = 64 * 1024
 
 export type IfcCompareMode = 'semantic' | 'guid_only'
+export type IfcCompareGroupMode = 'same_change'
+export type IfcComparePageKind = 'entries' | 'products' | 'groups'
 export type IfcCompareCategory = 'attributes' | 'relationships' | 'properties' | 'representation' | 'placement' | 'provenance'
 const CATEGORIES: readonly IfcCompareCategory[] = ['attributes', 'relationships', 'properties', 'representation', 'placement', 'provenance']
 const SECTIONS = ['entity', 'relationship', 'property', 'representation', 'placement', 'provenance', 'unresolved'] as const
@@ -102,6 +104,8 @@ export interface IfcCompareOptions {
   readonly fastPath?: 'auto' | 'off'
   /** Request a first-page report for a large same-base comparison. */
   readonly head?: boolean
+  /** Collapse identical changes in core memory (`'same_change'`). */
+  readonly group?: IfcCompareGroupMode
   /**
    * Cap on every byte the WASM job requests, the result included. Over it
    * the run refuses with `capacity_exceeded` (phase `compare`). An
@@ -213,7 +217,7 @@ export interface CompareRunWire {
   readonly walkPasses: number
 }
 
-const FLAG_TOLERANCE = 1, FLAG_FAST_PATH_OFF = 2, FLAG_HOST_POLL = 4, FLAG_HEAD = 8
+const FLAG_TOLERANCE = 1, FLAG_FAST_PATH_OFF = 2, FLAG_HOST_POLL = 4, FLAG_HEAD = 8, FLAG_GROUP_SAME_CHANGE = 16
 const DEFAULT_CATEGORIES = 0xffffffff
 
 function count(value: unknown, what: string, max = Number.MAX_SAFE_INTEGER): number {
@@ -261,6 +265,10 @@ export function encodeCompareOptions(options: IfcSessionCompareRequest | IfcFile
   if (fastPath === 'off') flags |= FLAG_FAST_PATH_OFF
   if (options.head !== undefined && typeof options.head !== 'boolean') throw new IfcInvalidArgumentError('head must be a boolean')
   if (options.head) flags |= FLAG_HEAD
+  if (options.group !== undefined) {
+    if (options.group !== 'same_change') throw new IfcInvalidArgumentError('group must be same_change')
+    flags |= FLAG_GROUP_SAME_CHANGE
+  }
   const limits = options.limits ?? {}
   if (typeof limits !== 'object' || limits === null) throw new IfcInvalidArgumentError('limits must be an object')
   const u32 = 0xffffffff
@@ -334,7 +342,7 @@ export interface IfcComparePageFilter {
 }
 
 export interface ComparePageWire {
-  readonly kind: 1 | 2
+  readonly kind: 1 | 2 | 3
   readonly rows: number
   readonly section: number
   readonly entryKind: number
@@ -345,8 +353,8 @@ export interface ComparePageWire {
   readonly id: bigint
 }
 
-export function encodePageOptions(kind: 'entries' | 'products', filter: IfcComparePageFilter = {}, rows?: number): ComparePageWire {
-  if (kind !== 'entries' && kind !== 'products') throw new IfcInvalidArgumentError('page kind must be entries or products')
+export function encodePageOptions(kind: IfcComparePageKind, filter: IfcComparePageFilter = {}, rows?: number): ComparePageWire {
+  if (kind !== 'entries' && kind !== 'products' && kind !== 'groups') throw new IfcInvalidArgumentError('page kind must be entries, products or groups')
   const index = <T extends string>(values: readonly T[], value: T | undefined, what: string) => {
     if (value === undefined) return -1
     const at = values.indexOf(value)
@@ -362,7 +370,7 @@ export function encodePageOptions(kind: 'entries' | 'products', filter: IfcCompa
     if (id <= 0n || id >= 1n << 64n) throw new IfcInvalidArgumentError('filter.id must be a positive Express ID with filter.side')
   }
   return {
-    kind: kind === 'entries' ? 1 : 2,
+    kind: kind === 'entries' ? 1 : kind === 'products' ? 2 : 3,
     rows: pageRowsOption(rows),
     section: index(SECTIONS, filter.section, 'section'),
     entryKind: index(KINDS, filter.kind, 'entry kind'),
@@ -750,8 +758,43 @@ export function compareTransferables(result: CompareCallResult): ArrayBuffer[] {
 // ---------------------------------------------------------------------------
 // Caller side: the report
 
+export interface IfcCompareGroupDeltaItem {
+  readonly item: string
+  readonly count: number
+}
+
+export interface IfcCompareGroupDelta {
+  readonly removed: readonly IfcCompareGroupDeltaItem[]
+  readonly added: readonly IfcCompareGroupDeltaItem[]
+}
+
+export interface IfcCompareGroup {
+  readonly index: number
+  readonly count: number
+  readonly type: string | null
+  readonly category: IfcCompareSection
+  readonly kind: IfcCompareKind
+  readonly attribute?: { readonly index: number; readonly name: string }
+  readonly field?: {
+    readonly key: string
+    readonly kind: string
+    readonly set: string
+    readonly path: readonly string[]
+    readonly editable: boolean
+    readonly source: { readonly from: string | null; readonly to: string | null }
+  }
+  readonly role?: string
+  readonly routes?: readonly string[]
+  readonly before: Record<string, unknown> | null
+  readonly after: Record<string, unknown> | null
+  readonly delta?: IfcCompareGroupDelta
+  readonly reason?: string
+  readonly detail?: string
+  readonly products: readonly string[]
+}
+
 export interface IfcComparePage {
-  readonly kind: 'entries' | 'products'
+  readonly kind: IfcComparePageKind
   readonly rows: readonly Record<string, unknown>[]
   /** The number of matching rows, or null on a head report. */
   readonly total: number | null
@@ -778,20 +821,22 @@ export interface IfcCompareReport extends AsyncDisposable {
   /** The v1 summary (`Result.writeSummary`), parsed. */
   readonly summary: Record<string, unknown> & { readonly status: IfcCompareJobInfo['status'] }
   readonly summaryJson: string
+  /** Grouped changes when `group: 'same_change'` was requested; omitted otherwise. */
+  readonly groups?: readonly IfcCompareGroup[]
   readonly job: IfcCompareJobInfo
   readonly stores: { readonly from?: IfcCompareStoreInfo; readonly to?: IfcCompareStoreInfo }
   readonly timings: IfcCompareTimings
   /** The summary without endpoint identity and execution (golden form). */
   contentSummary(): Promise<string>
   /** One page; pass the previous page's `next` to continue. One page request is in flight per report. */
-  page(kind: 'entries' | 'products', options?: {
+  page(kind: IfcComparePageKind, options?: {
     filter?: IfcComparePageFilter
     /** Rows per page (1 to 500); omitted uses the report default. Head reports additionally cap `rows` at `limits.pageRows`. */
     rows?: number
     cursor?: string
   }): Promise<IfcComparePage>
-  /** Iterate through pages of entries or products until complete. */
-  pages(kind: 'entries' | 'products', options?: {
+  /** Iterate through pages of entries, products or groups until complete. */
+  pages(kind: IfcComparePageKind, options?: {
     filter?: IfcComparePageFilter
     /** Rows per page (1 to 500); omitted uses the report default. Head reports additionally cap `rows` at `limits.pageRows`. */
     rows?: number
@@ -1000,8 +1045,24 @@ async function compareGuarded(base: SessionCompareContext, request: IfcSessionCo
     const summaryMs = performance.now() - summaryStarted
     // An abort while the summary reply was in flight releases the job too.
     aborted(signal)
+    let groups: IfcCompareGroup[] | undefined
+    if ((run.flags & FLAG_GROUP_SAME_CHANGE) !== 0) {
+      groups = []
+      let cursor: string | undefined
+      const pageRequest = encodePageOptions('groups', {}, run.pageRows === 0 ? 50 : run.pageRows)
+      for (;;) {
+        aborted(signal)
+        const pageResult = await context.invoke({ op: 'page', job, request: pageRequest, ...(cursor === undefined ? {} : { cursor }) })
+        if (pageResult.op !== 'page') throw new IfcInvalidStateError('unexpected compare response')
+        const parsed = JSON.parse(pageResult.json) as { rows: IfcCompareGroup[]; next: string | null }
+        groups.push(...parsed.rows)
+        if (parsed.next === null) break
+        cursor = parsed.next
+      }
+      aborted(signal)
+    }
     signal?.removeEventListener('abort', onAbort)
-    return createReport(context, job, result.info, summary.json, stores, { ingest, runMs: result.info.runMs, roundTripMs, summaryMs, ...(internal === undefined ? {} : { firstOpenMs: internal.firstOpenMs }) }, cleanup)
+    return createReport(context, job, result.info, summary.json, groups, stores, { ingest, runMs: result.info.runMs, roundTripMs, summaryMs, ...(internal === undefined ? {} : { firstOpenMs: internal.firstOpenMs }) }, cleanup)
   } catch (error) {
     signal?.removeEventListener('abort', onAbort)
     try { await cleanup() } catch { /* keep the operation error */ }
@@ -1014,6 +1075,7 @@ async function compareGuarded(base: SessionCompareContext, request: IfcSessionCo
 
 function createReport(
   context: SessionCompareContext, job: number, info: IfcCompareJobInfo, summaryJson: string,
+  groups: readonly IfcCompareGroup[] | undefined,
   stores: { from?: IfcCompareStoreInfo; to?: IfcCompareStoreInfo }, timings: IfcCompareTimings, cleanup: () => Promise<void>,
 ): IfcCompareReport {
   let released = false
@@ -1027,7 +1089,7 @@ function createReport(
   }
   const summary = JSON.parse(summaryJson) as IfcCompareReport['summary']
   const report: IfcCompareReport = {
-    summary, summaryJson, job: info, stores, timings,
+    summary, summaryJson, ...(groups === undefined ? {} : { groups }), job: info, stores, timings,
     contentSummary() {
       return call(async () => {
         const result = await context.invoke({ op: 'summary', job, contentOnly: true })
@@ -1072,7 +1134,8 @@ function createReport(
     async content(rows?: number) {
       const pageRows = rows !== undefined ? rows : (info.status === 'head' ? undefined : 2)
       let out = await report.contentSummary()
-      for (const kind of ['entries', 'products'] as const) {
+      const kinds: readonly IfcComparePageKind[] = groups === undefined ? ['entries', 'products'] : ['entries', 'products', 'groups']
+      for (const kind of kinds) {
         for await (const page of report.pages(kind, pageRows === undefined ? {} : { rows: pageRows })) {
           out += '\n' + page.json.slice(0, page.json.lastIndexOf(',"next":'))
         }

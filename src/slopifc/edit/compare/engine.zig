@@ -29,6 +29,7 @@ const placement = @import("placement.zig");
 const routing = @import("routing.zig");
 const descent = @import("descent.zig");
 const result_mod = @import("result.zig");
+const groups_mod = @import("groups.zig");
 const census_mod = @import("census.zig");
 const delta_mod = @import("delta.zig");
 
@@ -86,6 +87,7 @@ pub const Request = struct {
     clock: *const fn () u64 = noClock,
     fast_path: FastPath = .auto,
     head: bool = false,
+    group: types.GroupMode = .none,
     /// Fault injection for cancellation tests: cancel deterministically once
     /// this much work is charged (0 = never).
     cancel_at_work: u64 = 0,
@@ -151,6 +153,7 @@ const Run = struct {
     /// Product index → its representation entry.
     product_representation: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     provenance_groups: std.AutoHashMapUnmanaged([2]u64, u32) = .empty,
+    group_overrides: *std.AutoHashMapUnmanaged(u32, groups_mod.Override),
     /// From-side root slots whose attributes evidence equals their pair's.
     equal_from: std.DynamicBitSetUnmanaged = .{},
     delta: ?*const delta_mod.Delta = null,
@@ -219,6 +222,7 @@ fn compareInternal(backing: std.mem.Allocator, from: Endpoint, to: Endpoint, inp
         .arena_state = .init(backing),
         .id = 0,
         .mode = request.mode,
+        .group_mode = request.group,
         .categories = categories,
         .endpoints = undefined,
         .issue_cap = limits.issues,
@@ -242,19 +246,27 @@ fn compareInternal(backing: std.mem.Allocator, from: Endpoint, to: Endpoint, inp
         return result;
     }
 
-    traverse(backing, from, to, request, result, audit, &retry_full) catch |err| return if (retry_full and err == error.OutOfMemory) error.DeltaBudget else err;
+    var group_overrides: std.AutoHashMapUnmanaged(u32, groups_mod.Override) = .empty;
+    defer group_overrides.deinit(backing);
+    traverse(backing, from, to, request, result, audit, &group_overrides, &retry_full) catch |err| return if (retry_full and err == error.OutOfMemory) error.DeltaBudget else err;
     const start = timestamp(request);
     result.finalize(request.control) catch |err| {
         retry_full = result.execution.fast_path and err == error.OutOfMemory;
         return if (retry_full) error.DeltaBudget else err;
     };
+    if (request.group == .same_change) {
+        groups_mod.buildGroups(result, &group_overrides, request.control) catch |err| {
+            retry_full = result.execution.fast_path and err == error.OutOfMemory;
+            return if (retry_full) error.DeltaBudget else err;
+        };
+    }
     result.execution.phase_ns.finalize = @intCast(@max(0, timestamp(request) - start));
     return result;
 }
 
 /// All traversal scratch is released before sorting and rebuilding the
 /// owned result, which can briefly hold two copies of its product array.
-fn traverse(backing: std.mem.Allocator, from: Endpoint, to: Endpoint, request: Request, result: *Result, audit: ?*Census, retry_full: *bool) !void {
+fn traverse(backing: std.mem.Allocator, from: Endpoint, to: Endpoint, request: Request, result: *Result, audit: ?*Census, group_overrides: *std.AutoHashMapUnmanaged(u32, groups_mod.Override), retry_full: *bool) !void {
     const audit_base = audit != null;
     const from_schema = from.borrow.schema();
     const to_schema = to.borrow.schema();
@@ -267,6 +279,7 @@ fn traverse(backing: std.mem.Allocator, from: Endpoint, to: Endpoint, request: R
         .sides = undefined,
         .tables = undefined,
         .shared_table = from_schema == to_schema,
+        .group_overrides = group_overrides,
         .work = .{
             .limit = request.limits.work,
             .control = request.control,
@@ -557,7 +570,7 @@ fn execute(run: *Run) !void {
         run.pair_product.appendAssumeCapacity(null);
     }
     run.pair_is_product = try std.DynamicBitSetUnmanaged.initEmpty(a, join.pairs.items.len);
-    if (run.request.head and !stopped and result.unit_status.items.len == 0) {
+    if (run.request.head and run.request.group == .none and !stopped and result.unit_status.items.len == 0) {
         if (run.delta) |delta| {
             if (delta.selected.count() + delta.extra.count() > 2048) {
                 try executeHead(run);
@@ -757,7 +770,7 @@ fn resultId(result: *const Result, from: Endpoint, to: Endpoint, request: Reques
     const stamps = [_]pin.Stamp{ from.borrow.stamp(), to.borrow.stamp() };
     h.update(std.mem.asBytes(&stamps));
     h.update(std.mem.asBytes(&@intFromPtr(result)));
-    h.update(&.{ @backingInt(request.mode), @backingInt(request.fast_path) });
+    h.update(&.{ @backingInt(request.mode), @backingInt(request.fast_path), @backingInt(request.group) });
     h.update(std.mem.asBytes(&result.categories.bits.mask));
     const tolerance: u64 = if (request.geometry_tolerance_metres) |t| @bitCast(t) else std.math.maxInt(u64);
     h.update(std.mem.asBytes(&tolerance));
@@ -1282,6 +1295,7 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
         var before = lraw;
         var after = re.borrow.attribute(r, index) orelse "";
         var path: []const descent.Step = &.{};
+        var nested_leaf = false;
         const exact = run.sides[0].table.flagsOf(l.type_id).pset_definition;
         if (!incomplete and !exact and run.descent_ready and run.length_ok and run.angle_ok and std.mem.indexOfScalar(u8, lraw, '#') != null) {
             const outcome = try run.descent.attribute(l, r, index);
@@ -1297,6 +1311,7 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
                         var end = path.len;
                         while (end > 0 and path[end - 1].member != descent.none) end -= 1;
                         if (end > 1) {
+                            nested_leaf = true;
                             const leaf = path[end - 1];
                             source = .{ .from = leaf.from, .to = leaf.to, .attribute = leaf.attribute };
                             before = le.borrow.attribute(le.borrow.byId(leaf.from).?, leaf.attribute) orelse "";
@@ -1346,7 +1361,20 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
         const e = try result.add(entry);
         if (incomplete) {
             try unresolvedIn(run, product, reason, .attributes, also, e, if (reason == .over_budget) "depth_limit" else "");
-        } else if (product) |p| try result.attribute(p, .attributes, index, e);
+        } else {
+            if (run.request.group == .same_change) if (e) |entry_idx| {
+                const list_delta = if (!nested_leaf)
+                    try groups_mod.computeListDelta(result.arena(), run.a, le, re, before, after, result.preview_bytes, run.request.control)
+                else
+                    null;
+                if (list_delta) |delta| {
+                    try run.group_overrides.put(run.a, entry_idx, .{ .list_delta = delta });
+                } else if ((entry.before != null and entry.before.?.truncated) or (entry.after != null and entry.after.?.truncated)) {
+                    try run.group_overrides.put(run.a, entry_idx, .{ .truncated = .{ .before = pair[0].bytes, .after = pair[1].bytes } });
+                }
+            };
+            if (product) |p| try result.attribute(p, .attributes, index, e);
+        }
     }
 }
 
@@ -1423,6 +1451,15 @@ fn representation(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: ty
                 .after = try result.value(outcome.after, "", run.request.control),
                 .products = products,
             })).?;
+            if (run.request.group == .same_change) {
+                const has_before = hasValue(ls.borrow, l, index);
+                const has_after = hasValue(rs.borrow, r, rindex);
+                const digests = try partDigests(run, pe, l, r, .representation, null);
+                try run.group_overrides.put(run.a, e, .{ .shape = .{
+                    .before = if (has_before) digests[0].bytes else null,
+                    .after = if (has_after) digests[1].bytes else null,
+                } });
+            }
             if (product) |p| {
                 try result.attribute(p, .representation, 0, e);
                 try run.product_representation.put(run.a, p, e);
@@ -1738,7 +1775,37 @@ fn relationships(run: *Run, lslot: u32, rslot: u32, key: []const u8, method: typ
                     .subkey = @backingInt(role),
                     .products = products,
                 });
-                if (unresolved) |reason| try result.markUnresolved(product, reason, .relationships, e) else try result.attribute(product, .relationships, @backingInt(role), e);
+                if (unresolved) |reason| try result.markUnresolved(product, reason, .relationships, e) else {
+                    if (run.request.group == .same_change) if (e) |entry_idx| {
+                        const lnames = try run.a.alloc([]const u8, keys[0].items.len);
+                        defer run.a.free(lnames);
+                        for (keys[0].items, lnames, 0..) |k, *dst, idx| {
+                            try run.request.control.rows(.traversal, idx);
+                            dst.* = if (k.tag == 'D') try targetName(run, .from, k.target) else "";
+                        }
+                        const rnames = try run.a.alloc([]const u8, keys[1].items.len);
+                        defer run.a.free(rnames);
+                        for (keys[1].items, rnames, 0..) |k, *dst, idx| {
+                            try run.request.control.rows(.traversal, idx);
+                            dst.* = if (k.tag == 'D') try targetName(run, .to, k.target) else "";
+                        }
+                        if (try groups_mod.computeRelationshipDelta(
+                            result.arena(),
+                            a,
+                            role,
+                            keys[0].items,
+                            keys[1].items,
+                            &run.sides[0].evidence,
+                            &run.sides[1].evidence,
+                            lnames,
+                            rnames,
+                            run.request.control,
+                        )) |delta| {
+                            try run.group_overrides.put(a, entry_idx, .{ .list_delta = delta });
+                        }
+                    };
+                    try result.attribute(product, .relationships, @backingInt(role), e);
+                }
             }
         }
     }
@@ -1975,12 +2042,26 @@ fn typeRoute(run: *Run, lslot: u32, rslot: u32, key: []const u8, method: types.M
     const route = "IsTypedBy.RepresentationMaps";
     switch (hit.outcome.verdict) {
         .changed => {
+            const type_shape: ?groups_mod.ShapePair = if (run.request.group == .same_change) blk: {
+                if (hit.entry) |te| if (run.group_overrides.get(te)) |ov| switch (ov) {
+                    .shape => |sh| break :blk sh,
+                    else => {},
+                };
+                break :blk null;
+            } else null;
             if (run.product_representation.get(product)) |existing| {
                 const entry = &result.entries.items[existing];
                 var routes: std.ArrayList([]const u8) = .empty;
                 try routes.appendSlice(result.arena(), entry.routes);
                 try routes.append(result.arena(), route);
                 entry.routes = routes.items;
+                if (type_shape) |ts| {
+                    const direct: groups_mod.ShapePair = if (run.group_overrides.get(existing)) |ov| switch (ov) {
+                        .shape => |sh| sh,
+                        else => .{},
+                    } else .{};
+                    try run.group_overrides.put(run.a, existing, .{ .shape = groups_mod.combineShapePairs(direct, ts) });
+                }
                 return;
             }
             const type_entry = &result.entries.items[hit.entry.?];
@@ -1997,6 +2078,7 @@ fn typeRoute(run: *Run, lslot: u32, rslot: u32, key: []const u8, method: types.M
                 .after = type_entry.after,
                 .products = try result.arena().dupe(u32, &.{product}),
             })).?;
+            if (type_shape) |ts| try run.group_overrides.put(run.a, e, .{ .shape = ts });
             try result.attribute(product, .representation, 0, e);
             try run.product_representation.put(run.a, product, e);
         },

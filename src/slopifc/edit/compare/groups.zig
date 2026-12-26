@@ -1,0 +1,1043 @@
+//! Compare v1 change grouping (`group = .same_change`, #343).
+//!
+//! Collapses identical comparison entries in core memory before crossing
+//! FFI/WASM: entries with identical `(type, category, kind, attribute/field/role,
+//! before, after)` become one `Group` with `count` and the list of Express IDs.
+//!
+//! Specializations required for repetitive BIM edits (47 identical kitchens,
+//! thousands of panels):
+//! - Representation changes group by canonical SHA-256 shape digests before
+//!   and after (Express-ID-independent).
+//! - List attribute changes and relationship membership changes group by their
+//!   multiset delta (what was removed and what was added after cancelling
+//!   matched items by canonical identity), using entity class names for rooted
+//!   items so 47 rooms losing 1 `IfcWall` each collapse into 1 group of 47.
+const std = @import("std");
+const polling = @import("control.zig");
+const Control = polling.Control;
+const pin = @import("../pin.zig");
+const lazy = @import("../../parser/lazy_value.zig");
+const types = @import("types.zig");
+const ev = @import("evidence.zig");
+const routing = @import("routing.zig");
+const descent = @import("descent.zig");
+const result_mod = @import("result.zig");
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+pub const DeltaItem = struct {
+    item: []const u8,
+    count: u32,
+    /// Full canonical digest for anonymous/value items so distinct items never
+    /// collide even if their display text is truncated.
+    digest: ?[32]u8 = null,
+};
+
+pub const ListDelta = struct {
+    removed: []const DeltaItem = &.{},
+    added: []const DeltaItem = &.{},
+};
+
+pub const PathStep = struct {
+    attribute: u16,
+    member: u32,
+    type_name: []const u8,
+};
+
+pub const ShapePair = struct {
+    before: ?[32]u8 = null,
+    after: ?[32]u8 = null,
+};
+
+pub const Override = union(enum) {
+    shape: ShapePair,
+    list_delta: ListDelta,
+    truncated: struct {
+        before: [32]u8,
+        after: [32]u8,
+    },
+};
+
+pub const Group = struct {
+    count: u64,
+    entity_type: []const u8,
+    section: types.Section,
+    kind: types.Kind,
+    attribute: ?result_mod.AttributeInfo = null,
+    field: ?result_mod.FieldInfo = null,
+    role: []const u8 = "",
+    routes: []const []const u8 = &.{},
+    path_steps: []const PathStep = &.{},
+    /// Discriminator for project/header entries without an entity type.
+    scope_key: []const u8 = "",
+    before: ?result_mod.Value = null,
+    after: ?result_mod.Value = null,
+    delta: ?ListDelta = null,
+    key_before_digest: ?[32]u8 = null,
+    key_after_digest: ?[32]u8 = null,
+    reason: ?types.Reason = null,
+    detail: []const u8 = "",
+    products: []const u64 = &.{},
+    first_entry: u32 = 0,
+};
+
+pub fn combineShapePairs(direct: ShapePair, typed: ShapePair) ShapePair {
+    return .{
+        .before = combineOptionalDigest(direct.before, typed.before),
+        .after = combineOptionalDigest(direct.after, typed.after),
+    };
+}
+
+fn combineOptionalDigest(a_opt: ?[32]u8, b_opt: ?[32]u8) ?[32]u8 {
+    if (a_opt == null and b_opt == null) return null;
+    var sha = Sha256.init(.{});
+    sha.update("direct+type");
+    if (a_opt) |d| {
+        sha.update(&.{1});
+        sha.update(&d);
+    } else sha.update(&.{0});
+    if (b_opt) |d| {
+        sha.update(&.{1});
+        sha.update(&d);
+    } else sha.update(&.{0});
+    return sha.finalResult();
+}
+
+// ---------------------------------------------------------------------------
+// List and relationship multiset delta computation
+
+const ElemKind = enum(u8) { guid, anon, value, dangling };
+
+const ListElement = struct {
+    kind: ElemKind,
+    /// Canonical item identity used to cancel unchanged elements across sides.
+    id: [32]u8,
+    /// Display/grouping label for unmatched (removed/added) items.
+    label: []const u8,
+    digest: ?[32]u8 = null,
+
+    fn less(_: void, x: ListElement, y: ListElement) bool {
+        if (x.kind != y.kind) return @backingInt(x.kind) < @backingInt(y.kind);
+        const id_ord = std.mem.order(u8, &x.id, &y.id);
+        if (id_ord != .eq) return id_ord == .lt;
+        return std.mem.order(u8, x.label, y.label) == .lt;
+    }
+
+    fn sameIdentity(x: ListElement, y: ListElement) bool {
+        return x.kind == y.kind and std.mem.eql(u8, &x.id, &y.id);
+    }
+};
+
+fn parseListSide(
+    arena: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    evidence: *ev.Evidence,
+    raw: []const u8,
+    preview_bytes: u32,
+    control: Control,
+    out: *std.ArrayList(ListElement),
+) !void {
+    const scanned = lazy.scan(raw) orelse return;
+    if (scanned.kind != .list) return;
+    var it = lazy.ElementIterator.init(scanned.inner);
+    var i: usize = 0;
+    while (it.next()) |elem_raw| : (i += 1) {
+        try control.rows(.traversal, i);
+        const v = lazy.scan(elem_raw) orelse continue;
+        if (v.kind == .ref) {
+            const row = evidence.borrow.byId(v.ref) orelse {
+                var id: [32]u8 = @splat(0);
+                std.mem.writeInt(u64, id[0..8], v.ref, .little);
+                try out.append(scratch, .{ .kind = .dangling, .id = id, .label = "#?" });
+                continue;
+            };
+            const type_name = evidence.table.typeName(row.type_id);
+            if (evidence.table.flagsOf(row.type_id).root) {
+                const guid = ev.readGuid(evidence.borrow, row);
+                if (guid.valid) {
+                    const key: [22]u8 = guid.text[0..22].*;
+                    if (!evidence.duplicates.contains(key)) {
+                        var id: [32]u8 = @splat(0);
+                        @memcpy(id[0..22], &key);
+                        try out.append(scratch, .{ .kind = .guid, .id = id, .label = type_name });
+                        continue;
+                    }
+                }
+            }
+            const digest = try evidence.referenceDigest(row.slot);
+            const hex_prefix = std.fmt.bytesToHex(digest.bytes[0..8], .lower);
+            const label = try std.fmt.allocPrint(arena, "{s} sha256:{s}", .{ type_name, hex_prefix });
+            try out.append(scratch, .{ .kind = .anon, .id = digest.bytes, .label = label, .digest = digest.bytes });
+        } else {
+            const digest = try evidence.valueDigest(v);
+            const text = v.text;
+            const n = @min(text.len, preview_bytes);
+            const label = try arena.dupe(u8, text[0..n]);
+            try out.append(scratch, .{ .kind = .value, .id = digest.bytes, .label = label, .digest = digest.bytes });
+        }
+    }
+}
+
+const RawDeltaEntry = struct {
+    label: []const u8,
+    digest: ?[32]u8,
+
+    fn less(_: void, x: RawDeltaEntry, y: RawDeltaEntry) bool {
+        const ord = std.mem.order(u8, x.label, y.label);
+        if (ord != .eq) return ord == .lt;
+        if (x.digest == null and y.digest == null) return false;
+        if (x.digest == null) return true;
+        if (y.digest == null) return false;
+        return std.mem.order(u8, &x.digest.?, &y.digest.?) == .lt;
+    }
+
+    fn eql(x: RawDeltaEntry, y: RawDeltaEntry) bool {
+        if (!std.mem.eql(u8, x.label, y.label)) return false;
+        if (x.digest == null and y.digest == null) return true;
+        if (x.digest == null or y.digest == null) return false;
+        return std.mem.eql(u8, &x.digest.?, &y.digest.?);
+    }
+};
+
+fn aggregateDelta(
+    arena: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    raw: []RawDeltaEntry,
+    control: Control,
+) ![]const DeltaItem {
+    if (raw.len == 0) return &.{};
+    try control.sort(scratch, .traversal, RawDeltaEntry, raw, {}, RawDeltaEntry.less);
+    var out: std.ArrayList(DeltaItem) = .empty;
+    var i: usize = 0;
+    while (i < raw.len) {
+        try control.rows(.traversal, i);
+        var j = i + 1;
+        while (j < raw.len and RawDeltaEntry.eql(raw[i], raw[j])) : (j += 1) {}
+        try out.append(arena, .{
+            .item = raw[i].label,
+            .count = @intCast(j - i),
+            .digest = raw[i].digest,
+        });
+        i = j;
+    }
+    return out.items;
+}
+
+/// Compute the canonical multiset delta between two STEP list attribute values.
+/// Returns `null` when neither side is a list, when one side is a non-list
+/// non-omitted value, or when the multiset delta is empty (pure list reorder
+/// or `$` vs `()`).
+pub fn computeListDelta(
+    arena: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    le: *ev.Evidence,
+    re: *ev.Evidence,
+    lraw: []const u8,
+    rraw: []const u8,
+    preview_bytes: u32,
+    control: Control,
+) !?ListDelta {
+    const lv = lazy.scan(lraw);
+    const rv = lazy.scan(rraw);
+    const l_list = lv != null and lv.?.kind == .list;
+    const r_list = rv != null and rv.?.kind == .list;
+    if (!l_list and !r_list) return null;
+    const l_ok = l_list or lv == null or lv.?.kind == .omitted;
+    const r_ok = r_list or rv == null or rv.?.kind == .omitted;
+    if (!l_ok or !r_ok) return null;
+
+    var left_items: std.ArrayList(ListElement) = .empty;
+    defer left_items.deinit(scratch);
+    var right_items: std.ArrayList(ListElement) = .empty;
+    defer right_items.deinit(scratch);
+
+    try parseListSide(arena, scratch, le, lraw, preview_bytes, control, &left_items);
+    try parseListSide(arena, scratch, re, rraw, preview_bytes, control, &right_items);
+
+    try control.sort(scratch, .traversal, ListElement, left_items.items, {}, ListElement.less);
+    try control.sort(scratch, .traversal, ListElement, right_items.items, {}, ListElement.less);
+
+    var removed_raw: std.ArrayList(RawDeltaEntry) = .empty;
+    defer removed_raw.deinit(scratch);
+    var added_raw: std.ArrayList(RawDeltaEntry) = .empty;
+    defer added_raw.deinit(scratch);
+
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < left_items.items.len and j < right_items.items.len) {
+        try control.rows(.traversal, i + j);
+        const x = left_items.items[i];
+        const y = right_items.items[j];
+        if (ListElement.sameIdentity(x, y)) {
+            i += 1;
+            j += 1;
+        } else if (ListElement.less({}, x, y)) {
+            try removed_raw.append(scratch, .{ .label = x.label, .digest = x.digest });
+            i += 1;
+        } else {
+            try added_raw.append(scratch, .{ .label = y.label, .digest = y.digest });
+            j += 1;
+        }
+    }
+    while (i < left_items.items.len) : (i += 1) {
+        try control.rows(.traversal, i);
+        const x = left_items.items[i];
+        try removed_raw.append(scratch, .{ .label = x.label, .digest = x.digest });
+    }
+    while (j < right_items.items.len) : (j += 1) {
+        try control.rows(.traversal, j);
+        const y = right_items.items[j];
+        try added_raw.append(scratch, .{ .label = y.label, .digest = y.digest });
+    }
+
+    if (removed_raw.items.len == 0 and added_raw.items.len == 0) return null;
+
+    return .{
+        .removed = try aggregateDelta(arena, scratch, removed_raw.items, control),
+        .added = try aggregateDelta(arena, scratch, added_raw.items, control),
+    };
+}
+
+/// Compute the multiset delta between two sorted relationship MemberKey lists.
+pub fn computeRelationshipDelta(
+    arena: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    role: routing.Role,
+    left_keys: []const routing.MemberKey,
+    right_keys: []const routing.MemberKey,
+    left_ev: *const ev.Evidence,
+    right_ev: *const ev.Evidence,
+    left_names: []const []const u8,
+    right_names: []const []const u8,
+    control: Control,
+) !?ListDelta {
+    var removed_raw: std.ArrayList(RawDeltaEntry) = .empty;
+    defer removed_raw.deinit(scratch);
+    var added_raw: std.ArrayList(RawDeltaEntry) = .empty;
+    defer added_raw.deinit(scratch);
+
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < left_keys.len and j < right_keys.len) {
+        try control.rows(.traversal, i + j);
+        const x = left_keys[i];
+        const y = right_keys[j];
+        if (routing.MemberKey.eql(x, y)) {
+            i += 1;
+            j += 1;
+        } else if (routing.MemberKey.less({}, x, y)) {
+            try removed_raw.append(scratch, try relationshipDeltaEntry(arena, role, x, left_ev, left_names[i]));
+            i += 1;
+        } else {
+            try added_raw.append(scratch, try relationshipDeltaEntry(arena, role, y, right_ev, right_names[j]));
+            j += 1;
+        }
+    }
+    while (i < left_keys.len) : (i += 1) {
+        try control.rows(.traversal, i);
+        try removed_raw.append(scratch, try relationshipDeltaEntry(arena, role, left_keys[i], left_ev, left_names[i]));
+    }
+    while (j < right_keys.len) : (j += 1) {
+        try control.rows(.traversal, j);
+        try added_raw.append(scratch, try relationshipDeltaEntry(arena, role, right_keys[j], right_ev, right_names[j]));
+    }
+
+    if (removed_raw.items.len == 0 and added_raw.items.len == 0) return null;
+
+    return .{
+        .removed = try aggregateDelta(arena, scratch, removed_raw.items, control),
+        .added = try aggregateDelta(arena, scratch, added_raw.items, control),
+    };
+}
+
+fn relationshipDeltaEntry(
+    arena: std.mem.Allocator,
+    role: routing.Role,
+    key: routing.MemberKey,
+    evidence: *const ev.Evidence,
+    name: []const u8,
+) !RawDeltaEntry {
+    switch (key.tag) {
+        'G' => {
+            if (role == .openings) {
+                if (evidence.borrow.rowAt(key.target)) |row| {
+                    return .{ .label = evidence.table.typeName(row.type_id), .digest = null };
+                }
+            }
+            return .{ .label = try arena.dupe(u8, key.bytes[0..22]), .digest = null };
+        },
+        'D' => {
+            const hex_prefix = std.fmt.bytesToHex(key.bytes[0..8], .lower);
+            const label = if (name.len != 0)
+                try std.fmt.allocPrint(arena, "{s} sha256:{s}", .{ name, hex_prefix })
+            else
+                try std.fmt.allocPrint(arena, "sha256:{s}", .{hex_prefix});
+            return .{ .label = label, .digest = key.bytes };
+        },
+        else => return .{ .label = "unresolved", .digest = null },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Value formatting for canonical group representations
+
+fn shapeValue(arena: std.mem.Allocator, digest: ?[32]u8) !?result_mod.Value {
+    const d = digest orelse return null;
+    const hex = std.fmt.bytesToHex(d, .lower);
+    const text = try std.fmt.allocPrint(arena, "sha256:{s}", .{hex});
+    return .{
+        .kind = .string,
+        .step = text,
+        .scalar = text,
+        .length = text.len,
+        .truncated = false,
+    };
+}
+
+fn deltaSideValue(arena: std.mem.Allocator, items: []const DeltaItem, preview_bytes: u32, control: Control) !?result_mod.Value {
+    if (items.len == 0) return null;
+    var buf: std.ArrayList(u8) = .empty;
+    for (items, 0..) |it, i| {
+        try control.rows(.finalization, i);
+        if (i != 0) try buf.appendSlice(arena, ", ");
+        try buf.print(arena, "{d} {s}", .{ it.count, it.item });
+    }
+    const full = buf.items;
+    const n = @min(full.len, preview_bytes);
+    return .{
+        .kind = .string,
+        .step = full[0..n],
+        .scalar = full[0..n],
+        .length = full.len,
+        .truncated = n < full.len,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Grouping builder
+
+fn hashString(h: *std.hash.Wyhash, s: []const u8) void {
+    const len: u64 = s.len;
+    h.update(std.mem.asBytes(&len));
+    h.update(s);
+}
+
+fn hashValue(h: *std.hash.Wyhash, v_opt: ?result_mod.Value) void {
+    if (v_opt) |v| {
+        const kind_int = @backingInt(v.kind);
+        h.update(&.{ 1, @intFromBool(v.truncated) });
+        h.update(std.mem.asBytes(&kind_int));
+        h.update(std.mem.asBytes(&v.length));
+        hashString(h, v.wrapper);
+        hashString(h, v.step);
+        hashString(h, v.scalar);
+        hashString(h, v.unit);
+    } else h.update(&.{0});
+}
+
+fn valueEql(a_opt: ?result_mod.Value, b_opt: ?result_mod.Value) bool {
+    if (a_opt == null and b_opt == null) return true;
+    if (a_opt == null or b_opt == null) return false;
+    const x = a_opt.?;
+    const y = b_opt.?;
+    return x.kind == y.kind and
+        x.truncated == y.truncated and
+        x.length == y.length and
+        std.mem.eql(u8, x.wrapper, y.wrapper) and
+        std.mem.eql(u8, x.step, y.step) and
+        std.mem.eql(u8, x.scalar, y.scalar) and
+        std.mem.eql(u8, x.unit, y.unit);
+}
+
+fn hashDelta(h: *std.hash.Wyhash, d_opt: ?ListDelta) void {
+    if (d_opt) |d| {
+        h.update(&.{1});
+        for ([_][]const DeltaItem{ d.removed, d.added }) |side| {
+            const len: u64 = side.len;
+            h.update(std.mem.asBytes(&len));
+            for (side) |it| {
+                hashString(h, it.item);
+                h.update(std.mem.asBytes(&it.count));
+                if (it.digest) |dig| {
+                    h.update(&.{1});
+                    h.update(&dig);
+                } else h.update(&.{0});
+            }
+        }
+    } else h.update(&.{0});
+}
+
+fn deltaSliceEql(x: []const DeltaItem, y: []const DeltaItem) bool {
+    if (x.len != y.len) return false;
+    for (x, y) |a_it, b_it| {
+        if (a_it.count != b_it.count) return false;
+        if (!std.mem.eql(u8, a_it.item, b_it.item)) return false;
+        if (a_it.digest == null and b_it.digest == null) continue;
+        if (a_it.digest == null or b_it.digest == null) return false;
+        if (!std.mem.eql(u8, &a_it.digest.?, &b_it.digest.?)) return false;
+    }
+    return true;
+}
+
+fn deltaEql(a_opt: ?ListDelta, b_opt: ?ListDelta) bool {
+    if (a_opt == null and b_opt == null) return true;
+    if (a_opt == null or b_opt == null) return false;
+    return deltaSliceEql(a_opt.?.removed, b_opt.?.removed) and deltaSliceEql(a_opt.?.added, b_opt.?.added);
+}
+
+fn optDigestEql(a_opt: ?[32]u8, b_opt: ?[32]u8) bool {
+    if (a_opt == null and b_opt == null) return true;
+    if (a_opt == null or b_opt == null) return false;
+    return std.mem.eql(u8, &a_opt.?, &b_opt.?);
+}
+
+fn hashOptDigest(h: *std.hash.Wyhash, d_opt: ?[32]u8) void {
+    if (d_opt) |d| {
+        h.update(&.{1});
+        h.update(&d);
+    } else h.update(&.{0});
+}
+
+fn fieldEql(a_opt: ?result_mod.FieldInfo, b_opt: ?result_mod.FieldInfo) bool {
+    if (a_opt == null and b_opt == null) return true;
+    if (a_opt == null or b_opt == null) return false;
+    const x = a_opt.?;
+    const y = b_opt.?;
+    if (x.editable != y.editable) return false;
+    if (!std.mem.eql(u8, x.key, y.key)) return false;
+    if (!std.mem.eql(u8, x.kind, y.kind)) return false;
+    if (!std.mem.eql(u8, x.set, y.set)) return false;
+    if (!std.mem.eql(u8, x.source_from, y.source_from)) return false;
+    if (!std.mem.eql(u8, x.source_to, y.source_to)) return false;
+    if (x.path.len != y.path.len) return false;
+    for (x.path, y.path) |px, py| if (!std.mem.eql(u8, px, py)) return false;
+    return true;
+}
+
+fn attrEql(a_opt: ?result_mod.AttributeInfo, b_opt: ?result_mod.AttributeInfo) bool {
+    if (a_opt == null and b_opt == null) return true;
+    if (a_opt == null or b_opt == null) return false;
+    return a_opt.?.index == b_opt.?.index and std.mem.eql(u8, a_opt.?.name, b_opt.?.name);
+}
+
+fn slicesEql(x: []const []const u8, y: []const []const u8) bool {
+    if (x.len != y.len) return false;
+    for (x, y) |sx, sy| if (!std.mem.eql(u8, sx, sy)) return false;
+    return true;
+}
+
+fn pathStepsEql(x: []const PathStep, y: []const PathStep) bool {
+    if (x.len != y.len) return false;
+    for (x, y) |px, py| {
+        if (px.attribute != py.attribute or px.member != py.member or !std.mem.eql(u8, px.type_name, py.type_name)) return false;
+    }
+    return true;
+}
+
+const GroupKey = struct {
+    entity_type: []const u8,
+    section: types.Section,
+    kind: types.Kind,
+    attribute: ?result_mod.AttributeInfo,
+    field: ?result_mod.FieldInfo,
+    role: []const u8,
+    routes: []const []const u8,
+    path_steps: []const PathStep,
+    scope_key: []const u8,
+    before: ?result_mod.Value,
+    after: ?result_mod.Value,
+    delta: ?ListDelta,
+    key_before_digest: ?[32]u8,
+    key_after_digest: ?[32]u8,
+    reason: ?types.Reason,
+    detail: []const u8,
+
+    fn hash(self: GroupKey) u64 {
+        var h = std.hash.Wyhash.init(0x343_0001);
+        hashString(&h, self.entity_type);
+        h.update(&.{ @backingInt(self.section), @backingInt(self.kind) });
+        if (self.attribute) |at| {
+            h.update(&.{1});
+            h.update(std.mem.asBytes(&at.index));
+            hashString(&h, at.name);
+        } else h.update(&.{0});
+        if (self.field) |f| {
+            h.update(&.{ 1, @intFromBool(f.editable) });
+            hashString(&h, f.key);
+            hashString(&h, f.kind);
+            hashString(&h, f.set);
+            hashString(&h, f.source_from);
+            hashString(&h, f.source_to);
+            for (f.path) |p| hashString(&h, p);
+        } else h.update(&.{0});
+        hashString(&h, self.role);
+        for (self.routes) |r| hashString(&h, r);
+        for (self.path_steps) |step| {
+            h.update(std.mem.asBytes(&step.attribute));
+            h.update(std.mem.asBytes(&step.member));
+            hashString(&h, step.type_name);
+        }
+        hashString(&h, self.scope_key);
+        hashValue(&h, self.before);
+        hashValue(&h, self.after);
+        hashDelta(&h, self.delta);
+        hashOptDigest(&h, self.key_before_digest);
+        hashOptDigest(&h, self.key_after_digest);
+        if (self.reason) |r| h.update(&.{ 1, @backingInt(r) }) else h.update(&.{0});
+        hashString(&h, self.detail);
+        return h.final();
+    }
+
+    fn eql(x: GroupKey, y: GroupKey) bool {
+        return x.section == y.section and
+            x.kind == y.kind and
+            x.reason == y.reason and
+            std.mem.eql(u8, x.entity_type, y.entity_type) and
+            attrEql(x.attribute, y.attribute) and
+            fieldEql(x.field, y.field) and
+            std.mem.eql(u8, x.role, y.role) and
+            slicesEql(x.routes, y.routes) and
+            pathStepsEql(x.path_steps, y.path_steps) and
+            std.mem.eql(u8, x.scope_key, y.scope_key) and
+            valueEql(x.before, y.before) and
+            valueEql(x.after, y.after) and
+            deltaEql(x.delta, y.delta) and
+            optDigestEql(x.key_before_digest, y.key_before_digest) and
+            optDigestEql(x.key_after_digest, y.key_after_digest) and
+            std.mem.eql(u8, x.detail, y.detail);
+    }
+};
+
+const KeyContext = struct {
+    pub fn hash(_: @This(), k: GroupKey) u64 {
+        return k.hash();
+    }
+    pub fn eql(_: @This(), x: GroupKey, y: GroupKey) bool {
+        return GroupKey.eql(x, y);
+    }
+};
+
+const GroupBuilder = struct {
+    group: Group,
+    products: std.ArrayList(u64) = .empty,
+};
+
+fn stripPathIds(arena: std.mem.Allocator, steps: []const descent.Step) ![]const PathStep {
+    if (steps.len == 0) return &.{};
+    const out = try arena.alloc(PathStep, steps.len);
+    for (steps, out) |s, *o| {
+        o.* = .{ .attribute = s.attribute, .member = s.member, .type_name = s.type_name };
+    }
+    return out;
+}
+
+/// Group every finalized entry of `res` by identical change.
+/// Entries are walked in finalized `res.order`, so product ID lists and group
+/// tie-breaking are deterministic and match between fast and full paths.
+pub fn buildGroups(
+    res: *result_mod.Result,
+    overrides: *const std.AutoHashMapUnmanaged(u32, Override),
+    control: Control,
+) !void {
+    const a = res.arena();
+    const b = res.backing();
+
+    var builders: std.ArrayList(GroupBuilder) = .empty;
+    defer {
+        for (builders.items) |*gb| gb.products.deinit(b);
+        builders.deinit(b);
+    }
+    var index_map: std.HashMapUnmanaged(GroupKey, u32, KeyContext, std.hash_map.default_max_load_percentage) = .empty;
+    defer index_map.deinit(b);
+
+    for (res.order, 0..) |tag, pos| {
+        try control.rows(.finalization, pos);
+        const e = res.entryAt(pos);
+        const side = e.from orelse e.to;
+        const entity_type: []const u8 = if (side) |loc| loc.type_name else "";
+        const scope_key: []const u8 = if (entity_type.len == 0 and e.section != .unresolved) e.key else if (e.kind == .unit_mismatch and entity_type.len == 0) e.key else "";
+
+        var before = e.before;
+        var after = e.after;
+        var delta: ?ListDelta = null;
+        var key_before_digest: ?[32]u8 = null;
+        var key_after_digest: ?[32]u8 = null;
+        var path_steps: []const PathStep = &.{};
+
+        const ov_opt: ?Override = if (tag & result_mod.identity_tag == 0) overrides.get(tag) else null;
+        if (ov_opt) |ov| switch (ov) {
+            .shape => |sh| {
+                before = try shapeValue(a, sh.before);
+                after = try shapeValue(a, sh.after);
+                key_before_digest = sh.before;
+                key_after_digest = sh.after;
+            },
+            .list_delta => |ld| {
+                delta = ld;
+                before = try deltaSideValue(a, ld.removed, res.preview_bytes, control);
+                after = try deltaSideValue(a, ld.added, res.preview_bytes, control);
+            },
+            .truncated => |tr| {
+                key_before_digest = tr.before;
+                key_after_digest = tr.after;
+            },
+        } else if (e.section == .entity and e.path.len != 0) {
+            path_steps = try stripPathIds(a, e.path);
+        }
+
+        const key: GroupKey = .{
+            .entity_type = entity_type,
+            .section = e.section,
+            .kind = e.kind,
+            .attribute = e.attribute,
+            .field = e.field,
+            .role = e.role,
+            .routes = e.routes,
+            .path_steps = path_steps,
+            .scope_key = scope_key,
+            .before = before,
+            .after = after,
+            .delta = delta,
+            .key_before_digest = key_before_digest,
+            .key_after_digest = key_after_digest,
+            .reason = e.reason,
+            .detail = e.detail,
+        };
+
+        const increment: u64 = if (e.section == .provenance and e.count != 0) e.count else 1;
+        const gop = try index_map.getOrPut(b, key);
+        if (!gop.found_existing) {
+            const idx: u32 = @intCast(builders.items.len);
+            gop.value_ptr.* = idx;
+            try builders.append(b, .{
+                .group = .{
+                    .count = 0,
+                    .entity_type = entity_type,
+                    .section = e.section,
+                    .kind = e.kind,
+                    .attribute = e.attribute,
+                    .field = e.field,
+                    .role = e.role,
+                    .routes = e.routes,
+                    .path_steps = path_steps,
+                    .scope_key = scope_key,
+                    .before = before,
+                    .after = after,
+                    .delta = delta,
+                    .key_before_digest = key_before_digest,
+                    .key_after_digest = key_after_digest,
+                    .reason = e.reason,
+                    .detail = e.detail,
+                    .first_entry = @intCast(pos),
+                },
+            });
+        }
+        const gb = &builders.items[gop.value_ptr.*];
+        gb.group.count += increment;
+        if (side) |loc| {
+            try gb.products.append(b, loc.id);
+        } else if (e.kind == .duplicate_guid) {
+            for (e.locators, 0..) |loc, j| {
+                try control.rows(.finalization, j);
+                try gb.products.append(b, loc.id);
+            }
+        }
+    }
+
+    const out = try a.alloc(Group, builders.items.len);
+    for (builders.items, out, 0..) |*gb, *dest, i| {
+        try control.rows(.finalization, i);
+        dest.* = gb.group;
+        dest.products = try a.dupe(u64, gb.products.items);
+    }
+    try control.sort(b, .finalization, Group, out, {}, groupLess);
+    res.groups = out;
+}
+
+fn valueStep(v: ?result_mod.Value) []const u8 {
+    return if (v) |x| x.step else "";
+}
+
+fn groupLess(_: void, x: Group, y: Group) bool {
+    if (x.count != y.count) return x.count > y.count;
+    if (x.section != y.section) return @backingInt(x.section) < @backingInt(y.section);
+    const type_ord = std.mem.order(u8, x.entity_type, y.entity_type);
+    if (type_ord != .eq) return type_ord == .lt;
+    if (x.kind != y.kind) return @backingInt(x.kind) < @backingInt(y.kind);
+    const x_attr_idx: i32 = if (x.attribute) |at| at.index else -1;
+    const y_attr_idx: i32 = if (y.attribute) |at| at.index else -1;
+    if (x_attr_idx != y_attr_idx) return x_attr_idx < y_attr_idx;
+    const x_attr_name = if (x.attribute) |at| at.name else "";
+    const y_attr_name = if (y.attribute) |at| at.name else "";
+    const attr_ord = std.mem.order(u8, x_attr_name, y_attr_name);
+    if (attr_ord != .eq) return attr_ord == .lt;
+    const x_field_key = if (x.field) |f| f.key else x.role;
+    const y_field_key = if (y.field) |f| f.key else y.role;
+    const field_ord = std.mem.order(u8, x_field_key, y_field_key);
+    if (field_ord != .eq) return field_ord == .lt;
+    const scope_ord = std.mem.order(u8, x.scope_key, y.scope_key);
+    if (scope_ord != .eq) return scope_ord == .lt;
+    const before_ord = std.mem.order(u8, valueStep(x.before), valueStep(y.before));
+    if (before_ord != .eq) return before_ord == .lt;
+    const after_ord = std.mem.order(u8, valueStep(x.after), valueStep(y.after));
+    if (after_ord != .eq) return after_ord == .lt;
+    return x.first_entry < y.first_entry;
+}
+
+// ---------------------------------------------------------------------------
+// JSON wire output
+
+pub fn writeGroup(w: *std.Io.Writer, index: u32, g: *const Group, control: Control) !void {
+    try w.print("{{\"index\":{d},\"count\":{d},\"type\":", .{ index, g.count });
+    if (g.entity_type.len == 0) try w.writeAll("null") else try result_mod.str(w, g.entity_type);
+    try w.print(",\"category\":\"{s}\",\"kind\":\"{s}\"", .{ @tagName(g.section), @tagName(g.kind) });
+    if (g.attribute) |at| {
+        try w.print(",\"attribute\":{{\"index\":{d},\"name\":", .{at.index});
+        try result_mod.str(w, at.name);
+        try w.writeByte('}');
+    }
+    if (g.field) |f| {
+        try w.writeAll(",\"field\":{\"key\":");
+        try result_mod.str(w, f.key);
+        try w.writeAll(",\"kind\":");
+        try result_mod.str(w, f.kind);
+        try w.writeAll(",\"set\":");
+        try result_mod.str(w, f.set);
+        try w.writeAll(",\"path\":[");
+        for (f.path, 0..) |part, i| {
+            try control.rows(.paging, i);
+            if (i != 0) try w.writeByte(',');
+            try result_mod.str(w, part);
+        }
+        try w.print("],\"editable\":{},\"source\":{{\"from\":", .{f.editable});
+        if (f.source_from.len == 0) try w.writeAll("null") else try result_mod.str(w, f.source_from);
+        try w.writeAll(",\"to\":");
+        if (f.source_to.len == 0) try w.writeAll("null") else try result_mod.str(w, f.source_to);
+        try w.writeAll("}}");
+    }
+    if (g.role.len != 0) {
+        try w.writeAll(",\"role\":");
+        try result_mod.str(w, g.role);
+    }
+    if (g.routes.len != 0) {
+        try w.writeAll(",\"routes\":[");
+        for (g.routes, 0..) |route, i| {
+            try control.rows(.paging, i);
+            if (i != 0) try w.writeByte(',');
+            try result_mod.str(w, route);
+        }
+        try w.writeByte(']');
+    }
+    try w.writeAll(",\"before\":");
+    try result_mod.Result.writeValue(w, g.before);
+    try w.writeAll(",\"after\":");
+    try result_mod.Result.writeValue(w, g.after);
+    if (g.delta) |d| {
+        try w.writeAll(",\"delta\":{\"removed\":[");
+        for (d.removed, 0..) |it, i| {
+            try control.rows(.paging, i);
+            if (i != 0) try w.writeByte(',');
+            try w.writeAll("{\"item\":");
+            try result_mod.str(w, it.item);
+            try w.print(",\"count\":{d}}}", .{it.count});
+        }
+        try w.writeAll("],\"added\":[");
+        for (d.added, 0..) |it, i| {
+            try control.rows(.paging, i);
+            if (i != 0) try w.writeByte(',');
+            try w.writeAll("{\"item\":");
+            try result_mod.str(w, it.item);
+            try w.print(",\"count\":{d}}}", .{it.count});
+        }
+        try w.writeAll("]}");
+    }
+    if (g.reason) |r| try w.print(",\"reason\":\"{s}\"", .{@tagName(r)});
+    if (g.detail.len != 0) {
+        try w.writeAll(",\"detail\":");
+        try result_mod.str(w, g.detail);
+    }
+    try w.writeAll(",\"products\":[");
+    for (g.products, 0..) |id, i| {
+        try control.rows(.paging, i);
+        if (i != 0) try w.writeByte(',');
+        try w.print("\"{d}\"", .{id});
+    }
+    try w.writeAll("]}");
+}
+
+// ---------------------------------------------------------------------------
+// Unit & integration tests
+
+test "compare groups: 20-home kitchen remodel collapses 40 entries into 4 groups" {
+    const t = std.testing;
+    const ct = @import("../compare_test.zig");
+    const a = t.allocator;
+
+    const buildHomes = struct {
+        fn make(allocator: std.mem.Allocator, after: bool, shift: u64) ![]u8 {
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            errdefer out.deinit();
+            const w = &out.writer;
+            try w.writeAll(
+                "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n" ++
+                    "FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');\n" ++
+                    "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n",
+            );
+            var g: [22]u8 = undefined;
+            try w.print("#{d}=IFCPROJECT('{s}',$,'P',$,$,$,$,(#{d}),#{d});\n", .{ 1 + shift, ct.Fixture.guid(&g, 1), 2 + shift, 3 + shift });
+            try w.print("#{d}=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#{d},$);\n", .{ 2 + shift, 4 + shift });
+            try w.print("#{d}=IFCUNITASSIGNMENT((#{d}));\n", .{ 3 + shift, 5 + shift });
+            try w.print("#{d}=IFCAXIS2PLACEMENT3D(#{d},$,$);\n", .{ 4 + shift, 6 + shift });
+            try w.print("#{d}=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n", .{5 + shift});
+            try w.print("#{d}=IFCCARTESIANPOINT((0.,0.,0.));\n", .{6 + shift});
+            try w.print("#{d}=IFCDIRECTION((0.,0.,1.));\n", .{7 + shift});
+            try w.print("#{d}=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.6);\n", .{8 + shift});
+            // Low shape (#10..#12) and high shape (#13..#15)
+            try w.print("#{d}=IFCEXTRUDEDAREASOLID(#{d},$,#{d},0.84);\n", .{ 10 + shift, 8 + shift, 7 + shift });
+            try w.print("#{d}=IFCSHAPEREPRESENTATION(#{d},'Body','SweptSolid',(#{d}));\n", .{ 11 + shift, 2 + shift, 10 + shift });
+            try w.print("#{d}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{d}));\n", .{ 12 + shift, 11 + shift });
+            try w.print("#{d}=IFCEXTRUDEDAREASOLID(#{d},$,#{d},0.9);\n", .{ 13 + shift, 8 + shift, 7 + shift });
+            try w.print("#{d}=IFCSHAPEREPRESENTATION(#{d},'Body','SweptSolid',(#{d}));\n", .{ 14 + shift, 2 + shift, 13 + shift });
+            try w.print("#{d}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{d}));\n", .{ 15 + shift, 14 + shift });
+
+            var n: u32 = 0;
+            while (n < 20) : (n += 1) {
+                const changed = after and (n % 2 == 0);
+                const base: u64 = 100 + 10 * @as(u64, n) + shift;
+                const room = base;
+                const counter = base + 1;
+                const wall = base + 2;
+                const rel = base + 3;
+                try w.print("#{d}=IFCSPACE('{s}',$,'Kitchen',$,$,$,$,$,$,$,$);\n", .{ room, ct.Fixture.guid(&g, 1000 + n * 10) });
+                const counter_name = if (changed) "Counter of oak" else "Counter";
+                const counter_shape = if (changed) 15 + shift else 12 + shift;
+                try w.print("#{d}=IFCFURNITURE('{s}',$,'{s}',$,$,$,#{d},$,$);\n", .{ counter, ct.Fixture.guid(&g, 1000 + n * 10 + 1), counter_name, counter_shape });
+                if (!changed) {
+                    try w.print("#{d}=IFCWALL('{s}',$,'Wall',$,$,$,#{d},$,$);\n", .{ wall, ct.Fixture.guid(&g, 1000 + n * 10 + 2), 12 + shift });
+                    try w.print("#{d}=IFCRELCONTAINEDINSPATIALSTRUCTURE('{s}',$,$,$,(#{d},#{d}),#{d});\n", .{ rel, ct.Fixture.guid(&g, 1000 + n * 10 + 3), counter, wall, room });
+                } else {
+                    try w.print("#{d}=IFCRELCONTAINEDINSPATIALSTRUCTURE('{s}',$,$,$,(#{d}),#{d});\n", .{ rel, ct.Fixture.guid(&g, 1000 + n * 10 + 3), counter, room });
+                }
+            }
+            try w.writeAll("ENDSEC;\nEND-ISO-10303-21;\n");
+            return out.toOwnedSlice();
+        }
+    }.make;
+
+    const before = try buildHomes(a, false, 0);
+    defer a.free(before);
+    const after = try buildHomes(a, true, 5000);
+    defer a.free(after);
+
+    const grouped = try ct.compareSources(before, after, .{ .group = .same_change });
+    defer grouped.destroy();
+
+    try t.expectEqual(@as(usize, 40), grouped.entryCount());
+    try t.expectEqual(@as(usize, 4), grouped.groups.len);
+    for (grouped.groups) |g| {
+        try t.expectEqual(@as(u64, 10), g.count);
+        try t.expectEqual(@as(usize, 10), g.products.len);
+    }
+
+    // Verify the RelatedElements list delta group says 1 IFCWALL removed, 0 added
+    var saw_name = false;
+    var saw_rel = false;
+    var saw_wall = false;
+    var saw_rep = false;
+    for (grouped.groups) |g| {
+        if (g.section == .entity and g.kind == .attribute_changed and g.attribute != null and std.mem.eql(u8, g.attribute.?.name, "Name")) {
+            saw_name = true;
+            try t.expectEqualStrings("IFCFURNITURE", g.entity_type);
+            try t.expectEqualStrings("Counter", g.before.?.scalar);
+            try t.expectEqualStrings("Counter of oak", g.after.?.scalar);
+        } else if (g.section == .entity and g.kind == .attribute_changed and g.attribute != null and std.mem.eql(u8, g.attribute.?.name, "RelatedElements")) {
+            saw_rel = true;
+            try t.expectEqualStrings("IFCRELCONTAINEDINSPATIALSTRUCTURE", g.entity_type);
+            try t.expectEqualStrings("1 IFCWALL", g.before.?.scalar);
+            try t.expect(g.after == null);
+            try t.expectEqual(@as(usize, 1), g.delta.?.removed.len);
+            try t.expectEqualStrings("IFCWALL", g.delta.?.removed[0].item);
+            try t.expectEqual(@as(u32, 1), g.delta.?.removed[0].count);
+            try t.expectEqual(@as(usize, 0), g.delta.?.added.len);
+        } else if (g.section == .entity and g.kind == .removed) {
+            saw_wall = true;
+            try t.expectEqualStrings("IFCWALL", g.entity_type);
+        } else if (g.section == .representation and g.kind == .representation_changed) {
+            saw_rep = true;
+            try t.expectEqualStrings("IFCFURNITURE", g.entity_type);
+            try t.expect(std.mem.startsWith(u8, g.before.?.scalar, "sha256:"));
+            try t.expect(std.mem.startsWith(u8, g.after.?.scalar, "sha256:"));
+            try t.expect(!std.mem.eql(u8, g.before.?.scalar, g.after.?.scalar));
+        }
+    }
+    try t.expect(saw_name and saw_rel and saw_wall and saw_rep);
+
+    // Paging groups works with cursor and filters
+    var page1: std.Io.Writer.Allocating = .init(a);
+    defer page1.deinit();
+    const cur1 = try grouped.pageWithCursor(&page1.writer, .groups, .{}, 2, null);
+    try t.expect(cur1 != null);
+    try t.expect(std.mem.indexOf(u8, page1.written(), "\"page\":\"groups\"") != null);
+    try t.expect(std.mem.indexOf(u8, page1.written(), "\"total\":4") != null);
+
+    var filtered: std.Io.Writer.Allocating = .init(a);
+    defer filtered.deinit();
+    const cur_f = try grouped.pageWithCursor(&filtered.writer, .groups, .{ .section = .representation }, 10, null);
+    try t.expect(cur_f == null);
+    try t.expect(std.mem.indexOf(u8, filtered.written(), "\"total\":1") != null);
+}
+
+test "compare groups: unshared identical shapes collapse, distinct shapes stay separate" {
+    const t = std.testing;
+    const ct = @import("../compare_test.zig");
+    const a = t.allocator;
+
+    const build = struct {
+        fn make(allocator: std.mem.Allocator, h0: f64, h1: f64, h2: f64) ![]u8 {
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            errdefer out.deinit();
+            const w = &out.writer;
+            try w.writeAll(
+                "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n" ++
+                    "FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');\n" ++
+                    "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n" ++
+                    "#1=IFCPROJECT('0Cmp000000000000000001',$,'P',$,$,$,$,(#2),#3);\n" ++
+                    "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n" ++
+                    "#3=IFCUNITASSIGNMENT((#5));\n" ++
+                    "#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n" ++
+                    "#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n" ++
+                    "#6=IFCCARTESIANPOINT((0.,0.,0.));\n" ++
+                    "#7=IFCDIRECTION((0.,0.,1.));\n",
+            );
+            var g: [22]u8 = undefined;
+            const heights = [_]f64{ h0, h1, h2 };
+            for (heights, 0..) |h, i| {
+                const b: u64 = 100 + 20 * @as(u64, i);
+                try w.print("#{d}=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.6);\n", .{b + 1});
+                try w.print("#{d}=IFCEXTRUDEDAREASOLID(#{d},$,#7,{d});\n", .{ b + 2, b + 1, h });
+                try w.print("#{d}=IFCSHAPEREPRESENTATION(#2,'Body','SweptSolid',(#{d}));\n", .{ b + 3, b + 2 });
+                try w.print("#{d}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{d}));\n", .{ b + 4, b + 3 });
+                try w.print("#{d}=IFCFURNITURE('{s}',$,'C',$,$,$,#{d},$,$);\n", .{ b, ct.Fixture.guid(&g, @intCast(10 + i)), b + 4 });
+            }
+            try w.writeAll("ENDSEC;\nEND-ISO-10303-21;\n");
+            return out.toOwnedSlice();
+        }
+    }.make;
+
+    const before = try build(a, 0.84, 0.84, 0.84);
+    defer a.free(before);
+    // Products 0 and 1 both change 0.84 -> 0.90 (with separate unshared shape records);
+    // Product 2 changes 0.84 -> 1.20 (different shape).
+    const after = try build(a, 0.90, 0.90, 1.20);
+    defer a.free(after);
+
+    const res = try ct.compareSources(before, after, .{ .group = .same_change });
+    defer res.destroy();
+
+    try t.expectEqual(@as(usize, 2), res.groups.len);
+    // Sorted by count descending: the pair of 2 comes first, the single of 1 second.
+    try t.expectEqual(@as(u64, 2), res.groups[0].count);
+    try t.expectEqual(@as(usize, 2), res.groups[0].products.len);
+    try t.expectEqual(@as(u64, 1), res.groups[1].count);
+    try t.expectEqual(@as(usize, 1), res.groups[1].products.len);
+}

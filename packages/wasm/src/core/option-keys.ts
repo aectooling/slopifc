@@ -64,7 +64,7 @@ export const elementDataKeys: Keys<IfcElementDataOptions> = { includeContext: tr
 export const elementIdentityKeys: Keys<{ includeDescription?: boolean }> = { includeDescription: true }
 const compareKeys: Keys<IfcSessionCompareRequest & IfcFileCompareRequest> = {
   from: true, to: true, worker: true, workerUrl: true,
-  version: true, mode: true, categories: true, geometryToleranceMetres: true, limits: true, fastPath: true, head: true,
+  version: true, mode: true, categories: true, geometryToleranceMetres: true, limits: true, fastPath: true, head: true, group: true,
   maxScratchBytes: true, signal: true, admission: true, residentKey: true, cancelAtWork: true,
 }
 const compareLimitKeys: Keys<IfcCompareLimits> = { work: true, memoEntries: true, issues: true, toleranceVisits: true, tolerancePayloadBytes: true, depth: true, pageRows: true, previewBytes: true, roots: true, walkRows: true, walkPasses: true }
