@@ -256,6 +256,46 @@ it('checks projected RefDirection in both revisions against the rendered basis',
   }
 })
 
+it('accounts for the distance from the placement to a rebased solid or mapped item', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const mapped of [false, true]) {
+    // The two reference directions project onto +Z. A small residual
+    // along the placement axis moves this 1 mm plate by more than its
+    // thickness if the transposed basis is used as an exact inverse.
+    const model = await runtime.open(document(`
+#8=IFCCARTESIANPOINT((0.,0.,16000000.));
+#9=IFCAXIS2PLACEMENT3D(#8,$,$);
+#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.001,2.);
+#11=IFCEXTRUDEDAREASOLID(#10,${mapped ? '#3' : '#9'},#2,3.);
+#15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#11));
+${mapped ? `#36=IFCREPRESENTATIONMAP(#3,#15);
+#37=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#8,1.,$);
+#38=IFCMAPPEDITEM(#36,#37);
+#39=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#38));` : ''}
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(${mapped ? '#39' : '#15'}));
+#17=IFCDIRECTION((1.,1.,0.));
+#18=IFCDIRECTION((1.,1.,0.0000032));
+#19=IFCAXIS2PLACEMENT3D(#1,#17,#18);
+#20=IFCLOCALPLACEMENT($,#19);
+#100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Plate',$,$,#20,#16,$,$);`))
+    try {
+      const { renderData: data, stats } = model.prepareEditedGeometry()
+      expect(data.instances.count).toBe(1)
+      const scene = model.openGeometryRefreshScene({
+        modelOrigin: data.modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+      })
+      model.edit.commit([xyz(18n, 0, 0, 1)])
+      const result = model.refreshGeometry(scene)
+      if (result.kind !== 'patch') throw new Error(result.kind)
+      const oracle = model.prepareEditedGeometry({ modelOrigin: data.modelOrigin }).renderData
+      expect(oracle.instances.count).toBe(1)
+      expect(result.renderData!.instances.matrices).toEqual(oracle.instances.matrices)
+      model.publishGeometryRefresh(scene, result)
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})
+
 it('declines the entire move when one solid loses thickness after translation or rotation', async () => {
   const runtime = await createSlopIfc({ wasmBinary })
   for (const rotate of [false, true]) {

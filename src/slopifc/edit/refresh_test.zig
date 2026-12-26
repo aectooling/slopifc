@@ -302,6 +302,48 @@ test "refresh: mapped placements move only their rows in the displayed millimetr
     try t.expect(s.scene.layout != null);
 }
 
+test "refresh: a same-revision full stream invalidates pending moves" {
+    const s = try Session.open(document("IFC4", &sg.base_rows));
+    defer s.deinit();
+    try s.registerInstances();
+    const metadata = try s.refreshNow();
+    defer metadata.destroy();
+    const full = try refresh.beginFull(a, s.scene, s.scene.snapshot, s.context(), .{ .window_bytes = 1 });
+    defer full.destroy();
+    while (true) switch (try full.stream.?.next()) {
+        .batch => |batch| batch.destroy(),
+        .pending => continue,
+        .done => break,
+    };
+
+    const model = s.model();
+    try model.overlay.begin();
+    try model.replace(94, "#94=IFCCARTESIANPOINT((5000.,3500.,250.));");
+    try commit(s);
+    const pending = try s.refreshNow();
+    defer pending.destroy();
+    try t.expect(pending.plan.moves != null);
+
+    try s.scene.publish(full);
+    try t.expect(s.scene.stamp().eql(pending.from));
+    try t.expect(s.scene.layout == null);
+    const generation = s.scene.generation;
+    try t.expectError(error.StaleResult, s.scene.publish(pending));
+    try t.expectEqual(generation, s.scene.generation);
+    try t.expect(s.scene.stamp().eql(pending.from));
+    try t.expect(pending.target != null);
+    // A pending no-op patch uses no rows and remains publishable.
+    try s.scene.publish(metadata);
+
+    // Register the original full table again at the still-displayed revision.
+    try s.registerInstances();
+    const fresh = try s.refreshNow();
+    defer fresh.destroy();
+    try t.expect(fresh.plan.moves != null);
+    try s.scene.publish(fresh);
+    try t.expect(s.scene.stamp().eql(pending.to));
+}
+
 test "refresh: moving a cut host or a shared shape point retains ordinary routing" {
     const s = try Session.open(document("IFC4", &sg.base_rows));
     defer s.deinit();

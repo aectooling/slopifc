@@ -69,6 +69,8 @@ Successive edits do not accumulate the rounding of earlier results.
 
 Metadata-only patches preserve the row mapping. Once a product replacement,
 removal or full stream publishes, the host chooses how to pack its tables.
+Pending moves fail to publish with `stale_revision` even when a full
+stream leaves the displayed revision unchanged.
 The scene then uses ordinary refresh until a fresh full preparation is
 registered. Selected preparations, mismatched options or origins, and
 scenes without a matching full table also use ordinary refresh.
@@ -91,6 +93,9 @@ volume. No vertex or index buffers are retained for moves.
 
 On each move, the core bounds float32 rounding using the original and
 target matrices, including rotation, mapped scales and the mesh extent.
+It also checks the composed placement axes and the distance from the
+placement to the mesh. A small axis error can cause a large displacement
+at that distance even when the rebased matrix is close to the origin.
 If any row could lose support or exceed the render precision budget, the
 whole update follows ordinary refresh. This also applies when the summary
 is inconclusive, for example on a degenerate mesh or when the bounded

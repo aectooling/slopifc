@@ -1281,11 +1281,15 @@ pub const Scene = struct {
 
     /// Install a patch: the scene now shows its target revision. Refused,
     /// with the scene unchanged, unless this scene refreshed the patch
-    /// (`SceneMismatch`), it still shows the patch's source revision
-    /// (`StaleResult`) and the patch carries geometry or metadata only.
+    /// (`SceneMismatch`), it still shows the patch's source revision and
+    /// retains any row layout the patch depends on (`StaleResult`).
     pub fn publish(self: *Scene, patch: *Patch) !void {
         if (patch.scene != self.serial) return error.SceneMismatch;
         if (!self.snapshot.stamp.eql(patch.from)) return error.StaleResult;
+        // A full stream can repack rows without changing the revision.
+        // Only Scene.open installs a layout, so once dropped it stays
+        // invalid for every pending move with this scene serial.
+        if (patch.plan.moves != null and self.layout == null) return error.StaleResult;
         if (patch.stream) |windows| return self.publishFull(patch, windows);
         if (patch.plan.reason != .none) return error.FullRefreshRequired;
         const next = patch.target orelse return error.StaleResult;

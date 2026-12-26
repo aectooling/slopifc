@@ -142,10 +142,25 @@ fn resolve(p: *const pin.Borrow, product: pin.Row, budget: anytype) !?Transform 
     return null;
 }
 
+/// Maximum absolute row sum of BᵀB - I bounds its spectral norm. Measure
+/// the composed basis, since errors from several placements can combine.
+fn basisDefect(axes: [3]Vec) f64 {
+    @setFloatMode(.strict);
+    var defect: f64 = 0;
+    for (axes, 0..) |axis, i| {
+        const row = @abs(vec.dot(axis, axis) - 1) +
+            @abs(vec.dot(axis, axes[(i + 1) % 3])) +
+            @abs(vec.dot(axis, axes[(i + 2) % 3]));
+        if (!std.math.isFinite(row)) return std.math.inf(f64);
+        defect = @max(defect, row);
+    }
+    return defect;
+}
+
 /// Bound the point error of a binary32 affine evaluation in any order.
 /// Linear coefficient rounding and shader arithmetic can change shape.
 /// A common translation's serialization error only affects displacement.
-fn precisionSafe(original: [16]f32, moved_matrix: [16]f32, precision: [4]f32) bool {
+fn precisionSafe(original: [16]f32, moved_matrix: [16]f32, precision: [4]f32, relative_error: f64, translation_error: f64) bool {
     @setFloatMode(.strict);
     for (precision) |v| if (!std.math.isFinite(v) or v < 0) return false;
     if (precision[3] == 0) return false;
@@ -177,7 +192,8 @@ fn precisionSafe(original: [16]f32, moved_matrix: [16]f32, precision: [4]f32) bo
     // rounding rotates rigidly) and at most four binary32 operations along
     // any path in the affine dot product. Include margin for higher orders.
     const u: f64 = 0x1p-24 * 1.00001;
-    const coefficients = u * (vec.length(old) + vec.length(new));
+    const basis_error = relative_error * vec.length(old);
+    const coefficients = basis_error + u * (vec.length(old) + vec.length(new));
     var evaluation: Vec = undefined;
     for (0..3) |i| {
         old[i] += @abs(@as(f64, original[12 + i]));
@@ -193,7 +209,7 @@ fn precisionSafe(original: [16]f32, moved_matrix: [16]f32, precision: [4]f32) bo
         evaluation[i] = (if (unit and terms == 1) u else 4 * u) * new[i];
     }
     const error_radius = vec.length(evaluation);
-    const displacement = error_radius + u * (vec.length(old) + vec.length(new));
+    const displacement = translation_error + basis_error + error_radius + u * (vec.length(old) + vec.length(new));
     return displacement <= 0.0001 and error_radius + coefficients < precision[3] * lower / @sqrt(upper);
 }
 
@@ -260,16 +276,33 @@ pub const Layout = struct {
 
     /// Apply target * inverse(original) on the left, preserving every
     /// instance's local mapping, scale, reflection and mesh anchor.
-    fn moved(self: *const Layout, before: Transform, after: Transform, matrix: [16]f32) ?[16]f32 {
+    fn moved(self: *const Layout, before: Transform, after: Transform, matrix: [16]f32, precision: [4]f32) ?[16]f32 {
+        @setFloatMode(.strict);
         const from = self.origin(before);
         const to = self.origin(after);
         var out = matrix;
         const translate_only = std.meta.eql(before.axes, after.axes);
-        if (translate_only and std.meta.eql(before.origin, after.origin)) return matrix;
+        if (translate_only and std.meta.eql(before.origin, after.origin)) {
+            return if (precisionSafe(matrix, matrix, precision, 0, 0)) matrix else null;
+        }
+        // For original B and target A, A(Bᵀ - B⁻¹) = A(BᵀB - I)B⁻¹.
+        // With both defects below 1/2, ||A|| ||B⁻¹|| <= sqrt(3) < 2.
+        // Allow another defect for amplification of input rounding, and
+        // margin for the f64 Gram products, affine dots and frame arithmetic.
+        const defect = if (translate_only) 0 else @max(basisDefect(before.axes), basisDefect(after.axes));
+        if (!(defect < 0.5)) return null;
+        const roundoff = 64 * std.math.floatEps(f64);
+        const relative_error = 3 * defect + roundoff;
+        const frame_size = vec.length(self.frame.origin) + @abs(self.scale) *
+            (vec.length(before.origin) + vec.length(after.origin) + vec.length(self.frame.reference));
+        var translation_error = roundoff * frame_size;
         for (0..4) |column| {
             if (translate_only and column != 3) continue;
             var v: Vec = undefined;
             for (0..3) |i| v[i] = matrix[column * 4 + i] - (if (column == 3) from[i] else 0);
+            // The rebased matrix can be near zero while the mesh anchor
+            // is very far from the placement whose basis we invert.
+            if (column == 3) translation_error += relative_error * vec.length(v);
             const local = Vec{ vec.dot(before.axes[0], v), vec.dot(before.axes[1], v), vec.dot(before.axes[2], v) };
             for (0..3) |i| {
                 const rotated = if (translate_only) v[i] else after.axes[0][i] * local[0] + after.axes[1][i] * local[1] + after.axes[2][i] * local[2];
@@ -279,7 +312,7 @@ pub const Layout = struct {
                 out[column * 4 + i] = rounded;
             }
         }
-        return out;
+        return if (precisionSafe(matrix, out, precision, relative_error, translation_error)) out else null;
     }
 
     pub fn build(self: *const Layout, analysis: anytype) !?Moves {
@@ -319,8 +352,7 @@ pub const Layout = struct {
             while (index != end) : (index = self.next[index]) {
                 try analysis.visit();
                 rows[i] = index;
-                matrices[i] = self.moved(product.original.?, target, self.matrices[index]) orelse return null;
-                if (!precisionSafe(self.matrices[index], matrices[i], self.precision[index])) return null;
+                matrices[i] = self.moved(product.original.?, target, self.matrices[index], self.precision[index]) orelse return null;
                 i += 1;
             }
         }
