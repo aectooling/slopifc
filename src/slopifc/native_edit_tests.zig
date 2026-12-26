@@ -511,6 +511,55 @@ fn setProperty(owner: *session.Owner, id: u64, set: []const u8, property: []cons
     return status;
 }
 
+test "remove_products checks one selection and owns the batch result after close" {
+    try expect(native.slopifc_native_edit_features() & helpers.feature_remove_products != 0);
+    const remove = helpers.slopifc_native_edit_remove_products;
+    const owner = try openRecords(
+        \\#1=IFCWALL('0000000000000000000001',$,'A',$,$,$,$,$,$);
+        \\#2=IFCWALL('0000000000000000000002',$,'B',$,$,$,$,$,$);
+        \\#3=IFCWALL('0000000000000000000003',$,'C',$,$,$,$,$,$);
+        \\#4=IFCGROUP('0000000000000000000004',$,'G',$,$);
+        \\#5=IFCRELASSIGNSTOGROUP('0000000000000000000005',$,$,$,(#1,#2,#3),$,#4);
+        \\
+    );
+    defer native.slopifc_native_edit_release(owner);
+    var result: ?*Result = null;
+    try eq(Status.empty_products, remove(owner, null, 0, 0, null, &result, null));
+    try eq(Status.invalid_argument, remove(owner, null, 1, 0, null, &result, null));
+    try eq(Status.invalid_argument, remove(owner, &.{1}, 1, 64, null, &result, null));
+    try eq(Status.duplicate_product, remove(owner, &.{ 1, 1 }, 2, 0, null, &result, null));
+    try eq(Status.wrong_entity_type, remove(owner, &.{ 1, 4 }, 2, 0, null, &result, null));
+    const targets = [_]u64{ 2, 1 };
+    try eq(Status.referrers_blocked, remove(owner, &targets, 2, helpers.product_placement, null, &result, null));
+    try expect(result == null);
+    try eq(Status.ok, remove(owner, &targets, 2, 0, &.{ .flags = helpers.flag_dry_run }, &result, null));
+    const preview = result.?;
+    defer preview.release();
+    try eq(0, preview.view.state.revision);
+    try eq(0, preview.view.state.undo_count);
+    try eq(Status.invalid_argument, remove(owner, null, 2, 0, null, &result, null));
+    try expect(result == null);
+    try eq(Status.ok, remove(owner, &targets, 2, 0, &.{ .flags = helpers.flag_expected, .expected_revision = 0 }, &result, null));
+    const applied = result.?;
+    defer applied.release();
+    try eq(1, applied.view.state.revision);
+    try eq(1, applied.view.state.undo_count);
+    try eq(Status.ok, native.slopifc_native_edit_undo(owner, null, &result, null));
+    try eq(5, result.?.view.state.entity_count);
+    result.?.release();
+    try eq(Status.ok, native.slopifc_native_edit_redo(owner, null, &result, null));
+    try eq(3, result.?.view.state.entity_count);
+    result.?.release();
+    native.slopifc_native_edit_close(owner);
+    for ([_]*Result{ preview, applied }, 0..) |handle, i| {
+        var view: helpers.HelperView = undefined;
+        try eq(Status.ok, helpers.slopifc_native_edit_result_helper_view(handle, &view, @sizeOf(helpers.HelperView)));
+        try eq(i, view.applied);
+        try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, view.removed_ids.?[0..view.removed_count]);
+        try std.testing.expectEqualSlices(u64, &.{5}, view.updated_ids.?[0..view.updated_count]);
+    }
+}
+
 test "edits refuse records with missing attributes instead of reading past them" {
     // The wall reads P from its type; #6 is a same-named set without HasProperties.
     const short_set = try openRecords(

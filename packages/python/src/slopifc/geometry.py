@@ -266,6 +266,22 @@ class Mesh:
 
 
 @dataclass(frozen=True)
+class BodyTable:
+    """Read-only instance columns. Area is in m² and volume in m³.
+
+    Volume is NaN wherever ``closed`` is false. The rows follow
+    ``Geometry.instances``, including multiple instances of a product.
+    """
+
+    closed: np.ndarray
+    area: np.ndarray
+    volume: np.ndarray
+
+    def __len__(self) -> int:
+        return len(self.closed)
+
+
+@dataclass(frozen=True)
 class Geometry:
     """An owned geometry snapshot. Arrays remain valid after the file closes.
 
@@ -288,6 +304,19 @@ class Geometry:
     model_bounds: np.ndarray
     report: GeometryReport | None = None
     products: ProductCounts = ProductCounts()
+
+    def bodies(self) -> BodyTable:
+        """Measure the drawn triangles, including any opening cuts applied.
+
+        Each shape is checked once on first use. Shading seams match by exact
+        local position. An open, non-manifold or degenerate mesh has an area
+        but no volume. The result is cached on this snapshot.
+        """
+        return self._bodies
+
+    @functools.cached_property
+    def _bodies(self) -> BodyTable:
+        return _measure_bodies(self)
 
     def mesh(self, index: int) -> Mesh:
         """Return a unique mesh with positions (N,3) and triangles (T,3)."""
@@ -382,6 +411,47 @@ class _Descriptor(ctypes.Structure):
     ]
 
 
+def _measure_bodies(snapshot: Geometry) -> BodyTable:
+    import numpy as np
+    from . import _lib, _last_error
+
+    # Borrow the same columns for copied arrays, retained buffers and batches.
+    # Keep contiguous temporaries and both arrays of chunk spans alive through
+    # the call. The native side needs no model or geometry handle.
+    buffers = []
+
+    def span(array, dtype):
+        values = np.require(array, dtype=dtype, requirements=["C", "A"])
+        buffers.append(values)
+        return _Span(values.ctypes.data, values.size)
+
+    def chunks(arrays, dtype):
+        parts = (_Span * len(arrays))(*(span(a, dtype) for a in arrays))
+        buffers.append(parts)
+        return _Span(ctypes.addressof(parts), len(parts))
+
+    g, inst = snapshot.geometries, snapshot.instances
+    n = len(inst)
+    d = _Descriptor(abi_version=2, descriptor_size=ctypes.sizeof(_Descriptor),
+                    vertex_stride=snapshot.vertex_stride, geometry_count=len(g), instance_count=n,
+                    vertex_chunks=chunks(snapshot.vertex_chunks, np.float32),
+                    index_chunks=chunks(snapshot.index_chunks, np.uint32),
+                    instance_geometry_indices=span(inst.geometry_indices, np.uint32),
+                    instance_matrices=span(inst.matrices.transpose(0, 2, 1), np.float32))
+    for name in ("vertex_offsets", "vertex_counts", "vertex_chunk_indices",
+                 "index_offsets", "index_counts", "index_chunk_indices"):
+        setattr(d, "geometry_" + name, span(getattr(g, name), np.uint32))
+    closed = np.empty(n, dtype=np.bool_)
+    area = np.empty(n, dtype=np.float64)
+    volume = np.empty(n, dtype=np.float64)
+    _configure(_lib)
+    status = _lib.slopifc_native_geometry_bodies(
+        ctypes.byref(d), n, closed.ctypes.data, area.ctypes.data, volume.ctypes.data)
+    if status:
+        _raise_status(status, _last_error(), snapshot.report)
+    return BodyTable(_readonly(closed), _readonly(area), _readonly(volume))
+
+
 class _Options(ctypes.Structure):
     _fields_ = [
         *[(name, ctypes.c_uint32) for name in (
@@ -436,6 +506,8 @@ def _configure(lib) -> None:
                                      ctypes.POINTER(pointer), ctypes.POINTER(pointer)], ctypes.c_uint32),
         ("native_geometry_report_json", [pointer, ctypes.POINTER(pointer),
                                          ctypes.POINTER(ctypes.c_uint64)], ctypes.c_uint32),
+        ("native_geometry_bodies", [ctypes.POINTER(_Descriptor), ctypes.c_uint64, pointer,
+                                    pointer, pointer], ctypes.c_uint32),
         ("geometry_opening_fallbacks", [pointer], ctypes.c_uint64),
         ("geometry_descriptor", [pointer], ctypes.POINTER(_Descriptor)),
         ("geometry_close", [pointer], None),
@@ -471,6 +543,27 @@ def _selected_ids(model: File, options: GeometryOptions) -> set[int] | None:
     return selected
 
 
+def _prepare_native(model, file, options, workers, snapshot_owner, *, instancing=False, cancellation=None):
+    """Prepare into the caller's owner under the model lock, without materializing arrays."""
+    from . import _lib, _last_error, _NativeOwner, _OWNED_GEOMETRY_REPORT
+
+    _configure(_lib)
+    native = _native_options(model, options, workers, instancing)
+    diagnostics = _NativeOwner(_OWNED_GEOMETRY_REPORT)
+    try:
+        status = _lib.slopifc_native_geometry_prepare(
+            file, ctypes.byref(native), cancellation, ctypes.byref(snapshot_owner.pointer),
+            ctypes.byref(diagnostics.pointer))
+        message = _last_error() if status else ""
+        report = _report_dict(_lib, diagnostics.pointer) if diagnostics.pointer else None
+        if status:
+            _raise_status(status, message, report)
+        return report
+    finally:
+        if diagnostics.pointer:
+            diagnostics.close()
+
+
 def prepare_geometry(model: File, options: GeometryOptions | None = None, *, copy: bool = True,
                      workers: int | None = None, implicit_instancing: bool = False) -> Geometry:
     """Tessellate a model into owned arrays. Requires ``slopifc[numpy]``.
@@ -482,7 +575,7 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
         import numpy as np
     except ImportError as exc:
         raise ImportError('Python geometry requires NumPy: pip install "slopifc[numpy]"') from exc
-    from . import _lib, _last_error, _NativeOwner, _OWNED_GEOMETRY_SNAPSHOT, _OWNED_GEOMETRY_REPORT
+    from . import _lib, _NativeOwner, _OWNED_GEOMETRY_SNAPSHOT
 
     if options is None:
         options = GeometryOptions()
@@ -494,24 +587,13 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
     if not isinstance(implicit_instancing, bool):
         raise TypeError("implicit_instancing must be bool")
     snapshot_owner = _NativeOwner(_OWNED_GEOMETRY_SNAPSHOT)
-    report_owner = _NativeOwner(_OWNED_GEOMETRY_REPORT)
     handle = snapshot_owner.pointer
-    report_handle = report_owner.pointer
-    report = None
     try:
         # Guard the native call too: a pending signal can raise as ctypes returns.
         # ctypes releases the GIL: serialize preparation and close on this file.
         with model._lock:
             file = model._open()  # keeps the native file if another thread closes it
-            _configure(_lib)
-            native = _native_options(model, options, workers, implicit_instancing)
-            status = _lib.slopifc_native_geometry_prepare(
-                file, ctypes.byref(native), None, ctypes.byref(handle), ctypes.byref(report_handle))
-            message = _last_error() if status else ""
-            if report_handle:
-                report = _report_dict(_lib, report_handle)
-            if status:
-                _raise_status(status, message, report)
+            report = _prepare_native(model, file, options, workers, snapshot_owner, instancing=implicit_instancing)
         retained = None
         if not copy:
             retained = _RetainedOwner(snapshot_owner, model._lock)
@@ -520,12 +602,8 @@ def prepare_geometry(model: File, options: GeometryOptions | None = None, *, cop
                                 opening_fallbacks=_lib.slopifc_geometry_opening_fallbacks(handle))
         return _instance_shared_ranges(result) if implicit_instancing else result
     finally:
-        try:
-            if snapshot_owner is not None and handle:
-                snapshot_owner.close()
-        finally:
-            if report_handle:
-                report_owner.close()
+        if snapshot_owner is not None and handle:
+            snapshot_owner.close()
 
 
 def _instance_shared_ranges(snapshot: Geometry) -> Geometry:

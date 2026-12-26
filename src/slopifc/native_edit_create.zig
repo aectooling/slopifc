@@ -491,6 +491,10 @@ fn createAbi(owner: ?*Owner, token: u64, rows_ptr: ?[*]const TypedCreate, count:
     defer allocator.free(ids);
     createRows(model, rows, ids, at, &context) catch |err| {
         context.detail = model.overlay.last_write_failure;
+        if (err == error.DuplicateGlobalId) {
+            context.column = "GlobalId";
+            context.received_kind = context.detail.?.receivedKindText();
+        }
         abortActive(model);
         return abi.fail(err_out, err, context);
     };

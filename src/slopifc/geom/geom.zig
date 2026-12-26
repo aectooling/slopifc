@@ -5078,52 +5078,18 @@ fn walkElementGroupedCore(
     else
         &context.openings;
 
-    // An explicit analytical FootPrint takes precedence. Body-only spaces use
-    // the grouped path below, including every boolean and sibling Body item.
-    if (observer == null and opts.scopes.analytical and scope_mod.isSpace(file, inst.type_name) and
-        mapping_mod.hasAnalyticalFootprint(file, inst))
-    {
-        if (try hasInvalidMappedTransform(file, alloc, inst, true)) return error.IncompleteGeometry;
-        const analytical_placement = try checkedUnreportedPlacement(file, inst);
-        var analytical_measurement: ?absolute.Bound = null;
-        const node = mapping_mod.mapProductExtrudeAnalyticalWithQuality(file, alloc, inst, context.curve_quality, bake_product_placement) catch |err| fallback: {
-            if (err == error.MalformedGeometry) return error.IncompleteGeometry;
-            try errors.propagateResource(err);
-            break :fallback null;
-        };
-        const mesh = tessellateExtrude(mesh_alloc, alloc, node) catch |err| fallback: {
-            if (err != error.IncompleteGeometry) return err;
-            break :fallback (try retryAnalyticalExtrude(mesh_alloc, file, alloc, inst, analytical_placement, bake_product_placement, context.curve_quality, &analytical_measurement)) orelse return err;
-        };
-        if (mesh) |m| {
-            var owned_mesh = m;
-            errdefer owned_mesh.deinit();
-            if (unrebased_unit_scale) |unit_scale| {
-                if (analytical_measurement) |bound| {
-                    if (!try measuredExtrudeRenderAccurate(alloc, file, inst, inst, true, owned_mesh, bound, analytical_placement, unit_scale)) return error.IncompleteGeometry;
-                } else try checkUnrebasedRenderMesh(owned_mesh, analytical_placement, unit_scale);
-            }
-            if (measurements) |out| try out.values.append(out.allocator, if (analytical_measurement) |bound| .{ .source = bound } else .none);
-            const arr = try alloc.alloc(ItemMesh, 1);
-            arr[0] = .{
-                .mesh = m,
-                .item_id = inst.id,
-                .placement_transform = if (bake_product_placement)
-                    mapping_mod.Mat4.identity()
-                else
-                    analytical_placement,
-            };
-            return arr;
-        }
-    }
-
+    // Select all leaves of the preferred representation, including mixed
+    // and mapped FootPrint items, regardless of diagnostic reporting.
+    const analytical = opts.scopes.analytical and scope_mod.isSpace(file, inst.type_name);
     const items = if (observer) |observed|
-        try mapping_mod.resolveProductItemsReported(file, alloc, inst, observed, opts.scopes.analytical and scope_mod.isSpace(file, inst.type_name), opts.internal_colors)
+        try mapping_mod.resolveProductItemsReported(file, alloc, inst, observed, analytical, opts.internal_colors)
     else
-        try mapping_mod.resolveStyledBodyItems(file, alloc, inst, opts.internal_colors);
+        try mapping_mod.resolveStyledProductItems(file, alloc, inst, analytical, opts.internal_colors);
+    defer if (items) |owned| alloc.free(owned);
+    // A broken map can leave an explicitly selected FootPrint with no leaves.
+    if (observer == null and (items != null or analytical) and try item_precision.hasMappedItems(file, inst, analytical) and
+        try hasInvalidMappedTransform(file, alloc, inst, analytical)) return error.IncompleteGeometry;
     const body_items = items orelse return null;
-    defer alloc.free(body_items);
-    if (observer == null and try item_precision.hasMappedItems(file, inst, false) and try hasInvalidMappedTransform(file, alloc, inst, false)) return error.IncompleteGeometry;
 
     var placement_issues: diagnostics.Issues = .{};
     const placement = mapping_mod.productPlacementCached(file, inst, &placement_issues, &context.linear_placement) orelse {
@@ -5210,7 +5176,6 @@ fn walkElementGroupedCore(
             .mapped_style_id = first.mapped_style_id,
         });
     }
-    const product_analytical = observer != null and opts.scopes.analytical and scope_mod.isSpace(file, inst.type_name);
     const separate = if (projections == null) body_items else body_items[0..0];
     for (separate, 0..) |bi, body_ordinal| {
         progress.cut = false;
@@ -5291,7 +5256,7 @@ fn walkElementGroupedCore(
             if (unrebased_unit_scale) |unit_scale| {
                 const world = mapping_mod.Mat4.mul(placement, extracted.position);
                 const ok = if (lookup.error_bound) |bound|
-                    (measuredExtrudeRenderAccurate(alloc, file, inst, bi.item, product_analytical, lookup.mesh, bound, world, unit_scale) catch |err| {
+                    (measuredExtrudeRenderAccurate(alloc, file, inst, bi.item, analytical, lookup.mesh, bound, world, unit_scale) catch |err| {
                         if (err == error.OutOfMemory) return error.OutOfMemory;
                         break :structural;
                     })
@@ -5301,7 +5266,7 @@ fn walkElementGroupedCore(
                 };
                 if (!ok) {
                     if (observer != null and observer.?.report.mode == .best_effort) {
-                        _ = ordinaryProductPrecision(alloc, file, inst, bi.item, product_analytical) catch |err| {
+                        _ = ordinaryProductPrecision(alloc, file, inst, bi.item, analytical) catch |err| {
                             if (err == error.OutOfMemory) return error.OutOfMemory;
                             break :structural;
                         };
@@ -5405,7 +5370,7 @@ fn walkElementGroupedCore(
         // A map shares one source between occurrences. Check what its author
         // stated before choosing a reader, so no reader decides validity.
         if (!bake_product_placement and bi.via_map and bi.item.isType("IFCEXTRUDEDAREASOLID") and hasVoidedProfile(file, bi.item)) {
-            const precision = ordinaryProductPrecision(alloc, file, inst, bi.item, false) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else null;
+            const precision = ordinaryProductPrecision(alloc, file, inst, bi.item, analytical) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else null;
             if (try mapping_mod.voidedExtrusionDefect(file, alloc, bi.item, precision, context.curve_quality)) |defect| {
                 const observed = observer orelse return error.IncompleteGeometry;
                 item_issues.addDetail(.invalid_geometry, defect.detail, defect.id);
@@ -5426,7 +5391,6 @@ fn walkElementGroupedCore(
         const boolean = bi.item.isType("IFCBOOLEANRESULT") or bi.item.isType("IFCBOOLEANCLIPPINGRESULT") or bi.item.isType("IFCCSGSOLID");
         var ordinary_faceted = ordinaryFacetedItem(bi.item);
         var mapped_source: ?MappedSourceSelection = null;
-        const analytical = product_analytical;
         // Faces authored kilometres from their own origin outgrow binary32.
         // Store them about a local anchor, which stays in the f64 transform.
         var anchor: ?taxonomy_mod.Point3 = null;
@@ -5516,7 +5480,7 @@ fn walkElementGroupedCore(
                     file,
                     inst,
                     bi.item,
-                    observer != null and opts.scopes.analytical and scope_mod.isSpace(file, inst.type_name),
+                    analytical,
                     item_transform,
                     bi.transform,
                     placement,
@@ -5895,7 +5859,7 @@ fn walkElementGroupedCore(
                             const accurate = if (err == error.IncompleteGeometry and preserve_map_transform and !defer_map_translation and
                                 anchor == null and !item_issues.incomplete() and !placement_issues.incomplete() and
                                 !(subtract_voids and openings_index.contains(inst.id)))
-                                sourceExtrudeRenderAccurate(file, alloc, inst, bi.item, mesh.*, world, unit_scale, observer != null and opts.scopes.analytical and scope_mod.isSpace(file, inst.type_name)) catch |resource| {
+                                sourceExtrudeRenderAccurate(file, alloc, inst, bi.item, mesh.*, world, unit_scale, analytical) catch |resource| {
                                     mesh.deinit();
                                     if (analytic_slot) |ae| mesh_alloc.free(ae.edges);
                                     return resource;
@@ -7046,6 +7010,98 @@ test "IfcBooleanClippingResult subtracts an extruded operand" {
     defer plain.deinit();
     try std.testing.expect(mesh.nt != plain.nt);
     try std.testing.expectApproxEqAbs(@as(f64, 7.0), signedVolume(mesh), 1e-4);
+}
+
+test "grouped analytical FootPrint keeps mesh and mapped siblings with or without diagnostics (#134)" {
+    const a = std.testing.allocator;
+    const src = step_fixture.document("IFC4", &.{
+        test_model_context,
+        "#1=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(2.,0.,0.),(0.,2.,0.)));",
+        "#2=IFCTRIANGULATEDFACESET(#1,$,.F.,((1,2,3)),$);",
+        "#3=IFCDIRECTION((0.,0.,1.));",
+        "#4=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,3.);",
+        "#5=IFCEXTRUDEDAREASOLID(#4,$,#3,4.);",
+        "#6=IFCEXTRUDEDAREASOLID(#4,$,#3,5.);",
+        "#7=IFCSHAPEREPRESENTATION(#990003,'fOoTpRiNt','Tessellation',(#2));",
+        "#8=IFCSHAPEREPRESENTATION(#990003,'Body','SweptSolid',(#6));",
+        "#9=IFCSHAPEREPRESENTATION(#990003,'Body','Tessellation',(#2));",
+        "#10=IFCREPRESENTATIONMAP(#990002,#9);",
+        "#11=IFCCARTESIANPOINT((8.,0.,0.));",
+        "#12=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#11,1.,$);",
+        "#13=IFCMAPPEDITEM(#10,#12);",
+        "#14=IFCSHAPEREPRESENTATION(#990003,'FootPrint','MappedRepresentation',(#13));",
+        "#15=IFCSHAPEREPRESENTATION(#990003,'FootPrint','SweptSolid',(#5));",
+        "#20=IFCPRODUCTDEFINITIONSHAPE($,$,(#7));",
+        "#21=IFCPRODUCTDEFINITIONSHAPE($,$,(#8,#7));",
+        "#22=IFCPRODUCTDEFINITIONSHAPE($,$,(#8,#15,#14));",
+        "#30=IFCSPACE('mesh',$,$,$,$,$,#20,$,$,$,$);",
+        "#31=IFCSPACE('both',$,$,$,$,$,#21,$,$,$,$);",
+        "#32=IFCSPACE('siblings',$,$,$,$,$,#22,$,$,$,$);",
+        "#33=IFCWALL('physical',$,$,$,$,$,#21,$,$);",
+    });
+    var file = try parser.parseBytes(a, src, "analytical.ifc");
+    defer file.deinit();
+    const Case = struct { id: u64, analytical: bool = true, items: []const u64 };
+    for ([_]Case{
+        .{ .id = 30, .items = &.{2} },
+        .{ .id = 31, .items = &.{2} },
+        .{ .id = 32, .items = &.{ 5, 2 } },
+        .{ .id = 33, .items = &.{6} },
+        .{ .id = 31, .analytical = false, .items = &.{6} },
+    }) |case| {
+        for ([_]?diagnostics.Mode{ null, .best_effort, .strict }) |mode| {
+            var report: diagnostics.Report = .{ .mode = mode orelse .best_effort };
+            var grouped = try GroupedTestGeometry.init(a, &file, file.byId(case.id).?, .{
+                .scopes = .{ .building = true, .analytical = case.analytical },
+                .diagnostics = if (mode != null) &report else null,
+            });
+            defer grouped.deinit();
+            try std.testing.expectEqual(0, report.observed_count);
+            try std.testing.expectEqual(case.items.len, grouped.groups.len);
+            for (case.items, grouped.groups) |id, group| try std.testing.expectEqual(id, group.item_id);
+            if (case.id == 32) {
+                const mesh = grouped.groups[1].mesh;
+                try std.testing.expectEqual(1, mesh.nt);
+                for (0..mesh.nv) |i| try std.testing.expect(mesh.verts[3 * i] >= 8);
+            }
+        }
+    }
+}
+
+test "grouped analytical FootPrint checks only selected mapped transforms (#134)" {
+    const a = std.testing.allocator;
+    const src = step_fixture.document("IFC4", &.{
+        test_model_context,
+        "#1=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(2.,0.,0.),(0.,2.,0.)));",
+        "#2=IFCTRIANGULATEDFACESET(#1,$,.F.,((1,2,3)),$);",
+        "#3=IFCSHAPEREPRESENTATION(#990003,'Body','Tessellation',(#2));",
+        "#4=IFCREPRESENTATIONMAP(#990002,#3);",
+        "#5=IFCMAPPEDITEM(#4,#999);",
+        "#6=IFCSHAPEREPRESENTATION(#990003,'FootPrint','MappedRepresentation',(#5));",
+        "#7=IFCSHAPEREPRESENTATION(#990003,'Body','MappedRepresentation',(#5));",
+        "#8=IFCSHAPEREPRESENTATION(#990003,'FootPrint','Tessellation',(#2));",
+        "#9=IFCMAPPEDITEM(#999,#999);",
+        "#10=IFCPRODUCTDEFINITIONSHAPE($,$,(#3,#6));",
+        "#11=IFCPRODUCTDEFINITIONSHAPE($,$,(#7,#8));",
+        "#12=IFCSHAPEREPRESENTATION(#990003,'FootPrint','MappedRepresentation',(#9));",
+        "#13=IFCPRODUCTDEFINITIONSHAPE($,$,(#12));",
+        "#20=IFCSPACE('bad-footprint',$,$,$,$,$,#10,$,$,$,$);",
+        "#21=IFCSPACE('bad-body',$,$,$,$,$,#11,$,$,$,$);",
+        "#22=IFCSPACE('missing-map',$,$,$,$,$,#13,$,$,$,$);",
+    });
+    var file = try parser.parseBytes(a, src, "invalid-map.ifc");
+    defer file.deinit();
+    for ([_]bool{ false, true }) |strict| {
+        var report: diagnostics.Report = .{ .mode = .strict };
+        const opts = ConvertGeomOptions{ .scopes = .{ .analytical = true }, .diagnostics = if (strict) &report else null };
+        var grouped = try GroupedTestGeometry.init(a, &file, file.byId(21).?, opts);
+        defer grouped.deinit();
+        try std.testing.expectEqual(1, (try grouped.onlyMesh()).nt);
+        try std.testing.expectEqual(0, report.observed_count);
+        try std.testing.expectError(error.IncompleteGeometry, GroupedTestGeometry.init(a, &file, file.byId(20).?, opts));
+        if (strict) try std.testing.expect(report.observed_count > 0);
+        try std.testing.expectError(error.IncompleteGeometry, GroupedTestGeometry.init(a, &file, file.byId(22).?, opts));
+    }
 }
 
 test "IFC4 IfcTriangulatedFaceSet resolves" {

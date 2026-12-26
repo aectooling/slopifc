@@ -94,6 +94,7 @@ FEATURE_BIM = 1 << 34
 FEATURE_TYPE_ATTRIBUTES = 1 << 36
 FEATURE_BUILDER_IDS = 1 << 38
 FEATURE_PRODUCT_ATTRIBUTES = 1 << 39
+FEATURE_REMOVE_PRODUCTS = 1 << 40
 FEATURE_STAGED_BUILDERS = 1 << 37
 STAGE_BUILDER = 1 << 2
 
@@ -724,6 +725,7 @@ def configure(lib):
                                     (FEATURE_BYOG, (("slopifc_native_edit_byog", _S, [_ptr, P(ByogRequest), P(Options), PP, PP]),)),
                                     (FEATURE_BUILDER_IDS, (("slopifc_native_edit_result_placement_ids", P(_u64), [_ptr]),)),
                                     (FEATURE_PRODUCT_ATTRIBUTES, (("slopifc_native_edit_products_v2", _S, [_ptr, P(ProductColumnsV2), P(Options), PP, PP]),)),
+                                    (FEATURE_REMOVE_PRODUCTS, (("slopifc_native_edit_remove_products", _S, [_ptr, _ptr, _u64, _u32, P(HelperOptions), PP, PP]),)),
                                     (FEATURE_STOREYS, STOREY_SIGNATURES)):
             if features & feature:
                 if all(hasattr(lib, name) for name, _, _ in signatures):

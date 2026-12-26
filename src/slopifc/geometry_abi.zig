@@ -203,6 +203,48 @@ pub export fn slopifc_geometry_descriptor(result: ?*const geometry.Result) ?*con
     return if (result) |r| &r.render else null;
 }
 
+pub export fn slopifc_native_geometry_bodies(descriptor: ?*const geometry.RenderDescriptor, count: u64, closed: ?[*]u8, area: ?[*]f64, volume: ?[*]f64) u32 {
+    const d = descriptor orelse return fail(error.InvalidOptions);
+    if (d.abi_version != 2 or d.descriptor_size != @sizeOf(geometry.RenderDescriptor) or count != d.instance_count)
+        return fail(error.InvalidOptions);
+    if (count != 0 and (closed == null or area == null or volume == null)) return fail(error.InvalidOptions);
+    geometry.bodies(
+        allocator,
+        d,
+        if (count == 0) &.{} else closed.?[0..count],
+        if (count == 0) &.{} else area.?[0..count],
+        if (count == 0) &.{} else volume.?[0..count],
+    ) catch |err| {
+        c.setLastError("body measurement failed: {s}", .{@errorName(err)});
+        return if (err == error.OutOfMemory) 5 else if (err == error.InvalidGeometry) 1 else 8;
+    };
+    return success();
+}
+
+test "body metrics borrow descriptor buffers and reject inconsistent spans" {
+    try std.testing.expectEqual(0, slopifc_native_geometry_bodies(&.{}, 0, null, null, null));
+    const source = @embedFile("testing/geometry.ifc.txt");
+    const file = c.slopifc_open_bytes(source.ptr, source.len) orelse return error.OpenFailed;
+    defer c.slopifc_close(file);
+    var result: ?*geometry.Result = null;
+    try std.testing.expectEqual(0, slopifc_native_geometry_prepare(file, &.{ .flags = 8 }, null, &result, null));
+    defer slopifc_geometry_close(result);
+    var d = slopifc_geometry_descriptor(result).?.*;
+    var closed: [2]u8 = undefined;
+    var area: [2]f64 = undefined;
+    var volume: [2]f64 = undefined;
+    try std.testing.expectEqual(1, slopifc_native_geometry_bodies(&d, 1, &closed, &area, &volume));
+    try std.testing.expectEqual(1, slopifc_native_geometry_bodies(&d, 2, &closed, null, &volume));
+    try std.testing.expectEqual(0, slopifc_native_geometry_bodies(&d, 2, &closed, &area, &volume));
+    for (0..2) |row| {
+        try std.testing.expectEqual(1, closed[row]);
+        try std.testing.expectApproxEqAbs(6.48, area[row], 1e-6);
+        try std.testing.expectApproxEqAbs(0.72, volume[row], 1e-6);
+    }
+    d.instance_matrices.len -= 1;
+    try std.testing.expectEqual(1, slopifc_native_geometry_bodies(&d, 2, &closed, &area, &volume));
+}
+
 /// Null is a no-op; non-null handles must be released exactly once.
 pub export fn slopifc_geometry_close(result: ?*geometry.Result) void {
     const r = result orelse return;

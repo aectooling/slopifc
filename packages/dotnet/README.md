@@ -351,28 +351,113 @@ even when some opening cuts failed.
 
 ## BIM authoring, IDS and clash checks
 
-`ExecuteBimCommand` runs one BIM v1 command or query as JSON, e.g.
-`{"command": "create_straight_wall", "input": {"storey_id": 7, "start": [0, 0], ...}}`.
-Fields are the native snake_case names. Unknown fields are refused, and a
-missing `random_bytes` is drawn from the OS. Typed helpers cover common steps:
-`CreateStraightWall`, `PlaceHostedWindow`, `PlaceHostedDoor`, `CreateSlab`,
-`CreateRoof`, `CreateGableRoof`, `CreateSpace`, `CreateStorey`, `JoinWalls`,
-`ClipWallToRoof`, `RecognizeWall` and `DetectRoomBoundary`. Each command is one undoable
-revision and honours `expectedRevision`. Use `Id("door_id")` for a hosted door
-and `Id("roof_id")`, `Id("slab1_id")` and `Id("slab2_id")` for a gable roof.
-`Output` retains the native JSON and `Id` still accepts the original keys.
-Walls, slabs, roofs and spaces accept `bodyRgba`. Openings accept `frameRgba`
-and either `glassRgba` or `panelRgba`. Each colour contains four components in
-0..1, with alpha 1 for opaque. Slabs accept `predefinedType: IfcSlabType.Landing`
+### Edit an existing element
+
+This .NET 8 console example creates a small IFC4 model, reopens it, then
+widens and moves the door and thickens its host. It needs only a reference to
+`SlopIfc`. For an existing file, open it with `IfcEditModel.Open(path)` and
+use the element's Express ID.
+
+```csharp
+using System;
+using SlopIfc;
+
+using var source = IfcEditModel.Create(IfcEditSchema.Ifc4,
+    new IfcBootstrapOptions("House") { Spatial = new("Site", "Building", "Ground") }, out var ids);
+var wall = source.CreateStraightWall(ids.Storey, (0, 0), (6, 0), 0.2, 3, "Wall",
+    bodyRgba: [0.7, 0.2, 0.1, 1], bodyStyleName: "Brick").Id("wall_id");
+var door = source.PlaceHostedDoor(wall, 0.5, 0.9, 2.1, "D1").Id("door_id");
+using var original = source.SaveBuffered();
+using var model = IfcEditModel.Open(original.Bytes);
+var before = model.RecognizeHostedDoor(door);
+model.UpdateHostedDoor(door, width: 1.0, offsetAlongWall: 1.2, expectedRevision: before.Revision);
+model.UpdateWall(wall, thickness: 0.3);
+using var edited = model.SaveBuffered();
+using var reopened = IfcEditModel.Open(edited.Bytes);
+var after = reopened.RecognizeHostedDoor(door);
+Console.WriteLine($"Door width changed from {before.Width} to {after.Width}");
+```
+
+Each command publishes one undoable revision. Omit an update argument or pass
+`null` to preserve its value. Zero is an explicit value. Recognition reads a
+snapshot without making an edit. Supply its `Revision` as `expectedRevision`
+to reject a stale edit with `IfcStaleRevisionException`. Pass a
+`cancellationToken` to cancel a command or query.
+
+| Element | Create or place | Edit | Inspect |
+| --- | --- | --- | --- |
+| Wall | `CreateStraightWall` | `UpdateWall`, `JoinWalls`, `UnjoinWall`, `ClipWallToRoof`, `UnclipWall` | `RecognizeWall`, `RecognizeWallDetails` |
+| Door | `PlaceHostedDoor` | `UpdateHostedDoor` | `RecognizeHostedDoor` |
+| Window | `PlaceHostedWindow` | `UpdateHostedWindow` | `RecognizeHostedWindow` |
+| Slab | `CreateSlab` | `UpdateSlab`, `AddSlabVoid` | `RecognizeSlab` |
+| Flat or pitched roof | `CreateRoof` | `UpdateRoof` | `RecognizeRoof` |
+| Gable roof | `CreateGableRoof` | `UpdateGableRoof` | `RecognizeGableRoof` |
+| Room | `CreateSpace` | `UpdateSpace` | `RecognizeSpace`, `DetectRoomBoundary` |
+| Storey | `CreateStorey` | `UpdateStorey` | `RecognizeStorey` |
+| Curtain wall | `CreateCurtainWall` | `UpdateCurtainWall` | `RecognizeCurtainWall` |
+| Grid | `CreateGrid` | `UpdateGrid` | `RecognizeGrid` |
+
+`RecognizeWall` and `DetectRoomBoundary` return a `JsonElement`. The other
+recognition methods expose typed properties and the original JSON in `Output`.
+For example, `RecognizeWallDetails(wall).ConnectedWallIds` lists joined walls.
+
+### Holes, axes and assemblies
+
+Continue the console example with these edits to `model`. `AddSlabVoid`
+appends one hole. `UpdateSlab` replaces the holes only when you pass `voids`.
+Likewise, each supplied grid direction replaces that direction's axes. Pass
+the existing `AxisId` to keep an axis when its tag or geometry changes.
+
+```csharp
+var slab = model.CreateSlab(ids.Storey, [(0, 0), (6, 0), (6, 4), (0, 4)], 0.2, "Floor").Id("slab_id");
+model.AddSlabVoid(slab, [(1, 1), (1, 2), (2, 2), (2, 1)]);
+model.UpdateSlab(slab, thickness: 0.25); // Keeps the hole.
+model.UpdateSlab(slab, voids: []);       // Removes all holes.
+
+var grid = model.CreateGrid(ids.Storey, "Grid",
+    uAxes: [new("A", (0, 0), (0, 3))], vAxes: [new("1", (0, 0), (6, 0))]).Id("grid_id");
+var axis = model.RecognizeGrid(grid).UAxes[0];
+model.UpdateGrid(grid, uAxes: [new("A2", axis.Start, (0, 4), axis.AxisId)]);
+
+var bay = model.CreateCurtainWall(ids.Storey, (0, 4), (6, 4), height: 3, columns: 2, rows: 2,
+    mullionWidth: 0.06, mullionDepth: 0.1, transomHeight: 0.05, panelThickness: 0.02,
+    name: "Bay").Id("curtain_wall_id");
+model.UpdateCurtainWall(bay, columns: 3);
+Console.WriteLine($"Panels after resizing: {model.RecognizeCurtainWall(bay).PlateIds.Count}");
+```
+
+### IDs, colours and units
+
+`IfcBimResult.Id()` reads a plain `id`. You can also use the command's specific
+key, such as `Id("roof_id")`, `Id("space_id")`, `Id("storey_id")`,
+`Id("slab_id")` or `Id("wall_id")`. For a gable roof use `roof_id`, `slab1_id`
+and `slab2_id`. For a hosted door use `door_id`. The original fields remain
+available through `Id` and `Output`.
+
+`ExecuteBimCommand` accepts native BIM v1 JSON such as
+`{"query":"recognize_wall","input":42}`. Unknown fields are refused.
+Commands that create GlobalIds use OS entropy by default. For reproducible
+IDs, supply `randomBytes` (`random_bytes` in JSON). An undersized buffer
+raises `IfcEditException` with `Details.RequiredRandomBytes`, including
+when adding members and plates to a curtain wall.
+
+Walls, slabs, both roof types and spaces accept `bodyRgba` at creation.
+Supply a nonblank `bodyStyleName` with the colour to name the surface style.
+Windows and curtain walls accept `frameRgba` and `glassRgba`. Doors accept
+`frameRgba` and `panelRgba`. Each colour contains four components in 0..1,
+with alpha 1 for opaque. Slabs accept `predefinedType: IfcSlabType.Landing`
 and default to `IfcSlabType.Floor`.
+
 Linear coordinates and dimensions in BIM helpers (`IfcPlanPoint`, wall/slab/roof/space
 sizes, `PlaceHostedWindow`/`PlaceHostedDoor` offsets, and `IfcPlacementFrame.Position`)
-use project length units; omitting `frameWidth` or `frameDepth` on `PlaceHostedWindow`
+use project length units. Omitting `frameWidth` or `frameDepth` on `PlaceHostedWindow`
 or `PlaceHostedDoor` defaults to 0.05 m and 0.08 m scaled to the project length unit.
 `PlaceGeometry` and `ReplaceProductGeometry` place or swap a single Z-up metre triangle
 mesh (`IfcGeometryAsset`), scaling mesh vertices to project length units (`Closed = true`
 emits an `IfcTriangulatedFaceSet` with `Closed=.T.` in IFC4/IFC4X3 or an `IfcFacetedBrep`
 in IFC2X3).
+
+### IDS and clash checks
 
 ```csharp
 var wall = model.CreateStraightWall(storey, (0, 0), (5, 0), 0.2, 3, "Wall").Id("wall_id");

@@ -122,6 +122,12 @@ uint32_t slopifc_native_geometry_prepare(SlopIfcFile *file, const SlopIfcGeometr
 uint32_t slopifc_native_geometry_report_json(SlopIfcGeometryReport *report, const uint8_t **out, uint64_t *len);
 void slopifc_native_geometry_report_close(SlopIfcGeometryReport *report);
 const SlopIfcRenderDescriptor *slopifc_geometry_descriptor(const SlopIfcGeometry *geometry);
+/* Measure the final triangles of a snapshot or batch in instance order.
+   Borrowed descriptor. Supply three disjoint output buffers of instance_count
+   entries each (may be null for zero rows). closed is 0 or 1, area is in m²,
+   volume in m³ or NaN unless closed. Discard outputs on any nonzero status.
+   Uses only the chunk spans, geometry ranges, instance geometry IDs and matrices. */
+uint32_t slopifc_native_geometry_bodies(const SlopIfcRenderDescriptor *descriptor, uint64_t instance_count, uint8_t *closed, double *area, double *volume);
 /* Products with one or more opening fallbacks, even with diagnostics off. */
 uint64_t slopifc_geometry_opening_fallbacks(const SlopIfcGeometry *handle);
 void slopifc_geometry_close(SlopIfcGeometry *geometry);

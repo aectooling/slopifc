@@ -1241,6 +1241,24 @@ with alphabet `0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$`
 left-padded to 22 characters. The first character is `0` through `3`. No UUID
 version/variant bits are overwritten and WASM supplies no entropy.
 
+In TypeScript, `runtime.generateGlobalId(randomBytes?: Uint8Array): string`
+works synchronously before opening a model and after closing it. It uses the
+same encoding as `model.edit.generateGlobalId` without loading the model engine
+or allocating model memory. This lets an exporter assign IDs before writing
+cross-references between files.
+
+```ts
+const runtime = await createSlopIfc()
+const id = runtime.generateGlobalId() // uses crypto.getRandomValues
+const seed = new Uint8Array(16).fill(7)
+runtime.generateGlobalId(seed) // "071mS71mS71mS71mS71mS7"
+```
+
+Both methods require exactly 16 bytes when supplied. Short inputs report
+`insufficient_entropy`, and longer inputs or other input types report
+`invalid_argument`. If host randomness is unavailable, omitting the input
+reports `missing_entropy`. Both entropy errors include `requiredRandomBytes: 16`.
+
 ## Authoring helpers (additive ABI 10)
 
 `slopifc_wasm_edit_create_model(schema: u32, timestamp: *const u8,
@@ -1892,8 +1910,12 @@ omitted. Points and colours are lists. Entropy uses byte-aligned binary blocks.
 | 3 window | window ID | window, opening, wall, offset, sill, width, height, shared representation, shared placement |
 
 World is `[[X,Y,Z], origin]` with each axis and the origin an XYZ triple.
-Window offsets measure from the start of the physical wall centerline to the
-near jamb. Linear inputs and returned placement origins use project units.
+For hosted doors and windows, `offsetAlongWall` measures from the **current start
+of the wall axis** along the centerline to the near jamb. Linear inputs and
+returned placement origins use project units. If `joinWalls` advances the start
+by 150 mm, a jamb at 2,000 mm stays in place and its offset becomes 1,850 mm.
+Before updating, read the current offset with `recognizeHostedDoor` or
+`recognizeHostedWindow`, or omit the offset to keep it unchanged.
 
 | Command | Payload fields, in wire order |
 | --- | --- |
@@ -1956,7 +1978,15 @@ Queries 1 through 12 take one Express ID. Grid query axes contain `(axisId, tag,
 
 Query 13 takes the tuple (storeyId, point, snapTolerance?, includeCurtainWalls?, extraLines?). Coordinates and lengths use storey-local project units. Area uses squared project units. The CCW outline can be passed directly to createSpace. The default snap distance is 5 mm. Queries 11 and 12 take scalar refs. Query 12 and command 24 accept either gable slope as the roof reference.
 
-Command 20 uses one GUID (16 bytes) for a new connection. Its mode enumeration accepts `auto`, `l_miter`, `l_butt`, or `t_butt`. In explicit T mode the first wall is the through wall. Command 22 consumes 80 bytes for five GUIDs. Gable updates preserve the parent and both child product IDs and require zero entropy.
+Command 20 (`joinWalls`) uses one GUID (16 bytes) for a new connection. Its mode enumeration accepts `auto`, `l_miter`, `l_butt`, or `t_butt`. In explicit T mode the first wall is the through wall.
+
+A join can move the start of either wall axis while keeping hosted doors and
+windows in place. Call `recognizeHostedDoor` or `recognizeHostedWindow` before
+updating `offsetAlongWall`. For a wall running along +X whose start moves from
+x = 0 to x = 0.15 m, a jamb at x = 2 m now has offset 1.85 m. Reusing the old
+2 m offset moves the jamb to x = 2.15 m.
+
+Command 22 consumes 80 bytes for five GUIDs. Gable updates preserve the parent and both child product IDs and require zero entropy.
 
 The default maximum join extension is twice the larger wall thickness, and the default minimum corner angle is 15 degrees. Query 11 reports signed cap offsets on the left side of the centerline. Safe opening offsets run from `abs(startSkew)` through `length - abs(endSkew)`, including the full opening width. Clipping uses the underside of the selected roof and supports walls and roofs on different storeys.
 

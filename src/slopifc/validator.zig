@@ -29,7 +29,8 @@ pub const Cancellation = struct {
 /// inside the rule pass, one per value token (every attribute slot and every
 /// nested value visited) and one per rule member visit (each member an
 /// aggregate UNIQUE rule hashes or records, each entity UNIQUE rule, each
-/// inverse minimum seeded, each FOR member visited and each bound checked).
+/// inverse minimum seeded, each FOR member visited, each bound checked,
+/// each hierarchy member collected and each stored edge traversed).
 /// Every source charges the same units in the same order and stops before
 /// the next unit once the budget is spent.
 pub const BudgetVersion = enum(u8) { v1 = 1, v2 = 2 };
@@ -81,7 +82,7 @@ pub const Options = struct {
     cancellation: ?Cancellation = null,
     budget_version: BudgetVersion = .v1,
     /// Working-memory limit in requested bytes: row scratch, the ID summary,
-    /// the UNIQUE index, key copies and inverse counts, aggregate scratch, finding messages
+    /// the UNIQUE index, key copies, inverse counts, hierarchy graphs, aggregate scratch, finding messages
     /// while they are keyed, and preflight keys. Reaching it stops the run
     /// (`memory_limit_exceeded`, a run-control stop), as a work budget does;
     /// it is not an error.
@@ -1003,6 +1004,8 @@ fn runPasses(
     // padding a full-width Express ID with a second word for the ordinal.
     var inverse: [64]InverseMap = @splat(.empty);
     defer for (&inverse) |*entries| entries.deinit(allocator);
+    var hierarchies = Hierarchies.init(schema.metadata);
+    defer hierarchies.deinit(allocator);
     var source_row: u32 = 0;
     var rule_rows = source.rows();
     defer state.row = null;
@@ -1068,6 +1071,8 @@ fn runPasses(
         try checkEntityUnique(state, unique_index, source, inst.id, type_id, args);
         if (state.stop_code != null) break;
         try countInverse(state, &inverse, source, source_row, inst.id, type_id, args);
+        if (state.stop_code != null) break;
+        try hierarchies.collect(state, source, inst.id, type_id, args);
     }
     // Never infer missing links from a prefix of the model.
     state.row = null;
@@ -1083,7 +1088,145 @@ fn runPasses(
             try state.addRule(.attribute_type, target, rule.name, "inverse_bounds", "inverse {s} has {d} referring instances outside its declared bounds", .{ rule.name, value.count });
         }
     }
+    try hierarchies.aggregates.check(state, "IfcRelAggregates", "RelatedObjects");
+    try hierarchies.placements.check(state, "IfcLocalPlacement", "PlacementRelTo");
+    try hierarchies.properties.check(state, "IfcComplexProperty", "HasProperties");
 }
+
+// Only the named forward attributes participate. In particular, neither
+// RelativePlacement nor other IfcRelDecomposes relationships are parent links.
+const Hierarchies = struct {
+    rel_aggregates: u16,
+    object_definition: u16,
+    local_placement: u16,
+    complex_property: u16,
+    aggregates: Hierarchy = .{},
+    placements: Hierarchy = .{},
+    properties: Hierarchy = .{},
+
+    fn init(schema: metadata.Schema) Hierarchies {
+        return .{
+            .rel_aggregates = schema.entityIndex("IFCRELAGGREGATES").?,
+            .object_definition = schema.entityIndex("IFCOBJECTDEFINITION").?,
+            .local_placement = schema.entityIndex("IFCLOCALPLACEMENT").?,
+            .complex_property = schema.entityIndex("IFCCOMPLEXPROPERTY").?,
+        };
+    }
+
+    fn deinit(self: *Hierarchies, allocator: std.mem.Allocator) void {
+        self.aggregates.deinit(allocator);
+        self.placements.deinit(allocator);
+        self.properties.deinit(allocator);
+    }
+
+    fn resolves(schema: metadata.Schema, ids: anytype, id: u64, expected: u16) bool {
+        const info = ids.get(id) orelse return false;
+        return info.count == 1 and schema.isA(info.type_id orelse return false, expected);
+    }
+
+    fn collect(self: *Hierarchies, state: *State, ids: anytype, owner: u64, type_id: u16, args: []const Argument) !void {
+        const schema = state.schema.metadata;
+        // These explicit positions are shared by all three bundled releases.
+        if (type_id == self.local_placement) {
+            if (args.len == 0 or args[0].value != .ref_ or !state.step()) return;
+            const parent = args[0].value.ref_;
+            if (resolves(schema, ids, owner, type_id) and resolves(schema, ids, parent, type_id))
+                try self.placements.add(state.allocator, owner, parent, owner, Hierarchy.none);
+            return;
+        }
+        const relation = type_id == self.rel_aggregates;
+        if (!relation and type_id != self.complex_property) return;
+        const slot: usize = if (relation) 5 else 3;
+        if (args.len <= slot or args[slot].value != .list or !resolves(schema, ids, owner, type_id)) return;
+        const from = if (relation) blk: {
+            if (args[4].value != .ref_ or !resolves(schema, ids, args[4].value.ref_, self.object_definition)) return;
+            break :blk args[4].value.ref_;
+        } else owner;
+        const graph = if (relation) &self.aggregates else &self.properties;
+        const expected = if (relation) self.object_definition else self.complex_property;
+        for (args[slot].value.list, 0..) |member, index| {
+            if (!state.step()) return;
+            if (member.value != .ref_ or !resolves(schema, ids, member.value.ref_, expected)) continue;
+            try graph.add(state.allocator, from, member.value.ref_, owner, index);
+        }
+    }
+};
+
+// Keep only IDs and positions, never row scratch. Adjacency lists and roots
+// follow saved order, including multiple relationships for the same parent.
+const Hierarchy = struct {
+    const none = std.math.maxInt(usize);
+    const Edge = struct { target: u64, owner: u64, index: usize, next: usize = none };
+    const Node = struct {
+        cursor: usize = none,
+        tail: usize = none,
+        parent: usize = none,
+        color: enum { unseen, active, done } = .unseen,
+    };
+    nodes: std.AutoArrayHashMapUnmanaged(u64, Node) = .empty,
+    edges: std.ArrayListUnmanaged(Edge) = .empty,
+
+    fn deinit(self: *Hierarchy, allocator: std.mem.Allocator) void {
+        self.nodes.deinit(allocator);
+        self.edges.deinit(allocator);
+    }
+
+    fn add(self: *Hierarchy, allocator: std.mem.Allocator, from: u64, target: u64, owner: u64, index: usize) !void {
+        const node = (try self.nodes.getOrPutValue(allocator, from, .{})).value_ptr;
+        const pos = self.edges.items.len;
+        try self.edges.append(allocator, .{ .target = target, .owner = owner, .index = index });
+        if (node.tail == none) node.cursor = pos else self.edges.items[node.tail].next = pos;
+        node.tail = pos;
+    }
+
+    // Iterative DFS. Parent indices form the active stack. Each cursor only
+    // advances, so even a DAG with exponentially many paths visits each edge
+    // once. A target without outgoing edges cannot close a cycle.
+    fn check(self: *Hierarchy, state: *State, comptime entity: []const u8, comptime attribute: []const u8) !void {
+        const nodes = self.nodes.values();
+        for (nodes, 0..) |*root, start| {
+            if (!state.pollCancellation()) return;
+            if (root.color != .unseen) continue;
+            root.color = .active;
+            var current = start;
+            while (current != none) {
+                const node = &nodes[current];
+                if (node.cursor == none) {
+                    if (!state.pollCancellation()) return;
+                    node.color = .done;
+                    current = node.parent;
+                    continue;
+                }
+                if (!state.step()) return;
+                const edge = self.edges.items[node.cursor];
+                node.cursor = edge.next;
+                const next = self.nodes.getIndex(edge.target) orelse continue;
+                switch (nodes[next].color) {
+                    .unseen => {
+                        nodes[next].color = .active;
+                        nodes[next].parent = current;
+                        current = next;
+                    },
+                    .done => continue,
+                    .active => {
+                        var storage: ChildPath = .{};
+                        defer storage.deinit(state.allocator);
+                        const path = if (edge.index == none) attribute else try storage.print(state.allocator, attribute, edge.index);
+                        state.markInvalid();
+                        try state.addRule(
+                            .reference_cycle,
+                            edge.owner,
+                            path,
+                            entity ++ "." ++ attribute,
+                            entity ++ " #{d} {s} closes a cycle from #{d} to #{d}",
+                            .{ edge.owner, path, self.nodes.keys()[current], edge.target },
+                        );
+                    },
+                }
+            }
+        }
+    }
+};
 
 // Both sources have at most u32 rows. Track the referring row rather than
 // its ID to deduplicate repeated members in a SET without narrowing any IDs.
@@ -1590,6 +1733,56 @@ fn expectDiagnostic(report: ValidationReport, code: diagnostic_mod.DiagnosticCod
             std.mem.eql(u8, diagnostic.attribute_path orelse "", path)) return;
     }
     return error.TestExpectedDiagnostic;
+}
+
+test "hierarchy cycles report the closing edge in each schema, including non-first members" {
+    inline for (.{ "IFC2X3", "IFC4", "IFC4X3_ADD2" }) |release| {
+        const source = cold_host.testing_step_fixture.document(release, &.{
+            "#1=IFCBUILDINGSTOREY('0000000000000000000001',$,$,$,$,$,$,$,.ELEMENT.,0.);",
+            "#2=IFCBUILDINGSTOREY('0000000000000000000002',$,$,$,$,$,$,$,.ELEMENT.,0.);",
+            "#3=IFCBUILDINGSTOREY('0000000000000000000003',$,$,$,$,$,$,$,.ELEMENT.,0.);",
+            "#4=IFCRELAGGREGATES('0000000000000000000004',$,$,$,#1,(#2));",
+            "#5=IFCRELAGGREGATES('0000000000000000000005',$,$,$,#2,(#3,#1));",
+            "#6=IFCLOCALPLACEMENT(#7,#9);",
+            "#7=IFCLOCALPLACEMENT(#18446744073709551615,#9);",
+            "#18446744073709551615=IFCLOCALPLACEMENT(#6,#9);",
+            "#9=IFCAXIS2PLACEMENT3D(#10,$,$);",
+            "#10=IFCCARTESIANPOINT((0.,0.,0.));",
+            "#11=IFCCOMPLEXPROPERTY('A',$,'U',(#12));",
+            "#12=IFCCOMPLEXPROPERTY('B',$,'U',(#13,#11));",
+            "#13=IFCPROPERTYSINGLEVALUE('C',$,$,$);",
+        });
+        var file = IfcFile.init(std.testing.allocator, "");
+        defer file.deinit();
+        try file.loadFromBytes(source);
+        var report = try validate(std.testing.allocator, &file, try bind(release), .{});
+        defer report.deinit();
+        try expectDiagnostic(report, .reference_cycle, 5, "RelatedObjects[1]");
+        try expectDiagnostic(report, .reference_cycle, std.math.maxInt(u64), "PlacementRelTo");
+        try expectDiagnostic(report, .reference_cycle, 12, "HasProperties[1]");
+        try std.testing.expectEqual(2 * file.instanceCount(), report.consumed_work);
+    }
+}
+
+test "hierarchy cycles ignore ambiguous endpoints, wrong slots and other relationship types" {
+    const source = cold_host.testing_step_fixture.document("IFC4", &.{
+        "#1=IFCLOCALPLACEMENT($,#1);",
+        "#2=IFCCOMPLEXPROPERTY('A',$,'U',(#3));",
+        "#3=IFCCOMPLEXPROPERTY('B',$,'U',(#2));",
+        "#3=IFCPROPERTYSINGLEVALUE('C',$,$,$);",
+        "#4=IFCRELAGGREGATES('0000000000000000000004',$,$,$,#1,(#1));",
+        "#5=IFCGROUP('0000000000000000000005',$,$,$,$);",
+        "#6=IFCGROUP('0000000000000000000006',$,$,$,$);",
+        "#7=IFCRELAGGREGATES('0000000000000000000007',$,$,$,#5,(#6));",
+        "#8=IFCRELNESTS('0000000000000000000008',$,$,$,#6,(#5));",
+    });
+    var file = IfcFile.init(std.testing.allocator, "");
+    defer file.deinit();
+    try file.loadFromBytesOptions(source, false, true);
+    var report = try validate(std.testing.allocator, &file, try bind("IFC4"), .{});
+    defer report.deinit();
+    try expectDiagnostic(report, .ambiguous_reference, 2, "HasProperties[0]");
+    for (report.diagnostics) |d| try std.testing.expect(d.code != .reference_cycle);
 }
 
 test "inverse source slots resolve once per member and charge every applicable rule" {

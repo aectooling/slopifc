@@ -35,6 +35,20 @@ Homogeneous string/numeric UNIQUE aggregates and ordered nested LIST values also
 use diagnostic 113. Numeric comparisons retain exact full-width integers and
 equate integer/real representations of the same number. Ambiguously encoded text
 is indeterminate. Mixed SELECT and other aggregate equality remain incomplete.
+
+Self-references and indirect cycles produce `reference_cycle` (116) and an
+`invalid` verdict. The diagnostic identifies the record and attribute that
+close the cycle, with a zero-based position for list members. The three
+independent checks use these `rule_id` values.
+
+| Rule | Directed link |
+| --- | --- |
+| `IfcRelAggregates.RelatedObjects` | RelatingObject to each RelatedObjects member, reported on the relationship |
+| `IfcLocalPlacement.PlacementRelTo` | Local placement to its parent local placement |
+| `IfcComplexProperty.HasProperties` | Complex property to each nested complex property |
+
+These checks do not evaluate general EXPRESS WHERE expressions. The metadata
+coverage notice and omissions still apply.
 See the [parser contract](parser-contract.md) for coverage and encoding limitations.
 
 The diagnostic cap defaults to 1000. Zero retains only counts and outcome;
@@ -104,10 +118,15 @@ Version 2 (the default for these calls) charges, in this order, one unit per
 header field (the top-level parameters of each header entity), one per row in
 the ID pass (also when the owner's index proves IDs unique), and in the rule
 pass one per visited row, one per value token (every attribute slot and every
-nested value) and one per rule member visit (each member an aggregate UNIQUE
-rule records or hashes, and each entity UNIQUE rule evaluated). A run stops
+nested value) and one per rule member visit. Those visits include each member
+an aggregate UNIQUE rule records or hashes, each entity UNIQUE rule evaluated,
+each inverse minimum seeded, FOR member visited and inverse bound checked.
+Cycle checks charge one unit per placement parent reference or list member
+examined during collection, then one per stored edge traversed after the
+inverse checks. A run stops
 before the next unit once the budget is spent. `memoryLimit` bounds the run's
-working memory (row scratch, the UNIQUE index and key copies, aggregate
+working memory (row scratch, the UNIQUE index and key copies, inverse
+counts, hierarchy graphs, aggregate
 scratch, finding messages while they are keyed, and preflight keys) and stops
 the run the same way, at a point that depends only on the request sequence.
 Copied diagnostics are not working memory: `maxDiagnostics` bounds them and

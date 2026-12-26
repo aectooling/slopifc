@@ -17,7 +17,7 @@ pub fn entityTypeOf(schema: metadata.Schema, comptime name: []const u8) ?u16 {
         },
     };
 }
-pub const Reason = enum { abstract_type, argument_count, derived_required, derived_forbidden, required_attribute, value_kind, property_type_change, missing_reference, missing_entity, attribute_index, invalid_value, invalid_statement, unknown_type, wrong_entity_type, product_not_owner, owner_history_required, duplicate_property, ambiguous_occurrence_set, entity_not_editable, inherited_property_set, type_not_owner, required_inverse };
+pub const Reason = enum { abstract_type, argument_count, derived_required, derived_forbidden, required_attribute, value_kind, property_type_change, missing_reference, missing_entity, attribute_index, invalid_value, invalid_statement, unknown_type, wrong_entity_type, product_not_owner, owner_history_required, duplicate_property, ambiguous_occurrence_set, entity_not_editable, inherited_property_set, type_not_owner, required_inverse, duplicate_global_id };
 pub const RequiredInverse = struct {
     entity: u64,
     former_holder: u64,
@@ -383,15 +383,18 @@ fn writeStatement(w: *std.Io.Writer, base: edit.Base, id: u64, name: []const u8,
     }
     try w.writeAll(");");
 }
-pub fn create(o: *edit.EditOverlay, base: edit.Base, name: []const u8, vs: []const values.Value) !u64 {
+/// Property batches track their own minted set and check it against the
+/// reference index at flush. Public typed creates always check immediately.
+const GuidCheck = enum { immediate, property_batch };
+pub fn create(comptime guid_check: GuidCheck, o: *edit.EditOverlay, base: edit.Base, name: []const u8, vs: []const values.Value) !u64 {
     if (o.pending == null) return error.NoTransaction;
     errdefer o.abort();
     const id = try o.reserveIds(base, 1);
-    _ = try createAt(o, base, id, name, vs);
+    _ = try createAt(guid_check, o, base, id, name, vs);
     return id;
 }
 /// Fill an existing reservation, allowing mutually/forward-referencing creates.
-pub fn createAt(o: *edit.EditOverlay, base: edit.Base, id: u64, name: []const u8, vs: []const values.Value) !u32 {
+pub fn createAt(comptime guid_check: GuidCheck, o: *edit.EditOverlay, base: edit.Base, id: u64, name: []const u8, vs: []const values.Value) !u32 {
     if (o.pending == null) return error.NoTransaction;
     errdefer o.abort();
     for (vs, 0..) |v, i| values.validate(v, 0) catch |err| {
@@ -403,8 +406,25 @@ pub fn createAt(o: *edit.EditOverlay, base: edit.Base, id: u64, name: []const u8
         return err;
     };
     defer o.allocator.free(text);
-    try record(o, base, id, base.entityType(name), text);
+    const type_id = base.entityType(name);
+    try record(o, base, id, type_id, text);
     const row = try o.create(base, text);
+    // Once warm, consume trailing non-root creates too so a mixed append
+    // batch can keep the map across publication.
+    if (type_id) |t| if (guid_check == .immediate and (o.guid_index.revision == o.revision or base.schema.hasGlobalId(t))) {
+        if (try o.guid_index.checkCreate(o, base)) |guid| {
+            o.last_write_failure = .{
+                .entity = id,
+                .entity_type = base.schema.entityName(t),
+                .attribute = 0,
+                .attribute_name = "GlobalId",
+                .reason = .duplicate_global_id,
+                .expected_kind = "unique GlobalId",
+            };
+            o.last_write_failure.?.setReceivedText(&guid);
+            return error.DuplicateGlobalId;
+        }
+    };
     o.pending.?.checked.getPtr(row).?.typed_create = true;
     return row;
 }

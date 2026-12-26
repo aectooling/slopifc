@@ -46,6 +46,12 @@ export type SlopIfcEngine = Pick<SlopIfcRuntime, 'open' | 'createModel' | 'conve
 export interface SlopIfcRuntime {
   readonly version: string
   readonly abiVersion: number
+  /**
+   * Generate a 22-character IFC GlobalId synchronously without an open model.
+   * Supply exactly 16 bytes for the same result as `model.edit.generateGlobalId`,
+   * or omit them to use `crypto.getRandomValues`.
+   */
+  generateGlobalId(randomBytes?: Uint8Array): string
   open(
     input: IfcSource,
     options?: {

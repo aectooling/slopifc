@@ -781,3 +781,43 @@ test "Batch.editValue accepts plain scalar values preserving or applying wrapper
     _ = try apply(&o, base, .{ .products = &.{10}, .set = 30, .property = 0, .create_name = "Added", .value = .{ .string = "hello" }, .value_type = "IFCLABEL" }, 8);
     try check(&o, base, 10, "Set", "Added", "IFCLABEL('hello')");
 }
+
+test "enumerated properties preserve typed choices and isolate shared definitions" {
+    const original: []const []const u8 = body;
+    const rows = original[0..9].* ++ [_][]const u8{
+        "#19=IFCPROPERTYENUMERATION('Measures',(IFCLENGTHMEASURE(1.),IFCLENGTHMEASURE(2.50)),#18);",
+        "#18=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+        "#20=IFCPROPERTYENUMERATEDVALUE('P','keep',(IFCLENGTHMEASURE(1.)),#19);",
+    } ++ original[10..original.len].*;
+    for (&schemas) |*schema| {
+        var s = try open(schema, if (schema.* == .ifc2x3) fixture.document("IFC2X3", &rows) else fixture.document("IFC4", &rows));
+        defer s.deinit();
+        const base: edit.Base = .{ .store = &s, .schema = schema.* };
+        var o = edit.EditOverlay.init(a, @intCast(s.count()));
+        defer o.deinit();
+        const definition = try a.dupe(u8, try p.record(&o, base, 19));
+        defer a.free(definition);
+        var request: p.Edit = .{ .products = &.{10}, .set = 30, .property = 20, .value = .{ .real64 = 3.5 } };
+        try t.expectError(error.WriteCheckFailed, apply(&o, base, request, 1));
+        try t.expectEqual(.invalid_value, o.last_write_failure.?.reason);
+        request.value = .{ .real64 = 2.5 };
+        request.value_type = "IFCREAL";
+        try t.expectError(error.WriteCheckFailed, apply(&o, base, request, 2));
+        try t.expectEqual(.property_type_change, o.last_write_failure.?.reason);
+        request.value_type = null;
+        const set = try apply(&o, base, request, 3);
+        const selected = try read(&o, base, 10, "Set", "P");
+        try t.expect(set != 30 and selected.set == set and selected.property != 20);
+        try t.expectEqualStrings("(IFCLENGTHMEASURE(2.5))", selected.value);
+        const prop = try p.record(&o, base, selected.property);
+        try t.expectEqualStrings("'keep'", edit.EditOverlay.attr(prop, 1).?);
+        try t.expectEqualStrings("#19", edit.EditOverlay.attr(prop, 3).?);
+        try t.expectEqualStrings(definition, try p.record(&o, base, 19));
+        try check(&o, base, 11, "Set", "P", "(IFCLENGTHMEASURE(1.))");
+        try check(&o, base, 12, "Other", "P", "(IFCLENGTHMEASURE(1.))");
+        _ = try o.undo();
+        try check(&o, base, 10, "Set", "P", "(IFCLENGTHMEASURE(1.))");
+        _ = try o.redo();
+        try reopen(&o, base);
+    }
+}

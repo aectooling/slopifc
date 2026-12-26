@@ -657,6 +657,71 @@ test "bulk GUID lookup follows overrides, history and empty typed holder queries
     try t.expect(try index.hasBulkGuid(&o, base, key));
 }
 
+test "body type intersection uses entity subtypes and schema-specific alternatives (#265)" {
+    const c = @import("construct.zig");
+    const Model = @import("pin_test.zig").Model;
+    const document = @import("../testing/step_fixture.zig").document;
+    var check: c.ItemCheck = .{};
+    defer check.deinit(t.allocator);
+    // Only the item type IDs participate in classification. Exercise overlaps
+    // that cannot be expressed using a single preferred type per entity.
+    inline for (.{ "IFC2X3", "IFC4", "IFC4X3_ADD2" }) |schema| {
+        const shared = [_][]const u8{
+            "#1=IFCEXTRUDEDAREASOLID();",
+            "#2=IFCSURFACECURVESWEPTAREASOLID();",
+            "#3=IFCSWEPTDISKSOLID();",
+            "#4=IFCFACETEDBREPWITHVOIDS();",
+            "#5=IFCSHELLBASEDSURFACEMODEL();",
+            "#6=IFCBOOLEANCLIPPINGRESULT();",
+            "#7=IFCBOOLEANRESULT();",
+            "#8=IFCCSGSOLID();",
+            "#9=IFCBLOCK();",
+            "#10=IFCSECTIONEDSPINE();",
+        };
+        const modern = [_][]const u8{
+            "#11=IFCADVANCEDBREP();",
+            "#12=IFCPOLYGONALFACESET();",
+            "#13=IFCEXTRUDEDAREASOLIDTAPERED();",
+            "#14=IFCCSGSOLID();",
+        };
+        const rows = if (comptime std.mem.eql(u8, schema, "IFC2X3")) shared else if (comptime std.mem.eql(u8, schema, "IFC4"))
+            shared ++ modern
+        else
+            shared ++ modern ++ [_][]const u8{"#15=IFCSECTIONEDSOLIDHORIZONTAL();"};
+        const bytes = document(schema, &rows);
+        const model = try Model.open(t.allocator, bytes, 1);
+        defer model.deinit();
+        const o = &model.overlay;
+        const base = model.base();
+        try t.expectEqual(.AdvancedSweptSolid, try check.shapeKind(o, base, &.{ 2, 3 }));
+        try t.expectEqual(.SolidModel, try check.shapeKind(o, base, &.{ 1, 8 }));
+        try t.expectEqual(.CSG, try check.shapeKind(o, base, &.{ 6, 7 }));
+        try t.expectError(error.MixedRepresentationTypes, check.shapeKind(o, base, &.{ 1, 7 }));
+        try t.expectError(error.MixedRepresentationTypes, check.shapeKind(o, base, &.{ 3, 10 }));
+        if (base.schema == .ifc2x3) {
+            try t.expectEqual(.SweptSolid, try check.shapeKind(o, base, &.{ 1, 2 }));
+            try t.expectEqual(.SolidModel, try check.shapeKind(o, base, &.{ 1, 2, 3 }));
+            try t.expectEqual(.SurfaceModel, try check.shapeKind(o, base, &.{ 4, 5 }));
+            try t.expectError(error.MixedRepresentationTypes, check.shapeKind(o, base, &.{ 1, 4, 5 }));
+            try t.expectError(error.MixedRepresentationTypes, check.shapeKind(o, base, &.{ 6, 8 }));
+            try t.expectError(error.InvalidRepresentationItem, check.shapeKind(o, base, &.{9}));
+        } else {
+            try t.expectEqual(.AdvancedSweptSolid, try check.shapeKind(o, base, &.{ 1, 2, 3, 13 }));
+            try t.expectEqual(.AdvancedBrep, try check.shapeKind(o, base, &.{ 4, 11 }));
+            try t.expectEqual(.SurfaceModel, try check.shapeKind(o, base, &.{ 5, 12 }));
+            try t.expectEqual(.SurfaceOrSolidModel, try check.shapeKind(o, base, &.{ 4, 5 }));
+            try t.expectEqual(.SurfaceOrSolidModel, try check.shapeKind(o, base, &.{ 1, 2, 3, 4, 5, 8, 11, 12, 13 }));
+            try t.expectEqual(.CSG, try check.shapeKind(o, base, &.{ 8, 14 }));
+            try t.expectEqual(.Clipping, try check.shapeKind(o, base, &.{ 6, 8 }));
+            try t.expectEqual(.CSG, try check.shapeKind(o, base, &.{ 6, 8, 9 }));
+            try t.expectError(error.MixedRepresentationTypes, check.shapeKind(o, base, &.{ 8, 9, 1 }));
+            try t.expectError(error.MixedRepresentationTypes, check.shapeKind(o, base, &.{ 1, 8, 9 }));
+            if (base.schema == .ifc4x3_add2)
+                try t.expectEqual(.AdvancedSweptSolid, try check.shapeKind(o, base, &.{ 1, 15 }));
+        }
+    }
+}
+
 test "bulk products resolve named classes and reject invalid attributes across schemas" {
     const Value = edit.values.Value;
     for ([_]Schema{ .ifc2x3, .ifc4, .ifc4x3_add2 }) |schema| {

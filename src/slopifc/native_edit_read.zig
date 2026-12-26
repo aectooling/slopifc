@@ -130,7 +130,7 @@ pub fn execute(owner: *session.Owner, query: Query, failed_metadata: *?MetadataR
             setRows(view, rows);
         },
         .find_guid => |guid| {
-            const slot = reader.findRootGuid(guid) orelse return error.UnknownEntity;
+            const slot = owner.findRootGuid(guid) orelse return error.UnknownEntity;
             const rows = try allocator.alloc(session.ReadRow, 1);
             rows[0] = try metadata(reader, allocator, slot);
             setRows(view, rows);

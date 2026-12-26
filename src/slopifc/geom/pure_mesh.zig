@@ -276,7 +276,10 @@ pub fn tessellateExtrudePolicy(
     const facing = vec.dot(loop_normal, sweep);
     if (@abs(facing) <= epsilon) return error.InvalidExtrude;
 
-    const cap_tris = if (rendered_caps) try triangulateRenderedLoop(scratch, loop, loop_normal, sweep) else try triangulateLoop(scratch, loop, loop_normal);
+    const cap_tris = if (rendered_caps)
+        try triangulateRenderedLoop(scratch, loop, loop_normal, sweep)
+    else
+        try triangulateLoopPolicy(scratch, loop, loop_normal, true);
     defer scratch.free(cap_tris);
     if (cap_tris.len == 0) return error.InvalidExtrude;
 
@@ -867,6 +870,15 @@ pub fn triangulateLoop(
     loop: []const Point3,
     normal: Vec3,
 ) ![][3]u32 {
+    return triangulateLoopPolicy(allocator, loop, normal, false);
+}
+
+fn triangulateLoopPolicy(
+    allocator: std.mem.Allocator,
+    loop: []const Point3,
+    normal: Vec3,
+    extrusion: bool,
+) ![][3]u32 {
     if (loop.len > std.math.maxInt(u32)) return error.MeshTooLarge;
     const axis: Vec3 = if (@abs(normal[0]) < 0.9) .{ 1, 0, 0 } else .{ 0, 1, 0 };
     const u = vec.normalize(vec.cross(axis, normal)) orelse return error.InvalidPolygon;
@@ -899,7 +911,7 @@ pub fn triangulateLoop(
     var ring: std.ArrayListUnmanaged(u32) = .empty;
     defer ring.deinit(allocator);
     for (0..loop.len) |i| try ring.append(allocator, @intCast(i));
-    return earClipRing(allocator, points, ring.items);
+    return earClipRing(allocator, points, ring.items, extrusion);
 }
 
 fn ringIndex(index: usize, len: usize, clockwise: bool) u32 {
@@ -1052,7 +1064,7 @@ fn triangulateWithHolesPolicy(
             .normal = normal,
             .drop = dominantAxis(normal),
         };
-        return earClipRingBudgeted(allocator, points, ring, &work_left, &rounded);
+        return earClipRingPolicy(false, allocator, points, ring, .{ .work_left = &work_left, .rounded = &rounded });
     }
     if (!reference and holes.len >= 16) {
         const spatial_tris = spatial_holes.triangulateSpatial(epsilon, allocator, points, outer.len, hole_lens) catch |err| switch (err) {
@@ -1078,7 +1090,7 @@ fn triangulateWithHolesPolicy(
         return spatial_tris;
     };
     defer allocator.free(ring);
-    const tris = earClipRingPolicy(reference, allocator, points, ring, &work_left, null, diverged) catch |err|
+    const tris = earClipRingPolicy(reference, allocator, points, ring, .{ .work_left = &work_left, .diverged = diverged }) catch |err|
         return if (reference or err != error.MeshTooLarge) err else triangulateRings(allocator, outer, holes, .{ 0, 0, 0 }, normal);
     errdefer allocator.free(tris);
     if (!reference) try relaxDiagonals(allocator, points, tris);
@@ -1281,7 +1293,7 @@ fn triangulateRenderedLoop(allocator: std.mem.Allocator, loop: []const Point3, n
     // so near-collinear wavy outlines do not pick collapsed stored ears.
     if (loop.len >= 256) return EarIndex.clipRounded(allocator, points, ring, &rounded);
     var work: usize = bridge_holes.max_work;
-    return earClipRingBudgeted(allocator, points, ring, &work, &rounded);
+    return earClipRingPolicy(false, allocator, points, ring, .{ .work_left = &work, .rounded = &rounded });
 }
 
 // Fallback ear choices must stay positive and nondegenerate in the f64 source
@@ -1355,12 +1367,12 @@ const EarIndex = struct {
         hi: Point2 = @splat(-std.math.inf(f64)),
         count: usize = 0,
 
-        fn outside(self: Bounds, a: Point2, b: Point2) bool {
+        fn outside(self: Bounds, a: Point2, b: Point2, tolerance: f64) bool {
             const furthest = Point2{
                 if (b[1] > a[1]) self.lo[0] else self.hi[0],
                 if (b[0] > a[0]) self.hi[1] else self.lo[1],
             };
-            return orient(a, b, furthest) < -epsilon;
+            return orient(a, b, furthest) < -tolerance;
         }
     };
     nodes: []Bounds,
@@ -1375,12 +1387,12 @@ const EarIndex = struct {
         self.budget.charge(count) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.MeshTooLarge;
     }
 
-    fn contains(self: *const EarIndex, node: usize, a: Point2, b: Point2, c: Point2, va: u32, vb: u32, vc: u32) error{ MeshTooLarge, OutOfMemory }!bool {
+    fn contains(self: *const EarIndex, node: usize, a: Point2, b: Point2, c: Point2, va: u32, vb: u32, vc: u32, clearance: f64) error{ MeshTooLarge, OutOfMemory }!bool {
         try self.charge(1);
         const bounds = self.nodes[node];
-        if (bounds.count == 0 or bounds.outside(a, b) or bounds.outside(b, c) or bounds.outside(c, a)) return false;
+        if (bounds.count == 0 or bounds.outside(a, b, epsilon) or bounds.outside(b, c, epsilon) or bounds.outside(c, a, clearance)) return false;
         const leaves = self.nodes.len / 2;
-        if (node < leaves) return try self.contains(2 * node, a, b, c, va, vb, vc) or try self.contains(2 * node + 1, a, b, c, va, vb, vc);
+        if (node < leaves) return try self.contains(2 * node, a, b, c, va, vb, vc, clearance) or try self.contains(2 * node + 1, a, b, c, va, vb, vc, clearance);
         try self.charge(block);
         const first = (node - leaves) * block;
         for (first..@min(first + block, self.ring.len)) |i| {
@@ -1388,27 +1400,22 @@ const EarIndex = struct {
             const v = self.ring[i];
             if (v == va or v == vb or v == vc) continue;
             const p = self.points[v];
-            if (blocksEar(p, a, b, c)) return true;
+            if (blocksEar(p, a, b, c, clearance)) return true;
             if (self.rounded) |caps| if (caps.blocksSource(v, va, vb, vc)) return true;
         }
         return false;
     }
 
-    fn clip(allocator: std.mem.Allocator, points: []const Point2, ring: []const u32) ![][3]u32 {
-        var budget: Budget = .{ .scratch = allocator };
-        return clipWithBudgetRounded(allocator, points, ring, &budget, null);
-    }
-
     fn clipRounded(allocator: std.mem.Allocator, points: []const Point2, ring: []const u32, rounded: *const RoundedCaps) ![][3]u32 {
         var budget: Budget = .{ .scratch = allocator };
-        return clipWithBudgetRounded(allocator, points, ring, &budget, rounded);
+        return clipWithBudgetRounded(allocator, points, ring, &budget, rounded, false);
     }
 
     fn clipWithBudget(allocator: std.mem.Allocator, points: []const Point2, ring: []const u32, budget: *Budget) ![][3]u32 {
-        return clipWithBudgetRounded(allocator, points, ring, budget, null);
+        return clipWithBudgetRounded(allocator, points, ring, budget, null, false);
     }
 
-    fn clipWithBudgetRounded(allocator: std.mem.Allocator, points: []const Point2, ring: []const u32, budget: *Budget, rounded: ?*const RoundedCaps) ![][3]u32 {
+    fn clipWithBudgetRounded(allocator: std.mem.Allocator, points: []const Point2, ring: []const u32, budget: *Budget, rounded: ?*const RoundedCaps, prefer_clearance: bool) ![][3]u32 {
         const leaves = std.math.ceilPowerOfTwo(usize, (ring.len + block - 1) / block) catch return error.MeshTooLarge;
         const levels = std.math.log2_int(usize, leaves) + 1;
         const nodes = try allocator.alloc(Bounds, 2 * leaves);
@@ -1445,16 +1452,17 @@ const EarIndex = struct {
                 const b = points[ring[i]];
                 const c = points[ring[q]];
                 try tree.charge(1);
-                const convex = orient(a, b, c) > epsilon;
+                const clearance = diagonalClearance(a, c, prefer_clearance);
+                const convex = orient(a, b, c) > clearance;
                 var supported = if (rounded) |caps| caps.supports(ring[p], ring[i], ring[q]) else true;
                 if (convex and supported and is_quad) {
                     const r = links[q].next;
-                    if (orient(a, c, points[ring[r]]) <= epsilon) supported = false;
+                    if (orient(a, c, points[ring[r]]) <= clearance) supported = false;
                     if (supported) if (rounded) |caps| if (!caps.supports(ring[p], ring[q], ring[r])) {
                         supported = false;
                     };
                 }
-                if (convex and supported and !try tree.contains(1, a, b, c, ring[p], ring[i], ring[q])) {
+                if (convex and supported and !try tree.contains(1, a, b, c, ring[p], ring[i], ring[q], clearance)) {
                     try tree.charge(levels);
                     triangle.* = .{ ring[p], ring[i], ring[q] };
                     links[p].next = q;
@@ -1481,45 +1489,65 @@ const EarIndex = struct {
     }
 };
 
-fn blocksEar(candidate: Point2, a: Point2, b: Point2, c: Point2) bool {
+// orient is twice the area. A height of one f32 epsilon times the
+// diagonal length therefore gives a preference independent of file units.
+fn diagonalClearance(a: Point2, c: Point2, prefer_clearance: bool) f64 {
+    return if (prefer_clearance) @max(epsilon, std.math.floatEps(f32) * distanceSquared2(a, c)) else epsilon;
+}
+
+fn blocksEar(candidate: Point2, a: Point2, b: Point2, c: Point2, clearance: f64) bool {
     if (distanceSquared2(candidate, a) <= epsilon or distanceSquared2(candidate, b) <= epsilon or distanceSquared2(candidate, c) <= epsilon) return false;
-    return pointInTriangle(candidate, a, b, c);
+    return pointInTriangle(candidate, a, b, c, clearance);
 }
 
 fn earClipRing(
     allocator: std.mem.Allocator,
     points: []const Point2,
     source_ring: []const u32,
+    extrusion: bool,
 ) ![][3]u32 {
-    return earClipRingBudgeted(allocator, points, source_ring, null, null);
+    // A diagonal almost through another corner can strand a collinear
+    // chain or leave slivers that flip on conversion to f32 (#362).
+    // Prefer a cut with clearance, but keep the ordinary and stored-cap
+    // paths for genuine thin features with no such triangulation.
+    var budget: EarIndex.Budget = .{ .scratch = allocator };
+    return earClipRingPolicy(false, allocator, points, source_ring, .{
+        .index_budget = &budget,
+        .prefer_clearance = extrusion,
+    }) catch |err| {
+        if (!extrusion or err != error.InvalidPolygon) return err;
+        return earClipRingPolicy(false, allocator, points, source_ring, .{ .index_budget = &budget });
+    };
 }
 
-fn earClipRingBudgeted(
-    allocator: std.mem.Allocator,
-    points: []const Point2,
-    source_ring: []const u32,
-    work_left: ?*usize,
-    rounded: ?*const RoundedCaps,
-) ![][3]u32 {
-    return earClipRingPolicy(false, allocator, points, source_ring, work_left, rounded, null);
-}
+const EarOptions = struct {
+    index_budget: ?*EarIndex.Budget = null,
+    prefer_clearance: bool = false,
+    work_left: ?*usize = null,
+    rounded: ?*const RoundedCaps = null,
+    diverged: ?*bool = null,
+};
 
 fn earClipRingPolicy(
     comptime reference: bool,
     allocator: std.mem.Allocator,
     points: []const Point2,
     source_ring: []const u32,
-    work_left: ?*usize,
-    rounded: ?*const RoundedCaps,
-    diverged: ?*bool,
+    options: EarOptions,
 ) ![][3]u32 {
+    const work_left = options.work_left;
+    const rounded = options.rounded;
+    const prefer_clearance = options.prefer_clearance;
+    const diverged = options.diverged;
     var ring: std.ArrayListUnmanaged(u32) = .empty;
     defer ring.deinit(allocator);
     try ring.appendSlice(allocator, source_ring);
     if (ringArea(points, ring.items) < 0) std.mem.reverse(u32, ring.items);
 
-    if (work_left == null and rounded == null and ring.items.len >= 256)
-        return EarIndex.clip(allocator, points, ring.items);
+    if (options.index_budget) |budget| {
+        if (ring.items.len >= 256)
+            return EarIndex.clipWithBudgetRounded(allocator, points, ring.items, budget, rounded, prefer_clearance);
+    }
 
     var tris: std.ArrayListUnmanaged([3]u32) = .empty;
     errdefer tris.deinit(allocator);
@@ -1535,11 +1563,12 @@ fn earClipRingPolicy(
                 if (left.* == 0) return error.MeshTooLarge;
                 left.* -= 1;
             }
-            if (orient(points[prev], points[curr], points[next]) <= epsilon) continue;
+            const clearance = diagonalClearance(points[prev], points[next], prefer_clearance);
+            if (orient(points[prev], points[curr], points[next]) <= clearance) continue;
             if (rounded) |caps| if (!caps.supports(prev, curr, next)) continue;
-            if (work_left != null and ring.items.len == 4) {
+            if ((work_left != null or prefer_clearance) and ring.items.len == 4) {
                 const last = ring.items[(i + 2) % 4];
-                if (orient(points[prev], points[next], points[last]) <= epsilon) {
+                if (orient(points[prev], points[next], points[last]) <= clearance) {
                     if (reference) {
                         if (diverged) |out| out.* = true;
                     } else continue;
@@ -1553,7 +1582,7 @@ fn earClipRingPolicy(
             var contains = false;
             for (ring.items) |candidate| {
                 if (candidate == prev or candidate == curr or candidate == next) continue;
-                if (blocksEar(points[candidate], points[prev], points[curr], points[next]) or
+                if (blocksEar(points[candidate], points[prev], points[curr], points[next], clearance) or
                     (if (rounded) |caps| caps.blocksSource(candidate, prev, curr, next) else false))
                 {
                     contains = true;
@@ -1624,11 +1653,11 @@ fn orient(a: Point2, b: Point2, c: Point2) f64 {
     return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
 }
 
-fn pointInTriangle(p: Point2, a: Point2, b: Point2, c: Point2) bool {
+fn pointInTriangle(p: Point2, a: Point2, b: Point2, c: Point2, clearance: f64) bool {
     const ab = orient(a, b, p);
     const bc = orient(b, c, p);
     const ca = orient(c, a, p);
-    return ab >= -epsilon and bc >= -epsilon and ca >= -epsilon;
+    return ab >= -epsilon and bc >= -epsilon and ca >= -clearance;
 }
 
 fn pointOnSegment(p: Point2, a: Point2, b: Point2) bool {
@@ -1643,6 +1672,20 @@ fn isFinitePoint(p: Point3) bool {
     return std.math.isFinite(p[0]) and std.math.isFinite(p[1]) and std.math.isFinite(p[2]);
 }
 
+test "diagonal clearance is only a preference for thin extrusions (#362)" {
+    // Every ear is thinner than f32 epsilon times its diagonal length.
+    // The heights themselves are well resolved near zero.
+    const loop = [_]Point3{
+        .{ 0, 0, 0 },         .{ 10000, 0, 0 },  .{ 10000, 0.0004, 0 },
+        .{ 5000, 0.0002, 0 }, .{ 0, 0.0004, 0 },
+    };
+    const a = std.testing.allocator;
+    var mesh = try tessellateExtrudePolicy(false, a, a, &loop, .{ 0, 0, 1 }, 1);
+    defer mesh.deinit();
+    try expectClosed(mesh);
+    try expectVolume(mesh, 3);
+}
+
 test "indexed ears match scalar clipping in both directions including partial leaf blocks" {
     const allocator = std.testing.allocator;
     var points: [514]Point2 = undefined;
@@ -1655,9 +1698,9 @@ test "indexed ears match scalar clipping in both directions including partial le
     }
     for (0..2) |_| {
         var budget = bridge_holes.max_work;
-        const scalar = try earClipRingBudgeted(allocator, &points, &ring, &budget, null);
+        const scalar = try earClipRingPolicy(false, allocator, &points, &ring, .{ .work_left = &budget });
         defer allocator.free(scalar);
-        const indexed = try earClipRing(allocator, &points, &ring);
+        const indexed = try earClipRing(allocator, &points, &ring, false);
         defer allocator.free(indexed);
         try std.testing.expectEqualSlices([3]u32, scalar, indexed);
         std.mem.reverse(u32, &ring);

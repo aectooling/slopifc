@@ -15,15 +15,34 @@ const allocator = @import("view_state.zig").edit_allocator;
 
 const max_plans = 8;
 const max_chunk = 1 << 20;
-const budget = 96 << 20;
+const default_budget = 96 << 20;
 // The donor buffer, its transferable copy and the target ABI input buffer.
 const relay_buffers: usize = 3 * max_chunk;
 var next_id: u32 = 1;
 
+fn readBudget(bytes: *const [4]u8) !usize {
+    const value = std.mem.readInt(u32, bytes, .little);
+    if (value == 0) return error.InvalidArgument;
+    return value;
+}
+
 const Memory = struct {
     live: usize = 0,
     peak: usize = 0,
-    limit: usize = budget,
+    budget: usize = default_budget,
+    reserved: usize = 0,
+    refused: bool = false,
+
+    fn classify(self: *Memory, err: anyerror) anyerror {
+        return if (err == error.OutOfMemory and self.refused) error.MemoryLimit else err;
+    }
+
+    fn fits(self: *Memory, old: usize, size: usize) bool {
+        // A failed resize/remap may fall back to alloc. Only the last attempt
+        // determines whether the allocator or the plan limit refused it.
+        self.refused = size > self.budget - self.reserved - (self.live - old);
+        return !self.refused;
+    }
 
     fn interface(self: *Memory) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -34,21 +53,21 @@ const Memory = struct {
     }
     fn alloc(ctx: *anyopaque, size: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *Memory = @ptrCast(@alignCast(ctx));
-        if (size > self.limit - self.live) return null;
+        if (!self.fits(0, size)) return null;
         const ptr = allocator.rawAlloc(size, alignment, ra) orelse return null;
         self.update(0, size);
         return ptr;
     }
     fn resize(ctx: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, size: usize, ra: usize) bool {
         const self: *Memory = @ptrCast(@alignCast(ctx));
-        if (size > self.limit - (self.live - bytes.len)) return false;
+        if (!self.fits(bytes.len, size)) return false;
         if (!allocator.rawResize(bytes, alignment, size, ra)) return false;
         self.update(bytes.len, size);
         return true;
     }
     fn remap(ctx: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, size: usize, ra: usize) ?[*]u8 {
         const self: *Memory = @ptrCast(@alignCast(ctx));
-        if (size > self.limit - (self.live - bytes.len)) return null;
+        if (!self.fits(bytes.len, size)) return null;
         const ptr = allocator.rawRemap(bytes, alignment, size, ra) orelse return null;
         self.update(bytes.len, size);
         return ptr;
@@ -101,7 +120,7 @@ const Stored = struct {
     fn clearStage(self: *Stored, registry: *Views) void {
         if (self.stage) |*stage| {
             stage.deinit(registry, self.memory.interface());
-            self.memory.limit = budget - relay_buffers;
+            self.memory.reserved = relay_buffers;
         }
         self.stage = null;
     }
@@ -195,17 +214,22 @@ const PlanRequest = extern struct {
 };
 const PlanInput = struct { request: transform.Request, expected: ?pin.Stamp, ids: []u64 };
 
-fn decode(bytes: []const u8, a: std.mem.Allocator) !PlanInput {
+fn decode(bytes: []const u8, memory: *Memory) !PlanInput {
     if (bytes.len < @sizeOf(PlanRequest)) return error.InvalidArgument;
     const head: *align(1) const PlanRequest = @ptrCast(bytes.ptr);
-    if (head.version != 1 or head.expected > 1) return error.InvalidArgument;
+    if (head.expected > 1) return error.InvalidArgument;
     const expected: ?pin.Stamp = if (head.expected == 1) .{ .owner = head.owner, .revision = head.revision, .storage = head.storage } else null;
-    const payload = bytes[@sizeOf(PlanRequest)..];
+    var payload = bytes[@sizeOf(PlanRequest)..];
+    if (head.version == 2 and payload.len >= 4) {
+        memory.budget = try readBudget(payload[0..4]);
+        payload = payload[4..];
+    } else if (head.version != 1) return error.InvalidArgument;
     const count = @as(u64, head.products) + head.branches;
     if (count * 8 != payload.len) return error.InvalidArgument;
     if (head.operation == 2 and count == 0 and head.flags > 0 and head.flags <= 3)
         return .{ .request = .{ .strip = @bitCast(head.flags) }, .expected = expected, .ids = &.{} };
     if (head.operation != 1 or head.flags != 0) return error.InvalidArgument;
+    const a = memory.interface();
     const ids = try a.alloc(u64, @intCast(count));
     errdefer a.free(ids);
     for (ids, 0..) |*id, i| {
@@ -242,17 +266,17 @@ fn beginSingle(model: *models.Model, registry: *Registry, view_id: u32, input: [
     stored.* = .{ .id = next_id, .retained = view_id != 0 };
     errdefer stored.dispose(registry.owner);
     const a = stored.memory.interface();
-    const decoded = try decode(input, a);
+    const decoded = decode(input, &stored.memory) catch |err| return stored.memory.classify(err);
     errdefer a.free(decoded.ids);
     const snapshot = try acquire(model, registry.owner, view_id, decoded.expected);
     errdefer views.releaseSnapshot(registry.owner, snapshot);
-    const stage = try a.create(SinglePlanning);
+    const stage = a.create(SinglePlanning) catch |err| return stored.memory.classify(err);
     errdefer a.destroy(stage);
     stage.snapshot = snapshot;
     stage.ids = decoded.ids;
     stage.borrow = try pin.Borrow.begin(snapshot);
     errdefer stage.borrow.end();
-    try stage.planner.init(a, &stage.borrow, decoded.request, .{});
+    stage.planner.init(a, &stage.borrow, decoded.request, .{}) catch |err| return stored.memory.classify(err);
     errdefer stage.planner.deinit();
     try registry.plans.append(allocator, stored);
     stored.planning = stage;
@@ -261,6 +285,11 @@ fn beginSingle(model: *models.Model, registry: *Registry, view_id: u32, input: [
 }
 
 fn stepSingle(registry: *Registry, stored: *Stored, quota: usize) !Response {
+    stored.memory.refused = false;
+    return advanceSingle(registry, stored, quota) catch |err| return stored.memory.classify(err);
+}
+
+fn advanceSingle(registry: *Registry, stored: *Stored, quota: usize) !Response {
     const stage = stored.planning orelse return error.NoActiveTransform;
     if (!try stage.planner.step(quota)) return .{ .id = stored.id, .span = empty.span };
     const pin_bytes = stage.snapshot.bytes;
@@ -334,7 +363,9 @@ pub export fn slopifc_wasm_edit_transform_control(handle: u32, id: u32, operatio
     const state = model.edit_abi orelse return failure(error.UnknownTransform);
     const registry: *Registry = @ptrCast(@alignCast(state.transforms orelse return failure(error.UnknownTransform)));
     const index = registry.find(id) orelse return failure(error.UnknownTransform);
-    out.* = control(model, registry, index, op, view_id, bytes) catch |err| return failure(err);
+    const memory = &registry.plans.items[index].memory;
+    memory.refused = false;
+    out.* = control(model, registry, index, op, view_id, bytes) catch |err| return failure(memory.classify(err));
     return types.ok;
 }
 
@@ -543,10 +574,17 @@ fn readStamp(bytes: *const [24]u8) pin.Stamp {
 }
 
 fn openDonor(model: *models.Model, registry: *Registry, view_id: u32, input: []const u8) !Response {
-    if (input.len != 0 and input.len != 24) return error.InvalidArgument;
+    // Optional little-endian budget follows the legacy empty or stamped request.
+    const budget = switch (input.len) {
+        0, 24 => default_budget,
+        4, 28 => try readBudget(input[input.len - 4 ..][0..4]),
+        else => return error.InvalidArgument,
+    };
+    if (budget < relay_buffers) return error.MemoryLimit;
     if (registry.donors.items.len >= max_plans or next_id == std.math.maxInt(u32)) return error.ResourceLimit;
-    const snapshot = try acquire(model, registry.owner, view_id, if (input.len == 0) null else readStamp(input[0..24]));
+    const snapshot = try acquire(model, registry.owner, view_id, if (input.len < 24) null else readStamp(input[0..24]));
     errdefer views.releaseSnapshot(registry.owner, snapshot);
+    if (snapshot.bytes > budget - relay_buffers) return error.MemoryLimit;
     const donor = try allocator.create(Donor);
     errdefer allocator.destroy(donor);
     donor.* = .{
@@ -575,7 +613,12 @@ fn openDonor(model: *models.Model, registry: *Registry, view_id: u32, input: []c
 }
 
 fn openTarget(model: *models.Model, registry: *Registry, id: u32, view_id: u32, input: []const u8) !Response {
-    if (input.len != 80) return error.InvalidArgument;
+    const budget = switch (input.len) {
+        80 => default_budget,
+        84 => try readBudget(input[80..84]),
+        else => return error.InvalidArgument,
+    };
+    if (budget < relay_buffers) return error.MemoryLimit;
     const schema = std.enums.fromInt(Schema, input[48]) orelse return error.InvalidArgument;
     const flags = input[50];
     if (input[49] > 1 or (flags != 0 and flags != 1 and flags != 3) or input[51] > 1) return error.InvalidArgument;
@@ -584,7 +627,7 @@ fn openTarget(model: *models.Model, registry: *Registry, id: u32, view_id: u32, 
     const existing = if (id == 0) null else registry.plans.items[registry.find(id) orelse return error.UnknownTransform];
     const expected = if (existing) |item| blk: {
         if (item.job != null or item.stage != null) return error.TransformActive;
-        if (item.retained != (view_id != 0)) return error.InvalidArgument;
+        if (item.retained != (view_id != 0) or item.memory.budget != budget) return error.InvalidArgument;
         const plan = &(item.merge_plan orelse return error.UnknownTransform);
         try pin.checkExpected(donor_stamp, plan.donor_stamp);
         break :blk plan.stamp;
@@ -593,19 +636,19 @@ fn openTarget(model: *models.Model, registry: *Registry, id: u32, view_id: u32, 
     errdefer views.releaseSnapshot(registry.owner, snapshot);
     if (snapshot.stamp.owner == donor_stamp.owner) return error.WrongOwner;
     const pin_bytes = snapshot.bytes +| std.mem.readInt(u64, input[72..80], .little);
-    if (pin_bytes > budget - relay_buffers) return error.ResourceLimit;
-    const limit = budget - relay_buffers - @as(usize, @intCast(pin_bytes));
-    if (existing) |held| if (held.memory.live > limit) return error.ResourceLimit;
+    if (pin_bytes > budget - relay_buffers) return error.MemoryLimit;
+    const reserved = relay_buffers + @as(usize, @intCast(pin_bytes));
+    if (existing) |held| if (held.memory.live > budget - reserved) return error.MemoryLimit;
     const item = existing orelse blk: {
         if (registry.plans.items.len >= max_plans or next_id == std.math.maxInt(u32)) return error.ResourceLimit;
         const created = try allocator.create(Stored);
         errdefer allocator.destroy(created);
-        created.* = .{ .id = next_id, .retained = view_id != 0, .memory = .{ .limit = budget - relay_buffers } };
+        created.* = .{ .id = next_id, .retained = view_id != 0, .memory = .{ .budget = budget } };
         try registry.plans.append(allocator, created);
         next_id += 1;
         break :blk created;
     };
-    item.memory.limit = limit;
+    item.memory.reserved = reserved;
     item.stage = .{
         .snapshot = snapshot,
         .relay = .{ .stamp = donor_stamp, .schema = schema, .bom = input[49] != 0 },
@@ -675,10 +718,11 @@ fn relayControl(model: *models.Model, registry: *Registry, id: u32, op: RelayOpe
         .target_add, .target_plan => {
             const item = registry.plans.items[registry.find(id) orelse return error.UnknownTransform];
             if (item.job != null) return error.TransformActive;
-            if (op == .target_plan) return finishPlan(item, registry);
+            item.memory.refused = false;
+            if (op == .target_plan) return finishPlan(item, registry) catch |err| return item.memory.classify(err);
             const stage = if (item.stage) |*held| held else return error.NoActiveTransform;
             if (stage.planning != null) return error.TransformActive;
-            try stage.add(item.memory.interface(), input);
+            stage.add(item.memory.interface(), input) catch |err| return item.memory.classify(err);
         },
     }
     return empty;

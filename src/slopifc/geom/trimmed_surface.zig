@@ -1856,6 +1856,7 @@ pub fn append(ctx: *Context, e: Entity, same_sense: bool, authored: []const []co
     var around: usize = 0;
     for (loops, 0..) |loop, i| {
         rings[i] = try surface.unwrap(ctx, loop);
+        if (surface == .spline and loops.len == 1) try ctx.rulings.adjust(ctx, &surface.spline.net, loop);
         if (!rings[i].wraps(wraps)) continue;
         // Bring the loops of a band to the front.
         if (around == 2) return unsupported;

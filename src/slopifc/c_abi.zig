@@ -25,6 +25,16 @@ const Schema = @import("schema/metadata.zig").Schema;
 const c_allocator = std.heap.c_allocator;
 const abi_allocator = c_allocator;
 
+// Shared with the public native ABI without importing its other exports.
+pub const Text = extern struct { abi_version: u32 = 1, descriptor_size: u32 = @sizeOf(Text), reserved: u64 = 0, ptr: ?[*]const u8 = null, len: u64 = 0 };
+
+/// Borrow the geometry/clash cancellation flag while Python holds the edit
+/// token alive. Null means cancellation was already requested.
+pub export fn slopifc_python_cancellation_flag(token: *const @import("native_edit_session.zig").Cancellation) ?*const std.atomic.Value(u32) {
+    if (token.requested.load(.acquire) != 0) return null;
+    return &token.requested;
+}
+
 threadlocal var last_err_buf: [1024]u8 = undefined;
 threadlocal var last_err_len: usize = 0;
 
@@ -249,6 +259,7 @@ pub export fn slopifc_python_close_owned(holder: ?*?*anyopaque, kind: u32, len: 
         11 => @import("analytic/native.zig").slopifc_analytic_result_close(@ptrCast(@alignCast(value))),
         12 => @import("semantic/table_abi.zig").slopifc_property_table_close(@ptrCast(@alignCast(value))),
         13 => @import("semantic/table_abi.zig").slopifc_column_table_close(@ptrCast(@alignCast(value))),
+        14 => @import("native_clash.zig").slopifc_native_clash_report_close(@ptrCast(@alignCast(value))),
         else => return,
     }
     owner.* = null;

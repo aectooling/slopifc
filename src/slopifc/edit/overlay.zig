@@ -263,6 +263,7 @@ pub const EditOverlay = struct {
     last_delete_refusal: ?*@import("delete_check.zig").Refusal = null,
     complete_delete_refusal: bool = false,
     reference_index: ?reference.Index = null,
+    guid_index: @import("guid_index.zig").Index = .{},
     /// Optional complete base index for delete checks, built on request or
     /// after repeated full scans.
     delete_cache: ?delete_index.Cache = null,
@@ -484,6 +485,7 @@ pub const EditOverlay = struct {
         self.clearDeleteRefusal();
         self.allocator.free(self.last_required_inverses);
         self.abort();
+        self.guid_index.clear(self.allocator);
         if (self.delete_cache) |*cache| cache.deinit();
         self.releaseReferenceIndex();
         for (self.history.items) |*transaction| {
@@ -663,6 +665,7 @@ pub const EditOverlay = struct {
     }
     pub fn abort(self: *EditOverlay) void {
         if (self.pending) |*pending| {
+            if (self.guid_index.staged != 0) self.guid_index.clear(self.allocator);
             for (pending.changes.items) |change| self.markReferenceDirty(change.row);
             self.arena.rewind(pending.mark);
             if (pending.bulk_batch) |*batch| batch.release(self.allocator);
@@ -1020,10 +1023,10 @@ pub const EditOverlay = struct {
     }
 
     pub fn createTyped(self: *EditOverlay, base: Base, name: []const u8, attributes: []const values.Value) !u64 {
-        return checks.create(self, base, name, attributes);
+        return checks.create(.immediate, self, base, name, attributes);
     }
     pub fn createTypedAt(self: *EditOverlay, base: Base, id: u64, name: []const u8, attributes: []const values.Value) !u32 {
-        return checks.createAt(self, base, id, name, attributes);
+        return checks.createAt(.immediate, self, base, id, name, attributes);
     }
     pub fn setAttribute(self: *EditOverlay, base: Base, id: u64, index: u32, value: values.Value) !void {
         return checks.set(self, base, id, index, value);
@@ -1477,6 +1480,7 @@ pub const EditOverlay = struct {
         const delta = self.prepareDeleteDelta(pending.changes.items, .forward);
         // No fallible operations below this line. Log branch storage is retained.
         self.publishDeleteDelta(delta, pending.changes.items, .forward);
+        self.guid_index.publish(self.allocator, revision, pending.changes.items.len);
         counts = per_type.iterator();
         while (counts.next()) |item| {
             const result = self.per_type_appended.getOrPutAssumeCapacity(item.key_ptr.*);

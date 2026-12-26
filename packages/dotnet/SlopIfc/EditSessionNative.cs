@@ -440,6 +440,8 @@ internal static unsafe partial class EditNative
 
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_remove_product")]
     internal static partial uint RemoveProduct(EditModelHandle model, ulong id, uint flags, EditHelperOptions* options, out nint result, out nint error);
+    [LibraryImport(Library, EntryPoint = "slopifc_native_edit_remove_products")]
+    internal static partial uint RemoveProducts(EditModelHandle model, ulong* ids, ulong count, uint flags, EditHelperOptions* options, out nint result, out nint error);
 
     [LibraryImport(Library, EntryPoint = "slopifc_native_edit_remove_relationship_member")]
     internal static partial uint RemoveRelationshipMember(EditModelHandle model, ulong relationship, ulong member, uint cascade, EditHelperOptions* options, out nint result, out nint error);
