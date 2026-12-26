@@ -93,6 +93,11 @@ internal sealed partial class EditReader(EditModelHandle handle, bool immutable)
     private EntityRow? Row(ulong id, bool required)
     {
         using var lease = Lease();
+        return RowLeased(id, required);
+    }
+
+    private EntityRow? RowLeased(ulong id, bool required)
+    {
         var status = EditNative.FindEntity(handle, id, out var result, out var error);
         using var owned = new EditResult(result);
         if (status == (uint)IfcEditErrorCode.UnknownEntity && !required) { EditNative.ErrorRelease(error); return null; }
@@ -346,7 +351,7 @@ internal sealed partial class EditReader(EditModelHandle handle, bool immutable)
             Array.AsReadOnly(root.GetProperty("opaqueTypes").EnumerateArray().Select(type => type.GetString()!).ToArray()));
     }
 
-    AttributeIndices IEntityBackend.AttributeIndices { get; } = new();
+    private readonly AttributeIndices attributeIndices = new();
     uint IEntityBackend.EntityTypeId(ulong id) => Row(id, true)!.Value.TypeId;
     uint IEntityBackend.EntityAttributeCount(ulong id) => Row(id, true)!.Value.AttributeCount;
     string? IEntityBackend.EntityGlobalId(ulong id) => Row(id, true)!.Value.Guid;
@@ -364,14 +369,27 @@ internal sealed partial class EditReader(EditModelHandle handle, bool immutable)
         }
     }
 
+    private unsafe string AttributeNameLeased(ulong id, uint index)
+    {
+        var status = EditNative.GetAttributeName(handle, id, index, out var result, out var error);
+        using var owned = new EditResult(result);
+        EditNative.Check(status, error);
+        return Encoding.UTF8.GetString(owned.Bytes());
+    }
+
     unsafe string IEntityBackend.AttributeName(ulong id, ulong index)
     {
         if (index > uint.MaxValue) throw new IfcEditException(IfcEditErrorCode.AttributeIndex, $"Attribute index {index} is out of range.");
         using var lease = Lease();
-        var status = EditNative.GetAttributeName(handle, id, (uint)index, out var result, out var error);
-        using var owned = new EditResult(result);
-        EditNative.Check(status, error);
-        return Encoding.UTF8.GetString(owned.Bytes());
+        return AttributeNameLeased(id, (uint)index);
+    }
+
+    private uint ResolveAttributeIndexLeased(ulong id, string name, out EntityRow row)
+    {
+        row = RowLeased(id, true)!.Value;
+        return attributeIndices.Resolve(row.TypeId, row.AttributeCount, (reader: this, id, row.TypeName), name,
+            static (s, i) => s.reader.AttributeNameLeased(s.id, i),
+            static s => s.TypeName);
     }
 
     [LibraryImport(Native.Library, EntryPoint = "slopifc_native_edit_read_value")]
@@ -384,6 +402,11 @@ internal sealed partial class EditReader(EditModelHandle handle, bool immutable)
         for (var i = 0; i < path.Length; i++)
             indices[i] = path[i] <= uint.MaxValue ? (uint)path[i] : throw new IfcEditException(IfcEditErrorCode.AttributeIndex, $"Value path index {path[i]} is out of range.");
         using var lease = Lease();
+        return ValueLeased(id, indices);
+    }
+
+    private unsafe IfcValue ValueLeased(ulong id, ReadOnlySpan<uint> indices)
+    {
         fixed (uint* p = indices)
         {
             // The result owns the text that the value points to.
@@ -394,24 +417,41 @@ internal sealed partial class EditReader(EditModelHandle handle, bool immutable)
         }
     }
 
-    unsafe IReadOnlyList<IfcValue> IEntityBackend.ReadList(ulong id, string name, ReadOnlySpan<ulong> basePath)
+    unsafe IfcValue IEntityBackend.ReadNamedValue(ulong id, string name, ReadOnlySpan<ulong> subPath)
     {
-        if (basePath.IsEmpty) throw new ArgumentException("An attribute index is required.", nameof(basePath));
-        Span<uint> indices = basePath.Length <= 16 ? stackalloc uint[basePath.Length] : new uint[basePath.Length];
-        for (var i = 0; i < basePath.Length; i++)
-            indices[i] = basePath[i] <= uint.MaxValue ? (uint)basePath[i] : throw new IfcEditException(IfcEditErrorCode.AttributeIndex, $"Value path index {basePath[i]} is out of range.");
-        // Single locked native read against one committed revision, decoded in one O(N) pass.
         using var lease = Lease();
+        var attributeIndex = ResolveAttributeIndexLeased(id, name, out _);
+        Span<uint> indices = subPath.Length < 16 ? stackalloc uint[subPath.Length + 1] : new uint[subPath.Length + 1];
+        indices[0] = attributeIndex;
+        for (var i = 0; i < subPath.Length; i++)
+            indices[i + 1] = subPath[i] <= uint.MaxValue ? (uint)subPath[i] : throw new IfcEditException(IfcEditErrorCode.AttributeIndex, $"Value path index {subPath[i]} is out of range.");
+        return ValueLeased(id, indices);
+    }
+
+    unsafe IReadOnlyList<IfcValue> IEntityBackend.ReadNamedList(ulong id, string name, ReadOnlySpan<ulong> subPath)
+    {
+        // Single lease across name resolution and one locked native read against one committed revision,
+        // decoded in a single O(N) pass.
+        using var lease = Lease();
+        var attributeIndex = ResolveAttributeIndexLeased(id, name, out var row);
+        Span<ulong> basePath = subPath.Length < 16 ? stackalloc ulong[subPath.Length + 1] : new ulong[subPath.Length + 1];
+        basePath[0] = attributeIndex;
+        subPath.CopyTo(basePath[1..]);
+        Span<uint> indices = basePath.Length <= 16 ? stackalloc uint[basePath.Length] : new uint[basePath.Length];
+        indices[0] = attributeIndex;
+        for (var i = 0; i < subPath.Length; i++)
+            indices[i + 1] = subPath[i] <= uint.MaxValue ? (uint)subPath[i] : throw new IfcEditException(IfcEditErrorCode.AttributeIndex, $"Value path index {subPath[i]} is out of range.");
         fixed (uint* p = indices)
         {
             var status = ReadValueNative(handle, id, p, (ulong)indices.Length, out var result, out var error);
             using var owned = new EditResult(result);
             EditNative.Check(status, error);
-            return DecodeListValueJson(owned.Bytes(), id, name, basePath);
+            return DecodeListValueJson(owned.Bytes(), id, row.TypeName, name, basePath);
         }
     }
 
-    private IReadOnlyList<IfcValue> DecodeListValueJson(ReadOnlySpan<byte> bytes, ulong id, string name, ReadOnlySpan<ulong> basePath)
+    private static IReadOnlyList<IfcValue> DecodeListValueJson(ReadOnlySpan<byte> bytes, ulong id, string typeName,
+        string name, ReadOnlySpan<ulong> basePath)
     {
         var json = new Utf8JsonReader(bytes, new JsonReaderOptions { MaxDepth = 256 });
         if (!json.Read() || json.TokenType != JsonTokenType.StartObject)
@@ -427,10 +467,7 @@ internal sealed partial class EditReader(EditModelHandle handle, bool immutable)
                 kind = ParseValueKind(ref json);
                 if (kind == IfcValueKind.Omitted) return Array.Empty<IfcValue>();
                 if (kind != IfcValueKind.List)
-                {
-                    var typeName = Row(id, false)?.TypeName ?? "entity";
                     throw IfcEntityRef.NonListException(name, basePath, typeName, id, kind.Value);
-                }
             }
             else if (json.ValueTextEquals("values"u8))
             {

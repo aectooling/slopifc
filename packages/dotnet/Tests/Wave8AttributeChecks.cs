@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Reflection;
 using System.Text;
 using SlopIfc;
 
@@ -447,6 +449,36 @@ internal static class Wave8AttributeChecks
             $"#266: eager Dispose during in-flight GetAttributes lets read finish (count={completedCount}, error={readError?.GetType().Name})");
         Throws<ObjectDisposedException>(() => _ = points.GetAttributes("CoordList"), check,
             "#266: subsequent GetAttributes after Dispose throws ObjectDisposedException");
+
+        // Round-2 P2: cold-cache disposal immediately after AttributeIndices inserts the type entry
+        // must still finish cleanly because the same HandleLease spans name resolution and value/list reads.
+        const BindingFlags nonPublic = BindingFlags.NonPublic | BindingFlags.Instance;
+        var cacheField = typeof(IfcModel).GetFields(nonPublic).Single(f => f.FieldType.Name == "AttributeIndices");
+        var byTypeField = cacheField.FieldType.GetField("byType", nonPublic)!;
+        for (var round = 0; round < 10; round++)
+        {
+            using var coldList = IfcModel.Open(bytes);
+            var entity = coldList.Find(1)!.Value;
+            var typeId = entity.TypeId;
+            var cache = (ConcurrentDictionary<uint, ConcurrentDictionary<string, uint>>)byTypeField.GetValue(cacheField.GetValue(coldList))!;
+            var task = Task.Run(() => entity.GetAttributes("CoordList").Count);
+            while (!cache.ContainsKey(typeId) && !task.IsCompleted) Thread.SpinWait(1);
+            coldList.Dispose();
+            var count = task.GetAwaiter().GetResult();
+            check(count == rowCount, $"#266: cold-cache GetAttributes finished after Dispose (round {round}, count={count})");
+        }
+        for (var round = 0; round < 10; round++)
+        {
+            using var coldValue = IfcModel.Open(bytes);
+            var entity = coldValue.Find(1)!.Value;
+            var typeId = entity.TypeId;
+            var cache = (ConcurrentDictionary<uint, ConcurrentDictionary<string, uint>>)byTypeField.GetValue(cacheField.GetValue(coldValue))!;
+            var task = Task.Run(() => entity.GetAttribute("CoordList", 0, 1).Real);
+            while (!cache.ContainsKey(typeId) && !task.IsCompleted) Thread.SpinWait(1);
+            coldValue.Dispose();
+            var value = task.GetAwaiter().GetResult();
+            check(value == 2.0, $"#266: cold-cache GetAttribute(name, path) finished after Dispose (round {round}, value={value})");
+        }
     }
 
     // Round-1 finding #3: O(N) list materialization across IfcModel, IfcEditModel, and IfcEditedModel.

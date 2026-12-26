@@ -125,9 +125,7 @@ public readonly struct IfcEntityRef : IEquatable<IfcEntityRef>
     public IfcValue GetAttribute(string name)
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
-        ulong attributeIndex = ResolveAttributeIndex(name);
-        ReadOnlySpan<ulong> path = [attributeIndex];
-        return Owner.Value(ExpressId, path);
+        return Owner.ReadNamedValue(ExpressId, name, default);
     }
     /// <summary>Read all elements of a named list attribute. Returns an empty list when the attribute
     /// is an empty list <c>()</c> or omitted <c>$</c>, and throws <see cref="InvalidOperationException"/>
@@ -135,15 +133,13 @@ public readonly struct IfcEntityRef : IEquatable<IfcEntityRef>
     public IReadOnlyList<IfcValue> GetAttributes(string name)
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
-        ulong attributeIndex = ResolveAttributeIndex(name);
-        ReadOnlySpan<ulong> path = [attributeIndex];
-        return Owner.ReadList(ExpressId, name, path);
+        return Owner.ReadNamedList(ExpressId, name, default);
     }
 
-    internal uint ResolveAttributeIndex(string name) => Owner.AttributeIndices.Resolve(this, name);
-    internal IfcValue ReadAttributeValue(ReadOnlySpan<ulong> path) => Owner.Value(ExpressId, path);
-    internal IReadOnlyList<IfcValue> ReadAttributeList(string name, ReadOnlySpan<ulong> basePath) =>
-        Owner.ReadList(ExpressId, name, basePath);
+    internal IfcValue ReadNamedAttributeValue(string name, ReadOnlySpan<ulong> subPath) =>
+        Owner.ReadNamedValue(ExpressId, name, subPath);
+    internal IReadOnlyList<IfcValue> ReadNamedAttributeList(string name, ReadOnlySpan<ulong> subPath) =>
+        Owner.ReadNamedList(ExpressId, name, subPath);
 
     internal static InvalidOperationException NonListException(string name, ReadOnlySpan<ulong> basePath,
         string typeName, ulong expressId, IfcValueKind kind)
@@ -173,9 +169,8 @@ public static class IfcEntityRefExtensions
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
         ArgumentOutOfRangeException.ThrowIfNegative(index);
-        ulong attributeIndex = entity.ResolveAttributeIndex(name);
-        ReadOnlySpan<ulong> path = [attributeIndex, (ulong)index];
-        return entity.ReadAttributeValue(path);
+        ReadOnlySpan<ulong> subPath = [(ulong)index];
+        return entity.ReadNamedAttributeValue(name, subPath);
     }
 
     /// <summary>Read an attribute or nested element by its EXPRESS name and child index path.</summary>
@@ -183,16 +178,7 @@ public static class IfcEntityRefExtensions
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
         ArgumentNullException.ThrowIfNull(path);
-        ulong attributeIndex = entity.ResolveAttributeIndex(name);
-        if (path.Length == 0)
-        {
-            ReadOnlySpan<ulong> single = [attributeIndex];
-            return entity.ReadAttributeValue(single);
-        }
-        Span<ulong> full = path.Length < 16 ? stackalloc ulong[path.Length + 1] : new ulong[path.Length + 1];
-        full[0] = attributeIndex;
-        path.CopyTo(full[1..]);
-        return entity.ReadAttributeValue(full);
+        return entity.ReadNamedAttributeValue(name, path);
     }
 
     /// <summary>Read all elements of a nested list reached from a named attribute by zero-based index.
@@ -202,9 +188,8 @@ public static class IfcEntityRefExtensions
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
         ArgumentOutOfRangeException.ThrowIfNegative(index);
-        ulong attributeIndex = entity.ResolveAttributeIndex(name);
-        ReadOnlySpan<ulong> path = [attributeIndex, (ulong)index];
-        return entity.ReadAttributeList(name, path);
+        ReadOnlySpan<ulong> subPath = [(ulong)index];
+        return entity.ReadNamedAttributeList(name, subPath);
     }
 
     /// <summary>Read all elements of a named list attribute or nested list at <paramref name="path"/>.
@@ -214,11 +199,7 @@ public static class IfcEntityRefExtensions
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
         ArgumentNullException.ThrowIfNull(path);
-        ulong attributeIndex = entity.ResolveAttributeIndex(name);
-        Span<ulong> full = path.Length < 16 ? stackalloc ulong[path.Length + 1] : new ulong[path.Length + 1];
-        full[0] = attributeIndex;
-        path.CopyTo(full[1..]);
-        return entity.ReadAttributeList(name, full);
+        return entity.ReadNamedAttributeList(name, path);
     }
 }
 
@@ -228,25 +209,24 @@ internal sealed class AttributeIndices
 {
     private readonly ConcurrentDictionary<uint, ConcurrentDictionary<string, uint>> byType = new();
 
-    internal uint Resolve(IfcEntityRef entity, string name)
+    internal uint Resolve<TState>(uint typeId, uint attributeCount, TState state, string name,
+        Func<TState, uint, string> attributeName, Func<TState, string> typeName)
     {
-        var indices = byType.GetOrAdd(entity.TypeId, static _ => new(StringComparer.OrdinalIgnoreCase));
+        var indices = byType.GetOrAdd(typeId, static _ => new(StringComparer.OrdinalIgnoreCase));
         if (indices.TryGetValue(name, out uint index)) return index;
-        var count = entity.AttributeCount;
-        for (uint i = 0; i < count; i++)
+        for (uint i = 0; i < attributeCount; i++)
         {
-            var key = entity.GetAttributeName(i);
+            var key = attributeName(state, i);
             indices.TryAdd(key, i);
             if (string.Equals(key, name, StringComparison.OrdinalIgnoreCase)) return i;
         }
-        throw new ArgumentException($"{entity.TypeName} has no attribute named '{name}'.", nameof(name));
+        throw new ArgumentException($"{typeName(state)} has no attribute named '{name}'.", nameof(name));
     }
 }
 
 /// <summary>The per-entity reads behind <see cref="IfcEntityRef"/>.</summary>
 internal interface IEntityBackend
 {
-    AttributeIndices AttributeIndices { get; }
     string EntityTypeName(ulong id);
     uint EntityTypeId(ulong id);
     uint EntityAttributeCount(ulong id);
@@ -254,7 +234,8 @@ internal interface IEntityBackend
     bool IsA(ulong id, string typeName);
     string AttributeName(ulong id, ulong index);
     IfcValue Value(ulong id, ReadOnlySpan<ulong> path);
-    IReadOnlyList<IfcValue> ReadList(ulong id, string name, ReadOnlySpan<ulong> basePath);
+    IfcValue ReadNamedValue(ulong id, string name, ReadOnlySpan<ulong> subPath);
+    IReadOnlyList<IfcValue> ReadNamedList(ulong id, string name, ReadOnlySpan<ulong> subPath);
 }
 
 internal sealed class EntityList(IEntityBackend owner, ulong[] ids) : IReadOnlyList<IfcEntityRef>
@@ -612,14 +593,22 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
         }
     }
 
+    private readonly AttributeIndices attributeIndices = new();
+
     private static NativeEntity Entity(nint file, ulong id)
     {
         Native.Check(Native.Entity(file, id, out var row));
         row.Validate();
         return row;
     }
+    private uint ResolveAttributeIndex(nint file, ulong id, string name, out NativeEntity row)
+    {
+        row = Entity(file, id);
+        return attributeIndices.Resolve(row.TypeId, row.AttributeCount, (file, id, row.TypeName), name,
+            static (s, i) => { Native.Check(Native.AttributeName(s.file, s.id, i, out var attr)); return attr.Decode(); },
+            static s => Native.Decode(s.TypeName));
+    }
     string IEntityBackend.EntityTypeName(ulong id) { using var lease = Lease(); return Native.Decode(Entity(lease.Pointer, id).TypeName); }
-    AttributeIndices IEntityBackend.AttributeIndices { get; } = new();
     uint IEntityBackend.EntityTypeId(ulong id) { using var lease = Lease(); return Entity(lease.Pointer, id).TypeId; }
     uint IEntityBackend.EntityAttributeCount(ulong id) { using var lease = Lease(); return Entity(lease.Pointer, id).AttributeCount; }
     string? IEntityBackend.EntityGlobalId(ulong id) => DescribeIdentity(id).GlobalId;
@@ -649,16 +638,28 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
         using var lease = Lease();
         fixed (ulong* p = path) { Native.Check(Native.Value(lease.Pointer, id, p, (ulong)path.Length, out var value)); return value.Copy(); }
     }
-    unsafe IReadOnlyList<IfcValue> IEntityBackend.ReadList(ulong id, string name, ReadOnlySpan<ulong> basePath)
+    unsafe IfcValue IEntityBackend.ReadNamedValue(ulong id, string name, ReadOnlySpan<ulong> subPath)
     {
-        if (basePath.IsEmpty) throw new ArgumentException("An attribute index is required.", nameof(basePath));
         using var lease = Lease();
+        ulong attributeIndex = ResolveAttributeIndex(lease.Pointer, id, name, out _);
+        Span<ulong> full = subPath.Length < 16 ? stackalloc ulong[subPath.Length + 1] : new ulong[subPath.Length + 1];
+        full[0] = attributeIndex;
+        subPath.CopyTo(full[1..]);
+        fixed (ulong* p = full) { Native.Check(Native.Value(lease.Pointer, id, p, (ulong)full.Length, out var value)); return value.Copy(); }
+    }
+    unsafe IReadOnlyList<IfcValue> IEntityBackend.ReadNamedList(ulong id, string name, ReadOnlySpan<ulong> subPath)
+    {
+        using var lease = Lease();
+        ulong attributeIndex = ResolveAttributeIndex(lease.Pointer, id, name, out var row);
+        Span<ulong> basePath = subPath.Length < 16 ? stackalloc ulong[subPath.Length + 1] : new ulong[subPath.Length + 1];
+        basePath[0] = attributeIndex;
+        subPath.CopyTo(basePath[1..]);
         NativeValue raw;
         fixed (ulong* p = basePath) Native.Check(Native.Value(lease.Pointer, id, p, (ulong)basePath.Length, out raw));
         var descriptor = raw.Copy();
         if (descriptor.Kind == IfcValueKind.Omitted) return Array.Empty<IfcValue>();
         if (descriptor.Kind != IfcValueKind.List)
-            throw IfcEntityRef.NonListException(name, basePath, Native.Decode(Entity(lease.Pointer, id).TypeName), id, descriptor.Kind);
+            throw IfcEntityRef.NonListException(name, basePath, Native.Decode(row.TypeName), id, descriptor.Kind);
         if (descriptor.ChildCount == 0) return Array.Empty<IfcValue>();
         var count = checked((int)descriptor.ChildCount);
         var items = new IfcValue[count];
