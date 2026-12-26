@@ -1,0 +1,249 @@
+import { readFileSync } from 'node:fs'
+import { describe, expect, it } from 'vitest'
+
+import { createSlopIfc } from '../src/index.js'
+
+const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
+
+const concatChunks = (chunks: readonly Uint8Array[]) => {
+  const total = chunks.reduce((sum, c) => sum + c.length, 0)
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.length
+  }
+  return out
+}
+
+const countType = (text: string, type: string) => text.split(`=${type}(`).length - 1
+
+async function mergeAndValidate(targetBytes: Uint8Array, donorBytes: Uint8Array) {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const [target, donor] = await Promise.all([
+    runtime.openSession(targetBytes, { worker: false }),
+    runtime.openSession(donorBytes, { worker: false }),
+  ])
+  try {
+    const plan = await target.planTransform({ kind: 'merge', donor })
+    try {
+      if (plan.conflict !== null) {
+        return { conflict: plan.conflict, outputRows: plan.outputRows, text: null as string | null }
+      }
+      const chunks: Uint8Array[] = []
+      await target.writeTransform(plan, chunk => { chunks.push(chunk.slice()) })
+      const out = concatChunks(chunks)
+      const reopened = await runtime.openSession(out, { worker: false })
+      try {
+        const report = await reopened.validate()
+        expect(report.verdict).not.toBe('invalid')
+        if (report.format_version === 2) {
+          expect(report.counts.error_findings).toBe(0)
+        } else {
+          expect(report.diagnostics.filter(d => d.code !== 110 && d.severity === 'error')).toEqual([])
+        }
+      } finally {
+        await reopened.dispose()
+      }
+      return { conflict: null, outputRows: plan.outputRows, text: new TextDecoder().decode(out) }
+    } finally {
+      await plan.release()
+    }
+  } finally {
+    await target.dispose()
+    await donor.dispose()
+  }
+}
+
+describe('merge unit union and conflict diagnostics (#249)', () => {
+  const makeUnitFile = (what: string, units: string, extra = '') => new TextEncoder().encode(
+    `ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;DATA;\n` +
+    `#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);#3=IFCUNITASSIGNMENT((${units}));\n` +
+    `#4=IFCAXIS2PLACEMENT3D(#6,$,$);#6=IFCCARTESIANPOINT((0.,0.,0.));#7=IFCLOCALPLACEMENT($,#4);\n` +
+    `#20=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);#21=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);${units.includes('#22') ? '#22=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);' : ''}\n` +
+    extra +
+    `#10=IFCBUILDING('0000000000000000000010',$,'House',$,$,#7,$,$,.ELEMENT.,$,$,$);\n` +
+    `#13=IFCRELAGGREGATES('${what}000000000000000000013',$,$,$,#1,(#10));#14=IFCDOOR('${what}000000000000000000014',$,'Door',$,$,#7,$,$,2100.,900.,.DOOR.,.SINGLE_SWING_LEFT.,$);\n` +
+    `#15=IFCRELCONTAINEDINSPATIALSTRUCTURE('${what}000000000000000000015',$,$,$,(#14),#10);ENDSEC;END-ISO-10303-21;\n`,
+  )
+
+  it('merges files whose unit lists differ in length when no unit contradicts', async () => {
+    for (const [a, b, expectedUnits] of [
+      ['#20,#21', '#20,#21', 2],
+      ['#20,#21', '#21,#20', 2],
+      ['#20,#21,#22', '#20,#21', 3],
+      ['#20,#21', '#20,#21,#22', 3],
+    ] as const) {
+      const res = await mergeAndValidate(makeUnitFile('1', a), makeUnitFile('2', b))
+      expect(res.conflict).toBeNull()
+      expect(res.text).not.toBeNull()
+      expect(countType(res.text!, 'IFCUNITASSIGNMENT')).toBe(1)
+      expect(countType(res.text!, 'IFCSIUNIT')).toBe(expectedUnits)
+    }
+  })
+
+  it('names the conflicting UnitType and catches omitted-unit measures and quantities', async () => {
+    // 1. Contradicting LENGTHUNIT (mm vs m).
+    const donorMetre = new TextEncoder().encode(
+      `ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;DATA;\n` +
+      `#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);#3=IFCUNITASSIGNMENT((#20,#21));\n` +
+      `#4=IFCAXIS2PLACEMENT3D(#6,$,$);#6=IFCCARTESIANPOINT((0.,0.,0.));#7=IFCLOCALPLACEMENT($,#4);\n` +
+      `#20=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#21=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);\n` +
+      `#10=IFCBUILDING('0000000000000000000010',$,'House',$,$,#7,$,$,.ELEMENT.,$,$,$);\n` +
+      `#13=IFCRELAGGREGATES('2000000000000000000013',$,$,$,#1,(#10));ENDSEC;END-ISO-10303-21;\n`,
+    )
+    const lengthConflict = await mergeAndValidate(makeUnitFile('1', '#20,#21,#22'), donorMetre)
+    expect(lengthConflict.conflict).not.toBeNull()
+    expect(lengthConflict.conflict!.kind).toBe('incompatible_units')
+    expect(lengthConflict.conflict!.role).toBe('LENGTHUNIT')
+
+    // 2. Donor omits MASSUNIT while using unitless IFCMASSMEASURE -> refused with role MASSUNIT.
+    const donorUnitlessMass = makeUnitFile(
+      '2', '#20,#21',
+      "#30=IFCPROPERTYSINGLEVALUE('Weight',$,IFCMASSMEASURE(42.),$);\n" +
+      "#31=IFCPROPERTYSET('2000000000000000000031',$,'Pset_Mass',$,(#30));\n" +
+      "#32=IFCRELDEFINESBYPROPERTIES('2000000000000000000032',$,$,$,(#10),#31);\n",
+    )
+    const massConflict = await mergeAndValidate(makeUnitFile('1', '#20,#21,#22'), donorUnitlessMass)
+    expect(massConflict.conflict).not.toBeNull()
+    expect(massConflict.conflict!.kind).toBe('incompatible_units')
+    expect(massConflict.conflict!.role).toBe('MASSUNIT')
+    expect(massConflict.conflict!.side).toBe('donor')
+
+    // 3. Donor omits MASSUNIT while using unitless IfcQuantityWeight -> refused with role MASSUNIT.
+    const donorUnitlessQty = makeUnitFile(
+      '2', '#20,#21',
+      "#30=IFCQUANTITYWEIGHT('NetWeight',$,$,42.,$);\n" +
+      "#31=IFCELEMENTQUANTITY('2000000000000000000031',$,'Qto_Mass',$,$,(#30));\n" +
+      "#32=IFCRELDEFINESBYPROPERTIES('2000000000000000000032',$,$,$,(#10),#31);\n",
+    )
+    const qtyConflict = await mergeAndValidate(makeUnitFile('1', '#20,#21,#22'), donorUnitlessQty)
+    expect(qtyConflict.conflict).not.toBeNull()
+    expect(qtyConflict.conflict!.kind).toBe('incompatible_units')
+    expect(qtyConflict.conflict!.role).toBe('MASSUNIT')
+
+    // 4. Donor omits MASSUNIT but sets an explicit Unit on the property -> succeeds.
+    const donorExplicitMass = makeUnitFile(
+      '2', '#20,#21',
+      "#29=IFCSIUNIT(*,.MASSUNIT.,$,.GRAM.);\n" +
+      "#30=IFCPROPERTYSINGLEVALUE('Weight',$,IFCMASSMEASURE(42000.),#29);\n" +
+      "#31=IFCPROPERTYSET('2000000000000000000031',$,'Pset_Mass',$,(#30));\n" +
+      "#32=IFCRELDEFINESBYPROPERTIES('2000000000000000000032',$,$,$,(#10),#31);\n",
+    )
+    const explicitOk = await mergeAndValidate(makeUnitFile('1', '#20,#21,#22'), donorExplicitMass)
+    expect(explicitOk.conflict).toBeNull()
+  })
+})
+
+describe('merge material and surface style deduplication (#248)', () => {
+  it('writes equal materials, surface styles, and colours once across merged models', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const stamp = '2026-01-01T00:00:00Z'
+    const files = await Promise.all(['House', 'Stairs'].map(async name => {
+      const model = await runtime.createModel({ schema: 'IFC4', timestamp: stamp })
+      try {
+        const { spatial } = model.edit.bootstrap({ projectName: name, spatial: { site: 'S', building: 'B', storey: name } })
+        const slab = model.edit.createSlab({
+          storeyId: spatial!.storey,
+          outline: [[0, 0], [1, 0], [1, 1], [0, 1]],
+          baseZ: 0,
+          thickness: 0.2,
+          name,
+          bodyRgba: [0.8, 0.7, 0.6, 1],
+          bodyStyleName: 'Oak',
+        }).id
+        model.edit.transaction(tx => {
+          const oak = tx.createTyped('IfcMaterial', [{ kind: 'string', value: 'Oak' }, { kind: 'omitted' }, { kind: 'string', value: 'wood' }])
+          tx.createTyped('IfcRelAssociatesMaterial', [
+            { kind: 'string', value: model.edit.generateGlobalId() },
+            { kind: 'omitted' }, { kind: 'omitted' }, { kind: 'omitted' },
+            { kind: 'list', values: [{ kind: 'ref', expressID: slab }] },
+            { kind: 'ref', expressID: oak },
+          ])
+        })
+        return model.edit.save()
+      } finally {
+        model.close()
+      }
+    }))
+
+    const res = await mergeAndValidate(files[0]!, files[1]!)
+    expect(res.conflict).toBeNull()
+    expect(res.text).not.toBeNull()
+    expect(countType(res.text!, 'IFCBUILDINGSTOREY')).toBe(2)
+    expect(countType(res.text!, 'IFCSIUNIT')).toBe(4)
+    expect(countType(res.text!, 'IFCMATERIAL')).toBe(1)
+    expect(countType(res.text!, 'IFCSURFACESTYLE')).toBe(1)
+    expect(countType(res.text!, 'IFCCOLOURRGB')).toBe(1)
+  })
+
+  it('keeps materials separate when IfcMaterialProperties differ while still deduplicating equal styles', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const stamp = '2026-01-01T00:00:00Z'
+    const build = async (name: string, density: number, rgba: [number, number, number, number]) => {
+      const model = await runtime.createModel({ schema: 'IFC4', timestamp: stamp })
+      try {
+        const { spatial } = model.edit.bootstrap({ projectName: name, spatial: { site: 'S', building: 'B', storey: name } })
+        const slab = model.edit.createSlab({
+          storeyId: spatial!.storey,
+          outline: [[0, 0], [1, 0], [1, 1], [0, 1]],
+          baseZ: 0,
+          thickness: 0.2,
+          name,
+          bodyRgba: rgba,
+          bodyStyleName: 'Oak',
+        }).id
+        model.edit.transaction(tx => {
+          const oak = tx.createTyped('IfcMaterial', [{ kind: 'string', value: 'Oak' }, { kind: 'omitted' }, { kind: 'string', value: 'wood' }])
+          const prop = tx.createTyped('IfcPropertySingleValue', [
+            { kind: 'string', value: 'MassDensity' },
+            { kind: 'omitted' },
+            { kind: 'typed', name: 'IfcRatioMeasure', value: { kind: 'real64', value: density } },
+            { kind: 'omitted' },
+          ])
+          tx.createTyped('IfcMaterialProperties', [
+            { kind: 'string', value: 'Pset_MaterialCommon' },
+            { kind: 'omitted' },
+            { kind: 'list', values: [{ kind: 'ref', expressID: prop }] },
+            { kind: 'ref', expressID: oak },
+          ])
+          tx.createTyped('IfcRelAssociatesMaterial', [
+            { kind: 'string', value: model.edit.generateGlobalId() },
+            { kind: 'omitted' }, { kind: 'omitted' }, { kind: 'omitted' },
+            { kind: 'list', values: [{ kind: 'ref', expressID: slab }] },
+            { kind: 'ref', expressID: oak },
+          ])
+        })
+        return model.edit.save()
+      } finally {
+        model.close()
+      }
+    }
+
+    const a = await build('House', 700, [0.8, 0.7, 0.6, 1])
+    const bSame = await build('Stairs', 700, [0.8, 0.7, 0.6, 1])
+    const bDiffProp = await build('Stairs', 701, [0.8, 0.7, 0.6, 1])
+    const bDiffColour = await build('Stairs', 700, [0.81, 0.7, 0.6, 1])
+
+    const resSame = await mergeAndValidate(a, bSame)
+    expect(resSame.conflict).toBeNull()
+    expect(countType(resSame.text!, 'IFCMATERIAL')).toBe(1)
+    expect(countType(resSame.text!, 'IFCMATERIALPROPERTIES')).toBe(1)
+    expect(countType(resSame.text!, 'IFCSURFACESTYLE')).toBe(1)
+    expect(countType(resSame.text!, 'IFCCOLOURRGB')).toBe(1)
+
+    const resDiffProp = await mergeAndValidate(a, bDiffProp)
+    expect(resDiffProp.conflict).toBeNull()
+    expect(countType(resDiffProp.text!, 'IFCMATERIAL')).toBe(2)
+    expect(countType(resDiffProp.text!, 'IFCMATERIALPROPERTIES')).toBe(2)
+    expect(countType(resDiffProp.text!, 'IFCSURFACESTYLE')).toBe(1)
+    expect(countType(resDiffProp.text!, 'IFCCOLOURRGB')).toBe(1)
+
+    const resDiffColour = await mergeAndValidate(a, bDiffColour)
+    expect(resDiffColour.conflict).toBeNull()
+    expect(countType(resDiffColour.text!, 'IFCMATERIAL')).toBe(1)
+    expect(countType(resDiffColour.text!, 'IFCMATERIALPROPERTIES')).toBe(1)
+    expect(countType(resDiffColour.text!, 'IFCSURFACESTYLE')).toBe(2)
+    expect(countType(resDiffColour.text!, 'IFCCOLOURRGB')).toBe(2)
+  })
+})

@@ -17,6 +17,7 @@ const AggregateKind = cold_host.schema_metadata.AggregateKind;
 const validGuid = cold_host.compare_types.validGuid;
 const placement_math = cold_host.compare_placement;
 const validator = cold_host.validator;
+const siPrefixScale = cold_host.units.siPrefixScale;
 const Allocator = std.mem.Allocator;
 const Row = pin.Row;
 const Mask = std.DynamicBitSetUnmanaged;
@@ -343,6 +344,8 @@ pub const Planner = struct {
         donor_parents,
         donor_spatial,
         project,
+        donor_unit_measures,
+        target_unit_measures,
         target_contexts,
         donor_contexts,
         target_coordinates,
@@ -351,6 +354,14 @@ pub const Planner = struct {
         donor_subcontexts,
         spatial,
         unique,
+        dedup_styles_target,
+        dedup_styles_donor,
+        dedup_materials_target,
+        dedup_materials_donor,
+        dedup_material_sets_target,
+        dedup_material_sets_donor,
+        dedup_material_usages_target,
+        dedup_material_usages_donor,
         match,
         prune_seed,
         prune_candidates,
@@ -407,6 +418,9 @@ pub const Planner = struct {
         self.work.target.guids.deinit(self.plan.allocator);
         self.work.donor.guids.deinit(self.plan.allocator);
         self.work.anchor_keys.deinit(self.plan.allocator);
+        self.work.dedup_keys.deinit(self.plan.allocator);
+        self.work.material_keys.deinit(self.plan.allocator);
+        self.work.material_set_keys.deinit(self.plan.allocator);
         self.work.prune_candidates.deinit(self.plan.allocator);
         self.work.prune_queue.deinit(self.plan.allocator);
         for (&self.work.metadata_peers) |*peers| peers.deinit(self.plan.allocator);
@@ -488,8 +502,35 @@ pub const Planner = struct {
             },
             .project => {
                 try w.anchorProject();
-                self.contexts = try ContextCursor.init(w, &w.target);
-                self.phase = .target_contexts;
+                if (w.target_only_units.count() != 0) {
+                    self.rows = w.donor.source.rows();
+                    self.phase = .donor_unit_measures;
+                } else if (w.donor_only_units.count() != 0) {
+                    self.rows = w.target.source.rows();
+                    self.phase = .target_unit_measures;
+                } else {
+                    self.contexts = try ContextCursor.init(w, &w.target);
+                    self.phase = .target_contexts;
+                }
+            },
+            .donor_unit_measures => {
+                if (try self.next(quota)) |row| {
+                    try w.checkMissingUnitMeasures(&w.donor, row, self.donor_types, &w.target_only_units);
+                } else if (w.donor_only_units.count() != 0) {
+                    self.rows = w.target.source.rows();
+                    self.phase = .target_unit_measures;
+                } else {
+                    self.contexts = try ContextCursor.init(w, &w.target);
+                    self.phase = .target_contexts;
+                }
+            },
+            .target_unit_measures => {
+                if (try self.next(quota)) |row| {
+                    try w.checkMissingUnitMeasures(&w.target, row, self.target_types, &w.donor_only_units);
+                } else {
+                    self.contexts = try ContextCursor.init(w, &w.target);
+                    self.phase = .target_contexts;
+                }
             },
             .target_contexts, .donor_contexts => {
                 const is_target = self.phase == .target_contexts;
@@ -527,7 +568,12 @@ pub const Planner = struct {
                     self.index += 1;
                 } else {
                     self.index = 0;
-                    self.phase = if (is_target) .donor_subcontexts else .spatial;
+                    if (is_target) {
+                        self.phase = .donor_subcontexts;
+                    } else {
+                        self.rows = w.donor.source.rows();
+                        self.phase = .spatial;
+                    }
                 }
             },
             .spatial => {
@@ -540,11 +586,76 @@ pub const Planner = struct {
             .unique => {
                 if (self.index == w.donor.unique_rows.items.len) {
                     self.index = 0;
-                    self.phase = .match;
+                    self.phase = .dedup_styles_target;
                     continue;
                 }
                 try w.joinUnique(w.donor.unique_rows.items[self.index]);
                 self.index += 1;
+            },
+            .dedup_styles_target, .dedup_styles_donor => {
+                const is_target = self.phase == .dedup_styles_target;
+                const side = if (is_target) &w.target else &w.donor;
+                if (self.index < side.style_rows.items.len) {
+                    try w.dedupStyle(side, side.style_rows.items[self.index]);
+                    self.index += 1;
+                } else {
+                    self.index = 0;
+                    if (is_target) {
+                        self.phase = .dedup_styles_donor;
+                    } else {
+                        w.dedup_keys.clearRetainingCapacity();
+                        self.phase = .dedup_materials_target;
+                    }
+                }
+            },
+            .dedup_materials_target, .dedup_materials_donor => {
+                const is_target = self.phase == .dedup_materials_target;
+                const side = if (is_target) &w.target else &w.donor;
+                if (self.index < side.material_rows.items.len) {
+                    try w.dedupMaterial(side, side.material_rows.items[self.index]);
+                    self.index += 1;
+                } else {
+                    self.index = 0;
+                    if (is_target) {
+                        self.phase = .dedup_materials_donor;
+                    } else {
+                        w.material_keys.clearRetainingCapacity();
+                        self.phase = .dedup_material_sets_target;
+                    }
+                }
+            },
+            .dedup_material_sets_target, .dedup_material_sets_donor => {
+                const is_target = self.phase == .dedup_material_sets_target;
+                const side = if (is_target) &w.target else &w.donor;
+                const kinds = if (is_target) self.target_types else self.donor_types;
+                if (self.index < side.material_set_rows.items.len) {
+                    try w.dedupMaterialSet(side, side.material_set_rows.items[self.index], kinds);
+                    self.index += 1;
+                } else {
+                    self.index = 0;
+                    if (is_target) {
+                        self.phase = .dedup_material_sets_donor;
+                    } else {
+                        w.material_set_keys.clearRetainingCapacity();
+                        self.phase = .dedup_material_usages_target;
+                    }
+                }
+            },
+            .dedup_material_usages_target, .dedup_material_usages_donor => {
+                const is_target = self.phase == .dedup_material_usages_target;
+                const side = if (is_target) &w.target else &w.donor;
+                if (self.index < side.material_usage_rows.items.len) {
+                    try w.dedupMaterialUsage(side, side.material_usage_rows.items[self.index]);
+                    self.index += 1;
+                } else {
+                    self.index = 0;
+                    if (is_target) {
+                        self.phase = .dedup_material_usages_donor;
+                    } else {
+                        w.dedup_keys.clearRetainingCapacity();
+                        self.phase = .match;
+                    }
+                }
             },
             .match, .combine => {
                 const match = self.phase == .match;
@@ -590,6 +701,7 @@ pub const Planner = struct {
             },
             .prune_members => {
                 if (self.index == w.donor.relations.items.len) {
+                    for (w.unit_additions.items) |unit_id| try w.pruneMark(unit_id, .retain);
                     self.index = 0;
                     self.phase = .prune_retain_seed;
                     continue;
@@ -666,6 +778,12 @@ pub const Planner = struct {
             },
             .patch_relations => {
                 if (self.index == w.target.relations.items.len) {
+                    if (w.unit_additions.items.len != 0) {
+                        const mapped = try w.a.alloc(u64, w.unit_additions.items.len);
+                        for (w.unit_additions.items, mapped) |unit_id, *out_id| out_id.* = self.plan.mapping(unit_id).target;
+                        try w.charge(mapped.len *| 32);
+                        try w.appendListRefs(w.target_unit_assignment.?, 0, mapped);
+                    }
                     self.phase = .finish;
                     continue;
                 }
@@ -709,6 +827,54 @@ const Types = struct {
     subcontext: u16,
     person_and_organization: u16,
     organization_relationship: u16,
+    unit_assignment: u16,
+    named_unit: u16,
+    si_unit: u16,
+    conversion_unit: u16,
+    conversion_offset_unit: ?u16,
+    context_unit: u16,
+    derived_unit: u16,
+    derived_unit_element: u16,
+    monetary_unit: u16,
+    measure_with_unit: u16,
+    dimensional_exponents: u16,
+    quantity_length: ?u16,
+    quantity_area: ?u16,
+    quantity_volume: ?u16,
+    quantity_weight: ?u16,
+    quantity_time: ?u16,
+    prop_single: ?u16,
+    prop_list: ?u16,
+    prop_bounded: ?u16,
+    prop_table: ?u16,
+    prop_enum: ?u16,
+    prop_enumerated: ?u16,
+    colour_rgb: ?u16,
+    surface_style: ?u16,
+    surface_style_shading: ?u16,
+    surface_style_lighting: ?u16,
+    surface_style_refraction: ?u16,
+    surface_style_textures: ?u16,
+    ext_surface_style: ?u16,
+    presentation_style_assignment: ?u16,
+    material: ?u16,
+    material_properties: ?u16,
+    material_rep: ?u16,
+    material_layer: ?u16,
+    material_layer_set: ?u16,
+    material_layer_set_usage: ?u16,
+    material_constituent: ?u16,
+    material_constituent_set: ?u16,
+    material_profile: ?u16,
+    material_profile_set: ?u16,
+    material_profile_set_usage: ?u16,
+    material_list: ?u16,
+    profile_properties: ?u16,
+    material_classification_rel: ?u16,
+    material_rel: ?u16,
+    external_ref_rel: ?u16,
+    resource_approval_rel: ?u16,
+    resource_constraint_rel: ?u16,
 
     fn init(schema: Schema) Types {
         return .{
@@ -721,7 +887,77 @@ const Types = struct {
             .subcontext = schema.entityIndex("IFCGEOMETRICREPRESENTATIONSUBCONTEXT").?,
             .person_and_organization = schema.entityIndex("IFCPERSONANDORGANIZATION").?,
             .organization_relationship = schema.entityIndex("IFCORGANIZATIONRELATIONSHIP").?,
+            .unit_assignment = schema.entityIndex("IFCUNITASSIGNMENT").?,
+            .named_unit = schema.entityIndex("IFCNAMEDUNIT").?,
+            .si_unit = schema.entityIndex("IFCSIUNIT").?,
+            .conversion_unit = schema.entityIndex("IFCCONVERSIONBASEDUNIT").?,
+            .conversion_offset_unit = schema.entityIndex("IFCCONVERSIONBASEDUNITWITHOFFSET"),
+            .context_unit = schema.entityIndex("IFCCONTEXTDEPENDENTUNIT").?,
+            .derived_unit = schema.entityIndex("IFCDERIVEDUNIT").?,
+            .derived_unit_element = schema.entityIndex("IFCDERIVEDUNITELEMENT").?,
+            .monetary_unit = schema.entityIndex("IFCMONETARYUNIT").?,
+            .measure_with_unit = schema.entityIndex("IFCMEASUREWITHUNIT").?,
+            .dimensional_exponents = schema.entityIndex("IFCDIMENSIONALEXPONENTS").?,
+            .quantity_length = schema.entityIndex("IFCQUANTITYLENGTH"),
+            .quantity_area = schema.entityIndex("IFCQUANTITYAREA"),
+            .quantity_volume = schema.entityIndex("IFCQUANTITYVOLUME"),
+            .quantity_weight = schema.entityIndex("IFCQUANTITYWEIGHT"),
+            .quantity_time = schema.entityIndex("IFCQUANTITYTIME"),
+            .prop_single = schema.entityIndex("IFCPROPERTYSINGLEVALUE"),
+            .prop_list = schema.entityIndex("IFCPROPERTYLISTVALUE"),
+            .prop_bounded = schema.entityIndex("IFCPROPERTYBOUNDEDVALUE"),
+            .prop_table = schema.entityIndex("IFCPROPERTYTABLEVALUE"),
+            .prop_enum = schema.entityIndex("IFCPROPERTYENUMERATION"),
+            .prop_enumerated = schema.entityIndex("IFCPROPERTYENUMERATEDVALUE"),
+            .colour_rgb = schema.entityIndex("IFCCOLOURRGB"),
+            .surface_style = schema.entityIndex("IFCSURFACESTYLE"),
+            .surface_style_shading = schema.entityIndex("IFCSURFACESTYLESHADING"),
+            .surface_style_lighting = schema.entityIndex("IFCSURFACESTYLELIGHTING"),
+            .surface_style_refraction = schema.entityIndex("IFCSURFACESTYLEREFRACTION"),
+            .surface_style_textures = schema.entityIndex("IFCSURFACESTYLEWITHTEXTURES"),
+            .ext_surface_style = schema.entityIndex("IFCEXTERNALLYDEFINEDSURFACESTYLE"),
+            .presentation_style_assignment = schema.entityIndex("IFCPRESENTATIONSTYLEASSIGNMENT"),
+            .material = schema.entityIndex("IFCMATERIAL"),
+            .material_properties = schema.entityIndex("IFCMATERIALPROPERTIES"),
+            .material_rep = schema.entityIndex("IFCMATERIALDEFINITIONREPRESENTATION"),
+            .material_layer = schema.entityIndex("IFCMATERIALLAYER"),
+            .material_layer_set = schema.entityIndex("IFCMATERIALLAYERSET"),
+            .material_layer_set_usage = schema.entityIndex("IFCMATERIALLAYERSETUSAGE"),
+            .material_constituent = schema.entityIndex("IFCMATERIALCONSTITUENT"),
+            .material_constituent_set = schema.entityIndex("IFCMATERIALCONSTITUENTSET"),
+            .material_profile = schema.entityIndex("IFCMATERIALPROFILE"),
+            .material_profile_set = schema.entityIndex("IFCMATERIALPROFILESET"),
+            .material_profile_set_usage = schema.entityIndex("IFCMATERIALPROFILESETUSAGE"),
+            .material_list = schema.entityIndex("IFCMATERIALLIST"),
+            .profile_properties = schema.entityIndex("IFCPROFILEPROPERTIES"),
+            .material_classification_rel = schema.entityIndex("IFCMATERIALCLASSIFICATIONRELATIONSHIP"),
+            .material_rel = schema.entityIndex("IFCMATERIALRELATIONSHIP"),
+            .external_ref_rel = schema.entityIndex("IFCEXTERNALREFERENCERELATIONSHIP"),
+            .resource_approval_rel = schema.entityIndex("IFCRESOURCEAPPROVALRELATIONSHIP"),
+            .resource_constraint_rel = schema.entityIndex("IFCRESOURCECONSTRAINTRELATIONSHIP"),
         };
+    }
+
+    fn isStyleDedup(self: Types, schema: Schema, type_id: u16) bool {
+        if (self.colour_rgb != null and type_id == self.colour_rgb.?) return true;
+        if (self.surface_style != null and type_id == self.surface_style.?) return true;
+        if (self.surface_style_shading != null and schema.isA(type_id, self.surface_style_shading.?)) return true;
+        if (self.surface_style_lighting != null and type_id == self.surface_style_lighting.?) return true;
+        if (self.surface_style_refraction != null and type_id == self.surface_style_refraction.?) return true;
+        if (self.surface_style_textures != null and type_id == self.surface_style_textures.?) return true;
+        if (self.ext_surface_style != null and type_id == self.ext_surface_style.?) return true;
+        if (self.presentation_style_assignment != null and type_id == self.presentation_style_assignment.?) return true;
+        return false;
+    }
+
+    fn isUnitDecl(self: Types, schema: Schema, type_id: u16) bool {
+        return type_id == self.unit_assignment or
+            schema.isA(type_id, self.named_unit) or
+            type_id == self.derived_unit or
+            type_id == self.derived_unit_element or
+            type_id == self.monetary_unit or
+            type_id == self.measure_with_unit or
+            type_id == self.dimensional_exponents;
     }
 };
 
@@ -744,6 +980,60 @@ const AnchorKeyIndex = std.HashMapUnmanaged(Digest, struct { id: u64, matched: b
         return std.mem.eql(u8, &left, &right);
     }
 }, 80);
+const DigestRow = struct {
+    digest: Digest,
+    row: Row,
+
+    fn less(_: void, left: DigestRow, right: DigestRow) bool {
+        return switch (std.mem.order(u8, &left.digest, &right.digest)) {
+            .lt => true,
+            .gt => false,
+            .eq => left.row.id < right.row.id,
+        };
+    }
+};
+
+const MaterialSignature = struct {
+    digest: Digest,
+    row: Row,
+    props: []const DigestRow,
+    rep: ?Row,
+};
+
+const MaterialMemberSig = struct {
+    digest: Digest,
+    row: Row,
+    props: []const DigestRow,
+
+    fn less(_: void, left: MaterialMemberSig, right: MaterialMemberSig) bool {
+        return switch (std.mem.order(u8, &left.digest, &right.digest)) {
+            .lt => true,
+            .gt => false,
+            .eq => left.row.id < right.row.id,
+        };
+    }
+};
+
+const MaterialSetSignature = struct {
+    digest: Digest,
+    row: Row,
+    props: []const DigestRow,
+    members: []const MaterialMemberSig,
+};
+
+const DigestHashContext = struct {
+    pub fn hash(_: @This(), digest: Digest) u64 {
+        return std.mem.readInt(u64, digest[0..8], .little);
+    }
+    pub fn eql(_: @This(), left: Digest, right: Digest) bool {
+        return std.mem.eql(u8, &left, &right);
+    }
+};
+
+const DedupIndex = std.HashMapUnmanaged(Digest, u64, DigestHashContext, 80);
+const MaterialDedupIndex = std.HashMapUnmanaged(Digest, MaterialSignature, DigestHashContext, 80);
+const MaterialSetDedupIndex = std.HashMapUnmanaged(Digest, MaterialSetSignature, DigestHashContext, 80);
+
 const Side = struct {
     source: Source,
     project: ?Row = null,
@@ -761,6 +1051,14 @@ const Side = struct {
     canonical: std.AutoHashMapUnmanaged(u64, Digest) = .empty,
     paths: std.AutoHashMapUnmanaged(u64, void) = .empty,
     organization_links: IdMap = .empty,
+    style_rows: std.ArrayList(Row) = .empty,
+    material_rows: std.ArrayList(Row) = .empty,
+    material_set_rows: std.ArrayList(Row) = .empty,
+    material_usage_rows: std.ArrayList(Row) = .empty,
+    material_props: std.AutoHashMapUnmanaged(u64, std.ArrayList(Row)) = .empty,
+    material_reps: std.AutoHashMapUnmanaged(u64, std.ArrayList(Row)) = .empty,
+    blocked_dedup: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    member_owners: IdMap = .empty,
 };
 const OrganizationLink = enum(u5) {
     engages,
@@ -1261,6 +1559,13 @@ const Work = struct {
     metadata_unresolved: std.ArrayList(struct { side: InputSide, id: u64 }) = .empty,
     metadata_digest_end: ?usize = null,
     anchor_keys: AnchorKeyIndex = .empty,
+    dedup_keys: DedupIndex = .empty,
+    material_keys: MaterialDedupIndex = .empty,
+    material_set_keys: MaterialSetDedupIndex = .empty,
+    target_only_units: std.StringHashMapUnmanaged(u64) = .empty,
+    donor_only_units: std.StringHashMapUnmanaged(u64) = .empty,
+    unit_additions: std.ArrayList(u64) = .empty,
+    target_unit_assignment: ?Row = null,
     unmatched_anchors: usize = 0,
     spent: usize = 0,
 
@@ -1371,6 +1676,116 @@ const Work = struct {
             defer self.a.free(ids);
             for (ids) |id| try self.noteOrganizationLink(side, id, .is_related_by);
         }
+        try self.indexDedupRow(side, row, kinds);
+    }
+
+    fn noteBlocked(self: *Work, side: *Side, id: u64) !void {
+        try side.blocked_dedup.put(self.a, id, {});
+    }
+
+    fn noteBlockedList(self: *Work, side: *Side, raw: ?[]const u8) !void {
+        const text = raw orelse return;
+        const ids = refList(self.a, text) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer self.a.free(ids);
+        for (ids) |id| try self.noteBlocked(side, id);
+    }
+
+    fn noteMemberOwners(self: *Work, side: *Side, raw: ?[]const u8) !void {
+        const text = raw orelse return;
+        const ids = refList(self.a, text) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer self.a.free(ids);
+        for (ids) |id| {
+            const entry = try side.member_owners.getOrPut(self.a, id);
+            if (!entry.found_existing) entry.value_ptr.* = 0;
+            entry.value_ptr.* +|= 1;
+        }
+    }
+
+    fn appendRowList(self: *Work, map: *std.AutoHashMapUnmanaged(u64, std.ArrayList(Row)), key: u64, row: Row) !void {
+        const entry = try map.getOrPut(self.a, key);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(self.a, row);
+    }
+
+    fn indexDedupRow(self: *Work, side: *Side, row: Row, kinds: Types) !void {
+        const schema = side.source.schema();
+        if (kinds.isStyleDedup(schema, row.type_id)) {
+            try side.style_rows.append(self.a, row);
+            return;
+        }
+        if (kinds.material != null and row.type_id == kinds.material.?) {
+            try side.material_rows.append(self.a, row);
+            return;
+        }
+        if (kinds.material_properties != null and schema.isA(row.type_id, kinds.material_properties.?)) {
+            if (readRef(attr(side.source, row, "Material") orelse "")) |mat_id| {
+                try self.appendRowList(&side.material_props, mat_id, row);
+            } else |_| {}
+            return;
+        }
+        if (kinds.material_rep != null and row.type_id == kinds.material_rep.?) {
+            if (readRef(attr(side.source, row, "RepresentedMaterial") orelse "")) |mat_id| {
+                try self.appendRowList(&side.material_reps, mat_id, row);
+            } else |_| {}
+            return;
+        }
+        if (kinds.material_layer_set != null and row.type_id == kinds.material_layer_set.?) {
+            try side.material_set_rows.append(self.a, row);
+            try self.noteMemberOwners(side, attr(side.source, row, "MaterialLayers"));
+            return;
+        }
+        if (kinds.material_constituent_set != null and row.type_id == kinds.material_constituent_set.?) {
+            try side.material_set_rows.append(self.a, row);
+            try self.noteMemberOwners(side, attr(side.source, row, "MaterialConstituents"));
+            return;
+        }
+        if (kinds.material_profile_set != null and row.type_id == kinds.material_profile_set.?) {
+            try side.material_set_rows.append(self.a, row);
+            try self.noteMemberOwners(side, attr(side.source, row, "MaterialProfiles"));
+            return;
+        }
+        if (kinds.material_list != null and row.type_id == kinds.material_list.?) {
+            try side.material_set_rows.append(self.a, row);
+            return;
+        }
+        if ((kinds.material_layer_set_usage != null and schema.isA(row.type_id, kinds.material_layer_set_usage.?)) or
+            (kinds.material_profile_set_usage != null and schema.isA(row.type_id, kinds.material_profile_set_usage.?)))
+        {
+            try side.material_usage_rows.append(self.a, row);
+            return;
+        }
+        if (kinds.profile_properties != null and schema.isA(row.type_id, kinds.profile_properties.?)) {
+            if (readRef(attr(side.source, row, "ProfileDefinition") orelse "")) |pid| {
+                try self.noteBlocked(side, pid);
+            } else |_| {}
+            return;
+        }
+        if (kinds.material_classification_rel != null and row.type_id == kinds.material_classification_rel.?) {
+            if (readRef(attr(side.source, row, "ClassifiedMaterial") orelse "")) |mid| {
+                try self.noteBlocked(side, mid);
+            } else |_| {}
+            return;
+        }
+        if (kinds.material_rel != null and row.type_id == kinds.material_rel.?) {
+            if (readRef(attr(side.source, row, "RelatingMaterial") orelse "")) |mid| {
+                try self.noteBlocked(side, mid);
+            } else |_| {}
+            try self.noteBlockedList(side, attr(side.source, row, "RelatedMaterials"));
+            return;
+        }
+        if ((kinds.external_ref_rel != null and schema.isA(row.type_id, kinds.external_ref_rel.?)) or
+            (kinds.resource_approval_rel != null and schema.isA(row.type_id, kinds.resource_approval_rel.?)) or
+            (kinds.resource_constraint_rel != null and schema.isA(row.type_id, kinds.resource_constraint_rel.?)))
+        {
+            try self.noteBlockedList(side, attr(side.source, row, "RelatedResourceObjects"));
+            return;
+        }
     }
 
     fn noteOrganizationLink(self: *Work, side: *Side, id: u64, link: OrganizationLink) !void {
@@ -1436,6 +1851,165 @@ const Work = struct {
         item.* = .{ .donor = row.id, .target = target, .kind = kind };
     }
 
+    const UnitEntry = struct {
+        id: u64,
+        row: Row,
+        key: []const u8,
+        label: []const u8,
+        is_standard: bool,
+    };
+
+    const ResolvedScale = struct {
+        state: enum { resolved, contextual },
+        scale: f64 = 1,
+        offset: f64 = 0,
+    };
+
+    fn dupeRole(self: *Work, role: []const u8) ![]const u8 {
+        return self.plan.metadata.allocator().dupe(u8, role);
+    }
+
+    fn upperAlloc(self: *Work, text: []const u8) ![]const u8 {
+        const buf = try self.a.alloc(u8, text.len);
+        for (text, buf) |c, *out| out.* = std.ascii.toUpper(c);
+        return buf;
+    }
+
+    fn unitEntryOf(self: *Work, side: *Side, assignment_id: u64, uid: u64) !UnitEntry {
+        const schema = side.source.schema();
+        const row = side.source.byID(uid) orelse
+            return self.fail(side, .incompatible_units, uid, .{ .same = assignment_id }, "UnitsInContext");
+        if (isA(schema, row, "IFCMONETARYUNIT")) {
+            return .{ .id = uid, .row = row, .key = "MONETARYUNIT", .label = "MONETARYUNIT", .is_standard = true };
+        }
+        const is_derived = isA(schema, row, "IFCDERIVEDUNIT");
+        const is_named = isA(schema, row, "IFCNAMEDUNIT");
+        if (!is_derived and !is_named) {
+            return self.fail(side, .incompatible_units, uid, .{ .same = assignment_id }, "UnitsInContext");
+        }
+        const raw_ut = attr(side.source, row, "UnitType") orelse
+            return self.fail(side, .incompatible_units, uid, .{ .same = assignment_id }, "UnitsInContext");
+        const parsed_ut = lazy.scan(raw_ut) orelse
+            return self.fail(side, .incompatible_units, uid, .{ .same = assignment_id }, "UnitsInContext");
+        if (parsed_ut.kind != .enum_)
+            return self.fail(side, .incompatible_units, uid, .{ .same = assignment_id }, "UnitsInContext");
+        const label = try self.upperAlloc(parsed_ut.payload);
+        if (std.mem.eql(u8, label, "USERDEFINED")) {
+            const name_attr = if (is_derived) "UserDefinedType" else "Name";
+            const prefix = if (is_derived) "DERIVED_USERDEFINED:" else "NAMED_USERDEFINED:";
+            const key = blk: {
+                if (attr(side.source, row, name_attr)) |raw_name| {
+                    if (lazy.scan(raw_name)) |val| if (val.kind == .string) {
+                        const decoded = try self.stepString(val);
+                        break :blk try std.fmt.allocPrint(self.a, "{s}{s}", .{ prefix, decoded });
+                    };
+                }
+                const digest = try self.anchorDigest(side, uid, .incompatible_units);
+                break :blk try std.fmt.allocPrint(self.a, "{s}#{x}", .{ prefix, digest });
+            };
+            return .{ .id = uid, .row = row, .key = key, .label = label, .is_standard = false };
+        }
+        return .{ .id = uid, .row = row, .key = label, .label = label, .is_standard = true };
+    }
+
+    fn parseUnitList(self: *Work, side: *Side, assignment_row: Row, map: *std.StringHashMapUnmanaged(UnitEntry)) ![]const UnitEntry {
+        if (!isA(side.source.schema(), assignment_row, "IFCUNITASSIGNMENT"))
+            return self.fail(side, .incompatible_units, assignment_row.id, null, "UnitsInContext");
+        const raw = attr(side.source, assignment_row, "Units") orelse
+            return self.fail(side, .incompatible_units, assignment_row.id, null, "UnitsInContext");
+        const ids = refList(self.a, raw) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return self.fail(side, .incompatible_units, assignment_row.id, null, "UnitsInContext"),
+        };
+        if (ids.len == 0)
+            return self.fail(side, .incompatible_units, assignment_row.id, null, "UnitsInContext");
+        const entries = try self.a.alloc(UnitEntry, ids.len);
+        for (ids, entries) |uid, *slot| {
+            const entry = try self.unitEntryOf(side, assignment_row.id, uid);
+            const gop = try map.getOrPut(self.a, entry.key);
+            if (gop.found_existing)
+                return self.fail(side, .incompatible_units, uid, .{ .same = gop.value_ptr.id }, try self.dupeRole(entry.label));
+            gop.value_ptr.* = entry;
+            slot.* = entry;
+        }
+        return entries;
+    }
+
+    fn resolveUnitScale(self: *Work, side: *Side, row: Row, depth: u32) anyerror!ResolvedScale {
+        if (depth > 8) return .{ .state = .contextual };
+        const source = side.source;
+        const schema = source.schema();
+        if (isA(schema, row, "IFCSIUNIT")) {
+            const raw_name = attr(source, row, "Name") orelse return .{ .state = .contextual };
+            const parsed_name = lazy.scan(raw_name) orelse return .{ .state = .contextual };
+            if (parsed_name.kind != .enum_) return .{ .state = .contextual };
+            const name = parsed_name.payload;
+            const base_scale: f64 = if (std.ascii.eqlIgnoreCase(name, "GRAM")) 0.001 else 1.0;
+            const offset: f64 = if (std.ascii.eqlIgnoreCase(name, "DEGREE_CELSIUS")) 273.15 else 0.0;
+            var prefix_scale: f64 = 1.0;
+            if (attr(source, row, "Prefix")) |raw_prefix| if (lazy.scan(raw_prefix)) |p| switch (p.kind) {
+                .enum_ => prefix_scale = siPrefixScale(p.text) orelse return .{ .state = .contextual },
+                .omitted => {},
+                else => return .{ .state = .contextual },
+            };
+            const power: f64 = if (std.ascii.startsWithIgnoreCase(name, "SQUARE_")) 2 else if (std.ascii.startsWithIgnoreCase(name, "CUBIC_")) 3 else 1;
+            const scale = base_scale * std.math.pow(f64, prefix_scale, power);
+            if (!std.math.isFinite(scale) or !(scale > 0)) return .{ .state = .contextual };
+            return .{ .state = .resolved, .scale = scale, .offset = offset };
+        }
+        if (isA(schema, row, "IFCCONVERSIONBASEDUNIT")) {
+            const factor_id = readRef(attr(source, row, "ConversionFactor") orelse "") catch return .{ .state = .contextual };
+            const measure = source.byID(factor_id) orelse return .{ .state = .contextual };
+            if (!isA(schema, measure, "IFCMEASUREWITHUNIT")) return .{ .state = .contextual };
+            const factor_val = numericValueOf(source, measure, 0) orelse return .{ .state = .contextual };
+            const base_id = readRef(edit.attr(source.record(measure), 1) orelse "") catch return .{ .state = .contextual };
+            const base_row = source.byID(base_id) orelse return .{ .state = .contextual };
+            const inner = try self.resolveUnitScale(side, base_row, depth + 1);
+            if (inner.state != .resolved) return .{ .state = .contextual };
+            const scale = factor_val * inner.scale;
+            var offset = inner.offset;
+            if (isA(schema, row, "IFCCONVERSIONBASEDUNITWITHOFFSET")) {
+                const extra = numericValueOf(source, row, 4) orelse return .{ .state = .contextual };
+                offset += extra;
+            }
+            if (!std.math.isFinite(scale) or !(scale > 0) or !std.math.isFinite(offset)) return .{ .state = .contextual };
+            return .{ .state = .resolved, .scale = scale, .offset = offset };
+        }
+        if (isA(schema, row, "IFCDERIVEDUNIT")) {
+            const ids = refList(self.a, attr(source, row, "Elements") orelse "") catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return .{ .state = .contextual },
+            };
+            defer self.a.free(ids);
+            if (ids.len == 0) return .{ .state = .contextual };
+            var scale: f64 = 1.0;
+            for (ids) |elem_id| {
+                const elem = source.byID(elem_id) orelse return .{ .state = .contextual };
+                const unit_id = readRef(edit.attr(source.record(elem), 0) orelse "") catch return .{ .state = .contextual };
+                const exp_val = lazy.scan(edit.attr(source.record(elem), 1) orelse "") orelse return .{ .state = .contextual };
+                if (exp_val.kind != .integer) return .{ .state = .contextual };
+                const unit_row = source.byID(unit_id) orelse return .{ .state = .contextual };
+                const inner = try self.resolveUnitScale(side, unit_row, depth + 1);
+                if (inner.state != .resolved or inner.offset != 0) return .{ .state = .contextual };
+                scale *= std.math.pow(f64, inner.scale, @floatFromInt(exp_val.integer));
+            }
+            if (!std.math.isFinite(scale) or !(scale > 0)) return .{ .state = .contextual };
+            return .{ .state = .resolved, .scale = scale, .offset = 0 };
+        }
+        return .{ .state = .contextual };
+    }
+
+    fn unitsCompatible(self: *Work, t_unit: UnitEntry, d_unit: UnitEntry) !bool {
+        if (try self.sameCanonical(&self.target, t_unit.id, &self.donor, d_unit.id)) return true;
+        const left = try self.resolveUnitScale(&self.target, t_unit.row, 0);
+        const right = try self.resolveUnitScale(&self.donor, d_unit.row, 0);
+        if (left.state == .resolved and right.state == .resolved) {
+            const tol = 1e-12 * @max(@abs(left.scale), @abs(right.scale));
+            if (@abs(left.scale - right.scale) <= tol and left.offset == right.offset) return true;
+        }
+        return false;
+    }
+
     fn anchorProject(self: *Work) !void {
         const t = &self.target;
         const d = &self.donor;
@@ -1446,12 +2020,131 @@ const Work = struct {
             return self.fail(t, .incompatible_units, target.id, null, "UnitsInContext");
         const du = readRef(attr(d.source, donor, "UnitsInContext") orelse "") catch
             return self.fail(d, .incompatible_units, donor.id, null, "UnitsInContext");
-        const unit = d.source.byID(du).?;
-        const target_key = try self.anchorDigest(t, tu, .incompatible_units);
-        const donor_key = try self.anchorDigest(d, du, .incompatible_units);
-        if (!isA(d.source.schema(), unit, "IFCUNITASSIGNMENT") or !std.mem.eql(u8, &target_key, &donor_key))
-            return self.fail(d, .incompatible_units, du, .{ .target = tu }, "UnitsInContext");
-        try self.anchor(unit, tu, .units);
+        const target_assignment = t.source.byID(tu) orelse
+            return self.fail(t, .incompatible_units, tu, .{ .same = target.id }, "UnitsInContext");
+        const donor_assignment = d.source.byID(du) orelse
+            return self.fail(d, .incompatible_units, du, .{ .same = donor.id }, "UnitsInContext");
+        var target_map: std.StringHashMapUnmanaged(UnitEntry) = .empty;
+        var donor_map: std.StringHashMapUnmanaged(UnitEntry) = .empty;
+        const target_units = try self.parseUnitList(t, target_assignment, &target_map);
+        const donor_units = try self.parseUnitList(d, donor_assignment, &donor_map);
+        for (donor_units) |du_entry| {
+            if (target_map.get(du_entry.key)) |tu_entry| {
+                if (!try self.unitsCompatible(tu_entry, du_entry))
+                    return self.fail(d, .incompatible_units, du_entry.id, .{ .target = tu_entry.id }, try self.dupeRole(du_entry.label));
+                try self.anchor(du_entry.row, tu_entry.id, .units);
+            } else {
+                try self.unit_additions.append(self.a, du_entry.id);
+                if (du_entry.is_standard) try self.donor_only_units.put(self.a, du_entry.label, du_entry.id);
+            }
+        }
+        for (target_units) |tu_entry| {
+            if (!donor_map.contains(tu_entry.key) and tu_entry.is_standard) {
+                try self.target_only_units.put(self.a, tu_entry.label, tu_entry.id);
+            }
+        }
+        self.target_unit_assignment = target_assignment;
+        try self.anchor(donor_assignment, tu, .units);
+    }
+
+    fn checkMissingUnitMeasures(self: *Work, side: *Side, row: Row, kinds: Types, missing: *const std.StringHashMapUnmanaged(u64)) !void {
+        const source = side.source;
+        const schema = source.schema();
+        if (row.type_id >= schema.entityCount()) return;
+        if (kinds.isUnitDecl(schema, row.type_id)) return;
+        const bytes = source.record(row);
+        try self.charge(bytes.len +| 16);
+        const is_donor = side == &self.donor;
+
+        // IfcPhysicalSimpleQuantity subtypes carry raw numeric values whose
+        // unit comes from IfcUnitAssignment when attribute 2 (Unit) is omitted.
+        const qty_unit: ?[]const u8 = if (kinds.quantity_length != null and row.type_id == kinds.quantity_length.?)
+            "LENGTHUNIT"
+        else if (kinds.quantity_area != null and row.type_id == kinds.quantity_area.?)
+            "AREAUNIT"
+        else if (kinds.quantity_volume != null and row.type_id == kinds.quantity_volume.?)
+            "VOLUMEUNIT"
+        else if (kinds.quantity_weight != null and row.type_id == kinds.quantity_weight.?)
+            "MASSUNIT"
+        else if (kinds.quantity_time != null and row.type_id == kinds.quantity_time.?)
+            "TIMEUNIT"
+        else
+            null;
+        if (qty_unit) |unit_type| {
+            if (missing.get(unit_type)) |other_id| {
+                const unit_raw = edit.attr(bytes, 2) orelse "$";
+                const val_raw = edit.attr(bytes, 3) orelse "$";
+                if (isOmittedAttr(unit_raw) and !isOmittedAttr(val_raw)) {
+                    return self.fail(side, .incompatible_units, row.id, if (is_donor) .{ .target = other_id } else .{ .donor = other_id }, try self.dupeRole(unit_type));
+                }
+            }
+            return;
+        }
+
+        // Entities whose optional Unit attribute overrides project units.
+        if ((kinds.prop_single != null and row.type_id == kinds.prop_single.?) or
+            (kinds.prop_list != null and row.type_id == kinds.prop_list.?))
+        {
+            if (!isOmittedAttr(edit.attr(bytes, 3) orelse "$")) return;
+        } else if (kinds.prop_bounded != null and row.type_id == kinds.prop_bounded.?) {
+            if (!isOmittedAttr(edit.attr(bytes, 4) orelse "$")) return;
+        } else if (kinds.prop_enum != null and row.type_id == kinds.prop_enum.?) {
+            if (!isOmittedAttr(edit.attr(bytes, 2) orelse "$")) return;
+        } else if (kinds.prop_enumerated != null and row.type_id == kinds.prop_enumerated.?) {
+            if (readRef(edit.attr(bytes, 3) orelse "")) |enum_id| {
+                if (source.byID(enum_id)) |enum_row| {
+                    if (!isOmittedAttr(edit.attr(source.record(enum_row), 2) orelse "$")) return;
+                }
+            } else |_| {}
+        } else if (schema.attrIndex(row.type_id, "Unit")) |unit_col| {
+            if (!isOmittedAttr(edit.attr(bytes, unit_col) orelse "$")) return;
+        }
+
+        const table_skip_defining = kinds.prop_table != null and row.type_id == kinds.prop_table.? and
+            !isOmittedAttr(edit.attr(bytes, 6) orelse "$");
+        const table_skip_defined = kinds.prop_table != null and row.type_id == kinds.prop_table.? and
+            !isOmittedAttr(edit.attr(bytes, 7) orelse "$");
+
+        // Coordinate operations use TargetCRS.MapUnit when specified.
+        var skip_map_coords = false;
+        if (kinds.coordinate != null and schema.isA(row.type_id, kinds.coordinate.?)) {
+            if (readRef(attr(source, row, "TargetCRS") orelse "")) |crs_id| {
+                if (source.byID(crs_id)) |crs_row| {
+                    if (attr(source, crs_row, "MapUnit")) |mu| {
+                        if (!isOmittedAttr(mu)) skip_map_coords = true;
+                    }
+                }
+            } else |_| {}
+        }
+
+        var attrs = cold_host.parser_record_store.AttrIterator.init(bytes);
+        var col: u16 = 0;
+        var buf: [64]u8 = undefined;
+        while (attrs.next()) |raw| : (col += 1) {
+            if (table_skip_defining and col == 2) continue;
+            if (table_skip_defined and col == 3) continue;
+            if (skip_map_coords and (col == 2 or col == 3 or col == 4)) continue;
+            if (isOmittedOrEmptyAttr(raw)) continue;
+            if (schema.attributeTypeNameAt(row.type_id, col)) |type_name| {
+                const base = if (std.mem.lastIndexOfScalar(u8, type_name, ' ')) |sp| type_name[sp + 1 ..] else type_name;
+                if (measureTypeToUnitType(&buf, base)) |unit_type| {
+                    if (missing.get(unit_type)) |other_id| {
+                        return self.fail(side, .incompatible_units, row.id, if (is_donor) .{ .target = other_id } else .{ .donor = other_id }, try self.dupeRole(unit_type));
+                    }
+                }
+            }
+            var tokens = Tokens.init(raw);
+            while (tokens.next() catch null) |token| {
+                if (token == .eof) break;
+                if (token == .keyword) {
+                    if (measureTypeToUnitType(&buf, token.keyword)) |unit_type| {
+                        if (missing.get(unit_type)) |other_id| {
+                            return self.fail(side, .incompatible_units, row.id, if (is_donor) .{ .target = other_id } else .{ .donor = other_id }, try self.dupeRole(unit_type));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn matchAnchor(self: *Work, side: *Side, id: u64, kind: AnchorKind) !void {
@@ -1812,8 +2505,12 @@ const Work = struct {
     }
 
     fn appendMembers(self: *Work, relation: Relation, extra: []const u64) !void {
-        const raw = self.target.source.record(relation.row);
-        const members = edit.attr(raw, relation.members_column).?;
+        return self.appendListRefs(relation.row, relation.members_column, extra);
+    }
+
+    fn appendListRefs(self: *Work, row: Row, column: u16, extra: []const u64) !void {
+        const raw = self.target.source.record(row);
+        const members = edit.attr(raw, column).?;
         var tokens = Tokens.init(members);
         const close = while (true) {
             switch (try tokens.next()) {
@@ -1831,7 +2528,7 @@ const Work = struct {
         out.writeAll(raw[split..]) catch return error.OutOfMemory;
         const bytes = try output.toOwnedSlice();
         errdefer self.plan.allocator.free(bytes);
-        try self.plan.patches.put(self.plan.allocator, relation.row.slot, bytes);
+        try self.plan.patches.put(self.plan.allocator, row.slot, bytes);
     }
 
     fn finishDonorRow(self: *Work, request: Request, row: Row, root: u16) !void {
@@ -2002,7 +2699,398 @@ const Work = struct {
             entry.value_ptr.* = row.id;
         }
     }
+
+    fn canonicalIgnoringAttr(self: *Work, side: *Side, row: Row, ignore_col: ?u16) !?Digest {
+        const bytes = side.source.record(row);
+        try self.charge(bytes.len +| 64);
+        const schema = side.source.schema();
+        var hash: Hash = .init(.{});
+        hash.update(std.mem.asBytes(&row.type_id));
+        var attrs = cold_host.parser_record_store.AttrIterator.init(bytes);
+        var column: u16 = 0;
+        while (attrs.next()) |raw| : (column += 1) {
+            if (ignore_col != null and column == ignore_col.?) {
+                hash.update(&.{ 0xfb, 0xff });
+                continue;
+            }
+            if (schema.attributeAggregateAt(row.type_id, column) == .set) {
+                const ids = refList(self.a, raw) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {
+                        self.hashTokens(side, &hash, raw, 0) catch |herr| switch (herr) {
+                            error.InvalidAnchor => return null,
+                            else => return herr,
+                        };
+                        hash.update(&.{0xff});
+                        continue;
+                    },
+                };
+                defer self.a.free(ids);
+                const hashes = try self.a.alloc(Digest, ids.len);
+                defer self.a.free(hashes);
+                for (ids, hashes) |child, *digest| {
+                    digest.* = self.canonical(side, child, 1) catch |cerr| switch (cerr) {
+                        error.InvalidAnchor => return null,
+                        else => return cerr,
+                    };
+                }
+                wasm_sort.sortUnstable(Digest, hashes, {}, struct {
+                    fn less(_: void, a: Digest, b: Digest) bool {
+                        return std.mem.order(u8, &a, &b) == .lt;
+                    }
+                }.less);
+                hash.update(std.mem.sliceAsBytes(hashes));
+            } else {
+                self.hashTokens(side, &hash, raw, 0) catch |herr| switch (herr) {
+                    error.InvalidAnchor => return null,
+                    else => return herr,
+                };
+            }
+            hash.update(&.{0xff});
+        }
+        return hash.finalResult();
+    }
+
+    fn sortedMaterialProps(self: *Work, side: *Side, owner_id: u64) !?[]const DigestRow {
+        const list = side.material_props.get(owner_id) orelse return &.{};
+        if (list.items.len == 0) return &.{};
+        const schema = side.source.schema();
+        const items = try self.a.alloc(DigestRow, list.items.len);
+        for (list.items, items) |prop_row, *slot| {
+            if (side.blocked_dedup.contains(prop_row.id)) return null;
+            const mat_col = schema.attrIndex(prop_row.type_id, "Material") orelse return null;
+            const digest = (try self.canonicalIgnoringAttr(side, prop_row, mat_col)) orelse return null;
+            slot.* = .{ .digest = digest, .row = prop_row };
+        }
+        wasm_sort.sortUnstable(DigestRow, items, {}, DigestRow.less);
+        return items;
+    }
+
+    fn dedupStyle(self: *Work, side: *Side, row: Row) !void {
+        try self.charge(64);
+        if (side.blocked_dedup.contains(row.id)) return;
+        const is_target = side == &self.target;
+        if (!is_target and self.plan.mapping(row.id).kind != .remapped) return;
+        const digest = self.canonical(side, row.id, 0) catch |err| switch (err) {
+            error.InvalidAnchor => return,
+            else => return err,
+        };
+        if (is_target) {
+            const gop = try self.dedup_keys.getOrPut(self.plan.allocator, digest);
+            if (!gop.found_existing) gop.value_ptr.* = row.id;
+        } else if (self.dedup_keys.get(digest)) |target_id| {
+            try self.anchor(row, target_id, .unique);
+        }
+    }
+
+    fn materialSignature(self: *Work, side: *Side, row: Row) !?MaterialSignature {
+        if (side.blocked_dedup.contains(row.id)) return null;
+        const base = self.canonical(side, row.id, 0) catch |err| switch (err) {
+            error.InvalidAnchor => return null,
+            else => return err,
+        };
+        const props = (try self.sortedMaterialProps(side, row.id)) orelse return null;
+        var rep: ?Row = null;
+        var rep_digest: Digest = undefined;
+        if (side.material_reps.get(row.id)) |reps| {
+            if (reps.items.len > 1) return null;
+            if (reps.items.len == 1) {
+                const rep_row = reps.items[0];
+                if (side.blocked_dedup.contains(rep_row.id)) return null;
+                const mat_col = side.source.schema().attrIndex(rep_row.type_id, "RepresentedMaterial") orelse return null;
+                rep_digest = (try self.canonicalIgnoringAttr(side, rep_row, mat_col)) orelse return null;
+                rep = rep_row;
+            }
+        }
+        var hash: Hash = .init(.{});
+        hash.update(&base);
+        const prop_count: u64 = props.len;
+        hash.update(std.mem.asBytes(&prop_count));
+        for (props) |p| hash.update(&p.digest);
+        if (rep != null) {
+            hash.update(&.{1});
+            hash.update(&rep_digest);
+        } else {
+            hash.update(&.{0});
+        }
+        return .{ .digest = hash.finalResult(), .row = row, .props = props, .rep = rep };
+    }
+
+    fn dedupMaterial(self: *Work, side: *Side, row: Row) !void {
+        try self.charge(64);
+        const is_target = side == &self.target;
+        if (!is_target and self.plan.mapping(row.id).kind != .remapped) return;
+        const sig = (try self.materialSignature(side, row)) orelse return;
+        if (is_target) {
+            const gop = try self.material_keys.getOrPut(self.plan.allocator, sig.digest);
+            if (!gop.found_existing) gop.value_ptr.* = sig;
+        } else if (self.material_keys.get(sig.digest)) |t_sig| {
+            if (sig.props.len != t_sig.props.len or (sig.rep == null) != (t_sig.rep == null)) return;
+            try self.anchor(row, t_sig.row.id, .unique);
+            for (sig.props, t_sig.props) |dp, tp| try self.anchor(dp.row, tp.row.id, .unique);
+            if (sig.rep) |d_rep| try self.anchor(d_rep, t_sig.rep.?.id, .unique);
+        }
+    }
+
+    fn resolvedMaterialRef(self: *Work, side: *Side, raw: []const u8, allow_omitted: bool) !?u64 {
+        if (isOmittedAttr(raw)) return if (allow_omitted) @as(u64, 0) else null;
+        const id = readRef(raw) catch return null;
+        if (side == &self.target) return id;
+        const map = self.plan.mapping(id);
+        return if (map.kind == .unique) map.target else null;
+    }
+
+    fn materialMemberSig(self: *Work, side: *Side, row: Row, kinds: Types) !?MaterialMemberSig {
+        if (side.blocked_dedup.contains(row.id)) return null;
+        if ((side.member_owners.get(row.id) orelse 0) != 1) return null;
+        const is_target = side == &self.target;
+        if (!is_target and self.plan.mapping(row.id).kind != .remapped) return null;
+        const schema = side.source.schema();
+        const bytes = side.source.record(row);
+        try self.charge(bytes.len +| 32);
+        const mat_col = schema.attrIndex(row.type_id, "Material");
+        const profile_col = if (kinds.material_profile != null and schema.isA(row.type_id, kinds.material_profile.?))
+            schema.attrIndex(row.type_id, "Profile")
+        else
+            null;
+        var hash: Hash = .init(.{});
+        hash.update(std.mem.asBytes(&row.type_id));
+        var attrs = cold_host.parser_record_store.AttrIterator.init(bytes);
+        var col: u16 = 0;
+        while (attrs.next()) |raw| : (col += 1) {
+            if (mat_col != null and col == mat_col.?) {
+                const allow_omitted = !isA(schema, row, "IFCMATERIALCONSTITUENT");
+                const mat_target = (try self.resolvedMaterialRef(side, raw, allow_omitted)) orelse return null;
+                hash.update(&.{0xf9});
+                hash.update(std.mem.asBytes(&mat_target));
+            } else if (profile_col != null and col == profile_col.?) {
+                const pid = readRef(raw) catch return null;
+                if (side.blocked_dedup.contains(pid)) return null;
+                const pdig = self.canonical(side, pid, 0) catch |err| switch (err) {
+                    error.InvalidAnchor => return null,
+                    else => return err,
+                };
+                hash.update(&pdig);
+            } else {
+                self.hashTokens(side, &hash, raw, 0) catch |err| switch (err) {
+                    error.InvalidAnchor => return null,
+                    else => return err,
+                };
+            }
+            hash.update(&.{0xff});
+        }
+        const props = (try self.sortedMaterialProps(side, row.id)) orelse return null;
+        const prop_count: u64 = props.len;
+        hash.update(std.mem.asBytes(&prop_count));
+        for (props) |p| hash.update(&p.digest);
+        return .{ .digest = hash.finalResult(), .row = row, .props = props };
+    }
+
+    fn materialSetSignature(self: *Work, side: *Side, row: Row, kinds: Types) !?MaterialSetSignature {
+        if (side.blocked_dedup.contains(row.id)) return null;
+        const schema = side.source.schema();
+        const bytes = side.source.record(row);
+        try self.charge(bytes.len +| 32);
+        var hash: Hash = .init(.{});
+        hash.update(std.mem.asBytes(&row.type_id));
+
+        if (kinds.material_list != null and row.type_id == kinds.material_list.?) {
+            const raw = attr(side.source, row, "Materials") orelse return null;
+            const ids = refList(self.a, raw) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return null,
+            };
+            defer self.a.free(ids);
+            const count: u64 = ids.len;
+            hash.update(std.mem.asBytes(&count));
+            for (ids) |mid| {
+                const target_mid = if (side == &self.target) mid else blk: {
+                    const m = self.plan.mapping(mid);
+                    if (m.kind != .unique) return null;
+                    break :blk m.target;
+                };
+                hash.update(std.mem.asBytes(&target_mid));
+            }
+            return .{ .digest = hash.finalResult(), .row = row, .props = &.{}, .members = &.{} };
+        }
+
+        const is_constituent = kinds.material_constituent_set != null and row.type_id == kinds.material_constituent_set.?;
+        const members_attr = if (kinds.material_layer_set != null and row.type_id == kinds.material_layer_set.?)
+            "MaterialLayers"
+        else if (is_constituent)
+            "MaterialConstituents"
+        else if (kinds.material_profile_set != null and row.type_id == kinds.material_profile_set.?)
+            "MaterialProfiles"
+        else
+            return null;
+        const members_col = schema.attrIndex(row.type_id, members_attr) orelse return null;
+        const composite_col = if (kinds.material_profile_set != null and row.type_id == kinds.material_profile_set.?)
+            schema.attrIndex(row.type_id, "CompositeProfile")
+        else
+            null;
+
+        var members: []MaterialMemberSig = &.{};
+        var attrs = cold_host.parser_record_store.AttrIterator.init(bytes);
+        var col: u16 = 0;
+        while (attrs.next()) |raw| : (col += 1) {
+            if (col == members_col) {
+                if (isOmittedAttr(raw)) {
+                    if (!is_constituent) return null;
+                    const zero: u64 = 0;
+                    hash.update(std.mem.asBytes(&zero));
+                } else {
+                    const ids = refList(self.a, raw) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return null,
+                    };
+                    defer self.a.free(ids);
+                    members = try self.a.alloc(MaterialMemberSig, ids.len);
+                    for (ids, members) |mid, *slot| {
+                        const mrow = side.source.byID(mid) orelse return null;
+                        slot.* = (try self.materialMemberSig(side, mrow, kinds)) orelse return null;
+                    }
+                    if (is_constituent) wasm_sort.sortUnstable(MaterialMemberSig, members, {}, MaterialMemberSig.less);
+                    const count: u64 = members.len;
+                    hash.update(std.mem.asBytes(&count));
+                    for (members) |m| hash.update(&m.digest);
+                }
+            } else if (composite_col != null and col == composite_col.? and !isOmittedAttr(raw)) {
+                const cpid = readRef(raw) catch return null;
+                if (side.blocked_dedup.contains(cpid)) return null;
+                const cdig = self.canonical(side, cpid, 0) catch |err| switch (err) {
+                    error.InvalidAnchor => return null,
+                    else => return err,
+                };
+                hash.update(&cdig);
+            } else {
+                self.hashTokens(side, &hash, raw, 0) catch |err| switch (err) {
+                    error.InvalidAnchor => return null,
+                    else => return err,
+                };
+            }
+            hash.update(&.{0xff});
+        }
+        const props = (try self.sortedMaterialProps(side, row.id)) orelse return null;
+        const prop_count: u64 = props.len;
+        hash.update(std.mem.asBytes(&prop_count));
+        for (props) |p| hash.update(&p.digest);
+        return .{ .digest = hash.finalResult(), .row = row, .props = props, .members = members };
+    }
+
+    fn dedupMaterialSet(self: *Work, side: *Side, row: Row, kinds: Types) !void {
+        try self.charge(64);
+        const is_target = side == &self.target;
+        if (!is_target and self.plan.mapping(row.id).kind != .remapped) return;
+        const sig = (try self.materialSetSignature(side, row, kinds)) orelse return;
+        if (is_target) {
+            const gop = try self.material_set_keys.getOrPut(self.plan.allocator, sig.digest);
+            if (!gop.found_existing) gop.value_ptr.* = sig;
+        } else if (self.material_set_keys.get(sig.digest)) |t_sig| {
+            if (sig.props.len != t_sig.props.len or sig.members.len != t_sig.members.len) return;
+            for (sig.members, t_sig.members) |dm, tm| {
+                if (dm.props.len != tm.props.len) return;
+            }
+            try self.anchor(row, t_sig.row.id, .unique);
+            for (sig.props, t_sig.props) |dp, tp| try self.anchor(dp.row, tp.row.id, .unique);
+            for (sig.members, t_sig.members) |dm, tm| {
+                try self.anchor(dm.row, tm.row.id, .unique);
+                for (dm.props, tm.props) |dp, tp| try self.anchor(dp.row, tp.row.id, .unique);
+            }
+        }
+    }
+
+    fn dedupMaterialUsage(self: *Work, side: *Side, row: Row) !void {
+        try self.charge(64);
+        if (side.blocked_dedup.contains(row.id)) return;
+        const is_target = side == &self.target;
+        if (!is_target and self.plan.mapping(row.id).kind != .remapped) return;
+        const bytes = side.source.record(row);
+        var hash: Hash = .init(.{});
+        hash.update(std.mem.asBytes(&row.type_id));
+        var attrs = cold_host.parser_record_store.AttrIterator.init(bytes);
+        var col: u16 = 0;
+        while (attrs.next()) |raw| : (col += 1) {
+            if (col == 0) {
+                const set_id = readRef(raw) catch return;
+                const target_set_id = if (is_target) set_id else blk: {
+                    const m = self.plan.mapping(set_id);
+                    if (m.kind != .unique) return;
+                    break :blk m.target;
+                };
+                hash.update(&.{0xf8});
+                hash.update(std.mem.asBytes(&target_set_id));
+            } else {
+                self.hashTokens(side, &hash, raw, 0) catch |err| switch (err) {
+                    error.InvalidAnchor => return,
+                    else => return err,
+                };
+            }
+            hash.update(&.{0xff});
+        }
+        const digest = hash.finalResult();
+        if (is_target) {
+            const gop = try self.dedup_keys.getOrPut(self.plan.allocator, digest);
+            if (!gop.found_existing) gop.value_ptr.* = row.id;
+        } else if (self.dedup_keys.get(digest)) |target_id| {
+            try self.anchor(row, target_id, .unique);
+        }
+    }
 };
+
+fn isOmittedAttr(raw: []const u8) bool {
+    const trimmed = std.mem.trim(u8, raw, " \r\n\t");
+    return trimmed.len == 0 or std.mem.eql(u8, trimmed, "$") or std.mem.eql(u8, trimmed, "*");
+}
+
+fn isOmittedOrEmptyAttr(raw: []const u8) bool {
+    const trimmed = std.mem.trim(u8, raw, " \r\n\t");
+    return trimmed.len == 0 or std.mem.eql(u8, trimmed, "$") or std.mem.eql(u8, trimmed, "*") or std.mem.eql(u8, trimmed, "()");
+}
+
+fn numericValueOf(source: Source, row: Row, column: u16) ?f64 {
+    const raw = edit.attr(source.record(row), column) orelse return null;
+    var value = lazy.scan(raw) orelse return null;
+    if (value.kind == .typed) value = value.child(0) orelse return null;
+    return switch (value.kind) {
+        .real => value.real,
+        .integer => @floatFromInt(value.integer),
+        else => null,
+    };
+}
+
+/// Maps an IFC measure type name (e.g. `IfcMassMeasure`, `IFCPOSITIVELENGTHMEASURE`)
+/// to the uppercase `IfcUnitEnum` / `IfcDerivedUnitEnum` / `MONETARYUNIT` key it
+/// depends on in `IfcUnitAssignment`. Returns null for dimensionless or fixed-unit types.
+fn measureTypeToUnitType(buffer: *[64]u8, raw_name: []const u8) ?[]const u8 {
+    var upper: [64]u8 = undefined;
+    if (raw_name.len > upper.len) return null;
+    for (raw_name, 0..) |c, i| upper[i] = std.ascii.toUpper(c);
+    const name = upper[0..raw_name.len];
+    if (!std.mem.startsWith(u8, name, "IFC") or !std.mem.endsWith(u8, name, "MEASURE")) return null;
+    var core = name[3 .. name.len - "MEASURE".len];
+    const unitless = [_][]const u8{
+        "COUNT",
+        "RATIO",
+        "NORMALISEDRATIO",
+        "POSITIVERATIO",
+        "NUMERIC",
+        "CONTEXTDEPENDENT",
+        "DESCRIPTIVE",
+        "COMPOUNDPLANEANGLE",
+        "COMPLEXNUMBER",
+        "PARAMETERVALUE",
+    };
+    for (unitless) |u| if (std.mem.eql(u8, core, u)) return null;
+    if (std.mem.eql(u8, core, "SECTIONALAREAINTEGRAL")) return "SECTIONAREAINTEGRALUNIT";
+    if (std.mem.eql(u8, core, "THERMALCONDUCTIVITY")) return "THERMALCONDUCTANCEUNIT";
+    for ([_][]const u8{ "POSITIVE", "NONNEGATIVE" }) |prefix| {
+        if (std.mem.startsWith(u8, core, prefix)) core = core[prefix.len..];
+    }
+    if (core.len == 0 or core.len + 4 > buffer.len) return null;
+    @memcpy(buffer[0..core.len], core);
+    @memcpy(buffer[core.len..][0..4], "UNIT");
+    return buffer[0 .. core.len + 4];
+}
 
 fn englishProductName(name: []const u8) []const u8 {
     for ([_][]const u8{ " (ENG)", " (ENU)" }) |suffix|

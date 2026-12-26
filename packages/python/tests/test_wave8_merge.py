@@ -1,0 +1,498 @@
+"""Regression tests for Wave 8 merge enhancements (#249 unit union, #248 material/style dedup)."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+
+import pytest
+import slopifc
+from slopifc import Enumeration as E, Ref, TypedValue
+from slopifc._edit_abi import ResultView, _ptr, _u8, _u32, _u64
+from slopifc.edit import _lib
+
+
+class _TransformRequest(ctypes.Structure):
+    _fields_ = [
+        ("abi_version", _u32),
+        ("descriptor_size", _u32),
+        ("reserved", _u64),
+        ("operation", _u32),
+        ("flags", _u32),
+        ("products", _ptr),
+        ("product_count", _u64),
+        ("spatial_branches", _ptr),
+        ("spatial_branch_count", _u64),
+        ("entropy", _u8 * 16),
+    ]
+
+
+class _TransformStamp(ctypes.Structure):
+    _fields_ = [("owner", _u64), ("revision", _u64), ("storage", _u64)]
+
+
+class _TransformReceipt(ctypes.Structure):
+    _fields_ = [
+        ("abi_version", _u32),
+        ("descriptor_size", _u32),
+        ("incomplete", _u32),
+        ("operation", _u32),
+        ("input", _TransformStamp),
+        ("donor", _TransformStamp),
+        ("emitted_bytes", _u64),
+        ("blake2s_256", _u8 * 32),
+    ]
+
+
+_SINK_CB = ctypes.CFUNCTYPE(_u32, _ptr, ctypes.POINTER(_u8), _u64)
+
+
+def _bind_transform_abi():
+    if getattr(_lib, "_wave8_transform_bound", False):
+        return
+    _lib.slopifc_native_edit_transform_plan.argtypes = [
+        _ptr, _ptr, _ptr, _ptr, ctypes.POINTER(_TransformRequest), _ptr,
+        ctypes.POINTER(_ptr), ctypes.POINTER(_ptr),
+    ]
+    _lib.slopifc_native_edit_transform_plan.restype = _u32
+    _lib.slopifc_native_edit_transform_report.argtypes = [
+        _ptr, _u32, _u32, ctypes.POINTER(_ptr), ctypes.POINTER(_ptr),
+    ]
+    _lib.slopifc_native_edit_transform_report.restype = _u32
+    _lib.slopifc_native_edit_transform_write.argtypes = [
+        _ptr, _ptr, _ptr, _ptr, _ptr, _ptr, _u32, _SINK_CB, _ptr,
+        ctypes.POINTER(_TransformReceipt), _u32, ctypes.POINTER(_ptr),
+    ]
+    _lib.slopifc_native_edit_transform_write.restype = _u32
+    _lib.slopifc_native_edit_transform_release.argtypes = [_ptr]
+    _lib.slopifc_native_edit_transform_release.restype = None
+    _lib._wave8_transform_bound = True
+
+
+def _merge_sessions(target, donor) -> tuple[dict, bytes | None]:
+    _bind_transform_abi()
+    req = _TransformRequest(
+        abi_version=1,
+        descriptor_size=ctypes.sizeof(_TransformRequest),
+        operation=3,  # SLOPIFC_EDIT_TRANSFORM_MERGE
+    )
+    plan = _ptr()
+    err = _ptr()
+    status = _lib.slopifc_native_edit_transform_plan(
+        target._gate.pointer, None, donor._gate.pointer, None,
+        ctypes.byref(req), None, ctypes.byref(plan), ctypes.byref(err),
+    )
+    if err:
+        _lib.slopifc_native_edit_error_release(err)
+    assert status == 0, f"transform_plan failed with status {status}"
+    try:
+        res = _ptr()
+        err = _ptr()
+        status = _lib.slopifc_native_edit_transform_report(
+            plan, 0, 256, ctypes.byref(res), ctypes.byref(err),
+        )
+        if err:
+            _lib.slopifc_native_edit_error_release(err)
+        assert status == 0, f"transform_report failed with status {status}"
+        try:
+            view = ResultView()
+            view.abi_version = 1
+            view.descriptor_size = ctypes.sizeof(ResultView)
+            assert _lib.slopifc_native_edit_result_view(
+                res, ctypes.byref(view), ctypes.sizeof(view),
+            ) == 0
+            raw = ctypes.string_at(view.bytes.ptr, view.bytes.len)
+            report = json.loads(raw.decode("utf-8"))
+        finally:
+            _lib.slopifc_native_edit_result_release(res)
+
+        if report["conflict"] is not None:
+            return report, None
+
+        chunks: list[bytes] = []
+
+        @_SINK_CB
+        def sink(_ctx, ptr, length):
+            chunks.append(ctypes.string_at(ptr, length))
+            return 0
+
+        receipt = _TransformReceipt()
+        err = _ptr()
+        status = _lib.slopifc_native_edit_transform_write(
+            plan, target._gate.pointer, None, donor._gate.pointer, None, None,
+            65536, sink, None, ctypes.byref(receipt), ctypes.sizeof(receipt), ctypes.byref(err),
+        )
+        if err:
+            _lib.slopifc_native_edit_error_release(err)
+        assert status == 0, f"transform_write failed with status {status}"
+        merged = b"".join(chunks)
+        assert len(merged) == receipt.emitted_bytes
+        return report, merged
+    finally:
+        _lib.slopifc_native_edit_transform_release(plan)
+
+
+def _merge_bytes(target_bytes: bytes, donor_bytes: bytes) -> tuple[dict, bytes | None]:
+    with slopifc.open_for_edit_bytes(target_bytes) as target, slopifc.open_for_edit_bytes(donor_bytes) as donor:
+        return _merge_sessions(target, donor)
+
+
+def _validate_ifcopenshell(ifc_bytes: bytes) -> None:
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+    import ifcopenshell.validate
+
+    parsed = ifcopenshell.file.from_string(ifc_bytes.decode("utf-8"))
+    logger = ifcopenshell.validate.json_logger()
+    ifcopenshell.validate.validate(parsed, logger, express_rules=True)
+    assert not logger.statements, logger.statements
+
+
+def _ifc4(body: str) -> bytes:
+    return (
+        "ISO-10303-21;\n"
+        "HEADER;\n"
+        "FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');\n"
+        "FILE_NAME('test.ifc','2026-01-01T00:00:00',(''),(''),'','','');\n"
+        "FILE_SCHEMA(('IFC4'));\n"
+        "ENDSEC;\n"
+        "DATA;\n"
+        + body
+        + "ENDSEC;\n"
+        "END-ISO-10303-21;\n"
+    ).encode("utf-8")
+
+
+def _ifc2x3(body: str) -> bytes:
+    return (
+        "ISO-10303-21;\n"
+        "HEADER;\n"
+        "FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');\n"
+        "FILE_NAME('test.ifc','2026-01-01T00:00:00',(''),(''),'','','');\n"
+        "FILE_SCHEMA(('IFC2X3'));\n"
+        "ENDSEC;\n"
+        "DATA;\n"
+        + body
+        + "ENDSEC;\n"
+        "END-ISO-10303-21;\n"
+    ).encode("utf-8")
+
+
+def _count(ifc_bytes: bytes, entity: str) -> int:
+    return ifc_bytes.decode("utf-8").count(f"={entity}(")
+
+
+# ------------------------------------------------------------------ #249
+
+
+def test_issue_249_unit_union_both_directions_and_derived_unit():
+    """#249: merge unions non-contradicting unit lists (shorter/longer + derived unit)."""
+    def make_file(tag: str, units: str, extra_decls: str = "") -> bytes:
+        return _ifc4(
+            f"#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);\n"
+            f"#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n"
+            f"#3=IFCUNITASSIGNMENT(({units}));\n"
+            f"#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n"
+            f"#6=IFCCARTESIANPOINT((0.,0.,0.));\n"
+            f"#7=IFCLOCALPLACEMENT($,#4);\n"
+            f"#20=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);\n"
+            f"#21=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);\n"
+            f"{extra_decls}"
+            f"#10=IFCBUILDING('0000000000000000000010',$,'House',$,$,#7,$,$,.ELEMENT.,$,$,$);\n"
+            f"#13=IFCRELAGGREGATES('{tag}000000000000000000013',$,$,$,#1,(#10));\n"
+            f"#14=IFCDOOR('{tag}000000000000000000014',$,'Door',$,$,#7,$,$,2100.,900.,.DOOR.,.SINGLE_SWING_LEFT.,$);\n"
+            f"#15=IFCRELCONTAINEDINSPATIALSTRUCTURE('{tag}000000000000000000015',$,$,$,(#14),#10);\n"
+        )
+
+    short_t = make_file("1", "#20,#21")
+    long_d = make_file(
+        "2",
+        "#21,#20,#22,#25",
+        "#22=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);\n"
+        "#23=IFCDERIVEDUNITELEMENT(#22,1);\n"
+        "#24=IFCDERIVEDUNITELEMENT(#20,-3);\n"
+        "#25=IFCDERIVEDUNIT((#23,#24),.MASSDENSITYUNIT.,$);\n",
+    )
+
+    # Shorter target + longer donor -> union of both.
+    report_td, merged_td = _merge_bytes(short_t, long_d)
+    assert report_td["conflict"] is None
+    assert merged_td is not None
+    assert _count(merged_td, "IFCUNITASSIGNMENT") == 1
+    assert _count(merged_td, "IFCSIUNIT") == 3
+    assert _count(merged_td, "IFCDERIVEDUNIT") == 1
+    _validate_ifcopenshell(merged_td)
+
+    # Longer target + shorter donor -> union of both.
+    long_t = make_file(
+        "1",
+        "#20,#21,#22",
+        "#22=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);\n",
+    )
+    short_d = make_file("2", "#20,#21")
+    report_dt, merged_dt = _merge_bytes(long_t, short_d)
+    assert report_dt["conflict"] is None
+    assert merged_dt is not None
+    assert _count(merged_dt, "IFCUNITASSIGNMENT") == 1
+    assert _count(merged_dt, "IFCSIUNIT") == 3
+    _validate_ifcopenshell(merged_dt)
+
+
+def test_issue_249_conflicts_name_unit_type_and_catch_omitted_unit_measures():
+    """#249: incompatible_units names conflicting UnitType and catches unitless measures/quantities."""
+    target_mm_kg = _ifc4(
+        "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);\n"
+        "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n"
+        "#3=IFCUNITASSIGNMENT((#20,#22));\n"
+        "#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n"
+        "#6=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#7=IFCLOCALPLACEMENT($,#4);\n"
+        "#20=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);\n"
+        "#22=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);\n"
+        "#10=IFCBUILDING('0000000000000000000010',$,'House',$,$,#7,$,$,.ELEMENT.,$,$,$);\n"
+        "#13=IFCRELAGGREGATES('1000000000000000000013',$,$,$,#1,(#10));\n"
+    )
+
+    # 1. Contradicting LENGTHUNIT (mm vs m).
+    donor_m = _ifc4(
+        "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);\n"
+        "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n"
+        "#3=IFCUNITASSIGNMENT((#20));\n"
+        "#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n"
+        "#6=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#7=IFCLOCALPLACEMENT($,#4);\n"
+        "#20=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+        "#10=IFCBUILDING('0000000000000000000010',$,'House',$,$,#7,$,$,.ELEMENT.,$,$,$);\n"
+        "#13=IFCRELAGGREGATES('2000000000000000000013',$,$,$,#1,(#10));\n"
+    )
+    report, merged = _merge_bytes(target_mm_kg, donor_m)
+    assert merged is None
+    assert report["conflict"]["kind"] == "incompatible_units"
+    assert report["conflict"]["role"] == "LENGTHUNIT"
+
+    # 2. Donor omits MASSUNIT while using unitless IFCMASSMEASURE.
+    donor_unitless_mass = _ifc4(
+        "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);\n"
+        "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n"
+        "#3=IFCUNITASSIGNMENT((#20));\n"
+        "#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n"
+        "#6=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#7=IFCLOCALPLACEMENT($,#4);\n"
+        "#20=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);\n"
+        "#10=IFCBUILDING('0000000000000000000010',$,'House',$,$,#7,$,$,.ELEMENT.,$,$,$);\n"
+        "#13=IFCRELAGGREGATES('2000000000000000000013',$,$,$,#1,(#10));\n"
+        "#30=IFCPROPERTYSINGLEVALUE('Weight',$,IFCMASSMEASURE(12.5),$);\n"
+        "#31=IFCPROPERTYSET('2000000000000000000031',$,'Pset_Mass',$,(#30));\n"
+        "#32=IFCRELDEFINESBYPROPERTIES('2000000000000000000032',$,$,$,(#10),#31);\n"
+    )
+    report, merged = _merge_bytes(target_mm_kg, donor_unitless_mass)
+    assert merged is None
+    assert report["conflict"]["kind"] == "incompatible_units"
+    assert report["conflict"]["role"] == "MASSUNIT"
+    assert report["conflict_side"] == "donor"
+
+    # 3. Donor omits MASSUNIT while using unitless IfcQuantityWeight.
+    donor_unitless_qty = _ifc4(
+        "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);\n"
+        "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n"
+        "#3=IFCUNITASSIGNMENT((#20));\n"
+        "#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n"
+        "#6=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#7=IFCLOCALPLACEMENT($,#4);\n"
+        "#20=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);\n"
+        "#10=IFCBUILDING('0000000000000000000010',$,'House',$,$,#7,$,$,.ELEMENT.,$,$,$);\n"
+        "#13=IFCRELAGGREGATES('2000000000000000000013',$,$,$,#1,(#10));\n"
+        "#30=IFCQUANTITYWEIGHT('NetWeight',$,$,12.5,$);\n"
+        "#31=IFCELEMENTQUANTITY('2000000000000000000031',$,'Qto_Building',$,$,(#30));\n"
+        "#32=IFCRELDEFINESBYPROPERTIES('2000000000000000000032',$,$,$,(#10),#31);\n"
+    )
+    report, merged = _merge_bytes(target_mm_kg, donor_unitless_qty)
+    assert merged is None
+    assert report["conflict"]["kind"] == "incompatible_units"
+    assert report["conflict"]["role"] == "MASSUNIT"
+
+    # 4. Donor omits MASSUNIT but names an explicit unit on IfcPropertySingleValue -> succeeds.
+    donor_explicit_mass = _ifc4(
+        "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);\n"
+        "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n"
+        "#3=IFCUNITASSIGNMENT((#20));\n"
+        "#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n"
+        "#6=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#7=IFCLOCALPLACEMENT($,#4);\n"
+        "#20=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);\n"
+        "#29=IFCSIUNIT(*,.MASSUNIT.,$,.GRAM.);\n"
+        "#10=IFCBUILDING('0000000000000000000010',$,'House',$,$,#7,$,$,.ELEMENT.,$,$,$);\n"
+        "#13=IFCRELAGGREGATES('2000000000000000000013',$,$,$,#1,(#10));\n"
+        "#30=IFCPROPERTYSINGLEVALUE('Weight',$,IFCMASSMEASURE(12500.),#29);\n"
+        "#31=IFCPROPERTYSET('2000000000000000000031',$,'Pset_Mass',$,(#30));\n"
+        "#32=IFCRELDEFINESBYPROPERTIES('2000000000000000000032',$,$,$,(#10),#31);\n"
+    )
+    report, merged = _merge_bytes(target_mm_kg, donor_explicit_mass)
+    assert report["conflict"] is None
+    assert merged is not None
+    _validate_ifcopenshell(merged)
+
+
+# ------------------------------------------------------------------ #248
+
+
+def test_issue_248_deduplicate_materials_styles_sets_and_undo_redo():
+    """#248: equal materials/styles/layer-sets deduplicate; edits/undo/redo toggle dedup cleanly."""
+    def build_model(name: str, *, density: float = 700.0, red: float = 0.8):
+        model = slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z")
+        boot = model.bootstrap(
+            name, spatial={"site": "S", "building": "B", "storey": name}
+        ).created_ids.bootstrap
+        slab_id = model.execute_bim_command("create_slab", {
+            "storey_id": boot.storey,
+            "outline": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            "base_z": 0.0,
+            "thickness": 0.2,
+            "name": name,
+            "body_rgba": [red, 0.7, 0.6, 1.0],
+            "body_style_name": "Oak",
+        }).output["id"]
+        with model.transaction() as tx:
+            oak = tx.create_typed("IfcMaterial", Name="Oak", Category="wood")
+            prop = tx.create_typed(
+                "IfcPropertySingleValue",
+                Name="MassDensity",
+                NominalValue=TypedValue("IfcRatioMeasure", density),
+            )
+            tx.create_typed(
+                "IfcMaterialProperties",
+                Name="Pset_MaterialCommon",
+                Properties=[Ref(prop)],
+                Material=Ref(oak),
+            )
+            layer = tx.create_typed("IfcMaterialLayer", Material=Ref(oak), LayerThickness=0.2)
+            layer_set = tx.create_typed(
+                "IfcMaterialLayerSet", MaterialLayers=[Ref(layer)], LayerSetName="OakSlab"
+            )
+            usage = tx.create_typed(
+                "IfcMaterialLayerSetUsage",
+                ForLayerSet=Ref(layer_set),
+                LayerSetDirection=E("AXIS3"),
+                DirectionSense=E("POSITIVE"),
+                OffsetFromReferenceLine=0.0,
+            )
+            tx.create_typed(
+                "IfcRelAssociatesMaterial",
+                GlobalId=slopifc.generate_global_id(),
+                RelatedObjects=[Ref(slab_id)],
+                RelatingMaterial=Ref(usage),
+            )
+        return model, oak
+
+    target, _ = build_model("House")
+    donor, donor_oak = build_model("Stairs")
+    try:
+        # 1. Equal material, properties, layer set, usage, surface style, and colour -> 1 each.
+        report, merged = _merge_sessions(target, donor)
+        assert report["conflict"] is None
+        assert merged is not None
+        assert _count(merged, "IFCBUILDINGSTOREY") == 2
+        assert _count(merged, "IFCMATERIAL") == 1
+        assert _count(merged, "IFCMATERIALPROPERTIES") == 1
+        assert _count(merged, "IFCMATERIALLAYER") == 1
+        assert _count(merged, "IFCMATERIALLAYERSET") == 1
+        assert _count(merged, "IFCMATERIALLAYERSETUSAGE") == 1
+        assert _count(merged, "IFCSURFACESTYLE") == 1
+        assert _count(merged, "IFCCOLOURRGB") == 1
+        _validate_ifcopenshell(merged)
+
+        # 2. Add an extra IfcMaterialProperties on donor's Oak -> materials & layer sets stay separate, style still deduped.
+        with donor.transaction() as tx:
+            extra = tx.create_typed(
+                "IfcPropertySingleValue",
+                Name="ThermalConductivity",
+                NominalValue=TypedValue("IfcRatioMeasure", 0.13),
+            )
+            tx.create_typed(
+                "IfcMaterialProperties",
+                Name="Pset_MaterialThermal",
+                Properties=[Ref(extra)],
+                Material=Ref(donor_oak),
+            )
+        report_diff, merged_diff = _merge_sessions(target, donor)
+        assert report_diff["conflict"] is None
+        assert merged_diff is not None
+        assert _count(merged_diff, "IFCMATERIAL") == 2
+        assert _count(merged_diff, "IFCMATERIALPROPERTIES") == 3
+        assert _count(merged_diff, "IFCMATERIALLAYERSET") == 2
+        assert _count(merged_diff, "IFCSURFACESTYLE") == 1
+        assert _count(merged_diff, "IFCCOLOURRGB") == 1
+        _validate_ifcopenshell(merged_diff)
+
+        # 3. Undo restores equality -> back to 1 material; redo separates them again.
+        donor.undo()
+        report_undo, merged_undo = _merge_sessions(target, donor)
+        assert report_undo["conflict"] is None
+        assert merged_undo is not None
+        assert _count(merged_undo, "IFCMATERIAL") == 1
+        assert _count(merged_undo, "IFCMATERIALLAYERSET") == 1
+        _validate_ifcopenshell(merged_undo)
+
+        donor.redo()
+        report_redo, merged_redo = _merge_sessions(target, donor)
+        assert report_redo["conflict"] is None
+        assert merged_redo is not None
+        assert _count(merged_redo, "IFCMATERIAL") == 2
+        _validate_ifcopenshell(merged_redo)
+    finally:
+        target.close()
+        donor.close()
+
+
+def test_issue_248_ifc2x3_presentation_style_and_distinct_colours():
+    """#248: IFC2X3 IfcPresentationStyleAssignment deduplicates when equal, stays split when colour differs."""
+    def make_2x3(tag: str, red: str) -> bytes:
+        return _ifc2x3(
+            "#1=IFCPERSON($,'U',$,$,$,$,$,$);\n"
+            "#2=IFCORGANIZATION($,'O',$,$,$);\n"
+            "#3=IFCPERSONANDORGANIZATION(#1,#2,$);\n"
+            "#4=IFCAPPLICATION(#2,'1','T','T');\n"
+            "#5=IFCOWNERHISTORY(#3,#4,$,.ADDED.,$,$,$,1700000000);\n"
+            "#6=IFCCARTESIANPOINT((0.,0.,0.));\n"
+            "#7=IFCAXIS2PLACEMENT3D(#6,$,$);\n"
+            "#8=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+            "#9=IFCUNITASSIGNMENT((#8));\n"
+            "#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#7,$);\n"
+            "#11=IFCPROJECT('0000000000000000000011',#5,'P',$,$,$,$,(#10),#9);\n"
+            "#12=IFCLOCALPLACEMENT($,#7);\n"
+            "#13=IFCBUILDING('0000000000000000000013',#5,'B',$,$,#12,$,$,.ELEMENT.,$,$,$);\n"
+            f"#14=IFCRELAGGREGATES('{tag}000000000000000000014',#5,$,$,#11,(#13));\n"
+            "#17=IFCLOCALPLACEMENT(#12,#7);\n"
+            f"#15=IFCWALL('{tag}000000000000000000015',#5,'W',$,$,#17,$,$);\n"
+            f"#16=IFCRELCONTAINEDINSPATIALSTRUCTURE('{tag}000000000000000000016',#5,$,$,(#15),#13);\n"
+            f"#20=IFCCOLOURRGB($,{red},0.5,0.5);\n"
+            "#21=IFCSURFACESTYLERENDERING(#20,0.,$,$,$,$,$,$,.NOTDEFINED.);\n"
+            "#22=IFCSURFACESTYLE('Concrete',.BOTH.,(#21));\n"
+            "#23=IFCPRESENTATIONSTYLEASSIGNMENT((#22));\n"
+            "#24=IFCSTYLEDITEM($,(#23),$);\n"
+            "#25=IFCSTYLEDREPRESENTATION(#10,'Style','Material',(#24));\n"
+            "#30=IFCMATERIAL('Concrete');\n"
+            "#31=IFCMATERIALDEFINITIONREPRESENTATION($,$,(#25),#30);\n"
+            "#32=IFCGENERALMATERIALPROPERTIES(#30,$,$,2400.);\n"
+            f"#33=IFCRELASSOCIATESMATERIAL('{tag}000000000000000000033',#5,$,$,(#15),#30);\n"
+        )
+
+    report_eq, merged_eq = _merge_bytes(make_2x3("1", "0.5"), make_2x3("2", "0.5"))
+    assert report_eq["conflict"] is None
+    assert merged_eq is not None
+    assert _count(merged_eq, "IFCPRESENTATIONSTYLEASSIGNMENT") == 1
+    assert _count(merged_eq, "IFCSURFACESTYLE") == 1
+    assert _count(merged_eq, "IFCCOLOURRGB") == 1
+    assert _count(merged_eq, "IFCMATERIAL") == 1
+    assert _count(merged_eq, "IFCMATERIALDEFINITIONREPRESENTATION") == 1
+    assert _count(merged_eq, "IFCGENERALMATERIALPROPERTIES") == 1
+    _validate_ifcopenshell(merged_eq)
+
+    report_ne, merged_ne = _merge_bytes(make_2x3("1", "0.5"), make_2x3("2", "0.51"))
+    assert report_ne["conflict"] is None
+    assert merged_ne is not None
+    assert _count(merged_ne, "IFCPRESENTATIONSTYLEASSIGNMENT") == 2
+    assert _count(merged_ne, "IFCSURFACESTYLE") == 2
+    assert _count(merged_ne, "IFCCOLOURRGB") == 2
+    assert _count(merged_ne, "IFCMATERIAL") == 2
+    assert _count(merged_ne, "IFCMATERIALDEFINITIONREPRESENTATION") == 2
+    _validate_ifcopenshell(merged_ne)

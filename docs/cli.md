@@ -324,13 +324,25 @@ accepts `IfcProduct` IDs as well as `IfcGroup` IDs (including `IfcSystem`,
 For `strip`,
 select either profile or both. Merge requires compatible schema, encoding,
 units and coordinate contexts. It keeps the target header and project and
-joins compatible shared spatial anchors. Project unit assignments must agree,
-including any explicit area or volume units. Harmonize units before merging
-when one file omits an assignment present in the other. To regenerate colliding donor
-GlobalIds, supply `--regenerate-donor-conflicts --entropy HEX` with 32 hex digits.
+joins compatible shared spatial anchors. Georeferenced merges require matching
+coordinate operations: the same origin, rotation, and scale, not only the same
+map/CRS. Project unit lists may differ in length as long as no assigned
+`UnitType` contradicts; the merged `IfcUnitAssignment` contains the union of
+both files' units. Merge refuses with `incompatible_units` (naming the
+conflicting `UnitType` in `role`) when both files assign incompatible units for
+the same `UnitType`, or when one file omits a `UnitType` assigned by the other
+while using a measure or quantity of that type without an explicit unit. To
+regenerate colliding donor GlobalIds, supply `--regenerate-donor-conflicts
+--entropy HEX` with 32 hex digits.
 
 Merge reuses equivalent `IfcPropertyEnumeration` and `IfcApplication` records
-with matching UNIQUE keys. Values compare after STEP decoding. For the same
+with matching UNIQUE keys, as well as structurally value-equal records without
+a `GlobalId`: `IfcColourRgb`, `IfcSurfaceStyle` (with its shading, rendering,
+lighting, refraction, and texture elements), `IfcPresentationStyleAssignment`,
+and `IfcMaterial` (and composite material sets and usages) when their attached
+`IfcMaterialProperties` and `IfcMaterialDefinitionRepresentation` also match.
+Where any value, colour, or attached property differs, both records stay
+separate. Values compare after STEP decoding. For the same
 `ApplicationIdentifier` and `Version`, merge can reuse an application even if
 its English locale suffix or developer name differs. The product name must
 agree after removing `(ENG)` or `(ENU)`. Differing developer names are allowed
