@@ -67,6 +67,8 @@ pub const Result = struct {
     updated_ids: []u64,
     created: []Created,
     retained_ids: []u64 = &.{},
+    /// Live products that lost a direct decomposition or port owner, sorted and unique.
+    surviving_part_ids: []u64 = &.{},
 
     pub const Created = struct { id: u64, global_id: [22]u8 };
 
@@ -75,6 +77,7 @@ pub const Result = struct {
         allocator.free(self.updated_ids);
         allocator.free(self.created);
         allocator.free(self.retained_ids);
+        allocator.free(self.surviving_part_ids);
     }
 };
 
@@ -229,6 +232,7 @@ pub fn removeProducts(o: *edit.EditOverlay, base: edit.Base, ids: []const u64, o
     work.before_commit = options.before_commit;
     defer work.deinit();
     work.report_retained = options.report_retained;
+    work.part_candidates = .empty;
     var owned: Owned = .{};
     var holders: RelationshipHolders = .empty;
     for (ids) |id| {
@@ -735,6 +739,7 @@ const Work = struct {
     dry_run: bool,
     report_retained: bool = false,
     retained: IdSet = .empty,
+    part_candidates: ?IdSet = null,
     before_commit: ?BeforeCommit = null,
     next_id: u64,
     first_id: ?u64,
@@ -804,6 +809,20 @@ const Work = struct {
         }
         const retained_ids = try allocator.dupe(u64, retained.items);
         errdefer allocator.free(retained_ids);
+        // A later batch (including a required inverse cascade) may have
+        // removed a part after its owner's relationship was detached.
+        var parts: Ids = .empty;
+        if (self.part_candidates) |*candidates| {
+            var keys = candidates.keyIterator();
+            while (keys.next()) |id| {
+                const row = (try checks.rowForId(self.o, self.base, id.*)) orelse continue;
+                if (self.isA(self.o.stagedState(self.base, row).record.type_id, "IFCPRODUCT"))
+                    try parts.append(self.a(), id.*);
+            }
+        }
+        const surviving_part_ids = try allocator.dupe(u64, parts.items);
+        errdefer allocator.free(surviving_part_ids);
+        wasm_sort.sortUnstable(u64, surviving_part_ids, {}, std.sort.asc(u64));
         wasm_sort.sortUnstable(u64, retained_ids, {}, std.sort.asc(u64));
         wasm_sort.sortUnstable(u64, ids, {}, std.sort.asc(u64));
         wasm_sort.sortUnstable(u64, updated_ids, {}, std.sort.asc(u64));
@@ -820,7 +839,15 @@ const Work = struct {
             if (self.before_commit) |hook| try hook.run(hook.context, ids, updated_ids, created);
             break :blk try self.o.commitWithHolderScan(self.base, scanned);
         };
-        return .{ .removed_ids = ids, .updated_ids = updated_ids, .created = created, .retained_ids = retained_ids, .revision = if (summary) |committed| committed.revision else self.o.revision, .summary = summary };
+        return .{
+            .removed_ids = ids,
+            .updated_ids = updated_ids,
+            .created = created,
+            .retained_ids = retained_ids,
+            .surviving_part_ids = surviving_part_ids,
+            .revision = if (summary) |committed| committed.revision else self.o.revision,
+            .summary = summary,
+        };
     }
 
     fn a(self: *Work) std.mem.Allocator {
@@ -1621,6 +1648,26 @@ const Work = struct {
         try self.delete(row);
     }
 
+    // Only the scalar owner endpoint triggers reporting. Read the original
+    // members before detachment, without imposing new checks on imported data.
+    fn noteParts(self: *Work, entry: edit.Entry, endpoint: []const u8) !void {
+        const candidates = if (self.part_candidates) |*ids| ids else return;
+        if (std.ascii.eqlIgnoreCase(endpoint, "RelatingObject") and
+            (self.isA(entry.type_id, "IFCRELAGGREGATES") or self.isA(entry.type_id, "IFCRELNESTS")))
+        {
+            const col = self.base.schema.attrIndex(entry.type_id, "RelatedObjects") orelse return;
+            const value = attribute(self.o.bytes(self.base, entry), col) orelse return;
+            if (value.kind != .list) return;
+            var members = lazy.ElementIterator.init(value.inner);
+            while (members.next()) |raw| {
+                const member = lazy.scan(raw) orelse continue;
+                if (member.kind == .ref) try candidates.put(self.a(), member.ref, {});
+            }
+        } else if (std.ascii.eqlIgnoreCase(endpoint, "RelatedElement") and self.isA(entry.type_id, "IFCRELCONNECTSPORTTOELEMENT")) {
+            if (self.attributeRef(entry, "RelatingPort")) |port| try candidates.put(self.a(), port, {});
+        }
+    }
+
     /// Batched version of `detach`: removes all `members` from relationship
     /// `row` in a single pass so each member list is parsed and rewritten once.
     fn detachMany(self: *Work, row: u32, members: []const RemovedMember) !DetachResult {
@@ -1664,6 +1711,7 @@ const Work = struct {
                 const name = schema.attributeNameAt(entry.type_id, col) orelse continue;
                 const endpoint = std.ascii.startsWithIgnoreCase(name, "Related") or std.ascii.startsWithIgnoreCase(name, "Relating");
                 if (endpoint or !schema.attributeOptionalAt(entry.type_id, col)) {
+                    try self.noteParts(entry, name);
                     try self.noteDependents(row, entry, null);
                     try self.deleteRelationship(row, entry);
                     return .removed;

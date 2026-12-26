@@ -320,11 +320,11 @@ public sealed partial class IfcEditModel
         using var inputs = new EditInputs();
         var options = HelperOptions(inputs, cancellation, expectedRevision, dryRun: dryRun);
         var status = EditNative.RemoveProduct(handle, id, (uint)flags, &options, out var result, out var error);
-        return Mutation(status, result, error, cancellationToken, helper: true);
+        return Mutation(status, result, error, cancellationToken, helper: true, productRemoval: true);
     }
 
     /// <summary>Remove a nonempty set of distinct products in one undo step using the same flags as
-    /// <see cref="RemoveProduct"/>. A dry run reports removed and updated IDs without publishing.</summary>
+    /// <see cref="RemoveProduct"/>. A dry run reports removed, updated and surviving part IDs without publishing.</summary>
     public unsafe IfcMutationResult RemoveProducts(ReadOnlySpan<ulong> ids, IfcRemoveProductFlags flags = IfcRemoveProductFlags.Default,
         bool dryRun = false, ulong? expectedRevision = null, CancellationToken cancellationToken = default)
     {
@@ -336,7 +336,7 @@ public sealed partial class IfcEditModel
         fixed (ulong* p = ids)
         {
             var status = EditNative.RemoveProducts(handle, p, (ulong)ids.Length, (uint)flags, &options, out var result, out var error);
-            return Mutation(status, result, error, cancellationToken, helper: true);
+            return Mutation(status, result, error, cancellationToken, helper: true, productRemoval: true);
         }
     }
 

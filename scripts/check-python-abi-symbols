@@ -149,6 +149,7 @@ ALLOWLIST = {
     "slopifc_native_edit_diff",
     "slopifc_native_edit_result_read_view",
     "slopifc_native_edit_result_helper_view",
+    "slopifc_native_edit_result_surviving_part_ids",
     "slopifc_native_edit_error_referrers",
     "slopifc_native_edit_set_property_value",
     "slopifc_native_edit_set_property_values",

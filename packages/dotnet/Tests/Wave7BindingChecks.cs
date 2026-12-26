@@ -7,6 +7,7 @@ internal static class Wave7BindingChecks
 {
     internal static void Run(Action<bool, string> check)
     {
+        CheckIssue169SurvivingParts(check);
         CheckIssue170RemoveProducts(check);
         CheckIssue174NullArrayConversions(check);
         CheckIssue172UnitsDefaultsAndClosedGeometry(check);
@@ -27,6 +28,43 @@ internal static class Wave7BindingChecks
         {
             check(predicate is null || predicate(error), $"{message}: {error.Message}");
         }
+    }
+
+    private static void CheckIssue169SurvivingParts(Action<bool, string> check)
+    {
+        using var model = IfcEditModel.Open("""
+            ISO-10303-21;
+            HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+            #21=IFCPIPESEGMENT('0000000000000000000021',$,'Pipe',$,$,$,$,$,.RIGIDSEGMENT.);
+            #22=IFCDISTRIBUTIONPORT('0000000000000000000022',$,'Inlet',$,$,$,$,.SINK.,.PIPE.,.CHEMICAL.);
+            #23=IFCRELNESTS('0000000000000000000023',$,$,$,#21,(#22));
+            #24=IFCSTAIR('0000000000000000000024',$,'Stair',$,$,$,$,$,$);
+            #25=IFCBUILDINGSTOREY('0000000000000000000025',$,'G',$,$,$,$,$,.ELEMENT.,0.);
+            #26=IFCSTAIRFLIGHT('0000000000000000000026',$,'Flight',$,$,$,$,$,$,$,$,$,$);
+            #27=IFCRELAGGREGATES('0000000000000000000027',$,$,$,#24,(#26));
+            #28=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000028',$,$,$,(#24),#25);
+            ENDSEC;END-ISO-10303-21;
+            """u8.ToArray());
+        var flags = IfcRemoveProductFlags.Default | IfcRemoveProductFlags.CascadeFillings;
+        var plan = model.RemoveProduct(24, flags, dryRun: true);
+        check(plan.SurvivingPartIds is [26] && !plan.Applied && plan.State.UndoCount == 0 &&
+            plan.RemovedIds is [24, 27, 28] && plan.UpdatedIds.Count == 0, "stair preview reports the flight");
+        var applied = model.RemoveProduct(24, flags, expectedRevision: plan.Revision);
+        check(applied.SurvivingPartIds is [26] && !applied.Change.TouchedIds.Contains(26UL) &&
+            model.Find(26) != null && model.Find(27) == null, "flight stays without its stair link");
+        check(model.Undo().SurvivingPartIds == null && model.Find(27) != null, "undo restores the link");
+        Throws<IfcStaleRevisionException>(() => model.RemoveProducts([24, 21], expectedRevision: plan.Revision),
+            check, "stale stair selection");
+        var both = model.RemoveProducts([24, 21], dryRun: true);
+        check(both.SurvivingPartIds is [22, 26], "sorted direct parts and ports");
+        check(model.RemoveProducts([22, 21, 24, 26], dryRun: true).SurvivingPartIds is [],
+            "explicitly removed parts yield an empty report");
+        var mixed = model.RemoveProducts([24, 21, 26], dryRun: true);
+        var batch = model.RemoveProducts([26, 21, 24], expectedRevision: mixed.Revision);
+        check(mixed.SurvivingPartIds is [22] && batch.State.UndoCount == 1 &&
+            model.Find(22) != null && model.Find(26) == null, "mixed selection leaves the port");
+        model.Dispose();
+        check(batch.SurvivingPartIds is [22] && both.SurvivingPartIds is [22, 26], "reports survive disposal");
     }
 
     private static void CheckIssue170RemoveProducts(Action<bool, string> check)
