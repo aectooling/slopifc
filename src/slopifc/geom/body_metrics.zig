@@ -2,6 +2,7 @@
 const std = @import("std");
 const vec = @import("vec.zig");
 const determinant = @import("body_determinant.zig");
+const binary32Area = @import("render_matrix.zig").binary32Area;
 const V = vec.Vec3;
 const none = std.math.maxInt(u32);
 
@@ -164,7 +165,9 @@ pub fn measure(scratch: std.mem.Allocator, vertices: []const f32, stride: usize,
         const a = vec.sub(p[0], origin);
         const b = vec.sub(p[1], p[0]);
         const c = vec.sub(p[2], p[0]);
-        n.* = vec.cross(b, c);
+        // Subtracting a distant corner can erase a short edge or give a
+        // collinear face a nonzero cross. Resolve cancellation per component.
+        n.* = binary32Area(p, vec.cross(b, c));
         const length = vec.length(n.*);
         if (length == 0) degenerate = true;
         area2.add(length);
@@ -182,6 +185,22 @@ pub fn measure(scratch: std.mem.Allocator, vertices: []const f32, stride: usize,
 }
 
 const tetra = [_]u32{ 0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3 };
+
+test "body metrics recover cancelled normal components and reject collinear faces" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = 0x1.4p-54;
+    for ([_][3]u32{ .{ 0, 1, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 } }) |face| {
+        const thin = try measure(a, &.{ 1, 3, 0, 0, 0, 0, t, 0, t }, 3, 0, &face);
+        try std.testing.expectEqual(V{ -3 * t, t, 3 * t }, thin.normals[0]);
+        // 1 - t rounds down, but 3 - 3t rounds to 3. The naive cross
+        // therefore gives a spurious nonzero area from the first corner.
+        const line = try measure(a, &.{ 1, 3, 0, 0, 0, 0, t, 3 * t, 0 }, 3, 0, &face);
+        try std.testing.expectEqual(V{ 0, 0, 0 }, line.normals[0]);
+        try std.testing.expectEqual(0, line.local.area);
+    }
+}
 
 test "body metrics reuse nonuniform area across translated copies" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

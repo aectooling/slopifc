@@ -418,7 +418,7 @@ noinline fn canonicalTriangleLoss(points: [3][3]f32, source_area: [3]f64, u: [3]
 /// are exact in f64. Near cancellation, sum those six products with an exact
 /// expansion instead of subtracting edges from a distant first corner.
 /// This preserves microscopic support for every cyclic index rotation.
-inline fn binary32Area(p: [3][3]f64, approximate: [3]f64) [3]f64 {
+pub inline fn binary32Area(p: [3][3]f64, approximate: [3]f64) [3]f64 {
     @setFloatMode(.strict);
     var result = approximate;
     for (0..3) |axis| {

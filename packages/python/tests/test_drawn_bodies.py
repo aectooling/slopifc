@@ -131,6 +131,32 @@ def _check_volume_and_area(drawn, volume):
     assert facts.area[0] == pytest.approx(np.linalg.norm(cross, axis=1).sum() / 2, rel=1e-12)
 
 
+@pytest.mark.parametrize("first_face", [(1, 3, 2), (2, 1, 3), (3, 2, 1)])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_subdivided_tetrahedron_edge(first_face, reverse):
+    # Point 3 splits edge 2–5 on both incident faces. Subtracting point 1
+    # from points 2 and 3 gives identical edges even in binary64.
+    faces = [first_face, (1, 5, 3), (1, 2, 4), (1, 4, 5), (2, 3, 4), (3, 5, 4)]
+    if reverse:
+        faces = [face[::-1] for face in faces]
+    source = COLUMNS.read_text().split("#7=")[0] + f"""
+#7=IFCPROJECT('project',$,'Geometry',$,$,$,$,(#9),#6);
+#8=IFCLOCALPLACEMENT($,#4);
+#9=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-3,#4,$);
+#10=IFCCARTESIANPOINTLIST3D(((1010.,1010.,0.),(0.,0.,0.),(1.E-13,0.,0.),(0.,0.,1000.),(1000.,0.,0.)));
+#11=IFCTRIANGULATEDFACESET(#10,$,.T.,({','.join(map(str, faces))}),$);
+#12=IFCSHAPEREPRESENTATION(#9,'Body','Tessellation',(#11));
+#13=IFCPRODUCTDEFINITIONSHAPE($,$,(#12));
+#20=IFCWALL('GW',$,'Wall',$,$,#8,#13,$);
+ENDSEC;END-ISO-10303-21;"""
+    options = slopifc.GeometryOptions(coordinate_to_origin=False, diagnostics="strict")
+    with slopifc.open_bytes(source.encode()) as model:
+        drawn = model.prepare_geometry(options)
+    p = drawn.mesh(0).vertices.astype(float)
+    assert 0 < p[2, 0] < p[4, 0]
+    _check_volume_and_area(drawn, p[0, 1] * p[4, 0] * p[3, 2] / 6)
+
+
 @pytest.mark.parametrize("last_face", [(2, 3, 4), (3, 4, 2), (4, 2, 3)])
 @pytest.mark.parametrize("offset", ["0.", "1.E-20"])
 def test_coplanar_and_thin_tetrahedron(last_face, offset):
