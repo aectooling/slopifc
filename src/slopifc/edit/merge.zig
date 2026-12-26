@@ -423,6 +423,8 @@ pub const Planner = struct {
         // Allocate them outside the arena so growth frees each old table.
         self.work.target.guids.deinit(self.plan.allocator);
         self.work.donor.guids.deinit(self.plan.allocator);
+        self.work.target.unblocked_heights.deinit(self.plan.allocator);
+        self.work.donor.unblocked_heights.deinit(self.plan.allocator);
         self.work.anchor_keys.deinit(self.plan.allocator);
         self.work.dedup_keys.deinit(self.plan.allocator);
         self.work.material_keys.deinit(self.plan.allocator);
@@ -906,6 +908,9 @@ const Types = struct {
     prop_table: ?u16,
     prop_enum: ?u16,
     prop_enumerated: ?u16,
+    table: ?u16,
+    table_row: ?u16,
+    table_column: ?u16,
     regular_time_series: ?u16,
     irregular_time_series: ?u16,
     time_series_value: ?u16,
@@ -933,6 +938,8 @@ const Types = struct {
     material_profile_set_usage: ?u16,
     material_list: ?u16,
     profile_properties: ?u16,
+    property_dependency: ?u16,
+    presentation_layer: ?u16,
     material_classification_rel: ?u16,
     material_rel: ?u16,
     external_ref_rel: ?u16,
@@ -972,6 +979,9 @@ const Types = struct {
             .prop_table = schema.entityIndex("IFCPROPERTYTABLEVALUE"),
             .prop_enum = schema.entityIndex("IFCPROPERTYENUMERATION"),
             .prop_enumerated = schema.entityIndex("IFCPROPERTYENUMERATEDVALUE"),
+            .table = schema.entityIndex("IFCTABLE"),
+            .table_row = schema.entityIndex("IFCTABLEROW"),
+            .table_column = schema.entityIndex("IFCTABLECOLUMN"),
             .regular_time_series = schema.entityIndex("IFCREGULARTIMESERIES"),
             .irregular_time_series = schema.entityIndex("IFCIRREGULARTIMESERIES"),
             .time_series_value = schema.entityIndex("IFCTIMESERIESVALUE"),
@@ -999,6 +1009,8 @@ const Types = struct {
             .material_profile_set_usage = schema.entityIndex("IFCMATERIALPROFILESETUSAGE"),
             .material_list = schema.entityIndex("IFCMATERIALLIST"),
             .profile_properties = schema.entityIndex("IFCPROFILEPROPERTIES"),
+            .property_dependency = schema.entityIndex("IFCPROPERTYDEPENDENCYRELATIONSHIP"),
+            .presentation_layer = schema.entityIndex("IFCPRESENTATIONLAYERASSIGNMENT"),
             .material_classification_rel = schema.entityIndex("IFCMATERIALCLASSIFICATIONRELATIONSHIP"),
             .material_rel = schema.entityIndex("IFCMATERIALRELATIONSHIP"),
             .external_ref_rel = schema.entityIndex("IFCEXTERNALREFERENCERELATIONSHIP"),
@@ -1101,6 +1113,21 @@ const DedupIndex = std.HashMapUnmanaged(Digest, u64, DigestHashContext, 80);
 const MaterialDedupIndex = std.HashMapUnmanaged(Digest, MaterialSignature, DigestHashContext, 80);
 const MaterialSetDedupIndex = std.HashMapUnmanaged(Digest, MaterialSetSignature, DigestHashContext, 80);
 
+// Share the column flags across a table's rows. Only rows belonging to
+// multiple tables need a chain of additional owners.
+const TableUnits = struct {
+    columns: []const bool,
+    next: ?*const TableUnits = null,
+
+    fn explicitAt(self: *const TableUnits, index: usize) bool {
+        var owner: ?*const TableUnits = self;
+        while (owner) |table| : (owner = table.next) {
+            if (index >= table.columns.len or !table.columns[index]) return false;
+        }
+        return true;
+    }
+};
+
 const Side = struct {
     source: Source,
     project: ?Row = null,
@@ -1128,8 +1155,10 @@ const Side = struct {
     material_props: std.AutoHashMapUnmanaged(u64, std.ArrayList(Row)) = .empty,
     material_reps: std.AutoHashMapUnmanaged(u64, std.ArrayList(Row)) = .empty,
     blocked_dedup: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    unblocked_heights: IdMap = .empty,
     member_owners: IdMap = .empty,
     timeseries_explicit_unit: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    table_units: std.AutoHashMapUnmanaged(u64, TableUnits) = .empty,
     mapped_textures: std.AutoHashMapUnmanaged(u64, void) = .empty,
 };
 const OrganizationLink = enum(u5) {
@@ -1804,6 +1833,40 @@ const Work = struct {
         }
     }
 
+    fn noteTableUnits(self: *Work, side: *Side, row: Row, kinds: Types) !void {
+        const source = side.source;
+        const rows = refList(self.plan.allocator, attr(source, row, "Rows") orelse return) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer self.plan.allocator.free(rows);
+        // Missing or short Columns lists leave the corresponding cells implicit,
+        // including when another owner does provide a unit.
+        const columns = refList(self.plan.allocator, attr(source, row, "Columns") orelse "$") catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => &.{},
+        };
+        defer self.plan.allocator.free(columns);
+        const explicit = try self.a.alloc(bool, columns.len);
+        for (columns, explicit) |id, *flag| {
+            flag.* = false;
+            const column = source.byID(id) orelse continue;
+            if (column.type_id != kinds.table_column) continue;
+            _ = readRef(attr(source, column, "Unit") orelse "$") catch continue;
+            flag.* = true;
+        }
+        for (rows) |id| {
+            const entry = try side.table_units.getOrPut(self.a, id);
+            var owner: TableUnits = .{ .columns = explicit };
+            if (entry.found_existing) {
+                const previous = try self.a.create(TableUnits);
+                previous.* = entry.value_ptr.*;
+                owner.next = previous;
+            }
+            entry.value_ptr.* = owner;
+        }
+    }
+
     fn indexDedupRow(self: *Work, side: *Side, row: Row, kinds: Types) !void {
         const schema = side.source.schema();
         if (kinds.texture_coordinate != null and schema.isA(row.type_id, kinds.texture_coordinate.?)) {
@@ -1813,8 +1876,30 @@ const Work = struct {
                     else => return,
                 };
                 defer self.a.free(ids);
-                for (ids) |tid| try side.mapped_textures.put(self.a, tid, {});
+                // Face-bound maps retain their MappedTo when the texture is
+                // rebound. Generators apply directly to the texture, so even
+                // merging two equal textures would combine their generators.
+                if (schema.attrIndex(row.type_id, "MappedTo") == null) {
+                    for (ids) |tid| try self.noteBlocked(side, tid);
+                } else {
+                    for (ids) |tid| try side.mapped_textures.put(self.a, tid, {});
+                }
             }
+            return;
+        }
+        if (kinds.table_column != null and row.type_id == kinds.table) {
+            try self.noteTableUnits(side, row, kinds);
+            return;
+        }
+        if (row.type_id == kinds.property_dependency) {
+            for ([_][]const u8{ "DependingProperty", "DependantProperty" }) |name| {
+                const id = readRef(attr(side.source, row, name) orelse "") catch continue;
+                try self.noteBlocked(side, id);
+            }
+            return;
+        }
+        if (kinds.presentation_layer != null and schema.isA(row.type_id, kinds.presentation_layer.?)) {
+            try self.noteBlockedList(side, attr(side.source, row, "AssignedItems"));
             return;
         }
         if ((kinds.regular_time_series != null and row.type_id == kinds.regular_time_series.?) or
@@ -2223,6 +2308,17 @@ const Work = struct {
             if (side.timeseries_explicit_unit.get(row.id) == true) return;
         }
 
+        if (row.type_id == kinds.table_row) {
+            if (side.table_units.getPtr(row.id)) |owners| {
+                var cells = cold_host.parser_record_store.AttrIterator.init(attr(source, row, "RowCells") orelse "");
+                var index: usize = 0;
+                while (cells.next()) |cell| : (index += 1) {
+                    if (!owners.explicitAt(index)) try self.checkTypedMeasures(side, row, cell, missing);
+                }
+                return;
+            }
+        }
+
         // Entities whose optional Unit attribute overrides project units.
         if ((kinds.prop_single != null and row.type_id == kinds.prop_single.?) or
             (kinds.prop_list != null and row.type_id == kinds.prop_list.?))
@@ -2281,17 +2377,19 @@ const Work = struct {
                     }
                 }
             }
-            var tokens = Tokens.init(raw);
-            while (tokens.next() catch null) |token| {
-                if (token == .eof) break;
-                if (token == .keyword) {
-                    if (measureTypeToUnitType(&buf, token.keyword)) |unit_type| {
-                        if (missing.get(unit_type)) |other_id| {
-                            return self.fail(side, .incompatible_units, row.id, if (is_donor) .{ .target = other_id } else .{ .donor = other_id }, try self.dupeRole(unit_type));
-                        }
-                    }
-                }
-            }
+            try self.checkTypedMeasures(side, row, raw, missing);
+        }
+    }
+
+    fn checkTypedMeasures(self: *Work, side: *Side, row: Row, raw: []const u8, missing: *const std.StringHashMapUnmanaged(u64)) !void {
+        var buf: [64]u8 = undefined;
+        var tokens = Tokens.init(raw);
+        while (tokens.next() catch null) |token| {
+            if (token == .eof) break;
+            if (token != .keyword) continue;
+            const unit_type = measureTypeToUnitType(&buf, token.keyword) orelse continue;
+            const other_id = missing.get(unit_type) orelse continue;
+            return self.fail(side, .incompatible_units, row.id, if (side == &self.donor) .{ .target = other_id } else .{ .donor = other_id }, try self.dupeRole(unit_type));
         }
     }
 
@@ -2899,27 +2997,41 @@ const Work = struct {
         return hash.finalResult();
     }
 
-    fn hasBlockedDescendant(self: *Work, side: *Side, row: Row, ignore_col: ?u16, depth: u32) anyerror!bool {
-        if (side.blocked_dedup.contains(row.id)) return true;
-        // Fail closed on exhausted depth or cyclic graphs so external/profile attachments are never lost.
-        if (depth >= 32 or side.paths.contains(row.id)) return true;
+    fn hasBlockedDescendant(self: *Work, side: *Side, row: Row, ignore_col: ?u16) !bool {
+        return try self.unblockedHeight(side, row, ignore_col, 32) == null;
+    }
+
+    // Cache only complete, acyclic subtrees, never a root with an omitted
+    // owner edge. A shared subtree may fit on one path but exceed the depth
+    // budget on another, so a cached boolean would be insufficient.
+    fn unblockedHeight(self: *Work, side: *Side, row: Row, ignore_col: ?u16, remaining: u32) anyerror!?u32 {
+        if (remaining == 0 or side.paths.contains(row.id) or side.blocked_dedup.contains(row.id)) return null;
+        if (ignore_col == null) {
+            if (side.unblocked_heights.get(row.id)) |height| return if (height <= remaining) height else null;
+        }
         try side.paths.put(self.a, row.id, {});
         defer _ = side.paths.remove(row.id);
         const bytes = side.source.record(row);
         try self.charge(bytes.len +| 16);
+        var height: u32 = 1;
         var attrs = cold_host.parser_record_store.AttrIterator.init(bytes);
         var col: u16 = 0;
         while (attrs.next()) |raw| : (col += 1) {
             if (ignore_col != null and col == ignore_col.?) continue;
             var refs = Scanner.initFragment(raw);
             while (refs.next()) |child_id| {
-                if (side.blocked_dedup.contains(child_id)) return true;
-                if (side.source.byID(child_id)) |child_row| {
-                    if (try self.hasBlockedDescendant(side, child_row, null, depth + 1)) return true;
-                }
+                // Forward hashes omit these inverse edges. The specialized
+                // material and texture passes can match the resource itself,
+                // but an ancestor must not bypass those binding decisions.
+                if (side.material_props.contains(child_id) or side.material_reps.contains(child_id) or
+                    side.mapped_textures.contains(child_id)) return null;
+                const child = side.source.byID(child_id) orelse return null;
+                const child_height = (try self.unblockedHeight(side, child, null, remaining - 1)) orelse return null;
+                height = @max(height, 1 + child_height);
             }
         }
-        return false;
+        if (ignore_col == null) try side.unblocked_heights.put(self.plan.allocator, row.id, height);
+        return height;
     }
 
     fn sortedMaterialProps(self: *Work, side: *Side, owner_id: u64) !?[]const DigestRow {
@@ -2929,7 +3041,7 @@ const Work = struct {
         const items = try self.a.alloc(DigestRow, list.items.len);
         for (list.items, items) |prop_row, *slot| {
             const mat_col = schema.attrIndex(prop_row.type_id, "Material") orelse return null;
-            if (try self.hasBlockedDescendant(side, prop_row, mat_col, 0)) return null;
+            if (try self.hasBlockedDescendant(side, prop_row, mat_col)) return null;
             const digest = (try self.canonicalIgnoringAttr(side, prop_row, mat_col)) orelse return null;
             slot.* = .{ .digest = digest, .row = prop_row };
         }
@@ -2939,7 +3051,7 @@ const Work = struct {
 
     fn dedupStyleAtom(self: *Work, side: *Side, row: Row, kinds: Types) !void {
         try self.charge(64);
-        if (try self.hasBlockedDescendant(side, row, null, 0)) return;
+        if (try self.hasBlockedDescendant(side, row, null)) return;
         const is_target = side == &self.target;
         if (!is_target and self.plan.mapping(row.id).kind != .remapped) return;
         const is_texture = kinds.surface_texture != null and side.source.schema().isA(row.type_id, kinds.surface_texture.?);
@@ -3032,7 +3144,7 @@ const Work = struct {
                         eh.update(std.mem.asBytes(&target_eid));
                         slot.* = eh.finalResult();
                     } else {
-                        if (try self.hasBlockedDescendant(side, elem_row, null, 0)) return;
+                        if (try self.hasBlockedDescendant(side, elem_row, null)) return;
                         slot.* = self.canonical(side, elem_id, 0) catch |err| switch (err) {
                             error.InvalidAnchor => return,
                             else => return err,
@@ -3088,7 +3200,7 @@ const Work = struct {
                 eh.update(std.mem.asBytes(&target_sid));
                 slot.* = eh.finalResult();
             } else {
-                if (try self.hasBlockedDescendant(side, elem_row, null, 0)) return;
+                if (try self.hasBlockedDescendant(side, elem_row, null)) return;
                 slot.* = self.canonical(side, elem_id, 0) catch |err| switch (err) {
                     error.InvalidAnchor => return,
                     else => return err,
@@ -3126,7 +3238,7 @@ const Work = struct {
             if (reps.items.len == 1) {
                 const rep_row = reps.items[0];
                 const mat_col = side.source.schema().attrIndex(rep_row.type_id, "RepresentedMaterial") orelse return null;
-                if (try self.hasBlockedDescendant(side, rep_row, mat_col, 0)) return null;
+                if (try self.hasBlockedDescendant(side, rep_row, mat_col)) return null;
                 rep_digest = (try self.canonicalIgnoringAttr(side, rep_row, mat_col)) orelse return null;
                 rep = rep_row;
             }
@@ -3195,7 +3307,7 @@ const Work = struct {
             } else if (profile_col != null and col == profile_col.?) {
                 const pid = readRef(raw) catch return null;
                 const prow = side.source.byID(pid) orelse return null;
-                if (try self.hasBlockedDescendant(side, prow, null, 0)) return null;
+                if (try self.hasBlockedDescendant(side, prow, null)) return null;
                 const pdig = self.canonical(side, pid, 0) catch |err| switch (err) {
                     error.InvalidAnchor => return null,
                     else => return err,
@@ -3287,7 +3399,7 @@ const Work = struct {
             } else if (composite_col != null and col == composite_col.? and !isOmittedAttr(raw)) {
                 const cpid = readRef(raw) catch return null;
                 const cprow = side.source.byID(cpid) orelse return null;
-                if (try self.hasBlockedDescendant(side, cprow, null, 0)) return null;
+                if (try self.hasBlockedDescendant(side, cprow, null)) return null;
                 const cdig = self.canonical(side, cpid, 0) catch |err| switch (err) {
                     error.InvalidAnchor => return null,
                     else => return err,
@@ -3557,7 +3669,9 @@ fn mint(seed: [16]u8, id: u64, attempt: u32) [22]u8 {
 fn rewriteDedupRefSet(plan: *const Plan, tokens: *Tokens, out: *std.Io.Writer) !bool {
     var peek = tokens.*;
     var stack_ids: [16]u64 = undefined;
-    var heap_ids: std.ArrayList(u64) = .empty;
+    // Keep small SETs allocation-free. The array hash map also preserves
+    // first occurrence order when a large SET needs to be rewritten.
+    var heap_ids: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
     defer heap_ids.deinit(plan.allocator);
     var count: usize = 0;
     var has_dup = false;
@@ -3569,25 +3683,20 @@ fn rewriteDedupRefSet(plan: *const Plan, tokens: *Tokens, out: *std.Io.Writer) !
         const id = try parseID(item.ref_);
         const index = plan.donor_index.get(id) orelse return error.TransformIncomplete;
         const mapped = plan.mappings.items[index].target;
-        const existing = if (heap_ids.items.len != 0) heap_ids.items else stack_ids[0..count];
-        var dup = false;
-        for (existing) |seen| {
-            if (seen == mapped) {
-                dup = true;
+        if (count < stack_ids.len) {
+            if (std.mem.indexOfScalar(u64, stack_ids[0..count], mapped) != null) {
                 has_dup = true;
-                break;
-            }
-        }
-        if (!dup) {
-            if (heap_ids.items.len != 0) {
-                try heap_ids.append(plan.allocator, mapped);
-            } else if (count < stack_ids.len) {
-                stack_ids[count] = mapped;
             } else {
-                try heap_ids.appendSlice(plan.allocator, &stack_ids);
-                try heap_ids.append(plan.allocator, mapped);
+                stack_ids[count] = mapped;
+                count += 1;
             }
-            count += 1;
+        } else {
+            if (heap_ids.count() == 0) {
+                try heap_ids.ensureTotalCapacity(plan.allocator, stack_ids.len + 1);
+                for (stack_ids) |id_on_stack| heap_ids.putAssumeCapacityNoClobber(id_on_stack, {});
+            }
+            const entry = try heap_ids.getOrPut(plan.allocator, mapped);
+            if (entry.found_existing) has_dup = true;
         }
         switch (try peek.next()) {
             .comma => {},
@@ -3596,7 +3705,7 @@ fn rewriteDedupRefSet(plan: *const Plan, tokens: *Tokens, out: *std.Io.Writer) !
         }
     }
     if (!has_dup) return false;
-    const unique_ids = if (heap_ids.items.len != 0) heap_ids.items else stack_ids[0..count];
+    const unique_ids = if (heap_ids.count() != 0) heap_ids.keys() else stack_ids[0..count];
     try out.writeByte('(');
     for (unique_ids, 0..) |uid, i| {
         if (i != 0) try out.writeByte(',');

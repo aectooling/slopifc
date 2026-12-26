@@ -201,6 +201,98 @@ fn mergeChecked(left_bytes: []const u8, right_bytes: []const u8) ![]u8 {
     return bytes;
 }
 
+fn withMergeRows(file: []const u8, rows: []const u8) ![]u8 {
+    const at = std.mem.lastIndexOf(u8, file, "ENDSEC;").?;
+    return std.fmt.allocPrint(a, "{s}{s}\n{s}", .{ file[0..at], rows, file[at..] });
+}
+
+test "merge checks a shared material property DAG within a bounded work budget" {
+    var rows: std.ArrayList(u8) = .empty;
+    defer rows.deinit(a);
+    try rows.appendSlice(a,
+        \\#40=IFCMATERIAL('Oak',$,'wood');
+        \\#41=IFCMATERIALPROPERTIES('P',$,(#100,#101),#40);
+        \\
+    );
+    for (0..15) |i| {
+        const id = 100 + 2 * i;
+        for (0..2) |j| try rows.print(a, "#{d}=IFCCOMPLEXPROPERTY('P{d}',$,'U',(#{d},#{d}));\n", .{ id + j, id + j, id + 2, id + 3 });
+    }
+    try rows.appendSlice(a,
+        \\#130=IFCPROPERTYSINGLEVALUE('A',$,IFCREAL(0.4),$);
+        \\#131=IFCPROPERTYSINGLEVALUE('B',$,IFCREAL(0.5),$);
+    );
+    const left = try withMergeRows(target, rows.items);
+    defer a.free(left);
+    const right = try withMergeRows(donor, rows.items);
+    defer a.free(right);
+    var pair = try Pair.open(left, right);
+    defer pair.deinit();
+    var planner: merge.Planner = undefined;
+    try planner.init(a, &pair.left, .{ .pinned = &pair.right }, .{}, .{});
+    defer planner.deinit();
+    // Use the planner's byte charges instead of a wall-clock threshold.
+    try expect(try planner.step(1_000_000));
+    var plan = planner.take();
+    defer plan.deinit();
+    try eq(null, plan.conflict);
+    const merged = try output(&pair, &plan, .{ .pinned = &pair.right });
+    defer a.free(merged);
+    try eq(@as(usize, 1), countTag(merged, "=IFCMATERIAL("));
+}
+
+test "merge rechecks shared property height on deeper paths and refuses cycles" {
+    for ([_]usize{ 29, 30, 0 }) |length| {
+        var rows: std.ArrayList(u8) = .empty;
+        defer rows.deinit(a);
+        try rows.appendSlice(a,
+            \\#40=IFCMATERIAL('Oak',$,'wood');
+            \\#41=IFCMATERIALPROPERTIES('P',$,(#100,#200),#40);
+            \\#100=IFCCOMPLEXPROPERTY('Shared',$,'U',(#101));
+            \\#101=IFCPROPERTYSINGLEVALUE('Leaf',$,IFCREAL(0.4),$);
+            \\
+        );
+        if (length == 0) {
+            try rows.appendSlice(a, "#200=IFCCOMPLEXPROPERTY('A',$,'U',(#201));\n#201=IFCCOMPLEXPROPERTY('B',$,'U',(#200));");
+        } else {
+            // #100 is visited directly first, then again at the end of this chain.
+            for (0..length) |i| {
+                const child = if (i + 1 == length) 100 else 201 + i;
+                try rows.print(a, "#{d}=IFCCOMPLEXPROPERTY('P{d}',$,'U',(#{d}));\n", .{ 200 + i, i, child });
+            }
+        }
+        const left = try withMergeRows(target, rows.items);
+        defer a.free(left);
+        const right = try withMergeRows(donor, rows.items);
+        defer a.free(right);
+        const merged = try mergeChecked(left, right);
+        defer a.free(merged);
+        const expected: usize = if (length == 29) 1 else 2;
+        try eq(expected, countTag(merged, "=IFCMATERIAL("));
+        try eq(expected, countTag(merged, "=IFCMATERIALPROPERTIES("));
+    }
+}
+
+test "merge preserves first occurrence order across the reference SET spill boundary" {
+    var rows: std.ArrayList(u8) = .empty;
+    defer rows.deinit(a);
+    try rows.appendSlice(a, "#50=IFCCOLOURRGB($,0.8,0.7,0.6);\n#51=IFCSURFACESTYLESHADING(#50,$);\n");
+    for (0..32) |i| try rows.print(a, "#{d}=IFCSURFACESTYLE('S{d}',.BOTH.,(#51));\n", .{ 100 + i, i });
+    const left = try withMergeRows(target, rows.items);
+    defer a.free(left);
+    try rows.appendSlice(a,
+        \\#200=IFCSURFACESTYLE('S7',.BOTH.,(#51));
+        \\#201=IFCSURFACESTYLE('S16',.BOTH.,(#51));
+        \\#202=IFCSURFACESTYLE('S25',.BOTH.,(#51));
+        \\#203=IFCSTYLEDITEM($,(#107,#100,#101,#102,#103,#104,#105,#106,#108,#109,#110,#111,#112,#113,#114,#115,#200,#201,#116,#117,#118,#119,#120,#121,#122,#123,#124,#125,#126,#127,#128,#129,#130,#131,#202),$);
+    );
+    const right = try withMergeRows(donor, rows.items);
+    defer a.free(right);
+    const merged = try mergeChecked(left, right);
+    defer a.free(merged);
+    try expect(std.mem.indexOf(u8, merged, "IFCSTYLEDITEM($,(#107,#100,#101,#102,#103,#104,#105,#106,#108,#109,#110,#111,#112,#113,#114,#115,#116,#117,#118,#119,#120,#121,#122,#123,#124,#125,#126,#127,#128,#129,#130,#131),$)") != null);
+}
+
 test "merge unions non-contradicting unit lists and patches IfcUnitAssignment (#249)" {
     const base_t =
         \\#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);

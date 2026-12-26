@@ -331,9 +331,11 @@ map/CRS. Project unit lists may differ in length as long as no assigned
 both files' units. Merge refuses with `incompatible_units` (naming the
 conflicting `UnitType` in `role`) when both files assign incompatible units for
 the same `UnitType`, or when one file omits a `UnitType` assigned by the other
-while using a measure or quantity of that type without an explicit unit. To
-regenerate colliding donor GlobalIds, supply `--regenerate-donor-conflicts
---entropy HEX` with 32 hex digits.
+while using a measure or quantity of that type without an explicit unit.
+An `IfcTableRow` cell uses the unit of the corresponding `IfcTableColumn`.
+If any table sharing that row omits the column or its unit, merge checks the
+cell against project units. To regenerate colliding donor GlobalIds, supply
+`--regenerate-donor-conflicts --entropy HEX` with 32 hex digits.
 
 Merge reuses equivalent `IfcPropertyEnumeration` and `IfcApplication` records
 with matching UNIQUE keys, as well as structurally value-equal records without
@@ -342,7 +344,10 @@ lighting, refraction, and texture elements), `IfcPresentationStyleAssignment`,
 and `IfcMaterial` (and composite material sets and usages) when their attached
 `IfcMaterialProperties` and `IfcMaterialDefinitionRepresentation` also match.
 Where any value, colour, or attached property differs, both records stay
-separate. Values compare after STEP decoding. For the same
+separate. Merge also keeps records separate when comparing their values
+would lose bindings such as property dependencies, texture generators,
+or layer assignments on a material representation. Cyclic or overly deep
+property graphs are retained. Values compare after STEP decoding. For the same
 `ApplicationIdentifier` and `Version`, merge can reuse an application even if
 its English locale suffix or developer name differs. The product name must
 agree after removing `(ENG)` or `(ENU)`. Differing developer names are allowed

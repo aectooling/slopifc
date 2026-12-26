@@ -498,26 +498,27 @@ def test_issue_248_ifc2x3_presentation_style_and_distinct_colours():
     _validate_ifcopenshell(merged_ne)
 
 
+def base_ifc(tag: str, units: str, extra: str, shape_ref: str = "$") -> bytes:
+    return _ifc4(
+        "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);\n"
+        "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n"
+        f"#3=IFCUNITASSIGNMENT(({units}));\n"
+        "#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n"
+        "#6=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#7=IFCLOCALPLACEMENT($,#4);\n"
+        "#20=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+        "#10=IFCBUILDING('0000000000000000000010',$,'House',$,$,#7,$,$,.ELEMENT.,$,$,$);\n"
+        f"#13=IFCRELAGGREGATES('{tag}000000000000000000013',$,$,$,#1,(#10));\n"
+        "#17=IFCLOCALPLACEMENT(#7,#4);\n"
+        f"#14=IFCWALL('{tag}000000000000000000014',$,'Wall',$,$,#17,{shape_ref},$,$);\n"
+        f"#15=IFCRELCONTAINEDINSPATIALSTRUCTURE('{tag}000000000000000000015',$,$,$,(#14),#10);\n"
+        + extra
+    )
+
+
 def test_round1_review_regressions_units_and_dedup_express_valid():
     """Round-1 regression suite covering all 8 findings with full IfcOpenShell EXPRESS validation."""
     ifcopenshell = pytest.importorskip("ifcopenshell")
-
-    def base_ifc(tag: str, units: str, extra: str) -> bytes:
-        return _ifc4(
-            "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);\n"
-            "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n"
-            f"#3=IFCUNITASSIGNMENT(({units}));\n"
-            "#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n"
-            "#6=IFCCARTESIANPOINT((0.,0.,0.));\n"
-            "#7=IFCLOCALPLACEMENT($,#4);\n"
-            "#20=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
-            "#10=IFCBUILDING('0000000000000000000010',$,'House',$,$,#7,$,$,.ELEMENT.,$,$,$);\n"
-            f"#13=IFCRELAGGREGATES('{tag}000000000000000000013',$,$,$,#1,(#10));\n"
-            "#17=IFCLOCALPLACEMENT(#7,#4);\n"
-            f"#14=IFCWALL('{tag}000000000000000000014',$,'Wall',$,$,#17,$,$,$);\n"
-            f"#15=IFCRELCONTAINEDINSPATIALSTRUCTURE('{tag}000000000000000000015',$,$,$,(#14),#10);\n"
-            + extra
-        )
 
     # 1. Incompatible derived-unit dimensions (kg/m^3 vs kg/m^2 and s/m^3).
     t_kg_m3 = base_ifc(
@@ -731,23 +732,6 @@ def test_round2_review_regressions_express_valid():
     """Round-2 regression suite covering all 4 findings with full IfcOpenShell EXPRESS validation."""
     ifcopenshell = pytest.importorskip("ifcopenshell")
 
-    def base_ifc(tag: str, units: str, extra: str, shape_ref: str = "$") -> bytes:
-        return _ifc4(
-            "#1=IFCPROJECT('0000000000000000000001',$,'P',$,$,$,$,(#2),#3);\n"
-            "#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);\n"
-            f"#3=IFCUNITASSIGNMENT(({units}));\n"
-            "#4=IFCAXIS2PLACEMENT3D(#6,$,$);\n"
-            "#6=IFCCARTESIANPOINT((0.,0.,0.));\n"
-            "#7=IFCLOCALPLACEMENT($,#4);\n"
-            "#20=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
-            "#10=IFCBUILDING('0000000000000000000010',$,'House',$,$,#7,$,$,.ELEMENT.,$,$,$);\n"
-            f"#13=IFCRELAGGREGATES('{tag}000000000000000000013',$,$,$,#1,(#10));\n"
-            "#17=IFCLOCALPLACEMENT(#7,#4);\n"
-            f"#14=IFCWALL('{tag}000000000000000000014',$,'Wall',$,$,#17,{shape_ref},$,$);\n"
-            f"#15=IFCRELCONTAINEDINSPATIALSTRUCTURE('{tag}000000000000000000015',$,$,$,(#14),#10);\n"
-            + extra
-        )
-
     # 1a & 1b: Two equal donor textures (two distinct UVs, and mapped + unmapped) keep distinct bindings.
     uv_t = base_ifc(
         "1", "#20",
@@ -882,3 +866,137 @@ def test_round2_review_regressions_express_valid():
     rep, out = _merge_bytes(t_ms, d_ts)
     assert out is None and rep["conflict"]["kind"] == "incompatible_units"
     assert rep["conflict"]["role"] == "TIMEUNIT"
+
+
+def _merged_walls(target: bytes, donor: bytes):
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+    report, data = _merge_bytes(target, donor)
+    assert report["conflict"] is None and data is not None
+    _validate_ifcopenshell(data)
+    model = ifcopenshell.file.from_string(data.decode())
+    # Keep the IfcOpenShell file alive while callers follow inverse references.
+    yield from sorted(model.by_type("IfcWall"), key=lambda wall: wall.GlobalId)
+
+
+def _oak(tag: str, extra: str, shape: str = "$") -> bytes:
+    return base_ifc(
+        tag, "#20",
+        f"#39=IFCRELASSOCIATESMATERIAL('{tag}000000000000000000039',$,$,$,(#14),#40);\n"
+        "#40=IFCMATERIAL('Oak',$,'wood');\n" + extra, shape,
+    )
+
+
+def test_material_representation_keeps_texture_and_layer_bindings():
+    def model(tag, binding):
+        return _oak(
+            tag,
+            "#50=IFCIMAGETEXTURE(.T.,.T.,$,#58,$,'oak.png');\n"
+            "#51=IFCSURFACESTYLEWITHTEXTURES((#50));\n"
+            "#52=IFCSURFACESTYLE('Oak',.BOTH.,(#51));\n"
+            "#53=IFCSTYLEDITEM($,(#52),$);\n"
+            "#54=IFCSTYLEDREPRESENTATION(#2,'Style','Material',(#53));\n"
+            "#55=IFCMATERIALDEFINITIONREPRESENTATION($,$,(#54),#40);\n"
+            "#57=IFCCARTESIANPOINT((0.,0.));\n"
+            "#58=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#57,1.);\n"
+            "#60=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));\n"
+            "#61=IFCTRIANGULATEDFACESET(#60,$,.F.,((1,2,3)),$);\n"
+            "#64=IFCSHAPEREPRESENTATION(#2,'Body','Tessellation',(#61));\n"
+            "#65=IFCPRODUCTDEFINITIONSHAPE($,$,(#64));\n" + binding, "#65",
+        )
+
+    uv = (
+        "#62=IFCTEXTUREVERTEXLIST(((0.,0.),(1.,0.),(0.,0.5)));\n"
+        "#63=IFCINDEXEDTRIANGLETEXTUREMAP((#50),#61,#62,((1,2,3)));\n"
+    )
+    layer = "#56=IFCPRESENTATIONLAYERASSIGNMENT('MaterialLayer',$,(#58),$);\n"
+    for left, right, expected in [
+        ("", uv, [([], [], []), ([True], [], [])]),
+        (uv, "", [([True], [], []), ([], [], [])]),
+        ("", layer, [([], [], []), ([], [], ["MaterialLayer"])]),
+        ("#63=IFCTEXTURECOORDINATEGENERATOR((#50),'SPHERE',$);\n",
+         "#63=IFCTEXTURECOORDINATEGENERATOR((#50),'COORD',$);\n",
+         [([], ["SPHERE"], []), ([], ["COORD"], [])]),
+    ]:
+        bindings = []
+        for wall in _merged_walls(model("1", left), model("2", right)):
+            material = wall.HasAssociations[0].RelatingMaterial
+            rep = material.HasRepresentation[0].Representations[0]
+            texture = rep.Items[0].Styles[0].Styles[0].Textures[0]
+            face = wall.Representation.Representations[0].Items[0]
+            maps = [texture in mapping.Maps for mapping in face.HasTextures]
+            modes = [m.Mode for m in texture.IsMappedBy if m.is_a("IfcTextureCoordinateGenerator")]
+            layers = [item.Name for item in texture.TextureTransform.LayerAssignment]
+            bindings.append((maps, modes, layers))
+        assert bindings == expected
+
+
+def test_material_reference_keeps_nested_inverse_properties():
+    def model(tag, density):
+        return _oak(
+            tag,
+            "#41=IFCPROPERTYREFERENCEVALUE('Veneer',$,$,#50);\n"
+            "#42=IFCMATERIALPROPERTIES('P',$,(#41),#40);\n"
+            "#50=IFCMATERIAL('Veneer',$,'wood');\n"
+            "#51=IFCMATERIALPROPERTIES('P',$,(#52),#50);\n"
+            f"#52=IFCPROPERTYSINGLEVALUE('Density',$,IFCREAL({density}.),$);\n",
+        )
+
+    densities = []
+    for wall in _merged_walls(model("1", 700), model("2", 900)):
+        oak = wall.HasAssociations[0].RelatingMaterial
+        veneer = oak.HasProperties[0].Properties[0].PropertyReference
+        densities.append(veneer.HasProperties[0].Properties[0].NominalValue.wrappedValue)
+    assert densities == [700, 900]
+
+
+@pytest.mark.parametrize("endpoints,inverse", [
+    ("#44,#41", "PropertyDependsOn"),
+    ("#41,#44", "PropertyForDependance"),
+])
+def test_material_property_dependency_keeps_both_endpoints(endpoints, inverse):
+    props = (
+        "#41=IFCPROPERTYSINGLEVALUE('Test',$,IFCREAL(0.9),$);\n"
+        "#42=IFCMATERIALPROPERTIES('P',$,(#43),#40);\n"
+        "#43=IFCCOMPLEXPROPERTY('Outer',$,'Usage',(#41));\n"
+    )
+    dependency = (
+        "#44=IFCPROPERTYSINGLEVALUE('Source',$,IFCREAL(0.3),$);\n"
+        f"#45=IFCPROPERTYDEPENDENCYRELATIONSHIP('D',$,{endpoints},'Source * 3');\n"
+    )
+    expressions = []
+    for wall in _merged_walls(_oak("1", props), _oak("2", props + dependency)):
+        mat = wall.HasAssociations[0].RelatingMaterial
+        prop = mat.HasProperties[0].Properties[0].HasProperties[0]
+        expressions.append([rel.Expression for rel in getattr(prop, inverse)])
+    assert expressions == [[], ["Source * 3"]]
+
+
+@pytest.mark.parametrize("columns,other,implicit", [
+    ("(#32,#33)", "", False),
+    ("(#32,#33)", "#36=IFCTABLE('Other',(#31),(#32,#33));\n", False),
+    ("(#32,#33)", "#36=IFCTABLE('Other',(#31),$);\n", True),
+    ("(#32,#32)", "#36=IFCTABLE('Other',(#31),(#32,#33));\n", True),
+    ("(#33,#32)", "", True),
+    ("(#32)", "", True),
+    ("$", "", True),
+])
+def test_table_cell_units_by_position_and_owner(columns, other, implicit):
+    kg = base_ifc("1", "#20,#22", "#22=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);\n")
+    table = base_ifc(
+        "2", "#20",
+        f"#30=IFCTABLE('Weights',(#31),{columns});\n"
+        "#31=IFCTABLEROW((IFCLABEL('item, a'),/* , */IFCMASSMEASURE(12500.)),.F.);\n"
+        "#32=IFCTABLECOLUMN('ID','Label',$,/* implicit */$,$);\n"
+        "#33=IFCTABLECOLUMN('M','Mass',$,#34,$);\n"
+        "#34=IFCSIUNIT(*,.MASSUNIT.,$,.GRAM.);\n" + other,
+    )
+    for left, right, side in [(kg, table, "donor"), (table, kg, "target")]:
+        report, data = _merge_bytes(left, right)
+        if implicit:
+            assert data is None and report["conflict"]["kind"] == "incompatible_units"
+            assert report["conflict"]["role"] == "MASSUNIT"
+            assert report["conflict_side"] == side
+        else:
+            assert report["conflict"] is None and data is not None
+            _validate_ifcopenshell(data)
+            assert b"IFCMASSMEASURE(12500.)" in data
