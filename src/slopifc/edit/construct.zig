@@ -606,7 +606,22 @@ fn checkBodyContext(o: *edit.EditOverlay, base: edit.Base, id: u64) !void {
     if (dim.kind != .integer or dim.integer != 3) return error.InvalidBodyContext;
 }
 
-pub const ShapeKind = enum { SweptSolid, Tessellation, Brep, SurfaceModel, MappedRepresentation, AdvancedBrep, AdvancedSweptSolid, SectionedSpine, SolidModel, CSG, Clipping };
+// For mixed rows, prefer the first common type in declaration order.
+pub const ShapeKind = enum {
+    SweptSolid,
+    AdvancedSweptSolid,
+    Tessellation,
+    Brep,
+    AdvancedBrep,
+    Clipping,
+    CSG,
+    SurfaceModel,
+    SolidModel,
+    SurfaceOrSolidModel,
+    MappedRepresentation,
+    SectionedSpine,
+};
+const ShapeKinds = std.EnumSet(ShapeKind);
 
 pub const ItemCheck = struct {
     seen: std.AutoHashMapUnmanaged(Item, void) = .empty,
@@ -666,6 +681,40 @@ pub const ItemCheck = struct {
         self.triangulated_id = schema.entityIndex("IFCTRIANGULATEDFACESET");
     }
 
+    // IfcShapeRepresentationTypes in codegen/schemas/*.exp. Some items with
+    // the same preferred type have different alternatives (e.g. IfcCsgSolid
+    // is a solid model, while IfcBooleanResult and CSG primitives are not).
+    fn compatibleKinds(self: *const ItemCheck, t: u16, kind: ShapeKind) ShapeKinds {
+        const legacy = self.cached_schema.? == .ifc2x3;
+        var kinds = ShapeKinds.initOne(kind);
+        switch (kind) {
+            .SweptSolid => {
+                if (!legacy) kinds.insert(.AdvancedSweptSolid);
+                kinds.insert(.SolidModel);
+            },
+            .AdvancedSweptSolid => {
+                if (legacy and self.surface_curve_swept_id == t) kinds.insert(.SweptSolid);
+                kinds.insert(.SolidModel);
+            },
+            .Brep => {
+                kinds.insert(if (legacy) .SurfaceModel else .AdvancedBrep);
+                kinds.insert(.SolidModel);
+            },
+            .AdvancedBrep => kinds.insert(.SolidModel),
+            .Tessellation => kinds.insert(.SurfaceModel),
+            .Clipping => kinds.insert(.CSG),
+            .CSG => if (self.csg_solid_id == t) {
+                kinds.insert(.Clipping);
+                kinds.insert(.SolidModel);
+            },
+            .SurfaceModel, .SolidModel, .SectionedSpine, .MappedRepresentation => {},
+            .SurfaceOrSolidModel => unreachable, // Only selected for mixed rows.
+        }
+        if (!legacy and (kinds.contains(.SolidModel) or kinds.contains(.SurfaceModel)))
+            kinds.insert(.SurfaceOrSolidModel);
+        return kinds;
+    }
+
     /// Refusals record the offending item ID.
     pub fn shapeKind(self: *ItemCheck, o: *edit.EditOverlay, base: edit.Base, items: []const u64) !ShapeKind {
         if (items.len == 0) return error.EmptyRepresentation;
@@ -674,7 +723,8 @@ pub const ItemCheck = struct {
             self.seen.clearRetainingCapacity();
             try self.seen.ensureTotalCapacity(o.allocator, std.math.cast(u32, items.len) orelse return error.InvalidRepresentationItems);
         }
-        var result: ?ShapeKind = null;
+        var homogeneous: ?ShapeKind = null;
+        var common = ShapeKinds.full;
         for (items, 0..) |item, i| {
             if (items.len <= 8) {
                 if (std.mem.indexOfScalar(u64, items[0..i], item) != null) return fail(o, error.DuplicateRepresentationItem, .{ .entity = item });
@@ -707,10 +757,15 @@ pub const ItemCheck = struct {
                 .SectionedSpine
             else
                 return fail(o, error.InvalidRepresentationItem, .{ .entity = item, .entity_type = base.schema.entityName(t) });
-            if (result) |previous| if (kind != previous) return fail(o, error.MixedRepresentationTypes, .{ .entity = item, .entity_type = base.schema.entityName(t) });
-            result = kind;
+            if (items.len == 1) return kind;
+            if (i == 0) homogeneous = kind else if (homogeneous != kind) homogeneous = null;
+            // Keep every candidate until the last item. A pair may share
+            // several types, only one of which also admits the next item.
+            common.setIntersection(self.compatibleKinds(t, kind));
+            if (common.eql(.empty)) return fail(o, error.MixedRepresentationTypes, .{ .entity = item, .entity_type = base.schema.entityName(t) });
         }
-        return result.?;
+        var candidates = common.iterator();
+        return homogeneous orelse candidates.next().?;
     }
 };
 
