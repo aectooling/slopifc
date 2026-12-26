@@ -67,6 +67,7 @@ const Schema = cold_host.schema_metadata.Schema;
 const AttrIterator = cold_host.parser_record_store.AttrIterator;
 const motion = @import("refresh_moves.zig");
 pub const Instances = motion.Instances;
+pub const MeshPrecision = motion.MeshPrecision;
 
 pub const RenderFrame = prepared.RenderFrame;
 const Set = roles.LiveMap(u64, void);

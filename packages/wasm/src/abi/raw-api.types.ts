@@ -140,6 +140,7 @@ export interface WasmAbiExports {
   slopifc_wasm_edit_live_stream_info?: (handle: number, out: number) => number
   slopifc_wasm_edit_live_close_stream?: (handle: number) => number
   slopifc_wasm_edit_refresh_version?: () => number
+  slopifc_wasm_edit_refresh_precision?: (vertices: number, floats: number, stride: number, indices: number, count: number, first: number, out: number) => number
   slopifc_wasm_edit_refresh_scene_open?: (handle: number, pin: number, owner: bigint, options: number, out: number) => number
   slopifc_wasm_edit_refresh_scene_info?: (handle: number, scene: number, owner: bigint, out: number) => number
   slopifc_wasm_edit_refresh_scene_close?: (handle: number, scene: number, owner: bigint) => number

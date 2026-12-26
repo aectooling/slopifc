@@ -273,6 +273,41 @@ fn commit(s: *Session) !void {
     _ = try s.model().overlay.commit(s.model().base());
 }
 
+test "refresh: bound clearance at a face interior and between crossed edges" {
+    // The nearest vertices and triangle altitudes stay far apart in both
+    // cases. A chunk-local index offset keeps the test off the first mesh.
+    const indices = [_]u32{ 7, 8, 9, 10, 11, 12 };
+    for ([_]f32{ 0, 0.000025, 0.5 }) |gap| {
+        const face = [_]f32{ 0, 0, 0, 4, 0, 0, 0, 4, 0, 1, 1, gap, 2, 1, 1, 1, 2, 1 };
+        const edges = [_]f32{ -1, 0, 0, 1, 0, 0, 0, 0, -1, 0, -1, gap, 0, 1, gap, 0, 0, 1 };
+        for ([_][]const f32{ &face, &edges }) |vertices| {
+            const mesh: refresh.MeshPrecision = .{ .vertices = vertices, .stride = 3 };
+            const radius = mesh.summarize(&indices, 7)[3];
+            try t.expect(radius <= gap / 4);
+            if (gap > 0) try t.expect(radius > 0);
+            if (gap == 0.5) try t.expect(radius > 0.0001);
+            try t.expectEqual(0, mesh.summarize(&indices, 8)[3]);
+        }
+    }
+}
+
+test "refresh: inconclusive clearance sweep leaves the mesh on ordinary routing" {
+    // Two columns of separated triangles. Every point in one column is
+    // a candidate for every face in that column, even far away along Y.
+    var vertices: [384 * 9]f32 = undefined;
+    var indices: [384 * 3]u32 = undefined;
+    for (0..384) |i| {
+        const x: f32 = @floatFromInt(i % 2);
+        const y: f32 = @floatFromInt(i / 2 * 2);
+        vertices[i * 9 ..][0..9].* = .{ x, y, 0, x, y + 1, 0, x, y, 1 };
+    }
+    for (&indices, 0..) |*index, i| index.* = @intCast(i);
+    const small: refresh.MeshPrecision = .{ .vertices = vertices[0 .. vertices.len / 4], .stride = 3 };
+    try t.expect(small.summarize(indices[0 .. indices.len / 4], 0)[3] > 0);
+    const large: refresh.MeshPrecision = .{ .vertices = &vertices, .stride = 3 };
+    try t.expectEqual(0, large.summarize(&indices, 0)[3]);
+}
+
 test "refresh: mapped placements move only their rows in the displayed millimetre frame" {
     const s = try Session.open(document("IFC4", &sg.base_rows));
     defer s.deinit();

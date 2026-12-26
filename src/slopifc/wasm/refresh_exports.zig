@@ -463,9 +463,21 @@ pub export fn slopifc_wasm_edit_refresh_discard(handle: u32, patch_id: u32, owne
     return ok;
 }
 
-/// 4: registered rows include local precision summaries.
+/// 5: certify nonincident features while the mesh is available.
 export fn slopifc_wasm_edit_refresh_version() u32 {
-    return 4;
+    return 5;
+}
+
+/// One geometry in a chunk-local index space. No allocation or memory
+/// growth: the caller can borrow a sealed upload directly.
+export fn slopifc_wasm_edit_refresh_precision(vertices: [*]align(1) const f32, floats: u32, stride: u32, indices: [*]align(1) const u32, count: u32, first: u32, out: *align(1) [4]f32) i32 {
+    if (mem.validateOutput([4]f32, out, "invalid refresh precision output")) |s| return s;
+    if (@intFromPtr(vertices) % 4 != 0 or @intFromPtr(indices) % 4 != 0 or
+        !mem.validSlice(f32, vertices, floats) or !mem.validSlice(u32, indices, count))
+        return mem.fail(.invalid_argument, "invalid refresh mesh span", .{});
+    const mesh: refresh.MeshPrecision = .{ .vertices = @alignCast(vertices[0..floats]), .stride = stride };
+    out.* = mesh.summarize(@alignCast(indices[0..count]), first);
+    return ok;
 }
 
 // ---------------------------------------------------------------------------

@@ -584,7 +584,8 @@ export function createIfcModel(
       activeRaw.beginBatches(handle, prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, selected, limits)
       try {
         activeBatchIterator = createGeometryBatchIterator(activeRaw, requireMemory(), handle, () => { activeBatchIterator = undefined })
-        noteAlternateLayout(model, 0n)
+        // Undo can restore immutable content at a positive revision.
+        noteAlternateLayout(model, BigInt(nativeRevision))
         return activeBatchIterator
       } catch (error) {
         activeRaw.closeBatchIterator(handle)
@@ -597,7 +598,7 @@ export function createIfcModel(
       const activeRaw = requireRaw()
       applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
       const result = prepareEditedGeometry(activeRaw, requireMemory(), handle, request.flags, request.ids, request.cap, request.expected, request.options.modelOrigin)
-      if (result.scope === 'full') rememberEditedLayout(captureRefreshInstances(result.renderData, result.revision, request.flags, request.curveQuality))
+      if (result.scope === 'full') rememberEditedLayout(captureRefreshInstances(activeRaw, result.renderData, result.revision, request.flags, request.curveQuality))
       else noteAlternateLayout(model, result.revision)
       return result
     },
@@ -701,7 +702,7 @@ export function createIfcModel(
       })
       if (result.kind === 'full') {
         const saved = sceneQualities.get(scene.id)
-        if (saved) rememberEditedLayout(captureRefreshInstances(result.geometry.renderData, result.contentRevision, scene.flags, saved.quality))
+        if (saved) rememberEditedLayout(captureRefreshInstances(activeRaw, result.geometry.renderData, result.contentRevision, scene.flags, saved.quality))
       }
       return result
     },
@@ -781,7 +782,7 @@ export function createIfcModel(
         if (selected === undefined) activeRaw.prepare(handle, prepareFlags(resolved))
         else activeRaw.prepareSelected(handle, prepareFlags(resolved), selected)
         if (render && selected === undefined) snapshotRenderFlags = prepareFlags({ render, metadata: undefined, semanticIndex: false }) & ~PREPARE_FLAG_RENDER
-        if (render && selected !== undefined) noteAlternateLayout(model, 0n)
+        if (render && selected !== undefined) noteAlternateLayout(model, BigInt(nativeRevision))
         const report = diagnosticsConfigured ? activeRaw.geometryReport(handle) : undefined
         state = 'sealed'
         const activeMemory = requireMemory()
@@ -1188,7 +1189,7 @@ export function createIfcModel(
         // descriptor still names the sealed table. Reborrow its columns.
         const data = sealedMemory?.buffer === requireMemory().buffer ? displayed
           : createRenderData(new SealedMemory(requireMemory().buffer), requireRaw().renderDescriptor(handle))
-        snapshotLayout = captureRefreshInstances(data, 0n, snapshotRenderFlags, configuredQuality ?? null)
+        snapshotLayout = captureRefreshInstances(requireRaw(), data, BigInt(nativeRevision), snapshotRenderFlags, configuredQuality ?? null)
         if (editedLayout?.revision === snapshotLayout.revision) noteAlternateLayout(model, snapshotLayout.revision)
       }
       // Without a prepared index, editing builds one on the first rich query.
@@ -1326,7 +1327,9 @@ export function prepareSelectedViewGeometry(model: IfcModel, selection: ViewSele
       () => prepareEditedGeometry(raw, memory, handle, prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, ids, cap, undefined, options.modelOrigin, view),
       () => { if (acquired) raw.viewRelease(handle, view) },
     )
-    noteAlternateLayout(model, result.revision)
+    // An original or pinned view can show the same content as the head
+    // after undo, even though the view still reports its older revision.
+    noteAlternateLayout(model, raw.editRevision(handle))
     return result
   } catch (error) {
     throw readViewError(error)

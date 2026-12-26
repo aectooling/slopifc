@@ -47,6 +47,199 @@ pub const Instances = struct {
     precision: []const [4]f32,
 };
 
+/// Geometry-local certificate computed once, while the full table is still
+/// available. Sorting by X bounds the candidate search on ordinary meshes.
+/// Fixed scratch and a shared pair budget also bound pathological inputs.
+pub const MeshPrecision = struct {
+    pub const max_vertices = 4096;
+    pub const max_indices = 6144;
+    const max_pairs = 200_000;
+    const unknown: [4]f32 = @splat(0);
+
+    vertices: []const f32,
+    stride: usize,
+
+    inline fn point(self: MeshPrecision, i: usize) Vec {
+        const p = self.vertices[i * self.stride ..][0..3];
+        return .{ p[0], p[1], p[2] };
+    }
+
+    fn less(self: MeshPrecision, i: u16, j: u16) bool {
+        const a = self.point(i);
+        const b = self.point(j);
+        for (a, b) |x, y| if (x != y) return x < y;
+        return false;
+    }
+
+    /// AB vs CD, or ABC vs D. A gap along *any* axis is a lower bound
+    /// on clearance. Project all endpoints even on a computed normal:
+    /// an inaccurate axis for near-parallel features is still safe.
+    fn gap(comptime edges: bool, a: Vec, b: Vec, c: Vec, d: Vec, axis: Vec) f64 {
+        const p = vec.dot(a, axis);
+        const q = vec.dot(b, axis);
+        const r = vec.dot(c, axis);
+        const s = vec.dot(d, axis);
+        const separation = if (edges)
+            @max(@min(p, q) - @max(r, s), @min(r, s) - @max(p, q))
+        else
+            @max(s - @max(p, q, r), @min(p, q, r) - s);
+        if (!(separation > 0)) return 0;
+        const length = vec.length(axis);
+        return if (length > 0) separation / length else 0;
+    }
+
+    fn clearance(comptime edges: bool, a: Vec, b: Vec, c: Vec, d: Vec, target: f64) f64 {
+        const u = vec.sub(b, a);
+        const v = vec.sub(if (edges) d else a, c);
+        const n = vec.cross(u, v);
+        // Try the plane normal, then the in-plane edge normals.
+        var best = gap(edges, a, b, c, d, n);
+        if (best >= target) return best;
+        best = @max(best, gap(edges, a, b, c, d, vec.cross(n, u)));
+        if (best >= target) return best;
+        best = @max(best, gap(edges, a, b, c, d, vec.cross(n, v)));
+        if (best >= target) return best;
+        if (!edges) return @max(best, gap(false, a, b, c, d, vec.cross(n, vec.sub(c, b))));
+        // Parallel segments can separate along or across their direction.
+        const across = vec.cross(u, vec.cross(u, vec.sub(c, a)));
+        return @max(best, gap(true, a, b, c, d, u), gap(true, a, b, c, d, across));
+    }
+
+    fn squared(v: Vec) f64 {
+        return vec.dot(v, v);
+    }
+
+    pub fn summarize(self: MeshPrecision, indices: []const u32, first: u32) [4]f32 {
+        @setFloatMode(.strict);
+        if ((self.stride != 3 and self.stride != 6) or self.vertices.len % self.stride != 0 or
+            indices.len == 0 or indices.len % 3 != 0 or indices.len > max_indices) return unknown;
+        const count = self.vertices.len / self.stride;
+        if (count == 0 or count > max_vertices) return unknown;
+        for (indices) |i| if (i < first or i - first >= count) return unknown;
+
+        // Weld coincident split normals. Ranks identify positions, not
+        // vertex indices, and order the undirected edges by minimum X.
+        var order: [max_vertices]u16 = undefined;
+        var rank: [max_vertices]u16 = undefined;
+        var edges: [max_indices]u32 = undefined;
+        var extent: Vec = @splat(0);
+        for (0..count) |i| {
+            order[i] = @intCast(i);
+            for (self.point(i), 0..) |x, j| {
+                if (!std.math.isFinite(x)) return unknown;
+                extent[j] = @max(extent[j], @abs(x));
+            }
+        }
+        host.wasm_sort.sortUnstable(u16, order[0..count], self, less);
+        var distinct: usize = 0;
+        for (order[0..count]) |i| {
+            if (distinct == 0 or !std.meta.eql(self.point(i), self.point(order[distinct - 1]))) {
+                order[distinct] = i;
+                distinct += 1;
+            }
+            rank[i] = @intCast(distinct - 1);
+        }
+
+        // Use the renderer's volume origin. For displacement d <= h/64,
+        // relative cross-product error <= 4d/h + 4(d/h)^2 < sin(5°).
+        // Expanding the triple products bounds volume6 error by 8d times
+        // the sum of squared lengths (each relative vector moves <= 2d).
+        const origin = self.point(indices[0] - first);
+        var volume6: f64 = 0;
+        var sum: f64 = 0;
+        var altitude2 = std.math.inf(f64);
+        for (0..indices.len / 3) |i| {
+            const tri = indices[i * 3 ..][0..3];
+            for (0..3) |j| {
+                const p: u32 = rank[tri[j] - first];
+                const q: u32 = rank[tri[(j + 1) % 3] - first];
+                edges[i * 3 + j] = (@min(p, q) << 16) | @max(p, q);
+            }
+            const a = self.point(tri[0] - first);
+            const b = self.point(tri[1] - first);
+            const c = self.point(tri[2] - first);
+            const u = vec.sub(b, a);
+            const v = vec.sub(c, a);
+            const n = vec.cross(u, v);
+            if (!(squared(n) > 0)) return unknown;
+            altitude2 = @min(altitude2, squared(n) / @max(squared(u), squared(v), squared(vec.sub(c, b))));
+            volume6 += vec.dot(vec.sub(a, origin), n);
+            sum += squared(vec.sub(a, origin)) + squared(vec.sub(b, origin)) + squared(vec.sub(c, origin));
+        }
+        const roundoff = @as(f64, @floatFromInt(64 + 4 * indices.len)) * std.math.floatEps(f64) * @sqrt(sum);
+        var radius = @min(@sqrt(altitude2) / 64, @abs(volume6) / (8 * sum) - roundoff);
+        if (!(radius > 0)) return unknown;
+
+        // First contact requires a vertex meeting a nonincident face or
+        // two disjoint edges meeting. Each feature moves by at most the
+        // maximum displacement of its vertices. Reserve a factor of two
+        // and roundoff in the projected intervals and norm.
+        const margin = 32 * std.math.floatEps(f64) * @max(extent[0], extent[1], extent[2]);
+        var pairs: usize = 0;
+        for (0..indices.len / 3) |i| {
+            const tri = indices[i * 3 ..][0..3];
+            const ia = rank[tri[0] - first];
+            const ib = rank[tri[1] - first];
+            const ic = rank[tri[2] - first];
+            const a = self.point(order[ia]);
+            const b = self.point(order[ib]);
+            const c = self.point(order[ic]);
+            const low = @min(a[0], b[0], c[0]) - 4 * radius;
+            const high = @max(a[0], b[0], c[0]) + 4 * radius;
+            var left: usize = 0;
+            var right = distinct;
+            while (left < right) {
+                const mid = (left + right) / 2;
+                if (self.point(order[mid])[0] < low) left = mid + 1 else right = mid;
+            }
+            vertices: for (left..distinct) |j| {
+                const d = self.point(order[j]);
+                if (d[0] > high) break;
+                pairs += 1;
+                if (pairs > max_pairs) return unknown;
+                if (j == ia or j == ib or j == ic) continue;
+                inline for (1..3) |k| {
+                    if (d[k] < @min(a[k], b[k], c[k]) - 4 * radius or
+                        d[k] > @max(a[k], b[k], c[k]) + 4 * radius) continue :vertices;
+                }
+                radius = @min(radius, (clearance(false, a, b, c, d, 4 * radius + margin) - margin) / 4);
+                if (!(radius > 0)) return unknown;
+            }
+        }
+
+        host.wasm_sort.sortUnstable(u32, edges[0..indices.len], {}, std.sort.asc(u32));
+        var size: usize = 0;
+        for (edges[0..indices.len]) |edge| {
+            if (size != 0 and edge == edges[size - 1]) continue;
+            edges[size] = edge;
+            size += 1;
+        }
+        for (edges[0..size], 0..) |edge, i| {
+            const ia = edge >> 16;
+            const ib = edge & 0xffff;
+            const a = self.point(order[ia]);
+            const b = self.point(order[ib]);
+            candidates: for (edges[i + 1 .. size]) |other| {
+                const ic = other >> 16;
+                const id = other & 0xffff;
+                const c = self.point(order[ic]);
+                if (c[0] > b[0] + 4 * radius) break;
+                pairs += 1;
+                if (pairs > max_pairs) return unknown;
+                if (ia == ic or ia == id or ib == ic or ib == id) continue;
+                const d = self.point(order[id]);
+                inline for (1..3) |k| {
+                    if (@max(a[k], b[k]) + 4 * radius < @min(c[k], d[k]) or
+                        @max(c[k], d[k]) + 4 * radius < @min(a[k], b[k])) continue :candidates;
+                }
+                radius = @min(radius, (clearance(true, a, b, c, d, 4 * radius + margin) - margin) / 4);
+                if (!(radius > 0)) return unknown;
+            }
+        }
+        return .{ @floatCast(extent[0]), @floatCast(extent[1]), @floatCast(extent[2]), @floatCast(radius * (1 - 0x1p-23)) };
+    }
+};
+
 pub const Moves = struct {
     rows: []u32,
     matrices: [][16]f32,

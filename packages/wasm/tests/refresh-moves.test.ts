@@ -211,7 +211,10 @@ it('keeps mixed edits, shared shape points, openings, invalid axes and alignment
 })
 
 it('round-trips snapshot moves in local and packaged worker sessions', async () => {
-  await promisify(execFile)('bun', [fileURLToPath(new URL('fixtures/refresh-moves.mjs', import.meta.url))], { timeout: 30_000 })
+  const direct = slottedPlate(false, false, false, true)
+  const mapped = slottedPlate(true, true, false, true)
+  await promisify(execFile)('bun', [fileURLToPath(new URL('fixtures/refresh-moves.mjs', import.meta.url)),
+    Buffer.from(direct).toString('base64'), Buffer.from(mapped).toString('base64')], { timeout: 30_000 })
 }, 35_000)
 
 // Each map doubles the radius. The final circle needs exactly 32 chords
@@ -497,9 +500,13 @@ it('requires a complete representation walk even when only the placement point c
 
 // At Y=512.125 the 25 μm gap between two nonadjacent edges rounds to
 // zero. No distinct vertices merge and no triangle loses its altitude.
-function slottedPlate(mapped: boolean, turn: boolean, mixed: boolean) {
+function slottedPlate(mapped: boolean, turn: boolean, mixed: boolean, perpendicular = false) {
+  // The old X translation rounds down by 6 μm. Turning the plate from
+  // +Y to +X rotates that error into Y without changing its placement point.
+  const point = perpendicular ? (turn ? '-131.124994,511.99998' : '0.,511.87499')
+    : (turn ? '0.,512.125' : '0.,511.875')
   return document(`
-#8=IFCDIRECTION((2.,0.,1.));
+#8=IFCDIRECTION((${perpendicular ? '0.' : '2.'},0.,1.));
 #9=IFCPOLYLINE((#30,#31,#32,#33,#34,#35,#36,#37,#30));
 #10=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#9);
 #11=IFCEXTRUDEDAREASOLID(#10,#3,#8,1.);
@@ -507,7 +514,7 @@ function slottedPlate(mapped: boolean, turn: boolean, mixed: boolean) {
 #13=IFCEXTRUDEDAREASOLID(#12,#3,#2,2.);
 #15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(${mixed ? '#13,' : ''}#11));
 #16=IFCPRODUCTDEFINITIONSHAPE($,$,(#${mapped ? 43 : 15}));
-#17=IFCCARTESIANPOINT((0.,${turn ? 512.125 : 511.875},0.));
+#17=IFCCARTESIANPOINT((${point},0.));
 #18=IFCDIRECTION((${turn ? '0.,1.' : '1.,0.'},0.));
 #19=IFCAXIS2PLACEMENT3D(#17,#2,#18);
 #20=IFCLOCALPLACEMENT($,#19);
@@ -523,7 +530,7 @@ ${mapped ? `#40=IFCREPRESENTATIONMAP(#3,#15);
 #41=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);
 #42=IFCMAPPEDITEM(#40,#41);
 #43=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#42));` : ''}
-#80=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,8.,1400.);
+#80=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,${perpendicular ? '400.' : '8.'},1400.);
 #81=IFCEXTRUDEDAREASOLID(#80,#3,#2,1.);
 #82=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#81));
 #83=IFCPRODUCTDEFINITIONSHAPE($,$,(#82));
@@ -531,6 +538,43 @@ ${mapped ? `#40=IFCREPRESENTATIONMAP(#3,#15);
 #90=IFCPLATE('0YvctVUKr0kugbFTf53O9N',$,'Stationary',$,$,#84,#83,$,$);
 #100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Slotted',$,$,#20,#16,$,$);`)
 }
+
+it('preserves clearance between nonincident slot walls under translation and rotation', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const mapped of [false, true]) for (const turn of [false, true]) {
+    const model = await runtime.open(slottedPlate(mapped, turn, false, true))
+    try {
+      const options = { modelOrigin: [0, 0, 0], includeNormals: !mapped }
+      const { renderData, stats } = model.prepareEditedGeometry(options)
+      const scene = model.openGeometryRefreshScene({
+        ...options, modelOrigin: renderData.modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+      })
+      const near = { ...options, modelOrigin: [0, 511, 0] }
+      const local = !turn && model.prepareEditedGeometry(near).renderData
+      const safe = local && model.openGeometryRefreshScene({ ...near, modelOrigin: local.modelOrigin })
+      model.edit.commit([turn ? xyz(18n, 1, 0, 0) : xyz(17n, 0, 511.99998, 0)])
+      const patch = model.refreshGeometry(scene)
+      if (patch.kind !== 'patch') throw new Error(patch.kind)
+      const data = patch.renderData!
+      const fresh = model.prepareEditedGeometry(options).renderData
+      const row = Array.from(fresh.instances.entityIndices, i => fresh.entities.expressIDs[i]).indexOf(100n)
+      expect(row).toBeGreaterThanOrEqual(0)
+      expect(data.instances.matrices).toEqual(fresh.instances.matrices.slice(16 * row, 16 * row + 16))
+      const y = data.instances.matrices[13]!
+      expect(y).toBe(Math.fround(511.99998))
+      expect(Math.fround(y + Math.fround(0.000025)) - y).toBe(2 ** -15)
+      model.publishGeometryRefresh(scene, patch)
+      model.closeGeometryRefreshScene(scene)
+      if (safe) {
+        // The same narrow mesh still qualifies in a more precise frame.
+        const result = moves(model.refreshGeometry(safe))
+        expect(result.rows).toHaveLength(1)
+        model.discardGeometryRefresh(result)
+        model.closeGeometryRefreshScene(safe)
+      }
+    } finally { model.close() }
+  }
+})
 
 it('rechecks placed prism topology for translations and rotations in both directions', async () => {
   const runtime = await createSlopIfc({ wasmBinary })

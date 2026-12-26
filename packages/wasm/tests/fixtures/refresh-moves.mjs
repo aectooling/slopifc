@@ -9,7 +9,37 @@ const source = await readFile(new URL('../../../../examples/ifc-viewer/tests/fix
 const point = x => ({ expressID: 60n, attribute: 0, value: {
   kind: 'list', values: [x, -2.9, 0.25].map(value => ({ kind: 'real64', value })),
 } })
+// The test runner shares its two STEP fixtures with the packaged worker.
+const slots = process.argv.slice(2)
 for (const worker of [false, true]) {
+  for (const [index, slot] of slots.entries()) {
+    const expressID = index === 0 ? 17n : 18n
+    const coordinates = index === 0 ? [0, 511.99998, 0] : [1, 0, 0]
+    const slotted = await runtime.openSession(Buffer.from(slot, 'base64'), { worker })
+    try {
+      const { renderData } = await slotted.prepareSnapshot()
+      assert.deepEqual(ids(renderData), [90n, 100n])
+      await slotted.enterEditing()
+      const options = { modelOrigin: renderData.modelOrigin }
+      const scene = await slotted.openGeometryRefreshScene({ ...options, sceneProducts: 2, cacheState: 'snapshot' })
+      await slotted.commit([{ expressID, attribute: 0, value: {
+        kind: 'list', values: coordinates.map(value => ({ kind: 'real64', value })),
+      } }])
+      const result = await slotted.refreshGeometry(scene, { fullRefresh: 'capped' })
+      // A mapped snapshot can require full preparation for cache admission.
+      assert.ok(result.kind === 'patch' || result.kind === 'full')
+      const shown = result.kind === 'patch' ? result.renderData : result.geometry.renderData
+      const row = ids(shown).indexOf(100n)
+      assert.ok(row >= 0)
+      if (result.kind === 'patch') await slotted.publishGeometryRefresh(scene, result)
+      const fresh = (await slotted.prepareEditedGeometry(options)).renderData
+      assert.deepEqual(shown.instances.matrices.slice(16 * row, 16 * row + 16), fresh.instances.matrices.slice(16, 32))
+      const y = shown.instances.matrices[16 * row + 13]
+      assert.equal(Math.fround(y + Math.fround(0.000025)) - y, 2 ** -15)
+      await slotted.closeGeometryRefreshScene(scene)
+    } finally { slotted.dispose() }
+  }
+
   const session = await runtime.openSession(source, { worker })
   try {
     const { renderData: data } = await session.prepareSnapshot()
@@ -134,17 +164,22 @@ for (const mode of ['direct', 'local', 'worker']) {
   // previously detected layout can mask a missing registration guard.
   const paths = ['iterGeometry', 'iterEditedGeometry', 'selected', 'selectedSnapshot']
   if (mode !== 'direct') paths.push('original', 'pinned')
-  for (const path of paths) {
+  for (const path of paths) for (const order of ['initial', 'undo-first', 'undo-last']) {
+    if (order !== 'initial' && !['iterGeometry', 'selectedSnapshot', 'original', 'pinned'].includes(path)) continue
     const model = mode === 'direct' ? await runtime.open(walls) : await runtime.openSession(walls, { worker: mode === 'worker' })
     try {
+      const view = path === 'pinned' ? await model.acquireReadView() : undefined
+      const afterUndo = order !== 'initial'
+      if (afterUndo) {
+        if (mode === 'direct') { model.edit.commit([moveEastWall]); model.edit.undo() }
+        else { await model.commit([moveEastWall]); await model.undo() }
+      }
       const batches = path.startsWith('iter')
-      const options = { coordinateToOrigin: !batches && path !== 'selectedSnapshot' }
-      const { renderData: other, stats } = await model.prepareEditedGeometry(options)
-      assert.deepEqual(ids(other), [54n, 67n, 77n, 83n, 78n])
+      const options = { coordinateToOrigin: !afterUndo && !batches && path !== 'selectedSnapshot' }
+      const full = order === 'undo-last' ? undefined : await model.prepareEditedGeometry(options)
       const shown = []
       let origin
       const append = data => {
-        assert.deepEqual(data.modelOrigin, other.modelOrigin)
         origin ??= data.modelOrigin
         shown.push(...ids(data))
       }
@@ -155,13 +190,12 @@ for (const mode of ['direct', 'local', 'worker']) {
         const prepared = mode === 'direct' ? await model.prepare({ render }) : await model.prepareSnapshot({ render })
         // Keep the last wall from the one-shot and replace the other four.
         append(prepared.renderData)
-        shown.push(...ids(other).filter(id => !shown.includes(id)))
+        if (mode === 'direct') origin = origin.slice() // enterEditing detaches this borrowed table
         await model.enterEditing()
       } else {
-        const view = path === 'pinned' ? await model.acquireReadView() : undefined
         try {
           for (const expressIDs of [[54, 67, 77, 78], [83]]) {
-            const selection = { expressIDs, modelOrigin: other.modelOrigin }
+            const selection = options.coordinateToOrigin ? { expressIDs, modelOrigin: full.renderData.modelOrigin } : { ...options, expressIDs }
             const result = path === 'selected' ? await model.prepareEditedGeometry(selection)
               : await model.prepareViewGeometry(view ?? 'original', selection)
             assert.equal(result.revision, 0n)
@@ -169,28 +203,36 @@ for (const mode of ['direct', 'local', 'worker']) {
           }
         } finally { await view?.release() }
       }
+      const { renderData: other, stats, revision } = full ?? await model.prepareEditedGeometry(options)
+      assert.equal(revision, afterUndo ? 2n : 0n)
+      assert.deepEqual(ids(other), [54n, 67n, 77n, 83n, 78n])
+      assert.deepEqual(origin, other.modelOrigin)
+      if (path === 'selectedSnapshot') shown.push(...ids(other).filter(id => !shown.includes(id)))
       assert.deepEqual(shown, [54n, 67n, 77n, 78n, 83n])
       const sceneOptions = {
-        ...options, sceneProducts: shown.length, expectedRevision: 0n,
+        ...options, sceneProducts: shown.length, expectedRevision: revision,
         cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
       }
-      const competing = await model.openGeometryRefreshScene({
-        ...sceneOptions, ...(options.coordinateToOrigin ? { modelOrigin: origin } : {}),
-      })
+      const competing = []
+      for (const modelOrigin of options.coordinateToOrigin ? [origin] : [origin, [...origin], undefined]) {
+        competing.push(await model.openGeometryRefreshScene({ ...sceneOptions, modelOrigin }))
+      }
       const exact = await model.openGeometryRefreshScene({ ...sceneOptions, modelOrigin: other.modelOrigin })
       if (mode === 'direct') model.edit.commit([moveEastWall])
       else await model.commit([moveEastWall])
-      const routed = await model.refreshGeometry(competing, { scenePercent: 100 })
-      assert.equal(routed.kind, 'patch', mode + '/' + path)
-      assert.deepEqual(ids(routed.renderData), [77n, 83n])
-      await model.discardGeometryRefresh(routed)
+      for (const scene of competing) {
+        const routed = await model.refreshGeometry(scene, { scenePercent: 100 })
+        assert.equal(routed.kind, 'patch', mode + '/' + path + '/' + order)
+        assert.deepEqual(ids(routed.renderData), [77n, 83n])
+        await model.discardGeometryRefresh(routed)
+        await model.closeGeometryRefreshScene(scene)
+      }
       const result = await model.refreshGeometry(exact)
       assert.equal(result.kind, 'moves')
       assert.deepEqual(Array.from(result.rows, row => ids(other)[row]), [83n])
       assert.equal(shown[result.rows[0]], 78n)
       await model.publishGeometryRefresh(exact, result)
       await model.closeGeometryRefreshScene(exact)
-      await model.closeGeometryRefreshScene(competing)
     } finally { if (mode === 'direct') model.close(); else model.dispose() }
   }
 

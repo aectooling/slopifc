@@ -248,6 +248,10 @@ function assertSessionModel(value: IfcModel | undefined): asserts value is IfcMo
   if (!value) throw new IfcInvalidStateError('the parser session is not open')
 }
 
+function assertEditable(value: IfcModel | undefined): asserts value is IfcModel {
+  if (!value || !['open', 'editing'].includes(value.getState())) throw new IfcInvalidStateError('enter editing first')
+}
+
 function geometryTransferables(renderData: import('./tables/render-data.types.js').IfcRenderData | undefined) {
   return collectSnapshotTransferables({ renderData, metadata: undefined, grids: undefined })
 }
@@ -606,7 +610,7 @@ async function handleSession(
     case 'deleteEntities':
     case 'removeAddedPropertySet':
     case 'addPropertySet': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       // model.edit refreshes the model's owned semantics; discard the old resolver too.
       try {
         if (message.type === 'propertyValues') model.edit.setPropertyValues(message.edits, undefined, message.options)
@@ -668,13 +672,13 @@ async function handleSession(
       return
     }
     case 'inspectEdits': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       if (!message.expressIDs.length || message.expressIDs.length > 500) throw new IfcInvalidArgumentError('Inspect between 1 and 500 elements.')
       postResponse({ type: 'editInspections', requestID, inspections: message.expressIDs.map(expressID => inspectEditing(model!, { expressID }, revision)) })
       return
     }
     case 'inspectEdit': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       postResponse({ type: 'editInspection', requestID, inspection: inspectEditing(model, { expressID: message.expressID }, revision) })
       return
     }
@@ -684,12 +688,12 @@ async function handleSession(
       return
     }
     case 'propertyScope': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       postResponse({ type: 'propertyScope', requestID, scope: readPropertyScope(model, message.set, message.property, message.offset, message.includeIds) })
       return
     }
     case 'pullSave': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       // The worker's own owner counter is not the caller's: never default it.
       if (message.op === 'begin' && (!Number.isInteger(message.owner) || message.owner < 1)) throw new IfcInvalidArgumentError('beginSave needs the owner its caller drew.')
       if (message.op === 'begin') { const { chunkSize, options, owner } = message, edit = model.edit; postResponse({ type: 'pullSave', requestID, begun: withCallerSaveOwner(owner, () => edit.beginSave(chunkSize, options)) }); return }
@@ -705,7 +709,7 @@ async function handleSession(
       return
     }
     case 'saveBuffered': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       // The worker's own issuer counter is not the caller's: never default it.
       if (!Number.isInteger(message.owner) || message.owner < 1) throw new IfcInvalidArgumentError('saveBuffered needs the owner its caller drew.')
       const edit = model.edit, options = message.options
@@ -779,28 +783,28 @@ async function handleSession(
       return
     }
     case 'diff': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       postResponse({ type: 'diff', requestID, diff: model.edit.diff(message.baseline) })
       return
     }
     case 'editLedger': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       postResponse({ type: 'editLedger', requestID, ledger: buildEditLedger(model, message.baseline) })
       return
     }
     case 'editLedgers': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       postResponse({ type: 'editLedgers', requestID, ledgers: buildEditLedgers(model) })
       return
     }
     case 'ledgerElements': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       postResponse({ type: 'ledgerElements', requestID, elements: editLedgerElements(model, message.ids, message.options.filter, message.options.offset, message.options.limit) })
       return
     }
     case 'markSaved':
     case 'releaseSave': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       if (message.type === 'markSaved') model.edit.markSaved(message.token, message.options)
       else { postResponse({ type: 'saveReleased', requestID, released: model.edit.releaseSave(message.token) }); return }
       postResponse({ type: 'saveAcknowledged', requestID })

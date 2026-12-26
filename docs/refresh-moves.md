@@ -86,8 +86,11 @@ Immutable and edited iterators, streams, selected preparations and read
 views can place two products in a different order from a one-shot table,
 even at the same revision, origin and product count. Starting an iterator
 or stream, or preparing a selection or view, therefore rules out inferring
-row order for that revision. This also applies to an owned snapshot when
-its order is ambiguous. Already registered scenes keep their row mappings.
+row order for that revision. Undo can restore the original content at a
+later revision. Immutable preparations and read views also count as
+competing layouts at the current revision in that case. This applies to
+an owned snapshot when its order is ambiguous. Already registered scenes
+keep their row mappings.
 Mismatched options or origins and scenes without a matching full table
 use ordinary refresh.
 
@@ -129,8 +132,17 @@ over `maxSegments`.
 Before the full table is released, the SDK checks each unique mesh once.
 It stores four float32 values per instance (16 bytes) for the local
 coordinate magnitudes and a safe displacement radius. The radius accounts
-for triangle altitude, separation between distinct vertices and signed
-volume. No vertex or index buffers are retained for moves.
+for triangle altitude, signed volume and clearance between nonincident
+features. A narrow slot can close between the ends of two edges even if
+all vertices stay distinct. The check treats coincident split normals as
+one position and bounds gaps between vertices and faces and between
+disjoint edges by projecting their endpoints onto separating axes.
+
+WASM reads a sealed snapshot in place. For owned edited data the SDK
+temporarily copies one mesh at a time into WASM. The check accepts up to
+4,096 vertices and 6,144 indices per mesh and examines at most 200,000
+candidate pairs. A larger or inconclusive mesh gets a zero radius.
+No vertex or index buffers are retained or transferred for a move.
 
 On each move, the core bounds float32 rounding using the original and
 target matrices, including rotation, mapped scales and the mesh extent.
@@ -139,8 +151,8 @@ placement to the mesh. A small axis error can cause a large displacement
 at that distance even when the rebased matrix is close to the origin.
 If any row could lose support or exceed the render precision budget, the
 whole update follows ordinary refresh. This also applies when the summary
-is inconclusive, for example on a degenerate mesh or when the bounded
-vertex search runs out of comparisons. A product missing from the table
+is inconclusive, for example on a degenerate mesh or when the clearance
+search runs out of comparisons. A product missing from the table
 but still in scope with a representation gets a fresh preparation so it
 can reappear.
 
@@ -149,4 +161,4 @@ Moves bypass `maxProducts` and `scenePercent`. The reverse index and
 direction and profile checks, and instance rows.
 `maxRequestBytes` limits the result to 68 bytes per row. The first refresh
 may build the index. Use `prepareDeleteIndex()` before interaction to warm
-it. The refresh WASM ABI is version 4.
+it. The refresh WASM ABI is version 5.
