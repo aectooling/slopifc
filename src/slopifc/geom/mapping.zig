@@ -4078,11 +4078,23 @@ pub fn resolveProductBodyItems(file: *const IfcFile, alloc: std.mem.Allocator, p
 }
 
 pub fn resolveStyledBodyItems(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, colors: ?*const ColorIndex) !?[]BodyItem {
+    return resolveStyledProductItems(file, alloc, product, false, colors);
+}
+
+fn preferredRepresentation(file: *const IfcFile, reps: []const entity_mod.Argument, analytical: bool) []const u8 {
+    if (analytical) for (reps) |arg| {
+        const rep = file.byId(arg.value.asRef() orelse continue) orelse continue;
+        if (selectsRepresentation(rep, "FootPrint")) return "FootPrint";
+    };
+    return "Body";
+}
+
+pub fn resolveStyledProductItems(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, analytical: bool, colors: ?*const ColorIndex) !?[]BodyItem {
     var out: std.ArrayListUnmanaged(BodyItem) = .empty;
     defer out.deinit(alloc);
     const pds = file.refAt(product, 6) orelse return null;
     const reps = pds.listAt(2) orelse return null;
-    try collectRepresentationItems(file, reps, "Body", alloc, &out, colors);
+    try collectRepresentationItems(file, reps, preferredRepresentation(file, reps, analytical), alloc, &out, colors);
     if (out.items.len == 0) try collectRepresentationItems(file, reps, null, alloc, &out, colors);
 
     if (out.items.len == 0) return null;
@@ -4090,7 +4102,7 @@ pub fn resolveStyledBodyItems(file: *const IfcFile, alloc: std.mem.Allocator, pr
 }
 
 /// Observe every selected representation leaf before the supported-type filter.
-/// Fall back only after recording the Body's coverage, without visiting it twice.
+/// Record the preferred representation's coverage before trying alternatives.
 pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, observer: *diagnostics.Product, analytical: bool, colors: ?*const ColorIndex) !?[]BodyItem {
     var out: std.ArrayListUnmanaged(BodyItem) = .empty;
     defer out.deinit(alloc);
@@ -4123,15 +4135,7 @@ pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocato
         observer.item(0, .failed, issues);
         return null;
     }
-    const preferred = preferred: {
-        if (analytical) for (reps) |arg| {
-            const id = arg.value.asRef() orelse continue;
-            const rep = file.byId(id) orelse continue;
-            const name = rep.stringAt(1) orelse continue;
-            if (std.ascii.eqlIgnoreCase(name, "FootPrint")) break :preferred "FootPrint";
-        };
-        break :preferred "Body";
-    };
+    const preferred = preferredRepresentation(file, reps, analytical);
     for (0..2) |pass| {
         for (reps) |arg| {
             const rep_id = switch (arg.value) {

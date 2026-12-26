@@ -45,7 +45,11 @@ case-insensitively, including `Axis`, `FootPrint`, `Reference` and `Clearance`.
 An element with only these representations counts as empty and produces
 no item diagnostics, even in strict mode. For example, a wall can supply
 only its axis while its parts supply the bodies. Unsupported Body items
-still count as unsupported. Analytical spaces still prefer `FootPrint`.
+still count as unsupported.
+
+In the analytical scope, spaces prefer `FootPrint` over `Body` even when
+diagnostics are off. The grouped walker includes all supported items in
+the selected representations, including meshes and mapped items.
 
 ```zig
 var details: [64]geom.diagnostics.Record = undefined;
