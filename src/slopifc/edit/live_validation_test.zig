@@ -89,6 +89,19 @@ fn sweep(snapshot: *const pin.Snapshot) !void {
     }
 }
 
+test "hierarchy traversal matches reopened validation at every cancellation point and v1 budget" {
+    const model = try Model.open(a, document("IFC4", &.{
+        "#1=IFCLOCALPLACEMENT(#2,#3);",
+        "#2=IFCLOCALPLACEMENT(#1,#3);",
+        "#3=IFCAXIS2PLACEMENT3D(#4,$,$);",
+        "#4=IFCCARTESIANPOINT((0.,0.,0.));",
+    }), 98);
+    defer model.deinit();
+    const snapshot = try model.acquire();
+    defer snapshot.releaseLocked();
+    try sweep(snapshot);
+}
+
 pub fn wallLine(comptime schema: Schema, comptime id: []const u8, comptime guid: []const u8) []const u8 {
     return switch (schema) {
         .ifc2x3 => "#" ++ id ++ "=IFCWALL(" ++ guid ++ ",$,'Wall',$,$,$,$,$);",

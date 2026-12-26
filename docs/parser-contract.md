@@ -167,8 +167,7 @@ inside face/texture hole lists. There are 1/3/3 supported interned value-unique
 nodes and 4/3/2 unchecked unique nodes, respectively. Mixed
 SELECT, enumeration, binary, and SET/BAG/ARRAY-valued elements remain outside
 this slice; no alias equivalence is inferred from a shared primitive type.
-WHERE rules remain
-outside this milestone. Consequently every
+The validator does not evaluate EXPRESS WHERE expressions. Consequently every
 schema still has zero complete `ifc-instance-v1` coverage and otherwise clean
 reports remain `indeterminate`. No command describes that result as valid IFC.
 
@@ -196,6 +195,18 @@ with rule `inverse_bounds` and the inverse attribute name on the target.
 The validator only checks counts after visiting all records, so a stopped
 scan cannot create a false missing-link finding.
 
+The profile independently checks [three hierarchies](validation-api.md) for
+self-references and indirect cycles across all bundled schemas. It follows
+only unambiguous, type-compatible links in the specified attributes. After
+the inverse checks, an iterative depth-first walk visits aggregation,
+local placement and complex property links separately, in that order.
+Roots and outgoing links follow first occurrence in the saved records.
+Each edge back to an active ancestor (including the current node) yields
+`reference_cycle` (116) on the closing record. Links to completed nodes
+allow shared subgraphs. The validator visits each stored link once and
+does not enumerate every possible path around a cycle. This check leaves
+the WHERE omission and generated coverage counts unchanged.
+
 Entity UNIQUE rules currently support one or two declared string/reference
 attributes. The generator resolves inherited slots and emits applicable-rule masks
 for each entity type; a parent's rule spans its entire population, including
@@ -217,8 +228,9 @@ validation-only, and its temporary hash map borrows values only during validatio
 
 Value traversal is capped at the parser's aggregate nesting limit and polls
 cancellation inside aggregates. Unsupported or depth-limited checks remain
-indeterminate; they are not inferred type mismatches. Work budgets still count
-records, not individual values.
+indeterminate; they are not inferred type mismatches. Version 1 work budgets
+count records. [Version 2](validation-api.md) also charges individual values
+and rule visits.
 
 Reference uniqueness uses a temporary set per checked aggregate, released before
 returning or on cancellation/allocation failure. It adds no work to file opening,
