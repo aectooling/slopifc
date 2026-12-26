@@ -1,6 +1,7 @@
 """Public comparison of IFC4 temperature units with affine conversions."""
 
 import re
+from decimal import Decimal
 from itertools import permutations
 
 import pytest
@@ -520,6 +521,63 @@ def test_split_shifts_leave_the_same_scale_for_later_conversions(explicit):
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+@pytest.mark.parametrize("shift", [None, "1.", "4.05E16"])
+def test_redistributed_half_shift_preserves_the_next_reciprocal(explicit, shift):
+    factor, double = "0.5555555555555556", "1.1111111111111112"
+    tail = [] if shift is None else [(double, shift)]
+    # 448.2 + 0.5 * 3.6 = 450. Dropping the 3.6 changes the origin by
+    # one kelvin, even when the common final shift subtracts 1.25E16 K.
+    split = _kelvin_chain((factor, "-448.2"), ("0.5", "-3.6"), *tail)
+    folded = _kelvin_chain((factor, "-450."), ("0.5", "0."), *tail)
+    changed = _kelvin_chain((factor, "-448.2"), ("0.5", "0."), *tail)
+    _assert_both_orders(split, folded, explicit)
+    _assert_both_orders(split, changed, explicit, "different")
+    _assert_both_orders(folded, changed, explicit, "different")
+    if shift is not None:
+        # The second reciprocal is itself split across the half and double.
+        direct = _kelvin_chain((factor, "-450."), (factor, shift))
+        _assert_both_orders(split, direct, explicit)
+    if shift == "1.":
+        # The last two shifts cancel only with the rounded spelling of
+        # double. Discarding that pair before normalization loses a residual.
+        near = _kelvin_chain((factor, "-449.4444444444444444"), ("0.5", "-" + double), *tail)
+        _assert_both_orders(near, folded, explicit)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_weighted_shift_splits_with_a_common_suffix(explicit):
+    factor, double, third = "0.5555555555555556", "1.1111111111111112", "0.3333333333333333"
+    for first, middle, last in [
+        (factor, "0.5", double),
+        (double, "0.5", "7."),
+        (third, "2.", third),
+        (double, "0.9", factor),
+        ("0.5", "7.", double),
+    ]:
+        for sign in (-1, 1):
+            # Move all or part of six degrees through the middle factor.
+            # Include an overshoot and a split across inverse scale changes.
+            tail = (last, f"{sign}.")
+            direct = _kelvin_chain((first, None), (middle, f"{6 * sign}."), tail)
+            for moved in (2, 6, 8):
+                earlier = format(Decimal(middle) * moved * sign, ".1f")
+                later = (6 - moved) * sign
+                split = [(first, earlier), (middle, f"{later}.")]
+                _assert_both_orders(direct, _kelvin_chain(*split, tail), explicit)
+                repeated = [(first, earlier), (middle, f"{later - 1}."), ("2.", "1."), ("0.5", "-1.")]
+                _assert_both_orders(direct, _kelvin_chain(*repeated, tail), explicit)
+                changed = _kelvin_chain(*split, ("1.", "0.01"), tail)
+                _assert_both_orders(direct, changed, explicit, "different")
+
+    # A trailing scale-only step can complete a reciprocal too.
+    _assert_both_orders(
+        _kelvin_chain((double, "-1."), ("0.5", None)),
+        _kelvin_chain((factor, "-2.")),
+        explicit,
+    )
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
 def test_cancellation_across_nonterminating_inverses(explicit):
     third = ("0.3333333333333333", None)
     for origin in [[], [("0.5555555555555556", "-459.67")]]:
@@ -574,6 +632,14 @@ def test_cancellation_preserves_intermediate_scale_and_validation(explicit):
     fahrenheit = ("0.5555555555555556", "-459.67")
     split = [("0.3333333333333333", "-2."), ("1.", "-1."), ("3.", "0.75"), ("1.", "0.25")]
     _assert_both_orders(_kelvin_chain(fahrenheit), _kelvin_chain(*split, fahrenheit), explicit)
+    delayed = [("0.3333333333333333", None), ("1.", "-3."), ("3.", "1.")]
+    _assert_both_orders(_kelvin_chain(fahrenheit), _kelvin_chain(*delayed, fahrenheit), explicit)
+
+    # Two separate pairs close at their own scales. Neither restores a
+    # shifted third across the multiplication by three.
+    plain = _kelvin_chain(("0.3333333333333333", None), ("3.", None), fahrenheit)
+    pairs = [("0.3333333333333333", "-3."), ("1.", "3."), ("3.", "1."), ("1.", "-1.")]
+    _assert_both_orders(plain, _kelvin_chain(*pairs, fahrenheit), explicit)
 
     # Neither a lost shift nor a lost origin is repaired by its opposite.
     origin = ("1.", "-273.15")
@@ -609,6 +675,14 @@ def test_declared_product_at_nonzero_origin(explicit):
     for inner, outer in permutations((third, "3.")):
         split = _conversion(outer, "3.", _conversion(inner, None, start, 23))
         _assert_both_orders(split, direct, explicit)
+
+    # Retain the decimal divisor of the first conversion. Expanding it
+    # to an integer denominator can overflow the final shifted numerator.
+    for inner, outer in permutations((third, "0.003")):
+        steps = [("0.5555555555555556", "-459.67"), (inner, "-3.")]
+        exact = _kelvin_chain(*steps, (outer, "3."))
+        changed = _kelvin_chain(*steps, (outer, "3.0000000000000001"))
+        _assert_both_orders(exact, changed, explicit, "different")
 
     # Recovering Rankine before or after the other factors must leave
     # the same decimal numerator over its divisor.
