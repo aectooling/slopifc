@@ -202,6 +202,12 @@ publishes at most once and mirrors its `@slopifc/wasm` counterpart in
 snake_case (`set_attribute`, `set_property`, `add_property_set`, `undo`,
 `diff`, `get_edit_ledger`, `inspect_edits` ...).
 
+For walls, hosted doors and windows, roofs and other building elements, see
+the [Python BIM command reference](python-bim.md). It covers all 25
+`execute_bim_command` inputs, optional `slopifc.bim` types and output IDs.
+For example, read a placed door with `result.output["door_id"]` and its
+revision with `result.mutation.revision`. The native keys remain available.
+
 ```python
 import slopifc
 from slopifc import TypedValue

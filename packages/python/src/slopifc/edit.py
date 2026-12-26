@@ -664,10 +664,33 @@ class MutationResult(_Dto):
 
 @dataclass(frozen=True)
 class BimResult:
-    """Owned native BIM output and the revision published by the command."""
+    """Command output (native keys plus descriptive ID aliases) and its mutation."""
 
     output: dict
     mutation: MutationResult
+
+
+def _bim_command_output(name: str, output: dict) -> dict:
+    # ABI v1 reuses the hosted-window tuple for doors, gables and joins.
+    # Interpret it by command only, keeping every native field (including zeros).
+    match name:
+        case "place_hosted_door" | "update_hosted_door":
+            output["door_id"] = output["window_id"]
+        case "create_gable_roof" | "update_gable_roof":
+            output.update(roof_id=output["wall_id"], slab1_id=output["opening_id"], slab2_id=output["window_id"])
+        case "join_walls":
+            output.update(wall_a_id=output["wall_id"], wall_b_id=output["opening_id"], connection_id=output["window_id"])
+        case "create_storey" | "update_storey":
+            output["storey_id"] = output["id"]
+        case "create_slab" | "update_slab" | "add_slab_void":
+            output["slab_id"] = output["id"]
+        case "create_roof" | "update_roof":
+            output["roof_id"] = output["id"]
+        case "create_space" | "update_space":
+            output["space_id"] = output["id"]
+        case "unjoin_wall" | "clip_wall_to_roof" | "unclip_wall":
+            output["wall_id"] = output["id"]
+    return output
 
 
 @dataclass(frozen=True)
@@ -3035,15 +3058,19 @@ class EditableFile(_Builders):
             "slopifc_native_edit_bim_execute", request, len(request), ctypes.byref(options),
         ) as result:
             output = result.json()
-            return BimResult(output, _mutation(result)) if verb == "command" else output
+            if verb == "query":
+                return output
+            return BimResult(_bim_command_output(name, output), _mutation(result))
 
     def execute_bim_command(self, name: str, inputs: Mapping | int | Entity | Ref, *, expected_revision=None,
                             cancellation: Optional[CancellationToken] = None) -> BimResult:
         """Run a native BIM v1 command in one undoable revision.
 
-        Supply snake_case input fields, e.g. ``create_straight_wall`` takes
-        ``storey_id``, ``start``, ``end``, ``base_z``, ``thickness``, ``height`` and
-        ``name``. Commands that take a single wall ID (``unjoin_wall``,
+        Supply snake_case fields as a mapping. See ``slopifc.bim`` for the
+        corresponding TypedDicts (e.g. ``PlaceHostedDoor`` for ``place_hosted_door``)
+        and ``docs/python-bim.md`` for all inputs, units and output IDs.
+        ``result.output`` includes descriptive IDs such as ``door_id`` alongside
+        the original native keys. Commands that take a single wall ID (``unjoin_wall``,
         ``unclip_wall``) accept either ``{"wall_id": id}`` or the wall ID
         directly. Omit ``random_bytes`` for OS entropy or supply deterministic bytes.
         """
