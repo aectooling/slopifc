@@ -67,6 +67,28 @@ const makeUnitFile = (what: string, units: string, extra = '') => new TextEncode
 )
 
 describe('merge unit union and conflict diagnostics (#249)', () => {
+  it('checks offset direction before combining implicit temperatures', async () => {
+    const reading = "#40=IFCPROPERTYSINGLEVALUE('T',$,IFCTHERMODYNAMICTEMPERATUREMEASURE(300.),$);\n"
+    const celsius = makeUnitFile('1', '#20,#30',
+      '#30=IFCSIUNIT(*,.THERMODYNAMICTEMPERATUREUNIT.,$,.DEGREE_CELSIUS.);\n' + reading)
+    for (const offset of ['-273.15', '273.15', '0.']) {
+      const shifted = makeUnitFile('2', '#20,#33',
+        '#30=IFCSIUNIT(*,.THERMODYNAMICTEMPERATUREUNIT.,$,.KELVIN.);\n' +
+        '#31=IFCDIMENSIONALEXPONENTS(0,0,0,0,1,0,0);\n' +
+        '#32=IFCMEASUREWITHUNIT(IFCTHERMODYNAMICTEMPERATUREMEASURE(1.),#30);\n' +
+        `#33=IFCCONVERSIONBASEDUNITWITHOFFSET(#31,.THERMODYNAMICTEMPERATUREUNIT.,'Shifted',#32,${offset});\n` + reading)
+      for (const [a, b] of [[celsius, shifted], [shifted, celsius]] as const) {
+        const result = await mergeAndValidate(a, b)
+        if (offset === '-273.15') {
+          expect(result.conflict).toBeNull()
+          expect(countType(result.text!, 'IFCPROPERTYSINGLEVALUE')).toBe(2)
+        } else {
+          expect(result.conflict).toMatchObject({ kind: 'incompatible_units', role: 'THERMODYNAMICTEMPERATUREUNIT' })
+        }
+      }
+    }
+  })
+
   it('merges files whose unit lists differ in length when no unit contradicts', async () => {
     for (const [a, b, expectedUnits] of [
       ['#20,#21', '#20,#21', 2],

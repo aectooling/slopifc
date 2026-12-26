@@ -402,6 +402,73 @@ test "merge anchors chained conversion and derived units in dependency order" {
     }
 }
 
+test "merge compares offset units in SI without changing implicit temperatures" {
+    const Temp = struct {
+        const kelvin = "#30=IFCSIUNIT(*,.THERMODYNAMICTEMPERATUREUNIT.,$,.KELVIN.);\n";
+        const celsius = "#30=IFCSIUNIT(*,.THERMODYNAMICTEMPERATUREUNIT.,$,.DEGREE_CELSIUS.);\n";
+        const dims = "#31=IFCDIMENSIONALEXPONENTS(0,0,0,0,1,0,0);\n";
+
+        fn converted(comptime base: []const u8, comptime factor: []const u8, comptime shift: []const u8) []const u8 {
+            return base ++ dims ++
+                "#32=IFCMEASUREWITHUNIT(IFCTHERMODYNAMICTEMPERATUREMEASURE(" ++ factor ++ "),#30);\n" ++
+                "#33=IFCCONVERSIONBASEDUNITWITHOFFSET(#31,.THERMODYNAMICTEMPERATUREUNIT.,'Converted',#32," ++ shift ++ ");\n";
+        }
+
+        fn model(file: []const u8, rows: []const u8, id: []const u8) ![]u8 {
+            const units = try std.fmt.allocPrint(a, "(#3,#{s})", .{id});
+            defer a.free(units);
+            const assigned = try std.mem.replaceOwned(u8, a, file, "(#3)", units);
+            defer a.free(assigned);
+            const extra = try std.mem.concat(a, u8, &.{ rows, "#36=IFCPROPERTYSINGLEVALUE('T',$,IFCTHERMODYNAMICTEMPERATUREMEASURE(300.),$);\n" });
+            defer a.free(extra);
+            return withMergeRows(assigned, extra);
+        }
+
+        fn check(lhs: []const u8, lid: []const u8, rhs: []const u8, rid: []const u8, compatible: bool) !void {
+            const one = try model(target, lhs, lid);
+            defer a.free(one);
+            const two = try model(donor, rhs, rid);
+            defer a.free(two);
+            for ([_]bool{ false, true }) |reverse| {
+                const left = if (reverse) two else one;
+                const right = if (reverse) one else two;
+                if (compatible) {
+                    const bytes = try mergeChecked(left, right);
+                    defer a.free(bytes);
+                    try eq(@as(usize, 2), countTag(bytes, "IFCTHERMODYNAMICTEMPERATUREMEASURE(300.),$"));
+                } else {
+                    var pair = try Pair.open(left, right);
+                    defer pair.deinit();
+                    var plan = try merge.planMerge(a, &pair.left, .{ .pinned = &pair.right }, .{}, .{});
+                    defer plan.deinit();
+                    try expect(plan.conflict != null);
+                    try eq(.incompatible_units, plan.conflict.?.kind);
+                    try std.testing.expectEqualStrings("THERMODYNAMICTEMPERATUREUNIT", plan.conflict.?.role);
+                }
+            }
+        }
+    };
+    try Temp.check(Temp.celsius, "30", Temp.converted(Temp.kelvin, "1.", "-273.15"), "33", true);
+    inline for (.{ "273.15", "0.", "-273.15000001" }) |shift|
+        try Temp.check(Temp.celsius, "30", Temp.converted(Temp.kelvin, "1.", shift), "33", false);
+
+    // IFC 4.3 IfcConversionBasedUnitWithOffset example: F = 1.8 K - 459.67.
+    const factor = "0.5555555555555556";
+    const fahrenheit = comptime Temp.converted(Temp.kelvin, factor, "-459.67");
+    try Temp.check(fahrenheit, "33", Temp.converted(Temp.celsius, factor, "32."), "33", true);
+    try Temp.check(fahrenheit, "33", Temp.converted(Temp.celsius, factor, "-32."), "33", false);
+    try Temp.check(fahrenheit, "33", Temp.kelvin, "30", false);
+    try Temp.check(fahrenheit, "33", Temp.celsius, "30", false);
+    const via_f = fahrenheit ++ "#34=IFCMEASUREWITHUNIT(IFCTHERMODYNAMICTEMPERATUREMEASURE(1.8),#33);\n";
+    try Temp.check(Temp.celsius, "30", via_f ++ "#35=IFCCONVERSIONBASEDUNITWITHOFFSET(#31,.THERMODYNAMICTEMPERATUREUNIT.,'C',#34,-17.77777777777778);\n", "35", true);
+    try Temp.check(Temp.kelvin, "30", via_f ++ "#35=IFCCONVERSIONBASEDUNITWITHOFFSET(#31,.THERMODYNAMICTEMPERATUREUNIT.,'K',#34,255.3722222222222);\n", "35", true);
+
+    // Overflow, underflow and a swallowed shift cannot prove equivalence.
+    try Temp.check(Temp.converted(Temp.kelvin, "1.E200", "1.E200"), "33", Temp.converted(Temp.kelvin, "1.E200", "2.E200"), "33", false);
+    try Temp.check(Temp.converted(Temp.kelvin, "1.E-200", "0."), "33", Temp.converted(Temp.kelvin, "1.E-200", "1.E-200"), "33", false);
+    try Temp.check(Temp.celsius, "30", Temp.converted(Temp.celsius, "1.", "1.E-20"), "33", false);
+}
+
 test "merge uses equivalent explicit unit copies without changing the target default" {
     const kg = "=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);\n";
     const weight =

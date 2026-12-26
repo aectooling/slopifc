@@ -366,6 +366,7 @@ pub const Planner = struct {
         dedup_colours_donor,
         dedup_style_atoms_target,
         dedup_style_atoms_donor,
+        bind_textures,
         dedup_style_textures_target,
         dedup_style_textures_donor,
         dedup_styles_target,
@@ -644,9 +645,21 @@ pub const Planner = struct {
                         self.phase = if (colours) .dedup_colours_donor else .dedup_style_atoms_donor;
                     } else {
                         w.dedup_keys.clearRetainingCapacity();
-                        self.phase = if (colours) .dedup_style_atoms_target else .dedup_style_textures_target;
+                        self.phase = if (colours) .dedup_style_atoms_target else .bind_textures;
                     }
                 }
+            },
+            .bind_textures => {
+                if (self.index == w.texture_claims.count()) {
+                    self.index = 0;
+                    self.phase = .dedup_style_textures_target;
+                    continue;
+                }
+                try w.charge(32);
+                const donor_id = w.texture_claims.values()[self.index];
+                if (!w.texture_peers.contains(donor_id))
+                    try w.anchor(w.donor.source.byID(donor_id).?, w.texture_claims.keys()[self.index], .unique);
+                self.index += 1;
             },
             .dedup_style_textures_target, .dedup_style_textures_donor => {
                 const is_target = self.phase == .dedup_style_textures_target;
@@ -1715,7 +1728,9 @@ const Work = struct {
     equivalent_ids: std.AutoHashMapUnmanaged(u64, *u64) = .empty,
     material_keys: MaterialDedupIndex = .empty,
     material_set_keys: MaterialSetDedupIndex = .empty,
-    claimed_textures: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    texture_claims: std.AutoArrayHashMapUnmanaged(u64, u64) = .empty,
+    // Comparable in parent signatures only. Retained rows keep their own IDs.
+    texture_peers: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     target_only_units: std.StringHashMapUnmanaged(u64) = .empty,
     donor_only_units: std.StringHashMapUnmanaged(u64) = .empty,
     unit_additions: std.ArrayList(u64) = .empty,
@@ -2144,6 +2159,8 @@ const Work = struct {
         state: enum { resolved, contextual },
         scale: f64 = 1,
         offset: f64 = 0,
+        /// Largest offset term before cancellation, in SI units.
+        offset_magnitude: f64 = 0,
         /// 7 SI dimensional exponents (L, M, T, I, Θ, N, J) plus (rad, sr).
         dims: [9]i32 = @splat(0),
     };
@@ -2257,12 +2274,19 @@ const Work = struct {
             } else |_| {}
             const scale = factor_val * inner.scale;
             var offset = inner.offset;
+            var magnitude = inner.offset_magnitude;
             if (isA(schema, row, "IFCCONVERSIONBASEDUNITWITHOFFSET")) {
                 const extra = numericValueOf(source, row, 4) orelse return .{ .state = .contextual };
-                offset += extra;
+                // IFC defines local = base / factor + ConversionOffset.
+                // Undo the shift in local units before converting to SI.
+                const shift = extra * scale;
+                offset -= shift;
+                if ((extra != 0 and offset == inner.offset) or
+                    (inner.offset != 0 and offset == -shift)) return .{ .state = .contextual };
+                magnitude = @max(magnitude, @abs(inner.offset), @abs(shift));
             }
             if (!std.math.isFinite(scale) or !(scale > 0) or !std.math.isFinite(offset)) return .{ .state = .contextual };
-            return .{ .state = .resolved, .scale = scale, .offset = offset, .dims = inner.dims };
+            return .{ .state = .resolved, .scale = scale, .offset = offset, .offset_magnitude = magnitude, .dims = inner.dims };
         }
         if (isA(schema, row, "IFCDERIVEDUNIT")) {
             const ids = refList(self.a, attr(source, row, "Elements") orelse "") catch |err| switch (err) {
@@ -2300,7 +2324,11 @@ const Work = struct {
         if (left.state == .resolved and right.state == .resolved) {
             if (!std.mem.eql(i32, &left.dims, &right.dims)) return false;
             const tol = 1e-12 * @max(@abs(left.scale), @abs(right.scale));
-            if (@abs(left.scale - right.scale) <= tol and left.offset == right.offset) return true;
+            // Equivalent chains (e.g. Fahrenheit via Celsius or Kelvin) can
+            // differ by a few ulps. Cap the allowance in local units too, so
+            // cancellation of large terms cannot mask a real displacement.
+            const roundoff = 8 * std.math.floatEps(f64) * @max(left.offset_magnitude, right.offset_magnitude);
+            return @abs(left.scale - right.scale) <= tol and @abs(left.offset - right.offset) <= @min(tol, roundoff);
         }
         return false;
     }
@@ -3317,25 +3345,33 @@ const Work = struct {
         const is_target = side == &self.target;
         if (!is_target and self.plan.mapping(row.id).kind != .remapped) return;
         const is_texture = kinds.surface_texture != null and side.source.schema().isA(row.type_id, kinds.surface_texture.?);
+        const mapped = is_texture and side.mapped_textures.contains(row.id);
         const raw_digest = (try self.dedupDigest(side, row, null)) orelse return;
         const digest = if (is_texture) blk: {
             var h: Hash = .init(.{});
-            h.update(&.{ 0xf5, @intFromBool(side.mapped_textures.contains(row.id)) });
+            h.update(&.{ 0xf5, @intFromBool(mapped) });
             h.update(&raw_digest);
             break :blk h.finalResult();
         } else raw_digest;
         if (is_target) {
-            if (!is_texture) return self.indexEquivalent(row.id, digest);
-            // Texture IDs carry their individual UV bindings. Never create
-            // equivalence classes for them, even for identical forward values.
+            if (!mapped) return self.indexEquivalent(row.id, digest);
+            // UV maps reference a particular texture ID, not its value class.
             const gop = try self.dedup_keys.getOrPut(self.plan.allocator, digest);
-            if (!gop.found_existing) gop.value_ptr.* = row.id;
+            if (!gop.found_existing or row.id < gop.value_ptr.*) gop.value_ptr.* = row.id;
         } else if (self.dedup_keys.get(digest)) |target_id| {
-            if (is_texture) {
-                const claim = try self.claimed_textures.getOrPut(self.a, target_id);
-                if (claim.found_existing) return;
+            if (!is_texture) return self.anchor(row, target_id, .unique);
+            const claim = try self.texture_claims.getOrPut(self.a, target_id);
+            if (!claim.found_existing) {
+                claim.value_ptr.* = row.id;
+            } else if (mapped) {
+                claim.value_ptr.* = @min(claim.value_ptr.*, row.id);
+            } else {
+                // Several unbound copies can match the same value. Let
+                // their parents match, without arbitrarily rebinding one
+                // copy or collapsing distinct slots in a retained list.
+                try self.texture_peers.put(self.a, claim.value_ptr.*, target_id);
+                try self.texture_peers.put(self.a, row.id, target_id);
             }
-            try self.anchor(row, target_id, .unique);
         }
     }
 
@@ -3354,21 +3390,33 @@ const Work = struct {
         hash.update(std.mem.asBytes(&row.type_id));
         const count: u64 = ids.len;
         hash.update(std.mem.asBytes(&count));
+        var ordinals: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
+        defer ordinals.deinit(self.plan.allocator);
+        var signature_only = false;
         for (ids) |tid| {
             if (side.blocked_dedup.contains(tid)) return;
-            const target_tid = if (is_target) tid else blk: {
-                const m = self.plan.mapping(tid);
-                if (m.kind != .unique) return;
-                break :blk m.target;
+            const target_tid = self.uniqueEndpoint(side, tid) orelse blk: {
+                signature_only = true;
+                break :blk self.texture_peers.get(tid) orelse return self.noteBlocked(side, row.id);
             };
             hash.update(&.{0xf7});
             hash.update(std.mem.asBytes(&target_tid));
+            // (#a,#b) and (#a,#a) differ even when a and b have equal values.
+            if (ids.len > 1) {
+                const ordinal = (try ordinals.getOrPut(self.plan.allocator, tid)).index;
+                hash.update(std.mem.asBytes(&ordinal));
+            }
         }
         const digest = hash.finalResult();
         if (is_target) {
             try self.indexEquivalent(row.id, digest);
         } else if (self.dedup_keys.get(digest)) |target_id| {
+            if (signature_only) return self.texture_peers.put(self.a, row.id, target_id);
             try self.anchor(row, target_id, .unique);
+        } else {
+            // A material's forward digest alone cannot distinguish repeated
+            // references from equal copies. Respect this failed list match.
+            try self.noteBlocked(side, row.id);
         }
     }
 
@@ -3395,7 +3443,7 @@ const Work = struct {
                 for (ids, hashes) |elem_id, *slot| {
                     // Every supported element has its own earlier pass.
                     // Never bypass a failed match with a forward-only hash.
-                    const target_eid = self.uniqueEndpoint(side, elem_id) orelse return;
+                    const target_eid = self.uniqueEndpoint(side, elem_id) orelse self.texture_peers.get(elem_id) orelse return;
                     var eh: Hash = .init(.{});
                     eh.update(std.mem.asBytes(&target_eid));
                     slot.* = eh.finalResult();

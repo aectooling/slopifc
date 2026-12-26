@@ -1255,6 +1255,92 @@ def test_material_style_keeps_geometry_and_parent_representation(shared):
                 assert other.Items == (item,)
 
 
+@pytest.mark.parametrize("oak_first", [False, True])
+@pytest.mark.parametrize("change", [None, "image", "transform"])
+def test_equal_unbound_textures_match_through_named_styles(oak_first, change):
+    def model(tag):
+        url = "walnut.png" if tag == "2" and change == "image" else "grain.png"
+        transform = "#58" if tag == "2" and change == "transform" else "$"
+        images = [f"#50=IFCIMAGETEXTURE(.T.,.T.,$,{transform},$,'{url}');\n"]
+        extra = (
+            "#51=IFCSURFACESTYLEWITHTEXTURES((#50));\n"
+            "#52=IFCSURFACESTYLE('Oak',.BOTH.,(#51));\n"
+            "#53=IFCSTYLEDITEM($,(#52),$);\n"
+            "#54=IFCSTYLEDREPRESENTATION(#2,'Style','Material',(#53));\n"
+            "#55=IFCMATERIALDEFINITIONREPRESENTATION($,$,(#54),#40);\n"
+        )
+        if transform != "$":
+            extra += (
+                "#57=IFCCARTESIANPOINT((0.5,0.));\n"
+                "#58=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#57,1.);\n"
+            )
+        if tag == "1":
+            images.append("#60=IFCIMAGETEXTURE(.T.,.T.,$,$,$,'grain.png');\n")
+            if not oak_first:
+                images.reverse()
+            extra += (
+                "#61=IFCSURFACESTYLEWITHTEXTURES((#60));\n"
+                "#62=IFCSURFACESTYLE('Ash',.BOTH.,(#61));\n"
+                "#63=IFCSTYLEDITEM($,(#62),$);\n"
+                "#64=IFCSTYLEDREPRESENTATION(#2,'Style','Material',(#63));\n"
+                "#65=IFCMATERIALDEFINITIONREPRESENTATION($,$,(#64),#66);\n"
+                "#66=IFCMATERIAL('Ash',$,'wood');\n"
+            )
+        return _oak(tag, "".join(images) + extra)
+
+    for left, right in _both_orders(model):
+        merged = _merged_model(left, right)
+        for kind in ("IfcMaterial", "IfcMaterialDefinitionRepresentation", "IfcSurfaceStyle"):
+            assert len(merged.by_type(kind)) == (2 if change is None else 3)
+        walls = sorted(merged.by_type("IfcWall"), key=lambda w: w.GlobalId)
+        oak = [w.HasAssociations[0].RelatingMaterial for w in walls]
+        assert len(set(oak)) == (1 if change is None else 2)
+        for i, material in enumerate(oak):
+            rep = material.HasRepresentation[0].Representations[0]
+            style, = rep.Items[0].Styles
+            texture, = style.Styles[0].Textures
+            assert material.Name == style.Name == "Oak"
+            assert texture.URLReference == ("walnut.png" if i and change == "image" else "grain.png")
+            assert (texture.TextureTransform is not None) == (i == 1 and change == "transform")
+
+
+@pytest.mark.parametrize("original,other", [
+    ("#50,#51", "#50,#51"),
+    ("#50,#51", "#50,#50"),
+    ("#50,#51", "#50"),
+    ("#50,#51", "#51,#50,#52"),
+    ("#50,#52", "#52,#50"),
+])
+def test_texture_lists_keep_distinct_slots_and_repeated_references(original, other):
+    urls = {"#50": "grain.png", "#51": "grain.png", "#52": "bump.png"}
+
+    def model(tag):
+        slots = original if tag == "1" else other
+        images = "".join(
+            f"{slot}=IFCIMAGETEXTURE(.T.,.T.,$,$,$,'{urls[slot]}');\n"
+            for slot in sorted(set(slots.split(",")))
+        )
+        return _oak(
+            tag,
+            images + f"#53=IFCSURFACESTYLEWITHTEXTURES(({slots}));\n"
+            "#54=IFCSURFACESTYLE('Oak',.BOTH.,(#53));\n"
+            "#55=IFCSTYLEDITEM($,(#54),$);\n"
+            "#56=IFCSTYLEDREPRESENTATION(#2,'Style','Material',(#55));\n"
+            "#57=IFCMATERIALDEFINITIONREPRESENTATION($,$,(#56),#40);\n",
+        )
+
+    for left, right in _both_orders(model):
+        merged = _merged_model(left, right)
+        assert len(merged.by_type("IfcSurfaceStyle")) == (1 if other == original else 2)
+        for wall in merged.by_type("IfcWall"):
+            material = wall.HasAssociations[0].RelatingMaterial
+            rep = material.HasRepresentation[0].Representations[0]
+            textures = rep.Items[0].Styles[0].Styles[0].Textures
+            slots = (original if wall.GlobalId[0] == "1" else other).split(",")
+            assert len(set(textures)) == len(set(slots))
+            assert [t.URLReference for t in textures] == [urls[slot] for slot in slots]
+
+
 def test_material_representation_keeps_texture_and_layer_bindings():
     def model(tag, binding):
         return _oak(

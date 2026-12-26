@@ -333,6 +333,9 @@ dependencies can match even when only one project assigns them, or neither
 does. Merge compares their subtypes, values and bindings independently of
 statement order. An explicit unit becomes a project default only if at least
 one input project assigns it.
+For `IfcConversionBasedUnitWithOffset`, merge compares the scale and origin
+after converting to SI. For example, a conversion from kelvin with factor
+1 and offset −273.15 matches Celsius. Merge leaves implicit readings unchanged.
 Merge refuses with `incompatible_units` (naming the
 conflicting `UnitType` in `role`) when both files assign incompatible units for
 the same `UnitType`, or when one file omits a `UnitType` assigned by the other
@@ -352,8 +355,10 @@ including `IfcColourRgb`, `IfcSurfaceStyle` (with its shading, rendering,
 lighting, refraction, and texture elements), `IfcPresentationStyleAssignment`,
 and `IfcMaterial` (and composite material sets and usages) when their attached
 `IfcMaterialProperties` and `IfcMaterialDefinitionRepresentation` also match.
-Named styles can match whether they share identical colours and shading
-or use separate copies. Layers, profiles, constituents and material lists
+Named styles can match whether they share identical colours, shading and
+unmapped textures or use separate copies. Texture lists retain their order
+and distinguish repeated references from separate images with equal values.
+Layers, profiles, constituents and material lists
 can likewise refer to separate copies of equivalent materials. Usages can
 match through equivalent sets, including both ends of a tapered profile.
 Merge preserves list order and keeps the target's existing palette and
