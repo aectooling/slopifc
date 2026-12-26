@@ -65,7 +65,10 @@ pub fn compare(left: Unit, right: Unit) Comparison {
     if (left.state == .absent and right.state == .absent) return .equivalent;
     if (left.state == .resolved and right.state == .resolved) {
         const tolerance = 1e-12 * @max(@abs(left.scale), @abs(right.scale));
-        if (@abs(left.scale - right.scale) <= tolerance and left.offset == right.offset) return .equivalent;
+        // Equivalent conversions via different bases (e.g. Fahrenheit via
+        // Kelvin or Celsius) can round one step apart. Keep zero distinct.
+        const same_offset = std.math.approxEqRel(f64, left.offset, right.offset, std.math.floatEps(f64));
+        if (@abs(left.scale - right.scale) <= tolerance and same_offset) return .equivalent;
         return .different;
     }
     if ((left.state == .contextual and right.state == .contextual) or (left.state == .unresolved and right.state == .unresolved)) {
@@ -203,12 +206,18 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32) !Unit {
         const inner = try resolveUnit(evidence, inner_row, depth + 1);
         if (inner.state != .resolved) return unit;
         unit.scale = value * inner.scale;
+        if (!std.math.isFinite(unit.scale) or unit.scale <= 0) return unit;
         unit.offset = inner.offset;
         if (table.is(row.type_id, table.ids.conversion_offset_unit)) {
             const offset_raw = borrow.attribute(row, 4) orelse return unit;
             const offset = lazy.scan(offset_raw) orelse return unit;
             if (offset.kind != .real and offset.kind != .integer) return unit;
-            unit.offset += if (offset.kind == .real) offset.real else @floatFromInt(offset.integer);
+            // IFC defines local = component / factor + ConversionOffset.
+            // Undo the local offset before scaling into SI.
+            const local_offset: f64 = if (offset.kind == .real) offset.real else @floatFromInt(offset.integer);
+            const shift = local_offset * unit.scale;
+            unit.offset = inner.offset - shift;
+            if (!std.math.isFinite(unit.offset) or (local_offset != 0 and unit.offset == inner.offset)) return unit;
         }
         unit.state = .resolved;
         return unit;
