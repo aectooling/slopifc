@@ -1,9 +1,10 @@
-import { IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
+import { IfcInvalidArgumentError, IfcInvalidStateError, IfcOutOfMemoryError } from '../errors.js'
 import { modelReadViewAccess } from './model-access.js'
 import type { IfcSessionReadView, IfcViewStamp } from './read-view.js'
 import { checkAborted } from './validation.js'
 
 type ExpressID = bigint | number
+const defaultMemoryLimit = 96 << 20
 
 export type IfcTransformRequest =
   | { readonly kind: 'extract'; readonly products?: readonly ExpressID[]; readonly spatialBranches?: readonly ExpressID[] }
@@ -78,6 +79,8 @@ export interface IfcTransformPlan extends AsyncDisposable {
   readonly expandedProducts: number
   readonly omittedRelationships: number
   readonly ignoredIDs: number
+  /** Per-plan byte limit used for planning and every write. */
+  readonly memoryLimitBytes: number
   readonly scratchPeakBytes: number
   readonly pinnedBytes: number
   /** First conflict, when the graph cannot be emitted. */
@@ -100,6 +103,8 @@ export interface IfcTransformPlan extends AsyncDisposable {
 }
 
 export interface IfcTransformPlanOptions {
+  /** Scratch budget in bytes (1 to 4294967295, default 96 MiB). Merges include both pins and relay buffers. */
+  readonly memoryLimitBytes?: number
   /** A currently retained read view from this session. Omit to plan Current. */
   readonly view?: IfcSessionReadView
   /** Require this Current stamp at planning time. */
@@ -214,14 +219,18 @@ export function dispatchTransform(model: object, call: TransformCall): Transform
   }
 }
 
-function encode(request: Exclude<IfcTransformRequest, { kind: 'merge' }>, expected: IfcViewStamp | undefined): { input: Uint8Array; policy: IfcTransformPolicy } {
+function encode(request: Exclude<IfcTransformRequest, { kind: 'merge' }>, expected: IfcViewStamp | undefined, budget: number): { input: Uint8Array; policy: IfcTransformPolicy } {
   const operations = { extract: 1, strip: 2 } as const
   if (request?.kind !== 'extract' && request?.kind !== 'strip') throw new IfcInvalidArgumentError('invalid transform request')
   const products = request.kind === 'extract' ? request.products ?? [] : []
   const branches = request.kind === 'extract' ? request.spatialBranches ?? [] : []
   if (!Array.isArray(products) || !Array.isArray(branches)) throw new IfcInvalidArgumentError('transform selections must be arrays')
-  if (products.length + branches.length > (96 << 20) / 8) throw new IfcInvalidArgumentError('transform selection exceeds the worker budget')
-  const input = new Uint8Array(48 + 8 * (products.length + branches.length))
+  // Keep the original request layout for modules that predate configurable limits.
+  const header = budget === defaultMemoryLimit ? 48 : 52
+  const selectionBytes = 8 * (products.length + branches.length)
+  if (selectionBytes + header > 0xffffffff) throw new IfcInvalidArgumentError('transform selection exceeds the wasm32 transfer size')
+  if (selectionBytes > budget) throw memoryLimitError(budget, false)
+  const input = new Uint8Array(header + selectionBytes)
   const data = new DataView(input.buffer)
   const operation = operations[request.kind]
   let policy: IfcTransformPolicy
@@ -243,7 +252,7 @@ function encode(request: Exclude<IfcTransformRequest, { kind: 'merge' }>, expect
     policy = Object.freeze({ kind: 'extract' })
     data.setUint32(12, products.length, true)
     data.setUint32(16, branches.length, true)
-    let offset = 48
+    let offset = header
     for (const ids of [products, branches]) for (const id of ids) {
       const word = typeof id === 'bigint' ? id : Number.isSafeInteger(id) ? BigInt(id) : 0n
       if (word <= 0n || word >= (1n << 64n)) throw new IfcInvalidArgumentError('transform selection requires positive u64 Express IDs')
@@ -251,7 +260,8 @@ function encode(request: Exclude<IfcTransformRequest, { kind: 'merge' }>, expect
       offset += 8
     }
   }
-  data.setUint32(0, 1, true)
+  data.setUint32(0, budget === defaultMemoryLimit ? 1 : 2, true)
+  if (budget !== defaultMemoryLimit) data.setUint32(48, budget, true)
   data.setUint32(4, operation, true)
   if (expected !== undefined) {
     data.setUint32(20, 1, true)
@@ -306,10 +316,17 @@ async function relay(invoke: Invoke, call: Omit<Extract<TransformCall, { op: 're
   return reply
 }
 
-async function openDonor(donor: DonorEndpoint, replay?: IfcViewStamp): Promise<DonorLease> {
+function mergeDescriptor(size: number, budget: number) {
+  if (budget === defaultMemoryLimit) return new Uint8Array(size)
+  const input = new Uint8Array(size + 4)
+  new DataView(input.buffer).setUint32(size, budget, true)
+  return input
+}
+
+async function openDonor(donor: DonorEndpoint, budget: number, replay?: IfcViewStamp): Promise<DonorLease> {
   const id = viewID(donor.endpoint, donor.view, donor.expected)
   const expected = replay ?? donor.expected
-  const input = new Uint8Array(expected === undefined ? 0 : 24)
+  const input = mergeDescriptor(expected === undefined ? 0 : 24, budget)
   if (expected !== undefined) writeStamp(new DataView(input.buffer), 0, expected)
   const reply = await relay(donor.endpoint.invoke, { action: 'donor_open', view: id, input })
   try {
@@ -320,8 +337,8 @@ async function openDonor(donor: DonorEndpoint, replay?: IfcViewStamp): Promise<D
   }
 }
 
-function targetDescriptor(donor: DonorWire, expected: IfcViewStamp | undefined, request?: MergeRequest) {
-  const input = new Uint8Array(80)
+function targetDescriptor(donor: DonorWire, budget: number, expected?: IfcViewStamp, request?: MergeRequest) {
+  const input = mergeDescriptor(80, budget)
   const data = new DataView(input.buffer)
   if (expected !== undefined) {
     writeStamp(data, 0, expected)
@@ -377,12 +394,12 @@ async function planSingle(invoke: Invoke, view: number, input: Uint8Array, optio
   }
 }
 
-async function planPair(target: Endpoint, targetView: number, donor: DonorEndpoint, request: MergeRequest, options: IfcTransformPlanOptions) {
-  const held = await openDonor(donor)
+async function planPair(target: Endpoint, targetView: number, donor: DonorEndpoint, request: MergeRequest, options: IfcTransformPlanOptions, budget: number) {
+  const held = await openDonor(donor, budget)
   let id = 0
   try {
     checkAborted(options.signal)
-    const opened = await relay(target.invoke, { action: 'target_open', view: targetView, input: targetDescriptor(held.descriptor, options.expected, request) })
+    const opened = await relay(target.invoke, { action: 'target_open', view: targetView, input: targetDescriptor(held.descriptor, budget, options.expected, request) })
     id = opened.id
     await donorPages(target.invoke, id, held, options)
     const reply = await finishPlanning(target.invoke, id, 'target_plan', options)
@@ -403,9 +420,21 @@ async function cleanup(invoke: Invoke, call: TransformCall): Promise<void> {
   try { await invoke(call) } catch { /* The model/worker may already have closed. */ }
 }
 
-function failure(error: unknown, incomplete: boolean): IfcTransformError {
+function memoryLimitError(budget: number, incomplete: boolean, cause?: unknown) {
+  const error = new IfcTransformError('MemoryLimit', incomplete, { cause })
+  error.message += `. Raise memoryLimitBytes (currently ${budget} bytes) when planning or reduce the input size.`
+  return error
+}
+
+function failure(error: unknown, incomplete: boolean, budget: number): IfcTransformError {
   if (error instanceof IfcTransformError && error.incomplete === incomplete) return error
   const reason = error instanceof Error ? /transform: ([A-Za-z]+)/.exec(error.message)?.[1] : undefined
+  if (reason === 'MemoryLimit') return memoryLimitError(budget, incomplete, error)
+  if (reason === 'OutOfMemory' || (!reason && error instanceof IfcOutOfMemoryError)) {
+    const failure = new IfcTransformError('OutOfMemory', incomplete, { cause: error })
+    failure.message += '. Check available WASM memory and maximumMemoryPages or reduce the input size.'
+    return failure
+  }
   return new IfcTransformError(reason ?? (incomplete ? 'TransformIncomplete' : 'TransformFailed'), incomplete, { cause: error })
 }
 
@@ -424,8 +453,10 @@ export function transformMethods(invoke: Invoke, resolveView?: ViewResolver): If
   let plans: WeakMap<IfcTransformPlan, { id: number; view: IfcSessionReadView | undefined; donor: DonorEndpoint | undefined; active: boolean }> | undefined
   const methods: IfcTransformMethods = {
     async planTransform(request, options = {}) {
-      const { signal, view, expected } = options
+      const { signal, view, expected, memoryLimitBytes = defaultMemoryLimit } = options
       checkAborted(signal)
+      if (!Number.isSafeInteger(memoryLimitBytes) || memoryLimitBytes < 1 || memoryLimitBytes > 0xffffffff)
+        throw new IfcInvalidArgumentError('transform memoryLimitBytes must be an integer between 1 and 4294967295')
       const selectedView = viewID(endpoint, view, expected)
       const donor = request?.kind === 'merge' ? mergeDonor(request, endpoint) : undefined
       let policy: IfcTransformPolicy
@@ -434,11 +465,11 @@ export function transformMethods(invoke: Invoke, resolveView?: ViewResolver): If
         policy = Object.freeze({ kind: 'merge', regenerateDonorConflicts: request.regenerateDonorConflicts ?? false })
         // Copy caller-supplied entropy before awaiting the donor worker.
         const copied = request.entropy === undefined ? request : { ...request, entropy: new Uint8Array(request.entropy) }
-        reply = await planPair(endpoint, selectedView, donor!, copied, options).catch(error => { throw failure(error, false) })
+        reply = await planPair(endpoint, selectedView, donor!, copied, options, memoryLimitBytes).catch(error => { throw failure(error, false, memoryLimitBytes) })
       } else {
-        const encoded = encode(request, expected)
+        const encoded = encode(request, expected, memoryLimitBytes)
         policy = encoded.policy
-        reply = await planSingle(invoke, selectedView, encoded.input, options).catch(error => { throw failure(error, false) })
+        reply = await planSingle(invoke, selectedView, encoded.input, options).catch(error => { throw failure(error, false, memoryLimitBytes) })
       }
       const { id, report } = reply
       try {
@@ -460,7 +491,7 @@ export function transformMethods(invoke: Invoke, resolveView?: ViewResolver): If
         expandedProducts: report.summary.expanded_products,
         omittedRelationships,
         ignoredIDs: report.summary.ignored_ids,
-        scratchPeakBytes: report.scratch_peak,
+        memoryLimitBytes, scratchPeakBytes: report.scratch_peak,
         pinnedBytes: report.pin_bytes ?? 0,
         conflict: conflict === null ? null : Object.freeze({
           kind: conflict.kind, role: conflict.role, min: conflict.min, max: conflict.max,
@@ -478,21 +509,21 @@ export function transformMethods(invoke: Invoke, resolveView?: ViewResolver): If
         async readExpansions(offset = 0, limit = 64) {
           checkPage(offset, limit)
           if (id === 0) return Object.freeze(expansions.slice(offset, offset + limit))
-          const reply = await invoke({ op: 'expansions', id, offset, limit }).catch(error => { throw failure(error, false) })
+          const reply = await invoke({ op: 'expansions', id, offset, limit }).catch(error => { throw failure(error, false, memoryLimitBytes) })
           if (reply.op !== 'expansions') throw new IfcInvalidStateError('unexpected transform expansion page')
           return expansionPage(reply.items)
         },
         async readOmissions(offset = 0, limit = 64) {
           checkPage(offset, limit)
           if (id === 0) return Object.freeze(omissions.slice(offset, offset + limit))
-          const reply = await invoke({ op: 'omissions', id, offset, limit }).catch(error => { throw failure(error, false) })
+          const reply = await invoke({ op: 'omissions', id, offset, limit }).catch(error => { throw failure(error, false, memoryLimitBytes) })
           if (reply.op !== 'omissions') throw new IfcInvalidStateError('unexpected transform omission page')
           return omissionPage(reply.items)
         },
         async readMappings(offset = 0, limit = 64) {
           checkPage(offset, limit)
           if (plan.mappingCount === 0) return Object.freeze([])
-          const reply = await invoke({ op: 'mappings', id, offset, limit }).catch(error => { throw failure(error, false) })
+          const reply = await invoke({ op: 'mappings', id, offset, limit }).catch(error => { throw failure(error, false, memoryLimitBytes) })
           if (reply.op !== 'mappings') throw new IfcInvalidStateError('unexpected transform mapping page')
           return Object.freeze(reply.items.map(item => Object.freeze({
             donor: BigInt(item.donor), target: BigInt(item.target), kind: item.kind, metadataDiffers: item.metadata_differs,
@@ -503,7 +534,7 @@ export function transformMethods(invoke: Invoke, resolveView?: ViewResolver): If
         async readGuidChanges(offset = 0, limit = 64) {
           checkPage(offset, limit)
           if (plan.guidChangeCount === 0) return Object.freeze([])
-          const reply = await invoke({ op: 'guidChanges', id, offset, limit }).catch(error => { throw failure(error, false) })
+          const reply = await invoke({ op: 'guidChanges', id, offset, limit }).catch(error => { throw failure(error, false, memoryLimitBytes) })
           if (reply.op !== 'guidChanges') throw new IfcInvalidStateError('unexpected transform GlobalId page')
           return Object.freeze(reply.items.map(item => Object.freeze({ ...item, donor: BigInt(item.donor) })))
         },
@@ -544,8 +575,8 @@ export function transformMethods(invoke: Invoke, resolveView?: ViewResolver): If
       try {
         const selectedView = viewID(endpoint, view)
         if (donor !== undefined) {
-          held = await openDonor(donor, plan.donor)
-          await relay(invoke, { action: 'target_open', id, view: selectedView, input: targetDescriptor(held.descriptor, undefined) })
+          held = await openDonor(donor, plan.memoryLimitBytes, plan.donor)
+          await relay(invoke, { action: 'target_open', id, view: selectedView, input: targetDescriptor(held.descriptor, plan.memoryLimitBytes) })
           started = true
           await donorPages(invoke, id, held, options)
         }
@@ -572,7 +603,7 @@ export function transformMethods(invoke: Invoke, resolveView?: ViewResolver): If
           pinnedBytes: reply.report.pin_bytes ?? 0,
         })
       } catch (error) {
-        throw failure(error, incomplete)
+        throw failure(error, incomplete, plan.memoryLimitBytes)
       } finally {
         if (started) await cleanup(invoke, { op: 'cancel', id })
         if (held !== undefined) await cleanup(held.endpoint.invoke, { op: 'relay', action: 'donor_close', id: held.id })
