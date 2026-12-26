@@ -338,16 +338,23 @@ cell against project units. To regenerate colliding donor GlobalIds, supply
 `--regenerate-donor-conflicts --entropy HEX` with 32 hex digits.
 
 Merge reuses equivalent `IfcPropertyEnumeration` and `IfcApplication` records
-with matching UNIQUE keys, as well as structurally value-equal records without
-a `GlobalId`: `IfcColourRgb`, `IfcSurfaceStyle` (with its shading, rendering,
+with matching UNIQUE keys. If same-name enumerations have explicit units
+whose bindings cannot be preserved, merge reports `duplicate_unique` even
+when the units have the same scale.
+
+Merge also reuses structurally equivalent records without a `GlobalId`,
+including `IfcColourRgb`, `IfcSurfaceStyle` (with its shading, rendering,
 lighting, refraction, and texture elements), `IfcPresentationStyleAssignment`,
 and `IfcMaterial` (and composite material sets and usages) when their attached
 `IfcMaterialProperties` and `IfcMaterialDefinitionRepresentation` also match.
 Where any value, colour, or attached property differs, both records stay
-separate. Merge also keeps records separate when comparing their values
-would lose bindings such as property dependencies, texture generators,
-or layer assignments on a material representation. Cyclic or overly deep
-property graphs are retained. Values compare after STEP decoding. For the same
+separate. Merge checks whether each attachment owns its descendants or
+refers to a record already matched to the same target. For example, a
+material property shared with a wall's property set stays attached to both.
+Styles on profile curves and texture transforms, property dependencies,
+texture generators and layer assignments also stay with their objects.
+Merge keeps cyclic or overly deep property graphs separate. Values compare
+after STEP decoding. For the same
 `ApplicationIdentifier` and `Version`, merge can reuse an application even if
 its English locale suffix or developer name differs. The product name must
 agree after removing `(ENG)` or `(ENU)`. Differing developer names are allowed

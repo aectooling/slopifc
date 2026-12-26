@@ -890,6 +890,170 @@ def _oak(tag: str, extra: str, shape: str = "$") -> bytes:
     )
 
 
+def _both_orders(model):
+    one, two = model("1"), model("2")
+    _validate_ifcopenshell(one)
+    _validate_ifcopenshell(two)
+    yield one, two
+    yield two, one
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_material_density_stays_shared_with_its_wall(nested):
+    def model(tag):
+        prop = "#43" if nested else "#41"
+        return _oak(
+            tag,
+            "#41=IFCPROPERTYSINGLEVALUE('Density',$,IFCMASSDENSITYMEASURE(700.),$);\n"
+            f"#42=IFCMATERIALPROPERTIES('P',$,({prop}),#40);\n"
+            f"#51=IFCPROPERTYSET('{tag}000000000000000000051',$,'Pset_Panel{tag}',$,(#41));\n"
+            f"#52=IFCRELDEFINESBYPROPERTIES('{tag}000000000000000000052',$,$,$,(#14),#51);\n"
+            + ("#43=IFCCOMPLEXPROPERTY('Outer',$,'U',(#41));\n" if nested else ""),
+        )
+
+    for left, right in _both_orders(model):
+        for wall in _merged_walls(left, right):
+            pset = wall.IsDefinedBy[0].RelatingPropertyDefinition
+            assert pset.Name == "Pset_Panel" + wall.GlobalId[0]
+            prop = wall.HasAssociations[0].RelatingMaterial.HasProperties[0].Properties[0]
+            if nested:
+                prop, = prop.HasProperties
+            assert prop.PartOfPset == (pset,)
+            assert prop == pset.HasProperties[0]
+
+
+def test_material_keeps_aliases_between_equal_valued_nested_properties():
+    # Both materials contain one shared and one private leaf. Which branches
+    # share a leaf cannot be inferred from the values or inbound counts alone.
+    def model(tag):
+        middle, last = ("#41", "#45") if tag == "1" else ("#45", "#41")
+        return _oak(
+            tag,
+            "#41=IFCPROPERTYSINGLEVALUE('Density',$,IFCREAL(700.),$);\n"
+            "#42=IFCMATERIALPROPERTIES('P',$,(#43,#44,#46),#40);\n"
+            "#43=IFCCOMPLEXPROPERTY('A',$,'U',(#41));\n"
+            f"#44=IFCCOMPLEXPROPERTY('B',$,'U',({middle}));\n"
+            "#45=IFCPROPERTYSINGLEVALUE('Density',$,IFCREAL(700.),$);\n"
+            f"#46=IFCCOMPLEXPROPERTY('C',$,'U',({last}));\n",
+        )
+
+    for left, right in _both_orders(model):
+        for wall in _merged_walls(left, right):
+            mat = wall.HasAssociations[0].RelatingMaterial
+            leaves = {p.Name: p.HasProperties[0] for p in mat.HasProperties[0].Properties}
+            assert leaves["B"] != leaves["C"]
+            assert leaves["A"] == leaves["B" if wall.GlobalId[0] == "1" else "C"]
+
+
+def test_material_reuses_reordered_properties_bound_to_the_project_unit():
+    def model(tag):
+        properties = "#41,#42" if tag == "1" else "#42,#41"
+        return _oak(
+            tag,
+            "#41=IFCPROPERTYSINGLEVALUE('Length',$,IFCLENGTHMEASURE(1.),#20);\n"
+            "#42=IFCPROPERTYSINGLEVALUE('Height',$,IFCLENGTHMEASURE(2.),#20);\n"
+            f"#43=IFCMATERIALPROPERTIES('P',$,({properties}),#40);\n",
+        )
+
+    for left, right in _both_orders(model):
+        merged = _merged_model(left, right)
+        material, = merged.by_type("IfcMaterial")
+        unit, = merged.by_type("IfcUnitAssignment")[0].Units
+        props, = material.HasProperties
+        assert {p.Name: p.Unit for p in props.Properties} == {"Length": unit, "Height": unit}
+        for wall in merged.by_type("IfcWall"):
+            assert wall.HasAssociations[0].RelatingMaterial == material
+
+
+def test_profile_outer_curve_keeps_its_own_style():
+    def model(tag):
+        colour = "1.,0.,0." if tag == "1" else "0.,0.,1."
+        return base_ifc(
+            tag, "#20",
+            f"#39=IFCRELASSOCIATESMATERIAL('{tag}000000000000000000039',$,$,$,(#14),#44);\n"
+            "#40=IFCMATERIAL('Oak',$,'wood');\n"
+            "#41=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#50);\n"
+            "#42=IFCMATERIALPROFILE($,$,#40,#41,$,$);\n"
+            "#43=IFCMATERIALPROFILESET('Panel',$,(#42),$);\n"
+            "#44=IFCMATERIALPROFILESETUSAGE(#43,$,$);\n"
+            "#50=IFCPOLYLINE((#51,#52,#53,#51));\n"
+            "#51=IFCCARTESIANPOINT((0.,0.));\n"
+            "#52=IFCCARTESIANPOINT((1.,0.));\n"
+            "#53=IFCCARTESIANPOINT((0.,1.));\n"
+            "#54=IFCSTYLEDITEM(#50,(#55),$);\n"
+            "#55=IFCCURVESTYLE('Edge',$,$,#56,$);\n"
+            f"#56=IFCCOLOURRGB($,{colour});\n",
+        )
+
+    for left, right in _both_orders(model):
+        for wall in _merged_walls(left, right):
+            panel = wall.HasAssociations[0].RelatingMaterial.ForProfileSet
+            curve = panel.MaterialProfiles[0].Profile.OuterCurve
+            item, = curve.StyledByItem
+            colour = item.Styles[0].CurveColour
+            expected = (1., 0., 0.) if wall.GlobalId[0] == "1" else (0., 0., 1.)
+            assert (colour.Red, colour.Green, colour.Blue) == expected
+
+
+@pytest.mark.parametrize("shared", ["face", "representation", "item", "private", "colour"])
+def test_material_style_keeps_geometry_and_parent_representation(shared):
+    def model(tag):
+        item = "#61" if shared == "face" else "$"
+        other = ""
+        if shared in ("representation", "item"):
+            rep = "#54" if shared == "representation" else "#58"
+            other = (
+                f"#56=IFCMATERIAL('Trim{tag}',$,$);\n"
+                f"#57=IFCMATERIALDEFINITIONREPRESENTATION($,$,({rep}),#56);\n"
+            )
+            if shared == "item":
+                other += "#58=IFCSTYLEDREPRESENTATION(#2,'Trim','Material',(#53));\n"
+        if shared == "colour":
+            other = (
+                "#56=IFCSURFACESTYLESHADING(#50,0.5);\n"
+                "#57=IFCSURFACESTYLE('Glass',.BOTH.,(#56));\n"
+            )
+        colour = "#50=IFCCOLOURRGB($,0.5,0.5,0.5);\n"
+        return _oak(
+            tag,
+            (colour if tag == "1" else "")
+            + "#51=IFCSURFACESTYLESHADING(#50,$);\n"
+            "#52=IFCSURFACESTYLE('Oak',.BOTH.,(#51));\n"
+            f"#53=IFCSTYLEDITEM({item},(#52),$);\n"
+            "#54=IFCSTYLEDREPRESENTATION(#2,'Style','Material',(#53));\n"
+            "#55=IFCMATERIALDEFINITIONREPRESENTATION($,$,(#54),#40);\n"
+            "#60=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));\n"
+            "#61=IFCTRIANGULATEDFACESET(#60,$,.F.,((1,2,3)),$);\n"
+            "#64=IFCSHAPEREPRESENTATION(#2,'Body','Tessellation',(#61));\n"
+            "#65=IFCPRODUCTDEFINITIONSHAPE($,$,(#64));\n" + other
+            + (colour if tag == "2" else ""), "#65",
+        )
+
+    for left, right in _both_orders(model):
+        merged = _merged_model(left, right)
+        materials = merged.by_type("IfcMaterial")
+        reuse = shared in ("private", "colour")
+        assert len([m for m in materials if m.Name == "Oak"]) == (1 if reuse else 2)
+        styles = merged.by_type("IfcSurfaceStyle")
+        style, = (s for s in styles if s.Name == "Oak")
+        if shared == "colour":
+            glass, = (s for s in styles if s.Name == "Glass")
+            assert glass.Styles[0].SurfaceColour == style.Styles[0].SurfaceColour
+        for wall in merged.by_type("IfcWall"):
+            mat = wall.HasAssociations[0].RelatingMaterial
+            rep = mat.HasRepresentation[0].Representations[0]
+            item, = rep.Items
+            assert item.Styles == (style,)
+            if shared == "face":
+                face = wall.Representation.Representations[0].Items[0]
+                assert item.Item == face and face.StyledByItem == (item,)
+            elif not reuse:
+                trim, = (m for m in materials if m.Name == "Trim" + wall.GlobalId[0])
+                other = trim.HasRepresentation[0].Representations[0]
+                assert (rep == other) == (shared == "representation")
+                assert other.Items == (item,)
+
+
 def test_material_representation_keeps_texture_and_layer_bindings():
     def model(tag, binding):
         return _oak(
@@ -913,6 +1077,24 @@ def test_material_representation_keeps_texture_and_layer_bindings():
         "#63=IFCINDEXEDTRIANGLETEXTUREMAP((#50),#61,#62,((1,2,3)));\n"
     )
     layer = "#56=IFCPRESENTATIONLAYERASSIGNMENT('MaterialLayer',$,(#58),$);\n"
+
+    def styled_transform(tag):
+        return model(
+            tag,
+            "#71=IFCCOLOURRGB($,0.5,0.5,0.5);\n"
+            "#72=IFCSURFACESTYLESHADING(#71,$);\n"
+            f"#73=IFCSURFACESTYLE('Style {tag}',.BOTH.,(#72));\n"
+            "#74=IFCSTYLEDITEM(#58,(#73),$);\n",
+        )
+
+    for left, right in _both_orders(styled_transform):
+        for wall in _merged_walls(left, right):
+            mat = wall.HasAssociations[0].RelatingMaterial
+            rep = mat.HasRepresentation[0].Representations[0]
+            texture = rep.Items[0].Styles[0].Styles[0].Textures[0]
+            item, = texture.TextureTransform.StyledByItem
+            assert item.Styles[0].Name == "Style " + wall.GlobalId[0]
+
     for left, right, expected in [
         ("", uv, [([], [], []), ([True], [], [])]),
         (uv, "", [([True], [], []), ([], [], [])]),
@@ -972,6 +1154,44 @@ def test_project_unit_union_preserves_explicit_units_and_external_bindings(conve
         assert sorted(r.RelatingReference.Identification for r in links) == list(linked)
         for link in links:
             assert link.RelatedResourceObjects == (units["L" + link.RelatingReference.Identification],)
+
+
+@pytest.mark.parametrize("classified", ["12", "2", ""])
+def test_unique_enumeration_respects_conversion_unit_bindings(classified):
+    def model(tag):
+        link = (
+            f"#33=IFCCLASSIFICATIONREFERENCE('https://example.org/','ABC{tag}','Class',$,$,$);\n"
+            "#34=IFCEXTERNALREFERENCERELATIONSHIP($,$,#33,(#32));\n"
+        )
+        return base_ifc(
+            tag, "#32" if tag == "1" else "#32,#35",
+            "#30=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);\n"
+            "#31=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(1.),#20);\n"
+            "#32=IFCCONVERSIONBASEDUNIT(#30,.LENGTHUNIT.,'metre',#31);\n"
+            + (link if tag in classified else "")
+            + ("#35=IFCSIUNIT(*,.MASSUNIT.,.KILO.,.GRAM.);\n" if tag == "2" else "")
+            + "#41=IFCPROPERTYENUMERATION('LengthValues',(IFCLENGTHMEASURE(1.),IFCLENGTHMEASURE(2.)),#32);\n"
+            "#42=IFCPROPERTYENUMERATEDVALUE('Length',$,(IFCLENGTHMEASURE(1.)),#41);\n"
+            f"#51=IFCPROPERTYSET('{tag}000000000000000000051',$,'Pset_Panel{tag}',$,(#42));\n"
+            f"#52=IFCRELDEFINESBYPROPERTIES('{tag}000000000000000000052',$,$,$,(#14),#51);\n",
+        )
+
+    for left, right in _both_orders(model):
+        if classified:
+            report, data = _merge_bytes(left, right)
+            assert data is None
+            assert report["conflict"]["kind"] == "duplicate_unique"
+            assert report["conflict"]["entity"] == 41
+            assert report["conflict"]["holder"] == 41
+            assert report["conflict"]["role"] == "IfcPropertyEnumeration.UR1"
+        else:
+            merged = _merged_model(left, right)
+            enum, = merged.by_type("IfcPropertyEnumeration")
+            assignment, = merged.by_type("IfcUnitAssignment")
+            assert enum.Unit in assignment.Units
+            for wall in merged.by_type("IfcWall"):
+                prop = wall.IsDefinedBy[0].RelatingPropertyDefinition.HasProperties[0]
+                assert prop.EnumerationReference == enum
 
 
 @pytest.mark.parametrize("kind", ["layer", "document", "organization"])

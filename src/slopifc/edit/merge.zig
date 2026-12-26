@@ -182,6 +182,12 @@ pub const Source = union(enum) {
             .relay => |r| @intCast(r.records.items.len),
         };
     }
+    fn slotBound(self: Source) u32 {
+        return switch (self) {
+            .pinned => |v| v.slotBound(),
+            .relay => self.count(),
+        };
+    }
     fn rootCount(self: Source, root: u16) u32 {
         return switch (self) {
             .pinned => |v| v.reader().typeSelectionCount(root, true),
@@ -354,6 +360,8 @@ pub const Planner = struct {
         donor_subcontexts,
         spatial,
         unique,
+        dedup_colours_target,
+        dedup_colours_donor,
         dedup_style_atoms_target,
         dedup_style_atoms_donor,
         dedup_style_textures_target,
@@ -594,26 +602,30 @@ pub const Planner = struct {
             .unique => {
                 if (self.index == w.donor.unique_rows.items.len) {
                     self.index = 0;
-                    self.phase = .dedup_style_atoms_target;
+                    self.phase = .dedup_colours_target;
                     continue;
                 }
                 try w.joinUnique(w.donor.unique_rows.items[self.index]);
                 self.index += 1;
             },
-            .dedup_style_atoms_target, .dedup_style_atoms_donor => {
-                const is_target = self.phase == .dedup_style_atoms_target;
+            .dedup_colours_target, .dedup_colours_donor, .dedup_style_atoms_target, .dedup_style_atoms_donor => {
+                // Resolve shared colours before their shading/lighting
+                // elements, independently of the input statement order.
+                const colours = self.phase == .dedup_colours_target or self.phase == .dedup_colours_donor;
+                const is_target = self.phase == .dedup_colours_target or self.phase == .dedup_style_atoms_target;
                 const side = if (is_target) &w.target else &w.donor;
                 const kinds = if (is_target) self.target_types else self.donor_types;
-                if (self.index < side.style_atom_rows.items.len) {
-                    try w.dedupStyleAtom(side, side.style_atom_rows.items[self.index], kinds);
+                const rows = if (colours) side.colour_rows.items else side.style_atom_rows.items;
+                if (self.index < rows.len) {
+                    try w.dedupStyleAtom(side, rows[self.index], kinds);
                     self.index += 1;
                 } else {
                     self.index = 0;
                     if (is_target) {
-                        self.phase = .dedup_style_atoms_donor;
+                        self.phase = if (colours) .dedup_colours_donor else .dedup_style_atoms_donor;
                     } else {
                         w.dedup_keys.clearRetainingCapacity();
-                        self.phase = .dedup_style_textures_target;
+                        self.phase = if (colours) .dedup_style_atoms_target else .dedup_style_textures_target;
                     }
                 }
             },
@@ -636,9 +648,8 @@ pub const Planner = struct {
             .dedup_styles_target, .dedup_styles_donor => {
                 const is_target = self.phase == .dedup_styles_target;
                 const side = if (is_target) &w.target else &w.donor;
-                const kinds = if (is_target) self.target_types else self.donor_types;
                 if (self.index < side.style_rows.items.len) {
-                    try w.dedupSurfaceStyle(side, side.style_rows.items[self.index], kinds);
+                    try w.dedupSurfaceStyle(side, side.style_rows.items[self.index]);
                     self.index += 1;
                 } else {
                     self.index = 0;
@@ -938,7 +949,6 @@ const Types = struct {
     material_profile_set: ?u16,
     material_profile_set_usage: ?u16,
     material_list: ?u16,
-    profile_def: u16,
     profile_properties: ?u16,
     property_dependency: ?u16,
     presentation_layer: ?u16,
@@ -1011,7 +1021,6 @@ const Types = struct {
             .material_profile_set = schema.entityIndex("IFCMATERIALPROFILESET"),
             .material_profile_set_usage = schema.entityIndex("IFCMATERIALPROFILESETUSAGE"),
             .material_list = schema.entityIndex("IFCMATERIALLIST"),
-            .profile_def = schema.entityIndex("IFCPROFILEDEF").?,
             .profile_properties = schema.entityIndex("IFCPROFILEPROPERTIES"),
             .property_dependency = schema.entityIndex("IFCPROPERTYDEPENDENCYRELATIONSHIP"),
             .presentation_layer = schema.entityIndex("IFCPRESENTATIONLAYERASSIGNMENT"),
@@ -1024,7 +1033,6 @@ const Types = struct {
     }
 
     fn isStyleAtomDedup(self: Types, schema: Schema, type_id: u16) bool {
-        if (self.colour_rgb != null and type_id == self.colour_rgb.?) return true;
         if (self.surface_texture != null and schema.isA(type_id, self.surface_texture.?)) return true;
         if (self.surface_style_shading != null and schema.isA(type_id, self.surface_style_shading.?)) return true;
         if (self.surface_style_lighting != null and type_id == self.surface_style_lighting.?) return true;
@@ -1132,6 +1140,19 @@ const TableUnits = struct {
     }
 };
 
+// One byte per slot, including sparse Express IDs and relay inputs. Saturation
+// means we cannot prove private ownership, never that the count is exact.
+const Inbound = packed struct(u8) {
+    count: u7 = 0,
+    anchored: bool = false,
+};
+
+const DedupInfo = struct {
+    height: u8,
+    limited: bool = false,
+    needs_ownership: bool = false,
+};
+
 const Side = struct {
     source: Source,
     project: ?Row = null,
@@ -1149,6 +1170,7 @@ const Side = struct {
     canonical: std.AutoHashMapUnmanaged(u64, Digest) = .empty,
     paths: std.AutoHashMapUnmanaged(u64, void) = .empty,
     organization_links: IdMap = .empty,
+    colour_rows: std.ArrayList(Row) = .empty,
     style_atom_rows: std.ArrayList(Row) = .empty,
     style_texture_rows: std.ArrayList(Row) = .empty,
     style_rows: std.ArrayList(Row) = .empty,
@@ -1159,9 +1181,9 @@ const Side = struct {
     material_props: std.AutoHashMapUnmanaged(u64, std.ArrayList(Row)) = .empty,
     material_reps: std.AutoHashMapUnmanaged(u64, std.ArrayList(Row)) = .empty,
     blocked_dedup: std.AutoHashMapUnmanaged(u64, void) = .empty,
-    dedup_heights: IdMap = .empty,
+    dedup_heights: std.AutoHashMapUnmanaged(u64, DedupInfo) = .empty,
     member_owners: IdMap = .empty,
-    referenced_profiles: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    inbound: []Inbound = &.{},
     timeseries_explicit_unit: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     table_units: std.AutoHashMapUnmanaged(u64, TableUnits) = .empty,
     mapped_textures: std.AutoHashMapUnmanaged(u64, void) = .empty,
@@ -1709,6 +1731,10 @@ const Work = struct {
         if (self.target.source.bom() != self.donor.source.bom())
             return self.fail(&self.donor, .incompatible_encoding, 0, null, "STEP encoding");
         self.plan.keep = try Mask.initEmpty(self.plan.allocator, target.slotBound());
+        for ([_]*Side{ &self.target, &self.donor }) |side| {
+            side.inbound = try self.a.alloc(Inbound, side.source.slotBound());
+            @memset(side.inbound, .{});
+        }
         // Base type counts and overlay deltas are available from the pin.
         // Reserving once avoids rehashing hundreds of thousands of keys
         // inside one worker slice.
@@ -1748,13 +1774,7 @@ const Work = struct {
             if (target) side.highest = @max(side.highest, id);
             const referenced = side.source.byID(id) orelse
                 return self.fail(side, .missing_reference, id, .{ .same = row.id }, "");
-            // Replacing a set also replaces its members' profile references.
-            // A second use anywhere (including a derived parent or composite
-            // member) would lose that sharing if only the set were rebound.
-            if (kinds.material_profile != null and schema.isA(referenced.type_id, kinds.profile_def)) {
-                const first = try side.referenced_profiles.getOrPut(self.a, id);
-                if (first.found_existing) try self.noteBlocked(side, id);
-            }
+            side.inbound[referenced.slot].count +|= 1;
         }
         if (schema.isA(row.type_id, kinds.root)) {
             var guid_buf: [22]u8 = undefined;
@@ -1928,6 +1948,10 @@ const Work = struct {
             try self.noteTimeSeriesUnit(side, row);
             return;
         }
+        if (row.type_id == kinds.colour_rgb) {
+            try side.colour_rows.append(self.a, row);
+            return;
+        }
         if (kinds.isStyleAtomDedup(schema, row.type_id)) {
             try side.style_atom_rows.append(self.a, row);
             return;
@@ -2074,6 +2098,8 @@ const Work = struct {
         if (item.kind != .remapped and item.target != target)
             return self.fail(&self.donor, .spatial_anchor_conflict, row.id, .{ .target = target }, "Ambiguous anchor");
         item.* = .{ .donor = row.id, .target = target, .kind = kind };
+        self.target.inbound[self.target.source.byID(target).?.slot].anchored = true;
+        self.donor.inbound[row.slot].anchored = true;
     }
 
     const UnitEntry = struct {
@@ -2273,8 +2299,7 @@ const Work = struct {
                 // references can require a particular subtype or carry inverse
                 // bindings. Pruning removes unused, unanchored declarations.
                 if (try self.sameCanonical(t, tu_entry.id, d, du_entry.id)) {
-                    if (!try self.hasBlockedDescendant(t, tu_entry.row, null) and
-                        !try self.hasBlockedDescendant(d, du_entry.row, null))
+                    if (try self.sameDedup(tu_entry.row, du_entry.row))
                         try self.anchor(du_entry.row, tu_entry.id, .units);
                 } else if (!try self.unitScalesCompatible(tu_entry, du_entry)) {
                     return self.fail(d, .incompatible_units, du_entry.id, .{ .target = tu_entry.id }, try self.dupeRole(du_entry.label));
@@ -2923,9 +2948,11 @@ const Work = struct {
         const d = &self.donor;
         const schema = t.source.schema();
         const application = left.type_id == schema.entityIndex("IFCAPPLICATION");
-        if (!application and left.type_id != schema.entityIndex("IFCPROPERTYENUMERATION")) return false;
+        // A UNIQUE name cannot justify rebinding an explicitly classified
+        // unit. Keep the ordinary duplicate_unique diagnostic in that case.
+        if (!application) return left.type_id == schema.entityIndex("IFCPROPERTYENUMERATION") and
+            try self.sameDedup(left, right);
         if (try self.sameCanonical(t, left.id, d, right.id)) return true;
-        if (!application) return false;
         for ([_][]const u8{ "ApplicationIdentifier", "Version", "ApplicationFullName" }) |name| {
             const a = lazy.scan(attr(t.source, left, name) orelse "") orelse return false;
             const b = lazy.scan(attr(d.source, right, name) orelse "") orelse return false;
@@ -3023,34 +3050,32 @@ const Work = struct {
         return hash.finalResult();
     }
 
-    fn hasBlockedDescendant(self: *Work, side: *Side, row: Row, ignore_col: ?u16) !bool {
-        const height = try self.dedupHeight(side, row, ignore_col, 32) orelse return true;
-        return height == blocked_height;
-    }
+    const blocked: DedupInfo = .{ .height = 0 };
 
-    // Every clear tree has positive height. Zero is an intrinsic blocker,
-    // while null means this path ran into a cycle or exhausted its budget.
-    const blocked_height = 0;
-
-    fn dedupHeight(self: *Work, side: *Side, row: Row, ignore_col: ?u16, remaining: u32) anyerror!?u32 {
-        if (side.blocked_dedup.contains(row.id)) return blocked_height;
+    fn dedupHeight(self: *Work, side: *Side, row: Row, ignore_col: ?u16, remaining: u8) anyerror!?DedupInfo {
+        if (side.blocked_dedup.contains(row.id)) return blocked;
         if (remaining == 0 or side.paths.contains(row.id)) return null;
         // A walk omitting an owner edge must neither consume nor populate
         // the full-row cache. Its children still get normal memoization.
         if (ignore_col == null) {
-            if (side.dedup_heights.get(row.id)) |height| return if (height <= remaining) height else null;
+            if (side.dedup_heights.get(row.id)) |info| {
+                if (info.height > remaining) return null;
+                if (!info.limited) return info;
+            }
         }
-        const height = try self.scanDedupRefs(side, row, ignore_col, remaining) orelse return null;
-        if (ignore_col == null) try side.dedup_heights.put(self.plan.allocator, row.id, height);
-        return height;
+        const info = try self.scanDedupRefs(side, row, ignore_col, remaining);
+        // A cut path (including a back edge) proves only a lower bound.
+        // Retry from a shallower caller, never rescan for the same budget.
+        if (ignore_col == null) try side.dedup_heights.put(self.plan.allocator, row.id, info orelse .{ .height = remaining + 1, .limited = true });
+        return info;
     }
 
-    fn scanDedupRefs(self: *Work, side: *Side, row: Row, ignore_col: ?u16, remaining: u32) !?u32 {
+    fn scanDedupRefs(self: *Work, side: *Side, row: Row, ignore_col: ?u16, remaining: u8) !?DedupInfo {
         try side.paths.put(self.a, row.id, {});
         defer _ = side.paths.remove(row.id);
         const bytes = side.source.record(row);
         try self.charge(bytes.len +| 16);
-        var height: u32 = 1;
+        var info: DedupInfo = .{ .height = 1 };
         var attrs = cold_host.parser_record_store.AttrIterator.init(bytes);
         var col: u16 = 0;
         while (attrs.next()) |raw| : (col += 1) {
@@ -3061,14 +3086,121 @@ const Work = struct {
                 // material and texture passes can match the resource itself,
                 // but an ancestor must not bypass those binding decisions.
                 if (side.material_props.contains(child_id) or side.material_reps.contains(child_id) or
-                    side.mapped_textures.contains(child_id)) return blocked_height;
+                    side.mapped_textures.contains(child_id)) return blocked;
                 const child = side.source.byID(child_id) orelse return null;
-                const child_height = try self.dedupHeight(side, child, null, remaining - 1) orelse return null;
-                if (child_height == blocked_height) return blocked_height;
-                height = @max(height, 1 + child_height);
+                const sub = try self.dedupHeight(side, child, null, remaining - 1) orelse return null;
+                if (sub.height == 0) return blocked;
+                info.height = @max(info.height, 1 + sub.height);
+                const inbound = side.inbound[child.slot];
+                info.needs_ownership = info.needs_ownership or sub.needs_ownership or inbound.count > 1 or inbound.anchored;
             }
         }
-        return height;
+        return info;
+    }
+
+    // A forward value digest cannot distinguish a private child from one
+    // also used by a wall, a second material, an inverse style, etc. Expand
+    // a shared child only once ALL of its inbound references are accounted
+    // for. This also keeps rejected wide graphs linear across many owners.
+    const Ownership = struct {
+        seen: std.AutoArrayHashMapUnmanaged(u64, u8) = .empty,
+        pending: usize = 0,
+        hash: Hash = .init(.{}),
+
+        fn visit(self: *Ownership, work: *Work, side: *Side, row: Row, ignore_col: ?u16) anyerror!bool {
+            const bytes = side.source.record(row);
+            try work.charge(bytes.len +| 16);
+            var attrs = cold_host.parser_record_store.AttrIterator.init(bytes);
+            var col: u16 = 0;
+            while (attrs.next()) |raw| : (col += 1) {
+                if (col == ignore_col) continue;
+                var refs = Scanner.initFragment(raw);
+                var peek = refs;
+                if (peek.next() == null) continue;
+                // Traverse unordered references in the same value order as
+                // canonical(). Keep single edges and ordered lists streaming.
+                if (peek.next() != null and side.source.schema().attributeAggregateAt(row.type_id, col) == .set) {
+                    var members: std.ArrayList(DigestRow) = .empty;
+                    defer members.deinit(work.plan.allocator);
+                    while (refs.next()) |id| try members.append(work.plan.allocator, .{
+                        .row = side.source.byID(id) orelse return false,
+                        .digest = side.canonical.get(id) orelse return false,
+                    });
+                    wasm_sort.sortUnstable(DigestRow, members.items, {}, DigestRow.less);
+                    for (members.items) |member| {
+                        if (!try self.edge(work, side, col, member.row)) return false;
+                    }
+                } else while (refs.next()) |id| {
+                    if (!try self.edge(work, side, col, side.source.byID(id) orelse return false)) return false;
+                }
+            }
+            self.hash.update(&.{0});
+            return true;
+        }
+
+        fn edge(self: *Ownership, work: *Work, side: *Side, col: u16, child: Row) !bool {
+            const id = child.id;
+            const inbound = side.inbound[child.slot];
+            self.hash.update(&.{1});
+            self.hash.update(std.mem.asBytes(&col));
+            // A prior pass may already have matched a context, unit or
+            // style. Require the exact same endpoint on both sides.
+            if (inbound.anchored) {
+                const target_id = if (side == &work.target) id else work.plan.mapping(id).target;
+                self.hash.update(&.{1});
+                self.hash.update(std.mem.asBytes(&target_id));
+                return true;
+            }
+            if (inbound.count == std.math.maxInt(u7)) return false;
+            if (inbound.count > 1) {
+                const entry = try self.seen.getOrPut(work.plan.allocator, id);
+                if (!entry.found_existing) {
+                    self.pending += 1;
+                    entry.value_ptr.* = 0;
+                }
+                // Local ordinals distinguish equal-valued DAGs with
+                // different sharing, independently of Express IDs.
+                self.hash.update(&.{2});
+                self.hash.update(std.mem.asBytes(&entry.index));
+                entry.value_ptr.* += 1;
+                if (entry.value_ptr.* < inbound.count) return true;
+                self.pending -= 1;
+            }
+            self.hash.update(&.{3});
+            const value = side.canonical.get(id) orelse return false;
+            self.hash.update(&value);
+            return self.visit(work, side, child, null);
+        }
+    };
+
+    fn dedupDigest(self: *Work, side: *Side, row: Row, ignore_col: ?u16) !?Digest {
+        const info = try self.dedupHeight(side, row, ignore_col, 32) orelse return null;
+        if (info.height == 0) return null;
+        const digest = if (ignore_col != null)
+            (try self.canonicalIgnoringAttr(side, row, ignore_col)) orelse return null
+        else
+            self.canonical(side, row.id, 0) catch |err| switch (err) {
+                error.InvalidAnchor => return null,
+                else => return err,
+            };
+        if (!info.needs_ownership) return digest;
+        var ownership: Ownership = .{};
+        defer ownership.seen.deinit(self.plan.allocator);
+        ownership.hash.update(&digest);
+        if (!try ownership.visit(self, side, row, ignore_col) or ownership.pending != 0) return null;
+        return ownership.hash.finalResult();
+    }
+
+    fn sameDedup(self: *Work, left: Row, right: Row) !bool {
+        const a = (try self.dedupDigest(&self.target, left, null)) orelse return false;
+        const b = (try self.dedupDigest(&self.donor, right, null)) orelse return false;
+        return std.mem.eql(u8, &a, &b);
+    }
+
+    // A child absorbed only via its parent has no mapping of its own.
+    fn privateDigest(self: *Work, side: *Side, row: Row) !?Digest {
+        if (side.inbound[row.slot].count != 1) return null;
+        return self.dedupDigest(side, row, null);
     }
 
     fn sortedMaterialProps(self: *Work, side: *Side, owner_id: u64) !?[]const DigestRow {
@@ -3078,8 +3210,7 @@ const Work = struct {
         const items = try self.a.alloc(DigestRow, list.items.len);
         for (list.items, items) |prop_row, *slot| {
             const mat_col = schema.attrIndex(prop_row.type_id, "Material") orelse return null;
-            if (try self.hasBlockedDescendant(side, prop_row, mat_col)) return null;
-            const digest = (try self.canonicalIgnoringAttr(side, prop_row, mat_col)) orelse return null;
+            const digest = (try self.dedupDigest(side, prop_row, mat_col)) orelse return null;
             slot.* = .{ .digest = digest, .row = prop_row };
         }
         wasm_sort.sortUnstable(DigestRow, items, {}, DigestRow.less);
@@ -3088,14 +3219,10 @@ const Work = struct {
 
     fn dedupStyleAtom(self: *Work, side: *Side, row: Row, kinds: Types) !void {
         try self.charge(64);
-        if (try self.hasBlockedDescendant(side, row, null)) return;
         const is_target = side == &self.target;
         if (!is_target and self.plan.mapping(row.id).kind != .remapped) return;
         const is_texture = kinds.surface_texture != null and side.source.schema().isA(row.type_id, kinds.surface_texture.?);
-        const raw_digest = self.canonical(side, row.id, 0) catch |err| switch (err) {
-            error.InvalidAnchor => return,
-            else => return err,
-        };
+        const raw_digest = (try self.dedupDigest(side, row, null)) orelse return;
         const digest = if (is_texture) blk: {
             var h: Hash = .init(.{});
             h.update(&.{ 0xf5, @intFromBool(side.mapped_textures.contains(row.id)) });
@@ -3148,7 +3275,7 @@ const Work = struct {
         }
     }
 
-    fn dedupSurfaceStyle(self: *Work, side: *Side, row: Row, kinds: Types) !void {
+    fn dedupSurfaceStyle(self: *Work, side: *Side, row: Row) !void {
         try self.charge(64);
         if (side.blocked_dedup.contains(row.id)) return;
         const is_target = side == &self.target;
@@ -3169,24 +3296,16 @@ const Work = struct {
                 const hashes = try self.a.alloc(Digest, ids.len);
                 defer self.a.free(hashes);
                 for (ids, hashes) |elem_id, *slot| {
-                    const elem_row = side.source.byID(elem_id) orelse return;
-                    if (kinds.surface_style_textures != null and elem_row.type_id == kinds.surface_style_textures.?) {
-                        const target_eid = if (is_target) elem_id else blk: {
-                            const m = self.plan.mapping(elem_id);
-                            if (m.kind != .unique) return;
-                            break :blk m.target;
-                        };
-                        var eh: Hash = .init(.{});
-                        eh.update(&.{0xf7});
-                        eh.update(std.mem.asBytes(&target_eid));
-                        slot.* = eh.finalResult();
-                    } else {
-                        if (try self.hasBlockedDescendant(side, elem_row, null)) return;
-                        slot.* = self.canonical(side, elem_id, 0) catch |err| switch (err) {
-                            error.InvalidAnchor => return,
-                            else => return err,
-                        };
-                    }
+                    // Every supported element has its own earlier pass.
+                    // Never bypass a failed match with a forward-only hash.
+                    const target_eid = if (is_target) elem_id else blk: {
+                        const m = self.plan.mapping(elem_id);
+                        if (m.kind != .unique) return;
+                        break :blk m.target;
+                    };
+                    var eh: Hash = .init(.{});
+                    eh.update(std.mem.asBytes(&target_eid));
+                    slot.* = eh.finalResult();
                 }
                 wasm_sort.sortUnstable(Digest, hashes, {}, struct {
                     fn less(_: void, a: Digest, b: Digest) bool {
@@ -3237,11 +3356,7 @@ const Work = struct {
                 eh.update(std.mem.asBytes(&target_sid));
                 slot.* = eh.finalResult();
             } else {
-                if (try self.hasBlockedDescendant(side, elem_row, null)) return;
-                slot.* = self.canonical(side, elem_id, 0) catch |err| switch (err) {
-                    error.InvalidAnchor => return,
-                    else => return err,
-                };
+                slot.* = (try self.privateDigest(side, elem_row)) orelse return;
             }
         }
         wasm_sort.sortUnstable(Digest, hashes, {}, struct {
@@ -3275,8 +3390,7 @@ const Work = struct {
             if (reps.items.len == 1) {
                 const rep_row = reps.items[0];
                 const mat_col = side.source.schema().attrIndex(rep_row.type_id, "RepresentedMaterial") orelse return null;
-                if (try self.hasBlockedDescendant(side, rep_row, mat_col)) return null;
-                rep_digest = (try self.canonicalIgnoringAttr(side, rep_row, mat_col)) orelse return null;
+                rep_digest = (try self.dedupDigest(side, rep_row, mat_col)) orelse return null;
                 rep = rep_row;
             }
         }
@@ -3344,11 +3458,7 @@ const Work = struct {
             } else if (profile_col != null and col == profile_col.?) {
                 const pid = readRef(raw) catch return null;
                 const prow = side.source.byID(pid) orelse return null;
-                if (try self.hasBlockedDescendant(side, prow, null)) return null;
-                const pdig = self.canonical(side, pid, 0) catch |err| switch (err) {
-                    error.InvalidAnchor => return null,
-                    else => return err,
-                };
+                const pdig = (try self.privateDigest(side, prow)) orelse return null;
                 hash.update(&pdig);
             } else {
                 self.hashTokens(side, &hash, raw, 0) catch |err| switch (err) {
@@ -3436,11 +3546,7 @@ const Work = struct {
             } else if (composite_col != null and col == composite_col.? and !isOmittedAttr(raw)) {
                 const cpid = readRef(raw) catch return null;
                 const cprow = side.source.byID(cpid) orelse return null;
-                if (try self.hasBlockedDescendant(side, cprow, null)) return null;
-                const cdig = self.canonical(side, cpid, 0) catch |err| switch (err) {
-                    error.InvalidAnchor => return null,
-                    else => return err,
-                };
+                const cdig = (try self.privateDigest(side, cprow)) orelse return null;
                 hash.update(&cdig);
             } else {
                 self.hashTokens(side, &hash, raw, 0) catch |err| switch (err) {

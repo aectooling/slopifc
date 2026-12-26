@@ -241,7 +241,13 @@ test "merge checks a shared material property DAG within a bounded work budget" 
     try eq(@as(usize, 1), countTag(merged, "=IFCMATERIAL("));
 }
 
-test "merge checks a wide shared property with a blocked last leaf once" {
+test "merge checks a wide shared property once even if the last path is blocked, too deep or cyclic" {
+    for ([_]LastPath{ .blocked, .deep, .cycle, .clear }) |last| try checkWideProperty(last);
+}
+
+const LastPath = enum { blocked, deep, cycle, clear };
+
+fn checkWideProperty(last: LastPath) !void {
     const n = 512;
     var rows: std.ArrayList(u8) = .empty;
     defer rows.deinit(a);
@@ -249,22 +255,37 @@ test "merge checks a wide shared property with a blocked last leaf once" {
     for (0..n) |i| try rows.print(a, "{s}#{d}", .{ if (i == 0) "" else ",", 100 + i });
     try rows.appendSlice(a, "));\n");
     for (0..n) |i| {
-        try rows.print(a, "#{d}=IFCPROPERTYSINGLEVALUE('P{d}',$,IFCREAL(0.4),$);\n", .{ 100 + i, i });
+        if (i == n - 1 and (last == .deep or last == .cycle)) {
+            const child: usize = if (last == .cycle) 40 else 10000;
+            try rows.print(a, "#{d}=IFCCOMPLEXPROPERTY('end',$,'U',(#{d}));\n", .{ 100 + i, child });
+        } else {
+            try rows.print(a, "#{d}=IFCPROPERTYSINGLEVALUE('P{d}',$,IFCREAL(0.4),$);\n", .{ 100 + i, i });
+        }
         try rows.print(a, "#{d}=IFCMATERIAL('M{d}',$,$);\n", .{ 100 + n + i, i });
         try rows.print(a, "#{d}=IFCMATERIALPROPERTIES('P',$,(#40),#{d});\n", .{ 100 + 2 * n + i, 100 + n + i });
     }
-    try rows.appendSlice(a, "#50=IFCCLASSIFICATIONREFERENCE('https://example.org/','A','Test',$,$,$);\n");
-    try rows.print(a, "#51=IFCEXTERNALREFERENCERELATIONSHIP($,$,#50,(#{d}));\n", .{99 + n});
+    if (last == .blocked) {
+        try rows.appendSlice(a, "#50=IFCCLASSIFICATIONREFERENCE('https://example.org/','A','Test',$,$,$);\n");
+        try rows.print(a, "#51=IFCEXTERNALREFERENCERELATIONSHIP($,$,#50,(#{d}));\n", .{99 + n});
+    } else if (last == .deep) {
+        for (0..32) |i| try rows.print(a, "#{d}=IFCCOMPLEXPROPERTY('C{d}',$,'U',(#{d}));\n", .{ 10000 + i, i, 10001 + i });
+        try rows.appendSlice(a, "#10032=IFCPROPERTYSINGLEVALUE('Leaf',$,IFCREAL(0.4),$);\n");
+    }
     const right = try withMergeRows(donor, rows.items);
     defer a.free(right);
     var pair = try Pair.open(target, right);
     defer pair.deinit();
+    // Bound scratch space per distinct row too. A per-owner copy of the
+    // shared SET or a table indexed by Express ID cannot fit here.
+    var budget = @import("../limited_allocator.zig").LimitedAllocator.init(a, n * 4096);
     var planner: merge.Planner = undefined;
-    try planner.init(a, &pair.left, .{ .pinned = &pair.right }, .{}, .{});
+    try planner.init(budget.allocator(), &pair.left, .{ .pinned = &pair.right }, .{}, .{});
     defer planner.deinit();
     // Allow linear work per material, including scan, pruning and output.
     // Re-reading the shared SET at every owner would exceed this budget.
     try expect(try planner.step(n * 3_000));
+    const info = planner.work.donor.dedup_heights.get(40).?;
+    try eq(last == .deep or last == .cycle, info.limited);
     var plan = planner.take();
     defer plan.deinit();
     try eq(null, plan.conflict);
@@ -290,9 +311,9 @@ test "merge rechecks shared property height on deeper paths and refuses cycles" 
                 try rows.print(a, "#{d}=IFCCOMPLEXPROPERTY('P{d}',$,'U',(#{d}));\n", .{ 200 + i, i, child });
             }
         }
-        // This shorter path still fits even after the first material ran
-        // out of depth. A budget miss must not poison the shared subtree.
-        if (length != 0) try rows.appendSlice(a,
+        // This shorter path fits even after the first ran out of depth.
+        // Both materials must stay local because they share #201.
+        if (length == 30) try rows.appendSlice(a,
             \\#42=IFCMATERIAL('Ash',$,'wood');
             \\#43=IFCMATERIALPROPERTIES('P',$,(#201),#42);
         );
@@ -302,9 +323,28 @@ test "merge rechecks shared property height on deeper paths and refuses cycles" 
         defer a.free(right);
         const merged = try mergeChecked(left, right);
         defer a.free(merged);
-        const expected: usize = if (length == 30) 3 else 2;
+        const expected: usize = switch (length) {
+            29 => 1, // A private DAG, exactly at the depth limit.
+            30 => 4,
+            else => 2,
+        };
         try eq(expected, countTag(merged, "=IFCMATERIAL("));
         try eq(expected, countTag(merged, "=IFCMATERIALPROPERTIES("));
+        if (length == 30) {
+            var pair = try Pair.open(left, right);
+            defer pair.deinit();
+            var planner: merge.Planner = undefined;
+            try planner.init(a, &pair.left, .{ .pinned = &pair.right }, .{}, .{});
+            defer planner.deinit();
+            try expect(try planner.step(1_000_000));
+            inline for (.{ &planner.work.target, &planner.work.donor }) |side| {
+                try expect(side.dedup_heights.get(200).?.limited);
+                const shorter = side.dedup_heights.get(201).?;
+                try expect(!shorter.limited);
+                try eq(@as(u8, 31), shorter.height);
+                try expect(!side.dedup_heights.contains(41));
+            }
+        }
     }
 }
 
