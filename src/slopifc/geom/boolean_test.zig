@@ -1048,6 +1048,7 @@ const QualityResult = struct {
     reason: ?geom.diagnostic.Reason,
     detail: ?Detail,
     sub_id: u64,
+    chord_error_metres: f32 = 0,
 };
 
 fn prepareWithCurveQuality(m: *Model, id: u32, quality: @import("curve_quality.zig").Options) !QualityResult {
@@ -1108,6 +1109,7 @@ fn prepareWithCurveQualityOpts(m: *Model, id: u32, quality: @import("curve_quali
         .reason = if (report.details().len > 0) report.details()[0].reason else null,
         .detail = if (report.details().len > 0) report.details()[0].detail else null,
         .sub_id = if (report.details().len > 0) report.details()[0].sub_id else 0,
+        .chord_error_metres = if (report.details().len > 0) report.details()[0].chord_error_metres else 0,
     };
 }
 
@@ -2474,5 +2476,171 @@ test "shapeless IfcEarthworksCut and IfcOpeningElement skip cleanly without open
         try testing.expect(sub.cut_any);
         try testing.expect(sub.incomplete);
         try testing.expect(issues.has(.opening_fallback));
+    }
+}
+
+fn buildVaultModel339(m: *Model, n: usize) !u32 {
+    try m.declare(1e-5);
+    const a_neck: f64 = 0.75;
+    const slope: f64 = 0.6;
+    const pitch: f64 = 1.9;
+    const top_z: f64 = 2.6;
+    const low_z: f64 = -0.8;
+    const h: f64 = @as(f64, @floatFromInt(n)) * pitch / 2.0;
+
+    // Stone block [-h, h] x [-h, h] x [low_z, top_z].
+    const sq0 = try m.add("IFCCARTESIANPOINT(({d:.9},{d:.9}))", .{ -h, -h });
+    const sq1 = try m.add("IFCCARTESIANPOINT(({d:.9},{d:.9}))", .{ h, -h });
+    const sq2 = try m.add("IFCCARTESIANPOINT(({d:.9},{d:.9}))", .{ h, h });
+    const sq3 = try m.add("IFCCARTESIANPOINT(({d:.9},{d:.9}))", .{ -h, h });
+    const block_poly = try m.polyline(&.{ sq0, sq1, sq2, sq3, sq0 });
+    const block_prof = try m.add("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#{d})", .{block_poly});
+    const block_pos = try m.add("IFCAXIS2PLACEMENT3D(#{d},$,$)", .{try m.point(.{ 0, 0, low_z })});
+    var stone = try m.add("IFCEXTRUDEDAREASOLID(#{d},#{d},#1,{d:.9})", .{ block_prof, block_pos, top_z - low_z });
+
+    // Hyperbolic revolution profile (16 straight pieces from r=4 down to r=0.75).
+    const max_acosh = std.math.acosh(4.0 / a_neck);
+    var ring: [21]u32 = undefined;
+    var count: usize = 0;
+    const neck_4 = 1.5 - slope * @sqrt(@max(0.0, 16.0 - a_neck * a_neck));
+    ring[count] = try m.add("IFCCARTESIANPOINT((0.,{d:.9}))", .{neck_4});
+    count += 1;
+    var k: usize = 16;
+    while (true) : (k -= 1) {
+        const r = a_neck * std.math.cosh(max_acosh * @as(f64, @floatFromInt(k)) / 16.0);
+        const z = 1.5 - slope * @sqrt(@max(0.0, r * r - a_neck * a_neck));
+        ring[count] = try m.add("IFCCARTESIANPOINT(({d:.9},{d:.9}))", .{ r, z });
+        count += 1;
+        if (k == 0) break;
+    }
+    ring[count] = try m.add("IFCCARTESIANPOINT(({d:.9},4.))", .{a_neck});
+    count += 1;
+    ring[count] = try m.add("IFCCARTESIANPOINT((0.,4.))", .{});
+    count += 1;
+    ring[count] = ring[0];
+    count += 1;
+    const outline = try m.add("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#{d})", .{try m.polyline(ring[0..count])});
+    const rev_axis = try m.add("IFCAXIS1PLACEMENT(#{d},#{d})", .{
+        try m.point(.{ 0, 0, 0 }),
+        try m.add("IFCDIRECTION((0.,1.,0.))", .{}),
+    });
+    const axis_z = try m.add("IFCDIRECTION((0.,-1.,0.))", .{});
+    const axis_x = try m.add("IFCDIRECTION((1.,0.,0.))", .{});
+    const nf: f64 = @floatFromInt(n);
+    for (0..n * n) |i| {
+        const ix: f64 = @floatFromInt(i % n);
+        const iy: f64 = @floatFromInt(i / n);
+        const at = try m.add("IFCAXIS2PLACEMENT3D(#{d},#{d},#{d})", .{
+            try m.point(.{ pitch * (ix - (nf - 1.0) / 2.0), pitch * (iy - (nf - 1.0) / 2.0), 0 }),
+            axis_z,
+            axis_x,
+        });
+        const opening = try m.add("IFCREVOLVEDAREASOLID(#{d},#{d},#{d},{d:.12})", .{ outline, at, rev_axis, 2.0 * std.math.pi });
+        stone = try m.boolean(.subtract, stone, opening);
+    }
+    return try m.wall(stone, &.{});
+}
+
+test "many revolved vault openings stay exact without resource_limit (#339)" {
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 4096,
+    };
+    const cases = [_]struct { n: usize, expected_vol: f64 }{
+        .{ .n = 1, .expected_vol = 2.628 },
+        .{ .n = 2, .expected_vol = 10.513 },
+        .{ .n = 4, .expected_vol = 42.050 },
+    };
+    for (cases) |case| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        const host = try buildVaultModel339(&m, case.n);
+        const be = try prepareWithCurveQualityOpts(&m, host, quality, .best_effort, true);
+        try testing.expectEqual(@as(?geom.diagnostic.Reason, null), be.reason);
+        try testing.expectEqual(@as(?Detail, null), be.detail);
+        try testing.expectEqual(geom.diagnostic.Outcome.complete, be.outcome);
+        try testing.expectEqual(@as(f32, 0), be.chord_error_metres);
+        // 16 straight hyperbola pieces lie ~0.08% inside the exact curve.
+        try testing.expectApproxEqRel(case.expected_vol, be.volume, 2e-3);
+
+        const res = try prepareWithCurveQualityOpts(&m, host, quality, .strict, true);
+        try testing.expectEqual(geom.diagnostic.Outcome.complete, res.outcome);
+        try testing.expectEqual(@as(?geom.diagnostic.Reason, null), res.reason);
+        try testing.expectEqual(@as(?Detail, null), res.detail);
+        try testing.expectEqual(@as(f32, 0), res.chord_error_metres);
+        try testing.expectApproxEqRel(case.expected_vol, res.volume, 2e-3);
+    }
+}
+
+test "adaptive coarsening records chord_error_metres in diagnostics and JSON without struct bloat (#339)" {
+    const poly = @import("poly_csg.zig");
+    const reports = @import("../geometry_report.zig");
+    const full = @import("geom.zig");
+    // Verify zero hot-structure size growth from adding chord_error_metres.
+    try testing.expectEqual(@as(usize, 48), @sizeOf(geom.diagnostic.Record));
+    try testing.expectEqual(@as(usize, 64), @sizeOf(geom.diagnostic.Issues));
+
+    const quality: @import("curve_quality.zig").Options = .{
+        .chord_error_metres = 0.0005,
+        .max_angle_radians = 0.35,
+        .max_segments = 4096,
+    };
+
+    // 1) Natural coarsening on 54 m sphere minus 21.6 m sphere reports chord_error_metres > 0.0005.
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const big = try m.add("IFCSPHERE(#3,54.)", .{});
+        const pos = try m.add("IFCAXIS2PLACEMENT3D(#{d},$,$)", .{try m.point(.{ 54, 0, 0 })});
+        const small = try m.add("IFCSPHERE(#{d},21.6)", .{pos});
+        const cut = try m.boolean(.subtract, big, small);
+        const host = try m.wall(cut, &.{});
+        const res = try prepareWithCurveQualityMode(&m, host, quality, .best_effort);
+        try testing.expectEqual(geom.diagnostic.Outcome.partial, res.outcome);
+        try testing.expectEqual(@as(?geom.diagnostic.Reason, .resource_limit), res.reason);
+        try testing.expectEqual(@as(?Detail, .resource_limit), res.detail);
+        try testing.expect(res.chord_error_metres > 0.0005 and std.math.isFinite(res.chord_error_metres));
+
+        // Verify JSON report includes chord_error_metres matching the Zig record.
+        var file = try m.parse();
+        defer file.deinit();
+        var ctx = try full.PreparationContext.initWithQuality(testing.allocator, &file, 0, quality);
+        defer ctx.deinit();
+        const owned = try reports.Owned.create(testing.allocator, .best_effort, 4);
+        defer owned.destroy();
+        const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &owned.report, .curve_quality = quality }, false)) orelse return error.TestUnexpectedResult;
+        defer {
+            for (groups) |*g| g.mesh.deinit();
+            testing.allocator.free(groups);
+        }
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, try owned.json(), .{});
+        defer parsed.deinit();
+        const rec = parsed.value.object.get("records").?.array.items[0].object;
+        try testing.expectApproxEqRel(@as(f64, res.chord_error_metres), rec.get("chord_error_metres").?.float, 1e-5);
+    }
+
+    // 2) Under tight work budgets on a 4-opening vault, heavier coarsening reports a larger chord_error_metres.
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        const host = try buildVaultModel339(&m, 2);
+        defer poly.test_work_budget_override = null;
+
+        poly.test_work_budget_override = 6_000_000;
+        const mild = try prepareWithCurveQualityMode(&m, host, quality, .best_effort);
+        try testing.expectEqual(geom.diagnostic.Outcome.partial, mild.outcome);
+        try testing.expectEqual(@as(?geom.diagnostic.Reason, .resource_limit), mild.reason);
+        try testing.expect(mild.chord_error_metres > 0.0005);
+
+        poly.test_work_budget_override = 1_500_000;
+        const heavy = try prepareWithCurveQualityMode(&m, host, quality, .best_effort);
+        try testing.expectEqual(geom.diagnostic.Outcome.partial, heavy.outcome);
+        try testing.expectEqual(@as(?geom.diagnostic.Reason, .resource_limit), heavy.reason);
+        try testing.expect(heavy.chord_error_metres > mild.chord_error_metres);
+
+        // Strict mode still rejects coarsening.
+        try testing.expectError(error.IncompleteGeometry, prepareWithCurveQualityMode(&m, host, quality, .strict));
     }
 }

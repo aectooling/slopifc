@@ -208,8 +208,20 @@ pub const Issues = struct {
     cause_count: u8 = 0,
     overflow_bits: u32 = 0,
     context_id: u64 = 0,
+    /// Largest curve chord deviation allowed during adaptive coarsening, in
+    /// metres (0 when no adaptive coarsening occurred). Fits in existing padding.
+    coarsened_chord_error_metres: f32 = 0,
     pub fn add(self: *Issues, reason: Reason) void {
         self.addDetail(reason, defaultDetail(reason), 0);
+    }
+    pub fn noteCoarsened(self: *Issues, reason: Reason, raw_detail: Detail, sub_id: u64, chord_error_metres: f64) void {
+        self.addDetail(reason, raw_detail, sub_id);
+        if (std.math.isFinite(chord_error_metres) and chord_error_metres > 0) {
+            const val: f32 = @floatCast(chord_error_metres);
+            if (std.math.isFinite(val) and val > self.coarsened_chord_error_metres) {
+                self.coarsened_chord_error_metres = val;
+            }
+        }
     }
     pub fn addDetail(self: *Issues, reason: Reason, raw_detail: Detail, sub_id: u64) void {
         const detail = if (catalogued(reason, raw_detail)) raw_detail else Detail.unspecified;
@@ -269,6 +281,9 @@ pub const Issues = struct {
         for (other.cause_reasons[0..other.cause_count], other.cause_details[0..other.cause_count], other.cause_ids[0..other.cause_count]) |r, d, id| self.addDetail(r, d, id);
         self.bits |= other.bits;
         self.overflow_bits |= other.overflow_bits;
+        if (other.coarsened_chord_error_metres > self.coarsened_chord_error_metres) {
+            self.coarsened_chord_error_metres = other.coarsened_chord_error_metres;
+        }
     }
     pub fn copyReason(self: *Issues, from: Reason, to: Reason) void {
         const snapshot = self.*;
@@ -300,6 +315,10 @@ pub fn note(issues: ?*Issues, reason: Reason) void {
 
 pub fn noteDetail(issues: ?*Issues, reason: Reason, detail: Detail, sub_id: u64) void {
     if (issues) |i| i.addDetail(reason, detail, sub_id);
+}
+
+pub fn noteCoarsened(issues: ?*Issues, reason: Reason, detail: Detail, sub_id: u64, chord_error_metres: f64) void {
+    if (issues) |i| i.noteCoarsened(reason, detail, sub_id, chord_error_metres);
 }
 
 /// Supply a nested entity to lower-level polygon/curve helpers that only see
@@ -355,6 +374,9 @@ pub const Record = struct {
     sub_id: u64 = 0,
     detail: Detail = .unspecified,
     occurrences: u64 = 1,
+    /// Largest curve chord deviation allowed during adaptive coarsening, in
+    /// metres. Zero when not applicable. Fits in existing struct padding.
+    chord_error_metres: f32 = 0,
 };
 pub const Counts = struct {
     attempted_products: u64 = 0,
@@ -555,6 +577,9 @@ pub const Report = struct {
             for (self.records[0..self.stored_count]) |*stored| {
                 if (stored.product_id == entry.product_id and stored.reason == entry.reason and stored.detail == entry.detail) {
                     stored.occurrences += entry.occurrences;
+                    if (entry.chord_error_metres > stored.chord_error_metres) {
+                        stored.chord_error_metres = entry.chord_error_metres;
+                    }
                     return;
                 }
             }
@@ -594,7 +619,15 @@ pub const Report = struct {
                 const o = @backingInt(origin(reason, detail));
                 if (issues.retains(reason, detail) and reason != .absent_representation and summary.origins & (@as(u8, 1) << @intCast(o)) == 0) self.counts.origins[o] += 1;
                 if (issues.retains(reason, detail) and reason != .absent_representation) summary.origins |= @as(u8, 1) << @intCast(o);
-                self.recordEntry(.{ .product_id = product_id, .item_id = location.item_id, .source_id = location.source_id, .reason = reason, .detail = detail, .sub_id = issues.subId(reason, detail) }, !summary.contains(reason, detail));
+                self.recordEntry(.{
+                    .product_id = product_id,
+                    .item_id = location.item_id,
+                    .source_id = location.source_id,
+                    .reason = reason,
+                    .detail = detail,
+                    .sub_id = issues.subId(reason, detail),
+                    .chord_error_metres = if (reason == .resource_limit and detail == .resource_limit) issues.coarsened_chord_error_metres else 0,
+                }, !summary.contains(reason, detail));
                 summary.add(reason, detail);
             }
         }
@@ -834,8 +867,12 @@ pub const Product = struct {
                 const reason: Reason = @fromBackingInt(@intCast(r));
                 const detail: Detail = @fromBackingInt(@intCast(d));
                 const index = key(reason, detail);
+                const coarsened_chord = if (reason == .resource_limit and detail == .resource_limit) issues.coarsened_chord_error_metres else 0;
                 if (self.summary.contains(reason, detail)) {
                     self.pending.?[index].occurrences += 1;
+                    if (coarsened_chord > self.pending.?[index].chord_error_metres) {
+                        self.pending.?[index].chord_error_metres = coarsened_chord;
+                    }
                 } else {
                     self.pending.?[index] = .{
                         .product_id = self.id,
@@ -844,6 +881,7 @@ pub const Product = struct {
                         .reason = reason,
                         .detail = detail,
                         .sub_id = issues.subId(reason, detail),
+                        .chord_error_metres = coarsened_chord,
                     };
                     self.summary.add(reason, detail);
                 }

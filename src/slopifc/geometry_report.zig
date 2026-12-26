@@ -65,7 +65,11 @@ pub fn writeJson(writer: *std.Io.Writer, report: *const diagnostics.Report) !voi
     try writer.writeAll("}},\"records\":[");
     for (report.details(), 0..) |record, i| {
         if (i != 0) try writer.writeByte(',');
-        try writer.print("{{\"product_id\":\"{d}\",\"item_id\":\"{d}\",\"source_id\":\"{d}\",\"sub_id\":\"{d}\",\"reason\":\"{s}\",\"detail\":\"{s}\",\"origin\":\"{s}\",\"occurrences\":{d}}}", .{ record.product_id, record.item_id, record.source_id, record.sub_id, @tagName(record.reason), @tagName(record.detail), @tagName(diagnostics.origin(record.reason, record.detail)), record.occurrences });
+        try writer.print("{{\"product_id\":\"{d}\",\"item_id\":\"{d}\",\"source_id\":\"{d}\",\"sub_id\":\"{d}\",\"reason\":\"{s}\",\"detail\":\"{s}\",\"origin\":\"{s}\",\"occurrences\":{d}", .{ record.product_id, record.item_id, record.source_id, record.sub_id, @tagName(record.reason), @tagName(record.detail), @tagName(diagnostics.origin(record.reason, record.detail)), record.occurrences });
+        if (record.chord_error_metres > 0 and std.math.isFinite(record.chord_error_metres)) {
+            try writer.print(",\"chord_error_metres\":{d}", .{record.chord_error_metres});
+        }
+        try writer.writeByte('}');
     }
     try writer.writeAll("]}");
 }
@@ -128,4 +132,33 @@ test "JSON signals sparse detail overflow even when every public record fits" {
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.get("truncated").?.bool);
     try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("counts").?.object.get("occurrences").?.object.get("detail_overflow").?.integer);
+}
+
+test "JSON omits chord_error_metres when zero and emits maximum when coarsened" {
+    const owned = try Owned.create(std.testing.allocator, .best_effort, 4);
+    defer owned.destroy();
+    var product: diagnostics.Product = .{ .report = &owned.report, .id = 42 };
+    var first: diagnostics.Issues = .{};
+    first.noteCoarsened(.resource_limit, .resource_limit, 10, 0.008);
+    product.item(10, .partial, first);
+    var second: diagnostics.Issues = .{};
+    second.noteCoarsened(.resource_limit, .resource_limit, 11, 0.025);
+    product.item(11, .partial, second);
+    var plain: diagnostics.Issues = .{};
+    plain.add(.unsupported_item);
+    product.item(12, .unsupported, plain);
+    _ = product.finish();
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try owned.json(), .{});
+    defer parsed.deinit();
+    const records = parsed.value.object.get("records").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), records.len);
+    for (records) |entry| {
+        const obj = entry.object;
+        if (std.mem.eql(u8, obj.get("reason").?.string, "resource_limit")) {
+            try std.testing.expectEqual(@as(i64, 2), obj.get("occurrences").?.integer);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.025), obj.get("chord_error_metres").?.float, 1e-6);
+        } else {
+            try std.testing.expect(obj.get("chord_error_metres") == null);
+        }
+    }
 }

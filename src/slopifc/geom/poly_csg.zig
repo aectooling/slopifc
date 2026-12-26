@@ -302,6 +302,8 @@ const Tree = struct {
     /// Memoized per-entity `CurveQuality` dependency checks (prevents exponential
     /// blowup on shared curve/profile/shell DAGs).
     quality_memo: std.AutoHashMapUnmanaged(u64, QualityState) = .empty,
+    /// Persistent arena for memo tables that outlive temporary per-leaf arenas.
+    memo_a: A = undefined,
     /// Total entity visits spent classifying curve/profile/shell quality dependency.
     quality_visits: usize = 0,
 
@@ -476,9 +478,46 @@ const Tree = struct {
     }
 
     fn leaf(tree: *Tree, item: Entity) geom.GeomError!Value {
+        const fast_convex = geom.primitive.kind(item) != null;
+        if (fast_convex) {
+            // CSG primitives freshly own their buffers and transform in-place;
+            // keep them directly in `tree.a` to avoid duplicating large meshes
+            // (e.g. 54 m spheres) against the 64 MiB item limit.
+            var observed: Issues = .{};
+            var leaf_curved = false;
+            const read = tree.source(item, &observed, &leaf_curved);
+            if (leaf_curved) tree.curved = true;
+            tree.issues.merge(observed);
+            const shape = read catch |err| {
+                try geom.errors_mod.propagateResource(err);
+                return error.UnsupportedBooleanOperand;
+            };
+            if (leaf_curved) tree.curved_tris +|= shape.tris.len;
+            tree.faceted = tree.faceted or geom.ordinary_faceted(item);
+            var value: Value = .{ .box = .of(shape.verts) };
+            if (tree.clip_box) |target| {
+                var placed_box: planar.Box = .{};
+                for (shape.verts) |p| placed_box.add(tree.transform.transformPoint(p));
+                if (!target.overlaps(placed_box)) return value;
+            }
+            const faces: planar.Faces = if (observed.has(.face_void_fallback)) .outlined else .exact;
+            try value.add.append(tree.a, try tree.place(try outward(tree.a, shape, tree.issues, item.id), faces, true));
+            return value;
+        }
+        // Isolate temporary meshing, profile sampling, orientation and closure
+        // scratch in a per-leaf arena so large boolean chains only retain the
+        // admitted PolySolid buffers against the 64 MiB item limit.
+        var leaf_arena = std.heap.ArenaAllocator.init(tree.budget.scratch);
+        defer leaf_arena.deinit();
+        const saved_a = tree.a;
+        const leaf_a = leaf_arena.allocator();
         var observed: Issues = .{};
         var leaf_curved = false;
-        const read = tree.source(item, &observed, &leaf_curved);
+        const read = blk: {
+            tree.a = leaf_a;
+            defer tree.a = saved_a;
+            break :blk tree.source(item, &observed, &leaf_curved);
+        };
         if (leaf_curved) tree.curved = true;
         tree.issues.merge(observed);
         const shape = read catch |err| {
@@ -496,8 +535,19 @@ const Tree = struct {
         // A hole that could not be cut into its face is reported, and lies on
         // the whole face as one that is turned over.
         const faces: planar.Faces = if (item.isType("IFCEXTRUDEDAREASOLID") or observed.has(.face_void_fallback)) .outlined else .exact;
-        const fast_convex = geom.primitive.kind(item) != null;
-        try value.add.append(tree.a, try tree.place(try outward(tree.a, shape, tree.issues, item.id), faces, fast_convex));
+        const admitted = blk: {
+            tree.a = leaf_a;
+            defer tree.a = saved_a;
+            break :blk try tree.place(try outward(leaf_a, shape, tree.issues, item.id), faces, false);
+        };
+        const cloned: PolySolid = .{
+            .verts = try saved_a.dupe(V, admitted.verts),
+            .tris = try saved_a.dupe(Tri, admitted.tris),
+            .verts_are_welded = admitted.verts_are_welded,
+            .rounded = admitted.rounded,
+            .noise = admitted.noise,
+        };
+        try value.add.append(saved_a, cloned);
         return value;
     }
 
@@ -748,7 +798,7 @@ const Tree = struct {
         if (tree.quality_memo.get(curve.id)) |state| return state != .straight;
         if (curve.isType("IFCPOLYLINE") or curve.isType("IFCLINE")) return false;
         if (depth >= 32) return true;
-        try tree.quality_memo.put(tree.a, curve.id, .visiting);
+        try tree.quality_memo.put(tree.memo_a, curve.id, .visiting);
         const curved = blk: {
             if (curve.isType("IFCINDEXEDPOLYCURVE")) {
                 const segments = curve.valueAt(1) orelse break :blk false;
@@ -778,7 +828,7 @@ const Tree = struct {
             }
             break :blk true;
         };
-        try tree.quality_memo.put(tree.a, curve.id, if (curved) .curved else .straight);
+        try tree.quality_memo.put(tree.memo_a, curve.id, if (curved) .curved else .straight);
         return curved;
     }
 
@@ -792,7 +842,7 @@ const Tree = struct {
         if (prof.isType("IFCROUNDEDRECTANGLEPROFILEDEF")) return positiveRealAt(prof, 5);
         if (prof.isType("IFCCIRCLEPROFILEDEF") or prof.isType("IFCCIRCLEHOLLOWPROFILEDEF") or prof.isType("IFCELLIPSEPROFILEDEF")) return true;
         if (depth >= 32) return true;
-        try tree.quality_memo.put(tree.a, prof.id, .visiting);
+        try tree.quality_memo.put(tree.memo_a, prof.id, .visiting);
         const curved = blk: {
             if (prof.isType("IFCDERIVEDPROFILEDEF") or prof.isType("IFCMIRROREDPROFILEDEF")) {
                 break :blk try tree.profileUsesQuality(tree.file.refAt(prof, 2), depth + 1);
@@ -830,7 +880,7 @@ const Tree = struct {
             if (prof.isType("IFCCRANERAILASHAPEPROFILEDEF") or prof.isType("IFCCRANERAILFSHAPEPROFILEDEF")) break :blk positiveRealAt(prof, 5);
             break :blk true;
         };
-        try tree.quality_memo.put(tree.a, prof.id, if (curved) .curved else .straight);
+        try tree.quality_memo.put(tree.memo_a, prof.id, if (curved) .curved else .straight);
         return curved;
     }
 
@@ -838,7 +888,7 @@ const Tree = struct {
         const shell = maybe_shell orelse return true;
         if (!try tree.noteQualityVisit()) return true;
         if (tree.quality_memo.get(shell.id)) |state| return state != .straight;
-        try tree.quality_memo.put(tree.a, shell.id, .visiting);
+        try tree.quality_memo.put(tree.memo_a, shell.id, .visiting);
         const curved = blk: {
             const faces = shell.listAt(0) orelse break :blk true;
             for (faces) |f_entry| {
@@ -867,7 +917,7 @@ const Tree = struct {
             }
             break :blk false;
         };
-        try tree.quality_memo.put(tree.a, shell.id, if (curved) .curved else .straight);
+        try tree.quality_memo.put(tree.memo_a, shell.id, if (curved) .curved else .straight);
         return curved;
     }
 
@@ -935,6 +985,8 @@ fn positiveRealAt(item: Entity, index: usize) bool {
 pub var test_last_evaluate_attempts: usize = 0;
 /// Test-only counter recording entity visits in quality classification during the latest `evaluateBodies` call.
 pub var test_last_quality_visits: usize = 0;
+/// Test-only work budget override for exercising adaptive coarsening deterministically.
+pub var test_work_budget_override: ?usize = null;
 
 /// Combine every additive operand in a single frame before cutting openings.
 /// All operands share the same work, memory and depth limits. When curved
@@ -949,6 +1001,7 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
     const max_coarsen_attempts: usize = 6;
     const target_curved_tris: f64 = 8_000.0;
     var current_quality = quality;
+    var prev_chord: ?f64 = if (quality) |q| q.chord_error else null;
     var coarsened = false;
     var coarsen_culprit: u64 = 0;
     var prev_curved_tris: usize = std.math.maxInt(usize);
@@ -973,10 +1026,17 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
             try geom.errors_mod.propagateResource(err);
             return error.IncompleteGeometry;
         };
-        var budget: Budget = .{ .scratch = limit.allocator(), .precision = precisionOf(file) };
+        const test_override: ?usize = if (comptime @import("builtin").is_test) test_work_budget_override else null;
+        var budget: Budget = .{
+            .scratch = limit.allocator(),
+            .work = test_override orelse Budget.max_work,
+            .cut_scale_remaining = if (test_override != null) 0 else 3 * Budget.max_work,
+            .precision = precisionOf(file),
+        };
         var nodes: usize = max_nodes;
         var tree: Tree = .{
             .a = a,
+            .memo_a = a,
             .file = file,
             .openings = openings,
             .placement = placement,
@@ -1022,13 +1082,41 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
                     faceted = faceted or cutting.faceted;
                 }
             };
+            // Release dead operand/cutter buffers before `store()` when they
+            // dominate the arena and the final solid fits easily without
+            // transiently exceeding the per-item memory limit.
+            const solid_bytes = solid.verts.len * @sizeOf(V) + solid.tris.len * @sizeOf(Tri);
+            if (solid.tris.len > 0 and limit.active_bytes > solid_bytes *| 2 and limit.active_bytes +| solid_bytes < memory_limit * 3 / 4) {
+                var store_arena = std.heap.ArenaAllocator.init(limit.allocator());
+                defer store_arena.deinit();
+                const sa = store_arena.allocator();
+                solid = .{
+                    .verts = sa.dupe(V, solid.verts) catch |err| break :solve err,
+                    .tris = sa.dupe(Tri, solid.tris) catch |err| break :solve err,
+                    .verts_are_welded = solid.verts_are_welded,
+                    .rounded = solid.rounded,
+                    .noise = solid.noise,
+                };
+                _ = arena.reset(.free_all);
+                break :solve store(mesh_alloc, sa, &budget, solid, report_issues, item.id, &bound);
+            }
             break :solve store(mesh_alloc, a, &budget, solid, report_issues, item.id, &bound);
         };
         if (solved) |m| {
             var mesh = m;
             if (issues) |dst| {
                 dst.merge(attempt_issues);
-                if (coarsened) geom.diagnostic.noteDetail(dst, .resource_limit, .resource_limit, coarsen_culprit);
+                if (coarsened) {
+                    const chord_error_metres: f64 = if (current_quality) |q| blk: {
+                        const scale = geom.units.resolveLengthStrict(file) orelse geom.units.resolveLength(file).scale_to_metres;
+                        if (q.chord_error) |ce| {
+                            const metres = ce * scale;
+                            if (std.math.isFinite(metres) and metres > 0) break :blk metres;
+                        }
+                        break :blk 0;
+                    } else 0;
+                    geom.diagnostic.noteCoarsened(dst, .resource_limit, .resource_limit, coarsen_culprit, chord_error_metres);
+                }
             } else if (attempt_issues.incomplete() or coarsened) {
                 mesh.deinit();
                 return error.IncompleteGeometry;
@@ -1046,6 +1134,7 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
                         var changed = false;
                         const next_chord = chord * 4.0;
                         if (std.math.isFinite(next_chord) and next_chord > chord) {
+                            prev_chord = chord;
                             q.chord_error = next_chord;
                             changed = true;
                         }
@@ -1079,6 +1168,7 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
                                 } else {
                                     prev_zero_tris = true;
                                 }
+                                prev_chord = chord;
                                 q.chord_error = next_chord;
                                 continue;
                             }
@@ -1088,6 +1178,7 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
                                 if (!coarsened) coarsen_culprit = if (tree.culprit != 0) tree.culprit else item.id;
                                 coarsened = true;
                                 prev_curved_tris = tree.curved_tris;
+                                if (prev_chord) |pc| q.chord_error = pc;
                                 q.max_angle = next_angle;
                                 continue;
                             }
@@ -1338,6 +1429,7 @@ const Cutting = struct {
         var item_curved = false;
         var tree: Tree = .{
             .a = probe_a,
+            .memo_a = probe_a,
             .file = self.file,
             .openings = self.index,
             .placement = self.placement,
@@ -1397,6 +1489,7 @@ const Cutting = struct {
         var nodes: usize = max_nodes;
         var tree: Tree = .{
             .a = self.a,
+            .memo_a = self.a,
             .file = self.file,
             .openings = self.index,
             .placement = self.placement,
@@ -1668,6 +1761,7 @@ const Cutting = struct {
                 const is_boolean = item.item.isType("IFCBOOLEANRESULT") or item.item.isType("IFCBOOLEANCLIPPINGRESULT") or mapping.sameType(item.item.type_name, "IFCCSGSOLID");
                 var tree: Tree = .{
                     .a = probe_a,
+                    .memo_a = probe_a,
                     .file = file,
                     .openings = self.index,
                     .placement = self.placement,
