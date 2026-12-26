@@ -255,10 +255,11 @@ fn TokenizerWithWhitespace(comptime extended: bool) type {
                     self.pos = after;
                     continue;
                 }
+                // A rejected directive still consumed this complete token.
+                self.pos = quote + 1;
                 if (self.validate_value_payloads) {
                     try validateStringPayload(self.buf[start + 1 .. quote]);
                 }
-                self.pos = quote + 1;
                 return self.buf[start..self.pos];
             }
             self.pos = self.buf.len;

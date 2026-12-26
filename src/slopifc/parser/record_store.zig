@@ -111,6 +111,35 @@ pub const known_schemas_list = "IFC2X3, IFC4, IFC4X3_ADD2";
 pub const OpenErrorDetail = struct {
     buf: [384]u8 = undefined,
     len: usize = 0,
+    bom_len: usize = 0,
+
+    /// The scanners work on the suffix after the BOM. Count physical lines
+    /// only on failure, before the source is released. Never copy a record.
+    pub noinline fn at(self: *OpenErrorDetail, source: []const u8, pos: usize, id: ?u64, err: anyerror, reason: []const u8) void {
+        var line: u64 = 1;
+        for (source[0..pos], 0..) |c, i| {
+            if (c == '\r' or (c == '\n' and (i == 0 or source[i - 1] != '\r'))) line += 1;
+        }
+        var record: [24]u8 = undefined;
+        const label = if (id) |n| std.fmt.bufPrint(&record, ", #{d}", .{n}) catch unreachable else "";
+        self.set("{s} at line {d}, byte offset {d}{s}: {s}", .{ @errorName(err), line, pos + self.bom_len, label, reason });
+    }
+
+    fn escape(self: *OpenErrorDetail, source: []const u8, payload: []const u8, id: ?u64, err: anyerror) void {
+        const start = @intFromPtr(payload.ptr) - @intFromPtr(source.ptr);
+        const offset = step_string.failureOffset(payload) orelse return;
+        var scratch: [96]u8 = undefined;
+        const rest = std.mem.trimStart(u8, payload[offset + 1 ..], "\r\n");
+        const reason = if (rest.len == 0) "incomplete STEP string escape" else switch (rest[0]) {
+            'X' => "malformed hexadecimal STEP escape (expected hex digits and a valid terminator)",
+            'P', 'S', 'N', 'F' => "malformed STEP string directive",
+            else => if (std.ascii.isAlphabetic(rest[0]))
+                std.fmt.bufPrint(&scratch, "\\{c} is not a STEP escape (use \\\\ for a literal backslash)", .{rest[0]}) catch unreachable
+            else
+                "malformed STEP string escape",
+        };
+        self.at(source, start + offset, id, err, reason);
+    }
 
     pub fn slice(self: *const OpenErrorDetail) ?[]const u8 {
         return if (self.len == 0) null else self.buf[0..self.len];
@@ -128,10 +157,6 @@ pub const OpenErrorDetail = struct {
             shown,
             known_schemas_list,
         });
-    }
-
-    pub fn setWrongSchemaCount(self: *OpenErrorDetail, count: usize) void {
-        self.set("FILE_SCHEMA must name exactly one schema, found {d}", .{count});
     }
 };
 
@@ -254,7 +279,7 @@ pub const RecordStore = struct {
         lookup: TypeLookup,
         cancellation: ?Cancellation,
     ) !RecordStore {
-        return initEditIndex(allocator, owned_source, lookup, true, true, cancellation);
+        return initEditIndex(allocator, owned_source, lookup, true, true, cancellation, null);
     }
 
     /// Native edit attach (M5 PR 5): index another owner's retained source
@@ -266,7 +291,7 @@ pub const RecordStore = struct {
         lookup: TypeLookup,
         cancellation: ?Cancellation,
     ) !RecordStore {
-        return initEditIndex(allocator, source, lookup, false, true, cancellation);
+        return initEditIndex(allocator, source, lookup, false, true, cancellation, null);
     }
 
     /// Index source bytes that the caller releases after `deinit` (used by WASM compare).
@@ -290,9 +315,16 @@ pub const RecordStore = struct {
         return initWithLookup(allocator, owned_source, null, true, .reader, null, detail);
     }
 
+    const OpaqueFailure = struct { start: usize, pos: usize, id: ?u64 };
+
     /// Discover extension types using the strict parameter grammar, then build
     /// the usual record index with the complete type table and original bytes.
-    pub noinline fn indexOpaqueSource(allocator: std.mem.Allocator, owned: []u8, lookup: TypeLookup, comptime editable: bool, cancellation: ?Cancellation) !RecordStore {
+    pub fn indexOpaqueSource(allocator: std.mem.Allocator, owned: []u8, lookup: TypeLookup, comptime editable: bool, cancellation: ?Cancellation) !RecordStore {
+        var failure: ?OpaqueFailure = null;
+        return indexOpaqueWithDetail(allocator, owned, lookup, editable, cancellation, null, &failure);
+    }
+
+    noinline fn indexOpaqueWithDetail(allocator: std.mem.Allocator, owned: []u8, lookup: TypeLookup, comptime editable: bool, cancellation: ?Cancellation, detail: ?*OpenErrorDetail, failure: *?OpaqueFailure) !RecordStore {
         @branchHint(.cold);
         var bytes = owned;
         const source = stripBomInPlace(&bytes);
@@ -305,7 +337,15 @@ pub const RecordStore = struct {
         var row: usize = 0;
         while (true) : (row += 1) {
             if (cancellation) |token| if (row & 1023 == 0) try token.check();
+            const before = tokens.pos;
+            var digits: ?[]const u8 = null;
+            errdefer failure.* = .{
+                .start = locations.data_start + before,
+                .pos = locations.data_start + tokens.pos,
+                .id = if (digits) |text| step_tokenizer.parseU64Decimal(text) else null,
+            };
             const head = try tokens.next();
+            if (head == .ref_) digits = head.ref_;
             if (head == .keyword and std.ascii.eqlIgnoreCase(head.keyword, "ENDSEC")) break;
             if (head != .ref_ or try tokens.next() != .equals) return error.MalformedToken;
             const kind = try tokens.next();
@@ -338,21 +378,44 @@ pub const RecordStore = struct {
             .entityIndex = ExtendedLookup.index,
             .entityCount = @intCast(@as(usize, lookup.entityCount) + registry.names.len),
             .entityName = OpaqueNames.resolve,
-        }, false, if (editable) .editable else .wasm, cancellation, null);
+        }, false, if (editable) .editable else .wasm, cancellation, detail);
         store.type_name_ctx = registry;
         store.local_type_names = registry.names;
         return store;
     }
 
     pub fn initOwnedWithExtensions(allocator: std.mem.Allocator, source: []u8, lookup: TypeLookup) !RecordStore {
-        return initEditIndex(allocator, source, lookup, true, false, null);
+        return initEditIndex(allocator, source, lookup, true, false, null, null);
     }
 
-    fn initEditIndex(allocator: std.mem.Allocator, source: []u8, lookup: TypeLookup, owns: bool, comptime editable: bool, cancellation: ?Cancellation) !RecordStore {
+    pub fn initEditIndex(allocator: std.mem.Allocator, source: []u8, lookup: TypeLookup, owns: bool, comptime editable: bool, cancellation: ?Cancellation, detail: ?*OpenErrorDetail) !RecordStore {
         errdefer if (owns) allocator.free(source);
-        var store = initWithLookup(allocator, source, lookup, false, if (editable) .editable else .wasm, cancellation, null) catch |err| reindex: {
+        var store = initWithLookup(allocator, source, lookup, false, if (editable) .editable else .wasm, cancellation, detail) catch |err| reindex: {
             if (err != error.UnknownEntityType) return err;
-            break :reindex try indexOpaqueSource(allocator, source, lookup, editable, cancellation);
+            var failure: ?OpaqueFailure = null;
+            break :reindex indexOpaqueWithDetail(allocator, source, lookup, editable, cancellation, detail, &failure) catch |cause| {
+                if (failure) |f| if (detail) |d| {
+                    if (cause == error.MalformedToken or cause == error.UnexpectedEof or cause == error.ComplexEntityNotEditable) {
+                        // Strict extension admission can fail before the usual
+                        // index pass. Replay this record alone for lexical errors.
+                        var pos = f.start;
+                        var span: usize = 0;
+                        const bytes = source[d.bom_len..];
+                        // Do not attribute an earlier grammar error to a
+                        // later malformed token in the same record.
+                        _ = nextRecord(true, bytes[0..f.pos], &pos, &span, &span, d) catch |lexical| blk: {
+                            if (lexical != cause) d.len = 0;
+                            break :blk null;
+                        };
+                        if (d.len == 0) d.at(bytes, f.pos, f.id, cause, switch (cause) {
+                            error.ComplexEntityNotEditable => "complex entity instance cannot be edited",
+                            error.UnexpectedEof => "unexpected end of file in DATA section",
+                            else => "expected a valid STEP record and parameter list",
+                        });
+                    }
+                };
+                return cause;
+            };
         };
         store.owns_source_allocation = owns;
         return store;
@@ -373,16 +436,18 @@ pub const RecordStore = struct {
         errdefer if (owns_source_allocation) allocator.free(owned);
 
         const source = stripBomInPlace(&owned);
-        const locations = if (use == .reader) try readerLocations(allocator, source, detail) else try exchangeLocations(source, detail);
+        if (detail) |d| d.bom_len = owned.len - source.len;
+        const locations = try exchangeLocations(source, detail);
         if (locations.schema_start > std.math.maxInt(u32) or
             locations.data_start > std.math.maxInt(u32) or
             locations.schema_len > std.math.maxInt(u32)) return error.OffsetOutOfRange;
         const schema_start: u32 = @intCast(locations.schema_start);
         const schema_len: u32 = @intCast(locations.schema_len);
-        const decoded_schema_name = if (use == .reader) locations.schema_name else try step_string.decodeOwnedIfNeeded(
-            allocator,
-            source[locations.schema_start .. locations.schema_start + locations.schema_len],
-        );
+        const raw = source[locations.schema_start .. locations.schema_start + locations.schema_len];
+        const decoded_schema_name = step_string.decodeOwnedIfNeeded(allocator, raw) catch |err| {
+            if (err != error.OutOfMemory) if (detail) |d| d.escape(source, raw, null, err);
+            return err;
+        };
         errdefer if (decoded_schema_name) |name| name.deinit(allocator);
         const data_start = locations.data_start;
 
@@ -401,6 +466,7 @@ pub const RecordStore = struct {
             lookup: ?TypeLookup,
             cancellation: ?Cancellation,
             type_cache_cap: usize,
+            detail: ?*OpenErrorDetail,
             starts: std.ArrayListUnmanaged(u32) = .empty,
             ids: IdBuilder = .{ .narrow = .empty },
             type_ids: std.ArrayListUnmanaged(u16) = .empty,
@@ -433,9 +499,12 @@ pub const RecordStore = struct {
             noinline fn scanChunk(s: *@This()) !bool {
                 var remaining: usize = 4096;
                 while (remaining > 0) : (remaining -= 1) {
-                    const record = (try nextRecord(use != .plain, s.source, &s.pos, &s.longest_string_span, &s.longest_binary_span)) orelse return false;
+                    const record = (try nextRecord(use != .plain, s.source, &s.pos, &s.longest_string_span, &s.longest_binary_span, s.detail)) orelse return false;
                     if (use == .editable) {
-                        if (record.type_name.len == 0) return error.ComplexEntityNotEditable;
+                        if (record.type_name.len == 0) {
+                            if (s.detail) |d| d.at(s.source, record.start, record.id, error.ComplexEntityNotEditable, "complex entity instance cannot be edited");
+                            return error.ComplexEntityNotEditable;
+                        }
                         if (s.cancellation) |token| {
                             if (s.starts.items.len & 1023 == 0) try token.check();
                         }
@@ -500,6 +569,7 @@ pub const RecordStore = struct {
             .lookup = lookup,
             .cancellation = cancellation,
             .type_cache_cap = type_cache_cap,
+            .detail = detail,
             .type_counts = initial_type_counts,
             .pos = data_start,
             .last_end = @intCast(data_start),
@@ -508,7 +578,7 @@ pub const RecordStore = struct {
         while (try scan.scanChunk()) {}
         scan.type_cache.deinit(allocator);
         scan.type_cache = .empty;
-        try validateEpilogue(source[scan.pos..]);
+        try validateEpilogue(source, scan.pos, detail);
         try scan.starts.append(allocator, scan.last_end);
 
         // Shrink local type_counts to the used prefix when unbound.
@@ -833,6 +903,14 @@ pub const RecordStore = struct {
         return self.source[start..end];
     }
 
+    pub fn duplicate(self: *const RecordStore, detail: ?*OpenErrorDetail, row: usize) error{DuplicateId} {
+        if (detail) |d| {
+            d.bom_len = self.owned.len - self.source.len;
+            d.at(self.source, self.recordStart(row), self.express_ids.at(row), error.DuplicateId, "duplicate STEP record id");
+        }
+        return error.DuplicateId;
+    }
+
     pub fn recordStart(self: *const RecordStore, index: usize) u32 {
         return self.record_starts[index];
     }
@@ -912,17 +990,11 @@ const ExchangeLocations = struct {
     schema_start: usize,
     schema_len: usize,
     data_start: usize,
-    /// Set by `readerLocations`, which then gives no schema span.
-    schema_name: ?step_string.OwnedPayload = null,
 };
 
 /// The HEADER section as the eager parser reads it, and where DATA starts.
 /// The caller owns the header.
 pub fn readHeader(allocator: std.mem.Allocator, source: []const u8, data_start: *usize) !Header_.Header {
-    return readHeaderWithDetail(allocator, source, data_start, null);
-}
-
-fn readHeaderWithDetail(allocator: std.mem.Allocator, source: []const u8, data_start: *usize, detail: ?*OpenErrorDetail) !Header_.Header {
     var header: Header_.Header = .init(allocator);
     errdefer header.deinit();
     var tk = step_tokenizer.Tokenizer.init(source);
@@ -939,107 +1011,120 @@ fn readHeaderWithDetail(allocator: std.mem.Allocator, source: []const u8, data_s
         if (try tk.next() != .semicolon) return error.MalformedToken;
         if (std.ascii.eqlIgnoreCase(section, "DATA")) break;
         if (!std.ascii.eqlIgnoreCase(section, "HEADER")) return error.MalformedToken;
-        Header_.parse(&tk, &header) catch |err| {
-            if (header.duplicate_file_schema) {
-                if (detail) |d| d.set("duplicate FILE_SCHEMA in header", .{});
-            }
-            return err;
-        };
+        try Header_.parse(&tk, &header);
     }
-    if (header.schemaName() == null) {
-        if (detail) |d| {
-            if (header.file_schema) |payload| {
-                switch (Header_.inspectFileSchemaPayload(payload)) {
-                    .wrong_count => |count| d.setWrongSchemaCount(count),
-                    .malformed => d.set("malformed FILE_SCHEMA in header", .{}),
-                    .single => {},
-                }
-            }
-        }
-        return header.schemaError();
-    }
+    if (header.schemaName() == null) return header.schemaError();
     data_start.* = tk.position();
     return header;
 }
 
-fn readerLocations(allocator: std.mem.Allocator, source: []const u8, detail: ?*OpenErrorDetail) !ExchangeLocations {
-    var data_start: usize = undefined;
-    var header = try readHeaderWithDetail(allocator, source, &data_start, detail);
-    defer header.deinit();
-    const name = try allocator.dupe(u8, header.schemaName().?);
-    return .{ .schema_start = 0, .schema_len = 0, .data_start = data_start, .schema_name = .{ .buffer = name, .text = name } };
+/// Track the start of the token being requested. The tokenizer otherwise
+/// points past it on a mismatch. Used only for the header and epilogue.
+const Boundary = struct {
+    tk: step_tokenizer.Tokenizer,
+    start: usize = 0,
+    count_buf: [96]u8 = undefined,
+    expected: []const u8 = "not a STEP file (missing ISO-10303-21; header)",
+
+    fn next(self: *Boundary, expected: []const u8) !step_tokenizer.Token {
+        self.expected = expected;
+        try self.tk.skipTrivia();
+        self.start = self.tk.pos;
+        return self.tk.next();
+    }
+
+    fn semi(self: *Boundary) !void {
+        if (try self.next("expected ';'") != .semicolon) return error.MalformedToken;
+    }
+
+    fn report(self: Boundary, detail: ?*OpenErrorDetail, err: anyerror) void {
+        const d = detail orelse return;
+        const eof = err == error.UnexpectedEof or self.start == self.tk.buf.len;
+        var buf: [160]u8 = undefined;
+        const reason = if (eof and err != error.NotStep)
+            std.fmt.bufPrint(&buf, "unexpected end of file, {s}", .{self.expected}) catch unreachable
+        else
+            self.expected;
+        d.at(self.tk.buf, if (eof) self.tk.buf.len else self.start, null, err, reason);
+    }
+};
+
+/// Locate the schema payload and DATA body without allocating a header.
+/// As in Header.parse, retain support for extension entries with a payload.
+fn exchangeLocations(source: []const u8, detail: ?*OpenErrorDetail) !ExchangeLocations {
+    var scan: Boundary = .{ .tk = .init(source) };
+    return scanHeader(&scan) catch |err| {
+        scan.report(detail, err);
+        return err;
+    };
 }
 
-/// Locate the schema payload and DATA body through the shared lexical front
-/// end using the same section structure rules as `readHeader` (no heap
-/// allocation). Marker text in comments and strings is never considered
-/// structure.
-fn exchangeLocations(source: []const u8, detail: ?*OpenErrorDetail) !ExchangeLocations {
-    var tk = step_tokenizer.Tokenizer.init(source);
-    const prologue = try tk.next();
-    if (prologue != .keyword or
-        !std.ascii.eqlIgnoreCase(prologue.keyword, "ISO-10303-21")) return error.NotStep;
-    if (try tk.next() != .semicolon) return error.NotStep;
+fn scanHeader(scan: *Boundary) !ExchangeLocations {
+    const prologue = try scan.next(scan.expected);
+    if (prologue != .keyword or !std.ascii.eqlIgnoreCase(prologue.keyword, "ISO-10303-21")) return error.NotStep;
+    if (try scan.next("expected ';' after ISO-10303-21") != .semicolon) return error.NotStep;
 
-    var schema_start: ?usize = null;
-    var schema_len: usize = 0;
-    var saw_file_schema = false;
-    var schema_wrong_count: ?usize = null;
-    var schema_malformed = false;
-
+    var schema_pos: ?usize = null;
+    var schema: Header_.FileSchemaInspection = .malformed;
     while (true) {
-        const section = switch (try tk.next()) {
+        const section = switch (try scan.next("expected HEADER or DATA section")) {
             .keyword => |name| name,
             .eof => return error.UnexpectedEof,
             else => return error.MalformedToken,
         };
         if (std.ascii.eqlIgnoreCase(section, "END-ISO-10303-21")) return error.MissingSection;
-        if (try tk.next() != .semicolon) return error.MalformedToken;
-        if (std.ascii.eqlIgnoreCase(section, "DATA")) break;
-        if (!std.ascii.eqlIgnoreCase(section, "HEADER")) return error.MalformedToken;
+        const section_start = scan.start;
+        try scan.semi();
+        if (std.ascii.eqlIgnoreCase(section, "DATA")) {
+            if (schema_pos == null) {
+                scan.start = section_start;
+                scan.expected = "missing FILE_SCHEMA in header";
+                return error.MissingSection;
+            }
+            break;
+        }
+        if (!std.ascii.eqlIgnoreCase(section, "HEADER")) {
+            scan.start = section_start;
+            scan.expected = "unknown section, expected HEADER or DATA";
+            return error.MalformedToken;
+        }
 
         while (true) {
-            const tok = try tk.next();
-            switch (tok) {
+            switch (try scan.next("expected a header entry or ENDSEC")) {
                 .eof => return error.UnexpectedEof,
                 .keyword => |kw| {
                     if (std.ascii.eqlIgnoreCase(kw, "ENDSEC")) {
-                        if (try tk.next() != .semicolon) return error.MalformedToken;
+                        try scan.semi();
                         break;
                     }
-                    const payload = try Header_.readBalancedParens(&tk);
-                    if (try tk.next() != .semicolon) return error.MalformedToken;
-                    if (std.ascii.eqlIgnoreCase(kw, "FILE_SCHEMA")) {
-                        if (saw_file_schema) {
-                            if (detail) |d| d.set("duplicate FILE_SCHEMA in header", .{});
+                    const entry_start = scan.start;
+                    const is_schema = std.ascii.eqlIgnoreCase(kw, "FILE_SCHEMA");
+                    scan.expected = if (is_schema) "expected FILE_SCHEMA(('name'))" else "expected '(' after header entry name";
+                    try scan.tk.skipTrivia();
+                    scan.start = scan.tk.pos;
+                    const payload = Header_.readBalancedParens(&scan.tk) catch |err| {
+                        if (err == error.UnexpectedEof) {
+                            scan.expected = "expected a complete header entry ending in ');'";
+                        } else if (scan.start < scan.tk.buf.len and scan.tk.buf[scan.start] == '(') {
+                            scan.start = scan.tk.pos;
+                            scan.expected = if (is_schema) "malformed FILE_SCHEMA in header" else "invalid token in header entry";
+                        }
+                        return err;
+                    };
+                    try scan.semi();
+                    if (is_schema) {
+                        if (schema_pos != null) {
+                            scan.start = entry_start;
+                            scan.expected = "duplicate FILE_SCHEMA in header";
                             return error.MalformedToken;
                         }
-                        saw_file_schema = true;
-                        switch (Header_.inspectFileSchemaPayload(payload)) {
-                            .single => |raw| {
-                                schema_start = @intFromPtr(raw.ptr) - @intFromPtr(source.ptr);
-                                schema_len = raw.len;
-                                schema_wrong_count = null;
-                                schema_malformed = false;
-                            },
-                            .wrong_count => |count| {
-                                schema_start = null;
-                                schema_len = 0;
-                                schema_wrong_count = count;
-                                schema_malformed = false;
-                            },
-                            .malformed => {
-                                schema_start = null;
-                                schema_len = 0;
-                                schema_wrong_count = null;
-                                schema_malformed = true;
-                            },
-                        }
+                        schema_pos = entry_start;
+                        schema = Header_.inspectFileSchemaPayload(payload);
                     }
                 },
                 else => {
                     while (true) {
-                        const t = try tk.next();
+                        const t = try scan.next("expected ';' after header entry");
                         if (t == .semicolon) break;
                         if (t == .eof) return error.UnexpectedEof;
                     }
@@ -1048,20 +1133,22 @@ fn exchangeLocations(source: []const u8, detail: ?*OpenErrorDetail) !ExchangeLoc
         }
     }
 
-    if (schema_wrong_count) |count| {
-        if (detail) |d| d.setWrongSchemaCount(count);
-        return error.UnknownSchema;
+    scan.start = schema_pos.?;
+    switch (schema) {
+        .single => |raw| return .{
+            .schema_start = @intFromPtr(raw.ptr) - @intFromPtr(scan.tk.buf.ptr),
+            .schema_len = raw.len,
+            .data_start = scan.tk.position(),
+        },
+        .wrong_count => |count| {
+            scan.expected = std.fmt.bufPrint(&scan.count_buf, "FILE_SCHEMA must name exactly one schema, found {d}", .{count}) catch unreachable;
+            return error.UnknownSchema;
+        },
+        .malformed => {
+            scan.expected = "malformed FILE_SCHEMA in header, expected FILE_SCHEMA(('name'))";
+            return error.MalformedToken;
+        },
     }
-    if (schema_malformed) {
-        if (detail) |d| d.set("malformed FILE_SCHEMA in header", .{});
-        return error.MalformedToken;
-    }
-    const start = schema_start orelse return if (saw_file_schema) error.UnknownSchema else error.MissingSection;
-    return .{
-        .schema_start = start,
-        .schema_len = schema_len,
-        .data_start = tk.position(),
-    };
 }
 
 /// Plain names borrow the source. Escaped supported identifiers resolve to the
@@ -1079,6 +1166,7 @@ pub fn schemaNameFromSourceWithDetail(source: []const u8, detail: ?*OpenErrorDet
         source[character_decoder.utf8_bom.len..]
     else
         source;
+    if (detail) |d| d.bom_len = source.len - decoded.len;
     const locations = try exchangeLocations(decoded, detail);
     const raw = decoded[locations.schema_start .. locations.schema_start + locations.schema_len];
     if (!step_string.needsDecoding(raw)) return raw;
@@ -1091,9 +1179,9 @@ pub fn schemaNameFromSourceWithDetail(source: []const u8, detail: ?*OpenErrorDet
         break :blk len;
     };
     var buffer: [max_identifier_len]u8 = undefined;
-    const res = step_string.decodeStringPayloadPrefixStrict(raw, &buffer) catch |err| return switch (err) {
-        error.UnsupportedFeature => return error.UnsupportedFeature,
-        else => return error.MalformedToken,
+    const res = step_string.decodeStringPayloadPrefixStrict(raw, &buffer) catch |err| {
+        if (detail) |d| d.escape(decoded, raw, null, err);
+        return err;
     };
     if (!res.truncated) {
         if (schema_registry.find(res.prefix)) |entry| return entry.canonical_identifier;
@@ -1166,12 +1254,38 @@ fn startsWithIgnoreCase(source: []const u8, expected: []const u8) bool {
     return source.len >= expected.len and std.ascii.eqlIgnoreCase(source[0..expected.len], expected);
 }
 
-fn nextRecord(
+const RecordFailure = struct {
+    pos: usize = 0,
+    id: ?u64 = null,
+    reason: []const u8 = "unexpected end of file, expected '*/'",
+};
+
+fn nextRecord(comptime strict: bool, source: []const u8, position: *usize, longest_string_span: *usize, longest_binary_span: *usize, detail: ?*OpenErrorDetail) !?RecordStore.Record {
+    var failure: RecordFailure = .{};
+    return scanRecord(strict, source, position, longest_string_span, longest_binary_span, detail, &failure) catch |err| {
+        if (detail) |d| {
+            if (d.len == 0) {
+                const pos = if (err == error.UnexpectedEof) source.len else failure.pos;
+                var buf: [128]u8 = undefined;
+                const reason = if (pos == source.len and std.mem.startsWith(u8, failure.reason, "expected"))
+                    std.fmt.bufPrint(&buf, "unexpected end of file, {s}", .{failure.reason}) catch unreachable
+                else
+                    failure.reason;
+                d.at(source, pos, failure.id, err, reason);
+            }
+        }
+        return err;
+    };
+}
+
+fn scanRecord(
     comptime strict: bool,
     source: []const u8,
     position: *usize,
     longest_string_span: *usize,
     longest_binary_span: *usize,
+    detail: ?*OpenErrorDetail,
+    failure: *RecordFailure,
 ) !?RecordStore.Record {
     var scan_pos = position.*;
     var depth: usize = 0;
@@ -1201,7 +1315,7 @@ fn nextRecord(
                     return null;
                 },
                 '\'' => {
-                    _ = try scanString(source, &scan_pos);
+                    _ = try scanString(source, &scan_pos, null, null);
                     continue;
                 },
                 '"' => {
@@ -1218,14 +1332,22 @@ fn nextRecord(
         const start = scan_pos;
         const digits_start = start + 1;
         var pos = digits_start;
+        var record_id: ?u64 = null;
+        var reason: []const u8 = "expected a decimal STEP id after '#'";
+        errdefer failure.* = .{
+            .pos = pos,
+            .id = record_id,
+            .reason = if (std.mem.startsWith(u8, source[pos..], "/*")) "unexpected end of file, expected '*/'" else reason,
+        };
         var id32: u32 = 0;
-        const fast_end = @min(source.len, digits_start + 9);
+        const fast_end = @min(source.len, digits_start +| 9);
         while (pos < fast_end) : (pos += 1) {
             const d = source[pos] -% '0';
             if (d > 9) break;
             id32 = id32 * 10 + d;
         }
         const id: u64 = if (pos < source.len and (source[pos] -% '0') <= 9) id_wide: {
+            reason = "STEP id exceeds the unsigned 64-bit range";
             var id64: u64 = id32;
             while (pos < source.len) : (pos += 1) {
                 const d = source[pos] -% '0';
@@ -1240,6 +1362,8 @@ fn nextRecord(
             if (pos == digits_start) return error.MalformedToken;
             break :id_narrow id32;
         };
+        record_id = id;
+        reason = "expected '=' after STEP id";
         if (pos >= source.len or source[pos] != '=') {
             try skipTriviaAt(source, &pos);
             if (pos >= source.len or source[pos] != '=') return error.MalformedToken;
@@ -1248,6 +1372,7 @@ fn nextRecord(
         if (pos < source.len and (source[pos] <= ' ' or source[pos] == '/')) {
             try skipTriviaAt(source, &pos);
         }
+        reason = "expected an entity type after '='";
         const type_start = pos;
         while (pos < source.len and is_ident_char[source[pos]]) pos += 1;
         const type_name = if (pos != type_start)
@@ -1256,24 +1381,35 @@ fn nextRecord(
             source[pos..pos]
         else
             return error.MalformedToken;
-        if (strict and type_name.len != 0 and !step_tokenizer.isIdentStart(type_name[0])) return error.MalformedToken;
+        if (strict and type_name.len != 0 and !step_tokenizer.isIdentStart(type_name[0])) {
+            pos = type_start;
+            return error.MalformedToken;
+        }
+        reason = "expected '(' after entity type";
         if (strict and (pos >= source.len or source[pos] != '(')) {
             try skipTriviaAt(source, &pos);
             if (pos >= source.len) return error.UnexpectedEof;
             if (source[pos] != '(') return error.MalformedToken;
         }
 
+        reason = "unexpected end of file, expected ';' to end the record";
         while (pos < source.len) {
             pos = recordDelimiter(source, pos);
             if (pos == source.len) break;
             switch (source[pos]) {
                 '\'' => {
-                    const span = try scanString(source, &pos);
+                    const span = scanString(source, &pos, detail, id) catch |err| {
+                        reason = "unexpected end of file, expected a closing apostrophe";
+                        return err;
+                    };
                     longest_string_span.* = @max(longest_string_span.*, span);
                     continue;
                 },
                 '"' => {
-                    const span = try scanBinary(source, &pos);
+                    const span = scanBinary(source, &pos) catch |err| {
+                        reason = if (err == error.UnexpectedEof) "unexpected end of file in binary literal" else "malformed STEP binary literal";
+                        return err;
+                    };
                     longest_binary_span.* = @max(longest_binary_span.*, span);
                     continue;
                 },
@@ -1295,7 +1431,10 @@ fn nextRecord(
                     };
                 },
                 // A missing semicolon would hide the next record in this one.
-                '=' => return error.MalformedToken,
+                '=' => {
+                    reason = "unexpected '=' inside record, expected ';' before another assignment";
+                    return error.MalformedToken;
+                },
                 else => {},
             }
             pos += 1;
@@ -1393,7 +1532,7 @@ fn recordDelimiterWords(source: []const u8, start: usize) usize {
     return pos;
 }
 
-fn scanString(source: []const u8, position: *usize) !usize {
+fn scanString(source: []const u8, position: *usize, detail: ?*OpenErrorDetail, id: ?u64) !usize {
     std.debug.assert(position.* < source.len and source[position.*] == '\'');
     const payload_start = position.* + 1;
     var pos = payload_start;
@@ -1412,7 +1551,11 @@ fn scanString(source: []const u8, position: *usize) !usize {
             continue;
         }
         if (needs_validation) {
-            try step_string.validateStringPayloadStrict(source[payload_start..pos]);
+            const payload = source[payload_start..pos];
+            step_string.validateStringPayloadStrict(payload) catch |err| {
+                if (detail) |d| d.escape(source, payload, id, err);
+                return err;
+            };
         }
         position.* = pos + 1;
         return pos - payload_start;
@@ -1455,7 +1598,10 @@ fn scanBinary(source: []const u8, position: *usize) !usize {
     const start = position.*;
     var pos = start + 1;
     while (pos < source.len and source[pos] != '"') : (pos += 1) {
-        if (!step_tokenizer.isHex(source[pos])) return error.MalformedToken;
+        if (!step_tokenizer.isHex(source[pos])) {
+            position.* = pos;
+            return error.MalformedToken;
+        }
     }
     if (pos >= source.len) return error.UnexpectedEof;
     const bit_length = try step_binary.inspect(source[start .. pos + 1]);
@@ -1467,16 +1613,27 @@ fn scanBinary(source: []const u8, position: *usize) !usize {
 /// `END-ISO-10303-21;`, then only whitespace, comments, or NUL padding octets
 /// (ISO 10303-21 §5.2 ignores control octets such as NUL left by disk copies).
 /// Any other trailing text after `END-ISO-10303-21;` is rejected.
-fn validateEpilogue(rest: []const u8) !void {
-    var tk = step_tokenizer.Tokenizer.init(rest);
-    for ([_][]const u8{ "ENDSEC", "END-ISO-10303-21" }) |marker| {
-        const token = try tk.next();
+fn validateEpilogue(source: []const u8, start: usize, detail: ?*OpenErrorDetail) !void {
+    var scan: Boundary = .{ .tk = .init(source) };
+    scan.tk.pos = start;
+    scanEpilogue(&scan) catch |err| {
+        scan.report(detail, err);
+        return err;
+    };
+}
+
+fn scanEpilogue(scan: *Boundary) !void {
+    const source = scan.tk.buf;
+    inline for (.{ "ENDSEC", "END-ISO-10303-21" }) |marker| {
+        const token = try scan.next("expected " ++ marker ++ ";");
         if (token == .eof) return error.UnexpectedEof;
         if (token != .keyword or !std.ascii.eqlIgnoreCase(token.keyword, marker)) return error.MalformedToken;
-        if (try tk.next() != .semicolon) return error.MalformedToken;
+        try scan.semi();
     }
-    try skipTrailingTriviaAndNul(rest, &tk.pos);
-    if (tk.pos != rest.len) return error.MalformedToken;
+    scan.expected = "expected end of file after END-ISO-10303-21;";
+    try skipTrailingTriviaAndNul(source, &scan.tk.pos);
+    scan.start = scan.tk.pos;
+    if (scan.tk.pos != source.len) return error.MalformedToken;
 }
 
 fn skipTrailingTriviaAndNul(source: []const u8, position: *usize) !void {
@@ -1791,14 +1948,14 @@ test "FILE_SCHEMA cardinality and unknown schema diagnostics (#159)" {
             error.UnknownSchema,
             RecordStore.initReaderWithDetail(allocator, try allocator.dupe(u8, doc), &reader_detail),
         );
-        try std.testing.expectEqualStrings(case.expected_detail, reader_detail.slice().?);
+        try std.testing.expect(std.mem.endsWith(u8, reader_detail.slice().?, case.expected_detail));
 
         var edit_detail: OpenErrorDetail = .{};
         try std.testing.expectError(
             error.UnknownSchema,
             schemaNameFromSourceWithDetail(doc, &edit_detail),
         );
-        try std.testing.expectEqualStrings(case.expected_detail, edit_detail.slice().?);
+        try std.testing.expect(std.mem.endsWith(u8, edit_detail.slice().?, case.expected_detail));
     }
 
     var unknown_detail: OpenErrorDetail = .{};
@@ -1823,10 +1980,10 @@ test "FILE_SCHEMA cardinality and unknown schema diagnostics (#159)" {
             error.MalformedToken,
             RecordStore.initReaderWithDetail(allocator, try allocator.dupe(u8, dup_doc), &dup_reader_detail),
         );
-        try std.testing.expectEqualStrings("duplicate FILE_SCHEMA in header", dup_reader_detail.slice().?);
+        try std.testing.expect(std.mem.endsWith(u8, dup_reader_detail.slice().?, "duplicate FILE_SCHEMA in header"));
         var dup_edit_detail: OpenErrorDetail = .{};
         try std.testing.expectError(error.MalformedToken, schemaNameFromSourceWithDetail(dup_doc, &dup_edit_detail));
-        try std.testing.expectEqualStrings("duplicate FILE_SCHEMA in header", dup_edit_detail.slice().?);
+        try std.testing.expect(std.mem.endsWith(u8, dup_edit_detail.slice().?, "duplicate FILE_SCHEMA in header"));
     }
 
     // Oversized (>64 KiB) schema name does not fail with OffsetOutOfRange.

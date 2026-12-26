@@ -50,7 +50,7 @@ pub fn decodeStringPayload(payload: []const u8, out: []u8) []u8 {
 pub fn decodeStringPayloadStrict(payload: []const u8, out: []u8) error{ MalformedToken, UnsupportedFeature }![]u8 {
     if (out.len < payload.len) return out[0..0];
     var truncated = false;
-    const len = processStringPayload(.strict, payload, out, &truncated, {}) catch |err| return switch (err) {
+    const len = processStringPayload(.strict, payload, out, &truncated, {}, null) catch |err| return switch (err) {
         error.NoSpaceLeft => unreachable, // Decoded text never exceeds its exchange spelling.
         error.MalformedToken => error.MalformedToken,
         error.UnsupportedFeature => error.UnsupportedFeature,
@@ -62,7 +62,7 @@ pub fn decodeStringPayloadStrict(payload: []const u8, out: []u8) error{ Malforme
 pub fn decodeStringPayloadPolling(payload: []const u8, out: []u8, poll: anytype) ![]u8 {
     if (out.len < payload.len) return out[0..0];
     var truncated = false;
-    const len = processStringPayload(.strict, payload, out, &truncated, poll) catch |err| switch (err) {
+    const len = processStringPayload(.strict, payload, out, &truncated, poll, null) catch |err| switch (err) {
         error.MalformedToken, error.UnsupportedFeature => {
             try poll.restart();
             var offset: usize = 0;
@@ -85,7 +85,7 @@ pub fn decodeStringPayloadPolling(payload: []const u8, out: []u8, poll: anytype)
 /// long Unicode escapes can still encode a short name. Fails on exhaustion.
 pub fn decodeStringPayloadBounded(payload: []const u8, out: []u8) ![]u8 {
     var truncated = false;
-    const len = try processStringPayload(.strict, payload, out, &truncated, {});
+    const len = try processStringPayload(.strict, payload, out, &truncated, {}, null);
     return out[0..len];
 }
 
@@ -99,7 +99,7 @@ pub const PrefixDecode = struct {
 /// exhaustion, so malformed escapes after the prefix still fail cleanly.
 pub fn decodeStringPayloadPrefixStrict(payload: []const u8, out: []u8) error{ MalformedToken, UnsupportedFeature }!PrefixDecode {
     var truncated = false;
-    var len = processStringPayload(.prefix, payload, out, &truncated, {}) catch |err| return switch (err) {
+    var len = processStringPayload(.prefix, payload, out, &truncated, {}, null) catch |err| return switch (err) {
         error.NoSpaceLeft => unreachable,
         error.MalformedToken => error.MalformedToken,
         error.UnsupportedFeature => error.UnsupportedFeature,
@@ -128,7 +128,16 @@ fn trimIncompleteTrailingUtf8(slice: []const u8) usize {
 /// Validate string directives without allocating or materializing UTF-8.
 pub fn validateStringPayloadStrict(payload: []const u8) error{ MalformedToken, UnsupportedFeature, NoSpaceLeft }!void {
     var truncated = false;
-    _ = try processStringPayload(.none, payload, &.{}, &truncated, {});
+    _ = try processStringPayload(.none, payload, &.{}, &truncated, {}, null);
+}
+
+/// Replay only a rejected payload. The failing directive starts at the
+/// decoder's outer cursor, even when its operands span physical lines.
+pub fn failureOffset(payload: []const u8) ?usize {
+    var offset: usize = undefined;
+    var truncated = false;
+    _ = processStringPayload(.none, payload, &.{}, &truncated, {}, &offset) catch return offset;
+    return null;
 }
 
 const OutputMode = enum { none, strict, prefix };
@@ -172,12 +181,16 @@ fn appendByte(comptime mode: OutputMode, byte: u8, out: []u8, offset: usize, tru
     }
 }
 
-fn processStringPayload(comptime mode: OutputMode, payload: []const u8, out: []u8, truncated: *bool, poll: anytype) PayloadError(@TypeOf(poll))!usize {
+fn processStringPayload(comptime mode: OutputMode, payload: []const u8, out: []u8, truncated: *bool, poll: anytype, failure: ?*usize) PayloadError(@TypeOf(poll))!usize {
     var oi: usize = 0;
     var i: usize = 0;
     var page: u8 = 'A';
     while (i < payload.len) {
         if (@TypeOf(poll) != void) try poll.before(i, 1);
+        const start = i;
+        errdefer if (failure) |offset| {
+            offset.* = start;
+        };
         const c = payload[i];
         if (c == '\n' or c == '\r') {
             i += 1;

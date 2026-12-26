@@ -39,7 +39,8 @@ fn write(allocator: std.mem.Allocator, writer: *std.Io.Writer, source: *IndexSou
             .code = diagnostic.codeForParserError(malformed),
             .phase = .parse,
             .severity = .error_,
-            .byte_offset = source.tokens.position(),
+            .byte_offset = if (source.instance_id != null) source.tokens.position() + (source.file.store.owned.len - source.file.store.source.len) else null,
+            .instance_id = source.instance_id,
             .message = parse_error.describe(malformed),
         }}),
     };
@@ -55,6 +56,7 @@ const IndexSource = struct {
     /// Decoded UNIQUE key strings, kept for the whole call.
     key_arena: std.heap.ArenaAllocator,
     tokens: Tokenizer = undefined,
+    instance_id: ?u64 = null,
     limited: bool = false,
 
     pub const Rows = struct {
@@ -102,6 +104,7 @@ const IndexSource = struct {
             .type_name = self.file.typeName(row),
             .type_id = self.file.schemaType(row),
         };
+        self.instance_id = head_.id;
         self.tokens = Tokenizer.init(self.file.store.source);
         self.tokens.pos = self.file.bodyStart(row) - 1;
         // The rules read no arguments of these records, so check their syntax.

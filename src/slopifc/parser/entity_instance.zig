@@ -373,7 +373,12 @@ fn parseTypedWrapper(
 ) Error!Argument {
     if (Tokenizer_.isExchangeMarker(name)) return Error.MalformedToken;
     const open = try tk.next();
-    if (open != .l_paren) return Error.MalformedToken;
+    if (open != .l_paren) {
+        // A bare keyword (for example nan) is the malformed value. The
+        // lookahead may already be on another physical line.
+        tk.pos = @intFromPtr(name.ptr) - @intFromPtr(tk.buf.ptr);
+        return Error.MalformedToken;
+    }
     return .{ .value = .{ .typed_wrapper = .{
         .name = name,
         .inner = try parseListElements(tk, arena, scratch, depth),
