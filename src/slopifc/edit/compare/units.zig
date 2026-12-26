@@ -186,24 +186,50 @@ const ExactScale = struct {
     // from the scale can still be needed by the offset.
     product: Decimal = Decimal.one,
     shared: Decimal = Decimal.one,
+    // Keep the spelling before reciprocal recovery across cancelling
+    // translations. A later product may itself be a complete decimal.
+    declared: ?Decimal = null,
     // Part of the origin expressible in the current local units, with
     // the same unrounded product as the scale.
     translation: Decimal = .{},
 
     // Return the part of the previous offset to combine with this shift
     // over the updated divisor. The rest stays in unit.exact_offset.
-    fn normalize(s: *ExactScale, unit: *Unit, local: Decimal) ?Decimal {
-        // Check the full product before cancelling against an earlier
-        // reciprocal. A scale such as (1/3)*1.5 also reduces to 0.5.
+    fn compose(s: *ExactScale, unit: *Unit, multiplier: Decimal, local: Decimal) ?Decimal {
+        s.product = s.product.mul(multiplier) orelse return null;
+        if (s.declared) |previous| s.declared = previous.mul(multiplier);
+        if (unit.exact_offset.coefficient == 0) {
+            s.translation = .{};
+        } else if (s.translation.coefficient != 0) {
+            s.translation = s.translation.divideExact(multiplier) orelse .{};
+        }
+        // Check every product before the next factor can hide a rounded
+        // reciprocal, even when this step contributes no shift.
         var reciprocal = s.product.roundedDivisor();
         if (reciprocal == null and !std.meta.eql(s.shared, unit.divisor)) {
             const full = s.product.mul(s.shared) orelse return null;
             const reduced = full.reduce(unit.divisor) orelse return null;
-            s.product = reduced.numerator;
-            s.shared = reduced.shared;
-            reciprocal = s.product.roundedDivisor();
+            // Only adopt the reduction if it reveals a new reciprocal.
+            // Rewriting 1/1.8 as 5/9 would fold 5 into the next factor.
+            reciprocal = reduced.numerator.roundedDivisor();
+            if (reciprocal != null) {
+                s.product = reduced.numerator;
+                s.shared = reduced.shared;
+            } else if (local.coefficient != 0 and unit.exact_offset.coefficient == 0 and
+                std.meta.eql(reduced.shared, unit.divisor))
+            {
+                // When both scales terminate and no origin depends on
+                // the divisor, preserve a complete decimal spelling of
+                // the product (e.g. 0.333...3 * 3). Only the product at
+                // the shift can supply this evidence, never a prefix.
+                if (s.declared) |literal| if (literal.hasShortestMantissa()) {
+                    s.* = .{ .product = literal };
+                    unit.divisor = Decimal.one;
+                };
+            }
         }
         if (reciprocal) |divisor| {
+            if (std.meta.eql(s.shared, unit.divisor)) s.declared = s.product;
             // Apply the same reciprocal to the scale and any translations
             // that share it. Earlier SI contributions keep their value.
             const carried = s.translation.mul(s.shared) orelse return null;
@@ -280,10 +306,7 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
             .exact => |*s| {
                 const multiplier = Decimal.parse(value) orelse return unit;
                 if (multiplier.coefficient <= 0) return unit;
-                s.product = s.product.mul(multiplier) orelse return unit;
-                if (s.translation.coefficient != 0)
-                    s.translation = s.translation.divideExact(multiplier) orelse .{};
-                if (shifted) carried = s.normalize(&unit, local) orelse return unit;
+                carried = s.compose(&unit, multiplier, local) orelse return unit;
                 numerator = s.product.mul(s.shared) orelse return unit;
                 unit.scale = numerator.ratio(unit.divisor);
             },
@@ -293,7 +316,7 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
             },
         }
         if (!std.math.isFinite(unit.scale) or unit.scale <= 0) return unit;
-        if (shifted) {
+        if (shifted or carried.coefficient != 0) {
             // IFC defines local = component / factor + ConversionOffset.
             // Undo the local offset before scaling into SI.
             const shift = local.mul(numerator) orelse return unit;
@@ -303,8 +326,8 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
             unit.offset = unit.exact_offset.ratio(unit.divisor);
             // Both contributions must survive in the reported f64 transform.
             if (!std.math.isFinite(rounded_shift) or !std.math.isFinite(unit.offset) or
-                unit.offset == inner.offset or
-                (inner.offset != 0 and unit.offset == -rounded_shift) or
+                (shifted and unit.offset == inner.offset) or
+                (shifted and inner.offset != 0 and unit.offset == -rounded_shift) or
                 (unit.exact_offset.coefficient != 0 and unit.offset == 0)) return unit;
         }
         unit.state = .resolved;

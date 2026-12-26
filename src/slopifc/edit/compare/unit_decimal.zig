@@ -90,6 +90,22 @@ pub fn divideExact(self: Decimal, divisor: Decimal) ?Decimal {
     return if (std.meta.eql(reduced.shared, divisor)) reduced.numerator else null;
 }
 
+// Shortest binary64 decimals have at most 17 significant digits. Work
+// with the mantissa in [0.1, 1) so SI prefixes cannot change the test.
+fn shortMantissa(self: Decimal) ?struct { value: Decimal, power: u128 } {
+    if (self.coefficient <= 0 or self.coefficient >= 100_000_000_000_000_000) return null;
+    var value: Decimal = .{ .coefficient = self.coefficient };
+    var power: u128 = 1;
+    while (power <= self.coefficient) : (power *= 10) value.exponent -= 1;
+    return .{ .value = value, .power = power };
+}
+
+pub fn hasShortestMantissa(self: Decimal) bool {
+    const mantissa = self.shortMantissa() orelse return false;
+    const roundtrip = fromFloat(mantissa.value.toFloat(f64)) orelse return false;
+    return std.meta.eql(roundtrip, mantissa.value);
+}
+
 /// Recover a short decimal divisor only when its reciprocal reproduces
 /// all significant digits of the composed scale, both at its last digit and
 /// as the shortest binary64 spelling of its mantissa in [0.1, 1).
@@ -98,15 +114,10 @@ pub fn divideExact(self: Decimal, divisor: Decimal) ?Decimal {
 /// with these denominators differ by >= 1/c after scaling c into [0.1,1).
 /// This excludes apparent reciprocals such as (1+x)(1-x) losing x².
 pub fn roundedDivisor(self: Decimal) ?Decimal {
-    // Shortest binary64 decimals have at most 17 significant digits.
-    if (self.coefficient <= 1 or self.coefficient >= 100_000_000_000_000_000) return null;
+    if (self.coefficient == 1) return null;
+    const mantissa = self.shortMantissa() orelse return null;
     const c: u128 = @intCast(self.coefficient);
-    var power: u128 = 1;
-    var mantissa: Decimal = .{ .coefficient = self.coefficient };
-    while (power < c) {
-        power *= 10;
-        mantissa.exponent -= 1;
-    }
+    var power = mantissa.power;
     var exponent: i32 = 0;
     while (true) : ({
         power *= 10;
@@ -122,8 +133,8 @@ pub fn roundedDivisor(self: Decimal) ?Decimal {
         // Check the mantissa once and restore the decimal exponent exactly.
         var divisor: Decimal = .{ .coefficient = @intCast(d), .exponent = exponent };
         const roundtrip = fromFloat(1 / divisor.toFloat(f64)) orelse return null;
-        if (!std.meta.eql(roundtrip, mantissa)) return null;
-        divisor.exponent += mantissa.exponent - self.exponent;
+        if (!std.meta.eql(roundtrip, mantissa.value)) return null;
+        divisor.exponent += mantissa.value.exponent - self.exponent;
         return divisor;
     }
 }

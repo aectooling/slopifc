@@ -295,6 +295,13 @@ def test_split_reciprocal_carries_local_translations(explicit):
     tiny = _conversion("0.5555555555555556", "1.E-17", _si("KELVIN", 23))
     _assert_both_orders(tiny, _conversion("0.5", "2.00000000000000001", first), explicit)
 
+    # Completing the scale without a shift still carries the same origin
+    # into the next conversion.
+    first = _conversion("1.1111111111111112", "-1.", _si("KELVIN", 29), 26)
+    split = _conversion("0.5", None, first, 23)
+    direct = _conversion("0.5555555555555556", "-2.", _si("KELVIN", 26), 23)
+    _assert_both_orders(_conversion("7.", "3.", split), _conversion("7.", "3.", direct), explicit)
+
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
 def test_reciprocal_after_rescaling_and_cancellation(explicit):
@@ -378,6 +385,33 @@ def test_reciprocal_composes_through_splits_and_rescaling(explicit):
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_rankine_composes_identically_after_offset_cancellation(explicit):
+    factor = "0.5555555555555556"
+    rankine = _conversion(factor, None, _si("KELVIN", 26), 23)
+    fahrenheit = _conversion(factor, "-459.67", _si("KELVIN", 29), 26)
+    restored = _conversion("1.", "459.67", fahrenheit, 23)
+    from_celsius = _conversion(factor, "32.", _si("DEGREE_CELSIUS", 29), 26)
+    via_celsius = _conversion("1.", "459.67", from_celsius, 23)
+    for multiplier, offset in [("7.", "3."), ("1.8", "-273.15"), (factor, "3.24")]:
+        direct = _conversion(multiplier, offset, rankine)
+        _assert_both_orders(direct, _conversion(multiplier, offset, restored), explicit)
+        _assert_both_orders(direct, _conversion(multiplier, offset, via_celsius), explicit)
+
+    celsius = _si("DEGREE_CELSIUS")
+    _assert_both_orders(celsius, _conversion("1.8", "-273.15", rankine), explicit)
+    _assert_both_orders(celsius, _conversion("1.8", "-273.15000000000001", rankine), explicit, "different")
+
+    # Both paths now span two Rankine degrees. The intermediate product
+    # has a short spelling of its own, but the next shift uses both factors.
+    first = _conversion(factor, None, _si("KELVIN", 29), 26)
+    double = _conversion("2.", None, first, 23)
+    shifted = _conversion(factor, "-2.", _si("KELVIN", 29), 26)
+    cancelled = _conversion("2.", "1.", shifted, 23)
+    _assert_both_orders(_conversion("7.", "3.", double), _conversion("7.", "3.", cancelled), explicit)
+    _assert_both_orders(celsius, _conversion("0.9", "-273.15", double), explicit)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
 def test_rounded_reciprocal_requires_the_declared_digits(explicit):
     kelvin = _si("KELVIN", 23)
     one = _conversion("1.", "-1.", _si("KELVIN", 26), 23)
@@ -390,6 +424,13 @@ def test_rounded_reciprocal_requires_the_declared_digits(explicit):
     product = _conversion("3.", "1.", third)
     _assert_both_orders(product, _conversion("0.9999999999999999", "1.", kelvin), explicit)
     _assert_both_orders(product, _conversion("1.", "1.", kelvin), explicit, "different")
+    shifted_third = _conversion("0.3333333333333333", "-1.", _si("KELVIN", 29), 26)
+    restored = _conversion("1.", "1.", shifted_third, 23)
+    _assert_both_orders(product, _conversion("3.", "1.", restored), explicit)
+    # Cancelling while rescaling also leaves the same declared product.
+    shifted_third = _conversion("0.3333333333333333", "-3.", _si("KELVIN", 29), 26)
+    restored = _conversion("3.", "1.", shifted_third, 23)
+    _assert_both_orders(product, _conversion("1.", "1.", restored), explicit)
 
     # 3 * 1/9 is the same declared scale as 1/3.
     large = "30000000000000000000000000000000000001."
