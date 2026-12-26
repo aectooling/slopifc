@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 import slopifc
-from slopifc import clash
+from slopifc import clash, edit
 
 
 # Three metre-wide cubes in a millimetre project. A and B overlap by 500 mm,
@@ -189,6 +189,71 @@ def test_cancellation_and_release_during_a_borrow(monkeypatch, phase):
             model.detect_clashes(cancellation=token)
         with pytest.raises(slopifc.IfcEditError, match="released"):
             model.detect_clashes(cancellation=token)
+
+
+@pytest.mark.parametrize("phase, exception", [
+    ("save", KeyboardInterrupt), ("view", RuntimeError), ("copy", MemoryError),
+    ("delivery", RuntimeError), ("cancel", slopifc.IfcEditCancelledError),
+    ("cancel_interrupt", KeyboardInterrupt),
+])
+def test_edit_snapshot_releases_native_outputs_on_failure(monkeypatch, phase, exception):
+    token = slopifc.CancellationToken()
+    native = slopifc._lib.slopifc_native_edit_save_buffered
+    released = []
+
+    def track(patch, name):
+        release = getattr(slopifc._lib, name)
+
+        def record(pointer):
+            # Never pass a duplicate release through to native code.
+            if name not in released:
+                release(pointer)
+            released.append(name)
+
+        patch.setattr(slopifc._lib, name, record)
+
+    def save(*args):
+        if phase.startswith("cancel"):
+            token.cancel()
+        status = native(*args)
+        if phase in ("save", "cancel_interrupt"):
+            raise KeyboardInterrupt
+        return status
+
+    def fail(*args):
+        raise exception
+
+    result_release = "slopifc_native_edit_result_release"
+    save_release = "slopifc_native_edit_release_save"
+    error_release = "slopifc_native_edit_error_release"
+    with slopifc.open_for_edit_bytes(BOXES) as model:
+        model.set_attribute(21, "Name", "Edited")
+        revision = model.get_revision()
+        with monkeypatch.context() as patch:
+            for name in (result_release, save_release, error_release):
+                track(patch, name)
+            patch.setattr(slopifc._lib, "slopifc_native_edit_save_buffered", save)
+            if phase == "view":
+                patch.setattr(slopifc._lib, "slopifc_native_edit_result_view", fail)
+            elif phase == "copy":
+                patch.setattr(ctypes, "string_at", fail)
+            elif phase == "delivery":
+                patch.setattr(edit, "BufferedSave", fail)
+            # Retain the traceback so receipt finalization cannot mask a leak.
+            with pytest.raises(exception) as caught:
+                model.detect_clashes(cancellation=token)
+            assert type(caught.value) is exception
+            expected = [error_release] if phase.startswith("cancel") else [result_release, save_release]
+            assert sorted(released) == sorted(expected)
+        assert model._gate.leases == 0 and not token._borrows
+        token.release()
+        assert model.detect_clashes()[0].a.name == "Edited"
+        assert model.get_state().dirty
+        saved = model.save_buffered(expected_revision=revision)
+        with saved.receipt:
+            assert saved.content_revision == revision and b"'Edited'" in saved.bytes
+            model.mark_saved(saved)
+        assert not model.release_save(saved) and not model.get_state().dirty
 
 
 def test_pre_cancelled_and_cleanup_after_report_interrupt(monkeypatch):

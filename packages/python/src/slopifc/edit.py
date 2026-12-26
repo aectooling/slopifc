@@ -205,8 +205,8 @@ def _last_error() -> str:
     return raw.decode("utf-8", "replace") if raw else ""
 
 
-def _error(status: int, handle) -> IfcEditError:
-    """Snapshot an owned error handle (releasing it) into a typed exception."""
+def _error(status: int, handle, *, release: bool = True) -> IfcEditError:
+    """Snapshot an error into a typed exception, consuming the handle by default."""
     code = abi.STATUS_NAMES.get(status, f"status_{status}")
     details: dict = {}
     reason = ""
@@ -248,7 +248,8 @@ def _error(status: int, handle) -> IfcEditError:
                         attribute_index=None if row.attribute_index == 2**32 - 1 else int(row.attribute_index)))
                 details["referrers"] = tuple(items)
         finally:
-            _lib.slopifc_native_edit_error_release(handle)
+            if release:
+                _lib.slopifc_native_edit_error_release(handle)
     else:
         reason = _last_error()
     kind = _ERROR_TYPES.get(code, IfcEditError)
@@ -3609,23 +3610,26 @@ class EditableFile(_Builders):
         options = _options(revision)
         options.cancellation = token
         out, save, err = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
-        pointer = self._acquire()
+        # Own the output slots before ctypes can populate them and then raise.
+        receipt = SaveReceipt(save, revision)
         try:
-            status = _lib.slopifc_native_edit_save_buffered(pointer, ctypes.byref(options), ctypes.byref(out),
-                                                            ctypes.byref(save), ctypes.byref(err))
-        finally:
-            self._gate.release()
-        result = _Result(out)
-        try:
-            if status:
-                if save:
-                    _lib.slopifc_native_edit_release_save(save)
-                raise _error(status, err)
-            view = result.view()
-            data = ctypes.string_at(view.bytes.ptr, view.bytes.len) if view.bytes.len else b""
-            return BufferedSave(data, SaveReceipt(save, revision), revision)
-        finally:
-            result.close()
+            with _Result(out) as result:
+                try:
+                    pointer = self._acquire()
+                    try:
+                        status = _lib.slopifc_native_edit_save_buffered(
+                            pointer, ctypes.byref(options), ctypes.byref(out), ctypes.byref(save), ctypes.byref(err))
+                    finally:
+                        self._gate.release()
+                    if status:
+                        raise _error(status, err, release=False)
+                finally:
+                    if err:
+                        _lib.slopifc_native_edit_error_release(err)
+                return BufferedSave(result.data(), receipt, revision)
+        except BaseException:
+            receipt.release()
+            raise
 
     def mark_saved(self, receipt: Union[SaveReceipt, BufferedSave], *, expected_revision=None) -> None:
         """Acknowledge persistence of a delivered buffered or streamed save."""
