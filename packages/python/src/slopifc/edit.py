@@ -278,6 +278,7 @@ _ROW_FEATURE = {
     "helpers": abi.FEATURE_PROPERTY_HELPERS, "references": abi.FEATURE_REFERENCE_QUERIES,
     "named": abi.FEATURE_NAMED_EDITS, "inspection": abi.FEATURE_INSPECTION,
     "delete": abi.FEATURE_GUARDED_DELETE, "safe_delete": abi.FEATURE_SAFE_DELETE,
+    "remove_products": abi.FEATURE_REMOVE_PRODUCTS,
     "commands": abi.FEATURE_STAGED_COMMANDS, "create": abi.FEATURE_CREATE,
     "bootstrap": abi.FEATURE_BOOTSTRAP, "transactions": abi.FEATURE_TRANSACTIONS, "storeys": abi.FEATURE_STOREYS,
     "meshes": abi.FEATURE_TRIANGLE_MESHES, "swept": abi.FEATURE_SWEPT_SOLIDS,
@@ -403,6 +404,15 @@ def _helper_options(keep: _Keep, expected_revision=None, random_bytes=None, *, d
     if dry_run:
         options.flags |= abi.DRY_RUN
     return options
+
+
+def _product_flags(operation, relationships, placement, representation, property_sets,
+                   cascade_dependents, cascade_fillings) -> int:
+    flags = (relationships * 1 | placement * 2 | representation * 4 | property_sets * 8
+             | cascade_dependents * 16 | cascade_fillings * 32)
+    if flags == 0:
+        raise _invalid(f"{operation} needs at least one action")
+    return flags
 
 
 def _random(data) -> bytes:
@@ -3260,13 +3270,30 @@ class EditableFile(_Builders):
                        dry_run: bool = False, expected_revision=None) -> MutationResult:
         """M2-C ``removeProduct`` with its cascade options; ``dry_run`` publishes nothing."""
         _require("safe_delete")
-        flags = (relationships * 1 | placement * 2 | representation * 4 | property_sets * 8
-                 | cascade_dependents * 16 | cascade_fillings * 32)
-        if flags == 0:
-            raise _invalid("remove_product needs at least one action")
+        flags = _product_flags("remove_product", relationships, placement, representation, property_sets,
+                               cascade_dependents, cascade_fillings)
         keep = _Keep(self)
         options = _helper_options(keep, expected_revision, dry_run=dry_run)
         with self._call("slopifc_native_edit_remove_product", keep.id(product), flags, ctypes.byref(options)) as result:
+            return _mutation(result, helper=True)
+
+    def remove_products(self, products, *, relationships: bool = True, placement: bool = True,
+                        representation: bool = True, property_sets: bool = True,
+                        cascade_dependents: bool = True, cascade_fillings: bool = False,
+                        dry_run: bool = False, expected_revision=None) -> MutationResult:
+        """Remove distinct products together in one undo step.
+
+        Pass a nonempty iterable of product IDs or entities from this file.
+        Uses the same cascade options as ``remove_product``. A dry run reports
+        removed and updated IDs without changing the file or history.
+        """
+        _require("remove_products")
+        flags = _product_flags("remove_products", relationships, placement, representation, property_sets,
+                               cascade_dependents, cascade_fillings)
+        keep = _Keep(self)
+        ids, count = keep.ids(products)
+        options = _helper_options(keep, expected_revision, dry_run=dry_run)
+        with self._call("slopifc_native_edit_remove_products", ids, count, flags, ctypes.byref(options)) as result:
             return _mutation(result, helper=True)
 
     def drop_property_set(self, property_set, scope: str = "products", owners=(), *, random_bytes=None,
