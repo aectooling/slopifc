@@ -48,6 +48,7 @@ __all__ = [
     "TypedValue",
     "BinaryValue",
     "Geometry",
+    "BodyTable",
     "GeometryOptions",
     "GeometryBatchOptions",
     "GeometryIterator",
@@ -1188,7 +1189,7 @@ def version() -> str:
     return ctypes.cast(raw, _c_charptr).value.decode("utf-8") if raw else ""
 
 
-from .geometry import CurveQuality, Geometry, GeometryOptions, GeometryError, Mesh, ProductCounts
+from .geometry import BodyTable, CurveQuality, Geometry, GeometryOptions, GeometryError, Mesh, ProductCounts
 from .geometry_batches import GeometryBatchOptions, GeometryIterator
 from .edit_values import DERIVED, Enumeration, Logical, Real32, Ref
 from .edit import (

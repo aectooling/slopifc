@@ -67,6 +67,69 @@ pub const RenderDescriptor = extern struct {
 pub const implementation = prepared.Implementation(Span, RenderDescriptor);
 pub const Result = implementation.Result;
 
+fn values(comptime T: type, span: Span, expected: ?usize) ![]const T {
+    if (expected) |n| if (span.len != n) return error.InvalidGeometry;
+    if (span.len == 0) return &.{};
+    const ptr = span.ptr orelse return error.InvalidGeometry;
+    if (@intFromPtr(ptr) % @alignOf(T) != 0 or span.len > std.math.maxInt(usize) / @sizeOf(T)) return error.InvalidGeometry;
+    return @as([*]const T, @ptrCast(@alignCast(ptr)))[0..@intCast(span.len)];
+}
+
+/// Measure existing render buffers without retaining the file, re-running
+/// tessellation, or requiring a live native handle for copied snapshots.
+pub fn bodies(allocator: std.mem.Allocator, d: *const RenderDescriptor, closed: []u8, area: []f64, volume: []f64) !void {
+    const metrics = @import("geom/body_metrics.zig");
+    const stride: usize = d.vertex_stride;
+    const n: usize = d.instance_count;
+    const count: usize = d.geometry_count;
+    if (d.abi_version != 2 or d.descriptor_size != @sizeOf(RenderDescriptor) or d.reserved0 != 0 or
+        (stride != 3 and stride != 6) or closed.len != n or area.len != n or volume.len != n) return error.InvalidGeometry;
+    const vertex_chunks = try values(Span, d.vertex_chunks, null);
+    const index_chunks = try values(Span, d.index_chunks, null);
+    const vc = try values(u32, d.geometry_vertex_chunk_indices, count);
+    const ic = try values(u32, d.geometry_index_chunk_indices, count);
+    const vo = try values(u32, d.geometry_vertex_offsets, count);
+    const io = try values(u32, d.geometry_index_offsets, count);
+    const vn = try values(u32, d.geometry_vertex_counts, count);
+    const num_indices = try values(u32, d.geometry_index_counts, count);
+    const geometry = try values(u32, d.instance_geometry_indices, n);
+    const matrices = try values(f32, d.instance_matrices, n * 16);
+
+    // Group by geometry even when instance rows are interleaved. Write to
+    // original row numbers and release each mesh's scratch before the next.
+    const none = std.math.maxInt(u32);
+    const first = try allocator.alloc(u32, count);
+    defer allocator.free(first);
+    @memset(first, none);
+    const next = try allocator.alloc(u32, n);
+    defer allocator.free(next);
+    for (geometry, 0..) |g, i| {
+        if (g >= count) return error.InvalidGeometry;
+        next[i] = first[g];
+        first[g] = @intCast(i);
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    for (first, 0..) |head, g| {
+        if (head == none) continue;
+        if (vc[g] >= vertex_chunks.len or ic[g] >= index_chunks.len) return error.InvalidGeometry;
+        const vertices = try values(f32, vertex_chunks[vc[g]], null);
+        const indices = try values(u32, index_chunks[ic[g]], null);
+        const v_end = (@as(usize, vo[g]) + vn[g]) * stride;
+        const i_end = @as(usize, io[g]) + num_indices[g];
+        if (v_end > vertices.len or i_end > indices.len) return error.InvalidGeometry;
+        _ = arena.reset(.retain_capacity);
+        var shape = try metrics.measure(arena.allocator(), vertices[vo[g] * stride .. v_end], stride, vo[g], indices[io[g]..i_end]);
+        var row: usize = head;
+        while (row != none) : (row = next[row]) {
+            const result = try shape.placed(arena.allocator(), matrices[16 * row ..][0..16]);
+            closed[row] = @intFromBool(result.closed);
+            area[row] = result.area;
+            volume[row] = result.volume;
+        }
+    }
+}
+
 const EntityLookup = struct {
     file: *IfcFile,
     schema: Schema,
