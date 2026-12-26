@@ -39,6 +39,10 @@ def pane(brep, lift, start=0, tied=False, moved=False):
         c, s = 0.5, np.sqrt(3.) / 2.
         rotation = np.array(((c, s*s, s*c), (0., c, -s), (-s, s*c, c*c)))
         points = [tuple(map(float, p)) for p in np.array(points) @ rotation.T + (100., 200., 300.)]
+    return pane_from_points(brep, points, start)
+
+
+def pane_from_points(brep, points, start=0):
     top = (5, 6, 7, 8)
     faces = [(4, 3, 2, 1), top[start:] + top[:start],
              (1, 2, 6, 5), (2, 3, 7, 6), (3, 4, 8, 7), (4, 1, 5, 8)]
@@ -123,6 +127,103 @@ def test_tie_survives_roundoff_in_translated_coordinates(brep):
         mesh = model.prepare_geometry().instance_mesh(0)
     local = mesh.vertices - mesh.vertices[0]
     assert np.linalg.det(local[mesh.triangles]).sum() / 6 == pytest.approx(0.036, abs=2e-5)
+
+
+@pytest.mark.parametrize("brep", [False, True])
+def test_rotated_saddle_with_rounded_minimum_x(brep):
+    # A 50 mm saddle. The first two x coordinates round to the same value
+    # on the translated cap only. Keep the source independent of BLAS.
+    points = [
+        (0.04972451580988469, 0., 0.005241424183609592),
+        (0.0497245158098847, -1.4230249470757705, -0.4717281765248632),
+        (0.24862257904942345, -0.9486832980505137, -1.8816712819158432),
+        (0.14917354742965408, 0.4743416490252569, -1.4151845295745895),
+        (0.0656363608690478, 0., 0.006918679922364662),
+        (0.0656363608690478, -1.4230249470757705, -0.4700509207861081),
+        (0.2645344241085866, -0.9486832980505137, -1.8799940261770882),
+        (0.16508539248881718, 0.4743416490252569, -1.4135072738358345),
+    ]
+    for start in range(4):
+        with slopifc.open_bytes(document(pane_from_points(brep, points, start))) as model:
+            for options in (GeometryOptions(), GeometryOptions(diagnostics="best_effort", diagnostic_capacity=9)):
+                g = model.prepare_geometry(options)
+                mesh = g.instance_mesh(0)
+                v = mesh.vertices.astype(float)
+                assert np.linalg.det((v - v[0])[mesh.triangles]).sum() / 6 == pytest.approx(0.036, abs=1e-7)
+                assert g.bodies().closed.tolist() == [True]
+                # Intersect the vertex sets of the two triangles on each cap.
+                ids = np.linalg.norm(np.asarray(points)[:, None] - v, axis=2).argmin(axis=1)
+                centres = []
+                for cap in (ids[:4], ids[4:]):
+                    a, b = [set(t) for t in mesh.triangles if set(t) <= set(cap)]
+                    assert len(a & b) == 2
+                    centres.append(v[list(a & b)].mean(axis=0))
+                np.testing.assert_allclose(centres[1] - centres[0], np.subtract(points[4], points[0]), atol=1e-7)
+
+
+@pytest.mark.parametrize("brep", [False, True])
+@pytest.mark.parametrize("lift", [0.00001, 0.000010001])
+def test_translated_precision_boundary(brep, lift):
+    points = [(x, y, round(z + (lift if x and y else 0), 9))
+              for z in (100., 100.016) for x, y in ((0., 0.), (1.5, 0.), (1.5, 1.5), (0., 1.5))]
+    with slopifc.open_bytes(document(pane_from_points(brep, points))) as model:
+        g = model.prepare_geometry(GeometryOptions(diagnostics="best_effort", diagnostic_capacity=9))
+        strict = GeometryOptions(diagnostics="strict", diagnostic_capacity=9)
+        if lift == 1e-5:
+            assert g.report["records"] == []
+            assert len(model.prepare_geometry(strict).instances) == 1
+        else:
+            record, = g.report["records"]
+            assert record["detail"] == "non_planar_face"
+            assert record["max_deviation_metres"] == pytest.approx(lift, abs=1e-13)
+            with pytest.raises(slopifc.GeometryError) as exc:
+                model.prepare_geometry(strict)
+            assert exc.value.report["records"] == [record]
+
+
+def test_rounding_allowance_is_local_to_each_face():
+    # The distant face is exactly at precision, but rounds slightly above
+    # the nearby face. Only the latter establishes a real excess.
+    body = """#10=IFCCARTESIANPOINTLIST3D(((0.,0.,100.),(1.,0.,100.),(1.,1.,100.00001),(0.,1.,100.),
+        (0.,0.,0.),(1.,0.,0.),(1.,1.,0.000010000000002),(0.,1.,0.)));
+    #20=IFCINDEXEDPOLYGONALFACE((1,2,3,4));
+    #21=IFCINDEXEDPOLYGONALFACE((5,6,7,8));
+    #40=IFCPOLYGONALFACESET(#10,.F.,(#20,#21),$);"""
+    with slopifc.open_bytes(document(body)) as model:
+        g = model.prepare_geometry(GeometryOptions(diagnostics="best_effort", diagnostic_capacity=1))
+    record, = g.report["records"]
+    assert record["detail"] == "non_planar_face"
+    assert record["max_deviation_metres"] == pytest.approx(100.00001 - 100., abs=1e-18)
+
+
+@pytest.mark.parametrize("brep", [False, True])
+@pytest.mark.parametrize("lift", [0., 0.001])
+def test_reversed_opening_does_not_supply_host_deviation(brep, lift):
+    # The cutter has inward-facing polygons and a larger (10 mm) warp.
+    body = pane(brep, lift) + """
+    #61=IFCCARTESIANPOINTLIST3D(((0.5,0.5,-1.),(1.,0.5,-1.),(1.,1.,-0.99),(0.5,1.,-1.),
+                                (0.5,0.5,2.),(1.,0.5,2.),(1.,1.,2.01),(0.5,1.,2.)));
+    #62=IFCINDEXEDPOLYGONALFACE((1,2,3,4));
+    #63=IFCINDEXEDPOLYGONALFACE((8,7,6,5));
+    #64=IFCINDEXEDPOLYGONALFACE((5,6,2,1));
+    #65=IFCINDEXEDPOLYGONALFACE((6,7,3,2));
+    #66=IFCINDEXEDPOLYGONALFACE((7,8,4,3));
+    #67=IFCINDEXEDPOLYGONALFACE((8,5,1,4));
+    #60=IFCPOLYGONALFACESET(#61,.T.,(#62,#63,#64,#65,#66,#67),$);
+    #80=IFCSHAPEREPRESENTATION(#8,'Body','Tessellation',(#60));
+    #81=IFCPRODUCTDEFINITIONSHAPE($,$,(#80));
+    #82=IFCOPENINGELEMENT('cut',$,$,$,$,#4,#81,$,.OPENING.);
+    #83=IFCRELVOIDSELEMENT('rel',$,$,$,#10000,#82);"""
+    with slopifc.open_bytes(document(body)) as model:
+        for subtract in (False, True):
+            g = model.prepare_geometry(GeometryOptions(
+                diagnostics="best_effort", diagnostic_capacity=8, subtract_openings=subtract))
+            assert len(g.instances) == 1
+            records = g.report["records"]
+            assert [(r["sub_id"], r.get("max_deviation_metres")) for r in records
+                    if r["detail"] == "invalid_direction"] == ([("60", None)] if subtract else [])
+            assert [(r["sub_id"], r["max_deviation_metres"]) for r in records
+                    if r["detail"] == "non_planar_face"] == ([("40", pytest.approx(lift))] if lift else [])
 
 
 def test_indexed_colours_follow_the_two_cap_triangles():

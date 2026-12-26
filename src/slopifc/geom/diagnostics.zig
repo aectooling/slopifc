@@ -214,11 +214,8 @@ pub const Issues = struct {
     /// metres (0 when no adaptive coarsening occurred). Fits in existing padding.
     coarsened_chord_error_metres: f32 = 0,
     /// Source units. A shared mesh can be used at different precisions.
-    face_deviation: f64 = 0,
+    face_deviation: @import("face_planarity.zig").Deviation = .{},
 
-    pub fn measureFace(self: *Issues, deviation: f64) void {
-        if (std.math.isFinite(deviation)) self.face_deviation = @max(self.face_deviation, deviation);
-    }
     pub fn add(self: *Issues, reason: Reason) void {
         self.addDetail(reason, defaultDetail(reason), 0);
     }
@@ -286,7 +283,12 @@ pub const Issues = struct {
         return mask;
     }
     pub fn merge(self: *Issues, other: Issues) void {
-        self.measureFace(other.face_deviation);
+        self.face_deviation.merge(other.face_deviation);
+        self.mergeCauses(other);
+    }
+    /// Opening defects and curve coarsening affect the host, but the
+    /// cutter's face measurements belong exclusively to its own solid.
+    pub fn mergeCauses(self: *Issues, other: Issues) void {
         for (other.cause_reasons[0..other.cause_count], other.cause_details[0..other.cause_count], other.cause_ids[0..other.cause_count]) |r, d, id| self.addDetail(r, d, id);
         self.bits |= other.bits;
         self.overflow_bits |= other.overflow_bits;
@@ -905,7 +907,7 @@ pub const Product = struct {
                         .occurrences = 0,
                     };
                     slot.value_ptr.occurrences += 1;
-                    const metres = issues.face_deviation * (self.unit_scale orelse 0);
+                    const metres = issues.face_deviation.maximum * (self.unit_scale orelse 0);
                     if (std.math.isFinite(metres)) slot.value_ptr.max_deviation_metres = @max(slot.value_ptr.max_deviation_metres, metres);
                     self.summary.add(reason, detail);
                 } else if (self.summary.contains(reason, detail)) {

@@ -15,10 +15,29 @@ fn magnitude(p: V) f64 {
     return @max(@abs(p[0]), @abs(p[1]), @abs(p[2]));
 }
 
+/// Keep both maxima through mesh caching. A less precise face can have
+/// the largest measured lift while another proves the precision was exceeded.
+pub const Deviation = struct {
+    maximum: f64 = 0,
+    lower_bound: f64 = 0,
+
+    pub fn merge(self: *Deviation, other: Deviation) void {
+        self.maximum = @max(self.maximum, other.maximum);
+        self.lower_bound = @max(self.lower_bound, other.lower_bound);
+    }
+};
+
 const Plane = struct {
     anchor: V,
     normal: V,
     noise: f64,
+    roundoff: f64,
+
+    // Only coordinate errors along the normal affect the lift to first
+    // order. A distant X origin alone must not relax a Z height check.
+    fn projectedScale(n: V, p: V) f64 {
+        return @abs(n[0] * p[0]) + @abs(n[1] * p[1]) + @abs(n[2] * p[2]);
+    }
 
     fn init(a: V, b: V, c: V) ?Plane {
         const u = vec.sub(b, a);
@@ -28,37 +47,47 @@ const Plane = struct {
         const size = @max(magnitude(a), magnitude(b), magnitude(c), magnitude(u), magnitude(v));
         const extent = @max(vec.dot(u, u), vec.dot(v, v));
         if (!std.math.isFinite(area) or area <= eps * extent) return null;
-        return .{ .anchor = a, .normal = vec.scale(cross, 1 / area), .noise = eps * size * @max(1, extent / area) };
+        const normal = vec.scale(cross, 1 / area);
+        const condition = @max(1, extent / area);
+        const projected = @max(projectedScale(normal, a), projectedScale(normal, b), projectedScale(normal, c));
+        return .{
+            .anchor = a,
+            .normal = normal,
+            .noise = eps * size * condition,
+            .roundoff = 4 * std.math.floatEps(f64) * projected * condition,
+        };
     }
 
-    fn distance(self: Plane, p: V) f64 {
+    fn measure(self: Plane, p: V, result: *Deviation) void {
         const d = @abs(vec.dot(vec.sub(p, self.anchor), self.normal));
-        return if (std.math.isFinite(d) and d > @max(self.noise, eps * magnitude(p))) d else 0;
+        if (!std.math.isFinite(d) or d <= @max(self.noise, eps * magnitude(p))) return;
+        const rounding = @max(self.roundoff, 4 * std.math.floatEps(f64) * projectedScale(self.normal, p));
+        result.merge(.{ .maximum = d, .lower_bound = d - rounding });
     }
 };
 
 /// The largest lift of one corner off the triangle of the other three. Sort
 /// the four points so reversing the ring cannot change rounding at a threshold.
-pub fn quad(points: *const [4]V) f64 {
+pub fn quad(points: *const [4]V) Deviation {
     // Common axis-aligned walls and slabs need no plane construction.
-    for (0..3) |k| if (points[0][k] == points[1][k] and points[0][k] == points[2][k] and points[0][k] == points[3][k]) return 0;
+    for (0..3) |k| if (points[0][k] == points[1][k] and points[0][k] == points[2][k] and points[0][k] == points[3][k]) return .{};
     var p = points.*;
     for (1..4) |i| {
         var j = i;
         while (j > 0 and before(p[j], p[j - 1])) : (j -= 1) std.mem.swap(V, &p[j], &p[j - 1]);
     }
-    var max: f64 = 0;
+    var result: Deviation = .{};
     for (0..4) |i| {
         const plane = Plane.init(p[(i + 1) % 4], p[(i + 2) % 4], p[(i + 3) % 4]) orelse continue;
-        max = @max(max, plane.distance(p[i]));
+        plane.measure(p[i], &result);
     }
-    return max;
+    return result;
 }
 
 /// Choose three well-separated outer corners in linear time. The holes must
 /// lie on the same plane, even if each hole is itself perfectly flat.
-pub fn deviation(outer: []const V, holes: []const []const V) f64 {
-    if (outer.len < 3 or (outer.len == 3 and holes.len == 0)) return 0;
+pub fn deviation(outer: []const V, holes: []const []const V) Deviation {
+    if (outer.len < 3 or (outer.len == 3 and holes.len == 0)) return .{};
     if (outer.len == 4 and holes.len == 0) return quad(outer[0..4]);
     var a = outer[0];
     for (outer[1..]) |p| if (before(p, a)) {
@@ -84,13 +113,11 @@ pub fn deviation(outer: []const V, holes: []const []const V) f64 {
             largest = area;
         }
     }
-    const plane = Plane.init(a, b, c) orelse return 0;
-    var max: f64 = 0;
-    for (outer) |p| max = @max(max, plane.distance(p));
-    for (holes) |hole| for (hole) |p| {
-        max = @max(max, plane.distance(p));
-    };
-    return max;
+    const plane = Plane.init(a, b, c) orelse return .{};
+    var result: Deviation = .{};
+    for (outer) |p| plane.measure(p, &result);
+    for (holes) |hole| for (hole) |p| plane.measure(p, &result);
+    return result;
 }
 
 /// In a numerical tie use the diagonal containing the lexicographically first
@@ -104,7 +131,25 @@ pub fn prefer02(p: *const [4]V) bool {
     const length = @sqrt(@max(x, y));
     const scale = @max(length, magnitude(p[0]), magnitude(p[1]), magnitude(p[2]), magnitude(p[3]));
     if (@abs(x - y) > eps * scale * length) return x < y;
-    return before(if (before(p[0], p[2])) p[0] else p[2], if (before(p[1], p[3])) p[1] else p[3]);
+    // Compare all remaining corners with one minimum per axis. Pairwise
+    // approximate equality isn't transitive and would depend on ring order.
+    var candidates: [4]bool = @splat(true);
+    for (0..3) |axis| {
+        var minimum = std.math.inf(f64);
+        var axis_scale = length;
+        for (p, candidates) |point, keep| {
+            if (keep) minimum = @min(minimum, point[axis]);
+            axis_scale = @max(axis_scale, @abs(point[axis]));
+        }
+        for (p, &candidates) |point, *keep| {
+            if (point[axis] - minimum > eps * axis_scale) keep.* = false;
+        }
+    }
+    var first: ?usize = null;
+    for (candidates, 0..) |keep, i| {
+        if (keep and (first == null or before(p[i], p[first.?]))) first = i;
+    }
+    return first.? % 2 == 0;
 }
 
 test "translated quad chooses the shorter diagonal just outside the tie tolerance (#278)" {
@@ -115,7 +160,7 @@ test "translated quad chooses the shorter diagonal just outside the tie toleranc
             .{ 100, 200, 300.01 },             .{ 101.5, 200, 300 },
             .{ 101.5 + shift, 201.5, 300.01 }, .{ 100, 201.5, 300 },
         };
-        try std.testing.expect(quad(&points) > 0);
+        try std.testing.expect(quad(&points).maximum > 0);
         for (0..4) |start| for ([_]usize{ 1, 3 }) |step| {
             var ring: [4]V = undefined;
             for (&ring, 0..) |*p, i| p.* = points[(start + i * step) % 4];

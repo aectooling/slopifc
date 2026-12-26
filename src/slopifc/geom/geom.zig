@@ -854,7 +854,7 @@ fn tessellateCompatibleHostVoidsMeasured(
         break :fallback null;
     }) orelse return null;
     // Only the route that succeeds reports what it saw of the openings.
-    if (issues) |seen| seen.merge(observed);
+    if (issues) |seen| seen.mergeCauses(observed);
     if (progress) |p| {
         p.cut = true;
         for (p.met, missed[0..direct_count]) |*met, miss| met.* = met.* or !miss;
@@ -5926,9 +5926,9 @@ fn walkElementGroupedCore(
                 // Compare after cache lookup and any local rebasing retry. The
                 // precision belongs to the item's representation paths, while
                 // the measurement belongs to its untransformed source.
-                // Allow for cancellation at the inclusive boundary (e.g.
-                // 1.00001 - 1 is just above 1e-5 in binary64).
-                if (item_issues.face_deviation > (ordinary_precision orelse 1e-5) * (1 + 1e-10) and
+                // Each lift accounts for its own coordinate rounding before
+                // aggregation. The report still gives the unadjusted maximum.
+                if (item_issues.face_deviation.lower_bound > (ordinary_precision orelse 1e-5) * (1 + 1e-10) and
                     (bi.item.isType("IFCPOLYGONALFACESET") or mapping_mod.isFacetedBrep(bi.item)))
                     item_issues.addDetail(.invalid_geometry, .non_planar_face, bi.item.id);
                 const outcome: diagnostics.Outcome = if (mesh.nt == 0 or mesh.nv == 0) .empty else if (item_issues.incomplete()) .partial else .complete;

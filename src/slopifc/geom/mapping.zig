@@ -4870,15 +4870,15 @@ fn appendPolygonalIndexedRing(
     try outer_points.resize(out_alloc, outer_indices.len);
     for (outer_indices, outer_points.items) |vi, *pt| pt.* = verts[vi];
     const points = outer_points.items;
-    const deviation = if (issues != null or points.len == 4) planarity.deviation(points, &.{}) else 0;
-    const fold = points.len == 4 and deviation > 0;
+    const deviation: planarity.Deviation = if (issues != null or points.len == 4) planarity.deviation(points, &.{}) else .{};
+    const fold = points.len == 4 and deviation.maximum > 0;
     const prefer_02 = fold and planarity.prefer02(points[0..4]);
     if (source) |src| if (src.transform) |matrix| if (!matrix.isIdentity()) {
         for (points) |*p| p.* = matrix.transformPoint(p.*);
     };
     const start = tris.items.len;
     defer if (tris.items.len > start) {
-        if (issues) |observed| observed.measureFace(deviation);
+        if (issues) |observed| observed.face_deviation.merge(deviation);
     };
     if (points.len <= 32) {
         var pts2_buf: [32]V2 = undefined;
@@ -5531,9 +5531,9 @@ fn collectPolyLoopRefs(
         }
     }
     const start = tris.items.len;
-    const deviation = if (issues != null or points.items.len == 4) planarity.deviation(points.items, &.{}) else 0;
+    const deviation: planarity.Deviation = if (issues != null or points.items.len == 4) planarity.deviation(points.items, &.{}) else .{};
     defer if (tris.items.len > start) {
-        if (issues) |observed| observed.measureFace(deviation);
+        if (issues) |observed| observed.face_deviation.merge(deviation);
     };
     if (maps.replay) |replay| {
         if (replay.previous) |previous| {
@@ -5547,7 +5547,7 @@ fn collectPolyLoopRefs(
         }
     }
 
-    const fold = if (points.items.len == 4 and deviation > 0) planarity.prefer02(points.items[0..4]) else null;
+    const fold = if (points.items.len == 4 and deviation.maximum > 0) planarity.prefer02(points.items[0..4]) else null;
     for (indices.items, points.items) |index, *point| point.* = verts.items[index];
     const failure = try appendIndexedPolygon(alloc, points.items, indices.items, tris, forward, issues != null, &.{ .file = file, .transform = &accum }, loop_id, fold);
     if (failure) |detail| diagnostics.noteDetail(issues, .dropped_topology, detail, loop_id);
@@ -5946,13 +5946,13 @@ fn collectFaceRings(file: *const IfcFile, alloc: std.mem.Allocator, ids: []const
         return;
     }
     if (scratch.rings.items.len == 0) return;
-    const deviation = if (issues != null) measured: {
+    const deviation: planarity.Deviation = if (issues != null) measured: {
         const raw = maps.polygon_points.items;
         for (scratch.rings.items) |ring| try scratch.slices.append(alloc, raw[ring.start..ring.end]);
         std.mem.swap([]const V3, &scratch.slices.items[0], &scratch.slices.items[outer_index]);
         defer scratch.slices.clearRetainingCapacity();
         break :measured planarity.deviation(scratch.slices.items[0], scratch.slices.items[1..]);
-    } else 0;
+    } else .{};
     for (scratch.rings.items) |ring| try scratch.slices.append(alloc, scratch.points.items[ring.start..ring.end]);
     std.mem.swap([]const V3, &scratch.slices.items[0], &scratch.slices.items[outer_index]);
     // A discarded degenerate hole does not constitute a failed hole cut.
@@ -5974,7 +5974,7 @@ fn collectFaceRings(file: *const IfcFile, alloc: std.mem.Allocator, ids: []const
         if (cut.welded_collapse) diagnostics.noteDetail(issues, .dropped_topology, .welded_collapse, outer_loop);
         if (cut.start != cut.end or cut.welded_collapse) {
             try tris.appendSlice(alloc, triangles[cut.start..cut.end]);
-            if (cut.end > cut.start) if (issues) |observed| observed.measureFace(deviation);
+            if (cut.end > cut.start) if (issues) |observed| observed.face_deviation.merge(deviation);
             return;
         }
     } else {
@@ -5998,7 +5998,7 @@ fn collectFaceRings(file: *const IfcFile, alloc: std.mem.Allocator, ids: []const
                 try tris.append(alloc, welded);
             }
             cut.end = tris.items.len;
-            if (cut.end > cut.start) if (issues) |observed| observed.measureFace(deviation);
+            if (cut.end > cut.start) if (issues) |observed| observed.face_deviation.merge(deviation);
         }
         if (maps.replay) |replay| try replay.hole_cuts.append(alloc, cut);
         if (scratch.cut_tris.items.len != 0) return;
@@ -6645,7 +6645,7 @@ fn collectPolygonalFaceSet(
                             try hole_point_slices.append(alloc, hole_points_flat.items[r[0]..r[1]]);
                             try hole_index_slices.append(alloc, hole_indices_flat.items[r[0]..r[1]]);
                         }
-                        const deviation = if (issues != null) planarity.deviation(outer_points.items, hole_point_slices.items) else 0;
+                        const deviation: planarity.Deviation = if (issues != null) planarity.deviation(outer_points.items, hole_point_slices.items) else .{};
                         if (transform) |matrix| {
                             for (outer_points.items) |*p| p.* = matrix.transformPoint(p.*);
                             for (hole_points_flat.items) |*p| p.* = matrix.transformPoint(p.*);
@@ -6661,7 +6661,7 @@ fn collectPolygonalFaceSet(
                             issues,
                             &failure_source,
                         );
-                        if (tris.items.len > tri_start) if (issues) |observed| observed.measureFace(deviation);
+                        if (tris.items.len > tri_start) if (issues) |observed| observed.face_deviation.merge(deviation);
                         break :face_body;
                     }
                 }

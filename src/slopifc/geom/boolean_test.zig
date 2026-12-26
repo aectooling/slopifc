@@ -2577,9 +2577,10 @@ test "adaptive coarsening records chord_error_metres in diagnostics and JSON (#3
     const poly = @import("poly_csg.zig");
     const reports = @import("../geometry_report.zig");
     const full = @import("geom.zig");
-    // Chord error fits in padding. #278 adds one independent f64 for planarity.
+    // Chord error fits in padding. #278 caches the raw and guarded maxima
+    // for planarity and reports only the raw one.
     try testing.expectEqual(@as(usize, 56), @sizeOf(geom.diagnostic.Record));
-    try testing.expectEqual(@as(usize, 72), @sizeOf(geom.diagnostic.Issues));
+    try testing.expectEqual(@as(usize, 80), @sizeOf(geom.diagnostic.Issues));
 
     const quality: @import("curve_quality.zig").Options = .{
         .chord_error_metres = 0.0005,

@@ -410,7 +410,10 @@ Best effort keeps the mesh and counts the item and product as partial. Strict
 preparation rejects it. The record's `sub_id` is the source solid ID. Distinct
 solids on the same product get separate records in first-use order. Reusing
 one solid through several maps increments its `occurrences`. Several warped
-faces on that solid contribute a single maximum per occurrence.
+faces on that solid contribute a single maximum per occurrence. A host
+retains opening defects such as `invalid_direction` with the cutter's ID.
+Only the host's own faces contribute to its deviation, whether or not
+openings are subtracted.
 
 The measurement uses the original binary64 coordinates before welding, product
 placement or mapping, so scaling an instance does not change the reported
@@ -424,7 +427,7 @@ lexicographic order. Measure every outer and inner vertex against that plane.
 This takes linear work in the number of corners. It estimates the departure
 from an authored plane, not the minimum thickness of a slab enclosing the points.
 
-Compare the maximum to the finest declared precision on the product's paths
+Compare each lift to the finest declared precision on the product's paths
 to the item, including parent contexts. The fallback is `1e-5` project units.
 The diagnostic requires a strict excess, allowing `1e-10` relative rounding
 at equality. For a reference triangle with edge vectors `u,v`, let `A` be
@@ -432,15 +435,30 @@ the length of their cross product, `L²` their larger squared length and
 `e` 32 times binary64 machine epsilon. Skip a plane if `A ≤ e L²`.
 Ignore distances up to `e` times the larger of the tested point's maximum
 absolute coordinate and the largest absolute component of the reference
-points and edges multiplied by `max(1, L²/A)`. Convert the reported maximum
-with the project length unit. Absent units mean metres.
+points and edges multiplied by `max(1, L²/A)`.
+
+Subtracting rounded coordinates can put an exact lift at file precision just
+over the threshold, for example `100.00001 − 100`. For the comparison only,
+allow for this rounding along the plane's unit normal `n`. Define `S(p)`
+as the sum of `|nᵢ pᵢ|` over the three coordinates of point `p`. The allowance
+is four times binary64 machine epsilon times the larger of the tested
+point's `S` and the largest reference vertex `S` multiplied by `max(1, L²/A)`.
+Cache the greatest adjusted lift separately so a distant face cannot hide a
+smaller, better resolved excess on another face. Report the **unadjusted**
+maximum converted with the project length unit. Absent units mean metres.
 
 With diagnostics on or off, a measurably warped quad with two safe interior
 diagonals uses the shorter source-space diagonal, even below file precision.
 For the longer length `D`, squared lengths within `e × D × max(D,M)` are
-tied, where `M` is the largest absolute corner coordinate. The diagonal through
-the lexicographically first corner wins. A concave or nearly degenerate
-projection keeps the existing ear and sliver checks. Planar faces, hole
+tied, where `M` is the largest absolute corner coordinate. Choose a corner
+in X, Y, Z order. On each axis keep all remaining corners within
+`e × max(D, M_axis)` of their minimum, where `M_axis` is the largest absolute
+coordinate on that axis across the quad. Break any remaining tie by exact
+lexicographic order. Use the diagonal through that corner. This keeps a
+rounded coordinate tie independent of ring start and winding.
+
+A concave or nearly degenerate projection keeps the existing ear and
+sliver checks. Planar faces, hole
 bridging and larger polygons keep their triangulation. This rule does not
 pair faces or guarantee thickness for unrelated polygons. Failed cuts keep
 their existing diagnostics. The check applies to these representation items,
