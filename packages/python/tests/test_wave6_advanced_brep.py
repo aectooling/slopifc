@@ -1,8 +1,10 @@
-"""Regression tests for Wave 6 Advanced B-rep fixes (#337, #338)."""
+"""Regression tests for curved advanced B-reps (#337, #338, #363)."""
 
 from __future__ import annotations
 
 import math
+import re
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -31,6 +33,78 @@ def _assert_watertight_manifold(mesh) -> None:
             directed.add((u, v))
     for u, v in directed:
         assert (v, u) in directed, f"unpaired boundary edge ({u}, {v})"
+
+
+def _flight_with_one_crossed_step(source: str) -> str:
+    # The issue supplies one item. Give 31 neighbours a positive 10 mm
+    # end thickness, reversing the end lines and plane sense accordingly.
+    first, last = source.index("#8="), source.index("#174=")
+    neighbour = (
+        source[first:last]
+        .replace("2.870268677", "2.85875")
+        .replace("(0.,0.,-1.)", "(0.,0.,1.)")
+        .replace("((#161),#85,.T.)", "((#161),#85,.F.)")
+    )
+    items = []
+    refs = []
+    for i in range(1, 32):
+        item = re.sub(r"#(\d+)", lambda m: f"#{int(m[1]) + 1000 * i}", neighbour)
+        # Distinct elevations let us verify each item independently.
+        items.append(re.sub(
+            r"IFCCARTESIANPOINT\(\(([^,]+),([^,]+),([^)]+)\)\)",
+            lambda m: f"IFCCARTESIANPOINT(({m[1]},{m[2]},{float(m[3]) + 0.4 * i:.9f}))",
+            item,
+        ))
+        refs.append(f"#{173 + 1000 * i}")
+    refs.insert(15, "#173")
+    return source[:last] + "".join(items) + source[last:].replace("(#173)", f"({','.join(refs)})")
+
+
+@pytest.mark.parametrize("count", [1, 32])
+def test_crossed_cubic_step_keeps_whole_flight_363(tmp_path, count):
+    source = (Path(__file__).resolve().parents[3] / "src/slopifc/testing/advanced_step.ifc.txt").read_text()
+    path = tmp_path / "step.ifc"
+    path.write_text(source if count == 1 else _flight_with_one_crossed_step(source))
+    with slopifc.open(path) as model:
+        geometry = model.prepare_geometry(GeometryOptions(
+            diagnostics="best_effort", diagnostic_capacity=10, coordinate_to_origin=False,
+        ))
+        assert len(geometry.instances) == count
+        assert geometry.products.emitted == 1
+        assert [(r["item_id"], r["sub_id"], r["reason"], r["detail"]) for r in geometry.report["records"]] == [
+            ("173", "84", "resource_limit", "resource_limit")
+        ]
+        steps = set()
+        for row in range(count):
+            mesh = geometry.instance_mesh(row, world_coordinates=True)
+            _assert_watertight_manifold(mesh)
+            verts = mesh.vertices.astype(float)
+            assert np.isfinite(verts).all()
+            a, b, c = verts[mesh.triangles].transpose(1, 0, 2)
+            assert np.all(np.linalg.norm(np.cross(b - a, c - a), axis=1) > 0)
+            i = round((verts[:, 2].min() - 2.618481323) / 0.4)
+            steps.add(i)
+            assert verts[:, 2].min() == pytest.approx(2.618481323 + 0.4 * i, abs=2e-6)
+            assert verts[:, 2].max() == pytest.approx(2.86875 + 0.4 * i, abs=2e-6)
+            # Integrated thickness over each curved footprint, in cubic metres.
+            assert _mesh_volume(mesh) == pytest.approx(0.34931853 if i == 0 else 0.35631163, rel=1e-3)
+        assert steps == set(range(count))
+        if count == 1:
+            with pytest.raises(slopifc.GeometryError) as failed:
+                model.prepare_geometry(GeometryOptions(diagnostics="strict", diagnostic_capacity=10))
+            assert failed.value.report["records"][0]["reason"] == "resource_limit"
+
+
+def test_crossed_cubic_step_rejects_large_reversal_363(tmp_path):
+    source = (Path(__file__).resolve().parents[3] / "src/slopifc/testing/advanced_step.ifc.txt").read_text()
+    path = tmp_path / "overshoot.ifc"
+    path.write_text(source.replace("2.870268677", "2.88875"))
+    with slopifc.open(path) as model:
+        geometry = model.prepare_geometry(GeometryOptions(
+            diagnostics="best_effort", diagnostic_capacity=10, curve_quality=CurveQuality(0.03),
+        ))
+        assert len(geometry.instances) == 0
+        assert geometry.report["records"][0]["reason"] == "invalid_geometry"
 
 
 def test_hyperboloid_wedges_near_neck_337(tmp_path):
