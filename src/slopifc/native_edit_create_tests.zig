@@ -1093,6 +1093,86 @@ test "GUID index preserves source and reserved ID order, raw duplicates and stag
     try eq(23, try findGuid(owner, key));
 }
 
+test "optional GUID reads skip refused growth until headroom or revision changes" {
+    const source = @import("testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCGROUP('0000000000000000000001',$,$,$,$);",
+        "#2=IFCGROUP('0000000000000000000002',$,$,$,$);",
+        "#3=IFCGROUP('0000000000000000000003',$,$,$,$);",
+        "#4=IFCGROUP('0000000000000000000004',$,$,$,$);",
+        "#5=IFCGROUP('0000000000000000000005',$,$,$,$);",
+        "#6=IFCGROUP('0000000000000000000006',$,$,$,$);",
+        "#7=IFCGROUP('0000000000000000000007',$,$,$,$);",
+    });
+    const first = "0000000000000000000001";
+    const last = "0000000000000000000007";
+    const owner = try reopen(source);
+    defer close(owner);
+    owner.lock();
+    defer owner.unlock();
+    const o = &owner.overlay;
+    const budget = &owner.budget;
+    const before = budget.live;
+    // Enough for the first eight buckets, but not growth at the seventh key.
+    budget.cap = before + 4096;
+    {
+        try budget.charge(4096 - 512);
+        defer budget.discharge(4096 - 512);
+        budget.fail_after = 10;
+        defer budget.fail_after = null;
+        try eq(6, owner.findRootGuid(last).?);
+        try eq(8, budget.fail_after.?);
+        try eq(512, budget.headroom());
+        try expect(!budget.refused_capacity);
+        try expect(!owner.hasReclaimableCaches());
+        for (0..3) |_| {
+            try eq(0, owner.findRootGuid(first).?);
+            try expect(owner.findRootGuid("0000000000000000000000") == null);
+        }
+        try budget.charge(1);
+        defer budget.discharge(1);
+        try eq(6, owner.findRootGuid(last).?);
+        try eq(8, budget.fail_after.?);
+    }
+    try eq(6, owner.findRootGuid(last).?);
+    try eq(o.revision, o.guid_index.revision.?);
+    try expect(owner.reclaimCachesForRetry());
+    try eq(before, budget.live);
+
+    // A fresh refusal must not prevent a smaller revision fitting the same space.
+    budget.cap = before + 512;
+    try eq(6, owner.findRootGuid(last).?);
+    try expect(o.guid_index.revision == null);
+    budget.cap = 0;
+    try o.begin();
+    try o.delete(owner.base(), 6);
+    _ = try o.commit(owner.base());
+    budget.cap = budget.live + 512;
+    try expect(owner.findRootGuid(last) == null);
+    try eq(o.revision, o.guid_index.revision.?);
+    try eq(0, owner.findRootGuid(first).?);
+}
+
+test "a prior capacity refusal does not make transient GUID allocation failures sticky" {
+    const source = @import("testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCGROUP('0000000000000000000001',$,$,$,$);",
+    });
+    const owner = try reopen(source);
+    defer close(owner);
+    owner.lock();
+    defer owner.unlock();
+    const budget = &owner.budget;
+    budget.cap = budget.live + 4096;
+    budget.refused_capacity = true;
+    budget.fail_after = 0;
+    try eq(0, owner.findRootGuid("0000000000000000000001").?);
+    try expect(budget.refused_capacity);
+    try expect(owner.overlay.guid_index.revision == null);
+    budget.fail_after = null;
+    try eq(0, owner.findRootGuid("0000000000000000000001").?);
+    try eq(owner.overlay.revision, owner.overlay.guid_index.revision.?);
+    try expect(budget.refused_capacity);
+}
+
 test "a pending raw create blocks typed creation, an abort frees its GlobalId" {
     const owner = try newModel(2);
     defer close(owner);

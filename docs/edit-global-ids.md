@@ -19,4 +19,6 @@ borrowed record text. A cold build visits the model once. Repeated hits and
 misses use a hash lookup. Typed batches consume the pending change log once,
 and fully indexed unique appends keep the index warm across publication.
 Other edits, undo and redo can require a rebuild. Reads fall back to a scan
-if the session budget cannot accommodate the index.
+if the session budget cannot accommodate the index. After a budget refusal,
+reads keep scanning until more budget is available or the revision changes.
+Typed creation still checks for duplicates on every staged create.

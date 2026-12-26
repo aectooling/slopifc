@@ -388,6 +388,8 @@ pub const Owner = struct {
     /// Active explicit transaction token, or zero. Tokens increase per owner.
     transaction: u64 = 0,
     transaction_counter: u64 = 0,
+    /// Only optional reads consult this. Typed creates always check uniqueness.
+    guid_read_refusal: ?struct { revision: u64, headroom: u64 } = null,
     /// Helper caches, owner-budgeted: immutable base property names, the
     /// visibility cohorts (synchronized by the overlay) and inspection templates.
     property_names: ?@import("edit/properties.zig").PropertyNames = null,
@@ -638,13 +640,27 @@ pub const Owner = struct {
     pub fn findRootGuid(self: *Owner, guid: []const u8) ?u32 {
         if (guid.len != 22) return null;
         const o = &self.overlay;
-        if (self.budget.cap != 0 and o.pending != null and o.guid_index.revision != o.revision)
-            return self.committedReader().findRootGuid(guid);
+        if (o.guid_index.revision == o.revision) return o.guid_index.findIndexed(o, guid[0..22].*);
+        if (self.budget.cap != 0) {
+            if (o.pending != null) return self.committedReader().findRootGuid(guid);
+            if (self.guid_read_refusal) |prior| {
+                if (prior.revision == o.revision and self.budget.headroom() <= prior.headroom)
+                    return self.committedReader().findRootGuid(guid);
+            }
+        }
+        // Isolate this build's refusal from any earlier budget failure.
         const refused = self.budget.refused_capacity;
-        return o.guid_index.find(o, self.base(), guid[0..22].*) catch {
-            self.budget.refused_capacity = refused;
+        self.budget.refused_capacity = false;
+        defer self.budget.refused_capacity = refused;
+        self.guid_read_refusal = null;
+        o.guid_index.ensure(o, self.base()) catch {
+            // ensure has already freed the partial map. A heap failure alone
+            // says nothing about whether a retry can fit under this cap.
+            if (self.budget.refused_capacity)
+                self.guid_read_refusal = .{ .revision = o.revision, .headroom = self.budget.headroom() };
             return self.committedReader().findRootGuid(guid);
         };
+        return o.guid_index.findIndexed(o, guid[0..22].*);
     }
 
     // Hold the owner lock through query and extraction. Mutation can free the

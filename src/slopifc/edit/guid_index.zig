@@ -40,7 +40,7 @@ pub const Index = struct {
         entry.value_ptr.* = .{ .row = row, .count = count + 1 };
     }
 
-    fn ensure(self: *Index, o: *const edit.EditOverlay, base: edit.Base) !void {
+    pub fn ensure(self: *Index, o: *const edit.EditOverlay, base: edit.Base) !void {
         if (self.revision == o.revision) return;
         self.clear(o.allocator);
         errdefer self.clear(o.allocator);
@@ -55,8 +55,8 @@ pub const Index = struct {
         self.revision = o.revision;
     }
 
-    pub fn find(self: *Index, o: *const edit.EditOverlay, base: edit.Base, key: Key) !?u32 {
-        try self.ensure(o, base);
+    pub fn findIndexed(self: *const Index, o: *const edit.EditOverlay, key: Key) ?u32 {
+        std.debug.assert(self.revision == o.revision);
         const match = self.rows.get(key) orelse return null;
         return if (match.row < o.slotHighWater()) match.row else null;
     }
