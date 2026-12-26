@@ -45,7 +45,8 @@ const BuilderOptions = extern struct { options: Options, token: u64 };
 pub const feature_builder_ids: u64 = 1 << 38;
 const stable_ids_flag: u32 = 1 << 5;
 pub const feature_product_attributes: u64 = 1 << 39;
-pub const features = feature_product_attributes | feature_builder_ids | feature_staged_builders | feature_create | feature_bootstrap | feature_transactions | feature_meshes | feature_analytic_breps |
+pub const feature_product_shapes: u64 = 1 << 41;
+pub const features = feature_product_shapes | feature_product_attributes | feature_builder_ids | feature_staged_builders | feature_create | feature_bootstrap | feature_transactions | feature_meshes | feature_analytic_breps |
     feature_swept_solids | feature_products | feature_mapped_items | feature_storeys | feature_bim | abi.feature_byog;
 pub const feature_bim: u64 = 1 << 34;
 
@@ -666,6 +667,7 @@ pub const SweptSolidColumns = extern struct {
 };
 
 pub const product_random_bytes: u32 = random_bytes_flag;
+pub const product_shapes: u32 = 1 << 7;
 
 pub const ProductColumns = extern struct {
     abi_version: u32 = 1,
@@ -865,15 +867,18 @@ fn stageSwept(model: *Owner, request: *const SweptSolidColumns, ids: []u64, cont
 }
 
 fn stageProducts(model: *Owner, request: *const ProductColumns, attributes: ?[]const u8, ids: []u64, placements: []u64, context: *Context) !Staged {
-    if (request.flags != stable_ids_flag and request.flags & ~product_random_bytes != 0 or request.reserved_flags != 0) return error.InvalidArgument;
+    if (request.flags & ~(product_random_bytes | stable_ids_flag | product_shapes) != 0 or request.reserved_flags != 0) return error.InvalidArgument;
+    const stable = request.flags & stable_ids_flag != 0;
+    const random = request.flags & product_random_bytes != 0;
+    if (stable and random) return error.InvalidArgument;
+    const reuse_shapes = request.flags & product_shapes != 0;
     const containers = try request.containers.get("containers", context);
     const kinds = try bytesAs(products.Kind, request.kinds, "kinds", context);
     if (containers.len != kinds.len) {
         context.column = "containers";
         return error.InvalidProductColumns;
     }
-    const stable = request.flags == stable_ids_flag;
-    const explicit = stable or request.flags & product_random_bytes != 0;
+    const explicit = stable or random;
     if (!explicit and request.random_bytes.count != 0) return error.InvalidArgument;
     var metrics: construct.Metrics = .{};
     try products.addProducts(&model.overlay, model.base(), .{
@@ -885,7 +890,8 @@ fn stageProducts(model: *Owner, request: *const ProductColumns, attributes: ?[]c
         .containers = containers,
         .body_context = request.body_context,
         .owner_history = request.owner_history,
-        .items = try request.items.get("items", context),
+        .shapes = if (reuse_shapes) try request.items.get("shapes", context) else null,
+        .items = if (reuse_shapes) &.{} else try request.items.get("items", context),
         .item_offsets = try request.item_offsets.get("itemOffsets", context),
         .names = try request.names.get("names", context),
         .name_offsets = try request.name_offsets.get("nameOffsets", context),

@@ -283,6 +283,34 @@ with slopifc.open_for_edit("input.ifc") as model:
   threads. `close()` returns immediately and cancels operations in flight.
   `CancellationToken` cancels long reference-index, semantic and builder work.
 
+### Share a shape between products
+
+In IFC4 and IFC4X3, `add_products` accepts one live `IfcProductDefinitionShape`
+ID per row in `shapes`. Repeat the ID to share the entire definition. Each
+product still gets its own placement and GlobalId. The same column works
+on a model and inside a transaction, including definitions staged earlier
+in that transaction. NumPy arrays must be C-contiguous with dtype `uint64`.
+
+For example, reuse the representation of an existing panel in the editable
+model, with `panel_id` and `storey_id` taken from that model.
+
+```python
+shape = model.by_id(panel_id).Representation.id
+with model.transaction() as tx:
+    panels = tx.add_products({
+        "type_names": ["IfcCovering", "IfcCovering"],
+        "predefined_types": ["FLOORING", "FLOORING"],
+        "containers": [storey_id, storey_id],
+        "placements": [(1, 0, 0), (2, 0, 0)],
+        "shapes": [shape, shape],
+    })
+```
+
+Omit `items`, `item_offsets` and `extra_representations` throughout the batch.
+`body_context` is optional and checked if supplied. IFC2X3 requires a separate
+definition per product and rejects `shapes`. See the
+[file-size comparison](shared-product-shapes.md#file-size-with-repeated-floor-panels).
+
 ## Private native ABI
 
 The parser C ABI belongs to the Python wheel. It has no third-party
