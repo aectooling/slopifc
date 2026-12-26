@@ -2643,4 +2643,33 @@ test "adaptive coarsening records chord_error_metres in diagnostics and JSON wit
         // Strict mode still rejects coarsening.
         try testing.expectError(error.IncompleteGeometry, prepareWithCurveQualityMode(&m, host, quality, .strict));
     }
+
+    // 3) Mixed-size curved operands (0.02 m / 0.01 m sphere minus 4 m sphere)
+    //    under tight max_segments=64: small first operand plateaus at max_angle
+    //    while large second operand needs chord progress to clear max_segments.
+    for ([_]f64{ 0.02, 0.01 }) |r_small| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const small = try m.add("IFCSPHERE(#3,{d:.6})", .{r_small});
+        const pos = try m.add("IFCAXIS2PLACEMENT3D(#{d},$,$)", .{try m.point(.{ 4.0, 0, 0 })});
+        const large = try m.add("IFCSPHERE(#{d},4.)", .{pos});
+        const cut = try m.boolean(.subtract, small, large);
+        const host = try m.wall(cut, &.{});
+        const tight_seg: @import("curve_quality.zig").Options = .{
+            .chord_error_metres = 0.0005,
+            .max_angle_radians = 0.35,
+            .max_segments = 64,
+        };
+        const res = try prepareWithCurveQualityOpts(&m, host, tight_seg, .best_effort, true);
+        try testing.expectEqual(geom.diagnostic.Outcome.partial, res.outcome);
+        try testing.expectEqual(@as(?geom.diagnostic.Reason, .resource_limit), res.reason);
+        try testing.expectEqual(@as(?Detail, .resource_limit), res.detail);
+        try testing.expect(res.triangles > 0);
+        try testing.expect(res.chord_error_metres > 0.0005 and std.math.isFinite(res.chord_error_metres));
+        // The coarsened inscribed 4 m sphere removes part of the small sphere
+        // (up to its chord_error_metres inset), leaving a valid positive solid.
+        const full_small = (4.0 / 3.0) * std.math.pi * r_small * r_small * r_small;
+        try testing.expect(res.volume > 0.3 * full_small and res.volume <= 1.01 * full_small);
+    }
 }

@@ -10,6 +10,8 @@ export interface GeometryDiagnosticRecord {
   readonly detail: string
   readonly origin: GeometryOrigin
   readonly occurrences: number
+  /** Largest curve chord deviation allowed when adaptive Boolean coarsening recovered from a resource limit, in metres. */
+  readonly chord_error_metres?: number
 }
 
 /** Owned, bounded v2 coverage. Product counters remain exact when records are truncated. */

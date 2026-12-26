@@ -984,5 +984,43 @@ using (var m = IfcEditModel.Create(IfcEditSchema.Ifc4,
 
 SlopIfc.Tests.Wave7BindingChecks.Run(Check);
 
+// #339: GeometryDiagnosticRecord exposes optional ChordErrorMetres with JSON round-trip and omitted-when-null behavior.
+{
+    var jsonOpts = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
+    var plain = new GeometryDiagnosticRecord("1", "2", "3", "4", "opening_fallback", "opening_no_intersection", "model", 1);
+    Check(plain.ChordErrorMetres is null, "8-arg GeometryDiagnosticRecord keeps ChordErrorMetres null");
+    var plainJson = JsonSerializer.Serialize(plain, jsonOpts);
+    Check(!plainJson.Contains("chord_error_metres"), $"plain diagnostic record omits chord_error_metres: {plainJson}");
+    var plainRoundTrip = JsonSerializer.Deserialize<GeometryDiagnosticRecord>(plainJson, jsonOpts)!;
+    Check(plainRoundTrip == plain && plainRoundTrip.ChordErrorMetres is null, "plain diagnostic record round-trips");
+
+    var coarseJson = """{"product_id":"22","item_id":"13","source_id":"13","sub_id":"13","reason":"resource_limit","detail":"resource_limit","origin":"engine","occurrences":1,"chord_error_metres":0.0125}""";
+    var coarse = JsonSerializer.Deserialize<GeometryDiagnosticRecord>(coarseJson, jsonOpts)!;
+    Check(coarse.ChordErrorMetres is double c && Math.Abs(c - 0.0125) < 1e-9, "coarsened record deserializes chord_error_metres");
+    var reserialized = JsonSerializer.Serialize(coarse, jsonOpts);
+    Check(reserialized.Contains("\"chord_error_metres\":0.0125"), $"coarsened record re-serializes chord_error_metres: {reserialized}");
+
+    const string mixedIfc =
+        "ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;DATA;\n" +
+        "#1=IFCPROJECT('00000000000000000001',$,'P',$,$,$,$,(#2),#3);#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);#3=IFCUNITASSIGNMENT((#5));#4=IFCAXIS2PLACEMENT3D(#6,$,$);#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n" +
+        "#6=IFCCARTESIANPOINT((0.,0.,0.));#7=IFCLOCALPLACEMENT($,#4);\n" +
+        "#8=IFCCARTESIANPOINT((4.,0.,0.));#9=IFCAXIS2PLACEMENT3D(#8,$,$);\n" +
+        "#10=IFCSPHERE(#4,0.02);#11=IFCSPHERE(#9,4.);#13=IFCBOOLEANRESULT(.DIFFERENCE.,#10,#11);\n" +
+        "#20=IFCSHAPEREPRESENTATION(#2,'Body','CSG',(#13));#21=IFCPRODUCTDEFINITIONSHAPE($,$,(#20));#22=IFCBUILDINGELEMENTPROXY('00000000000000000002',$,'Mixed',$,$,#7,#21,$,$);\n" +
+        "ENDSEC;END-ISO-10303-21;";
+    using var mixedModel = IfcModel.Open(Encoding.UTF8.GetBytes(mixedIfc));
+    using var mixedGeom = mixedModel.PrepareGeometry(new GeometryOptions
+    {
+        Diagnostics = GeometryDiagnosticMode.BestEffort,
+        DiagnosticCapacity = 4,
+        CurveQuality = new CurveQualityOptions { ChordErrorMetres = 0.0005, MaxAngleRadians = 0.35, MaxSegments = 64 },
+    });
+    Check(mixedGeom.Report is not null && mixedGeom.Report.Records.Count == 1, "coarsened native report has one record");
+    var rec = mixedGeom.Report!.Records[0];
+    Check(rec.Reason == "resource_limit" && rec.Detail == "resource_limit" && rec.ChordErrorMetres is > 0.0005,
+        $"native coarsened record exposes ChordErrorMetres ({rec.ChordErrorMetres})");
+    Check(mixedGeom.CopySnapshot().IndexChunks.Sum(chunk => chunk.Length) > 0, "mixed-size spheres produce triangles");
+}
+
 Throws<IfcException>(() => IfcModel.Open(Encoding.UTF8.GetBytes("not IFC")).Dispose());
 Console.WriteLine($"SlopIfc managed smoke tests passed: {checks} checks.");

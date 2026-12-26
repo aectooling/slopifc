@@ -295,6 +295,9 @@ const Tree = struct {
     curved: bool = false,
     /// Total triangles produced by curved operands in this attempt.
     curved_tris: usize = 0,
+    /// Whether any operand failed during construction (e.g. `max_segments` or
+    /// per-leaf memory limit) before entering boolean evaluation.
+    leaf_limit_failed: bool = false,
     /// Optional target AABB for single-leaf opening culling before `outward`/`admit`.
     clip_box: ?planar.Box = null,
     /// The entity to blame for a failure.
@@ -393,6 +396,7 @@ const Tree = struct {
         if (item.isType("IFCPOLYGONALBOUNDEDHALFSPACE")) {
             if (try tree.curveUsesQuality(tree.file.refAt(item, 3), 0)) tree.curved = true;
             const cutter = halfSpace(tree.a, tree.budget, tree.file, item, first.box, tree.issues, tree.quality) catch |err| {
+                if (err == error.GeometryTooLarge or err == error.OutOfMemory) tree.leaf_limit_failed = true;
                 try geom.errors_mod.propagateResource(err);
                 return if (err == error.InvalidBoolean) error.InvalidBoolean else error.UnsupportedBooleanOperand;
             };
@@ -489,6 +493,7 @@ const Tree = struct {
             if (leaf_curved) tree.curved = true;
             tree.issues.merge(observed);
             const shape = read catch |err| {
+                if (err == error.GeometryTooLarge or err == error.OutOfMemory) tree.leaf_limit_failed = true;
                 try geom.errors_mod.propagateResource(err);
                 return error.UnsupportedBooleanOperand;
             };
@@ -521,6 +526,7 @@ const Tree = struct {
         if (leaf_curved) tree.curved = true;
         tree.issues.merge(observed);
         const shape = read catch |err| {
+            if (err == error.GeometryTooLarge or err == error.OutOfMemory) tree.leaf_limit_failed = true;
             try geom.errors_mod.propagateResource(err);
             return error.UnsupportedBooleanOperand;
         };
@@ -1005,7 +1011,7 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
     var coarsened = false;
     var coarsen_culprit: u64 = 0;
     var prev_curved_tris: usize = std.math.maxInt(usize);
-    var prev_zero_tris = false;
+    var prev_leaf_limit_failed = false;
     var attempt: usize = 0;
     if (comptime @import("builtin").is_test) {
         test_last_evaluate_attempts = 0;
@@ -1128,17 +1134,25 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
             const is_limit = exhausted(err, &budget, &limit) or err == error.GeometryTooLarge;
             if (is_limit and issues != null and tree.curved and attempt < max_coarsen_attempts) {
                 if (current_quality) |*q| if (q.chord_error) |chord| {
-                    if (tree.curved_tris == 0 and prev_zero_tris) {
-                        // Repeated 0-triangle failure may be blocked by chord_error,
-                        // max_angle, or both (e.g. max_segments limit); relax both together.
+                    if (tree.leaf_limit_failed) {
+                        // An operand failed during construction (e.g. `max_segments`
+                        // on a larger sibling while an earlier small curved operand
+                        // already plateaued). Preserve and advance chord progress;
+                        // also relax `max_angle` when the angle cap itself can block
+                        // `max_segments` (or when repeated 0-triangle failures occur).
                         var changed = false;
-                        const next_chord = chord * 4.0;
+                        const factor: f64 = if (tree.curved_tris > 0)
+                            @max(4.0, @as(f64, @floatFromInt(tree.curved_tris)) / target_curved_tris)
+                        else
+                            4.0;
+                        const next_chord = chord * factor;
                         if (std.math.isFinite(next_chord) and next_chord > chord) {
                             prev_chord = chord;
                             q.chord_error = next_chord;
                             changed = true;
                         }
-                        if (q.max_angle < std.math.pi / 4.0) {
+                        const angle_blocks_segments = (std.math.tau / q.max_angle) > @as(f64, @floatFromInt(q.max_segments));
+                        if (q.max_angle < std.math.pi / 4.0 and (angle_blocks_segments or (prev_leaf_limit_failed and tree.curved_tris == 0))) {
                             const next_angle = @min(std.math.pi / 4.0, q.max_angle * 2.0);
                             if (next_angle > q.max_angle) {
                                 q.max_angle = next_angle;
@@ -1148,11 +1162,13 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
                         if (changed) {
                             if (!coarsened) coarsen_culprit = if (tree.culprit != 0) tree.culprit else item.id;
                             coarsened = true;
+                            if (tree.curved_tris > 0) prev_curved_tris = tree.curved_tris;
+                            prev_leaf_limit_failed = true;
                             continue;
                         }
                     } else {
                         const progressed = if (tree.curved_tris > 0)
-                            (attempt == 0 or tree.curved_tris < prev_curved_tris)
+                            (attempt == 0 or prev_leaf_limit_failed or tree.curved_tris < prev_curved_tris)
                         else
                             true;
                         if (progressed) {
@@ -1162,12 +1178,8 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
                             if (std.math.isFinite(next_chord) and next_chord > chord) {
                                 if (!coarsened) coarsen_culprit = if (tree.culprit != 0) tree.culprit else item.id;
                                 coarsened = true;
-                                if (tree.curved_tris > 0) {
-                                    prev_curved_tris = tree.curved_tris;
-                                    prev_zero_tris = false;
-                                } else {
-                                    prev_zero_tris = true;
-                                }
+                                if (tree.curved_tris > 0) prev_curved_tris = tree.curved_tris;
+                                prev_leaf_limit_failed = false;
                                 prev_chord = chord;
                                 q.chord_error = next_chord;
                                 continue;
@@ -1178,6 +1190,7 @@ pub noinline fn evaluateBodies(mesh_alloc: A, openings: *const geom.openings.Ope
                                 if (!coarsened) coarsen_culprit = if (tree.culprit != 0) tree.culprit else item.id;
                                 coarsened = true;
                                 prev_curved_tris = tree.curved_tris;
+                                prev_leaf_limit_failed = false;
                                 if (prev_chord) |pc| q.chord_error = pc;
                                 q.max_angle = next_angle;
                                 continue;

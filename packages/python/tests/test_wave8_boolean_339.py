@@ -306,3 +306,37 @@ ENDSEC;END-ISO-10303-21;"""
         assert rec["reason"] == "opening_fallback"
         assert rec["detail"] == "opening_no_intersection"
         assert "chord_error_metres" not in rec
+
+
+@pytest.mark.parametrize("r_small", [0.02, 0.01])
+def test_mixed_size_curved_operands_recover_under_tight_max_segments(tmp_path, r_small):
+    """#339: Small sphere plateauing at max_angle must not undo chord progress for a larger sibling."""
+    text = f"""ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('','2026-01-01T00:00:00',(''),(''),'','','');FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+#1=IFCPROJECT('00000000000000000001',$,'P',$,$,$,$,(#2),#3);#2=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#4,$);#3=IFCUNITASSIGNMENT((#5));#4=IFCAXIS2PLACEMENT3D(#6,$,$);#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#6=IFCCARTESIANPOINT((0.,0.,0.));#7=IFCLOCALPLACEMENT($,#4);
+#8=IFCCARTESIANPOINT((4.,0.,0.));#9=IFCAXIS2PLACEMENT3D(#8,$,$);
+#10=IFCSPHERE(#4,{r_small});#11=IFCSPHERE(#9,4.);#13=IFCBOOLEANRESULT(.DIFFERENCE.,#10,#11);
+#20=IFCSHAPEREPRESENTATION(#2,'Body','CSG',(#13));#21=IFCPRODUCTDEFINITIONSHAPE($,$,(#20));#22=IFCBUILDINGELEMENTPROXY('00000000000000000002',$,'Mixed',$,$,#7,#21,$,$);
+ENDSEC;END-ISO-10303-21;"""
+    path = tmp_path / f"mixed_spheres_{r_small}.ifc"
+    path.write_text(text, encoding="utf-8")
+
+    with slopifc.open(path) as model:
+        g = model.prepare_geometry(
+            GeometryOptions(
+                diagnostics="best_effort",
+                diagnostic_capacity=4,
+                curve_quality=CurveQuality(chord_error_metres=0.0005, max_angle_radians=0.35, max_segments=64),
+            )
+        )
+        assert len(g.instances.entity_indices) == 1
+        mesh = g.instance_mesh(0, world_coordinates=False)
+        assert len(mesh.triangles) > 0
+        rec = g.report["records"][0]
+        assert rec["reason"] == "resource_limit"
+        assert rec["detail"] == "resource_limit"
+        assert rec["chord_error_metres"] > 0.0005
+        assert math.isfinite(rec["chord_error_metres"])
+        full_small = (4.0 / 3.0) * math.pi * (r_small**3)
+        vol = _signed_volume(mesh)
+        assert 0.3 * full_small < vol <= 1.01 * full_small
