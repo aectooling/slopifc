@@ -1,5 +1,7 @@
 """Public comparison of IFC4 temperature units with affine conversions."""
 
+import re
+
 import pytest
 
 import slopifc
@@ -35,11 +37,13 @@ def _si(name: str, number: int = 20, *, prefix: str = "$") -> str:
     return f"#{number}=IFCSIUNIT(*,.THERMODYNAMICTEMPERATUREUNIT.,{prefix},.{name}.);"
 
 
-def _conversion(factor: str, offset: str, base: str, number: int = 20) -> str:
+def _conversion(factor: str, offset: str | None, base: str, number: int = 20) -> str:
+    kind = "IFCCONVERSIONBASEDUNIT" if offset is None else "IFCCONVERSIONBASEDUNITWITHOFFSET"
+    shift = "" if offset is None else f",{offset}"
     return f"""{base}
 #{number + 1}=IFCDIMENSIONALEXPONENTS(0,0,0,0,1,0,0);
 #{number + 2}=IFCMEASUREWITHUNIT(IFCTHERMODYNAMICTEMPERATUREMEASURE({factor}),#{number + 3});
-#{number}=IFCCONVERSIONBASEDUNITWITHOFFSET(#{number + 1},.THERMODYNAMICTEMPERATUREUNIT.,'Custom',#{number + 2},{offset});"""
+#{number}={kind}(#{number + 1},.THERMODYNAMICTEMPERATUREUNIT.,'Custom',#{number + 2}{shift});"""
 
 
 def _compare(left: str, right: str, *, explicit: bool = False):
@@ -53,9 +57,26 @@ def _compare(left: str, right: str, *, explicit: bool = False):
         return report.summary["units"], report.page("entries")["rows"]
 
 
+def _assert_property_edit(before, after, entries):
+    # Put both declarations in one model and change only the property's Unit.
+    other = re.sub(r"#(\d+)", lambda m: f"#{int(m[1]) + 100}", after)
+    with slopifc.open_for_edit_bytes(_model(f"{before}\n{other}", explicit=True)) as model:
+        model.commit([(8, 3, slopifc.Ref(120))])
+        with (
+            model.compare(categories=["properties"]) as fast,
+            model.compare(categories=["properties"], fast_path_off=True) as full,
+        ):
+            assert fast.fast_path
+            assert fast.content_summary_bytes == full.content_summary_bytes
+            assert fast.page("entries") == full.page("entries")
+            assert [e["detail"] for e in fast.page("entries")["rows"]] == [e["detail"] for e in entries]
+
+
 def _assert_both_orders(left, right, explicit, reason=None):
     for before, after in [(left, right), (right, left)]:
         units, entries = _compare(before, after, explicit=explicit)
+        if explicit:
+            _assert_property_edit(before, after, entries)
         if reason is None:
             assert (units, entries) == ([], [])
             continue
@@ -70,6 +91,9 @@ def test_partial_offset_cancellation(explicit):
     celsius = _si("DEGREE_CELSIUS", 23)
     _assert_both_orders(direct, _conversion("1.", "273.", celsius), explicit)
     _assert_both_orders(direct, _conversion("1.", "273.00000000000006", celsius), explicit, "different")
+    # The implied ratio rounds to one, but the decimal offsets differ.
+    hundred = _conversion("1.", "-100.", _si("KELVIN", 23))
+    _assert_both_orders(hundred, _conversion("1.", "173.15000000000001", celsius), explicit, "different")
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
@@ -101,6 +125,31 @@ def test_nested_partial_cancellation(explicit):
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_large_offset_preserves_representable_difference(explicit):
+    kelvin = _si("KELVIN", 23)
+    large = _conversion("1.", "2.E18", kelvin)
+    # The Celsius contribution still changes the reported offset by one f64 step.
+    _assert_both_orders(large, _conversion("1.", "2.E18", _si("DEGREE_CELSIUS", 23)), explicit, "different")
+    _assert_both_orders(large, _conversion("1.", "2000000000000000256.", kelvin), explicit, "different")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_exact_product_remainder(explicit):
+    # 1 - (1 + x)(1 - x) = x², even after cancelling much larger shifts.
+    factor = "1.0000000001"
+    one = _conversion("1.", "-1.", _si("KELVIN", 26), 23)
+    tiny = _conversion("1.", "-1.E-20", _si("KELVIN", 26), 23)
+    direct = _conversion(factor, "0.", tiny)
+    _assert_both_orders(_conversion(factor, "0.9999999999", one), direct, explicit)
+
+    large = _conversion("1.", "-1.E13", _si("KELVIN", 29), 26)
+    residual = _conversion("1.", "9999999999999.", large, 23)
+    nested = _conversion(factor, "0.9999999999", residual)
+    _assert_both_orders(nested, direct, explicit)
+    _assert_both_orders(nested, _conversion(factor, "0.", _si("KELVIN", 23)), explicit, "different")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
 def test_lost_offset_contribution_is_unresolved(explicit):
     kelvin = _si("KELVIN", 23)
     celsius = _si("DEGREE_CELSIUS", 23)
@@ -129,8 +178,8 @@ def test_fahrenheit_from_kelvin_or_celsius(explicit):
     direct = _conversion(factor, "-459.67", _si("KELVIN", 23))
     via_celsius = _conversion(factor, "32.", _si("DEGREE_CELSIUS", 23))
     _assert_both_orders(direct, via_celsius, explicit)
-    changed = _conversion(factor, "32.0000000001", _si("DEGREE_CELSIUS", 23))
-    _assert_both_orders(direct, changed, explicit, "different")
+    for offset in ("32.0000000001", "32.00000000000001"):
+        _assert_both_orders(direct, _conversion(factor, offset, _si("DEGREE_CELSIUS", 23)), explicit, "different")
 
 
 def test_nested_offsets_use_the_composed_scale():
@@ -142,6 +191,14 @@ def test_nested_offsets_use_the_composed_scale():
     # Same SI offset (-12 K), different scale.
     units, _ = _compare(nested, _conversion("3.", "4.", _si("KELVIN", 23)))
     assert units[0]["reason"] == "different"
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_scale_only_chain_keeps_subnormal_factor(explicit):
+    # Rounding the first factor to f64 before multiplying would give 4.94...E-16.
+    inner = _conversion("5.E-324", None, _si("KELVIN", 26), 23)
+    direct = _conversion("5.E-16", None, _si("KELVIN", 23))
+    _assert_both_orders(_conversion("1.E308", None, inner), direct, explicit)
 
 
 def test_small_offset_is_distinct_from_zero():
@@ -157,8 +214,13 @@ def test_small_offset_is_distinct_from_zero():
         _conversion("1.", "1.E-20", _si("DEGREE_CELSIUS", 23)),
         _conversion("1.E200", "0.", _conversion("1.E200", "0.", _si("KELVIN", 26), 23)),
         _conversion("1.E-200", "0.", _conversion("1.E-200", "0.", _si("KELVIN", 26), 23)),
+        _conversion("1.", "1." + "9" * 60, _si("KELVIN", 23)),
+        _conversion("1.00000000000000000001", "1.00000000000000000001", _si("KELVIN", 23)),
     ],
-    ids=["offset-overflow", "offset-underflow", "lost-shift", "scale-overflow", "scale-underflow"],
+    ids=[
+        "offset-overflow", "offset-underflow", "lost-shift", "scale-overflow", "scale-underflow",
+        "coefficient-overflow", "product-overflow",
+    ],
 )
 def test_unrepresentable_conversion_is_unresolved(unit):
     units, _ = _compare(_si("KELVIN"), unit)

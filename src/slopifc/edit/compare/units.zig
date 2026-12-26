@@ -12,6 +12,7 @@ const lazy = @import("../../parser/lazy_value.zig");
 const siPrefixScale = @import("../../units.zig").siPrefixScale;
 const ev = @import("evidence.zig");
 const Control = @import("control.zig").Control;
+const Decimal = @import("unit_decimal.zig");
 
 pub const State = enum(u8) { resolved, contextual, unresolved, absent };
 
@@ -19,6 +20,9 @@ pub const Unit = struct {
     state: State = .absent,
     scale: f64 = 1,
     offset: f64 = 0,
+    exact_offset: Decimal = .{},
+    // Keep the last shift through any subsequent scale-only conversions.
+    shift: struct { base: Decimal, local: Decimal, scale: f64 } = .{ .base = .{}, .local = .{}, .scale = 0 },
     digest: [32]u8 = @splat(0),
     /// Side-local declaration row (0 when absent).
     id: u64 = 0,
@@ -65,10 +69,7 @@ pub fn compare(left: Unit, right: Unit) Comparison {
     if (left.state == .absent and right.state == .absent) return .equivalent;
     if (left.state == .resolved and right.state == .resolved) {
         const tolerance = 1e-12 * @max(@abs(left.scale), @abs(right.scale));
-        // Equivalent conversions via different bases (e.g. Fahrenheit via
-        // Kelvin or Celsius) can round one step apart. Keep zero distinct.
-        const same_offset = std.math.approxEqRel(f64, left.offset, right.offset, std.math.floatEps(f64));
-        if (@abs(left.scale - right.scale) <= tolerance and same_offset) return .equivalent;
+        if (@abs(left.scale - right.scale) <= tolerance and sameOffset(left, right)) return .equivalent;
         return .different;
     }
     if ((left.state == .contextual and right.state == .contextual) or (left.state == .unresolved and right.state == .unresolved)) {
@@ -76,6 +77,23 @@ pub fn compare(left: Unit, right: Unit) Comparison {
     }
     if ((left.state == .resolved or left.state == .absent) and (right.state == .resolved or right.state == .absent)) return .different;
     return .unresolved;
+}
+
+fn sameOffset(left: Unit, right: Unit) bool {
+    if (std.meta.eql(left.exact_offset, right.exact_offset)) return true;
+    // A rounded reciprocal can give adjacent SI offsets via different bases.
+    // Require an exact decimal conversion in the other direction: e.g.
+    // 32 - (-459.67) = 1.8 * 273.15 and the declared factor is 1 / 1.8.
+    // Proximity alone would hide a surviving base under a large shared shift.
+    if (left.shift.scale == 0 or left.shift.scale != right.shift.scale or
+        !std.math.approxEqRel(f64, left.offset, right.offset, std.math.floatEps(f64))) return false;
+    const local = left.shift.local.sub(right.shift.local) orelse return false;
+    const base = left.shift.base.sub(right.shift.base) orelse return false;
+    if (local.coefficient == 0 or base.coefficient == 0) return false;
+    const inverse: f64 = @floatCast(local.toFloat(f128) / base.toFloat(f128));
+    if (inverse <= 0 or 1 / inverse != left.shift.scale) return false;
+    const expected = base.mul(Decimal.fromFloat(inverse) orelse return false) orelse return false;
+    return std.meta.eql(expected, local);
 }
 
 /// Resolve the project's unit assignment and the context precision.
@@ -157,44 +175,21 @@ pub fn unitTypeOf(evidence: *ev.Evidence, row: pin.Row) ?[]const u8 {
     return null;
 }
 
-fn siNameScale(name: []const u8) ?struct { scale: f64, offset: f128 } {
-    if (std.mem.eql(u8, name, "GRAM")) return .{ .scale = 0.001, .offset = 0 };
-    if (std.mem.eql(u8, name, "DEGREE_CELSIUS")) return .{ .scale = 1, .offset = 273.15 };
-    return .{ .scale = 1, .offset = 0 };
-}
-
 /// Resolve one unit row (explicit property or quantity units use this too).
 /// A declaration that cannot be resolved keeps its canonical digest, so two
 /// identical unresolved declarations are still equivalent.
 pub fn resolveUnit(evidence: *ev.Evidence, row: pin.Row, depth: u32) anyerror!Unit {
-    var affine: Affine = .{};
-    var unit = try resolveScale(evidence, row, depth, &affine);
+    var scale: Scale = .{ .plain = 1 };
+    var unit = try resolveScale(evidence, row, depth, &scale);
     if (unit.state == .unresolved) unit.digest = (try evidence.nodeDigest(row.slot)).bytes;
     return unit;
 }
 
-// Keep the STEP decimals in wider precision until the whole conversion
-// chain has been composed. Widening an already rounded f64 would preserve
-// its error, e.g. in 273.15 - 273 or 273.15 - 273150 * 0.001.
-const Affine = struct {
-    scale: f128 = 1,
-    offset: f128 = 0,
-    offset_terms: f128 = 0,
+// Scale-only chains keep their wide products, even through an intermediate
+// subnormal f64. A shift needs the exact decimal product of all its factors.
+const Scale = union(enum) { plain: f128, exact: Decimal };
 
-    fn subtract(self: *Affine, shift: f128) void {
-        self.offset -= shift;
-        self.offset_terms += @abs(shift);
-        // Each term includes at most eight parsed factors and products.
-        // Only remove roundoff at complete cancellation, then start fresh
-        // so even a tiny subsequent shift remains distinct from zero.
-        if (@abs(self.offset) <= 16 * std.math.floatEps(f128) * self.offset_terms) {
-            self.offset = 0;
-            self.offset_terms = 0;
-        }
-    }
-};
-
-fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, affine: *Affine) !Unit {
+fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale) !Unit {
     const borrow = evidence.borrow;
     try evidence.work.checkNow(borrow);
     const table = evidence.table;
@@ -202,23 +197,22 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, affine: *Affin
     if (depth > 8) return unit;
     if (table.is(row.type_id, table.ids.si_unit)) {
         const name = enumAt(borrow, row, 3) orelse return unit;
-        const base = siNameScale(name) orelse return unit;
-        var scale = base.scale;
+        const base: f64 = if (std.mem.eql(u8, name, "GRAM")) 0.001 else 1;
+        var prefix_scale: f64 = 1;
         if (borrow.attribute(row, 2)) |raw| if (lazy.scan(raw)) |prefix| if (prefix.kind == .enum_) {
-            scale *= siPrefixScale(prefix.text) orelse return unit;
+            prefix_scale = siPrefixScale(prefix.text) orelse return unit;
         };
-        const power: f64 = if (std.mem.startsWith(u8, name, "SQUARE_")) 2 else if (std.mem.startsWith(u8, name, "CUBIC_")) 3 else 1;
-        const prefixed = scale / base.scale;
-        unit.scale = base.scale * std.math.pow(f64, prefixed, power);
-        unit.offset = @floatCast(base.offset);
-        affine.offset = base.offset;
-        affine.offset_terms = @abs(base.offset);
-        if (depth != 0 and unit.scale != 1) {
-            // SI scales are decimal powers. Recover the prefix before
-            // multiplying by any conversion factors.
-            var buf: [64]u8 = undefined;
-            const decimal = std.fmt.bufPrint(&buf, "{e}", .{unit.scale}) catch unreachable;
-            affine.scale = std.fmt.parseFloat(f128, decimal) catch return unit;
+        const power: i32 = if (std.mem.startsWith(u8, name, "SQUARE_")) 2 else if (std.mem.startsWith(u8, name, "CUBIC_")) 3 else 1;
+        unit.scale = base * std.math.pow(f64, prefix_scale, @floatFromInt(power));
+        if (std.mem.eql(u8, name, "DEGREE_CELSIUS")) {
+            unit.exact_offset = .{ .coefficient = 27315, .exponent = -2 };
+            unit.offset = 273.15;
+        }
+        if (scale.* == .exact or (depth != 0 and unit.scale != 1)) {
+            // All SI prefixes are powers of ten.
+            const exponent: i32 = @intFromFloat(@round(@log10(prefix_scale)));
+            const decimal: Decimal = .{ .coefficient = 1, .exponent = power * exponent - @as(i32, if (base == 1) 0 else 3) };
+            if (scale.* == .exact) scale.exact = decimal else scale.plain = decimal.toFloat(f128);
         }
         unit.state = .resolved;
         return unit;
@@ -234,28 +228,41 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, affine: *Affin
         const component = lazy.scan(component_raw) orelse return unit;
         if (component.kind != .ref) return unit;
         const inner_row = borrow.byId(component.ref) orelse return unit;
-        const inner = try resolveScale(evidence, inner_row, depth + 1, affine);
+        const with_offset = table.is(row.type_id, table.ids.conversion_offset_unit);
+        if (with_offset) scale.* = .{ .exact = .{} };
+        const inner = try resolveScale(evidence, inner_row, depth + 1, scale);
         if (inner.state != .resolved) return unit;
-        affine.scale *= value;
-        unit.scale = @floatCast(affine.scale);
+        switch (scale.*) {
+            .exact => |*s| {
+                s.* = s.mul(Decimal.parse(value) orelse return unit) orelse return unit;
+                unit.scale = s.toFloat(f64);
+            },
+            .plain => |*s| {
+                s.* *= std.fmt.parseFloat(f128, value) catch return unit;
+                unit.scale = @floatCast(s.*);
+            },
+        }
         if (!std.math.isFinite(unit.scale) or unit.scale <= 0) return unit;
         unit.offset = inner.offset;
-        if (table.is(row.type_id, table.ids.conversion_offset_unit)) {
+        unit.exact_offset = inner.exact_offset;
+        unit.shift = inner.shift;
+        if (with_offset) {
             const offset_raw = borrow.attribute(row, 4) orelse return unit;
             const offset = lazy.scan(offset_raw) orelse return unit;
             if (offset.kind != .real and offset.kind != .integer) return unit;
             // IFC defines local = component / factor + ConversionOffset.
             // Undo the local offset before scaling into SI.
-            const local_offset = std.fmt.parseFloat(f128, offset.text) catch return unit;
-            const shift = local_offset * affine.scale;
-            const rounded_shift: f64 = @floatCast(shift);
-            affine.subtract(shift);
-            unit.offset = @floatCast(affine.offset);
+            const local = Decimal.parse(offset.text) orelse return unit;
+            if (local.coefficient != 0) unit.shift = .{ .base = inner.exact_offset, .local = local, .scale = unit.scale };
+            const shift = local.mul(scale.exact) orelse return unit;
+            const rounded_shift = shift.toFloat(f64);
+            unit.exact_offset = inner.exact_offset.sub(shift) orelse return unit;
+            unit.offset = unit.exact_offset.toFloat(f64);
             // Both contributions must survive in the reported f64 transform.
             if (!std.math.isFinite(rounded_shift) or !std.math.isFinite(unit.offset) or
-                (local_offset != 0 and unit.offset == inner.offset) or
+                (local.coefficient != 0 and unit.offset == inner.offset) or
                 (inner.offset != 0 and unit.offset == -rounded_shift) or
-                (affine.offset != 0 and unit.offset == 0)) return unit;
+                (unit.exact_offset.coefficient != 0 and unit.offset == 0)) return unit;
         }
         unit.state = .resolved;
         return unit;
@@ -264,7 +271,7 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, affine: *Affin
         const raw = borrow.attribute(row, 0) orelse return unit;
         const list = lazy.scan(raw) orelse return unit;
         if (list.kind != .list) return unit;
-        var scale: f64 = 1;
+        var derived: f64 = 1;
         var elements = lazy.ElementIterator.init(list.inner);
         while (elements.next()) |element| {
             try evidence.work.checkNow(borrow);
@@ -279,10 +286,10 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, affine: *Affin
             const named = borrow.byId(unit_ref.ref) orelse return unit;
             const resolved = try resolveUnit(evidence, named, depth + 1);
             if (resolved.state != .resolved or resolved.offset != 0) return unit;
-            scale *= std.math.pow(f64, resolved.scale, @floatFromInt(exponent.integer));
+            derived *= std.math.pow(f64, resolved.scale, @floatFromInt(exponent.integer));
         }
-        unit.scale = scale;
-        affine.scale = scale;
+        unit.scale = derived;
+        if (scale.* == .exact) scale.exact = Decimal.fromFloat(derived) orelse return unit else scale.plain = derived;
         unit.state = .resolved;
         return unit;
     }
@@ -293,13 +300,12 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, affine: *Affin
     return unit;
 }
 
-fn numericValue(borrow: *const pin.Borrow, row: pin.Row, index: u32) ?f128 {
+fn numericValue(borrow: *const pin.Borrow, row: pin.Row, index: u32) ?[]const u8 {
     const raw = borrow.attribute(row, index) orelse return null;
     var value = lazy.scan(raw) orelse return null;
     if (value.kind == .typed) value = value.child(0) orelse return null;
     return switch (value.kind) {
-        .real => std.fmt.parseFloat(f128, value.text) catch null,
-        .integer => @floatFromInt(value.integer),
+        .real, .integer => value.text,
         else => null,
     };
 }
