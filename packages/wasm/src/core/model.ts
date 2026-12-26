@@ -690,6 +690,7 @@ export function createIfcModel(
       // A closed or trapped model detaches a full stream without entering WASM.
       const result = refreshEditedGeometry(activeRaw, requireMemory(), handle, scene, options, () => lastEditedGeometryStats(activeRaw, handle), {
         opened: (stream, detach) => { activeStreams.set(stream, detach) },
+        reading: revision => noteAlternateLayout(model, revision),
         closed: stream => { activeStreams.delete(stream) },
       }, () => {
         const saved = sceneQualities.get(scene.id)
@@ -703,6 +704,10 @@ export function createIfcModel(
       if (result.kind === 'full') {
         const saved = sceneQualities.get(scene.id)
         if (saved) rememberEditedLayout(captureRefreshInstances(activeRaw, result.geometry.renderData, result.contentRevision, scene.flags, saved.quality, state === 'sealed'))
+      } else if (result.kind === 'patch' || result.kind === 'moves') {
+        // A host can stage the candidate in another scene before publishing.
+        // Only the one-shot table's own origin can still identify its rows.
+        noteAlternateLayout(model, result.contentRevision)
       }
       return result
     },

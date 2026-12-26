@@ -97,7 +97,7 @@ export type {
  */
 export const SLOPIFC_LIVE_ABI_VERSION = 3
 /** The refresh exports (`slopifc_wasm_edit_refresh_version`) this package speaks. */
-export const SLOPIFC_REFRESH_ABI_VERSION = 5
+export const SLOPIFC_REFRESH_ABI_VERSION = 6
 
 export const RENDER_DESCRIPTOR_SIZE = 280
 export const METADATA_DESCRIPTOR_SIZE = 48
@@ -2776,18 +2776,18 @@ export function createWasmRawApi(
       // prepared while sealed, when only the existing scratch is writable.
       const borrowed = vertices.buffer === memory.buffer
       const bytes = vertices.byteLength + indices.byteLength
-      const allocate = !borrowed && bytes > scratchLen - 16
+      const allocate = !borrowed && bytes > scratchLen - 28
       if (allocate && sealed) return
       try {
         withIDs(allocate ? Math.ceil(bytes / 8) : 0, transfer => {
-          const ptr = transfer || scratchPtr + 16
+          const ptr = transfer || scratchPtr + 28
           const indexPtr = borrowed ? indices.byteOffset : ptr + vertices.byteLength
           if (!borrowed) {
             new Float32Array(memory.buffer, ptr, vertices.length).set(vertices)
             new Uint32Array(memory.buffer, indexPtr, indices.length).set(indices)
           }
           check(measure(borrowed ? vertices.byteOffset : ptr, vertices.length, stride, indexPtr, indices.length, first, scratchPtr))
-          out.set(new Float32Array(memory.buffer, scratchPtr, 4), offset)
+          out.set(new Float32Array(memory.buffer, scratchPtr, 7), offset)
         })
       } catch (error) {
         // Failure to allocate optional scratch must not lose a valid table.
@@ -2810,14 +2810,15 @@ export function createWasmRawApi(
       view.setUint32(base + 56, options.bail, true)
       const instances = options.instances
       const count = instances?.products.length ?? 0
-      if (instances && (instances.matrices.length !== 16 * count || instances.precision.length !== 4 * count)) {
+      if (instances && (instances.matrices.length !== 16 * count || instances.precision.length !== 7 * count)) {
         throw new IfcInvalidArgumentError('refresh requires a matrix and precision summary per instance')
       }
-      return withIDs(11 * count, ptr => {
+      // 8-byte product ID, 64-byte matrix and 28-byte local bounds and radius.
+      return withIDs(Math.ceil(100 * count / 8), ptr => {
         if (instances) {
           new BigUint64Array(memory.buffer, ptr, count).set(instances.products)
           new Float32Array(memory.buffer, ptr + 8 * count, 16 * count).set(instances.matrices)
-          new Float32Array(memory.buffer, ptr + 72 * count, 4 * count).set(instances.precision)
+          new Float32Array(memory.buffer, ptr + 72 * count, 7 * count).set(instances.precision)
         }
         dataView().setUint32(base + 60, ptr, true)
         dataView().setUint32(base + 64, count, true)

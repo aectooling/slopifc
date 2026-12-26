@@ -9,16 +9,17 @@ const source = await readFile(new URL('../../../../examples/ifc-viewer/tests/fix
 const point = x => ({ expressID: 60n, attribute: 0, value: {
   kind: 'list', values: [x, -2.9, 0.25].map(value => ({ kind: 'real64', value })),
 } })
-// The test runner shares its two STEP fixtures with the packaged worker.
+// The test runner shares its STEP fixtures with the packaged worker.
 const slots = process.argv.slice(2)
 for (const worker of [false, true]) {
   for (const [index, slot] of slots.entries()) {
-    const expressID = index === 0 ? 17n : 18n
-    const coordinates = index === 0 ? [0, 511.99998, 0] : [1, 0, 0]
+    const expressID = index === 1 ? 18n : 17n
+    const coordinates = index === 1 ? [1, 0, 0] : [0, index === 3 ? 511.950007 : 511.99998, 0]
+    const siblings = index >= 2
     const slotted = await runtime.openSession(Buffer.from(slot, 'base64'), { worker })
     try {
       const { renderData } = await slotted.prepareSnapshot()
-      assert.deepEqual(ids(renderData), [90n, 100n])
+      assert.deepEqual(ids(renderData), siblings ? [90n, 100n, 100n] : [90n, 100n])
       await slotted.enterEditing()
       const options = { modelOrigin: renderData.modelOrigin }
       const scene = await slotted.openGeometryRefreshScene({ ...options, sceneProducts: 2, cacheState: 'snapshot' })
@@ -33,9 +34,11 @@ for (const worker of [false, true]) {
       assert.ok(row >= 0)
       if (result.kind === 'patch') await slotted.publishGeometryRefresh(scene, result)
       const fresh = (await slotted.prepareEditedGeometry(options)).renderData
-      assert.deepEqual(shown.instances.matrices.slice(16 * row, 16 * row + 16), fresh.instances.matrices.slice(16, 32))
-      const y = shown.instances.matrices[16 * row + 13]
-      assert.equal(Math.fround(y + Math.fround(0.000025)) - y, 2 ** -15)
+      assert.deepEqual(shown.instances.matrices.slice(16 * row), fresh.instances.matrices.slice(16))
+      if (!siblings) {
+        const y = shown.instances.matrices[16 * row + 13]
+        assert.equal(Math.fround(y + Math.fround(0.000025)) - y, 2 ** -15)
+      }
       await slotted.closeGeometryRefreshScene(scene)
     } finally { slotted.dispose() }
   }
@@ -240,6 +243,40 @@ for (const mode of ['direct', 'local', 'worker']) {
     } finally { if (mode === 'direct') model.close(); else model.dispose() }
   }
 
+  // Stage a replacement table before publication. Appending the patch
+  // puts #78 in the row that the concurrent one-shot uses for #83.
+  const replacement = mode === 'direct' ? await runtime.open(walls) : await runtime.openSession(walls, { worker: mode === 'worker' })
+  try {
+    const commit = edits => mode === 'direct' ? replacement.edit.commit(edits) : replacement.commit(edits)
+    const { renderData } = await replacement.prepareEditedGeometry()
+    const prior = await replacement.openGeometryRefreshScene({ modelOrigin: renderData.modelOrigin, sceneProducts: 5 })
+    await commit([{ expressID: 50n, attribute: 3, value: { kind: 'real64', value: 9 } }])
+    const other = await replacement.prepareEditedGeometry({ modelOrigin: prior.frame.origin })
+    const patch = await replacement.refreshGeometry(prior, { scenePercent: 100 })
+    assert.equal(patch.kind, 'patch')
+    const shown = [...ids(renderData).filter(id => !patch.products.includes(id)), ...ids(patch.renderData)]
+    assert.deepEqual(shown, [67n, 77n, 83n, 78n, 54n])
+    const options = {
+      expectedRevision: patch.contentRevision, sceneProducts: shown.length,
+      cacheState: other.stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: other.stats.cacheBailedOut,
+    }
+    const staged = await replacement.openGeometryRefreshScene({ ...options, modelOrigin: patch.renderData.modelOrigin })
+    const exact = await replacement.openGeometryRefreshScene({ ...options, modelOrigin: other.renderData.modelOrigin })
+    await replacement.closeGeometryRefreshScene(await replacement.publishGeometryRefresh(prior, patch))
+    await commit([moveEastWall])
+    const routed = await replacement.refreshGeometry(staged, { scenePercent: 100 })
+    assert.equal(routed.kind, 'patch')
+    assert.deepEqual(ids(routed.renderData), [77n, 83n])
+    await replacement.discardGeometryRefresh(routed)
+    await replacement.closeGeometryRefreshScene(staged)
+    const move = await replacement.refreshGeometry(exact)
+    assert.equal(move.kind, 'moves')
+    assert.deepEqual(Array.from(move.rows, row => ids(other.renderData)[row]), [83n])
+    assert.equal(shown[move.rows[0]], 78n)
+    await replacement.discardGeometryRefresh(move)
+    await replacement.closeGeometryRefreshScene(exact)
+  } finally { if (mode === 'direct') replacement.close(); else replacement.dispose() }
+
   const model = mode === 'direct' ? await runtime.open(walls) : await runtime.openSession(walls, { worker: mode === 'worker' })
   const commit = edits => mode === 'direct' ? model.edit.commit(edits) : model.commit(edits)
   try {
@@ -267,11 +304,12 @@ for (const mode of ['direct', 'local', 'worker']) {
     assert.equal(summary.finished, true)
     assert.equal(summary.resourceExclusions, 0)
     assert.deepEqual(shown, [54n, 67n, 77n, 78n, 83n])
-    scene = await model.publishGeometryRefresh(scene, patch)
     const options = {
       expectedRevision: summary.revision, modelOrigin: summary.frame.origin, sceneProducts: summary.renderedProducts,
       cacheState: summary.cache.enabled ? 'enabled' : 'disabled', cacheBailedOut: summary.cache.bailedOut,
     }
+    const staged = await model.openGeometryRefreshScene(options)
+    scene = await model.publishGeometryRefresh(scene, patch)
     const reopened = await model.openGeometryRefreshScene(options)
     const reused = await model.openGeometryRefreshScene({ ...options, modelOrigin: other.renderData.modelOrigin })
     // A later one-shot can register its own table without re-enabling row
@@ -282,7 +320,7 @@ for (const mode of ['direct', 'local', 'worker']) {
     const oneShot = await model.openGeometryRefreshScene({ ...options, modelOrigin: fresh.renderData.modelOrigin })
     const again = await model.openGeometryRefreshScene({ ...options, modelOrigin: [...options.modelOrigin] })
     await commit([moveEastWall])
-    for (const active of [reopened, reused, again]) {
+    for (const active of [staged, reopened, reused, again]) {
       const result = await model.refreshGeometry(active, { scenePercent: 100 })
       assert.equal(result.kind, 'patch')
       assert.deepEqual(ids(result.renderData), [77n, 83n])

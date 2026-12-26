@@ -185,13 +185,13 @@ const Session = struct {
         const storage = self.displayed.render_storage;
         const products = try a.alloc(u64, storage.instance_entity_indices.len);
         defer a.free(products);
-        const precision = try a.alloc([4]f32, products.len);
+        const precision = try a.alloc(refresh.MeshPrecision.Summary, products.len);
         defer a.free(precision);
         for (storage.instance_entity_indices, products, precision) |entity, *id, *summary| {
             id.* = storage.entity_express_ids[entity];
             // The two mapped occurrences share the fixture's 0.5 m cube.
             // Only certify that upload, with a conservative 1 mm radius.
-            summary.* = if (id.* == 93 or id.* == 97) .{ 0.5, 0.5, 0.5, 0.001 } else @splat(0);
+            summary.* = if (id.* == 93 or id.* == 97) .{ -0.5, -0.5, -0.5, 0.001, 0.5, 0.5, 0.5 } else @splat(0);
         }
         const scene = try refresh.Scene.open(a, self.scene.snapshot, self.context(), .{
             .flags = flags,

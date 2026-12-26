@@ -2,11 +2,11 @@ import type { WasmRawApi } from '../abi/raw-api.js'
 import type { IfcRenderData } from '../tables/render-data.types.js'
 
 /** Inspect each shared mesh once, before worker transfer or snapshot release.
- * Only absolute coordinate maxima and a local perturbation radius survive.
+ * Only local bounds and a perturbation radius survive.
  * A zero radius means the whole update needs ordinary refresh. */
 export function captureRefreshPrecision(raw: WasmRawApi, data: IfcRenderData, sealed: boolean): Float32Array {
   const { geometries: table, vertexStride: stride } = data
-  const meshes = new Float32Array(4 * table.count)
+  const meshes = new Float32Array(7 * table.count)
   for (let g = 0; g < table.count; g++) {
     const first = table.vertexOffsets[g]!, count = table.vertexCounts[g]!
     const start = table.indexOffsets[g]!, length = table.indexCounts[g]!
@@ -16,12 +16,12 @@ export function captureRefreshPrecision(raw: WasmRawApi, data: IfcRenderData, se
     const vertices = data.vertexChunks[table.vertexChunkIndices[g]!]!
     const indices = data.indexChunks[table.indexChunkIndices[g]!]!
     raw.refreshPrecision(vertices.subarray(first * stride, (first + count) * stride),
-      indices.subarray(start, start + length), stride, first, meshes, 4 * g, sealed)
+      indices.subarray(start, start + length), stride, first, meshes, 7 * g, sealed)
   }
-  const precision = new Float32Array(4 * data.instances.count)
+  const precision = new Float32Array(7 * data.instances.count)
   for (let i = 0; i < data.instances.count; i++) {
-    const base = 4 * data.instances.geometryIndices[i]!
-    for (let j = 0; j < 4; j++) precision[4 * i + j] = meshes[base + j]!
+    const base = 7 * data.instances.geometryIndices[i]!
+    for (let j = 0; j < 7; j++) precision[7 * i + j] = meshes[base + j]!
   }
   return precision
 }

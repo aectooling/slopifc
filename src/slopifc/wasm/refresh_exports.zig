@@ -49,7 +49,7 @@ pub const SceneOptionsV3 = extern struct {
     /// out, 2 ran without a bailout.
     bail: u32 = 0,
     /// Optional transfer buffer: one u64 product per instance followed
-    /// by column-major [16]f32 matrices, then [4]f32 precision summaries.
+    /// by column-major [16]f32 matrices, then [7]f32 precision summaries.
     instances: u32 = 0,
     instance_count: u32 = 0,
 };
@@ -188,14 +188,14 @@ pub export fn slopifc_wasm_edit_refresh_scene_open(handle: u32, pin_id: u32, own
     const o = readOptions(SceneOptionsV3, options_ptr) orelse return mem.fail(.invalid_argument, "invalid refresh scene options pointer", .{});
     if (o.version != 3 or o.cache > 3 or o.bail > 2 or o.has_origin > 1) return mem.fail(.invalid_argument, "invalid refresh scene options", .{});
     const instances: ?refresh.Instances = if (o.instance_count == 0) null else blk: {
-        const Row = [11]u64;
+        const Row = [@sizeOf(u64) + @sizeOf([16]f32) + @sizeOf(refresh.MeshPrecision.Summary)]u8;
         if (o.instances == 0 or o.instances % 8 != 0 or o.instance_count > std.math.maxInt(u32) / @sizeOf(Row))
             return mem.fail(.invalid_argument, "invalid refresh instances", .{});
         const ids: [*]const u64 = @ptrFromInt(mem.addressOf(o.instances));
         if (!mem.validSlice(Row, ids, o.instance_count) or (!types.is_wasm and @as(u64, o.instances) + @sizeOf(Row) * @as(u64, o.instance_count) > @sizeOf(@TypeOf(mem.statics))))
             return mem.fail(.invalid_argument, "invalid refresh instances span", .{});
         const matrices: [*]const [16]f32 = @ptrCast(ids + o.instance_count);
-        const precision: [*]const [4]f32 = @ptrCast(matrices + o.instance_count);
+        const precision: [*]const refresh.MeshPrecision.Summary = @ptrCast(matrices + o.instance_count);
         break :blk .{ .products = ids[0..o.instance_count], .matrices = matrices[0..o.instance_count], .precision = precision[0..o.instance_count] };
     };
     for (o.origin) |value| if (!std.math.isFinite(value)) return mem.fail(.invalid_argument, "refresh scene origin must be finite", .{});
@@ -463,15 +463,15 @@ pub export fn slopifc_wasm_edit_refresh_discard(handle: u32, patch_id: u32, owne
     return ok;
 }
 
-/// 5: certify nonincident features while the mesh is available.
+/// 6: include local bounds for clearance between sibling instances.
 export fn slopifc_wasm_edit_refresh_version() u32 {
-    return 5;
+    return 6;
 }
 
 /// One geometry in a chunk-local index space. No allocation or memory
 /// growth: the caller can borrow a sealed upload directly.
-export fn slopifc_wasm_edit_refresh_precision(vertices: [*]align(1) const f32, floats: u32, stride: u32, indices: [*]align(1) const u32, count: u32, first: u32, out: *align(1) [4]f32) i32 {
-    if (mem.validateOutput([4]f32, out, "invalid refresh precision output")) |s| return s;
+export fn slopifc_wasm_edit_refresh_precision(vertices: [*]align(1) const f32, floats: u32, stride: u32, indices: [*]align(1) const u32, count: u32, first: u32, out: *align(1) refresh.MeshPrecision.Summary) i32 {
+    if (mem.validateOutput(refresh.MeshPrecision.Summary, out, "invalid refresh precision output")) |s| return s;
     if (@intFromPtr(vertices) % 4 != 0 or @intFromPtr(indices) % 4 != 0 or
         !mem.validSlice(f32, vertices, floats) or !mem.validSlice(u32, indices, count))
         return mem.fail(.invalid_argument, "invalid refresh mesh span", .{});

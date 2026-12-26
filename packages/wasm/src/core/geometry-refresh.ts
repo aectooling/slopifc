@@ -158,6 +158,7 @@ export function refreshEditedGeometry(raw: WasmRawApi, memory: WebAssembly.Memor
 /** The owner's register of open streams, so it can detach them on close or trap. */
 export interface StreamHooks {
   opened(stream: import('./geometry-stream.types.js').IfcEditedGeometryStream, detach: () => void): void
+  reading(revision: bigint): void
   closed(stream: import('./geometry-stream.types.js').IfcEditedGeometryStream): void
 }
 
@@ -182,7 +183,11 @@ function beginFullStream(
   const owner = scene.owner
   try {
     const created = createEditedGeometryStream(raw, memory, toRevision, {
-      next: active => active.refreshFullNext(handle, token, owner),
+      next: active => {
+        // Discarding an unread stream exposes no competing rows.
+        streams?.reading(toRevision)
+        return active.refreshFullNext(handle, token, owner)
+      },
       info: active => active.refreshFullInfo(handle, token, owner),
       // The patch outlives its stream until publish or discard.
       close: () => {},

@@ -80,7 +80,11 @@ For a fresh full edited preparation, pass its own `renderData.modelOrigin`
 array when registering the table, even for unrebased geometry. The SDK
 uses that array to identify the preparation if multiple tables can share a
 revision and frame. A copied or omitted origin then gives ordinary refresh.
-Use the stream summary's frame when registering streamed rows.
+Use the stream summary's frame when registering streamed rows. A host
+can stage a second scene before publishing a refresh. Returning a patch
+or moves, or starting to read a full refresh stream, therefore rules out
+inferring row order for that revision even before publication. Discarding
+an unread stream exposes no competing rows.
 
 Immutable and edited iterators, streams, selected preparations and read
 views can place two products in a different order from a one-shot table,
@@ -130,8 +134,8 @@ composed stretch differently, change the segment count or push a curve
 over `maxSegments`.
 
 Before the full table is released, the SDK checks each unique mesh once.
-It stores four float32 values per instance (16 bytes) for the local
-coordinate magnitudes and a safe displacement radius. The radius accounts
+It stores seven float32 values per instance (28 bytes) for the local
+minimum and maximum coordinates and a safe displacement radius. The radius accounts
 for triangle altitude, signed volume and clearance between nonincident
 features. A narrow slot can close between the ends of two edges even if
 all vertices stay distinct. The check treats coincident split normals as
@@ -146,6 +150,14 @@ The check accepts up to 4,096 vertices and 6,144 indices per mesh.
 It examines at most 200,000 candidate pairs. A larger or inconclusive
 mesh gets a zero radius.
 No vertex or index buffers are retained or transferred for a move.
+
+Rows of one product can round their translations independently. The core
+checks each pair of that product's transformed bounding boxes in both the
+original and target positions. It expands each box by the 0.1 mm movement
+error budget and a bound on float32 evaluation error. If no world axis
+separates a pair, the whole update uses ordinary refresh, even if the
+actual solids might be disjoint. The check accepts up to 64 rows per
+product and charges one visit per pair. Single-row products skip it.
 
 On each move, the core bounds float32 rounding using the original and
 target matrices, including rotation, mapped scales and the mesh extent.
@@ -164,4 +176,4 @@ Moves bypass `maxProducts` and `scenePercent`. The reverse index and
 direction and profile checks, and instance rows.
 `maxRequestBytes` limits the result to 68 bytes per row. The first refresh
 may build the index. Use `prepareDeleteIndex()` before interaction to warm
-it. The refresh WASM ABI is version 5.
+it. The refresh WASM ABI is version 6.

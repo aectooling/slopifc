@@ -42,9 +42,7 @@ pub const Kind = enum(u3) {
 pub const Instances = struct {
     products: []const u64,
     matrices: []const [16]f32,
-    /// Absolute local coordinate maxima and a safe local perturbation radius
-    /// from the uploaded mesh. A zero radius means no proof for this row.
-    precision: []const [4]f32,
+    precision: []const MeshPrecision.Summary,
 };
 
 /// Geometry-local certificate computed once, while the full table is still
@@ -54,7 +52,10 @@ pub const MeshPrecision = struct {
     pub const max_vertices = 4096;
     pub const max_indices = 6144;
     const max_pairs = 200_000;
-    const unknown: [4]f32 = @splat(0);
+    /// Local minimum, safe perturbation radius, local maximum. The bounds
+    /// include any offset baked into the vertices. Zero radius means unknown.
+    pub const Summary = [7]f32;
+    const unknown: Summary = @splat(0);
 
     vertices: []const f32,
     stride: usize,
@@ -109,7 +110,7 @@ pub const MeshPrecision = struct {
         return vec.dot(v, v);
     }
 
-    pub fn summarize(self: MeshPrecision, indices: []const u32, first: u32) [4]f32 {
+    pub fn summarize(self: MeshPrecision, indices: []const u32, first: u32) Summary {
         @setFloatMode(.strict);
         if ((self.stride != 3 and self.stride != 6) or self.vertices.len % self.stride != 0 or
             indices.len == 0 or indices.len % 3 != 0 or indices.len > max_indices) return unknown;
@@ -122,12 +123,14 @@ pub const MeshPrecision = struct {
         var order: [max_vertices]u16 = undefined;
         var rank: [max_vertices]u16 = undefined;
         var edges: [max_indices]u32 = undefined;
-        var extent: Vec = @splat(0);
+        var min = self.point(0);
+        var max = min;
         for (0..count) |i| {
             order[i] = @intCast(i);
             for (self.point(i), 0..) |x, j| {
                 if (!std.math.isFinite(x)) return unknown;
-                extent[j] = @max(extent[j], @abs(x));
+                min[j] = @min(min[j], x);
+                max[j] = @max(max[j], x);
             }
         }
         host.wasm_sort.sortUnstable(u16, order[0..count], self, less);
@@ -174,7 +177,7 @@ pub const MeshPrecision = struct {
         // two disjoint edges meeting. Each feature moves by at most the
         // maximum displacement of its vertices. Reserve a factor of two
         // and roundoff in the projected intervals and norm.
-        const margin = 32 * std.math.floatEps(f64) * @max(extent[0], extent[1], extent[2]);
+        const margin = 32 * std.math.floatEps(f64) * @max(-min[0], -min[1], -min[2], max[0], max[1], max[2]);
         var pairs: usize = 0;
         for (0..indices.len / 3) |i| {
             const tri = indices[i * 3 ..][0..3];
@@ -236,7 +239,10 @@ pub const MeshPrecision = struct {
                 if (!(radius > 0)) return unknown;
             }
         }
-        return .{ @floatCast(extent[0]), @floatCast(extent[1]), @floatCast(extent[2]), @floatCast(radius * (1 - 0x1p-23)) };
+        return .{
+            @floatCast(min[0]), @floatCast(min[1]), @floatCast(min[2]), @floatCast(radius * (1 - 0x1p-23)),
+            @floatCast(max[0]), @floatCast(max[1]), @floatCast(max[2]),
+        };
     }
 };
 
@@ -500,22 +506,26 @@ fn basisDefect(axes: [3]Vec) f64 {
     return defect;
 }
 
+const max_displacement = 0.0001;
+
 /// Bound the point error of a binary32 affine evaluation in any order.
 /// Linear coefficient rounding and shader arithmetic can change shape.
 /// A common translation's serialization error only affects displacement.
-fn precisionSafe(original: [16]f32, moved_matrix: [16]f32, precision: [4]f32, relative_error: f64, translation_error: f64) bool {
+fn precisionSafe(original: [16]f32, moved_matrix: [16]f32, precision: MeshPrecision.Summary, relative_error: f64, translation_error: f64) bool {
     @setFloatMode(.strict);
-    for (precision) |v| if (!std.math.isFinite(v) or v < 0) return false;
-    if (precision[3] == 0) return false;
+    for (precision) |v| if (!std.math.isFinite(v)) return false;
+    if (precision[3] <= 0) return false;
     var old: Vec = @splat(0);
     var new: Vec = @splat(0);
     var columns: [3]Vec = undefined;
     for (0..3) |c| {
+        if (precision[c] > precision[c + 4]) return false;
+        const magnitude = @max(@abs(precision[c]), @abs(precision[c + 4]));
         for (0..3) |i| {
             const at = 4 * c + i;
             columns[c][i] = moved_matrix[at];
-            old[i] += @abs(@as(f64, original[at])) * precision[c];
-            new[i] += @abs(columns[c][i]) * precision[c];
+            old[i] += @abs(@as(f64, original[at])) * magnitude;
+            new[i] += @abs(columns[c][i]) * magnitude;
         }
     }
     // Gershgorin bounds for LᵀL account for mapped scales and reflections.
@@ -553,8 +563,47 @@ fn precisionSafe(original: [16]f32, moved_matrix: [16]f32, precision: [4]f32, re
     }
     const error_radius = vec.length(evaluation);
     const displacement = translation_error + basis_error + error_radius + u * (vec.length(old) + vec.length(new));
-    return displacement <= 0.0001 and error_radius + coefficients < precision[3] * lower / @sqrt(upper);
+    return displacement <= max_displacement and error_radius + coefficients < precision[3] * lower / @sqrt(upper);
 }
+
+/// Different rows round their translations independently. Enclose each
+/// transformed local box, allowing the full per-row displacement budget
+/// and binary32 evaluation even for the original display. A separating
+/// world axis is sufficient. Overlapping boxes are inconclusive.
+const Bounds = struct {
+    low: Vec,
+    high: Vec,
+
+    fn of(matrix: [16]f32, precision: MeshPrecision.Summary) Bounds {
+        @setFloatMode(.strict);
+        var box: Bounds = undefined;
+        for (0..3) |i| {
+            var low: f64 = matrix[12 + i];
+            var high = low;
+            var magnitude = @abs(low);
+            for (0..3) |j| {
+                const coefficient: f64 = matrix[4 * j + i];
+                const a = coefficient * precision[j];
+                const b = coefficient * precision[4 + j];
+                low += @min(a, b);
+                high += @max(a, b);
+                magnitude += @max(@abs(a), @abs(b));
+            }
+            const margin = max_displacement + 4 * 0x1p-24 * 1.00001 * magnitude;
+            box.low[i] = low - margin;
+            box.high[i] = high + margin;
+        }
+        return box;
+    }
+
+    fn separated(a: Bounds, b: Bounds) bool {
+        for (0..3) |i| if (a.high[i] < b.low[i] or b.high[i] < a.low[i]) return true;
+        return false;
+    }
+};
+
+const max_siblings = 64;
+const Sibling = struct { original: Bounds, target: Bounds };
 
 const Product = struct {
     original: ?Transform,
@@ -566,7 +615,7 @@ pub const Layout = struct {
     products: roles.LiveMap(u64, Product) = .empty,
     next: []u32 = &.{},
     matrices: [][16]f32 = &.{},
-    precision: [][4]f32 = &.{},
+    precision: []MeshPrecision.Summary = &.{},
     scale: f64,
     frame: Frame,
 
@@ -581,7 +630,7 @@ pub const Layout = struct {
         var self: Layout = .{ .scale = host.units.resolveLength(&globals.file).scale_to_metres, .frame = frame };
         errdefer self.deinit(a);
         self.matrices = try a.dupe([16]f32, instances.matrices);
-        self.precision = try a.dupe([4]f32, instances.precision);
+        self.precision = try a.dupe(MeshPrecision.Summary, instances.precision);
         self.next = try a.alloc(u32, instances.products.len);
         var i = instances.products.len;
         while (i != 0) {
@@ -619,7 +668,7 @@ pub const Layout = struct {
 
     /// Apply target * inverse(original) on the left, preserving every
     /// instance's local mapping, scale, reflection and mesh anchor.
-    fn moved(self: *const Layout, before: Transform, after: Transform, matrix: [16]f32, precision: [4]f32) ?[16]f32 {
+    fn moved(self: *const Layout, before: Transform, after: Transform, matrix: [16]f32, precision: MeshPrecision.Summary) ?[16]f32 {
         @setFloatMode(.strict);
         const from = self.origin(before);
         const to = self.origin(after);
@@ -672,6 +721,7 @@ pub const Layout = struct {
             };
             if (product.original == null) return null;
             if (!analysis.visited.contains(reference(p, row, 5) orelse return null)) continue;
+            if (product.count > max_siblings) return null;
             count += product.count;
         }
         if (count == 0) return null;
@@ -696,11 +746,24 @@ pub const Layout = struct {
                 .after = asMatrix(target),
             };
             if (!try movableShape(analysis, row, product.count, rotation)) return null;
+            var siblings: [max_siblings]Sibling = undefined;
+            const start = i;
             var index = product.first;
             while (index != end) : (index = self.next[index]) {
                 try analysis.visit();
                 rows[i] = index;
                 matrices[i] = self.moved(product.original.?, target, self.matrices[index], self.precision[index]) orelse return null;
+                if (product.count > 1) {
+                    const current: Sibling = .{
+                        .original = Bounds.of(self.matrices[index], self.precision[index]),
+                        .target = Bounds.of(matrices[i], self.precision[index]),
+                    };
+                    for (siblings[0 .. i - start]) |other| {
+                        try analysis.visit();
+                        if (!current.original.separated(other.original) or !current.target.separated(other.target)) return null;
+                    }
+                    siblings[i - start] = current;
+                }
                 i += 1;
             }
         }
