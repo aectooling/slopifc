@@ -2,6 +2,7 @@ import { compileSlopIfcModule, planMemoryLayout, readModuleMemoryInfo, validateC
 import { prepareSnapshot } from '../snapshot/snapshot.js'
 import { createModelSession, openModelSession } from '../snapshot/session.js'
 import { compareFiles } from './compare.js'
+import { generateGlobalId } from './global-id.js'
 import { SLOPIFC_WASM_ABI_VERSION } from '../abi/constants.js'
 import { SLOPIFC_VERSION } from './version.js'
 import type { CreateSlopIfcOptions, SlopIfcEngine, SlopIfcRuntime } from './runtime.types.js'
@@ -35,6 +36,7 @@ export async function createSlopIfc(
   const runtime: SlopIfcRuntime = {
     version: SLOPIFC_VERSION,
     abiVersion: SLOPIFC_WASM_ABI_VERSION,
+    generateGlobalId,
     ...engine,
     prepareSnapshot(input, options = {}) {
       return prepareSnapshot(engine, input, options, createOptions)

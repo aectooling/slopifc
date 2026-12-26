@@ -6,7 +6,8 @@ import { copyArray, copyBytes, copyEditValue, editEntityId, encodeEditAttributes
 import type { IfcAttributeEdit, IfcDeleteTarget } from '../snapshot/editing.types.js'
 import { type WasmRawApi } from '../abi/raw-api.js'
 import { builderAbortReason, copyMappedItemColumns, copyProductColumns, copySweptSolidColumns, encodeProductNames, globalIdBytes, productEntropyBytes, type IfcBuilderOptions, type IfcMappedItemColumns, type IfcMappedItemResult, type IfcProductColumns, type IfcProductResult, type IfcSweptSolidColumns, type IfcSweptSolidResult, brepEncoding, copyAnalyticBrepColumns, type IfcAnalyticBrepColumns, type IfcAnalyticBrepOptions, type IfcAnalyticBrepResult } from './builders.js'
-import { attributeBatchFailure, editErrorContext, IfcAbiError, IfcClosedModelError, IfcEnvironmentError, IfcError, IfcInvalidArgumentError, IfcInvalidStateError, IfcOutOfMemoryError, IfcStaleRevisionError, namedEditError, type IfcEditErrorDetails } from '../errors.js'
+import { attributeBatchFailure, editErrorContext, IfcAbiError, IfcClosedModelError, IfcError, IfcInvalidArgumentError, IfcInvalidStateError, IfcOutOfMemoryError, IfcStaleRevisionError, type IfcEditErrorDetails } from '../errors.js'
+import { entropyBytes, randomPoolBytes } from './entropy.js'
 import { abortReason, copyPrepareDeleteIndexOptions, DELETE_INDEX_CHUNK_ROWS, isPromiseLike, notifyObserver, type IfcDeleteIndexBudget, type IfcDeleteIndexInfo, type IfcPrepareDeleteIndexOptions } from './delete-index.js'
 import { copyPlacedProduct, encodeBootstrap, encodeHeaderStamp, encodePlacedProduct, encodeStoreys, type IfcAddStoreysOptions, type IfcBootstrapOptions, type IfcBootstrapResult, type IfcDeletePlanRow, type IfcHeaderStamp, type IfcPlacedProduct, type IfcProductDeletePlan, type IfcStorey } from './authoring.js'
 import type { IfcTriangleMeshColumns, IfcTriangleMeshOptions, IfcTriangleMeshResult } from './triangle-meshes.js'
@@ -214,28 +215,14 @@ function builderSignal(options?: { readonly signal?: AbortSignal }): AbortSignal
   return signal
 }
 
-function randomPool(length: number, supplied?: Uint8Array): Extract<EditValue, { kind: 'binary' }> {
-  const bytes = supplied === undefined ? new Uint8Array(length) : copyBytes(supplied, 'randomBytes')
-  if (supplied === undefined && length > 0) {
-    const crypto = globalThis.crypto
-    if (typeof crypto?.getRandomValues !== 'function') {
-      throw Object.assign(new IfcEnvironmentError('Host crypto.getRandomValues is unavailable. Supply randomBytes explicitly.'), {
-        code: 'missing_entropy' as const, requiredRandomBytes: length,
-      })
-    }
-    for (let offset = 0; offset < bytes.length; offset += 65536) crypto.getRandomValues(bytes.subarray(offset, offset + 65536))
-  }
+function binary(bytes: Uint8Array): Extract<EditValue, { kind: 'binary' }> {
   return { kind: 'binary', bytes, bitLength: BigInt(bytes.length * 8) }
 }
+function randomPool(length: number, supplied?: Uint8Array) {
+  return binary(randomPoolBytes(length, supplied))
+}
 function entropy(length: number, input?: Uint8Array, exact = true) {
-  // Copy once from internal slots before reading the length (subclasses can't fake it).
-  const supplied = input === undefined ? undefined : copyBytes(input, 'randomBytes')
-  if (supplied !== undefined) {
-    if (exact && supplied.length < length) namedEditError('insufficient_entropy', `Need at least ${length} random bytes`,
-      { requiredRandomBytes: length }, 'Supply the requested number of random bytes or omit randomBytes for automatic entropy.')
-    if (exact ? supplied.length !== length : supplied.length % 16 !== 0) throw new IfcInvalidArgumentError(`expected ${length} random bytes`)
-  }
-  return randomPool(length, supplied)
+  return binary(entropyBytes(length, input, exact))
 }
 const list = (values: readonly EditValue[]): EditValue => ({ kind: 'list', values })
 const ref = (expressID: bigint | number): EditValue => ({ kind: 'ref', expressID: editEntityId(expressID) })
@@ -406,7 +393,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
           const copy = copyProductColumns(columns)
           const needed = copy.globalIds === undefined ? productEntropyBytes(copy) : 16 * copy.kinds.length
           const randomBytes = copy.globalIds !== undefined ? globalIdBytes(copy.globalIds, copy.kinds.length, copy.randomBytes)
-            : copy.randomBytes === undefined ? randomPool(needed).bytes
+            : copy.randomBytes === undefined ? randomPoolBytes(needed)
             : copy.randomBytes
           const names = encodeProductNames(copy.names)
           const signal = builderSignal(options)
@@ -706,7 +693,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
       const fields = raw().editBim(handle, command, payload())
       if (command) changed()
       return { fields, revision: raw().editRevision(handle) }
-    }), (n, bytes) => randomPool(n, bytes).bytes),
+    }), randomPoolBytes),
     previewProductDelete(ids, options) {
       const targets = copyArray(ids, editEntityId)
       return publish(copyMutationOptions(options), () => {
@@ -754,7 +741,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
         const body = bodies.find(entity => entity.getString('TargetView') === 'MODEL_VIEW') ?? bodies[0]
         if (!body) throw new IfcInvalidArgumentError('This model has no 3D Body representation context.')
         const owner = storey.getRef('OwnerHistory')?.getExpressID()
-        const id = raw().editCreateProduct(handle, encodePlacedProduct(product, body.getExpressID(), owner, randomPool(32).bytes))
+        const id = raw().editCreateProduct(handle, encodePlacedProduct(product, body.getExpressID(), owner, randomPoolBytes(32)))
         changed()
         return id
       })
@@ -920,7 +907,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
     prepareReferenceIndex(capBytes) { assertEditable(); raw().editPrepare(handle, capBytes) },
     releaseReferenceIndex() { assertEditable(); raw().editIndexRelease(handle) },
     getReferenceIndexInfo() { assertEditable(); return raw().editIndexInfo(handle) },
-    generateGlobalId(randomBytes) { assertEditable(); return raw().editGlobalId(entropy(16, randomBytes).bytes) },
+    generateGlobalId(randomBytes) { assertEditable(); return raw().editGlobalId(entropyBytes(16, randomBytes)) },
     updateRelationshipMembers(input, options) {
       assertIdle()
       const settings = copyMutationOptions(options)
