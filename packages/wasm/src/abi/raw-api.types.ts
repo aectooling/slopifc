@@ -570,7 +570,7 @@ export interface RawLiveStats {
   projectionBytes: number
 }
 
-/** SceneOptionsV2 (`wasm/refresh_exports.zig`). */
+/** SceneOptionsV3 (`wasm/refresh_exports.zig`). */
 export interface RawRefreshSceneOptions {
   flags: number
   /** The displayed scene's rebase origin (metres), when it is rebased. */
@@ -582,7 +582,7 @@ export interface RawRefreshSceneOptions {
   /** The displayed preparation's bailout: 0 unknown, 1 bailed out, 2 none. */
   bail: 0 | 1 | 2
   /** Original scene order. The native scene takes its own copy. */
-  instances?: { products: BigUint64Array; matrices: Float32Array } | undefined
+  instances?: { products: BigUint64Array; matrices: Float32Array; precision: Float32Array } | undefined
 }
 
 /** SceneInfoV1: a displayed scene's revision, frame and cache record. */

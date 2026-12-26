@@ -6,6 +6,7 @@ const host = @import("cold_host.zig").edit_cold_dependencies;
 const pin = host.pin;
 const roles = host.role_index;
 const placement = host.compare_placement;
+const vec = host.geom.PolyContext.vec;
 const Transform = placement.Transform;
 const Frame = host.geom_prepared_geometry.RenderFrame;
 const Allocator = std.mem.Allocator;
@@ -40,6 +41,9 @@ pub const Kind = enum(u3) {
 pub const Instances = struct {
     products: []const u64,
     matrices: []const [16]f32,
+    /// Absolute local coordinate maxima and a safe local perturbation radius
+    /// from the uploaded mesh. A zero radius means no proof for this row.
+    precision: []const [4]f32,
 };
 
 pub const Moves = struct {
@@ -121,9 +125,14 @@ fn resolve(p: *const pin.Borrow, product: pin.Row, budget: anytype) !?Transform 
         const point = vector(p, axis, 0, dim, null) orelse return null;
         const z = if (dim == 3) vector(p, axis, 1, dim, .{ 0, 0, 1 }) orelse return null else Vec{ 0, 0, 1 };
         const x = vector(p, axis, if (dim == 3) 2 else 1, dim, .{ 1, 0, 0 }) orelse return null;
-        const basis = placement.axisTransform(point, z, x) orelse return null;
+        // Match mapping.placement3Basis, including the renderer's rejection
+        // of a short projected RefDirection. The compare reader accepts
+        // shorter vectors, for which the rendered placement can be absent.
+        const zn = vec.normalize(z) orelse return null;
+        const xn = vec.normalize(vec.sub(x, vec.scale(zn, vec.dot(x, zn)))) orelse return null;
+        const basis: Transform = .{ .origin = point, .axes = .{ xn, vec.cross(zn, xn), zn } };
         // Near-parallel axes can leave an ill-conditioned projected X.
-        if (@abs(dot(basis.axes[0], basis.axes[2])) > 1e-10) return null;
+        if (@abs(vec.dot(xn, zn)) > vec.normalization_tolerance) return null;
         result = Transform.compose(basis, result);
         const parent = p.value(local, &.{0}) catch return null;
         if (parent.kind == .omitted) return result;
@@ -133,8 +142,59 @@ fn resolve(p: *const pin.Borrow, product: pin.Row, budget: anytype) !?Transform 
     return null;
 }
 
-fn dot(a: Vec, b: Vec) f64 {
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+/// Bound the point error of a binary32 affine evaluation in any order.
+/// Linear coefficient rounding and shader arithmetic can change shape.
+/// A common translation's serialization error only affects displacement.
+fn precisionSafe(original: [16]f32, moved_matrix: [16]f32, precision: [4]f32) bool {
+    @setFloatMode(.strict);
+    for (precision) |v| if (!std.math.isFinite(v) or v < 0) return false;
+    if (precision[3] == 0) return false;
+    var old: Vec = @splat(0);
+    var new: Vec = @splat(0);
+    var columns: [3]Vec = undefined;
+    for (0..3) |c| {
+        for (0..3) |i| {
+            const at = 4 * c + i;
+            columns[c][i] = moved_matrix[at];
+            old[i] += @abs(@as(f64, original[at])) * precision[c];
+            new[i] += @abs(columns[c][i]) * precision[c];
+        }
+    }
+    // Gershgorin bounds for LᵀL account for mapped scales and reflections.
+    // Lower bounds on distance and altitude scaling are sigma_min and
+    // sigma_min² / sigma_max (area divided by longest edge), respectively.
+    var lower: f64 = std.math.inf(f64);
+    var upper: f64 = 0;
+    for (columns, 0..) |column, i| {
+        const diagonal = vec.dot(column, column);
+        const off = @abs(vec.dot(column, columns[(i + 1) % 3])) + @abs(vec.dot(column, columns[(i + 2) % 3]));
+        lower = @min(lower, diagonal - off);
+        upper = @max(upper, diagonal + off);
+    }
+    if (!(lower > 0) or !std.math.isFinite(upper)) return false;
+
+    // A point passes through two matrix serializations (the original
+    // rounding rotates rigidly) and at most four binary32 operations along
+    // any path in the affine dot product. Include margin for higher orders.
+    const u: f64 = 0x1p-24 * 1.00001;
+    const coefficients = u * (vec.length(old) + vec.length(new));
+    var evaluation: Vec = undefined;
+    for (0..3) |i| {
+        old[i] += @abs(@as(f64, original[12 + i]));
+        new[i] += @abs(@as(f64, moved_matrix[12 + i]));
+        // A signed coordinate permutation needs only the final addition.
+        var terms: usize = 0;
+        var unit = true;
+        for (columns) |column| {
+            if (column[i] == 0) continue;
+            terms += 1;
+            unit = unit and @abs(column[i]) == 1;
+        }
+        evaluation[i] = (if (unit and terms == 1) u else 4 * u) * new[i];
+    }
+    const error_radius = vec.length(evaluation);
+    const displacement = error_radius + u * (vec.length(old) + vec.length(new));
+    return displacement <= 0.0001 and error_radius + coefficients < precision[3] * lower / @sqrt(upper);
 }
 
 const Product = struct {
@@ -147,11 +207,12 @@ pub const Layout = struct {
     products: roles.LiveMap(u64, Product) = .empty,
     next: []u32 = &.{},
     matrices: [][16]f32 = &.{},
+    precision: [][4]f32 = &.{},
     scale: f64,
     frame: Frame,
 
     pub fn init(a: Allocator, view: roles.View, instances: Instances, frame: Frame) !Layout {
-        if (instances.products.len != instances.matrices.len) return error.InvalidOptions;
+        if (instances.products.len != instances.matrices.len or instances.products.len != instances.precision.len) return error.InvalidOptions;
         // The same global rows and unit reader as a selected preparation.
         // No product roots, meshes, uploads or per-refresh unit scans.
         var globals: host.scoped_geometry.Projection = undefined;
@@ -161,6 +222,7 @@ pub const Layout = struct {
         var self: Layout = .{ .scale = host.units.resolveLength(&globals.file).scale_to_metres, .frame = frame };
         errdefer self.deinit(a);
         self.matrices = try a.dupe([16]f32, instances.matrices);
+        self.precision = try a.dupe([4]f32, instances.precision);
         self.next = try a.alloc(u32, instances.products.len);
         var i = instances.products.len;
         while (i != 0) {
@@ -182,6 +244,7 @@ pub const Layout = struct {
     pub fn deinit(self: *Layout, a: Allocator) void {
         self.products.deinit(a);
         a.free(self.matrices);
+        a.free(self.precision);
         a.free(self.next);
         self.* = undefined;
     }
@@ -207,15 +270,12 @@ pub const Layout = struct {
             if (translate_only and column != 3) continue;
             var v: Vec = undefined;
             for (0..3) |i| v[i] = matrix[column * 4 + i] - (if (column == 3) from[i] else 0);
-            const local = Vec{ dot(before.axes[0], v), dot(before.axes[1], v), dot(before.axes[2], v) };
+            const local = Vec{ vec.dot(before.axes[0], v), vec.dot(before.axes[1], v), vec.dot(before.axes[2], v) };
             for (0..3) |i| {
                 const rotated = if (translate_only) v[i] else after.axes[0][i] * local[0] + after.axes[1][i] * local[1] + after.axes[2][i] * local[2];
                 const n = rotated + (if (column == 3) to[i] else 0);
                 const rounded: f32 = @floatCast(n);
                 if (!std.math.isFinite(rounded)) return null;
-                // At 2^10 metres the next binary32 bin exceeds the 0.1 mm
-                // render resolution cap. Defer to full precision checks.
-                if (column == 3 and @abs(n) >= 1024) return null;
                 out[column * 4 + i] = rounded;
             }
         }
@@ -260,6 +320,7 @@ pub const Layout = struct {
                 try analysis.visit();
                 rows[i] = index;
                 matrices[i] = self.moved(product.original.?, target, self.matrices[index]) orelse return null;
+                if (!precisionSafe(self.matrices[index], matrices[i], self.precision[index])) return null;
                 i += 1;
             }
         }

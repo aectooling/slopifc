@@ -185,14 +185,25 @@ const Session = struct {
         const storage = self.displayed.render_storage;
         const products = try a.alloc(u64, storage.instance_entity_indices.len);
         defer a.free(products);
-        for (storage.instance_entity_indices, products) |entity, *id| id.* = storage.entity_express_ids[entity];
+        const precision = try a.alloc([4]f32, products.len);
+        defer a.free(precision);
+        for (storage.instance_entity_indices, products, precision) |entity, *id, *summary| {
+            id.* = storage.entity_express_ids[entity];
+            // The two mapped occurrences share the fixture's 0.5 m cube.
+            // Only certify that upload, with a conservative 1 mm radius.
+            summary.* = if (id.* == 93 or id.* == 97) .{ 0.5, 0.5, 0.5, 0.001 } else @splat(0);
+        }
         const scene = try refresh.Scene.open(a, self.scene.snapshot, self.context(), .{
             .flags = flags,
             .origin = self.frame.origin,
             .bail = self.scene.bail,
             .cache = self.scene.cache,
             .products = storage.entity_express_ids.len,
-            .instances = .{ .products = products, .matrices = std.mem.bytesAsSlice([16]f32, std.mem.sliceAsBytes(storage.instance_matrices)) },
+            .instances = .{
+                .products = products,
+                .matrices = std.mem.bytesAsSlice([16]f32, std.mem.sliceAsBytes(storage.instance_matrices)),
+                .precision = precision,
+            },
         });
         self.scene.close();
         self.scene = scene;

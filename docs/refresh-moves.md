@@ -59,8 +59,8 @@ replace a newer published revision. The arrays remain valid after release.
 Use the full snapshot's render options and `cacheState: 'snapshot'` after
 entering editing. A full `prepareEditedGeometry()` can also supply the
 displayed table. Register it at the same revision with its render options,
-origin and cache state. The SDK keeps product IDs and original instance
-matrices across worker transfers. A registered scene indexes those rows
+origin and cache state. The SDK keeps product IDs, original instance
+matrices and precision summaries across worker transfers. A registered scene indexes those rows
 and records their original product placements. It applies each target
 placement relative to that basis, preserving local body transforms, mapped
 occurrences and the scene's unit conversion. The source matrices are
@@ -79,11 +79,27 @@ prove that the changes only move products. Mixed edits, additions and
 deletions, shared shape inputs, openings including inherited cuts,
 projections, grids, alignments, unsupported or cyclic chains and ambiguous
 instances retain ordinary patch or full-refresh routing. Local and
-aggregation chains are limited to 64 levels. At a scene translation of
-1,024 metres or more on any axis, full preparation checks render precision.
+aggregation chains are limited to 64 levels. Both the original and target
+placement axes must normalize under the renderer's rules, including the
+projection of the reference direction onto the plane normal to the axis.
+
+Before the full table is released, the SDK checks each unique mesh once.
+It stores four float32 values per instance (16 bytes) for the local
+coordinate magnitudes and a safe displacement radius. The radius accounts
+for triangle altitude, separation between distinct vertices and signed
+volume. No vertex or index buffers are retained for moves.
+
+On each move, the core bounds float32 rounding using the original and
+target matrices, including rotation, mapped scales and the mesh extent.
+If any row could lose support or exceed the render precision budget, the
+whole update follows ordinary refresh. This also applies when the summary
+is inconclusive, for example on a degenerate mesh or when the bounded
+vertex search runs out of comparisons. A product missing from the table
+but still in scope with a representation gets a fresh preparation so it
+can reappear.
 
 Moves bypass `maxProducts` and `scenePercent`. The reverse index and
 `maxVisits` still apply, including placement resolution and instance rows.
 `maxRequestBytes` limits the result to 68 bytes per row. The first refresh
 may build the index. Use `prepareDeleteIndex()` before interaction to warm
-it. The refresh WASM ABI is version 3.
+it. The refresh WASM ABI is version 4.

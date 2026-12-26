@@ -97,7 +97,7 @@ export type {
  */
 export const SLOPIFC_LIVE_ABI_VERSION = 3
 /** The refresh exports (`slopifc_wasm_edit_refresh_version`) this package speaks. */
-export const SLOPIFC_REFRESH_ABI_VERSION = 3
+export const SLOPIFC_REFRESH_ABI_VERSION = 4
 
 export const RENDER_DESCRIPTOR_SIZE = 280
 export const METADATA_DESCRIPTOR_SIZE = 48
@@ -2778,7 +2778,7 @@ export function createWasmRawApi(
       if (options.origin !== undefined && (options.origin.length !== 3 || options.origin.some(v => typeof v !== 'number' || !Number.isFinite(v)))) throw new IfcInvalidArgumentError('refresh scene origin must be three finite numbers')
       const base = scratchPtr + 512
       const view = dataView()
-      view.setUint32(base, 2, true)
+      view.setUint32(base, 3, true)
       view.setUint32(base + 4, options.flags >>> 0, true)
       view.setUint32(base + 8, options.origin === undefined ? 0 : 1, true)
       view.setUint32(base + 12, options.cache, true)
@@ -2788,11 +2788,14 @@ export function createWasmRawApi(
       view.setUint32(base + 56, options.bail, true)
       const instances = options.instances
       const count = instances?.products.length ?? 0
-      if (instances && instances.matrices.length !== 16 * count) throw new IfcInvalidArgumentError('refresh requires 16 matrix entries per instance')
-      return withIDs(9 * count, ptr => {
+      if (instances && (instances.matrices.length !== 16 * count || instances.precision.length !== 4 * count)) {
+        throw new IfcInvalidArgumentError('refresh requires a matrix and precision summary per instance')
+      }
+      return withIDs(11 * count, ptr => {
         if (instances) {
           new BigUint64Array(memory.buffer, ptr, count).set(instances.products)
           new Float32Array(memory.buffer, ptr + 8 * count, 16 * count).set(instances.matrices)
+          new Float32Array(memory.buffer, ptr + 72 * count, 4 * count).set(instances.precision)
         }
         dataView().setUint32(base + 60, ptr, true)
         dataView().setUint32(base + 64, count, true)

@@ -4,6 +4,10 @@ import { createSlopIfc } from '../../dist/index.js'
 
 const wasmBinary = await readFile(new URL('../../dist/slopifc.wasm', import.meta.url))
 const runtime = await createSlopIfc({ wasmBinary })
+const ids = data => Array.from(data.instances.entityIndices, i => data.entities.expressIDs[i])
+const point = x => ({ expressID: 60n, attribute: 0, value: {
+  kind: 'list', values: [x, -2.9, 0.25].map(value => ({ kind: 'real64', value })),
+} })
 for (const worker of [false, true]) {
   const source = await readFile(new URL('../../../../examples/ifc-viewer/tests/fixtures/viewer-simple.ifc.txt', import.meta.url))
   const session = await runtime.openSession(source, { worker })
@@ -41,4 +45,39 @@ for (const worker of [false, true]) {
     assert.deepEqual(data.instances.matrices, original)
     await session.closeGeometryRefreshScene(scene)
   } finally { session.dispose() }
+
+  // The floor fixes the frame. Either side of 512 m the same 50 μm
+  // plate has two distinct rendered X positions or only one.
+  const foil = source.toString('utf8')
+    .replace('8.,6.);', '1100.,6.);')
+    .replace('#67=IFCWALL(', '#67=IFCPLATE(').replace('#62,#66,$);', '#62,#66,$,.SHEET.);')
+    .replace("'Wall profile',$,8.,0.2", "'Wall profile',$,0.00005,0.2")
+    .replace('#60=IFCCARTESIANPOINT((0.,', '#60=IFCCARTESIANPOINT((511.875,')
+    .replace(/^#11[0-4]=.*$/gm, '')
+  const plates = await runtime.openSession(new TextEncoder().encode(foil), { worker })
+  try {
+    const { renderData: data } = await plates.prepareSnapshot()
+    assert.ok(ids(data).includes(67n))
+    await plates.enterEditing()
+    const options = { modelOrigin: data.modelOrigin }
+    let scene = await plates.openGeometryRefreshScene({ ...options, cacheState: 'snapshot', sceneProducts: 4 })
+    for (const x of [512.125, 511.875]) {
+      await plates.commit([point(x)])
+      const patch = await plates.refreshGeometry(scene)
+      assert.equal(patch.kind, 'patch')
+      const present = x < 512
+      assert.deepEqual(patch.removed, present ? [] : [67n])
+      assert.deepEqual(ids(patch.renderData), present ? [67n] : [])
+      scene = await plates.publishGeometryRefresh(scene, patch)
+      await plates.closeGeometryRefreshScene(scene)
+      const fresh = (await plates.prepareEditedGeometry()).renderData
+      const fixed = (await plates.prepareEditedGeometry(options)).renderData
+      assert.equal(ids(fixed).includes(67n), present)
+      assert.deepEqual(ids(fixed), ids(fresh))
+      // Re-register even when the product has no rows. Moving back must
+      // retry its representation rather than ignoring a missing product.
+      scene = await plates.openGeometryRefreshScene({ ...options, sceneProducts: ids(fixed).length })
+    }
+    await plates.closeGeometryRefreshScene(scene)
+  } finally { plates.dispose() }
 }

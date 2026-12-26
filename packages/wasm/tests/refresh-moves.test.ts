@@ -10,11 +10,7 @@ const xyz = (expressID: bigint, ...v: number[]) => ({
   expressID, attribute: 0, value: { kind: 'list', values: v.map(value => ({ kind: 'real64', value })) } as EditValue,
 })
 
-// Two different, offset solids per product and a shared, nested placement.
-// One sibling stays still. The scene is far from the engineering origin.
-function source(count = 2, extra = '', schema = 'IFC4') {
-  const products = Array.from({ length: count }, (_, i) =>
-    `#${100 + i}=IFCPLATE('${String(i + 1).padStart(22, '0')}',$,'Plate',$,$,#25,#16,$,$);`).join('\n')
+function document(rows: string, schema = 'IFC4') {
   return new TextEncoder().encode(`ISO-10303-21;
 HEADER;
 FILE_DESCRIPTION(('refresh'),'2;1');
@@ -29,6 +25,17 @@ DATA;
 #5=IFCUNITASSIGNMENT((#4));
 #6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#3,$);
 #7=IFCPROJECT('0YvctVUKr0kugbFTf53O9L',$,'Moves',$,$,$,$,(#6),#5);
+${rows}
+ENDSEC;
+END-ISO-10303-21;`)
+}
+
+// Two different, offset solids per product and a shared, nested placement.
+// One sibling stays still. The scene is far from the engineering origin.
+function source(count = 2, extra = '', schema = 'IFC4') {
+  const products = Array.from({ length: count }, (_, i) =>
+    `#${100 + i}=IFCPLATE('${String(i + 1).padStart(22, '0')}',$,'Plate',$,$,#25,#16,$,$);`).join('\n')
+  return document(`
 #10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.5,0.6);
 #11=IFCEXTRUDEDAREASOLID(#10,#3,#2,0.1);
 #12=IFCCARTESIANPOINT((1.25,0.5,0.));
@@ -50,9 +57,7 @@ DATA;
 #28=IFCLOCALPLACEMENT($,#27);
 #29=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Static',$,$,#28,#16,$,$);
 ${products}
-${extra}
-ENDSEC;
-END-ISO-10303-21;`)
+${extra}`, schema)
 }
 
 function moves(result: IfcGeometryRefresh) {
@@ -208,3 +213,90 @@ it('keeps mixed edits, shared shape points, openings, invalid axes and alignment
 it('round-trips snapshot moves in local and packaged worker sessions', async () => {
   await promisify(execFile)('bun', [fileURLToPath(new URL('fixtures/refresh-moves.mjs', import.meta.url))], { timeout: 30_000 })
 }, 35_000)
+
+function plate({ direction = '1.,0.,0.', second, scale }: { direction?: string; second?: string; scale?: string }) {
+  return document(`
+#8=IFCCARTESIANPOINT((0.125,0.,0.));
+#9=IFCAXIS2PLACEMENT3D(#8,$,$);
+#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.125,2.);
+#11=IFCEXTRUDEDAREASOLID(#10,${second ? '#9' : '#3'},#2,3.);
+${second ? `#12=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,${second});
+#13=IFCEXTRUDEDAREASOLID(#12,#3,#2,3.);` : ''}
+#15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(${second ? '#11,#13' : '#11'}));
+${scale ? `#36=IFCREPRESENTATIONMAP(#3,#15);
+#37=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,${scale},$);
+#38=IFCMAPPEDITEM(#36,#37);
+#39=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#38));` : ''}
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(${scale ? '#39' : '#15'}));
+#17=IFCCARTESIANPOINT((6.,4.,1.));
+#18=IFCDIRECTION((${direction}));
+#19=IFCAXIS2PLACEMENT3D(#17,#2,#18);
+#20=IFCLOCALPLACEMENT($,#19);
+#100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Plate',$,$,#20,#16,$,$);`)
+}
+
+it('checks projected RefDirection in both revisions against the rendered basis', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const repair of [false, true]) {
+    const model = await runtime.open(plate({ direction: repair ? '0.,1.E-11,1.' : '1.,0.,0.' }))
+    try {
+      const data = model.prepareEditedGeometry().renderData
+      expect(data.instances.count).toBe(1)
+      const options = { modelOrigin: data.modelOrigin }
+      const scene = model.openGeometryRefreshScene(options)
+      model.edit.commit([repair ? xyz(18n, 1, 0, 0) : xyz(18n, 0, 1e-11, 1)])
+      const patch = model.refreshGeometry(scene)
+      if (patch.kind !== 'patch') throw new Error(patch.kind)
+      const oracle = model.prepareEditedGeometry(options).renderData
+      expect(oracle.instances.count).toBe(1)
+      expect(patch.renderData!.instances.matrices).toEqual(oracle.instances.matrices)
+      model.discardGeometryRefresh(patch)
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})
+
+it('declines the entire move when one solid loses thickness after translation or rotation', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const rotate of [false, true]) {
+    const model = await runtime.open(plate({ second: rotate ? '2.,0.00005' : '0.00005,2.' }))
+    try {
+      const options = { modelOrigin: [rotate ? 6 - 512.125 : 6, 4, 1], includeBounds: false, includeNormals: false }
+      const data = model.prepareEditedGeometry(options).renderData
+      expect(data.instances.count).toBe(2)
+      const scene = model.openGeometryRefreshScene(options)
+      model.edit.commit([rotate ? xyz(18n, 0, 1, 0) : xyz(17n, 806, 4, 1)])
+      const patch = model.refreshGeometry(scene)
+      expect(patch).toMatchObject({ kind: 'patch', removed: [100n] })
+      expect(model.prepareEditedGeometry(options).renderData.instances.count).toBe(0)
+      model.discardGeometryRefresh(patch)
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})
+
+it('distinguishes a full-size mapped plate from a scaled foil at the same scene position', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const scale of ['1.', '0.0004']) {
+    const model = await runtime.open(plate({ scale }))
+    try {
+      const options = { modelOrigin: [6, 4, 1] }
+      const { renderData: data, stats } = model.prepareEditedGeometry(options)
+      expect(data.instances.count).toBe(1)
+      const scene = model.openGeometryRefreshScene({
+        ...options, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+      })
+      model.edit.commit([xyz(17n, 518.125, 4, 1)])
+      const result = model.refreshGeometry(scene)
+      const oracle = model.prepareEditedGeometry(options).renderData
+      if (scale === '1.') {
+        expect(moves(result).matrices).toEqual(oracle.instances.matrices)
+      } else {
+        expect(result).toMatchObject({ kind: 'patch', removed: [100n] })
+        expect(oracle.instances.count).toBe(0)
+      }
+      model.discardGeometryRefresh(result)
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})

@@ -1130,7 +1130,7 @@ cannot request a final native snapshot after the worker has been terminated.
 ### Product refresh after edits
 
 Edited geometry needs live geometry ABI 3 (`slopifc_wasm_edit_live_version`).
-Refresh also needs refresh ABI 3 (`slopifc_wasm_edit_refresh_version`).
+Refresh also needs refresh ABI 4 (`slopifc_wasm_edit_refresh_version`).
 Every pin, scene and patch call carries its owner identity. The package refuses a module
 with another live ABI version on its first live use (`IfcAbiVersionError`,
 from `prepareEditedGeometry`, refresh or any raw live call), before any of

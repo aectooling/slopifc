@@ -30,8 +30,8 @@ const ok = types.ok;
 const abi_allocator = mem.abi_allocator;
 const owner_allocator = if (types.is_wasm) edit_memory.allocator else abi_allocator;
 
-pub const SceneOptionsV2 = extern struct {
-    version: u32 = 2,
+pub const SceneOptionsV3 = extern struct {
+    version: u32 = 3,
     flags: u32 = 0,
     /// 1 when `origin` is the displayed scene's rebase origin.
     has_origin: u32 = 0,
@@ -49,7 +49,7 @@ pub const SceneOptionsV2 = extern struct {
     /// out, 2 ran without a bailout.
     bail: u32 = 0,
     /// Optional transfer buffer: one u64 product per instance followed
-    /// by the same number of column-major [16]f32 matrices.
+    /// by column-major [16]f32 matrices, then [4]f32 precision summaries.
     instances: u32 = 0,
     instance_count: u32 = 0,
 };
@@ -126,10 +126,10 @@ pub const RefreshInfoV2 = extern struct {
 
 comptime {
     // Layouts read by packages/wasm/src/abi/raw-api.ts.
-    std.debug.assert(@sizeOf(SceneOptionsV2) == 72);
-    std.debug.assert(@offsetOf(SceneOptionsV2, "instances") == 60);
-    std.debug.assert(@offsetOf(SceneOptionsV2, "origin") == 16);
-    std.debug.assert(@offsetOf(SceneOptionsV2, "products") == 40);
+    std.debug.assert(@sizeOf(SceneOptionsV3) == 72);
+    std.debug.assert(@offsetOf(SceneOptionsV3, "instances") == 60);
+    std.debug.assert(@offsetOf(SceneOptionsV3, "origin") == 16);
+    std.debug.assert(@offsetOf(SceneOptionsV3, "products") == 40);
     std.debug.assert(@sizeOf(SceneInfoV1) == 120);
     std.debug.assert(@offsetOf(SceneInfoV1, "revision") == 32);
     std.debug.assert(@offsetOf(SceneInfoV1, "reference") == 64);
@@ -178,23 +178,25 @@ fn context(model: *Model, state: *live.LiveState) !refresh.Context {
 /// Open a scene for the full scene the host displays at pin `pin_id`.
 /// `owner` is the owner identity that pin reported (`LivePin.owner`); a pin
 /// ID of another model is refused (`SceneMismatch`) before anything opens.
-pub export fn slopifc_wasm_edit_refresh_scene_open(handle: u32, pin_id: u32, owner: u64, options_ptr: ?*align(1) const SceneOptionsV2, out: *align(1) SceneInfoV1) i32 {
+pub export fn slopifc_wasm_edit_refresh_scene_open(handle: u32, pin_id: u32, owner: u64, options_ptr: ?*align(1) const SceneOptionsV3, out: *align(1) SceneInfoV1) i32 {
     if (mem.validateOutput(SceneInfoV1, out, "invalid refresh scene output")) |s| return s;
     out.* = .{};
     const model = switch (live.requireLive(handle)) {
         .status => |s| return s,
         .model => |m| m,
     };
-    const o = readOptions(SceneOptionsV2, options_ptr) orelse return mem.fail(.invalid_argument, "invalid refresh scene options pointer", .{});
-    if (o.version != 2 or o.cache > 3 or o.bail > 2 or o.has_origin > 1) return mem.fail(.invalid_argument, "invalid refresh scene options", .{});
+    const o = readOptions(SceneOptionsV3, options_ptr) orelse return mem.fail(.invalid_argument, "invalid refresh scene options pointer", .{});
+    if (o.version != 3 or o.cache > 3 or o.bail > 2 or o.has_origin > 1) return mem.fail(.invalid_argument, "invalid refresh scene options", .{});
     const instances: ?refresh.Instances = if (o.instance_count == 0) null else blk: {
-        if (o.instances == 0 or o.instances % 8 != 0 or o.instance_count > std.math.maxInt(u32) / 72)
+        const Row = [11]u64;
+        if (o.instances == 0 or o.instances % 8 != 0 or o.instance_count > std.math.maxInt(u32) / @sizeOf(Row))
             return mem.fail(.invalid_argument, "invalid refresh instances", .{});
         const ids: [*]const u64 = @ptrFromInt(mem.addressOf(o.instances));
-        if (!mem.validSlice([9]u64, ids, o.instance_count) or (!types.is_wasm and @as(u64, o.instances) + 72 * @as(u64, o.instance_count) > @sizeOf(@TypeOf(mem.statics))))
+        if (!mem.validSlice(Row, ids, o.instance_count) or (!types.is_wasm and @as(u64, o.instances) + @sizeOf(Row) * @as(u64, o.instance_count) > @sizeOf(@TypeOf(mem.statics))))
             return mem.fail(.invalid_argument, "invalid refresh instances span", .{});
         const matrices: [*]const [16]f32 = @ptrCast(ids + o.instance_count);
-        break :blk .{ .products = ids[0..o.instance_count], .matrices = matrices[0..o.instance_count] };
+        const precision: [*]const [4]f32 = @ptrCast(matrices + o.instance_count);
+        break :blk .{ .products = ids[0..o.instance_count], .matrices = matrices[0..o.instance_count], .precision = precision[0..o.instance_count] };
     };
     for (o.origin) |value| if (!std.math.isFinite(value)) return mem.fail(.invalid_argument, "refresh scene origin must be finite", .{});
     const state = live.stateOf(model) catch |err| return live.failure(err);
@@ -231,7 +233,7 @@ pub export fn slopifc_wasm_edit_refresh_scene_open(handle: u32, pin_id: u32, own
 /// and otherwise routes mapped changes `admission`. No immutable
 /// preparation, or live geometry that began before it (the capture cannot
 /// see its bailout), leaves both unknown.
-fn snapshotCache(model: *const Model, state: *const live.LiveState, o: SceneOptionsV2) struct { cache: refresh.CacheState, bail: refresh.Bail } {
+fn snapshotCache(model: *const Model, state: *const live.LiveState, o: SceneOptionsV3) struct { cache: refresh.CacheState, bail: refresh.Bail } {
     if (o.cache != 3) return .{ .cache = @fromBackingInt(@intCast(o.cache)), .bail = @fromBackingInt(@intCast(o.bail)) };
     if (model.prepare_scratch_high_water_bytes == 0) return .{ .cache = .unknown, .bail = .unknown };
     const bailouts = state.snapshot_bailouts orelse return .{ .cache = .unknown, .bail = .unknown };
@@ -461,9 +463,9 @@ pub export fn slopifc_wasm_edit_refresh_discard(handle: u32, patch_id: u32, owne
     return ok;
 }
 
-/// 3: displayed instance registration and matrix-only patches.
+/// 4: registered rows include local precision summaries.
 export fn slopifc_wasm_edit_refresh_version() u32 {
-    return 3;
+    return 4;
 }
 
 // ---------------------------------------------------------------------------

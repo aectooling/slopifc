@@ -244,6 +244,14 @@ async function handleOneShot(
   postResponse({ type: 'result', snapshot: wire }, { transfer })
 }
 
+function assertGeometryModel(value: IfcModel | undefined): asserts value is IfcModel {
+  if (!value) throw new IfcInvalidStateError('the parser session is not open')
+}
+
+function geometryTransferables(renderData: import('./tables/render-data.types.js').IfcRenderData | undefined) {
+  return collectSnapshotTransferables({ renderData, metadata: undefined, grids: undefined })
+}
+
 async function handleSession(
   message: ParserWorkerSessionRequest,
 ): Promise<void> {
@@ -283,7 +291,7 @@ async function handleSession(
       return
     }
     case 'beginGeometryBatches': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertGeometryModel(model)
       if (batches) throw new IfcInvalidStateError('geometry batches already begun; close them first')
       lastBatchReport = undefined
       lastBatchMemory = undefined
@@ -306,7 +314,7 @@ async function handleSession(
           batches = undefined
           postResponse({ type: 'geometryBatch', requestID, done: true, report, memory })
         } else {
-          const transfer = collectSnapshotTransferables({ renderData: result.value, metadata: undefined, grids: undefined })
+          const transfer = geometryTransferables(result.value)
           postResponse({
             type: 'geometryBatch', requestID, done: false,
             renderData: toRenderDataWire(result.value), report, memory,
@@ -321,7 +329,7 @@ async function handleSession(
     case 'cancelGeometryBatches':
     case 'closeGeometryBatches': {
       if (message.type === 'cancelGeometryBatches') {
-        if (!model) throw new IfcInvalidStateError('the parser session is not open')
+        assertGeometryModel(model)
         batches?.cancel()
       } else closeBatches() // Closing remains idempotent even after session disposal.
       const report = batches?.getReport() ?? lastBatchReport
@@ -331,14 +339,14 @@ async function handleSession(
     }
     case 'viewGeometry':
     case 'editedGeometry': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertGeometryModel(model)
       const geometry = message.type === 'viewGeometry' ? prepareSelectedViewGeometry(model, message.selection, message.options) : model.prepareEditedGeometry(message.options)
-      const transfer = collectSnapshotTransferables({ renderData: geometry.renderData, metadata: undefined, grids: undefined })
+      const transfer = geometryTransferables(geometry.renderData)
       postResponse({ type: 'editedGeometry', requestID, geometry: { ...geometry, renderData: toRenderDataWire(geometry.renderData) } }, { transfer })
       return
     }
     case 'beginEditedGeometryBatches': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertGeometryModel(model)
       if (editedBatches) throw new IfcInvalidStateError('edited geometry batches already begun; close them first')
       editedBatches = model.iterEditedGeometry(message.options)
       postResponse({ type: 'editedGeometryBatchesBegun', requestID, pinnedRevision: editedBatches.revision })
@@ -355,7 +363,7 @@ async function handleSession(
           editedBatches = undefined
           postResponse({ type: 'editedGeometryBatch', requestID, done: true, stats, memory })
         } else {
-          const transfer = collectSnapshotTransferables({ renderData: result.value, metadata: undefined, grids: undefined })
+          const transfer = geometryTransferables(result.value)
           postResponse({ type: 'editedGeometryBatch', requestID, done: false, renderData: toRenderDataWire(result.value), stats, memory }, { transfer })
         }
       } catch (error) {
@@ -373,7 +381,7 @@ async function handleSession(
       return
     }
     case 'beginEditedGeometryStream': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertGeometryModel(model)
       if (editedStream) throw new IfcInvalidStateError('an edited geometry stream is already active; close it first')
       cancelledStreams.delete(streamKey(undefined))
       editedStream = model.streamEditedGeometry(message.options)
@@ -406,7 +414,7 @@ async function handleSession(
         return
       }
       if (step.kind === 'batch') {
-        const transfer = collectSnapshotTransferables({ renderData: step.renderData, metadata: undefined, grids: undefined })
+        const transfer = geometryTransferables(step.renderData)
         postResponse({ type: 'editedGeometryStreamStep', requestID, step: 'batch', renderData: toRenderDataWire(step.renderData), summary: stream.getSummary() }, { transfer })
       } else {
         if (step.kind === 'done' && message.token === undefined && editedStream === stream) editedStream = undefined
@@ -432,30 +440,30 @@ async function handleSession(
       return
     }
     case 'editedGeometryStats': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertGeometryModel(model)
       postResponse({ type: 'editedGeometryStats', requestID, stats: model.getEditedGeometryStats() })
       return
     }
     case 'geometryAdmission': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertGeometryModel(model)
       postResponse({ type: 'geometryAdmission', requestID, admission: model.getGeometryAdmission() })
       return
     }
     case 'openRefreshScene': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertGeometryModel(model)
       postResponse({ type: 'refreshScene', requestID, scene: model.openGeometryRefreshScene(message.options) })
       return
     }
     case 'refreshGeometry': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertGeometryModel(model)
       const refresh = model.refreshGeometry(message.scene, message.options)
       if (refresh.kind === 'moves') {
         postResponse({ type: 'refreshGeometry', requestID, refresh }, { transfer: [refresh.rows.buffer, refresh.matrices.buffer] })
       } else if (refresh.kind === 'patch') {
-        const transfer = refresh.renderData === undefined ? [] : collectSnapshotTransferables({ renderData: refresh.renderData, metadata: undefined, grids: undefined })
+        const transfer = geometryTransferables(refresh.renderData)
         postResponse({ type: 'refreshGeometry', requestID, refresh: { ...refresh, renderData: refresh.renderData === undefined ? undefined : toRenderDataWire(refresh.renderData) } }, { transfer })
       } else if (refresh.kind === 'full') {
-        const transfer = collectSnapshotTransferables({ renderData: refresh.geometry.renderData, metadata: undefined, grids: undefined })
+        const transfer = geometryTransferables(refresh.geometry.renderData)
         postResponse({ type: 'refreshGeometry', requestID, refresh: { ...refresh, geometry: { ...refresh.geometry, renderData: toRenderDataWire(refresh.geometry.renderData) } } }, { transfer })
       } else if (refresh.kind === 'full_stream') {
         fullStreams.set(refresh.token, refresh)
@@ -465,7 +473,7 @@ async function handleSession(
       return
     }
     case 'publishRefresh': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertGeometryModel(model)
       const stored = fullStreams.get(message.token)
       // A full-stream token is only ever published as one, with every check
       // below: never through the plain patch path, whatever `kind` claims.
