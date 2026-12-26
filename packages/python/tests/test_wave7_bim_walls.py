@@ -1331,3 +1331,115 @@ def test_round3_remove_product_shared_topology_styled_and_layered(tmp_path):
         vbu = np.array(ifcopenshell.geom.create_shape(settings, gu.by_id(int(b))).geometry.verts).reshape(-1, 3)
         assert float(vbu[:, 1].min()) == pytest.approx(-0.15, abs=1e-6)
         assert float(vbu[:, 1].max()) == pytest.approx(4.15, abs=1e-6)
+
+
+def test_round4_profile_with_voids_point_styles_and_dry_run_preview(tmp_path):
+    """Round-4 #1, #2, #3: preserve IfcArbitraryProfileDefWithVoids, clone point styles/layers, and match dry_run preview."""
+    settings = ifcopenshell.geom.settings()
+    settings.set("use-world-coords", True)
+
+    with slopifc.create("IFC4") as model:
+        at = model.bootstrap("P", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+        do = lambda cmd, **kw: model.execute_bim_command(cmd, kw).output
+        w = lambda n, s, e: do("create_straight_wall", storey_id=Ref(at.storey), start=s, end=e, base_z=0, thickness=0.3, height=3.0, name=n)["wall_id"]
+        a, b, c = w("A", (0, 0), (5, 0)), w("B", (5, 0), (5, 4)), w("C", (5, 4), (0, 4))
+        do("join_walls", wall_a_id=a, wall_b_id=b)
+        do("join_walls", wall_a_id=b, wall_b_id=c)
+        in_path = tmp_path / "r4_voids_points.ifc"
+        model.save(in_path)
+
+    f = ifcopenshell.open(str(in_path))
+    wb = f.by_id(int(b))
+    body = next(r for r in wb.Representation.Representations if r.RepresentationIdentifier == "Body")
+    solid = body.Items[0]
+    outer_poly = solid.SweptArea.OuterCurve
+    # Replace profile with IfcArbitraryProfileDefWithVoids containing a 1.0 x 0.1 m inner void (0.3 m^3 removed).
+    vp0 = f.createIfcCartesianPoint((1.5, -0.05))
+    vp1 = f.createIfcCartesianPoint((2.5, -0.05))
+    vp2 = f.createIfcCartesianPoint((2.5, 0.05))
+    vp3 = f.createIfcCartesianPoint((1.5, 0.05))
+    inner_poly = f.createIfcPolyline([vp0, vp1, vp2, vp3, vp0])
+    void_prof = f.createIfcArbitraryProfileDefWithVoids("AREA", "VoidWall", outer_poly, [inner_poly])
+    solid.SweptArea = void_prof
+
+    # Attach style + layer directly to the start-end Cartesian point(s) that will be cloned.
+    col = f.createIfcColourRgb(None, 0.9, 0.1, 0.1)
+    pt_style = f.createIfcSurfaceStyle("PtStyle", "BOTH", [f.createIfcSurfaceStyleShading(col, None)])
+    start_pts = [p for p in outer_poly.Points[:4] if p.Coordinates[0] < 2.0]
+    assert len(start_pts) == 2
+    orig_pt_styles = [f.createIfcStyledItem(p, [pt_style], f"PtS{i}") for i, p in enumerate(start_pts)]
+    pt_layer = f.createIfcPresentationLayerAssignment("PtLayer", None, start_pts, None)
+
+    # Share B's PDS with another wall so remove_product(a) triggers full copy-on-write cloning.
+    pl = f.createIfcLocalPlacement(
+        wb.ObjectPlacement.PlacementRelTo,
+        f.createIfcAxis2Placement3D(f.createIfcCartesianPoint((10.0, 10.0, 0.0))),
+    )
+    other = f.create_entity("IfcWall", GlobalId=ifcopenshell.guid.new(), Name="Other", ObjectPlacement=pl, Representation=wb.Representation)
+    rel = f.by_type("IfcRelContainedInSpatialStructure")[0]
+    rel.RelatedElements = rel.RelatedElements + (other,)
+    f.write(str(in_path))
+
+    def mesh_volume(ios_file, ent_id):
+        shape = ifcopenshell.geom.create_shape(settings, ios_file.by_id(ent_id)).geometry
+        verts = np.array(shape.verts).reshape(-1, 3)
+        faces = np.array(shape.faces).reshape(-1, 3)
+        v0, v1, v2 = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
+        return float(abs(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2)))) / 6.0)
+
+    vol_before = mesh_volume(f, int(b))
+    assert vol_before == pytest.approx(3.3, abs=1e-4)
+
+    dry_snap = tmp_path / "r4_after_dry.ifc"
+    out_path = tmp_path / "r4_after_commit.ifc"
+    with slopifc.open_for_edit(in_path) as model:
+        rev0 = model.get_revision()
+        preview = model.remove_product(a, dry_run=True)
+        assert model.get_revision() == rev0
+        model.save(dry_snap)
+
+        commit = model.remove_product(a)
+        assert len(preview.removed_ids) == len(commit.removed_ids)
+        assert len(preview.updated_ids) == len(commit.updated_ids)
+        assert len(preview.created) == len(commit.created)
+        assert preview.removed_ids == commit.removed_ids
+        model.save(out_path)
+
+    # Dry-run left B's mitered geometry untouched (still 3.3 m^3 with minY == -0.15).
+    fdry = ifcopenshell.open(str(dry_snap))
+    vdry = np.array(ifcopenshell.geom.create_shape(settings, fdry.by_id(int(b))).geometry.verts).reshape(-1, 3)
+    assert float(vdry[:, 1].min()) == pytest.approx(-0.15, abs=1e-6)
+
+    # Committed output passes express_rules=True, preserves void (volume == 3.3 m^3, NOT 3.6 m^3),
+    # squares B's start, keeps other's geometry/styles intact, and clones point styles & layer assignments.
+    _validate_ifc(out_path)
+    g = ifcopenshell.open(str(out_path))
+    gb = g.by_id(int(b))
+    go = g.by_id(other.id())
+    gb_body = next(r for r in gb.Representation.Representations if r.RepresentationIdentifier == "Body")
+    gb_prof = gb_body.Items[0].SweptArea
+    assert gb_prof.is_a("IfcArbitraryProfileDefWithVoids")
+    assert gb_prof.ProfileName == "VoidWall"
+    assert len(gb_prof.InnerCurves) == 1
+    assert mesh_volume(g, int(b)) == pytest.approx(3.3, abs=1e-4)
+    assert mesh_volume(g, other.id()) == pytest.approx(3.3, abs=1e-4)
+
+    vb = np.array(ifcopenshell.geom.create_shape(settings, gb).geometry.verts).reshape(-1, 3)
+    assert float(vb[:, 1].min()) == pytest.approx(0.0, abs=1e-6)
+
+    new_start_pts = [p for p in gb_prof.OuterCurve.Points[:4] if p.Coordinates[0] < 2.0]
+    assert len(new_start_pts) == 2
+    orig_start_ids = {p.id() for p in start_pts}
+    new_start_ids = {p.id() for p in new_start_pts}
+    assert new_start_ids.isdisjoint(orig_start_ids)
+
+    assigned = {x.id() for x in g.by_id(pt_layer.id()).AssignedItems}
+    assert orig_start_ids.issubset(assigned)
+    assert new_start_ids.issubset(assigned)
+
+    for pid in new_start_ids:
+        pt_sis = [s for s in g.by_type("IfcStyledItem") if s.Item and s.Item.id() == pid]
+        assert len(pt_sis) == 1
+        assert pt_sis[0].Styles[0].id() == pt_style.id()
+    for si in orig_pt_styles:
+        assert g.by_id(si.id()).Item.id() in orig_start_ids

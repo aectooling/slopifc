@@ -890,10 +890,12 @@ test "issue #177: removeProduct clones IfcTopologyRepresentation, styles, and la
         const b_pds = try g.link(b, 6);
         const orig_reps = try g.refs(b_pds, 2);
         var b_body: u64 = 0;
+        var b_axis: u64 = 0;
         for (orig_reps) |rid| {
             if (g.is(rid, "IFCSHAPEREPRESENTATION") and g.eq(rid, 1, .string, "Body")) b_body = rid;
+            if (g.is(rid, "IFCSHAPEREPRESENTATION") and g.eq(rid, 1, .string, "Axis")) b_axis = rid;
         }
-        try t.expect(b_body != 0);
+        try t.expect(b_body != 0 and b_axis != 0);
         const b_solid = (try g.refs(b_body, 3))[0];
         const vpt = try g.create("IFCVERTEXPOINT", &.{ctx.ref(try g.create("IFCCARTESIANPOINT", &.{ctx.list(&.{ .{ .real64 = 0 }, .{ .real64 = 0 }, .{ .real64 = 0 } })}))});
         const topo_rep = try g.create("IFCTOPOLOGYREPRESENTATION", &.{ ctx.ref(boot.body_context), ctx.str("Reference"), ctx.str("Vertex"), ctx.list(&.{ctx.ref(vpt)}) });
@@ -906,7 +908,7 @@ test "issue #177: removeProduct clones IfcTopologyRepresentation, styles, and la
         const shading = try g.create("IFCSURFACESTYLESHADING", &.{ ctx.ref(col), .omitted });
         const style = try g.create("IFCSURFACESTYLE", &.{ ctx.str("WallStyle"), .{ .enumeration = "BOTH" }, ctx.list(&.{ctx.ref(shading)}) });
         const styled_item = try g.create("IFCSTYLEDITEM", &.{ ctx.ref(b_solid), ctx.list(&.{ctx.ref(style)}), ctx.str("WallStyled") });
-        const layer = try g.create("IFCPRESENTATIONLAYERASSIGNMENT", &.{ ctx.str("WallLayer"), .omitted, ctx.list(&.{ ctx.ref(b_body), ctx.ref(topo_rep) }), .omitted });
+        const layer = try g.create("IFCPRESENTATIONLAYERASSIGNMENT", &.{ ctx.str("WallLayer"), .omitted, ctx.list(&.{ ctx.ref(b_body), ctx.ref(b_axis) }), .omitted });
 
         const storey_at = try g.link(boot.storey, 5);
         const other_at = try g.create("IFCLOCALPLACEMENT", &.{ ctx.ref(storey_at), ctx.ref(try common.axis3(&g, .{ 10, 10, 0 }, .{ 1, 0, 0 })) });
@@ -915,9 +917,19 @@ test "issue #177: removeProduct clones IfcTopologyRepresentation, styles, and la
         try common.relation(&g, "IFCRELCONTAINEDINSPATIALSTRUCTURE", common.gid(&seedBytes(0x2163), 1), 0, ctx.list(&.{ctx.ref(other)}), ctx.ref(boot.storey));
         _ = try o.commit(base);
 
+        // 0. Dry-run preview must match commit's removed/updated/created counts without mutating the model.
+        const rev_before = o.revision;
+        var dry_a = try common.deps.safe_delete.removeProduct(&o, base, a, .{ .dry_run = true }, t.allocator);
+        defer dry_a.deinit(t.allocator);
+        try t.expectEqual(rev_before, o.revision);
+        try t.expectEqual(b_pds, try g.link(b, 6));
+
         // 1. Delete A: B forks PDS, Body, Solid, Axis, and IfcTopologyRepresentation; styles and layers cloned/assigned.
         var del_a = try common.deps.safe_delete.removeProduct(&o, base, a, .{}, t.allocator);
         defer del_a.deinit(t.allocator);
+        try t.expectEqual(dry_a.removed_ids.len, del_a.removed_ids.len);
+        try t.expectEqual(dry_a.updated_ids.len, del_a.updated_ids.len);
+        try t.expectEqual(dry_a.created.len, del_a.created.len);
         try t.expectEqual(del_a.summary.?.touched_ids.len, del_a.removed_ids.len + del_a.updated_ids.len + del_a.created.len);
 
         const new_b_pds = try g.link(b, 6);
@@ -925,12 +937,15 @@ test "issue #177: removeProduct clones IfcTopologyRepresentation, styles, and la
         try t.expectEqual(b_pds, try g.link(other, 6));
         const new_b_reps = try g.refs(new_b_pds, 2);
         var new_b_body: u64 = 0;
+        var new_b_axis: u64 = 0;
         var new_b_topo: u64 = 0;
         for (new_b_reps) |rid| {
             if (g.is(rid, "IFCSHAPEREPRESENTATION") and g.eq(rid, 1, .string, "Body")) new_b_body = rid;
+            if (g.is(rid, "IFCSHAPEREPRESENTATION") and g.eq(rid, 1, .string, "Axis")) new_b_axis = rid;
             if (g.is(rid, "IFCTOPOLOGYREPRESENTATION")) new_b_topo = rid;
         }
         try t.expect(new_b_body != 0 and new_b_body != b_body);
+        try t.expect(new_b_axis != 0 and new_b_axis != b_axis);
         try t.expect(new_b_topo != 0 and new_b_topo != topo_rep);
         const new_b_solid = (try g.refs(new_b_body, 3))[0];
         try t.expect(new_b_solid != b_solid);
@@ -946,12 +961,12 @@ test "issue #177: removeProduct clones IfcTopologyRepresentation, styles, and la
             }
         }
         try t.expect(found_cloned_style);
-        // Layer now includes both original and cloned Body + Topology representations.
+        // Layer now includes both original and cloned Body + Axis representations.
         const layer_items = try g.refs(layer, 2);
         try t.expect(std.mem.indexOfScalar(u64, layer_items, b_body) != null);
         try t.expect(std.mem.indexOfScalar(u64, layer_items, new_b_body) != null);
-        try t.expect(std.mem.indexOfScalar(u64, layer_items, topo_rep) != null);
-        try t.expect(std.mem.indexOfScalar(u64, layer_items, new_b_topo) != null);
+        try t.expect(std.mem.indexOfScalar(u64, layer_items, b_axis) != null);
+        try t.expect(std.mem.indexOfScalar(u64, layer_items, new_b_axis) != null);
 
         // Verify B's start polyline points are squared while other's start stays mitered (x0 != x1).
         const readWallXSpan = struct {

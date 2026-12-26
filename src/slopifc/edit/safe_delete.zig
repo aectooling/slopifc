@@ -241,7 +241,7 @@ pub fn removeProducts(o: *edit.EditOverlay, base: edit.Base, ids: []const u64, o
     try work.removeEntities(ids, options, &owned, &holders);
     try work.resolveDependents(options, &owned);
     try work.cascade(&owned);
-    if (!options.dry_run) try work.squareDisconnectedWallEnds();
+    try work.squareDisconnectedWallEnds();
     if (options.report_retained) for (owned.candidates.items) |row| {
         if (row.retained) try work.retained.put(work.a(), row.id, {});
     };
@@ -1223,7 +1223,20 @@ const Work = struct {
         if (prof_state != .record or !self.isA(prof_state.record.type_id, "IFCARBITRARYCLOSEDPROFILEDEF")) return;
         const prof_private = solid_private and try self.isPrivateTo(prof_id, solid_id);
         const prof_bytes = self.o.bytes(self.base, prof_state.record);
+        const prof_type: []const u8 = if (attribute(prof_bytes, 0)) |pt_attr|
+            (if (pt_attr.kind == .enum_ and std.ascii.eqlIgnoreCase(pt_attr.payload, "CURVE")) "CURVE" else "AREA")
+        else
+            "AREA";
         const prof_name_val = try self.optionalString(attribute(prof_bytes, 1));
+        const prof_with_voids = self.isA(prof_state.record.type_id, "IFCARBITRARYPROFILEDEFWITHVOIDS");
+        var prof_inner_vals: []Value = &.{};
+        if (prof_with_voids) {
+            const inner_attr = attribute(prof_bytes, 3) orelse return;
+            const inner_ids = try self.refList(inner_attr);
+            if (inner_ids.len == 0) return;
+            prof_inner_vals = try self.a().alloc(Value, inner_ids.len);
+            for (inner_ids, prof_inner_vals) |iid, *slot| slot.* = .{ .ref = iid };
+        }
         const curve_attr = attribute(prof_bytes, 2) orelse return;
         if (curve_attr.kind != .ref) return;
         const poly_id = curve_attr.ref;
@@ -1269,12 +1282,13 @@ const Work = struct {
             const pid = pt_ids[slot];
             const y = pts[slot][1];
             const coords = [_]Value{ .{ .real64 = mid }, .{ .real64 = y } };
-            const pt_holders = try self.o.referenceHolders(self.base, pid, self.a());
-            const private_pt = poly_private and pt_holders.len == 1 and pt_holders[0] == poly_id;
+            const private_pt = poly_private and try self.isPrivateTo(pid, poly_id);
             if (private_pt) {
                 try self.o.setAttribute(self.base, pid, 0, .{ .list = &coords });
             } else {
                 const new_pt = try self.o.createTyped(self.base, "IFCCARTESIANPOINT", &.{.{ .list = &coords }});
+                try self.cloneStylesForItem(pid, new_pt);
+                try self.assignLayersForItem(pid, new_pt);
                 poly_ids[slot] = .{ .ref = new_pt };
                 if (slot == 0) poly_ids[4] = .{ .ref = new_pt };
                 poly_changed = true;
@@ -1293,7 +1307,10 @@ const Work = struct {
         const new_prof: u64 = if (prof_private) blk: {
             if (new_poly != poly_id) try self.o.setAttribute(self.base, prof_id, 2, .{ .ref = new_poly });
             break :blk prof_id;
-        } else try self.o.createTyped(self.base, "IFCARBITRARYCLOSEDPROFILEDEF", &.{ .{ .enumeration = "AREA" }, prof_name_val, .{ .ref = new_poly } });
+        } else if (prof_with_voids)
+            try self.o.createTyped(self.base, "IFCARBITRARYPROFILEDEFWITHVOIDS", &.{ .{ .enumeration = prof_type }, prof_name_val, .{ .ref = new_poly }, .{ .list = prof_inner_vals } })
+        else
+            try self.o.createTyped(self.base, "IFCARBITRARYCLOSEDPROFILEDEF", &.{ .{ .enumeration = prof_type }, prof_name_val, .{ .ref = new_poly } });
 
         var new_item: u64 = if (solid_private) blk: {
             if (new_prof != prof_id) try self.o.setAttribute(self.base, solid_id, 0, .{ .ref = new_prof });
