@@ -106,7 +106,7 @@ pub fn translate(origin: Position, axes: Basis, offset: Position) Position {
 }
 
 // Compact integer spellings such as "100." are already exact in f64.
-pub fn exactInteger(value: f64, token: []const u8) bool {
+pub fn exactInteger(value: anytype, token: []const u8) bool {
     return value == 0 or (@abs(value) < 0x1p53 and token[token.len - 1] == '.');
 }
 
@@ -192,23 +192,36 @@ pub const Point = struct {
         return .{ .coefficient = std.math.cast(i128, root) orelse return null, .exponent = exponent };
     }
 
-    fn preciseDelta(a: *const Point, b: *const Point, delta: Vector) Position {
-        var direction = position(delta);
-        for (&direction, 0..) |*c, i| {
-            if (delta[i] != 0) c.* = Coordinate.fromStep(b.coords[i], b.tokens[i]).sub(Coordinate.fromStep(a.coords[i], a.tokens[i]));
-        }
-        return direction;
-    }
-
-    // Subtract cancelling STEP coordinates before rounding the difference.
-    fn difference(a: *const Point, b: *const Point, i: usize) f128 {
+    // Even equal binary128 endpoints can give a nonzero slope. Subtract
+    // the STEP values before deciding whether a segment is axis-aligned.
+    fn difference(a: *const Point, b: *const Point, i: usize) Coordinate {
         const start = a.coords[i];
         const end = b.coords[i];
-        const delta = end - start;
-        if (start == 0 or end == 0 or (start < 0) != (end < 0)) return delta;
-        if (a.tokens[i].len == 0 or b.tokens[i].len == 0) return delta;
-        if (std.mem.endsWith(u8, a.tokens[i], ".") and std.mem.endsWith(u8, b.tokens[i], ".")) return delta;
-        return (a.decimalDifference(b, i) orelse return delta).toFloat(f128);
+        const first = a.tokens[i];
+        const last = b.tokens[i];
+        if (start == end and std.mem.eql(u8, first, last)) return .{};
+        if (first.len != 0 and last.len != 0) {
+            if (exactInteger(start, first) and exactInteger(end, last)) return .{ .hi = end - start };
+            if (a.decimalDifference(b, i)) |d| return Coordinate.fromDecimal(d);
+        }
+        return Coordinate.fromStep(end, last).sub(Coordinate.fromStep(start, first));
+    }
+
+    // Past the station only a finite, nonzero squared length is required.
+    // Bounding each endpoint by sqrt(max)/4 leaves room for three squared
+    // differences. One component separated by more than the rounding error
+    // suffices. Close or extreme endpoints still take the full STEP path.
+    fn clearlyValidSpan(a: *const Point, b: *const Point) bool {
+        const limit = @sqrt(std.math.floatMax(f64)) / 4;
+        var distinct = false;
+        for (a.coords, b.coords) |start, end| {
+            const x: f64 = @floatCast(start);
+            const y: f64 = @floatCast(end);
+            if (!(@abs(x) < limit and @abs(y) < limit)) return false;
+            const error_bound = @max(@abs(x), @abs(y)) * (4 * std.math.floatEps(f64));
+            if (@abs(y - x) > @max(error_bound, @sqrt(std.math.floatMin(f64)))) distinct = true;
+        }
+        return distinct;
     }
 };
 
@@ -262,23 +275,24 @@ pub const Station = struct {
     /// a line which can extend past its second control point. Callers can
     /// continue past the station to validate the rest of the polyline.
     pub fn advance(self: *Station, a: Point, b: Point, two_points: bool) error{Unsupported}!void {
-        var delta: [3]f128 = @splat(0);
+        if (self.frame != null and a.clearlyValidSpan(&b)) return;
+        var direction: Position = undefined;
         var components: usize = 0;
         var axis: usize = 0;
         var squared: f128 = 0;
-        for (a.coords, b.coords, 0..) |start, end, i| {
-            if (start == end) continue;
+        for (&direction, 0..) |*component, i| {
+            component.* = a.difference(&b, i);
+            if (component.hi == 0) continue;
             components += 1;
             axis = i;
-            delta[i] = a.difference(&b, i);
-            squared += delta[i] * delta[i];
+            squared += component.hi * component.hi;
         }
         // Keep the existing finite f64 length check.
         const seed: f128 = @sqrt(@as(f64, @floatCast(squared)));
         if (!(seed > 0) or !std.math.isFinite(seed)) return error.Unsupported;
         if (self.frame != null) return;
         // Axis-aligned segments have an exact span and need no wide divisions.
-        const span = if (components == 1) @abs(delta[axis]) else refinedRoot(squared, seed);
+        const span = if (components == 1) @abs(direction[axis].hi) else refinedRoot(squared, seed);
         const d = self.remaining.hi;
         // Near either boundary, rounding even the station itself to f128
         // can change an inclusive comparison. The filter only selects the
@@ -295,15 +309,13 @@ pub const Station = struct {
                 // is needed to decide whether to test the next endpoint.
                 self.remaining = self.remaining.sub(.{ .hi = span });
             } else {
-                const direction = a.preciseDelta(&b, delta);
-                const step = if (components == 1) direction[axis].mul(std.math.sign(delta[axis])) else correctedLength(direction, span);
+                const step = if (components == 1) direction[axis].mul(std.math.sign(direction[axis].hi)) else correctedLength(direction, span);
                 self.remaining = self.localDistance().sub(step);
             }
             self.prefix = endpoint_distance;
             return;
         }
         if (!(span > vec.normalization_tolerance)) return error.Unsupported;
-        const direction = if (components == 1) position(delta) else a.preciseDelta(&b, delta);
         const x = unit(direction) orelse return error.Unsupported;
         var p: Position = undefined;
         const start = if (snap) &b else &a;

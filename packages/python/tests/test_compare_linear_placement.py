@@ -479,6 +479,51 @@ def test_extended_survey_line_preserves_direction_and_real_lateral_move(options)
                 revisions(base, edited, changed=changed, indexed=True, **options)
 
 
+@pytest.mark.parametrize("north", ["9000000.0", "9000000.0123456789012345678901234567890123456789"])
+@pytest.mark.parametrize("z", ["", ",0."])
+def test_extended_line_keeps_slope_between_equal_rounded_northings(north, z):
+    # A rise of 1e-28 over one metre adds 1e-23 m at the station. The
+    # longer spelling exceeds the checked decimal coefficient's capacity.
+    with localcontext() as ctx:
+        ctx.prec = 70
+        n = Decimal(north)
+        slope = Decimal("1e-28")
+        for long_end, short_end, sign, changed in [
+            (n + 100 * slope, n + slope, -1, 0),  # Same line, shorter defining segment.
+            (n, n + slope, 1, 1),  # The slope takes the move above the limit.
+            (n, n, 1, 0),  # An exponent change alone leaves the line horizontal.
+        ]:
+            base = (LAMP.replace("((0.,0.,0.))", f"((0.,{north}{z}))")
+                    .replace("((100.,0.,0.))", f"((100.,{long_end:f}{z}))")
+                    .replace("IFCAXIS2PLACEMENT3D(#2", "IFCAXIS2PLACEMENT3D(#12")
+                    .replace("(10.)", "(100000.)"))
+            for limit in (Decimal("1e-9"), Decimal("1.497e-9")):
+                source = extra(f"""#10=IFCCARTESIANPOINT((1.,{1000 * short_end:f}E-3{z}));
+#11=IFCPOLYLINE((#2,#10));
+#12=IFCCARTESIANPOINT((0.,0.,0.));
+#13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(100000.),{sign * limit:f},$,$,#11);
+#14=IFCAXIS2PLACEMENTLINEAR(#13,$,$);
+#15=IFCLINEARPLACEMENT($,#14,$);""", base)
+                if limit == Decimal("1e-9"):
+                    check_placement_threshold(source, changed)
+                else:
+                    check_placement_threshold(source, changed, float(limit), "override",
+                                              geometry_tolerance_metres=float(limit))
+
+
+@pytest.mark.parametrize(("end", "unresolved"), [
+    ("101.", 0),
+    ("100." + "0" * 36 + "1", 0),  # Distinct even though both round to 100.
+    ("1.E2", 1),  # Exactly coincident.
+    ("1.E200", 1),  # Squared length overflows binary64.
+])
+def test_segment_after_station_still_requires_finite_nonzero_length(end, unresolved):
+    source = extra(f"#10=IFCCARTESIANPOINT(({end},0.,0.));", LAMP.replace("#2,#3", "#2,#3,#10"))
+    independent(source, source, unresolved=unresolved)
+    with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as pin:
+        revisions(pin, pin, unresolved=unresolved, indexed=True)
+
+
 def unsupported_placement(source, target, edits):
     row, = independent(source, target, unresolved=1)
     assert row["kind"] == "unsupported"

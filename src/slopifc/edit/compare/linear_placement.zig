@@ -153,11 +153,16 @@ test "linear placement on a pin agrees with the geometry reader (#158)" {
         "#54=IFCAXIS2PLACEMENTLINEAR(#53,$,$);",
         "#55=IFCLINEARPLACEMENT($,#54,$);",
         "#56=IFCLIGHTFIXTURE('0000000000000000000005',$,$,$,$,#55,$,$,$);",
+        // The two northings round to the same binary128 value.
+        "#57=IFCCARTESIANPOINT((500001.,9000000.2000000000000000000000000001));",
+        "#58=IFCPOLYLINE((#50,#57));",
     });
     var file = try parser.parseBytes(t.allocator, src, "linear.ifc");
     defer file.deinit();
     const survey = @import("../../geom/linear_axis.zig").pointFrame(&file, file.byId(53).?).?;
     try t.expectEqual(@as(f64, 9000000.3), survey.m[7]);
+    const extended = @import("../../geom/linear_axis.zig").curveFrame(&file, file.byId(58).?, 100000).?;
+    try t.expectEqual(@as(f64, 1e-28), extended.m[4]);
     const model = try @import("../pin_test.zig").Model.open(t.allocator, src, 1);
     defer model.deinit();
     const snapshot = try model.acquire();
