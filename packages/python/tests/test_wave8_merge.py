@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+from functools import lru_cache
 
 import pytest
 import slopifc
@@ -137,6 +138,8 @@ def _merge_bytes(target_bytes: bytes, donor_bytes: bytes) -> tuple[dict, bytes |
         return _merge_sessions(target, donor)
 
 
+# Only successful checks are cached, keyed by the complete serialized model.
+@lru_cache(maxsize=64)
 def _validate_ifcopenshell(ifc_bytes: bytes) -> None:
     ifcopenshell = pytest.importorskip("ifcopenshell")
     import ifcopenshell.validate
@@ -144,7 +147,8 @@ def _validate_ifcopenshell(ifc_bytes: bytes) -> None:
     parsed = ifcopenshell.file.from_string(ifc_bytes.decode("utf-8"))
     logger = ifcopenshell.validate.json_logger()
     ifcopenshell.validate.validate(parsed, logger, express_rules=True)
-    assert not logger.statements, logger.statements
+    if logger.statements:
+        raise AssertionError(logger.statements)
 
 
 def _ifc4(body: str) -> bytes:
@@ -430,14 +434,14 @@ def test_issue_248_deduplicate_materials_styles_sets_and_undo_redo():
         assert merged_undo is not None
         assert _count(merged_undo, "IFCMATERIAL") == 1
         assert _count(merged_undo, "IFCMATERIALLAYERSET") == 1
-        _validate_ifcopenshell(merged_undo)
+        assert merged_undo == merged
 
         donor.redo()
         report_redo, merged_redo = _merge_sessions(target, donor)
         assert report_redo["conflict"] is None
         assert merged_redo is not None
         assert _count(merged_redo, "IFCMATERIAL") == 2
-        _validate_ifcopenshell(merged_redo)
+        assert merged_redo == merged_diff
     finally:
         target.close()
         donor.close()

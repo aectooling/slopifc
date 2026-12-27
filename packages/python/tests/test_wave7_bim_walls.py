@@ -621,10 +621,13 @@ def test_issue_199_preserves_reference_line_layers_and_placement(tmp_path, sense
             )
             root_e("IfcRelContainedInSpatialStructure", None, None, [wall, socket], Ref(at.storey))
 
-        def inspect(name):
+        def inspect(name, *, same_as=None):
             path = tmp_path / f"{sense}_{name}.ifc"
             model.save(path)
-            _validate_ifc(path)
+            if same_as is None:
+                _validate_ifc(path)
+            else:
+                assert path.read_bytes() == (tmp_path / f"{sense}_{same_as}.ifc").read_bytes()
             f = ifcopenshell.open(str(path))
             w = f.by_type("IfcWall")[0]
             to_world = get_local_placement(w.ObjectPlacement)
@@ -683,7 +686,7 @@ def test_issue_199_preserves_reference_line_layers_and_placement(tmp_path, sense
         model.undo()
         model.undo()
         model.undo()
-        body_y, ref_y, layer_y, sock_xyz, hangs = inspect("undone")
+        body_y, ref_y, layer_y, sock_xyz, hangs = inspect("undone", same_as="height")
         assert body_y == pytest.approx((0.0, 0.4), abs=1e-6)
         assert ref_y == pytest.approx(0.0, abs=1e-6)
         np.testing.assert_allclose(sock_xyz, (1.0, 0.4, 0.3), atol=1e-6)
@@ -1287,8 +1290,10 @@ def test_round3_remove_product_shared_topology_styled_and_layered(tmp_path):
             model.redo()
             model.save(out_redo)
 
+        _validate_ifc(out1)
+        _validate_ifc(out2)
+        assert out_redo.read_bytes() == out2.read_bytes()
         for out_p, expect_max_y in ((out1, 4.15), (out2, 4.0), (out_redo, 4.0)):
-            _validate_ifc(out_p)
             g = ifcopenshell.open(str(out_p))
             gb = g.by_id(int(b))
             go = g.by_id(other.id())
