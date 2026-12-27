@@ -175,10 +175,11 @@ test "linear placement on a pin agrees with the geometry reader (#158)" {
         try t.expect(!issues.incomplete());
         const actual = try placements.ofProduct(borrow.byId(id).?);
         try t.expectEqual(.ok, actual.status);
-        if (id == 56) try t.expectEqual(survey.m[7], actual.transform.origin[1]);
+        const reported = actual.reported();
+        if (id == 56) try t.expectEqual(survey.m[7], reported.origin[1]);
         for (0..3) |i| {
-            try t.expectApproxEqAbs(expected.m[4 * i + 3], actual.transform.origin[i], 1e-12);
-            for (0..3) |j| try t.expectApproxEqAbs(expected.m[4 * i + j], actual.transform.axes[j][i], 1e-12);
+            try t.expectApproxEqAbs(expected.m[4 * i + 3], reported.origin[i], 1e-12);
+            for (0..3) |j| try t.expectApproxEqAbs(expected.m[4 * i + j], reported.axes[j][i], 1e-12);
         }
     }
 }

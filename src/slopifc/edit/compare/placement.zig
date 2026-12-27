@@ -22,21 +22,17 @@ pub const Status = enum(u8) { ok, absent, unsupported, cycle, dangling };
 pub const Transform = struct {
     axes: [3][3]f64 = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
     origin: [3]f64 = .{ 0, 0, 0 },
-    // Keep the final rounding error for delta. Reports and numeric callers
-    // continue to use the f64 origin and axes.
-    origin_low: [3]f64 = @splat(0),
 
     fn fromFrame(f: Frame) Transform {
         var out: Transform = .{ .axes = f.axes64() };
-        for (f.origin, 0..) |v, i| {
-            out.origin[i] = @floatCast(v);
-            out.origin_low[i] = @floatCast(v - out.origin[i]);
-        }
+        for (f.origin, 0..) |v, i| out.origin[i] = @floatCast(v);
         return out;
     }
 
-    fn coordinate(self: Transform, i: usize) f128 {
-        return @as(f128, self.origin[i]) + self.origin_low[i];
+    fn toFrame(self: Transform) Frame {
+        var out: Frame = .{ .origin = widen(self.origin) };
+        for (&out.axes, self.axes) |*axis, v| axis.* = widen(v);
+        return out;
     }
 
     pub fn compose(parent: Transform, local: Transform) Transform {
@@ -86,19 +82,20 @@ pub fn checkedCompose(parent: Frame, local: Frame) ?Frame {
     return out;
 }
 
-fn Evaluation(comptime T: type) type {
-    return struct {
-        status: Status,
-        /// A memo hit must not bypass the chain depth limit.
-        height: u16 = 0,
-        transform: T = .{},
-        /// The placement row that stopped the evaluation, for locators.
-        at: u64 = 0,
-    };
-}
+pub const Result = struct {
+    status: Status,
+    /// A memo hit must not bypass the chain depth limit.
+    height: u16 = 0,
+    transform: Frame = .{},
+    /// The placement row that stopped the evaluation, for locators.
+    at: u64 = 0,
 
-pub const Result = Evaluation(Transform);
-const Cached = Evaluation(Frame);
+    /// Only narrow a product's composed frame when formatting its report.
+    pub fn reported(self: *const Result) Transform {
+        return Transform.fromFrame(self.transform);
+    }
+};
+
 const Pending = struct { row: pin.Row, local: Frame };
 
 pub const Placements = struct {
@@ -108,7 +105,7 @@ pub const Placements = struct {
     work: *ev.Work,
     length_scale: f64,
     resolver: @import("resolve.zig").Resolver = .{},
-    memo: std.AutoHashMapUnmanaged(u32, Cached) = .empty,
+    memo: std.AutoHashMapUnmanaged(u32, Result) = .empty,
     // Insertion order doubles as the path back down from the parent.
     active: std.AutoArrayHashMapUnmanaged(u32, Pending) = .empty,
     // Repeated products can share an axis placement. Keep one basis per
@@ -132,13 +129,10 @@ pub const Placements = struct {
         const value = lazy.scan(raw) orelse return .{ .status = .unsupported, .at = row.id };
         if (value.kind == .omitted) return .{ .status = .absent };
         if (value.kind != .ref) return .{ .status = .unsupported, .at = row.id };
-        // A memoized parent may be reused at a different level of a second
-        // chain. Only narrow the product's final, fully composed frame.
-        const result = try self.ofPlacement(value.ref);
-        return .{ .status = result.status, .height = result.height, .at = result.at, .transform = Transform.fromFrame(result.transform) };
+        return self.ofPlacement(value.ref);
     }
 
-    fn ofPlacement(self: *Placements, id: u64) !Cached {
+    fn ofPlacement(self: *Placements, id: u64) !Result {
         // Keep at most 257 pending frames off the WASM call stack. A depth
         // failure is specific to this traversal and must never be cached.
         defer if (self.active.count() != 0) self.active.clearRetainingCapacity();
@@ -162,7 +156,7 @@ pub const Placements = struct {
         return result;
     }
 
-    fn ascend(self: *Placements, start: u64) !Cached {
+    fn ascend(self: *Placements, start: u64) !Result {
         const borrow = self.borrow;
         var id = start;
         while (true) {
@@ -176,7 +170,7 @@ pub const Placements = struct {
             }
             self.visits += 1;
             try self.work.charge(1, borrow);
-            const invalid: Cached = .{ .status = .unsupported, .at = id };
+            const invalid: Result = .{ .status = .unsupported, .at = id };
             const local = self.relative(row) catch |err| switch (err) {
                 error.Unsupported => return self.store(row.slot, invalid),
                 else => return err,
@@ -190,12 +184,12 @@ pub const Placements = struct {
         }
     }
 
-    fn finish(self: *Placements, row: pin.Row, transform: Frame, height: u16) !Cached {
+    fn finish(self: *Placements, row: pin.Row, transform: Frame, height: u16) !Result {
         for (transform.origin) |v| {
             if (!std.math.isFinite(@as(f64, @floatCast(v)) * self.length_scale))
                 return self.store(row.slot, .{ .status = .unsupported, .at = row.id, .height = height });
         }
-        const result: Cached = .{ .status = .ok, .transform = transform, .height = height };
+        const result: Result = .{ .status = .ok, .transform = transform, .height = height };
         if (self.census_seen) |seen| {
             if (self.table.is(row.type_id, self.table.ids.local_placement) and !seen.isSet(row.slot)) {
                 seen.set(row.slot);
@@ -217,7 +211,7 @@ pub const Placements = struct {
         return error.Unsupported;
     }
 
-    fn store(self: *Placements, slot: u32, result: Cached) !Cached {
+    fn store(self: *Placements, slot: u32, result: Result) !Result {
         if (result.status != .cycle) try self.memo.put(self.allocator, slot, result);
         return result;
     }
@@ -384,33 +378,31 @@ pub const Delta = struct {
     basis: f64,
 };
 
-fn originDistance(left: *const Transform, left_scale: f128, right: *const Transform, right_scale: f128) f64 {
-    if (left_scale == right_scale and std.meta.eql(left.origin, right.origin) and
-        std.meta.eql(left.origin_low, right.origin_low)) return 0;
-    var displacement: Vector = @splat(0);
-    for (0..3) |i| {
-        // Rounding each projected component can put an exact 1 mm move
-        // above the tolerance. Round only the final Euclidean distance.
-        if (left_scale == right_scale) {
-            if (left.origin[i] == right.origin[i] and left.origin_low[i] == right.origin_low[i]) continue;
-            displacement[i] = (left.coordinate(i) - right.coordinate(i)) * left_scale;
-        } else {
-            displacement[i] = left.coordinate(i) * left_scale - right.coordinate(i) * right_scale;
-        }
-    }
-    return @floatCast(polyline.length(displacement));
+fn distance(a: Vector, b: Vector) f128 {
+    return polyline.length(.{ a[0] - b[0], a[1] - b[1], a[2] - b[2] });
 }
 
-/// Placement difference after scaling both origins to metres.
-pub fn delta(left: Transform, left_scale: f128, right: Transform, right_scale: f128) Delta {
-    var basis: f64 = 0;
-    for (0..3) |c| {
-        var b: f64 = 0;
-        for (0..3) |i| {
-            const d = left.axes[c][i] - right.axes[c][i];
-            b += d * d;
-        }
-        basis = @max(basis, @sqrt(b));
+fn originDistance(left: *const Frame, left_scale: f128, right: *const Frame, right_scale: f128) f128 {
+    if (left_scale == right_scale) {
+        if (std.meta.eql(left.origin, right.origin)) return 0;
+        return distance(left.origin, right.origin) * left_scale;
     }
-    return .{ .translation = originDistance(&left, left_scale, &right, right_scale), .basis = basis };
+    var displacement: Vector = undefined;
+    for (&displacement, left.origin, right.origin) |*d, a, b| d.* = a * left_scale - b * right_scale;
+    return polyline.length(displacement);
+}
+
+/// A near-equal pair of rounded axes can lose the rotation that decides
+/// the comparison. Keep the cached precision through both distances.
+pub fn frameDelta(left: *const Frame, left_scale: f128, right: *const Frame, right_scale: f128) Delta {
+    var basis: f128 = 0;
+    for (left.axes, right.axes) |a, b| {
+        if (!std.meta.eql(a, b)) basis = @max(basis, distance(a, b));
+    }
+    return .{ .translation = @floatCast(originDistance(left, left_scale, right, right_scale)), .basis = @floatCast(basis) };
+}
+
+/// Numeric transforms used by merge have no cached STEP frame.
+pub fn delta(left: Transform, left_scale: f128, right: Transform, right_scale: f128) Delta {
+    return frameDelta(&left.toFrame(), left_scale, &right.toFrame(), right_scale);
 }

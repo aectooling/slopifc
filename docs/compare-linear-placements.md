@@ -45,11 +45,12 @@ and to the largest displacement of a one-metre basis vector. It has a
 1e-9 m floor. Comparison normalizes axes and composes parent placements
 in extended precision, including when a cached parent is reused. Even a
 tiny rounding error in a unit axis can move a distant child. Comparison
-retains the rounding remainder of each origin through subtraction, unit
-conversion and the Euclidean norm. It reads SI prefixes and nested length
-conversion factors in extended precision once per project. It rounds only
-the final distance, so a 0.3 mm move along an oblique axis stays within a
-0.0003 m tolerance.
+keeps the composed origin and axes in extended precision until it has
+measured the Euclidean distances. It also converts declared context
+precision to metres using the project's extended-precision SI prefix or
+nested conversion factors. A declared precision of 0.09 mm therefore gives
+the same tolerance as an explicit 0.00009 m override.
+
 For example, a northing of 9,000,000.2 m plus a 0.1 m
 northward offset compares equal to 9,000,000.3 m. The displayed coordinates
 remain double precision, so a very small movement can have identical

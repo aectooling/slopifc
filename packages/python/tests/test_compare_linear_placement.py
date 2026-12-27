@@ -701,6 +701,95 @@ def test_placement_scale_falls_back_for_identical_unresolved_or_absent_units(uni
         independent(source, source.replace("(10.)", f"({end})"), changed=changed, geometry_tolerance_metres=0.0003)
 
 
+def check_placement_threshold(source, changed, metres=0.0, tolerance_source="exact_unknown", **options):
+    target = source.replace("$,#8,$", "$,#15,$")
+    with (
+        slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as before,
+        slopifc.open_for_edit_bytes(target.encode()) as other, other.acquire_view() as independent_view,
+    ):
+        model.commit([(9, 5, Ref(15))])
+        with model.acquire_view() as after:
+            for right, full in [(after, False), (after, False), (after, True), (independent_view, False)]:
+                with slopifc.compare(before, right, fast_path_off=full, **options) as report:
+                    assert report.fast_path == (right is after and not full)
+                    assert report.summary["tolerance"] == {"metres": metres, "source": tolerance_source}
+                    check(report, changed)
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize(("unit", "precision", "metres"), [
+    ("#31=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);", "0.09", 0.00009),
+    ("#31=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);", "0.00000105", 1.05e-9),
+    ("#31=IFCSIUNIT(*,.LENGTHUNIT.,.CENTI.,.METRE.);", "0.009", 0.00009),
+    (NESTED_FOOT, "0.0001", 0.00003048),
+])
+def test_declared_precision_matches_override_at_placement_threshold(local, unit, precision, metres):
+    source = extra(f"""#30=IFCUNITASSIGNMENT((#31));
+{unit}
+#40=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,{precision},#5,$);""",
+                   LAMP.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,(#40),#30"))
+    for correction in ("-1e-16", "0", "1e-16"):
+        end = Decimal(10) + Decimal(precision) + Decimal(correction)
+        if local:
+            model = extra(f"""#10=IFCCARTESIANPOINT((10.,0.,0.));
+#11=IFCAXIS2PLACEMENT3D(#10,$,$);
+#13=IFCCARTESIANPOINT(({end},0.,0.));
+#14=IFCAXIS2PLACEMENT3D(#13,$,$);
+#15=IFCLOCALPLACEMENT($,#14);""", source.replace("IFCLINEARPLACEMENT($,#7,$)", "IFCLOCALPLACEMENT($,#11)"))
+        else:
+            model = extra(f"""#13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({end}),$,$,$,#4);
+#14=IFCAXIS2PLACEMENTLINEAR(#13,$,$);
+#15=IFCLINEARPLACEMENT($,#14,$);""", source)
+        changed = int(Decimal(correction) > 0)
+        check_placement_threshold(model, changed, metres, "declared")
+        check_placement_threshold(model, changed, metres, "override", geometry_tolerance_metres=metres)
+
+
+@pytest.mark.parametrize(("left", "right", "expected"), [
+    (("0.2", "0.09"), "0.12", 0.00009),
+    (("0.2", "-1."), "0.09", 0.00009),
+    (("2.", "$"), "3.", 0.001),
+    (("0.", "-1."), "0.09", None),
+])
+def test_declared_precision_uses_stricter_valid_context_and_cap(left, right, expected):
+    def model(first, second):
+        return extra(f"""#30=IFCUNITASSIGNMENT((#31));
+#31=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#40=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,{first},#5,$);
+#41=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Plan',3,{second},#5,$);""",
+                     LAMP.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,(#40,#41),#30"))
+
+    with (
+        slopifc.open_for_edit_bytes(model(*left).encode()) as a, a.acquire_view() as before,
+        slopifc.open_for_edit_bytes(model(right, "$").encode()) as b, b.acquire_view() as after,
+        slopifc.compare(before, after) as report,
+        slopifc.compare(before, after, geometry_tolerance_metres=0.0005) as override,
+    ):
+        assert report.summary["tolerance"] == {
+            "metres": expected or 0, "source": "declared" if expected is not None else "exact_unknown",
+        }
+        assert override.summary["tolerance"] == {"metres": 0.0005, "source": "override"}
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize(("a", "b"), [(1, 2), (3, 4), (1, 0)])
+def test_basis_distance_at_placement_floor(local, a, b):
+    # (a,b) + t*(-b,a) rotates by atan(t). At |t| = 1e-9 the chord
+    # is just below the floor. +/- 1e-17 changes the decision on either side.
+    for t in map(Decimal, ("9.9999999e-10", "1e-9", "1.00000001e-9", "-1e-9", "-1.00000001e-9")):
+        source = extra(f"""#10=IFCDIRECTION(({a}.,{b}.,0.));
+#11=IFCDIRECTION(({a - b * t},{b + a * t},0.));
+#12=IFCDIRECTION((0.,0.,1.));""", LAMP)
+        if local:
+            source = extra("""#13=IFCAXIS2PLACEMENT3D(#2,#12,#10);
+#14=IFCAXIS2PLACEMENT3D(#2,#12,#11);
+#15=IFCLOCALPLACEMENT($,#14);""", source.replace("IFCLINEARPLACEMENT($,#7,$)", "IFCLOCALPLACEMENT($,#13)"))
+        else:
+            source = extra("""#14=IFCAXIS2PLACEMENTLINEAR(#6,$,#11);
+#15=IFCLINEARPLACEMENT($,#14,$);""", source.replace("(#6,$,$)", "(#6,$,#10)"))
+        check_placement_threshold(source, int(abs(t) > Decimal("1e-9")))
+
+
 def test_model_units_and_tolerance():
     mm = extra("""#10=IFCUNITASSIGNMENT((#11));
 #11=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);""", LAMP.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,$,#10"))

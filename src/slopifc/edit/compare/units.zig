@@ -41,7 +41,7 @@ pub const Units = struct {
     project: u64 = 0,
     assignment: u64 = 0,
     /// Valid declared precisions of geometric contexts, in model length units.
-    precision: ?f64 = null,
+    precision: ?f128 = null,
     /// Retain the project length factor before rounding it for unit reports.
     placement_scale: f128 = 1,
 
@@ -133,7 +133,10 @@ pub fn resolveProject(a: std.mem.Allocator, evidence: *ev.Evidence, project: pin
             const precision_raw = borrow.attribute(row, 3) orelse continue;
             const precision = lazy.scan(precision_raw) orelse continue;
             if (precision.kind != .real or !(precision.real > 0) or !std.math.isFinite(precision.real)) continue;
-            self.precision = if (self.precision) |p| @min(p, precision.real) else precision.real;
+            // Keep the STEP decimal through conversion to metres. Rounding
+            // 0.09 mm before scaling makes the declared tolerance too small.
+            const wide = std.fmt.parseFloat(f128, precision.text) catch continue;
+            self.precision = if (self.precision) |p| @min(p, wide) else wide;
         }
     };
     // A repeated unit type makes that dimension unresolved.

@@ -942,7 +942,11 @@ fn prepare(run: *Run) !void {
             const l = run.sides[0];
             const r = run.sides[1];
             if (l.units.precision != null and r.units.precision != null and l.length_scale != null and r.length_scale != null) {
-                result.tolerance = @min(@min(l.units.precision.? * l.length_scale.?, r.units.precision.? * r.length_scale.?), types.max_tolerance_metres);
+                result.tolerance = @floatCast(@min(
+                    l.units.precision.? * l.units.placement_scale,
+                    r.units.precision.? * r.units.placement_scale,
+                    types.max_tolerance_metres,
+                ));
                 result.tolerance_source = "declared";
             }
         }
@@ -1299,7 +1303,7 @@ fn pairQuiet(run: *Run, pair: identity.Pair, l: pin.Row, r: pin.Row, is_product:
             const pr = try rs.placements.ofProduct(r);
             if (pl.status != pr.status or (pl.status != .ok and pl.status != .absent)) return false;
             if (pl.status == .ok) {
-                const d = placement.delta(pl.transform, ls.units.placement_scale, pr.transform, rs.units.placement_scale);
+                const d = placement.frameDelta(&pl.transform, ls.units.placement_scale, &pr.transform, rs.units.placement_scale);
                 const limit = @max(run.result.tolerance, placement_floor);
                 if (d.translation > limit or d.basis > limit) return false;
             }
@@ -1656,12 +1660,12 @@ fn placementPair(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: typ
     const limit = @max(result.tolerance, placement_floor);
     var changed = pl.status != pr.status;
     if (!changed) {
-        const d = placement.delta(pl.transform, ls.units.placement_scale, pr.transform, rs.units.placement_scale);
+        const d = placement.frameDelta(&pl.transform, ls.units.placement_scale, &pr.transform, rs.units.placement_scale);
         changed = d.translation > limit or d.basis > limit;
     }
     if (!changed) return;
-    const before_text = if (pl.status == .ok) try transformText(run, pl.transform, lscale) else "absent";
-    const after_text = if (pr.status == .ok) try transformText(run, pr.transform, rscale) else "absent";
+    const before_text = if (pl.status == .ok) try transformText(run, pl.reported(), lscale) else "absent";
+    const after_text = if (pr.status == .ok) try transformText(run, pr.reported(), rscale) else "absent";
     const e = (try result.add(.{
         .section = .placement,
         .kind = .placement_changed,
