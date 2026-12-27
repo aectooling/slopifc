@@ -3229,7 +3229,7 @@ fn linearPointFrame(file: *const IfcFile, expr: EntityInstance) ?Mat4 {
     const off_long = parseLinearOffset(expr, 3) orelse return null;
     // Apply offsets before rounding a survey-scale station to Mat4.
     if (measure == .length and curve.isType("IFCPOLYLINE"))
-        return @import("linear_axis.zig").polylineFrame(file, curve, measure.length, .{ off_long, off_lat, off_vert });
+        return @import("linear_axis.zig").polylineFrame(file, curve, expr, measure.length, .{ off_long, off_lat, off_vert });
     var ancestors: [8]u64 = undefined;
     var frame = linearCurveFrame(file, curve, measure, &ancestors, 0) orelse return null;
     const p = frame.transformPoint(.{ off_long, off_lat, off_vert });

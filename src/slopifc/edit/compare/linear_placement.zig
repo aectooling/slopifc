@@ -6,7 +6,7 @@ const lazy = @import("../../parser/lazy_value.zig");
 const polyline = @import("../../geom/polyline_station.zig");
 const placement = @import("placement.zig");
 const Placements = placement.Placements;
-const Transform = placement.Transform;
+const Frame = polyline.Frame;
 
 fn checkRow(p: *Placements, row: pin.Row, arity: u32) !void {
     // Bound a single non-interruptible attribute scan, including trivia.
@@ -48,12 +48,8 @@ fn vertex(p: *Placements, id: u64) !polyline.Point {
     return polyline.Point.read(try attribute(p, row, 0)) orelse error.Unsupported;
 }
 
-fn stationFrame(p: *Placements, expr: pin.Row) !Transform {
-    const measure = try attribute(p, expr, 0);
-    if (measure.kind != .typed or
-        !(std.ascii.eqlIgnoreCase(measure.payload, "IFCLENGTHMEASURE") or
-            std.ascii.eqlIgnoreCase(measure.payload, "IFCNONNEGATIVELENGTHMEASURE"))) return error.Unsupported;
-    const distance = polyline.number(lazy.scan(measure.inner) orelse return error.Unsupported) orelse return error.Unsupported;
+fn stationFrame(p: *Placements, expr: pin.Row) !Frame {
+    const distance = polyline.distanceMeasure(try attribute(p, expr, 0)) orelse return error.Unsupported;
     var lookup = polyline.Station.init(distance) orelse return error.Unsupported;
     const line = try resolve(p, try reference(p, expr, 4), "IFCPOLYLINE", 1);
     var refs = (try attribute(p, line, 0)).refs() catch return error.Unsupported;
@@ -73,8 +69,9 @@ fn stationFrame(p: *Placements, expr: pin.Row) !Transform {
     const f = lookup.frame orelse return error.Unsupported;
     // Offsets are in the station frame, before the optional axes.
     const offsets = [3]f128{ try offset(p, expr, 3), try offset(p, expr, 1), try offset(p, expr, 2) };
-    const station: Transform = .{ .axes = f.axes };
-    return station.withOrigin(polyline.translate(f.origin, f.axes, offsets)) orelse error.Unsupported;
+    const origin = polyline.translate(f.origin, f.axes, offsets);
+    for (origin) |v| if (!std.math.isFinite(@as(f64, @floatCast(v)))) return error.Unsupported;
+    return .{ .origin = origin, .axes = f.axes };
 }
 
 fn direction(p: *Placements, row: pin.Row, index: u32) !?placement.Coordinates {
@@ -86,15 +83,15 @@ fn direction(p: *Placements, row: pin.Row, index: u32) !?placement.Coordinates {
     return ratios;
 }
 
-fn orientation(p: *Placements, row: pin.Row, linear: bool) !Transform {
+fn orientation(p: *Placements, row: pin.Row, linear: bool) !Frame {
     const axis = try direction(p, row, 1);
     const ref = try direction(p, row, 2);
     if (axis == null and ref == null) return .{};
     if (!linear and (axis == null or ref == null)) return error.Unsupported;
-    return placement.placementFrame(.{ 0, 0, 0 }, axis, ref) orelse error.Unsupported;
+    return p.oriented(row, .{ 0, 0, 0 }, axis, ref) orelse error.Unsupported;
 }
 
-pub fn evaluate(p: *Placements, row: pin.Row) !Transform {
+pub fn evaluate(p: *Placements, row: pin.Row) !Frame {
     try checkRow(p, row, 3);
     const position = try resolve(p, try reference(p, row, 1), "IFCAXIS2PLACEMENTLINEAR", 3);
     const expr = try resolve(p, try reference(p, position, 0), "IFCPOINTBYDISTANCEEXPRESSION", 5);
@@ -109,7 +106,7 @@ pub fn evaluate(p: *Placements, row: pin.Row) !Transform {
         if (point.dimension != 3) return error.Unsupported;
         _ = try orientation(p, axis, false);
     }
-    return station.checkedCompose(try orientation(p, position, true)) orelse error.Unsupported;
+    return placement.checkedCompose(station, try orientation(p, position, true)) orelse error.Unsupported;
 }
 
 test "linear placement on a pin agrees with the geometry reader (#158)" {

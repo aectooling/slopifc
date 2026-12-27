@@ -106,20 +106,36 @@ def test_offsets_axes_and_mixed_parents():
     independent(source, source.replace("(#6,$,$)", "(#6,#13,$)"), changed=1)
 
 
-@pytest.mark.parametrize(("dimension", "rotated"), [(2, False), (3, False), (3, True)])
-def test_survey_offsets_preserve_position_and_tolerance(dimension, rotated):
+@pytest.mark.parametrize("dimension", [2, 3])
+@pytest.mark.parametrize(("left_parent", "right_parent"), [
+    ("$", "$"), ("#20", "#20"), ("#21", "#28"), ("#24", "$"),
+])
+def test_survey_offsets_preserve_position_and_tolerance(dimension, left_parent, right_parent):
     # At this northing adjacent f64 values are about 1.86 nm apart. The
     # same world position can round differently before and after an offset.
     z = ",0." if dimension == 3 else ""
     base = (LAMP.replace("((0.,0.,0.))", f"((500000.,9000000.2{z}))")
             .replace("(100.,0.,0.)", f"(500100.,9000000.2{z})")
             .replace("(10.),$,$,$", "(10.),0.1,$,$"))
-    if rotated:
-        base = extra("""#16=IFCCARTESIANPOINT((100000.,200000.,0.));
+    # Compare a common rotated parent, equivalent local and linear +45°
+    # parents, and cancelling +45°/-45° parents against an unparented lamp.
+    base = extra("""#16=IFCCARTESIANPOINT((0.,0.,0.));
 #17=IFCDIRECTION((0.,0.,1.));
-#18=IFCDIRECTION((3.,4.,0.));
+#18=IFCDIRECTION((1.,1.,0.));
 #19=IFCAXIS2PLACEMENT3D(#16,#17,#18);
-#20=IFCLOCALPLACEMENT($,#19);""", base)
+#20=IFCLOCALPLACEMENT($,#31);
+#21=IFCLOCALPLACEMENT($,#19);
+#22=IFCDIRECTION((1.,-1.,0.));
+#23=IFCAXIS2PLACEMENT3D(#16,#17,#22);
+#24=IFCLOCALPLACEMENT(#21,#23);
+#25=IFCCARTESIANPOINT((1.,1.,0.));
+#26=IFCPOLYLINE((#16,#25));
+#27=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#26);
+#28=IFCLINEARPLACEMENT($,#29,$);
+#29=IFCAXIS2PLACEMENTLINEAR(#27,$,$);
+#30=IFCCARTESIANPOINT((100000.,200000.,0.));
+#31=IFCAXIS2PLACEMENT3D(#30,#17,#32);
+#32=IFCDIRECTION((3.,4.,0.));""", base.replace("($,#7,$)", f"({left_parent},#7,$)"))
     for lateral, tolerance, changed in [
         ("0.", None, 0), ("0.0000000011", None, 1),
         ("-0.000999999", 0.001, 0), ("-0.001", 0.001, 0), ("-0.001000001", 0.001, 1),
@@ -129,15 +145,107 @@ def test_survey_offsets_preserve_position_and_tolerance(dimension, rotated):
 #12=IFCPOLYLINE((#10,#11));
 #13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),{lateral},$,$,#12);
 #14=IFCAXIS2PLACEMENTLINEAR(#13,$,$);
-#15=IFCLINEARPLACEMENT($,#14,$);""", base)
-        if rotated:
-            source = source.replace("IFCLINEARPLACEMENT($,", "IFCLINEARPLACEMENT(#20,")
+#15=IFCLINEARPLACEMENT({right_parent},#14,$);""", base)
         options = {} if tolerance is None else {"geometry_tolerance_metres": tolerance}
         independent(source, source.replace("$,#8,$", "$,#15,$"), changed=changed, **options)
         with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as before:
             model.commit([(9, 5, Ref(15))])
             with model.acquire_view() as after:
                 revisions(before, after, changed=changed, indexed=True, **options)
+
+
+@pytest.mark.parametrize("linear", [False, True])
+@pytest.mark.parametrize("millimetres", [False, True])
+def test_inverse_rotations_keep_survey_children_and_cached_parents_precise(linear, millimetres):
+    # The other fixture shares the first rotation, so its cached frame is
+    # also used as a parent. The inverse rotation must undo it exactly enough
+    # to distinguish displacements a nanometre either side of 1 mm.
+    x, y, end = (("500000000.", "9000000000.", "600000000.") if millimetres
+                 else ("500000.", "9000000.", "600000."))
+    base = (LAMP.replace("((0.,0.,0.))", f"(({x},{y},0.))")
+            .replace("((100.,0.,0.))", f"(({end},{y},0.))")
+            .replace("(10.)", "(0.)").replace("($,#7,$)", "(#17,#7,$)"))
+    if not linear:
+        base = base.replace("IFCLINEARPLACEMENT(#17,#7,$)", "IFCLOCALPLACEMENT(#17,#5)")
+    if millimetres:
+        base = extra("""#30=IFCUNITASSIGNMENT((#31));
+#31=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);""", base.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,$,#30"))
+    below, above = (("8999999999.000001", "9000000001.000001") if millimetres
+                    else ("8999999.999000001", "9000000.001000001"))
+    for northing, changed in [(y, 0), (below, 0), (above, 1)]:
+        source = extra(f"""#10=IFCCARTESIANPOINT((0.,0.,0.));
+#11=IFCDIRECTION((0.,0.,1.));
+#12=IFCDIRECTION((3.,4.,0.));
+#13=IFCAXIS2PLACEMENT3D(#10,#11,#12);
+#14=IFCLOCALPLACEMENT($,#13);
+#15=IFCDIRECTION((3.,-4.,0.));
+#16=IFCAXIS2PLACEMENT3D(#10,#11,#15);
+#17=IFCLOCALPLACEMENT(#14,#16);
+#18=IFCCARTESIANPOINT(({x},{northing},0.));
+#19=IFCAXIS2PLACEMENT3D(#18,$,$);
+#20=IFCLOCALPLACEMENT($,#19);
+#21=IFCLIGHTFIXTURE('0000000000000000000000',$,'Other',$,$,#14,$,$,$);""", base)
+        options = {} if northing == y else {"geometry_tolerance_metres": 0.001}
+        independent(source, source.replace("$,#8,$", "$,#20,$"), changed=changed, **options)
+        with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as before:
+            revisions(before, before, indexed=True)
+            model.commit([(9, 5, Ref(20))])
+            with model.acquire_view() as after:
+                revisions(before, after, changed=changed, indexed=True, **options)
+
+
+@pytest.mark.parametrize(("northing", "changed"), [
+    ("8954757.", 0), ("8954757.000999999", 0), ("8954756.998999999", 1),
+])
+def test_single_survey_rotation_agrees_with_direct_position(northing, changed):
+    # (399, 40) has length 401. Rotating (0, 401 * 22443) and translating
+    # east by 1,000,000 gives the exact position (102280, 8954757).
+    source = extra(f"""#10=IFCCARTESIANPOINT((1000000.,0.,0.));
+#11=IFCDIRECTION((0.,0.,1.));
+#12=IFCDIRECTION((399.,40.,0.));
+#13=IFCAXIS2PLACEMENT3D(#10,#11,#12);
+#14=IFCLOCALPLACEMENT($,#13);
+#15=IFCCARTESIANPOINT((102280.,{northing},0.));
+#16=IFCAXIS2PLACEMENT3D(#15,#11,#12);
+#17=IFCLOCALPLACEMENT($,#16);""",
+                   LAMP.replace("((0.,0.,0.))", "((-10.,8999643.,0.))")
+                   .replace("(100.,0.,0.)", "(90.,8999643.,0.)").replace("($,#7,$)", "(#14,#7,$)"))
+    options = {} if northing == "8954757." else {"geometry_tolerance_metres": 0.001}
+    independent(source, source.replace("$,#8,$", "$,#17,$"), changed=changed, **options)
+    with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as before:
+        model.commit([(9, 5, Ref(17))])
+        with model.acquire_view() as after:
+            revisions(before, after, changed=changed, indexed=True, **options)
+
+
+@pytest.mark.parametrize("measure", ["IFCLENGTHMEASURE", "IFCNONNEGATIVELENGTHMEASURE"])
+@pytest.mark.parametrize(("distance", "turned"), [
+    ("10.00000000009999", False), ("10.0000000001", False), ("10.00000000010001", True),
+    # Both of these round to the same f64. Only the latter exceeds the slack.
+    ("10.0000000001000000000001", False), ("10.000000000100000000002", True),
+])
+def test_step_station_snap_agrees_with_product_geometry(measure, distance, turned):
+    source = extra(f"""#10=IFCCARTESIANPOINT((10.,100.,0.));
+#11=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-7,#5,$);
+#12=IFCBLOCK(#5,2.,1.,1.);
+#13=IFCSHAPEREPRESENTATION(#11,'Body','CSG',(#12));
+#14=IFCPRODUCTDEFINITIONSHAPE($,$,(#13));
+#15=IFCPOINTBYDISTANCEEXPRESSION({measure}({distance}),1.,$,$,#4);
+#16=IFCAXIS2PLACEMENTLINEAR(#15,$,$);
+#17=IFCLINEARPLACEMENT($,#16,$);""",
+                   LAMP.replace("100.,0.,0.", "10.,0.,0.").replace("#2,#3", "#2,#3,#10")
+                   .replace("(10.),$,$,$", "(10.),1.,$,$").replace("$,#8,$,$,$", "$,#8,#14,$,$"))
+    target = source.replace("$,#8,#14", "$,#17,#14")
+    independent(source, target, changed=int(turned), geometry_tolerance_metres=0.001)
+    with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as before:
+        model.commit([(9, 5, Ref(17))])
+        with model.acquire_view() as after:
+            revisions(before, after, changed=int(turned), indexed=True, geometry_tolerance_metres=0.001)
+    with slopifc.open_bytes(target.encode()) as file:
+        geometry = file.prepare_geometry()
+        matrix = geometry.world_from_model @ geometry.instances.matrices[0]
+        assert matrix[:3, 0] == pytest.approx([0, 1, 0] if turned else [1, 0, 0])
+        assert matrix[:3, 3] == pytest.approx([9, 1e-10, 0] if turned else [10, 1, 0], abs=1e-12)
 
 
 def test_survey_offsets_through_local_children():

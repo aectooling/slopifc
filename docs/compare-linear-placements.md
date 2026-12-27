@@ -19,6 +19,8 @@ share these station rules.
   contains the station or the direction of an extended line.
 * At a bend use the incoming tangent. Distances within
   `1e-11 * max(1, distance)` model units of a segment end snap to that end.
+  Both readers use the original STEP distance when available so rounding
+  the station to double precision cannot select the other segment.
 * Apply longitudinal, lateral and vertical offsets along the tangent,
   horizontal left normal and local up direction, respectively. Longitudinal
   offset translates along the tangent even at a bend. Apply these offsets
@@ -40,9 +42,11 @@ can leave the placement unchanged.
 
 The existing placement tolerance applies to the origin distance in metres
 and to the largest displacement of a one-metre basis vector. It has a
-1e-9 m floor. Comparison retains the rounding remainder of each origin
-through parent composition and subtracts it along with the reported
-coordinates. For example, a northing of 9,000,000.2 m plus a 0.1 m
+1e-9 m floor. Comparison normalizes axes and composes parent placements
+in extended precision, including when a cached parent is reused. Even a
+tiny rounding error in a unit axis can move a distant child. Comparison
+retains the rounding remainder of the final origin when subtracting the
+reported coordinates. For example, a northing of 9,000,000.2 m plus a 0.1 m
 northward offset compares equal to 9,000,000.3 m. The displayed coordinates
 remain double precision, so a very small movement can have identical
 printed origins. Incompatible length units leave placement unresolved.

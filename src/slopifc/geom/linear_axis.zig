@@ -42,7 +42,7 @@ pub fn pointFrame(file: *const IfcFile, expr: Entity) ?Mat4 {
         offset(expr, 1) orelse return null,
         offset(expr, 2) orelse return null,
     };
-    if (curve.isType("IFCPOLYLINE")) return polylineFrame(file, curve, station, offsets);
+    if (curve.isType("IFCPOLYLINE")) return polylineFrame(file, curve, expr, station, offsets);
     var frame = curveFrame(file, curve, station) orelse return null;
     const p = frame.transformPoint(offsets);
     for (p, 0..) |x, i| {
@@ -54,7 +54,7 @@ pub fn pointFrame(file: *const IfcFile, expr: Entity) ?Mat4 {
 
 pub fn curveFrame(file: *const IfcFile, curve: Entity, station: f64) ?Mat4 {
     if (!std.math.isFinite(station) or station < 0) return null;
-    if (curve.isType("IFCPOLYLINE")) return polylineFrame(file, curve, station, @splat(0));
+    if (curve.isType("IFCPOLYLINE")) return polylineFrame(file, curve, null, station, @splat(0));
     const rolled = curve.isType("IFCSEGMENTEDREFERENCECURVE");
     const grade = if (rolled) file.refAt(curve, 2) orelse return null else curve;
     const gradient = grade.isType("IFCGRADIENTCURVE");
@@ -71,17 +71,16 @@ pub fn curveFrame(file: *const IfcFile, curve: Entity, station: f64) ?Mat4 {
     return if (rolled) cantFrame(file, curve, station, frame) else frame;
 }
 
+fn sourceAttribute(file: *const IfcFile, entity: Entity, index: u16) ?lazy.Value {
+    // A projection retains the whole record, an eager file the argument tuple.
+    if (file.cursorById(entity.id)) |cursor| return cursor.attribute(index);
+    return (lazy.scan(entity.source) orelse return null).child(index);
+}
+
 fn polylinePoint(file: *const IfcFile, id: u64) ?polyline_station.Point {
     const point = file.byId(id) orelse return null;
     if (!point.isType("IFCCARTESIANPOINT")) return null;
-    // A projection retains the whole record, an eager file the argument tuple.
-    const list = if (file.cursorById(id)) |cursor|
-        cursor.attribute(0)
-    else if (lazy.scan(point.source)) |tuple|
-        tuple.child(0)
-    else
-        null;
-    if (list) |value| {
+    if (sourceAttribute(file, point, 0)) |value| {
         if (polyline_station.Point.read(value)) |p| return p;
     }
     // Retain the geometry reader's handling of points without a usable
@@ -90,22 +89,36 @@ fn polylinePoint(file: *const IfcFile, id: u64) ?polyline_station.Point {
     return .{ .coords = .{ v[0], v[1], v[2] }, .dimension = 3 };
 }
 
-pub fn polylineFrame(file: *const IfcFile, line: Entity, station: f64, offsets: V3) ?Mat4 {
+pub fn polylineFrame(file: *const IfcFile, line: Entity, expr: ?Entity, station: f64, offsets: V3) ?Mat4 {
     const refs = line.listAt(0) orelse return null;
     if (refs.len < 2 or refs.len > max_segments + 1) return null;
     var a = polylinePoint(file, refs[0].value.asRef() orelse return null) orelse return null;
-    var lookup = polyline_station.Station.init(station) orelse return null;
+    // Even the last bit of the station can decide which tangent is used.
+    // Revisit the same STEP decimals as comparison, retaining the numeric
+    // arguments for direct curve queries and entities without source text.
+    var distance: f128 = station;
+    var shift: polyline_station.Vector = .{ offsets[0], offsets[1], offsets[2] };
+    if (expr) |e| {
+        if (sourceAttribute(file, e, 0)) |measure|
+            distance = polyline_station.distanceMeasure(measure) orelse distance;
+        for (&shift, [_]u16{ 3, 1, 2 }) |*v, index| {
+            if (v.* == 0) continue;
+            if (sourceAttribute(file, e, index)) |value| v.* = polyline_station.number(value) orelse v.*;
+        }
+    }
+    var lookup = polyline_station.Station.init(distance) orelse return null;
     for (refs[1..]) |ref| {
         const b = polylinePoint(file, ref.value.asRef() orelse return null) orelse return null;
         lookup.advance(a, b, refs.len == 2) catch return null;
         if (lookup.frame) |f| {
-            const p = polyline_station.translate(f.origin, f.axes, .{ offsets[0], offsets[1], offsets[2] });
+            const p = polyline_station.translate(f.origin, f.axes, shift);
             var origin: V3 = undefined;
             for (&origin, p) |*v, value| {
                 v.* = @floatCast(value);
                 if (!std.math.isFinite(v.*)) return null;
             }
-            return Mat4.fromBasis(.{ .origin = origin, .x = f.axes[0], .y = f.axes[1], .z = f.axes[2] });
+            const axes = f.axes64();
+            return Mat4.fromBasis(.{ .origin = origin, .x = axes[0], .y = axes[1], .z = axes[2] });
         }
         a = b;
     }

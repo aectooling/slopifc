@@ -10,6 +10,8 @@ const pin = @import("../pin.zig");
 const lazy = @import("../../parser/lazy_value.zig");
 const vec = @import("../../geom/vec.zig");
 const polyline = @import("../../geom/polyline_station.zig");
+const Frame = polyline.Frame;
+const Vector = polyline.Vector;
 const ev = @import("evidence.zig");
 const linear = @import("linear_placement.zig");
 const cutoff = @import("direction_cutoff.zig");
@@ -20,15 +22,14 @@ pub const Status = enum(u8) { ok, absent, unsupported, cycle, dangling };
 pub const Transform = struct {
     axes: [3][3]f64 = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
     origin: [3]f64 = .{ 0, 0, 0 },
-    // Retain the rounding error across memo hits and parent composition.
-    // Reports and numeric callers continue to use the f64 origin.
+    // Keep the final rounding error for delta. Reports and numeric callers
+    // continue to use the f64 origin and axes.
     origin_low: [3]f64 = @splat(0),
 
-    pub fn withOrigin(self: Transform, p: [3]f128) ?Transform {
-        var out = self;
-        for (p, 0..) |v, i| {
+    fn fromFrame(f: Frame) Transform {
+        var out: Transform = .{ .axes = f.axes64() };
+        for (f.origin, 0..) |v, i| {
             out.origin[i] = @floatCast(v);
-            if (!std.math.isFinite(out.origin[i])) return null;
             out.origin_low[i] = @floatCast(v - out.origin[i]);
         }
         return out;
@@ -38,38 +39,12 @@ pub const Transform = struct {
         return @as(f128, self.origin[i]) + self.origin_low[i];
     }
 
-    fn preciseOrigin(self: Transform) [3]f128 {
-        return .{ self.coordinate(0), self.coordinate(1), self.coordinate(2) };
-    }
-
     pub fn compose(parent: Transform, local: Transform) Transform {
         var out: Transform = .{};
         for (0..3) |c| out.axes[c] = parent.apply(local.axes[c]);
         const moved = parent.apply(local.origin);
         for (0..3) |i| out.origin[i] = moved[i] + parent.origin[i];
         return out;
-    }
-
-    pub fn checkedCompose(parent: Transform, local: Transform) ?Transform {
-        // A shared identity parent is common for storeys with many products.
-        if (std.meta.eql(parent.origin, (Transform{}).origin) and std.meta.eql(parent.axes, (Transform{}).axes))
-            return if (local.rigidBasis()) local else null;
-        var out = parent;
-        for (0..3) |c| out.axes[c] = parent.apply(local.axes[c]);
-        if (!out.rigidBasis()) return null;
-        if (std.meta.eql(local.origin, (Transform{}).origin)) return out;
-        return out.withOrigin(polyline.translate(parent.preciseOrigin(), parent.axes, local.preciseOrigin()));
-    }
-
-    // Match geometry's rigidity tolerance, including after parent composition.
-    fn rigidBasis(self: Transform) bool {
-        for (self.axes, 0..) |axis, i| {
-            if (!(@abs(vec.dot(axis, axis) - 1) <= 1e-9)) return false;
-            for (self.axes[0..i]) |other| {
-                if (!(@abs(vec.dot(axis, other)) <= 1e-9)) return false;
-            }
-        }
-        return true;
     }
 
     fn apply(self: Transform, v: [3]f64) [3]f64 {
@@ -81,14 +56,50 @@ pub const Transform = struct {
     }
 };
 
-pub const Result = struct {
-    status: Status,
-    /// A memo hit must not bypass the chain depth limit.
-    height: u16 = 0,
-    transform: Transform = .{},
-    /// The placement row that stopped the evaluation, for locators.
-    at: u64 = 0,
-};
+// Check the same rigidity tolerance as geometry, without rounding the axes
+// that will be used for a child's translation.
+fn rigidBasis(f: Frame) bool {
+    const axes = f.axes64();
+    for (axes, 0..) |axis, i| {
+        if (!(@abs(vec.dot(axis, axis) - 1) <= 1e-9)) return false;
+        for (axes[0..i]) |other| {
+            if (!(@abs(vec.dot(axis, other)) <= 1e-9)) return false;
+        }
+    }
+    return true;
+}
+
+pub fn checkedCompose(parent: Frame, local: Frame) ?Frame {
+    // A shared identity parent is common for storeys with many products.
+    if (std.meta.eql(parent.axes, Frame.identity)) {
+        if (std.meta.eql(parent.origin, (Frame{}).origin)) return local;
+        var out = local;
+        for (&out.origin, parent.origin) |*v, shift| v.* += shift;
+        return out;
+    }
+    var out = parent;
+    if (!std.meta.eql(local.axes, Frame.identity)) {
+        for (&out.axes, local.axes) |*axis, v| axis.* = polyline.translate(@splat(0), parent.axes, v);
+    }
+    if (!rigidBasis(out)) return null;
+    out.origin = polyline.translate(parent.origin, parent.axes, local.origin);
+    return out;
+}
+
+fn Evaluation(comptime T: type) type {
+    return struct {
+        status: Status,
+        /// A memo hit must not bypass the chain depth limit.
+        height: u16 = 0,
+        transform: T = .{},
+        /// The placement row that stopped the evaluation, for locators.
+        at: u64 = 0,
+    };
+}
+
+pub const Result = Evaluation(Transform);
+const Cached = Evaluation(Frame);
+const Pending = struct { row: pin.Row, local: Frame };
 
 pub const Placements = struct {
     allocator: std.mem.Allocator,
@@ -97,8 +108,12 @@ pub const Placements = struct {
     work: *ev.Work,
     length_scale: f64,
     resolver: @import("resolve.zig").Resolver = .{},
-    memo: std.AutoHashMapUnmanaged(u32, Result) = .empty,
-    active: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    memo: std.AutoHashMapUnmanaged(u32, Cached) = .empty,
+    // Insertion order doubles as the path back down from the parent.
+    active: std.AutoArrayHashMapUnmanaged(u32, Pending) = .empty,
+    // Repeated products can share an axis placement. Keep one basis per
+    // pin, after resolving and charging all of the referenced records.
+    last_basis: ?struct { slot: u32, axes: polyline.Basis } = null,
     /// During the base census, retain local transforms only on reuse.
     census_seen: ?*std.DynamicBitSetUnmanaged = null,
     visits: u64 = 0,
@@ -110,48 +125,77 @@ pub const Placements = struct {
     }
 
     /// The product's composed placement.
-    pub fn ofProduct(self: *Placements, row: pin.Row) !Result {
+    pub inline fn ofProduct(self: *Placements, row: pin.Row) !Result {
         const info = self.table.of(row.type_id);
         if (info.placement == ev.none16) return .{ .status = .absent };
         const raw = self.borrow.attribute(row, info.placement) orelse return .{ .status = .absent };
         const value = lazy.scan(raw) orelse return .{ .status = .unsupported, .at = row.id };
         if (value.kind == .omitted) return .{ .status = .absent };
         if (value.kind != .ref) return .{ .status = .unsupported, .at = row.id };
-        return self.ofPlacement(value.ref, 0);
+        // A memoized parent may be reused at a different level of a second
+        // chain. Only narrow the product's final, fully composed frame.
+        const result = try self.ofPlacement(value.ref);
+        return .{ .status = result.status, .height = result.height, .at = result.at, .transform = Transform.fromFrame(result.transform) };
     }
 
-    fn ofPlacement(self: *Placements, id: u64, depth: u32) anyerror!Result {
-        const borrow = self.borrow;
-        if (depth > 256) return .{ .status = .cycle, .at = id };
-        const row = borrow.byId(id) orelse return .{ .status = .dangling, .at = id };
-        if (self.active.contains(row.slot)) return .{ .status = .cycle, .at = id };
-        if (self.memo.get(row.slot)) |hit| {
-            if (depth + hit.height > 256) return .{ .status = .cycle, .at = id };
-            return hit;
+    fn ofPlacement(self: *Placements, id: u64) !Cached {
+        // Keep at most 257 pending frames off the WASM call stack. A depth
+        // failure is specific to this traversal and must never be cached.
+        defer if (self.active.count() != 0) self.active.clearRetainingCapacity();
+        var result = try self.ascend(id);
+        if (result.status == .cycle) return result;
+        while (self.active.pop()) |entry| {
+            const row = entry.value.row;
+            // Propagated failures use the original locator and count the
+            // same parent links as successful compositions.
+            result.height += 1;
+            if (result.status != .ok) {
+                result = try self.store(row.slot, result);
+                continue;
+            }
+            const composed = checkedCompose(result.transform, entry.value.local) orelse {
+                result = try self.store(row.slot, .{ .status = .unsupported, .height = result.height, .at = row.id });
+                continue;
+            };
+            result = try self.finish(row, composed, result.height);
         }
-        self.visits += 1;
-        try self.work.charge(1, borrow);
-        try self.active.put(self.allocator, row.slot, {});
-        defer _ = self.active.remove(row.slot);
-        var invalid: Result = .{ .status = .unsupported, .at = id };
-        const local = self.relative(row) catch |err| switch (err) {
-            error.Unsupported => return self.store(row.slot, invalid),
-            else => return err,
-        };
-        var result: Result = .{ .status = .ok, .transform = local };
-        const raw = borrow.attribute(row, 0) orelse return self.store(row.slot, invalid);
-        const parent = lazy.scan(raw) orelse return self.store(row.slot, invalid);
-        if (parent.kind == .ref) {
-            // A cached failure traversed the same links as a successful
-            // composition. Keep its original locator when propagating it.
-            var up = try self.ofPlacement(parent.ref, depth + 1);
-            up.height += 1;
-            if (up.status != .ok) return self.store(row.slot, up);
-            invalid.height = up.height;
-            result.transform = up.transform.checkedCompose(local) orelse return self.store(row.slot, invalid);
-            result.height = up.height;
-        } else if (parent.kind != .omitted) return self.store(row.slot, invalid);
-        for (result.transform.origin) |v| if (!std.math.isFinite(v * self.length_scale)) return self.store(row.slot, invalid);
+        return result;
+    }
+
+    fn ascend(self: *Placements, start: u64) !Cached {
+        const borrow = self.borrow;
+        var id = start;
+        while (true) {
+            const depth = self.active.count();
+            if (depth > 256) return .{ .status = .cycle, .at = id };
+            const row = borrow.byId(id) orelse return .{ .status = .dangling, .at = id };
+            if (self.active.contains(row.slot)) return .{ .status = .cycle, .at = id };
+            if (self.memo.get(row.slot)) |hit| {
+                if (depth + hit.height > 256) return .{ .status = .cycle, .at = id };
+                return hit;
+            }
+            self.visits += 1;
+            try self.work.charge(1, borrow);
+            const invalid: Cached = .{ .status = .unsupported, .at = id };
+            const local = self.relative(row) catch |err| switch (err) {
+                error.Unsupported => return self.store(row.slot, invalid),
+                else => return err,
+            };
+            const raw = borrow.attribute(row, 0) orelse return self.store(row.slot, invalid);
+            const parent = lazy.scan(raw) orelse return self.store(row.slot, invalid);
+            if (parent.kind == .omitted) return self.finish(row, local, 0);
+            if (parent.kind != .ref) return self.store(row.slot, invalid);
+            try self.active.put(self.allocator, row.slot, .{ .row = row, .local = local });
+            id = parent.ref;
+        }
+    }
+
+    fn finish(self: *Placements, row: pin.Row, transform: Frame, height: u16) !Cached {
+        for (transform.origin) |v| {
+            if (!std.math.isFinite(@as(f64, @floatCast(v)) * self.length_scale))
+                return self.store(row.slot, .{ .status = .unsupported, .at = row.id, .height = height });
+        }
+        const result: Cached = .{ .status = .ok, .transform = transform, .height = height };
         if (self.census_seen) |seen| {
             if (self.table.is(row.type_id, self.table.ids.local_placement) and !seen.isSet(row.slot)) {
                 seen.set(row.slot);
@@ -161,7 +205,7 @@ pub const Placements = struct {
         return self.store(row.slot, result);
     }
 
-    fn relative(self: *Placements, row: pin.Row) !Transform {
+    fn relative(self: *Placements, row: pin.Row) !Frame {
         if (self.table.is(row.type_id, self.table.ids.local_placement)) {
             var attrs = self.borrow.attributes(row);
             _ = attrs.next() orelse return error.Unsupported;
@@ -173,12 +217,12 @@ pub const Placements = struct {
         return error.Unsupported;
     }
 
-    fn store(self: *Placements, slot: u32, result: Result) !Result {
+    fn store(self: *Placements, slot: u32, result: Cached) !Cached {
         if (result.status != .cycle) try self.memo.put(self.allocator, slot, result);
         return result;
     }
 
-    fn localAxis(self: *Placements, raw: []const u8) ?Transform {
+    fn localAxis(self: *Placements, raw: []const u8) ?Frame {
         const value = lazy.scan(raw) orelse return null;
         if (value.kind != .ref) return null;
         const row = self.resolver.row(self.borrow, value.ref) orelse return null;
@@ -191,17 +235,19 @@ pub const Placements = struct {
         const first = lazy.scan(attrs.next() orelse return null) orelse return null;
         const ref = if (three) lazy.scan(attrs.next() orelse return null) orelse return null else first;
         if (attrs.next() != null or (first.kind == .omitted) != (ref.kind == .omitted)) return null;
-        var result: Transform = .{ .origin = origin.values };
-        if (ref.kind != .omitted) {
-            const x = self.localVector(ref, self.table.ids.direction, dim) orelse return null;
-            const z = if (three) self.localVector(first, self.table.ids.direction, dim) orelse return null else null;
-            result = placementFrame(origin.values, z, x) orelse return null;
+        const p = origin.wide() orelse return null;
+        if (ref.kind == .omitted) return .{ .origin = p };
+        const x = self.localVector(ref, self.table.ids.direction, dim) orelse return null;
+        const z = if (three) self.localVector(first, self.table.ids.direction, dim) orelse return null else null;
+        return self.oriented(row, p, z, x);
+    }
+
+    pub fn oriented(self: *Placements, row: pin.Row, origin: Vector, axis: ?Coordinates, ref: ?Coordinates) ?Frame {
+        if (self.last_basis) |*last| {
+            if (last.slot == row.slot) return .{ .origin = origin, .axes = last.axes };
         }
-        for (origin.values, origin.text.?, 0..) |v, token, i| {
-            if (polyline.exactInteger(v, token)) continue;
-            const precise = std.fmt.parseFloat(f128, token) catch return null;
-            result.origin_low[i] = @floatCast(precise - v);
-        }
+        const result = placementFrame(origin, axis, ref) orelse return null;
+        self.last_basis = .{ .slot = row.slot, .axes = result.axes };
         return result;
     }
 
@@ -246,7 +292,8 @@ pub const Coordinates = struct {
     fn wide(self: Coordinates) ?[3]f128 {
         const tokens = self.text orelse return .{ self.values[0], self.values[1], self.values[2] };
         var out: [3]f128 = undefined;
-        for (&out, tokens) |*v, token| v.* = std.fmt.parseFloat(f128, token) catch return null;
+        for (&out, tokens, self.values) |*v, token, value|
+            v.* = if (polyline.exactInteger(value, token)) value else std.fmt.parseFloat(f128, token) catch return null;
         return out;
     }
 };
@@ -274,39 +321,40 @@ pub fn coordinateList(raw: []const u8) ?Coordinates {
 
 /// Numeric callers (merge and authoring) have no STEP text to revisit.
 pub fn axisTransform(origin: vec.Vec3, axis: vec.Vec3, direction: ?vec.Vec3) ?Transform {
-    return placementFrame(origin, .{ .values = axis }, if (direction) |d| .{ .values = d } else null);
+    const result = placementFrame(widen(origin), .{ .values = axis }, if (direction) |d| .{ .values = d } else null) orelse return null;
+    return Transform.fromFrame(result);
 }
 
-pub fn placementFrame(origin: vec.Vec3, axis: ?Coordinates, direction: ?Coordinates) ?Transform {
+fn widen(v: vec.Vec3) Vector {
+    return .{ v[0], v[1], v[2] };
+}
+
+fn placementFrame(origin: Vector, axis: ?Coordinates, direction: ?Coordinates) ?Frame {
     const a = axis orelse Coordinates{ .values = .{ 0, 0, 1 }, .text = .{ "0", "0", "1" } };
     const b = direction orelse Coordinates{ .values = .{ 1, 0, 0 }, .text = .{ "1", "0", "0" } };
     // Even a well-separated pair can have a cancelling cross component.
     if (a.smallIntegers() and b.smallIntegers()) {
         const cross = vec.cross(a.values, b.values);
-        if (vec.dot(cross, cross) != 0) return frame(origin, a.values, cross);
+        if (vec.dot(cross, cross) != 0) {
+            if (a.values[0] == 0 and a.values[1] == 0 and a.values[2] > 0 and cross[0] == 0 and cross[1] > 0)
+                return .{ .origin = origin };
+            return frame(origin, widen(a.values), widen(cross));
+        }
     }
     return preciseFrame(origin, a, b, direction == null);
-}
-
-fn normSquared(v: [3]f128) f128 {
-    return v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
 }
 
 // Cancellation can lose twelve decimal places even for a valid pair.
 // Widening already-rounded f64 ratios cannot recover those digits. The
 // products and their squares fit in f128 for every finite STEP f64 input.
-noinline fn preciseFrame(origin: vec.Vec3, axis: Coordinates, ref: Coordinates, omitted: bool) ?Transform {
+noinline fn preciseFrame(origin: Vector, axis: Coordinates, ref: Coordinates, omitted: bool) ?Frame {
     const a = axis.wide() orelse return null;
     const b = ref.wide() orelse return null;
-    var cross: [3]f128 = .{
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    };
+    var cross = polyline.cross(a, b);
     // |a x b| / (|a| |b|) is the sine of the angle. Only an omitted
     // linear reference permits a fallback to local Y.
-    const squared = normSquared(cross);
-    const limit = 1e-24 * normSquared(a) * normSquared(b);
+    const squared = polyline.normSquared(cross);
+    const limit = 1e-24 * polyline.normSquared(a) * polyline.normSquared(b);
     // In f128 a cross component can lose ~12 decimal places at the
     // cutoff. Use the original decimals to decide close calls on either
     // side. The filter only selects the arithmetic, never the tolerance.
@@ -322,17 +370,11 @@ noinline fn preciseFrame(origin: vec.Vec3, axis: Coordinates, ref: Coordinates, 
     return frame(origin, a, cross);
 }
 
-fn unit(v: anytype) ?vec.Vec3 {
-    const m = @max(@abs(v[0]), @abs(v[1]), @abs(v[2]));
-    if (!(m > 0) or !std.math.isFinite(m)) return null;
-    return vec.normalize(.{ @floatCast(v[0] / m), @floatCast(v[1] / m), @floatCast(v[2] / m) });
-}
-
-fn frame(origin: vec.Vec3, axis: anytype, cross: @TypeOf(axis)) ?Transform {
-    const z = unit(axis) orelse return null;
-    const y = unit(cross) orelse return null;
-    const result: Transform = .{ .origin = origin, .axes = .{ vec.cross(y, z), y, z } };
-    return if (result.rigidBasis()) result else null;
+fn frame(origin: Vector, axis: Vector, cross: Vector) ?Frame {
+    const z = polyline.unit(axis) orelse return null;
+    const y = polyline.unit(cross) orelse return null;
+    const result: Frame = .{ .origin = origin, .axes = .{ polyline.cross(y, z), y, z } };
+    return if (rigidBasis(result)) result else null;
 }
 
 pub const Delta = struct {

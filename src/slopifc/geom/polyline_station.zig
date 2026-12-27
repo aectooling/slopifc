@@ -4,19 +4,69 @@ const std = @import("std");
 const vec = @import("vec.zig");
 const lazy = @import("../parser/lazy_value.zig");
 const V3 = vec.Vec3;
+pub const Vector = [3]f128;
+pub const Basis = [3]Vector;
 
 pub const max_segments = 4096;
 
-pub fn endSlack(station: f64) f64 {
+pub fn endSlack(station: anytype) @TypeOf(station) {
     // Allow roundoff in the STEP decimal representation of the last station.
     return 1e-11 * @max(1, station);
 }
 
-pub const Frame = struct { origin: [3]f128, axes: [3]V3 };
+/// Keep the complete basis until the last child has been located. Rounding
+/// even a unit vector to f64 can move a survey-scale child by nanometres.
+pub const Frame = struct {
+    origin: Vector = @splat(0),
+    axes: Basis = identity,
+
+    pub const identity: Basis = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+
+    pub fn axes64(self: *const Frame) [3]V3 {
+        var out: [3]V3 = undefined;
+        for (&out, self.axes) |*axis, v| axis.* = .{ @floatCast(v[0]), @floatCast(v[1]), @floatCast(v[2]) };
+        return out;
+    }
+};
+
+pub fn cross(a: Vector, b: Vector) Vector {
+    return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+}
+
+pub fn normSquared(v: Vector) f128 {
+    return v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+}
+
+// One Newton refinement doubles the seed's precision without requiring
+// a binary128 square root on WASM.
+fn refinedRoot(squared: f128, seed: f128) f128 {
+    return (seed + squared / seed) * 0.5;
+}
+
+pub fn unit(v: Vector) ?Vector {
+    // Axis-aligned directions are exact, regardless of scale.
+    const m = @max(@abs(v[0]), @abs(v[1]), @abs(v[2]));
+    if (!(m > 0) or !std.math.isFinite(m)) return null;
+    if ((v[0] == 0 and v[1] == 0) or (v[2] == 0 and (v[0] == 0 or v[1] == 0)))
+        return .{ std.math.sign(v[0]), std.math.sign(v[1]), std.math.sign(v[2]) };
+    // Only extreme STEP ratios need rescaling to obtain a normal f64 seed.
+    const squared = normSquared(v);
+    if (squared >= std.math.floatMin(f64) and squared <= std.math.floatMax(f64))
+        return normalized(v, squared);
+    const scaled: Vector = .{ v[0] / m, v[1] / m, v[2] / m };
+    return normalized(scaled, normSquared(scaled));
+}
+
+fn normalized(v: Vector, squared: f128) Vector {
+    // Refine the reciprocal length once for all three components.
+    const seed: f128 = 1 / @sqrt(@as(f64, @floatCast(squared)));
+    const inverse = seed * (1.5 - 0.5 * squared * seed * seed);
+    return .{ v[0] * inverse, v[1] * inverse, v[2] * inverse };
+}
 
 /// Apply a translation in the moving frame before rounding the origin.
 /// The spacing between f64 northings can exceed the comparison tolerance.
-pub fn translate(origin: [3]f128, axes: [3]V3, offset: [3]f128) [3]f128 {
+pub fn translate(origin: Vector, axes: Basis, offset: Vector) Vector {
     var p = origin;
     for (axes, offset) |axis, distance| {
         if (distance == 0) continue;
@@ -38,6 +88,13 @@ pub fn number(v: lazy.Value) ?f128 {
         .real => if (exactInteger(v.real, v.text)) v.real else std.fmt.parseFloat(f128, v.text) catch null,
         else => null,
     };
+}
+
+pub fn distanceMeasure(measure: lazy.Value) ?f128 {
+    if (measure.kind != .typed or
+        !(std.ascii.eqlIgnoreCase(measure.payload, "IFCLENGTHMEASURE") or
+            std.ascii.eqlIgnoreCase(measure.payload, "IFCNONNEGATIVELENGTHMEASURE"))) return null;
+    return number(lazy.scan(measure.inner) orelse return null);
 }
 
 /// Preserve the STEP decimals until after subtraction. At a survey
@@ -63,12 +120,12 @@ pub const Point = struct {
 
 pub const Station = struct {
     remaining: f128,
-    slack: f64,
+    slack: f128,
     frame: ?Frame = null,
 
     pub fn init(distance: f128) ?Station {
         if (!std.math.isFinite(@as(f64, @floatCast(distance))) or distance < 0) return null;
-        return .{ .remaining = distance, .slack = endSlack(@floatCast(distance)) };
+        return .{ .remaining = distance, .slack = endSlack(distance) };
     }
 
     /// Keep the incoming tangent at a bend. A two-point directrix defines
@@ -86,30 +143,30 @@ pub const Station = struct {
             delta[i] = end - start;
             squared += delta[i] * delta[i];
         }
-        // Keep the existing finite f64 length check. One Newton step
-        // recovers precision for the remaining distance and unit tangent
-        // without requiring a binary128 square root on WASM.
+        // Keep the existing finite f64 length check.
         const seed: f128 = @sqrt(@as(f64, @floatCast(squared)));
         if (!(seed > 0) or !std.math.isFinite(seed)) return error.Unsupported;
         if (self.frame != null) return;
         // Axis-aligned segments have an exact span and need no wide divisions.
-        const span = if (components == 1) @abs(delta[axis]) else (seed + squared / seed) * 0.5;
+        const span = if (components == 1) @abs(delta[axis]) else refinedRoot(squared, seed);
         const d = self.remaining;
         if (!two_points and d > span + self.slack) {
             self.remaining -= span;
             return;
         }
         if (!(span > vec.normalization_tolerance)) return error.Unsupported;
-        const snap = @abs(d - span) <= self.slack;
-        var x: V3 = undefined;
+        const snap = d >= span - self.slack and d <= span + self.slack;
+        var x: Vector = undefined;
         var p: [3]f128 = undefined;
         for (0..3) |i| {
             const tangent = if (components == 1) std.math.sign(delta[i]) else delta[i] / span;
-            x[i] = @floatCast(tangent);
+            x[i] = tangent;
             p[i] = if (snap) b.coords[i] else a.coords[i] + tangent * d;
             if (!std.math.isFinite(@as(f64, @floatCast(p[i])))) return error.Unsupported;
         }
-        const y = vec.normalize(.{ -x[1], x[0], 0 }) orelse return error.Unsupported;
-        self.frame = .{ .origin = p, .axes = .{ x, y, vec.cross(x, y) } };
+        const left: Vector = .{ -x[1], x[0], 0 };
+        if (normSquared(left) <= vec.normalization_tolerance * vec.normalization_tolerance) return error.Unsupported;
+        const y = unit(left) orelse return error.Unsupported;
+        self.frame = .{ .origin = p, .axes = .{ x, y, cross(x, y) } };
     }
 };
