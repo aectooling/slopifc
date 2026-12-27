@@ -18,7 +18,7 @@ for (const hit of hits) {
 - An `IfcRoof` selects its own body and its immediate `IfcSlab` components through `IfcRelAggregates`. An explicit slab ID selects just that slab. Other targets raise an argument error.
 - Each point returns a hit or `null`, in input order. Outside the roof or inside a through-hole there is no hit. Openings are subtracted during preparation and their own bodies are excluded.
 - The product with the highest intersection wins. Among tops within 1 micrometre of that maximum, the lowest Express ID wins. Its ID is `slabId`, including when the body belongs to the roof itself. The underside is that same product's lowest intersection. Disconnected layers of one product therefore give its full vertical extent. A single surface has equal heights.
-- Projected edges, vertices and hole rims are included with a 1 micrometre edge tolerance. Vertical faces have no isolated intersection. Results follow the rendered triangles, including their float32 precision, curve sampling and any geometry fallbacks. Missing geometry gives no hit.
+- Projected edges, vertices and hole rims are included. For each product, the query uses all actual intersections at the requested XY. Only when that product has none does it use edges within 1 micrometre. Vertical faces have no isolated intersection. Results follow the rendered triangles, including their float32 precision, curve sampling and any geometry fallbacks. Missing geometry gives no hit.
 
 ## Prepared, worker and historical geometry
 

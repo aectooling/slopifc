@@ -76,7 +76,7 @@ export function roofAtGeometry({
 interface Sample {
   x: number
   y: number
-  hits: Map<bigint, IfcRoofHit>
+  hits: Map<bigint, IfcRoofHit & { exact: boolean }>
 }
 
 function copyPoints(points: IfcRoofAtInput['points']): Sample[] {
@@ -180,21 +180,26 @@ function triangle(points: Sample[], slabId: bigint, p: IfcPoint3, q: IfcPoint3, 
     const { x, y, hits } = points[i]!
     if (x > maxX) break
     if (y < minY || y > maxY) continue
-    const b = ((x - ax) * vy - (y - ay) * vx) / det
-    const c = (ux * (y - ay) - uy * (x - ax)) / det
-    const a = 1 - b - c
+    // Use the same two products for either orientation of a shared edge.
+    // Computing one weight as 1 - b - c can lose a face on an exact rim.
+    const a = ((bx - x) * (cy - y) - (by - y) * (cx - x)) / det
+    const b = ((cx - x) * (ay - y) - (cy - y) * (ax - x)) / det
+    const c = ((ax - x) * (by - y) - (ay - y) * (bx - x)) / det
     if (a < -ea || b < -eb || c < -ec) continue
-    // Anchor at the largest weight and interpolate differences. Constant
-    // heights stay exact, including at the inclusive one-micrometre tie.
+    // A nearby edge is a fallback only if this product has no actual
+    // intersection. Otherwise a snapped internal seam can change its extrema.
+    const exact = a >= 0 && b >= 0 && c >= 0
+    const hit = hits.get(slabId)
+    if (!exact && hit?.exact) continue
+    // Anchor at the largest weight so constant heights stay exact.
     let z: number | undefined
-    if (a < 0 || b < 0 || c < 0) {
+    if (!exact) {
       z = nearestEdgeHeight(x, y, p, q, r)
       if (z === undefined) continue
     } else if (a >= b && a >= c) z = az + (b * (bz - az) + c * (cz - az))
     else if (b >= c) z = bz + (a * (az - bz) + c * (cz - bz))
     else z = cz + (a * (az - cz) + b * (bz - cz))
-    const hit = hits.get(slabId)
-    if (!hit) hits.set(slabId, { slabId, top: z, underside: z })
+    if (!hit || exact !== hit.exact) hits.set(slabId, { slabId, top: z, underside: z, exact })
     else {
       hit.top = Math.max(hit.top, z)
       hit.underside = Math.min(hit.underside, z)

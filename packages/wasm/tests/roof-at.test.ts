@@ -150,6 +150,20 @@ it('cuts a vertical opening through an imported sloping component of a roof', as
         expect(hits[i]?.top).toBeCloseTo(z + 0.25, 5)
         expect(hits[i]?.underside).toBeCloseTo(z, 5)
       }
+      // Check both sides of the hole rim and the outside eave. A point
+      // just beyond the solid snaps to the edge, an interior point does not.
+      const d = 2 ** -20
+      for (const [y, direction] of [[-3, 1], [-4, -1]] as const) {
+        const rim = model.edit.roofAt({ roofId, points: [
+          [10, y - direction * d], [10, y], [10, y + direction * d], [10, y + direction * 2 * d],
+        ] })
+        const underside = 7 + (y + 2) / 4
+        for (const [i, z] of [underside - direction * d / 4, underside, underside].entries()) {
+          expect(rim[i]?.top).toBeCloseTo(z + 0.25, 10)
+          expect(rim[i]?.underside).toBeCloseTo(z, 10)
+        }
+        expect(rim[3]).toBeNull()
+      }
     }
   } finally { model.close() }
 })
@@ -192,6 +206,38 @@ it('keeps the one micrometre tie inclusive on horizontal faces and snapped edges
     expect(roofAtGeometry({ renderData, productIds: [8, 18], points })).toEqual([winner, winner, winner, null])
     expect(roofAtGeometry({ renderData, productIds: [18], points })).toEqual([upper, upper, upper, null])
   }
+})
+
+it.each([[2, 0], [0.5, 3 * 2 ** -22]])('prefers actual intersections across internal seams at slope %s', async (slope, lift) => {
+  const mesh = await meshFactory([0, 0, 0], 1, 0, 1)
+  const slab = (id: bigint, width: number, top: number, depth: number) => {
+    const rise = slope * width
+    const vertices = [0, 0, 0, 10, 0, 0, 10, width, rise, 0, width, rise]
+    // Opposite diagonals on the two faces, split across preparations.
+    return [
+      mesh(id, top, vertices, [1, 2, 3, 1, 3, 4]),
+      mesh(id, top - depth, vertices, [1, 4, 2, 2, 4, 3]),
+    ]
+  }
+  const broad = slab(8n, 4, 0, 0.5), narrow = slab(18n, 0.125, lift, 0.125)
+  const points = [-2, -1, 0, 1, 2].map(i => [5, 1 / 16 + i * 2 ** -20] as const)
+  for (const renderData of [[...broad, ...narrow], [...broad, ...narrow].reverse()]) {
+    expect(roofAtGeometry({ renderData, productIds: [18], points })).toEqual(
+      points.map(([, y]) => ({ slabId: 18n, top: slope * y + lift, underside: slope * y + lift - 0.125 })),
+    )
+    expect(roofAtGeometry({ renderData, productIds: [8, 18], points })).toEqual(
+      points.map(([, y]) => ({ slabId: 8n, top: slope * y, underside: slope * y - 0.5 })),
+    )
+  }
+})
+
+it('keeps both faces on a rim even if the two faces use different triangle orders', async () => {
+  const mesh = await meshFactory([0, 0, 0], 1, 0, 1)
+  const top = mesh(7n, 1, [0, 1, 2, 0, 0, 0, 10, 0, 0], [1, 2, 3])
+  const bottom = mesh(7n, 0, [0, 0, 0, 10, 0, 0, 10, 1, 2], [1, 2, 3])
+  const points = [[1, 0], [1, -9e-7], [1, -1.1e-6]] as const
+  const hit = { slabId: 7n, top: 1, underside: 0 }
+  expect(roofAtGeometry({ renderData: [top, bottom], productIds: [7], points })).toEqual([hit, hit, null])
 })
 
 it('preserves the plane z=x on both sides of a thin shared seam', async () => {
