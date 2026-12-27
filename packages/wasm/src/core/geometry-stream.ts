@@ -4,15 +4,17 @@ import { withCleanup } from '../cleanup.js'
 import { isWasmInstanceFault } from '../errors.js'
 import { createOwnedBatchRenderData } from '../tables/render-data.js'
 import type { IfcRenderData } from '../tables/render-data.types.js'
+import { refreshSources } from './geometry-options.js'
 import { liveBatchReader } from './edited-geometry.js'
 import type {
   IfcEditedGeometryStream,
   IfcEditedGeometryStreamStep,
   IfcEditedGeometryStreamSummary,
-  IfcGeometryStreamFrame,
 } from './geometry-stream.types.js'
 
 export function summaryOf(info: RawLiveStreamInfo): IfcEditedGeometryStreamSummary {
+  const frame = info.hasFrame ? Object.freeze({ reference: Object.freeze(info.reference), origin: Object.freeze(info.origin) }) : undefined
+  if (frame) refreshSources.set(frame.origin, frame)
   return Object.freeze({
     revision: info.revision,
     mode: info.mode,
@@ -35,7 +37,7 @@ export function summaryOf(info: RawLiveStreamInfo): IfcEditedGeometryStreamSumma
       preflightEnabled: info.preflightEnabled, preEnabled: info.preEnabled, enabled: info.cacheEnabled, bailedOut: info.cacheBailedOut,
       hits: info.cacheHits, misses: info.cacheMisses, evictions: info.cacheEvictions,
     }),
-    frame: info.hasFrame ? Object.freeze({ reference: Object.freeze([...info.reference]), origin: Object.freeze([...info.origin]) }) as IfcGeometryStreamFrame : undefined,
+    frame,
   })
 }
 

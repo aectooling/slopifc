@@ -87,18 +87,27 @@ instance has the same owner, geometry index and matrix in both frames.
 This check is limited to 512 source slots, 128 instance rows and two
 sequential preparations of at most 24 MiB each, within the request cap.
 It transfers no geometry. Disagreement or an inconclusive check routes
-to a full refresh with reason `frame`. A patch that replaces all products
-can switch directly. This includes removing the last product.
+to a full refresh with reason `frame`. Within the 512-slot bound, a
+patch that replaces all products can switch directly. Larger sources
+can require a full refresh even when removing the last product.
 
 A capped redraw and every window of a full stream use the displayed
 origin when available, just like `prepareEditedGeometry({ modelOrigin })`.
 In this frame the file reference is zero and `referenceProduct` is
 `0n`. No deleted or moved product determines subsequent rounding.
+Register a stream with the origin array from its summary. It carries
+the actual reference, including an explicitly supplied nonzero reference.
+A retained one-shot origin still identifies its rebase after a later
+preparation has replaced its row table. A copied origin loses this
+information. For such a registration the bounded check above compares
+automatic and fixed-origin results before applying a geometry patch.
 
 Metadata-only patches preserve the row mapping. Once a product replacement,
 removal or full stream publishes, the host chooses how to pack its tables.
-Pending moves fail to publish with `stale_revision` even when a full
-stream leaves the displayed revision unchanged.
+Pending moves, replacements and removals fail to publish with
+`stale_revision` even when a full stream leaves the displayed revision
+unchanged. A no-op or label edit can still publish at that revision
+without changing the new frame.
 The scene then uses ordinary refresh until a fresh full preparation is
 registered. Closing and reopening the scene with the same revision, flags
 and origin cannot restore the previous row order. A discarded or refused
@@ -107,7 +116,9 @@ publication leaves existing registrations intact.
 Always register the displayed full table with its own
 `renderData.modelOrigin` array, even for unrebased geometry and even
 after the first preparation. The SDK carries the identity of the full
-preparation through an owned snapshot and worker transfer. A copied,
+preparation through an owned snapshot and worker transfer. If memory
+growth detaches borrowed views, the SDK checks the sealed descriptor
+before carrying the identity over to the new views. A copied,
 omitted, older or different session's origin gives ordinary refresh.
 Already registered scenes keep their row mappings.
 

@@ -17,7 +17,7 @@ import type { CurveQualityOptions } from './prepare-options.types.js'
 import { createGeometryBatchIterator } from './geometry-batches.js'
 import type { IfcGeometryBatchIterator, IfcGeometryBatchOptions } from './geometry-batches.types.js'
 import { createEditedGeometryIterator, editedGeometryAdmission, lastEditedGeometryStats, prepareEditedGeometry, pinCurrent } from './edited-geometry.js'
-import { copyEditedOptions, resolveBatchLimits, validateEditedOptions, assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed, copyStreamFrame, copyStreamOptions, resolveWindowBytes, refreshLayoutIDs } from './geometry-options.js'
+import { copyEditedOptions, resolveBatchLimits, validateEditedOptions, assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed, copyStreamFrame, copyStreamOptions, resolveWindowBytes, refreshSources } from './geometry-options.js'
 import type { IfcGeometryPrepareOptions, IfcViewGeometryOptions, IfcEditedGeometryBatchOptions, IfcEditedGeometryIterator, IfcEditedGeometryOptions } from './edited-geometry.types.js'
 import { captureRefreshInstances, openGeometryRefreshScene, refreshEditedGeometry, sceneOf } from './geometry-refresh.js'
 import { createEditedGeometryStream } from './geometry-stream.js'
@@ -52,6 +52,7 @@ import {
   PREPARE_FLAG_SUBTRACT_OPENINGS,
   PREPARE_FLAG_SEMANTIC_INDEX,
   PREPARE_FLAG_SEMANTIC_TOLERANT,
+  RENDER_DESCRIPTOR_SIZE,
   type WasmRawApi,
 } from '../abi/raw-api.js'
 import { createRenderData } from '../tables/render-data.js'
@@ -167,6 +168,7 @@ export function createIfcModel(
   let configuredQuality: Required<CurveQualityOptions> | null | undefined
   const sceneQualities = new Map<number, { quality: Required<CurveQualityOptions> | null; explicit: boolean }>()
   let snapshotRenderFlags: number | undefined
+  let sealedDescriptor: Uint8Array | undefined
   let snapshotLayout: ReturnType<typeof captureRefreshInstances> | undefined
   let editedLayout: ReturnType<typeof captureRefreshInstances> | undefined
   let subtypeQueriesSupported: boolean | undefined
@@ -654,10 +656,7 @@ export function createIfcModel(
       if (!activeRaw.refreshSupported()) throw new IfcAbiError('WASM module does not support geometry refresh')
       applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
       const snapshot = options.cacheState === 'snapshot'
-      let layout = snapshot ? snapshotLayout : editedLayout
-      // Even the first preparation can compete with a retained stream
-      // from a closed session. Only the owning table identifies its rows.
-      if (!options.modelOrigin || refreshLayoutIDs.get(options.modelOrigin) !== layout?.id) layout = undefined
+      const layout = snapshot ? snapshotLayout : editedLayout
       const scene = openGeometryRefreshScene(activeRaw, handle, request.flags, options, request.expected,
         state !== 'sealed' && layout && sameCurveQuality(layout.quality, request.curveQuality) ? layout : undefined)
       sceneQualities.set(scene.id, { quality: request.curveQuality, explicit: request.explicitQuality })
@@ -772,10 +771,9 @@ export function createIfcModel(
           () => memory?.buffer ?? new ArrayBuffer(0),
         )
         sealedMemory = sealed
-        const renderData =
-          resolved.render === undefined
-            ? undefined
-            : createRenderData(sealed, activeRaw.renderDescriptor(handle))
+        const descriptor = render && activeRaw.renderDescriptor(handle)
+        const renderData = descriptor === undefined ? undefined : createRenderData(sealed, descriptor)
+        if (descriptor !== undefined) sealedDescriptor = new Uint8Array(sealed.buffer, descriptor, RENDER_DESCRIPTOR_SIZE).slice()
         const metadata =
           projection === undefined
             ? undefined
@@ -1066,7 +1064,15 @@ export function createIfcModel(
       const old = preparedControl.prepared
       const raw = requireRaw()
       const sealed = new SealedMemory(requireMemory().buffer, () => requireMemory().buffer)
-      const data = old.renderData && createRenderData(sealed, raw.renderDescriptor(handle))
+      const descriptor = old.renderData && raw.renderDescriptor(handle)
+      const data = descriptor === undefined ? undefined : createRenderData(sealed, descriptor)
+      // Memory growth detaches views, but the sealed descriptor still
+      // identifies the same snapshot. Never transfer IDs to a new table.
+      const source = old.renderData && refreshSources.get(old.renderData.modelOrigin)
+      if (data && source) {
+        const bytes = new Uint8Array(sealed.buffer, descriptor, RENDER_DESCRIPTOR_SIZE)
+        if (sealedDescriptor?.every((value, i) => value === bytes[i])) refreshSources.set(data.modelOrigin, source)
+      }
       const metadata = old.getMetadata() && createMetadataTable(sealed, raw.metadataDescriptor(handle))
       const index = old.getSemanticIndex() && createSemanticRelationIndex(sealed, raw.semanticIndexDescriptor(handle), info.entityCount)
       const next = createPreparedModel(model, data, metadata, index, old.report)

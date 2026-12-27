@@ -1131,8 +1131,10 @@ pub const SceneOptions = struct {
     /// reference. When none fixes it, the scene opens without a frame and
     /// every refresh routes `frame`.
     max_frame_attempts: u32 = 64,
-    /// Explicit modelOrigin preparations subtract the origin directly.
-    fixed_origin: bool = false,
+    /// Explicit modelOrigin uses zero. A stream can supply its own reference.
+    reference: ?[3]f64 = null,
+    /// A copied origin without its file-space reference.
+    unknown_origin: bool = false,
 };
 
 /// Scene identities, unique per process, so a patch names its scene even
@@ -1167,14 +1169,19 @@ pub const Scene = struct {
     /// First occurrence of every map at the displayed revision.
     masters: Masters = .empty,
     layout: ?motion.Layout = null,
-    /// Published patches since open.
+    /// Geometry publications since open, including same-revision streams.
     generation: u64 = 0,
+    unknown_origin: bool = false,
 
     /// Takes its own reference on `snapshot`. The caller holds the owner lock.
     pub fn open(a: std.mem.Allocator, snapshot: *pin.Snapshot, context: Context, options: SceneOptions) !*Scene {
         try live.validateFlags(options.flags);
         const rebased = options.flags & prepared.prepare_flag_coordinate_to_origin != 0;
         if (rebased != (options.origin != null)) return error.InvalidOptions;
+        if (options.unknown_origin and (!rebased or options.reference != null or options.instances != null)) return error.InvalidOptions;
+        if (options.reference) |reference| {
+            if (!rebased or (options.instances != null and !std.meta.eql(reference, [3]f64{ 0, 0, 0 }))) return error.InvalidOptions;
+        }
         var borrow = try pin.Borrow.begin(snapshot);
         defer borrow.end();
         const preflight = scoped.admissionOf(&borrow).preflight_enabled;
@@ -1207,6 +1214,7 @@ pub const Scene = struct {
             .snapshot = snapshot,
             .flags = options.flags,
             .frame = null,
+            .unknown_origin = options.unknown_origin,
             .preflight_enabled = preflight,
             .cache = cache,
             .bail = bail,
@@ -1222,8 +1230,8 @@ pub const Scene = struct {
             defer delta.deinit(context.delta_allocator);
             const view: roles.View = .{ .base = context.role_base, .delta = &delta, .borrow = &borrow };
             if (options.origin) |origin| {
-                if (options.fixed_origin) {
-                    self.frame = .{ .fixed = true, .origin = origin };
+                if (options.reference) |reference| {
+                    self.frame = .{ .fixed = true, .reference = reference, .origin = origin };
                 } else if (try self.captureFrame(view, origin, .{ .limit_bytes = options.limit_bytes, .max_attempts = options.max_frame_attempts })) |captured| {
                     self.frame = captured.frame;
                     self.reference_product = captured.product;
@@ -1376,10 +1384,11 @@ pub const Scene = struct {
     pub fn publish(self: *Scene, patch: *Patch) !void {
         if (patch.scene != self.serial) return error.SceneMismatch;
         if (!self.snapshot.stamp.eql(patch.from)) return error.StaleResult;
-        // A full stream can repack rows without changing the revision.
-        // Only Scene.open installs a layout, so once dropped it stays
-        // invalid for every pending move with this scene serial.
-        if (patch.plan.moves != null and self.layout == null) return error.StaleResult;
+        // A full stream can repack the table and replace its reference
+        // without changing the revision. A pending replacement, removal
+        // or move still belongs to the old geometry generation.
+        const geometry = patch.plan.moves != null or patch.plan.prepare.len != 0 or patch.removed.len != 0;
+        if (geometry and patch.generation != self.generation) return error.StaleResult;
         if (patch.stream) |windows| return self.publishFull(patch, windows);
         if (patch.plan.reason != .none) return error.FullRefreshRequired;
         const next = patch.target orelse return error.StaleResult;
@@ -1392,10 +1401,13 @@ pub const Scene = struct {
         self.snapshot.releaseLocked();
         self.snapshot = next;
         self.preflight_enabled = patch.preflight_enabled;
-        self.reference_product = patch.reference_product;
-        if (self.reference_product == 0) {
+        // No-op and label-only patches have no authority over the frame.
+        if (!geometry) return;
+        if (self.reference_product != 0 and patch.reference_product == 0) {
             if (self.frame) |*frame| frame.reference = .{ 0, 0, 0 };
         }
+        self.reference_product = patch.reference_product;
+        self.unknown_origin = false;
         // Replacement geometry may be packed in any order by the host.
         // Keep the original row map only across moves and metadata edits.
         if (patch.plan.prepare.len != 0 or patch.removed.len != 0) self.dropLayout();
@@ -1438,6 +1450,7 @@ pub const Scene = struct {
         self.products = windows.stats.rendered_products;
         if (rebased and windows.frame.fixed) {
             self.frame = windows.frame;
+            self.unknown_origin = false;
             self.reference_product = patch.reference_product;
         }
         self.generation += 1;
@@ -1471,6 +1484,7 @@ pub const Patch = struct {
     /// A full patch (`beginFull`): the stream of the whole target scene.
     /// The host pulls it to the end, then publishes the patch.
     stream: ?*live.Windows = null,
+    generation: u64 = 0,
     reference_product: u64 = 0,
 
     pub fn reason(self: *const Patch) Reason {
@@ -1505,6 +1519,7 @@ pub fn refresh(a: std.mem.Allocator, scene: *const Scene, target: *pin.Snapshot,
     const self = try a.create(Patch);
     errdefer a.destroy(self);
     self.* = .{ .allocator = a, .scene = scene.serial, .from = scene.snapshot.stamp, .to = target.stamp, .target = null, .plan = .{} };
+    self.generation = scene.generation;
     self.reference_product = scene.reference_product;
     var displayed = try pin.Borrow.begin(scene.snapshot);
     defer displayed.end();
@@ -1541,25 +1556,27 @@ pub fn refresh(a: std.mem.Allocator, scene: *const Scene, target: *pin.Snapshot,
         var frame: ?RenderFrame = scene.frame;
         const view: roles.View = .{ .base = context.role_base, .delta = &delta, .borrow = &borrow };
         var capture_peak: u64 = 0;
-        if (scene.reference_product != 0 and scene.referenceAffected(&borrow, self.plan.prepare)) {
+        // A copied origin identifies neither the automatic nor the fixed
+        // rebase. Only mix rows if both would produce the same table.
+        var switch_frame = scene.unknown_origin;
+        if (!switch_frame and scene.reference_product != 0 and scene.referenceAffected(&borrow, self.plan.prepare)) {
             const displayed_frame = scene.frame.?;
             const captured = try scene.captureFrame(view, displayed_frame.origin, .{
                 .limit_bytes = options.limit_bytes,
                 .cancellation = options.cancellation,
                 .peak = &capture_peak,
             });
-            if (captured == null or captured.?.product != scene.reference_product or
-                !std.meta.eql(captured.?.frame.reference, displayed_frame.reference))
-            {
-                if (!try scene.sameRows(&borrow, self.plan.prepare, options, &capture_peak)) {
-                    self.plan.reason = .frame;
-                    self.stats.peak_bytes = capture_peak;
-                    break :ordinary;
-                }
-                // A fixed-origin scene no longer depends on a product.
-                frame = .{ .fixed = true, .origin = displayed_frame.origin };
-                self.reference_product = 0;
+            switch_frame = captured == null or captured.?.product != scene.reference_product or
+                !std.meta.eql(captured.?.frame.reference, displayed_frame.reference);
+        }
+        if (switch_frame) {
+            if (!try scene.sameRows(&borrow, self.plan.prepare, options, &capture_peak)) {
+                self.plan.reason = .frame;
+                self.stats.peak_bytes = capture_peak;
+                break :ordinary;
             }
+            frame = .{ .fixed = true, .origin = scene.frame.?.origin };
+            self.reference_product = 0;
         }
         if (self.plan.prepare.len == 0) {
             self.removed = try a.dupe(u64, self.plan.deleted);

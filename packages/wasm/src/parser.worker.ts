@@ -13,7 +13,7 @@ import { profileSync, profileBytes } from './diagnostics/edit-profile.js'
 import { inspectEditing } from './snapshot/edit-inspection.js'
 import { buildEditLedger, buildEditLedgers, editLedgerElements, prepareEditLedger } from './snapshot/edit-ledger.js'
 import { modelEditingControl } from './core/model-access.js'
-import { nativePublishConsumed, refreshLayoutIDs } from './core/geometry-options.js'
+import { nativePublishConsumed, refreshSources } from './core/geometry-options.js'
 import { withCallerSaveOwner } from './core/property-copies.js'
 import { driveDeleteIndex, yieldToEvents } from './core/delete-index.js'
 import { workerDeleteIndexPrepares } from './snapshot/worker-delete-index-controls.js'
@@ -346,8 +346,8 @@ async function handleSession(
       assertSessionModel(model)
       const geometry = message.type === 'viewGeometry' ? prepareSelectedViewGeometry(model, message.selection, message.options) : model.prepareEditedGeometry(message.options)
       const transfer = geometryTransferables(geometry.renderData)
-      const layoutID = refreshLayoutIDs.get(geometry.renderData.modelOrigin)
-      postResponse({ type: 'editedGeometry', requestID, layoutID, geometry: { ...geometry, renderData: toRenderDataWire(geometry.renderData) } }, { transfer })
+      const layout = refreshSources.get(geometry.renderData.modelOrigin)
+      postResponse({ type: 'editedGeometry', requestID, layout, geometry: { ...geometry, renderData: toRenderDataWire(geometry.renderData) } }, { transfer })
       return
     }
     case 'beginEditedGeometryBatches': {
@@ -456,7 +456,7 @@ async function handleSession(
     }
     case 'openRefreshScene': {
       assertSessionModel(model)
-      if (message.layoutID !== undefined && message.options.modelOrigin) refreshLayoutIDs.set(message.options.modelOrigin, message.layoutID)
+      if (message.layout !== undefined && message.options.modelOrigin) refreshSources.set(message.options.modelOrigin, message.layout)
       postResponse({ type: 'refreshScene', requestID, scene: model.openGeometryRefreshScene(message.options) })
       return
     }
@@ -470,8 +470,8 @@ async function handleSession(
         postResponse({ type: 'refreshGeometry', requestID, refresh: { ...refresh, renderData: refresh.renderData === undefined ? undefined : toRenderDataWire(refresh.renderData) } }, { transfer })
       } else if (refresh.kind === 'full') {
         const transfer = geometryTransferables(refresh.geometry.renderData)
-        const layoutID = refreshLayoutIDs.get(refresh.geometry.renderData.modelOrigin)
-        postResponse({ type: 'refreshGeometry', requestID, layoutID, refresh: { ...refresh, geometry: { ...refresh.geometry, renderData: toRenderDataWire(refresh.geometry.renderData) } } }, { transfer })
+        const layout = refreshSources.get(refresh.geometry.renderData.modelOrigin)
+        postResponse({ type: 'refreshGeometry', requestID, layout, refresh: { ...refresh, geometry: { ...refresh.geometry, renderData: toRenderDataWire(refresh.geometry.renderData) } } }, { transfer })
       } else if (refresh.kind === 'full_stream') {
         fullStreams.set(refresh.token, refresh)
         const { stream, ...wire } = refresh
@@ -568,7 +568,7 @@ async function handleSession(
         },
       })
       postResponse(
-        { type: 'snapshot', requestID, snapshot: wire, layoutID: snapshot.renderData && refreshLayoutIDs.get(snapshot.renderData.modelOrigin) },
+        { type: 'snapshot', requestID, snapshot: wire, layout: snapshot.renderData && refreshSources.get(snapshot.renderData.modelOrigin) },
         { transfer },
       )
       return

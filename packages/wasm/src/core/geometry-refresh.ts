@@ -6,7 +6,7 @@ import { withCleanup } from '../cleanup.js'
 import { IfcError, IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
 import { createOwnedBatchRenderData } from '../tables/render-data.js'
 import { liveBatchReader, prepareEditedGeometry } from './edited-geometry.js'
-import { positive, refreshLayoutID, resolveBatchLimits, resolveRequestCap, validateRefreshOptions, resolveWindowBytes } from './geometry-options.js'
+import { positive, refreshSource, refreshSources, resolveBatchLimits, resolveRequestCap, validateRefreshOptions, resolveWindowBytes } from './geometry-options.js'
 import { createEditedGeometryStream } from './geometry-stream.js'
 import { captureRefreshPrecision } from './refresh-precision.js'
 import type { IfcEditedGeometryStats } from './edited-geometry.types.js'
@@ -36,7 +36,7 @@ export function captureRefreshInstances(raw: WasmRawApi, data: IfcRenderData, re
   const { expressIDs } = data.entities
   const products = new BigUint64Array(entityIndices.length)
   for (let i = 0; i < products.length; i++) products[i] = expressIDs[entityIndices[i]!]!
-  const layout = { id: refreshLayoutID(data.modelOrigin), fixedOrigin, revision, flags, quality, origin: data.modelOrigin.slice(), products, matrices: matrices.slice(), precision: captureRefreshPrecision(raw, data, sealed) }
+  const layout = { id: refreshSource(data.modelOrigin, fixedOrigin).id, revision, flags, quality, products, matrices: matrices.slice(), precision: captureRefreshPrecision(raw, data, sealed) }
   return layout
 }
 
@@ -46,6 +46,8 @@ export function preparationKey(flags: number, info: RawRefreshSceneInfo): string
 }
 
 export function sceneOf(flags: number, info: RawRefreshSceneInfo): IfcGeometryRefreshScene {
+  const frame = info.hasFrame ? Object.freeze({ reference: Object.freeze(info.reference), origin: Object.freeze(info.origin), referenceProduct: info.referenceProduct }) : undefined
+  if (frame?.referenceProduct === 0n) refreshSources.set(frame.origin, frame)
   return Object.freeze({
     id: info.scene,
     owner: info.owner,
@@ -53,7 +55,7 @@ export function sceneOf(flags: number, info: RawRefreshSceneInfo): IfcGeometryRe
     storage: info.storage,
     flags,
     preparationKey: preparationKey(flags, info),
-    frame: info.hasFrame ? Object.freeze({ reference: Object.freeze([...info.reference]) as unknown as readonly [number, number, number], origin: Object.freeze([...info.origin]) as unknown as readonly [number, number, number], referenceProduct: info.referenceProduct }) : undefined,
+    frame,
     preflightEnabled: info.preflightEnabled,
     cacheState: cacheStates[info.cache] ?? 'unknown',
     cacheBailedOut: info.bail === 0 ? undefined : info.bail === 1,
@@ -77,11 +79,15 @@ export function openGeometryRefreshScene(raw: WasmRawApi, handle: number, flags:
   return withCleanup(() => {
     if (expected !== undefined && pin.revision !== expected) throw new IfcInvalidStateError(`refresh scene: the model is at revision ${pin.revision}, not the expected ${expected}`)
     const origin = rebased ? Array.from(options.modelOrigin!, Number) as [number, number, number] : undefined
+    const source = options.modelOrigin && refreshSources.get(options.modelOrigin)
     const info = raw.refreshSceneOpen(handle, pin.id, pin.owner, {
       flags,
       origin,
-      instances: layout && layout.revision === pin.revision && layout.flags === flags &&
-        (origin === undefined || origin.every((value, i) => value === layout.origin[i])) ? layout : undefined,
+      originKind: !source ? 3 : !source.reference ? 1 : source.id ? 2 : 4,
+      reference: source?.reference,
+      // copySceneOptions validated the origin. Only its current owning
+      // table can identify rows, even if the frame is known independently.
+      instances: layout && source?.id && source.id === layout.id && layout.revision === pin.revision && layout.flags === flags ? layout : undefined,
       cache: cache as 0 | 1 | 2 | 3,
       products: BigInt(products),
       limitBytes: resolveRequestCap(options.maxRequestBytes),

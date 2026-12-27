@@ -33,7 +33,7 @@ const owner_allocator = if (types.is_wasm) edit_memory.allocator else abi_alloca
 pub const SceneOptionsV3 = extern struct {
     version: u32 = 3,
     flags: u32 = 0,
-    /// 1 for a natural rebase, 2 for an explicit fixed model origin.
+    /// 1 automatic, 2 explicit model origin, 3 unknown, 4 stream reference.
     has_origin: u32 = 0,
     /// `refresh.CacheState` of the displayed scene: 0 unknown, 1 enabled,
     /// 2 disabled; 3 takes the cache run, bailout included, that the model's
@@ -52,6 +52,8 @@ pub const SceneOptionsV3 = extern struct {
     /// by column-major [16]f32 matrices, then [7]f32 precision summaries.
     instances: u32 = 0,
     instance_count: u32 = 0,
+    /// Three f64 values when has_origin is 4. Uses the V3 tail padding.
+    reference: u32 = 0,
 };
 
 pub const SceneInfoV1 = extern struct {
@@ -128,6 +130,7 @@ comptime {
     // Layouts read by packages/wasm/src/abi/raw-api.ts.
     std.debug.assert(@sizeOf(SceneOptionsV3) == 72);
     std.debug.assert(@offsetOf(SceneOptionsV3, "instances") == 60);
+    std.debug.assert(@offsetOf(SceneOptionsV3, "reference") == 68);
     std.debug.assert(@offsetOf(SceneOptionsV3, "origin") == 16);
     std.debug.assert(@offsetOf(SceneOptionsV3, "products") == 40);
     std.debug.assert(@sizeOf(SceneInfoV1) == 120);
@@ -186,7 +189,20 @@ pub export fn slopifc_wasm_edit_refresh_scene_open(handle: u32, pin_id: u32, own
         .model => |m| m,
     };
     const o = readOptions(SceneOptionsV3, options_ptr) orelse return mem.fail(.invalid_argument, "invalid refresh scene options pointer", .{});
-    if (o.version != 3 or o.cache > 3 or o.bail > 2 or o.has_origin > 2) return mem.fail(.invalid_argument, "invalid refresh scene options", .{});
+    if (o.version != 3 or o.cache > 3 or o.bail > 2 or o.has_origin > 4 or (o.has_origin >= 3 and o.instance_count != 0)) return mem.fail(.invalid_argument, "invalid refresh scene options", .{});
+    const reference: ?[3]f64 = switch (o.has_origin) {
+        2 => .{ 0, 0, 0 },
+        4 => blk: {
+            if (o.reference == 0 or o.reference % 8 != 0 or
+                (!types.is_wasm and @as(u64, o.reference) + 24 > @sizeOf(@TypeOf(mem.statics))))
+                return mem.fail(.invalid_argument, "invalid refresh reference", .{});
+            const ptr: *const [3]f64 = @ptrFromInt(mem.addressOf(o.reference));
+            if (!mem.validSlice(f64, ptr, 3)) return mem.fail(.invalid_argument, "invalid refresh reference", .{});
+            for (ptr.*) |v| if (!std.math.isFinite(v)) return mem.fail(.invalid_argument, "invalid refresh reference", .{});
+            break :blk ptr.*;
+        },
+        else => null,
+    };
     const instances: ?refresh.Instances = if (o.instance_count == 0) null else blk: {
         const Row = [@sizeOf(u64) + @sizeOf([16]f32) + @sizeOf(refresh.MeshPrecision.Summary)]u8;
         if (o.instances == 0 or o.instances % 8 != 0 or o.instance_count > std.math.maxInt(u32) / @sizeOf(Row))
@@ -211,7 +227,8 @@ pub export fn slopifc_wasm_edit_refresh_scene_open(handle: u32, pin_id: u32, own
         .flags = o.flags,
         .instances = instances,
         .origin = if (o.has_origin != 0) o.origin else null,
-        .fixed_origin = o.has_origin == 2,
+        .reference = reference,
+        .unknown_origin = o.has_origin == 3,
         .products = o.products,
         .cache = cache.cache,
         .bail = cache.bail,

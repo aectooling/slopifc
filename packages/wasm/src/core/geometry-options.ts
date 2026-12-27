@@ -309,19 +309,21 @@ export function copyRefreshOptions(options: IfcGeometryRefreshOptions | undefine
   validateRefreshOptions(copy)
   return copy
 }
-// A full preparation owns a distinct modelOrigin array. Carry its identity
-// through defensive copies without retaining the table or modifying arrays.
-export const refreshLayoutIDs = new WeakMap<object, number>()
+
+// A full preparation owns an instance order. Stream and scene frames
+// carry only the reference. Neither record retains the geometry.
+export type RefreshSource = { id?: number; origin: readonly number[]; reference?: readonly number[] | undefined }
+export const refreshSources = new WeakMap<object, RefreshSource>()
 let nextLayoutID = 1
 
-export function refreshLayoutID(origin: object): number {
-  const id = refreshLayoutIDs.get(origin) ?? nextLayoutID++
-  refreshLayoutIDs.set(origin, id)
-  return id
+export function refreshSource(origin: Float64Array, fixed = false): RefreshSource {
+  const source = refreshSources.get(origin) ?? { id: nextLayoutID++, origin: [...origin], reference: fixed ? [0, 0, 0] : undefined }
+  refreshSources.set(origin, source)
+  return source
 }
 
 /** Read scene options once, copying `modelOrigin` by index. */
-export function copySceneOptions(options: IfcGeometryRefreshSceneOptions | undefined, layouts = refreshLayoutIDs): IfcGeometryRefreshSceneOptions {
+export function copySceneOptions(options: IfcGeometryRefreshSceneOptions | undefined, layouts = refreshSources): IfcGeometryRefreshSceneOptions {
   if (options === undefined) return {}
   if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new IfcInvalidArgumentError('refresh scene options must be an object')
   const copy = { ...options }
@@ -330,7 +332,7 @@ export function copySceneOptions(options: IfcGeometryRefreshSceneOptions | undef
     if (origin === null || typeof origin !== 'object' || typeof origin.length !== 'number' || origin.length !== 3) throw new IfcInvalidArgumentError('modelOrigin must hold three numbers')
     copy.modelOrigin = [Number(origin[0]), Number(origin[1]), Number(origin[2])]
     const layout = layouts.get(origin)
-    if (layout !== undefined) layouts.set(copy.modelOrigin, layout)
+    if (layout?.origin.every((value, i) => value === copy.modelOrigin![i])) layouts.set(copy.modelOrigin, layout)
   }
   if (copy.curveQuality !== undefined) copy.curveQuality = copyCurveQuality(copy.curveQuality)
   if (copy.scopes !== undefined) copy.scopes = Array.isArray(copy.scopes) ? [...copy.scopes] : copy.scopes

@@ -419,7 +419,10 @@ test "refresh: a same-revision full stream invalidates pending moves" {
     try t.expect(s.scene.stamp().eql(pending.from));
     try t.expect(pending.target != null);
     // A pending no-op patch uses no rows and remains publishable.
+    const frame = s.scene.frame.?;
     try s.scene.publish(metadata);
+    try t.expectEqual(frame, s.scene.frame.?);
+    try t.expectEqual(0, s.scene.reference_product);
 
     // Register the original full table again at the still-displayed revision.
     try s.registerInstances();
@@ -428,6 +431,45 @@ test "refresh: a same-revision full stream invalidates pending moves" {
     try t.expect(fresh.plan.moves != null);
     try s.scene.publish(fresh);
     try t.expect(s.scene.stamp().eql(pending.to));
+}
+
+test "refresh: a same-revision stream rejects stale replacements but keeps label edits" {
+    const s = try Session.open(document("IFC4", &sg.base_rows));
+    defer s.deinit();
+    try t.expect(s.scene.layout == null);
+    try t.expect(s.scene.reference_product != 0);
+    const full = try refresh.beginFull(a, s.scene, s.scene.snapshot, s.context(), .{ .window_bytes = 1 });
+    defer full.destroy();
+    while (true) switch (try full.stream.?.next()) {
+        .batch => |batch| batch.destroy(),
+        .pending => continue,
+        .done => break,
+    };
+    const model = s.model();
+    try model.overlay.begin();
+    try model.replace(23, "#23=IFCWALL('2O2Fr$t4X7Zf8NOew3FLOH',$,'Renamed',$,$,#22,#13,$,$);");
+    try commit(s);
+    const label = try s.refreshNow();
+    defer label.destroy();
+    try t.expect(label.plan.metadata_only);
+    try model.overlay.begin();
+    try model.replace(30, "#30=IFCCARTESIANPOINT((5000.,0.,0.));");
+    try commit(s);
+    const pending = try s.refreshNow();
+    defer pending.destroy();
+    try t.expect(pending.batch != null);
+    try s.scene.publish(full);
+    const frame = s.scene.frame.?;
+    const generation = s.scene.generation;
+    try t.expectError(error.StaleResult, s.scene.publish(pending));
+    try t.expectEqual(generation, s.scene.generation);
+    try t.expect(s.scene.stamp().eql(pending.from));
+    try t.expectEqual(frame, s.scene.frame.?);
+    try t.expectEqual(0, s.scene.reference_product);
+    try s.scene.publish(label);
+    try t.expectEqual(frame, s.scene.frame.?);
+    try t.expectEqual(0, s.scene.reference_product);
+    try t.expect(s.scene.stamp().eql(label.to));
 }
 
 test "refresh: moving a cut host or a shared shape point retains ordinary routing" {

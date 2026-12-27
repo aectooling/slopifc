@@ -204,6 +204,69 @@ const moveEastWall = { expressID: 80n, attribute: 0, value: {
   kind: 'list', values: [66, 1, 0].map(value => ({ kind: 'real64', value })),
 } }
 for (const mode of ['direct', 'local', 'worker']) {
+  // Reopening a fixed frame must not reconstruct the automatic reference
+  // from #100. They share an origin but place #101 on opposite sides of #100.
+  const geo = Buffer.from(slots.find(s => s.stationary === 'georef').input, 'base64')
+  const session = mode === 'direct' ? await runtime.open(geo) : await runtime.openSession(geo, { worker: mode === 'worker' })
+  try {
+    const move = (expressID, x) => ({ expressID, attribute: 0, value: {
+      kind: 'list', values: [x, 0, 0].map(value => ({ kind: 'real64', value })),
+    } })
+    const open = modelOrigin => session.openGeometryRefreshScene({ modelOrigin, sceneProducts: 3 })
+    const first = (await session.prepareEditedGeometry()).renderData
+    const scene = await open(first.modelOrigin)
+    await (session.edit ?? session).commit([move(17n, 6000511000.081553), move(21n, 6000514000)])
+    const fallback = await session.refreshGeometry(scene, { maxVisits: 1, fullRefresh: 'capped' })
+    assert.equal(fallback.kind, 'full')
+    const capped = fallback.geometry.renderData
+    const exact = await open(capped.modelOrigin)
+    const copy = await open(capped.modelOrigin.slice())
+    const stream = await session.refreshGeometry(scene, route)
+    assert.equal(stream.kind, 'full_stream')
+    const initial = stream.stream.getFrame()
+    for await (const _ of stream.stream) { /* drain */ }
+    const summary = stream.stream.getSummary()
+    const published = await session.publishGeometryRefresh(scene, stream)
+    const automatic = (await session.prepareEditedGeometry()).renderData
+    if (mode !== 'direct') await session.detectClashes()
+    const natural = await open(automatic.modelOrigin)
+    assert.equal(natural.frame.referenceProduct, 100n)
+    await session.closeGeometryRefreshScene(natural)
+    const fixed = [published, exact]
+    for (const origin of [initial.origin, summary.frame.origin, published.frame.origin, capped.modelOrigin]) {
+      const active = await open(origin)
+      assert.equal(active.frame.referenceProduct, 0n)
+      assert.deepEqual(active.frame.reference, [0, 0, 0])
+      fixed.push(active)
+    }
+    // A caller-supplied nonzero stream reference also survives close.
+    const frame = { origin: published.frame.origin, reference: [6000001000, 0, 0] }
+    const custom = await session.streamEditedGeometry({ frame })
+    await custom.close()
+    const retained = await open(custom.getSummary().frame.origin)
+    assert.deepEqual(retained.frame.reference, frame.reference)
+    await (session.edit ?? session).commit([move(21n, 6000512000.091553)])
+    const x = (data, id) => data.instances.matrices[16 * ids(data).indexOf(id) + 12]
+    for (const active of fixed) {
+      const result = await session.refreshGeometry(active, { scenePercent: 100 })
+      assert.equal(result.kind, active === exact ? 'moves' : 'patch')
+      const right = result.kind === 'moves' ? result.matrices[12] : x(result.renderData, 101n)
+      assert.equal(Math.fround(right - 0.5) - Math.fround(x(capped, 100n) + 0.5), 2 ** -15)
+      await session.closeGeometryRefreshScene(await session.publishGeometryRefresh(active, result))
+    }
+    const replacement = await session.refreshGeometry(retained, { scenePercent: 100 })
+    assert.equal(replacement.kind, 'patch')
+    const next = await session.publishGeometryRefresh(retained, replacement)
+    assert.deepEqual(next.frame.reference, frame.reference)
+    await session.closeGeometryRefreshScene(next)
+    const full = await session.refreshGeometry(copy, { scenePercent: 100, fullRefresh: 'capped' })
+    assert.equal(full.kind, 'full')
+    assert.equal(full.reason, 'frame')
+    const data = full.geometry.renderData
+    assert.equal(Math.fround(x(data, 101n) - 0.5) - Math.fround(x(data, 100n) + 0.5), 2 ** -15)
+    await session.closeGeometryRefreshScene(copy)
+  } finally { if (mode === 'direct') session.close(); else session.dispose() }
+
   // A reopened model starts with no history of the table still on screen.
   // Worker-local numeric IDs can repeat in a new worker.
   const openWalls = () => mode === 'direct' ? runtime.open(walls) : runtime.openSession(walls, { worker: mode === 'worker' })
@@ -225,6 +288,9 @@ for (const mode of ['direct', 'local', 'worker']) {
       let exact
       if (type === 'snapshot') {
         exact = (await current.prepareSnapshot()).renderData
+        // A live preparation can grow memory and detach the borrowed
+        // views. Rebinding the same sealed descriptor preserves its ID.
+        await current.prepareEditedGeometry()
         await current.enterEditing()
       } else if (type === 'clashes') await current.detectClashes()
       else exact = (await current.prepareEditedGeometry({ modelOrigin: summary.frame.origin })).renderData
@@ -255,6 +321,33 @@ for (const mode of ['direct', 'local', 'worker']) {
         await current.closeGeometryRefreshScene(own)
       }
     } finally { closeWalls(current) }
+  }
+
+  if (mode !== 'direct') {
+    // A larger snapshot forces clash detection to grow Wasm memory.
+    const extra = Array.from({ length: 4000 }, (_, i) => {
+      const n = 300 + 4 * i
+      return `#${n}=IFCCARTESIANPOINT((${i % 50 * 10}.,${100 + Math.floor(i / 50) * 2}.,0.));
+#${n + 1}=IFCAXIS2PLACEMENT3D(#${n},#21,#22);
+#${n + 2}=IFCLOCALPLACEMENT(#40,#${n + 1});
+#${n + 3}=IFCWALL('${String(i + 1).padStart(22, '0')}',#5,'Wall',$,$,#${n + 2},#66,$);
+`
+    }).join('')
+    const grid = new TextDecoder().decode(walls).replace('#90=IFCRELCONTAINED', extra + '#90=IFCRELCONTAINED')
+    const large = await runtime.openSession(new TextEncoder().encode(grid), { worker: mode === 'worker' })
+    try {
+      const { renderData } = await large.prepareSnapshot()
+      assert.equal(renderData.entities.expressIDs.length, 4005)
+      await large.detectClashes()
+      await large.enterEditing()
+      const scene = await large.openGeometryRefreshScene({ cacheState: 'snapshot', modelOrigin: renderData.modelOrigin, sceneProducts: 4005 })
+      await large.commit([moveEastWall])
+      const result = await large.refreshGeometry(scene)
+      assert.equal(result.kind, 'moves')
+      assert.deepEqual(Array.from(result.rows, row => ids(renderData)[row]), [83n])
+      await large.discardGeometryRefresh(result)
+      await large.closeGeometryRefreshScene(scene)
+    } finally { large.dispose() }
   }
 
   // Start each competing preparation with a clean model. Otherwise a
