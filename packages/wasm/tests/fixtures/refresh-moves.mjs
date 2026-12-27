@@ -24,7 +24,7 @@ for (const worker of [false, true]) {
         kind: 'list', values: coordinates.map(value => ({ kind: 'real64', value })),
       } }])
       const result = await slotted.refreshGeometry(scene, { fullRefresh: 'capped' })
-      if (stationary) {
+      if (stationary === 'plate') {
         assert.equal(result.kind, 'moves')
         assert.deepEqual(Array.from(result.rows, row => ids(renderData)[row]), [101n])
         assert.equal(result.matrices[13], Math.fround(511.950007 + 0.050025))
@@ -45,7 +45,12 @@ for (const worker of [false, true]) {
       // Snapshot and edited preparations can group mapped products differently.
       const matrices = (data, id) => ids(data).flatMap((product, i) =>
         product === id ? [data.instances.matrices.slice(16 * i, 16 * i + 16)] : [])
-      for (const id of new Set(rows.map(BigInt))) {
+      if (stationary === 'block') {
+        const tx = shown.instances.matrices[16 * row + 12]
+        assert.equal(tx, Math.fround(0.00002))
+        assert.ok(tx > Math.fround(matrices(fresh, 101n)[0][12] + 0.5))
+      }
+      for (const id of new Set(stationary === 'block' ? [100n] : rows.map(BigInt))) {
         assert.deepEqual(matrices(shown, id), matrices(fresh, id))
       }
       if (rows.length === 1) {

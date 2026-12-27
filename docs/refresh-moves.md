@@ -128,14 +128,31 @@ registered row per leaf item. An unrecognized item, an extra representation
 without matching rows or a previously omitted item sends the entire update
 through ordinary refresh.
 
-Eligible items are faceted BReps, triangulated and polygonal face sets,
-and perpendicular extrusions of rectangles or arbitrary closed profiles
-made from an `IfcPolyline`. The extrusion direction must be parallel to the
-solid's local Z axis in either direction. An oblique sweep can close a
+Faceted BReps with simple outer polygon loops, triangulated face sets and
+polygonal face sets can move when the product has a single row, the map
+is absent or exactly identity, and the registered matrix matches the
+product placement. Preparation can move the mesh origin to a source point,
+a rounded corner or the midpoint of the master mesh's bounding box. A
+small offset can disappear from the registered matrix and become visible
+after a move. To rule this out the core checks up to 4,096 point entries,
+counting repeated references and charging visits. Coordinates must lie on
+a common power-of-two grid in file units with spacing of at least 0.8 mm.
+Even the midpoint then lies on a half-grid with spacing of at least 0.4 mm,
+large enough to distinguish a nonzero offset within the 0.1 mm budget.
+Other faceted products use ordinary refresh.
+
+Moves also support perpendicular extrusions of rectangles or arbitrary
+closed profiles made from an `IfcPolyline`. The extrusion direction must
+be parallel to the solid's local Z axis in either direction. An oblique sweep can close a
 narrow gap between nonadjacent edges after float32 rounding while keeping
 every vertex distinct. The renderer checks the placed prism for this
 failure. The mesh summary cannot prove that check or the separate source
 checks for voided profiles, so both use ordinary refresh.
+
+A rigid mapped extrusion can also be retried about its mesh midpoint.
+To exclude that path, the solid must start in the map's local Z = 0 plane
+and sweep along that axis. Each candidate mesh must still have a Z bound
+at zero. A recentered master would have caps on opposite sides of zero.
 
 Translations can also move perpendicular extrusions of circles and
 ellipses because their sampling stays fixed. A rotation can round the

@@ -217,7 +217,7 @@ it('keeps mixed edits, shared shape points, openings, invalid axes and alignment
 })
 
 it('round-trips snapshot moves in local and packaged worker sessions', async () => {
-  const slot = (source: Uint8Array, expressID: number, coordinates: number[], rows: number[], stationary = false) =>
+  const slot = (source: Uint8Array, expressID: number, coordinates: number[], rows: number[], stationary?: 'plate' | 'block') =>
     JSON.stringify({ input: Buffer.from(source).toString('base64'), expressID, coordinates, rows, stationary })
   await promisify(execFile)('bun', [fileURLToPath(new URL('fixtures/refresh-moves.mjs', import.meta.url)),
     slot(slottedPlate(false, false, false, true), 17, [0, 511.99998, 0], [100]),
@@ -226,9 +226,137 @@ it('round-trips snapshot moves in local and packaged worker sessions', async () 
     slot(twinPlate({ mapped: true }), 17, [0, 511.950007, 0], [100, 100]),
     slot(twinPlate({ assembly: true }), 17, [0, 511.950007, 0], [100, 101]),
     slot(twinPlate({ assembly: true, mapped: true, turn: true }), 18, [1, 0, 0], [100, 101]),
-    slot(twinPlate({ assembly: true, mapped: true, stationary: true }), 17, [0, 511.950007, 0], [100, 101], true),
+    slot(twinPlate({ assembly: true, mapped: true, stationary: true }), 17, [0, 511.950007, 0], [100, 101], 'plate'),
+    slot(facetedBlock('triangles'), 17, [0, 0, 0], [100, 101], 'block'),
   ], { timeout: 30_000 })
 }, 35_000)
+
+// When the map cancels the large source offset, the remaining 20 µm
+// disappears in the registered matrix and becomes visible at the target.
+function facetedBlock(type: 'triangles' | 'polygons' | 'brep', mapped = true, distant = true, scale = 1) {
+  const origin = distant ? 32768.00002 : 0
+  const offset = !mapped && distant ? 32768 : 0
+  const corners = [[0, 0], [1, 0], [1, 1], [0, 1]] as const
+  const points = [0, 1].flatMap(z => corners.map(([x, y]) => `(${(origin + x).toFixed(5)},${y}.,${z}.)`))
+  const faces = [[1, 4, 3, 2], [5, 6, 7, 8], [1, 2, 6, 5], [2, 3, 7, 6], [3, 4, 8, 7], [4, 1, 5, 8]]
+  const refs = faces.map((_, i) => '#' + (60 + i)).join(',')
+  const solid = type === 'brep' ? `
+${points.map((pt, i) => `#${201 + i}=IFCCARTESIANPOINT(${pt});`).join('\n')}
+${faces.map((face, i) => `#${220 + i}=IFCPOLYLOOP((${face.map(n => '#' + (200 + n)).join(',')}));
+#${230 + i}=IFCFACEOUTERBOUND(#${220 + i},.T.);
+#${60 + i}=IFCFACE((#${230 + i}));`).join('\n')}
+#10=IFCCLOSEDSHELL((${refs}));
+#11=IFCFACETEDBREP(#10);` : `
+#10=IFCCARTESIANPOINTLIST3D((${points.join(',')}));
+${type === 'polygons' ? `${faces.map((face, i) => `#${60 + i}=IFCINDEXEDPOLYGONALFACE((${face.join(',')}));`).join('\n')}
+#11=IFCPOLYGONALFACESET(#10,.T.,(${refs}),$);` :
+    '#11=IFCTRIANGULATEDFACESET(#10,$,.T.,((1,3,2),(1,4,3),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)),$);'}`
+  return document(`
+${solid}
+#30=IFCSHAPEREPRESENTATION(#6,'Body','${type === 'brep' ? 'Brep' : 'Tessellation'}',(#11));
+${mapped ? `#32=IFCREPRESENTATIONMAP(#3,#30);
+#33=IFCCARTESIANPOINT((${distant ? -32768 * scale : 0}.,0.,0.));
+#34=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#33,${scale}.,$);
+#36=IFCMAPPEDITEM(#32,#34);
+#15=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#36));` : ''}
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#${mapped ? 15 : 30}));
+#17=IFCCARTESIANPOINT((512.125,0.,0.));
+#18=IFCDIRECTION((1.,0.,0.));
+#19=IFCAXIS2PLACEMENT3D(#17,#2,#18);
+#20=IFCLOCALPLACEMENT($,#19);
+#100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Moving block',$,$,#20,#16,$,$);
+#40=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);
+#41=IFCEXTRUDEDAREASOLID(#40,#3,#2,1.);
+#42=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#41));
+#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));
+#44=IFCCARTESIANPOINT((${offset - 0.49999},0.5,0.));
+#45=IFCAXIS2PLACEMENT3D(#44,$,$);
+#46=IFCLOCALPLACEMENT($,#45);
+#101=IFCPLATE('0YvctVUKr0kugbFTf53O9P',$,'Stationary block',$,$,#46,#43,$,$);
+#80=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1400.,400.);
+#81=IFCEXTRUDEDAREASOLID(#80,#3,#2,1.);
+#82=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#81));
+#83=IFCPRODUCTDEFINITIONSHAPE($,$,(#82));
+#84=IFCCARTESIANPOINT((${offset}.,0.,-2.));
+#85=IFCAXIS2PLACEMENT3D(#84,$,$);
+#86=IFCLOCALPLACEMENT($,#85);
+#90=IFCPLATE('0YvctVUKr0kugbFTf53O9N',$,'Ground',$,$,#86,#83,$,$);`)
+}
+
+it.each(['triangles', 'polygons', 'brep'] as const)('preserves local anchors for %s beside a stationary block', async type => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const [mapped, distant, scale] of [
+    [false, false, 1], [true, false, 1], [false, true, 1], [true, true, 1], [true, true, 2],
+  ] as const) {
+    const model = await runtime.open(facetedBlock(type, mapped, distant, scale))
+    try {
+      const options = { modelOrigin: [!mapped && distant ? 32768 : 0, 0, 0] }
+      const { renderData, stats } = model.prepareEditedGeometry(options)
+      const scene = model.openGeometryRefreshScene({
+        ...options, modelOrigin: renderData.modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+      })
+      const x = (data: IfcRenderData, id: bigint) => {
+        const row = Array.from(data.instances.entityIndices, i => data.entities.expressIDs[i]).indexOf(id)
+        expect(row).toBeGreaterThanOrEqual(0)
+        return data.instances.matrices[16 * row + 12]!
+      }
+      expect(x(renderData, 100n)).toBe(Math.fround(512.125 + (distant ? scale * 0.00002 : 0)))
+      model.edit.commit(distant ? [xyz(17n, 0, 0, 0)] : [xyz(18n, 0, 1, 0)])
+      const result = model.refreshGeometry(scene)
+      const fresh = model.prepareEditedGeometry(options).renderData
+      if (distant) {
+        if (result.kind !== 'patch') throw new Error(result.kind)
+        const tx = x(result.renderData!, 100n)
+        expect(tx).toBe(x(fresh, 100n))
+        expect(tx).toBe(Math.fround(scale * 0.00002))
+        expect(tx - Math.fround(x(fresh, 101n) + 0.5)).toBeGreaterThan(0)
+      } else {
+        apply(renderData, moves(result))
+        expect(renderData.instances.matrices).toEqual(fresh.instances.matrices)
+      }
+      model.discardGeometryRefresh(result)
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})
+
+it('rejects a mapped master whose retry midpoint rounds to the product placement', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.open(document(`
+#8=IFCCARTESIANPOINT((10.00002,0.,0.));
+#9=IFCAXIS2PLACEMENT3D(#8,$,$);
+#10=IFCCIRCLEPROFILEDEF(.AREA.,$,$,0.012);
+#11=IFCEXTRUDEDAREASOLID(#10,#9,#2,0.125);
+#30=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#11));
+#32=IFCREPRESENTATIONMAP(#3,#30);
+#33=IFCCARTESIANPOINT((-10.,0.,-0.0625));
+#34=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#33,1.,$);
+#36=IFCMAPPEDITEM(#32,#34);
+#15=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#36));
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#15));
+#17=IFCCARTESIANPOINT((512.125,0.,1.));
+#19=IFCAXIS2PLACEMENT3D(#17,$,$);
+#20=IFCLOCALPLACEMENT($,#19);
+#100=IFCCOLUMN('0YvctVUKr0kugbFTf53O9M',$,'Bolt',$,$,#20,#16,$,$);`))
+  try {
+    const options = { modelOrigin: [0, 0, 0], curveQuality: { chordErrorMetres: 0.0005, maxAngleRadians: 0.1, maxSegments: 4096 } }
+    const { renderData, stats } = model.prepareEditedGeometry(options)
+    expect([...renderData.instances.matrices.slice(12, 15)]).toEqual([512.125, 0, 1])
+    expect(renderData.geometries.bounds![2]).toBeLessThan(0)
+    expect(renderData.geometries.bounds![5]).toBeGreaterThan(0)
+    const scene = model.openGeometryRefreshScene({
+      ...options, modelOrigin: renderData.modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+    })
+    model.edit.commit([xyz(17n, 0, 0, 0)])
+    const result = model.refreshGeometry(scene)
+    if (result.kind !== 'patch') throw new Error(result.kind)
+    const fresh = model.prepareEditedGeometry(options).renderData
+    expect(fresh.instances.matrices[12]).toBeGreaterThan(0)
+    expect(result.renderData!.instances.matrices).toEqual(fresh.instances.matrices)
+    model.discardGeometryRefresh(result)
+    model.closeGeometryRefreshScene(scene)
+  } finally { model.close() }
+})
 
 // Each map doubles the radius. The final circle needs exactly 32 chords
 // before rotation and 33 after the composed stretch rounds upwards.

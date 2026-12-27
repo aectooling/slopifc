@@ -1,5 +1,5 @@
-//! Rigid occurrence updates in a registered render table. No geometry readers
-//! run during a move. The original table and its f64 placement bases survive
+//! Rigid occurrence updates in a registered render table. No meshes are
+//! prepared during a move. The original table and its f64 placement bases survive
 //! publications, so no later edit ever composes onto a rounded move result.
 const std = @import("std");
 const host = @import("cold_host.zig").edit_cold_dependencies;
@@ -351,27 +351,86 @@ const SourceFrames = struct {
     }
 };
 
+/// Preparation can localize faces at a source point, a rounded mesh
+/// corner, or a master's AABB midpoint. An identity map and a common
+/// binary grid keep all three on the half-grid, even after f32 rounding.
+/// A nonzero anchor is then at least four times the displacement budget
+/// and cannot round to the registered product frame on an accepted move.
+const FacetedFrame = struct {
+    grid: f64,
+    remaining: usize = MeshPrecision.max_vertices,
+
+    fn point(self: *FacetedFrame, raw: []const u8) bool {
+        if (self.remaining == 0) return false;
+        self.remaining -= 1;
+        const coordinates = placement.coordinatesFromRaw(raw) orelse return false;
+        for (coordinates) |v| {
+            const ticks = v / self.grid;
+            if (!std.math.isFinite(ticks) or ticks != @trunc(ticks)) return false;
+        }
+        return true;
+    }
+
+    // Only ordinary closed shells with polygon loops. Each reference
+    // costs a visit and the fixed type sequence bounds recursion.
+    fn shell(self: *FacetedFrame, analysis: anytype, row: pin.Row, depth: usize) error{ ClosedModel, Cancelled, Routed }!bool {
+        const p = analysis.pins[1];
+        const path = [_][]const u8{ "IFCCLOSEDSHELL", "IFCFACE", "IFCFACEOUTERBOUND", "IFCPOLYLOOP", "IFCCARTESIANPOINT" };
+        if (!std.mem.eql(u8, typeName(p, row), path[depth])) return false;
+        if (depth == path.len - 1) return self.point(p.attribute(row, 0) orelse return false);
+        if (depth == 2) return self.shell(analysis, try linked(analysis, row, 0) orelse return false, depth + 1);
+        const list = p.value(row, &.{0}) catch return false;
+        var children = list.refs() catch return false;
+        while (children.next() catch return false) |id| {
+            try analysis.visit();
+            if (!try self.shell(analysis, p.byId(id) orelse return false, depth + 1)) return false;
+        }
+        return children.saw_ref;
+    }
+
+    fn accepts(analysis: anytype, item: pin.Row, name: []const u8, mapped: Mat4, frames: *const SourceFrames) !bool {
+        if (!mapped.isIdentity() or frames.output.len != 1 or !frames.matched[0]) return false;
+        const step = 8 * max_displacement / frames.layout.scale;
+        var check: FacetedFrame = .{ .grid = @exp2(@ceil(@log2(step))) };
+        if (!(check.grid > 0) or !std.math.isFinite(check.grid)) return false;
+        if (std.mem.eql(u8, name, "IFCFACETEDBREP"))
+            return check.shell(analysis, try linked(analysis, item, 0) orelse return false, 0);
+        if (!std.mem.eql(u8, name, "IFCTRIANGULATEDFACESET") and !std.mem.eql(u8, name, "IFCPOLYGONALFACESET")) return false;
+        const p = analysis.pins[1];
+        const points = try linked(analysis, item, 0) orelse return false;
+        if (!std.mem.eql(u8, typeName(p, points), "IFCCARTESIANPOINTLIST3D")) return false;
+        const list = p.value(points, &.{0}) catch return false;
+        if (list.kind != .list) return false;
+        var rows = host.parser_lazy_value.ElementIterator.init(list.inner);
+        while (rows.nextChecked() catch return false) |raw| {
+            try analysis.visit();
+            if (!check.point(raw)) return false;
+        }
+        return check.remaining < MeshPrecision.max_vertices;
+    }
+};
+
 /// The mesh summary cannot certify the renderer's placed-prism test:
 /// nonadjacent edges can meet without merging any pair of vertices. Require
 /// a perpendicular sweep in the solid's own frame even for translations.
-fn movableItem(analysis: anytype, item: pin.Row, rotation: ?*const Rotation, mapped: Mat4, frames: *SourceFrames) !bool {
-    if (!frames.considerMap(mapped)) return false;
+fn movableItem(analysis: anytype, item: pin.Row, rotation: ?*const Rotation, mapped: Mat4, via_map: bool, frames: *SourceFrames) !bool {
     const p = analysis.pins[1];
     const name = typeName(p, item);
-    if (std.mem.eql(u8, name, "IFCTRIANGULATEDFACESET") or std.mem.eql(u8, name, "IFCPOLYGONALFACESET") or
-        std.mem.eql(u8, name, "IFCFACETEDBREP") or std.mem.eql(u8, name, "IFCFACETEDBREPWITHVOIDS")) return true;
-    if (!std.mem.eql(u8, name, "IFCEXTRUDEDAREASOLID")) return false;
+    if (!std.mem.eql(u8, name, "IFCEXTRUDEDAREASOLID")) return FacetedFrame.accepts(analysis, item, name, mapped, frames);
+    if (!frames.considerMap(mapped)) return false;
     try analysis.visit();
     const direction = vector(p, item, 2, 3, .{ 0, 0, 0 }) orelse return false;
     if (direction[0] != 0 or direction[1] != 0 or vec.normalize(direction) == null) return false;
     // Structural instancing can factor Position out of the solid and put
     // it in the instance transform. Check that path as well as a baked one.
+    const may_retry = via_map and mapped.isRigid();
     const position = p.value(item, &.{1}) catch return false;
     if (position.kind != .omitted) {
         if (position.kind != .ref) return false;
         const axis = try linked(analysis, item, 1) orelse return false;
         if (kind(p, axis) != .axis3) return false;
         const local = try axisMatrix(p, axis, analysis) orelse return false;
+        if (may_retry and (local.m[8] != 0 or local.m[9] != 0 or local.m[11] != 0 or @abs(local.m[10]) != 1)) return false;
         if (!local.isIdentity()) {
             if (mapped.isIdentity()) {
                 if (!frames.considerMap(local)) return false;
@@ -386,6 +445,17 @@ fn movableItem(analysis: anytype, item: pin.Row, rotation: ?*const Rotation, map
         }
         if (rotation) |turn| {
             if (!turn.accepts(mapped.mul(local))) return false;
+        }
+    }
+    if (may_retry) {
+        // A rigid mapped master can be rebuilt around its f32 box midpoint.
+        // For a perpendicular sweep starting at Z=0 that puts the two caps
+        // on opposite sides of zero. Require an endpoint at zero on every
+        // possible row, since representation and instance order can differ.
+        var index = frames.first;
+        while (index != end) : (index = frames.layout.next[index]) {
+            const bounds = frames.layout.precision[index];
+            if (bounds[2] != 0 and bounds[6] != 0) return false;
         }
     }
     const profile = try linked(analysis, item, 0) orelse return false;
@@ -451,7 +521,7 @@ fn movableRepresentation(analysis: anytype, rep: pin.Row, depth: u8, remaining: 
             const mapped = try linked(analysis, map, 1) orelse return false;
             if (!try movableRepresentation(analysis, mapped, depth + 1, remaining, rotation, combined, frames)) return false;
         } else {
-            if (remaining.* == 0 or !try movableItem(analysis, item, rotation, transform, frames)) return false;
+            if (remaining.* == 0 or !try movableItem(analysis, item, rotation, transform, depth != 0, frames)) return false;
             remaining.* -= 1;
         }
     }
