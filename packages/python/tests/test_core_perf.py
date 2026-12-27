@@ -56,10 +56,13 @@ def test_remove_product_from_group():
         assert remaining == list(plates[1:])
 
 
-def test_len_matches_entity_count_without_get_state_before_and_after_save(tmp_path):
-    """#254: len(model) must not request the full state, which includes history_bytes."""
+def test_len_uses_entity_count_without_scanning_before_and_after_save(tmp_path):
+    """#254: len(model) should read the count without walking entities or computing history_bytes."""
     def assert_length(model, state):
-        with patch.object(type(model), "get_state", side_effect=AssertionError("len requested full state")):
+        with (
+            patch.object(type(model), "get_state", side_effect=AssertionError("len requested full state")),
+            patch.object(type(model), "__iter__", side_effect=AssertionError("len iterated entities")),
+        ):
             assert len(model) == state.entity_count
 
     with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
