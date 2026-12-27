@@ -742,8 +742,13 @@ SlopIfcEditStatus slopifc_native_edit_delete_index(SlopIfcEditModel *, uint32_t 
 /* Safe-delete helpers (M2-C). DRY_RUN returns the same checked change set
    (applied = 0) without publishing. remove_product flags: relationships 1,
    placement 2, representation 4, property sets 8, cascade dependents 16,
-   cascade fillings 32; zero selects 31. drop scope: 0 products, 1 types,
+   cascade fillings 32, cascade parts 64; zero selects 31. Cascade parts
+   requires relationships and includes recursively owned non-spatial product
+   parts via IfcRelAggregates and IfcRelNests. Test the feature bit before
+   requesting it. drop scope: 0 products, 1 types,
    2 shared definition; RANDOM_BYTES supplies 16 bytes per split. */
+#define SLOPIFC_EDIT_FEATURE_CASCADE_PARTS (UINT64_C(1) << 43)
+#define SLOPIFC_EDIT_REMOVE_CASCADE_PARTS UINT32_C(64)
 SlopIfcEditStatus slopifc_native_edit_remove_product(SlopIfcEditModel *, uint64_t id, uint32_t flags, const SlopIfcEditHelperOptions *, SlopIfcEditResult **, SlopIfcEditError **);
 /* Same flags as remove_product. Borrow a nonempty array of distinct product
    IDs for the call. Check the whole set together and publish one undo step

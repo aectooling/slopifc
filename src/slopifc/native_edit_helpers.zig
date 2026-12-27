@@ -33,8 +33,9 @@ pub const feature_guarded_delete: u64 = 1 << 11;
 pub const feature_safe_delete: u64 = 1 << 12;
 pub const feature_remove_products: u64 = 1 << 40;
 pub const feature_surviving_part_ids: u64 = 1 << 42;
+pub const feature_cascade_parts: u64 = 1 << 43;
 pub const features = feature_property_helpers | feature_reference_queries | feature_named_edits |
-    feature_inspection | feature_guarded_delete | feature_safe_delete | feature_remove_products | feature_surviving_part_ids;
+    feature_inspection | feature_guarded_delete | feature_safe_delete | feature_remove_products | feature_surviving_part_ids | feature_cascade_parts;
 
 // ---------------------------------------------------------------- options
 
@@ -1371,6 +1372,7 @@ pub const product_representation: u32 = 1 << 2;
 pub const product_property_sets: u32 = 1 << 3;
 pub const product_cascade_dependents: u32 = 1 << 4;
 pub const product_cascade_fillings: u32 = 1 << 5;
+pub const product_cascade_parts: u32 = 1 << 6;
 pub const product_defaults: u32 = 0x1f;
 
 /// Result prepared by the safe-delete pre-commit hook, so nothing is
@@ -1439,6 +1441,7 @@ fn safeDelete(model: *Owner, operation: SafeOperation, settings: Settings, conte
                 .property_sets = p.flags & product_property_sets != 0,
                 .cascade_dependents = p.flags & product_cascade_dependents != 0,
                 .cascade_fillings = p.flags & product_cascade_fillings != 0,
+                .cascade_parts = p.flags & product_cascade_parts != 0,
                 .before_commit = hook,
             }, a),
             .member => |m| safe.removeRelationshipMember(o, base, m.relationship, m.member, .{ .dry_run = settings.dry_run, .cascade_dependents = m.cascade, .before_commit = hook }, a),
@@ -1513,7 +1516,7 @@ pub export fn slopifc_native_edit_remove_product(owner: ?*Owner, id: u64, flags:
 }
 pub export fn slopifc_native_edit_remove_products(owner: ?*Owner, targets: ?[*]const u64, count: u64, flags: u32, input: ?*const HelperOptions, out: ?*?*Result, err_out: ?*?*Error) Status {
     clearOut(out);
-    if (flags & ~@as(u32, 0x3f) != 0) return abi.fail(err_out, error.InvalidArgument, .{});
+    if (flags & ~(product_defaults | product_cascade_fillings | product_cascade_parts) != 0) return abi.fail(err_out, error.InvalidArgument, .{});
     const list = ids(targets, count) catch |err| return abi.fail(err_out, err, .{});
     return safeAbi(owner, .{ .products = .{ .targets = list, .flags = if (flags == 0) product_defaults else flags } }, input, flag_expected | flag_dry_run, out, err_out);
 }

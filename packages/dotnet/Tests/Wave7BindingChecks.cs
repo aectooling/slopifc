@@ -63,6 +63,23 @@ internal static class Wave7BindingChecks
         var batch = model.RemoveProducts([26, 21, 24], expectedRevision: mixed.Revision);
         check(mixed.SurvivingPartIds is [22] && batch.State.UndoCount == 1 &&
             model.Find(22) != null && model.Find(26) == null, "mixed selection leaves the port");
+        model.Undo();
+        var cascade = flags | IfcRemoveProductFlags.CascadeParts;
+        var stair = model.RemoveProduct(24, cascade, dryRun: true);
+        check(stair.RemovedIds is [24, 26, 27, 28] && stair.SurvivingPartIds is [] &&
+            model.Find(26) != null, "cascade preview includes flight");
+        var removed = model.RemoveProduct(24, cascade, expectedRevision: stair.Revision);
+        check(removed.RemovedIds.SequenceEqual(stair.RemovedIds) && model.Find(26) == null &&
+            model.Find(25) != null, "stair cascade preserves storey");
+        model.Undo();
+        Throws<IfcStaleRevisionException>(() => model.RemoveProducts([21, 24], cascade, expectedRevision: stair.Revision),
+            check, "stale cascade after undo");
+        var preview = model.RemoveProducts([24, 21, 26], cascade, dryRun: true);
+        var all = model.RemoveProducts([26, 21, 24], cascade, expectedRevision: preview.Revision);
+        check(preview.RemovedIds is [21, 22, 23, 24, 26, 27, 28] && all.RemovedIds.SequenceEqual(preview.RemovedIds) &&
+            all.SurvivingPartIds is [] && all.State.UndoCount == 1, "overlapping selection and nested port");
+        model.Undo();
+        check(model.Find(22) != null && model.Find(26) != null, "one undo restores all parts");
         model.Dispose();
         check(batch.SurvivingPartIds is [22] && both.SurvivingPartIds is [22, 26], "reports survive disposal");
     }

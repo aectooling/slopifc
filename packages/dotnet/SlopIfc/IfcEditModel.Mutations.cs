@@ -15,7 +15,10 @@ public enum IfcDropPropertyScope : uint { Products, Types, SharedDefinition }
 public enum IfcRemoveProductFlags : uint
 {
     Relationships = 1, Placement = 2, Representation = 4, PropertySets = 8, CascadeDependents = 16,
-    CascadeFillings = 32, Default = Relationships | Placement | Representation | PropertySets | CascadeDependents,
+    CascadeFillings = 32,
+    /// <summary>Include recursively owned non-spatial product parts. Requires Relationships.</summary>
+    CascadeParts = 64,
+    Default = Relationships | Placement | Representation | PropertySets | CascadeDependents,
 }
 
 public sealed class IfcOwnerHistory
@@ -315,6 +318,7 @@ public sealed partial class IfcEditModel
         bool dryRun = false, ulong? expectedRevision = null, CancellationToken cancellationToken = default)
     {
         Require(1UL << 12);
+        if ((flags & IfcRemoveProductFlags.CascadeParts) != 0) Require(1UL << 43);
         using var lease = Lease();
         using var cancellation = new EditCancellation(cancellationToken);
         using var inputs = new EditInputs();
@@ -329,6 +333,7 @@ public sealed partial class IfcEditModel
         bool dryRun = false, ulong? expectedRevision = null, CancellationToken cancellationToken = default)
     {
         Require(1UL << 40);
+        if ((flags & IfcRemoveProductFlags.CascadeParts) != 0) Require(1UL << 43);
         using var lease = Lease();
         using var cancellation = new EditCancellation(cancellationToken);
         using var inputs = new EditInputs();
