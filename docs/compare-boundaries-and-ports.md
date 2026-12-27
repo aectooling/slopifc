@@ -22,13 +22,17 @@ can still produce an `identity_changed` entry.
 `RelatingSpace` and `RelatedBuildingElement`. Moving a boundary from wall A
 to wall B produces three `membership_changed` entries. The room exchanges A
 for B, A loses the room, and B gains it. A change confined to connection
-geometry, classification, parent boundary, or corresponding boundary stays
-on the relationship.
+geometry, a valid classification, parent boundary, or corresponding boundary
+stays on the relationship.
 
 Each endpoint must be a single reference. The space must be an `IfcSpace`
 or, in IFC4 and IFC4X3, an `IfcExternalSpatialElement`. The building element
-must be an `IfcElement`. IFC2X3 also permits an omitted building element,
-which contributes no edge.
+must be an `IfcElement` consistent with the boundary classification.
+Physical boundaries require an element other than `IfcVirtualElement`.
+Virtual boundaries allow `IfcVirtualElement` and, in IFC4 and IFC4X3,
+`IfcOpeningElement`. `NOTDEFINED` permits any element. Only IFC2X3 allows
+an omitted element on virtual or undefined boundaries, which contributes
+no edge.
 
 A missing required reference, list, wrong class, dangling reference or
 ambiguous endpoint identity makes relationship coverage partial

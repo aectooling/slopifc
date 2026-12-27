@@ -61,14 +61,42 @@ def test_boundary_both_directions_and_optional_element(schema, level, extra):
             "1": "BoundaryElements", "2": "BoundedSpaces", "3": "BoundedSpaces",
         }
         assert [loc["id"] for loc in changes["1"]["locators"]] == ["2", "3"]
-        # IFC2X3 allows omission. IFC4 requires RelatedBuildingElement.
+        # IFC2X3 permits omission only for non-physical boundaries.
         if schema != "IFC2X3":
             return
-        model.commit([(4, 5, None)])
-        summary, rows = _compare(model, categories=["relationships"])
-        assert _members(rows).keys() == {"1", "2"}
-        assert summary["coverage"]["relationships"]["state"] == "complete"
-        assert _members(rows)["1"]["after"]["value"] == ""
+        for classification in ("VIRTUAL", "NOTDEFINED"):
+            model.commit([(4, 5, None), (4, 7, E(classification))])
+            summary, rows = _compare(model, categories=["relationships"])
+            assert _members(rows).keys() == {"1", "2"}
+            assert summary["coverage"]["relationships"]["state"] == "complete"
+            assert _members(rows)["1"]["after"]["value"] == ""
+
+
+def test_ifc2x3_missing_physical_element_is_unresolved_even_after_repair():
+    records = """#1=IFCSPACE('0000000000000000000001',$,'Room',$,$,$,$,$,.ELEMENT.,.INTERNAL.,$);
+#2=IFCWALL('0000000000000000000002',$,'Wall',$,$,$,$,$);
+#3=IFCRELSPACEBOUNDARY('0000000000000000000003',$,$,$,#1,$,$,.PHYSICAL.,.INTERNAL.);"""
+
+    def check(summary, rows):
+        coverage = summary["coverage"]["relationships"]
+        assert coverage["state"] == "partial" and coverage["reason"] == "boundary_endpoint"
+        assert not _members(rows)
+        assert {r["from"]["id"] for r in rows if r.get("role")} == {"1", "2"}
+
+    with slopifc.open_for_edit_bytes(_file(records, "IFC2X3")) as model:
+        model.commit([(3, 5, Ref(2))])
+        for start, end in (("original", "current"), ("current", "original")):
+            check(*_compare(model, from_=start, to=end, categories=["relationships"]))
+    repaired = records.replace("#1,$,$,.PHYSICAL.", "#1,#2,$,.PHYSICAL.")
+    with (
+        slopifc.open_for_edit_bytes(_file(records, "IFC2X3")) as bad,
+        slopifc.open_for_edit_bytes(_file(repaired, "IFC2X3")) as good,
+        bad.acquire_view() as x,
+        good.acquire_view() as y,
+    ):
+        for a, b in ((x, y), (y, x)):
+            with slopifc.compare(a, b, categories=["relationships"]) as result:
+                check(result.summary, result.page("entries")["rows"])
 
 
 def test_boundary_payload_and_identity_are_not_membership():
@@ -82,7 +110,7 @@ def test_boundary_payload_and_identity_are_not_membership():
 #8=IFCCARTESIANPOINT((0.,0.,0.));
 #9=IFCSPACE('0000000000000000000009',$,'Other',$,$,$,$,$,.ELEMENT.,$,$);"""
     with slopifc.open_for_edit_bytes(_file(records)) as model:
-        model.commit([(3, 6, Ref(5)), (3, 7, E("VIRTUAL")), (3, 8, E("EXTERNAL")), (3, 10, Ref(4))])
+        model.commit([(3, 6, Ref(5)), (3, 7, E("NOTDEFINED")), (3, 8, E("EXTERNAL")), (3, 10, Ref(4))])
         summary, rows = _compare(model)
         assert summary["counts"]["products"]["changed"] == 0
         assert [r["attribute"]["index"] for r in rows] == [6, 7, 8, 10]
@@ -100,6 +128,30 @@ def _boundary_file(ends, *, space="IFCSPACE", schema="IFC4"):
 #4=IFCRELSPACEBOUNDARY('0000000000000000000004',$,$,$,{ends},$,.PHYSICAL.,.INTERNAL.);
 #5=IFCSPACE('0000000000000000000005',$,'Other',$,$,$,$,$,.ELEMENT.,$,$);
 #6=IFCCARTESIANPOINT((0.,0.,0.));""", schema)
+
+
+@pytest.mark.parametrize("schema", ["IFC2X3", "IFC4", "IFC4X3_ADD2"])
+@pytest.mark.parametrize("element,classification", [
+    ("IFCVIRTUALELEMENT", "PHYSICAL"), ("IFCVIRTUALELEMENT", "VIRTUAL"),
+    ("IFCWALL", "VIRTUAL"), ("IFCOPENINGELEMENT", "VIRTUAL"),
+])
+def test_boundary_classification_constrains_endpoint(schema, element, classification):
+    space_kind = ".INTERNAL." if schema == "IFC2X3" else "$"
+    tail = "" if schema == "IFC2X3" or (schema == "IFC4" and element == "IFCVIRTUALELEMENT") else ",$"
+    records = f"""#1=IFCSPACE('{1:022}',$,'Room',$,$,$,$,$,.ELEMENT.,{space_kind},$);
+#2={element}('{2:022}',$,'Element',$,$,$,$,${tail});
+#4=IFCRELSPACEBOUNDARY('{4:022}',$,$,$,#1,#2,$,.{classification}.,.INTERNAL.);"""
+    with slopifc.open_for_edit_bytes(_file(records, schema)) as model:
+        model.commit([(4, 7, E("NOTDEFINED"))])
+        summary, rows = _compare(model, categories=["relationships"])
+        assert not _members(rows)
+        valid = classification == "VIRTUAL" and (
+            element == "IFCVIRTUALELEMENT" or (element == "IFCOPENINGELEMENT" and schema != "IFC2X3")
+        )
+        coverage = summary["coverage"]["relationships"]
+        assert coverage["state"] == ("complete" if valid else "partial")
+        if not valid:
+            assert coverage["reason"] == "boundary_endpoint"
 
 
 @pytest.mark.parametrize("ends", [

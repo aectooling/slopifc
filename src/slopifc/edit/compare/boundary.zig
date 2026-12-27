@@ -20,12 +20,27 @@ pub const Boundary = struct {
     }
 };
 
+// IfcRelSpaceBoundary.WR1 in IFC2X3, CorrectPhysOrVirt in IFC4 and IFC4X3.
+// A null type here means an explicit $ in the STEP record.
+fn permitsElement(borrow: *const pin.Borrow, table: *const ev.TypeTable, row: pin.Row, element: ?u16) bool {
+    const kind = lazy.scan(borrow.attribute(row, 7) orelse return false) orelse return false;
+    if (kind.kind != .enum_) return false;
+    if (element == null and !table.schema.attributeOptionalAt(row.type_id, 5)) return false;
+    if (std.ascii.eqlIgnoreCase(kind.payload, "NOTDEFINED")) return true;
+    if (std.ascii.eqlIgnoreCase(kind.payload, "PHYSICAL"))
+        return element != null and !table.is(element.?, table.ids.virtual_element);
+    if (std.ascii.eqlIgnoreCase(kind.payload, "VIRTUAL"))
+        return element == null or table.is(element.?, table.ids.virtual_element) or
+            (table.schema != .ifc2x3 and table.is(element.?, table.ids.opening_element));
+    return false;
+}
+
 pub fn read(borrow: *const pin.Borrow, table: *const ev.TypeTable, resolver: *Resolver, row: pin.Row, duplicates: ?*const ev.GuidSet) Boundary {
     var ends: Boundary = .{};
     for ([_]u16{ 4, 5 }) |attr| {
         const value = lazy.scan(borrow.attribute(row, attr) orelse continue) orelse continue;
-        if (attr == 5 and value.kind == .omitted and table.schema.attributeOptionalAt(row.type_id, attr)) {
-            ends.omitted = true;
+        if (attr == 5 and value.kind == .omitted) {
+            ends.omitted = permitsElement(borrow, table, row, null);
             continue;
         }
         if (value.kind != .ref) continue;
@@ -33,7 +48,7 @@ pub fn read(borrow: *const pin.Borrow, table: *const ev.TypeTable, resolver: *Re
         const valid = if (attr == 4)
             table.is(endpoint.type_id, table.ids.space) or table.is(endpoint.type_id, table.ids.external_spatial_element)
         else
-            table.is(endpoint.type_id, table.ids.element);
+            table.is(endpoint.type_id, table.ids.element) and permitsElement(borrow, table, row, endpoint.type_id);
         if (!valid) continue;
         const guid = ev.readGuid(borrow, endpoint);
         if (!guid.valid or (duplicates != null and duplicates.?.contains(guid.text[0..22].*))) continue;
