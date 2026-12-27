@@ -213,6 +213,59 @@ def test_legacy_owner_move_preserves_the_joint_and_routes_all_three_elements():
         assert _members(rows).keys() == {"1", "2", "3"}
 
 
+@pytest.mark.parametrize("schema", ["IFC2X3", "IFC4", "IFC4X3_ADD2"])
+@pytest.mark.parametrize("self_reference", [False, True], ids=["wall-owner", "same-port"])
+def test_port_repairs_follow_schema_constraints(schema, self_reference):
+    wall_tail = "$" if schema == "IFC2X3" else "$,$"
+    common = _pipes(schema) + _owner(1, True) + f"#4=IFCWALL('{4:022}',$,'Wall',$,$,$,$,{wall_tail});\n"
+    if self_reference:
+        before = _owner(2, True) + JOINT.replace("#11,#12", "#11,#11")
+        edit = (30, 5, Ref(12))
+    else:
+        before = _owner(2, True).replace("#12,#2", "#12,#4") + JOINT
+        edit = (22, 5, Ref(2))
+
+    def check(summary, rows):
+        coverage = summary["coverage"]["relationships"]
+        if schema == "IFC2X3":
+            assert coverage["state"] == "complete"
+            assert _members(rows).keys() == ({"1", "2"} if self_reference else {"1", "2", "4"})
+        else:
+            assert coverage["state"] == "partial" and coverage["reason"] == "port_ownership"
+            assert not _members(rows)
+            assert {r["from"]["id"] for r in rows if r.get("role") == "PortConnections"} == {"1", "2"}
+
+    # A paired repair in pinned views, then an unpaired repair across files.
+    with slopifc.open_for_edit_bytes(_file(common + before, schema)) as model:
+        model.commit([edit])
+        for start, end in (("original", "current"), ("current", "original")):
+            summary, rows = _compare(model, from_=start, to=end)
+            assert any(r["from"]["id"] == str(edit[0]) for r in rows)
+            check(summary, rows)
+    reversed_joint = JOINT.replace("30", "31").replace("#11,#12", "#12,#11")
+    with (
+        slopifc.open_for_edit_bytes(_file(common + before, schema)) as first,
+        slopifc.open_for_edit_bytes(_file(common + _owner(2, True) + reversed_joint, schema)) as second,
+        first.acquire_view() as x,
+        second.acquire_view() as y,
+    ):
+        for a, b in ((x, y), (y, x)):
+            with slopifc.compare(a, b, categories=["relationships"]) as report:
+                assert report.summary["counts"]["added"] == report.summary["counts"]["removed"] == 1
+                check(report.summary, report.page()["rows"])
+
+
+def test_distinct_ports_nested_on_one_wall_can_connect():
+    records = _pipes() + JOINT + _owner(3) + """#4=IFCWALL('0000000000000000000004',$,'Wall',$,$,$,$,$,$);
+#21=IFCRELNESTS('0000000000000000000021',$,$,$,#4,(#11,#12));"""
+    with slopifc.open_for_edit_bytes(_file(records)) as model:
+        model.commit([(30, 5, Ref(13))])
+        summary, rows = _compare(model)
+        assert summary["coverage"]["relationships"]["state"] == "complete"
+        assert _members(rows).keys() == {"3", "4"}
+        assert [loc["id"] for loc in _members(rows)["4"]["locators"]] == ["4", "4", "3"]
+
+
 @pytest.mark.parametrize("bad", ["#3", "#11", "#999"])
 def test_conflicting_or_invalid_owner_leaves_the_paired_joint_unproven(bad):
     owners = _owner(1) + _owner(2, True) + _owner(3)

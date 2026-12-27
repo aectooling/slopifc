@@ -41,10 +41,9 @@ pub const Side = struct {
         return self.resolver.row(self.evidence.borrow, value.ref);
     }
 
-    fn ownerSlot(self: *Side, row: pin.Row, attr: u16) u32 {
+    fn ownerSlot(self: *Side, row: pin.Row, attr: u16, expected: ?u16) u32 {
         const owner = self.endpoint(row, attr) orelse return missing;
-        const table = self.evidence.table;
-        if (!table.is(owner.type_id, table.ids.element)) return missing;
+        if (!self.evidence.table.is(owner.type_id, expected)) return missing;
         const guid = ev.readGuid(self.evidence.borrow, owner);
         if (!guid.valid or self.evidence.duplicates.contains(guid.text[0..22].*)) return missing;
         return owner.slot;
@@ -67,6 +66,8 @@ pub const Side = struct {
         const table = evidence.table;
         const borrow = evidence.borrow;
         const control = evidence.work.control orelse Control{};
+        // Only IfcRelConnectsPortToElement narrowed RelatedElement in IFC4.
+        const related_element = if (table.schema == .ifc2x3) table.ids.element else table.schema.entityIndex("IFCDISTRIBUTIONELEMENT");
         var owners: Owners = .empty;
         defer owners.deinit(evidence.allocator);
         for (self.roots, 0..) |root, i| {
@@ -79,12 +80,12 @@ pub const Side = struct {
                 try evidence.work.charge(1, borrow);
                 const row = borrow.rowAt(root.slot).?;
                 const port = self.endpoint(row, 4) orelse continue;
-                try self.claim(&owners, port, self.ownerSlot(row, 5));
+                try self.claim(&owners, port, self.ownerSlot(row, 5, related_element));
             } else if (table.is(root.type_id, table.ids.rel_nests)) {
                 const row = borrow.rowAt(root.slot).?;
                 const members = lazy.scan(borrow.attribute(row, 5) orelse continue) orelse continue;
                 if (members.kind != .list) continue;
-                const owner = self.ownerSlot(row, 4);
+                const owner = self.ownerSlot(row, 4, table.ids.element);
                 var it = lazy.ElementIterator.init(members.inner);
                 while (it.next()) |raw| {
                     try evidence.work.charge(1, borrow);
@@ -101,9 +102,13 @@ pub const Side = struct {
             try evidence.work.charge(1, borrow);
             const row = borrow.rowAt(self.roots[entry.key_ptr.*].slot).?;
             var joint: Joint = .{ .owners = @splat(missing), .incomplete = false };
-            for (&joint.owners, 4..) |*slot, attr| {
-                const port = self.endpoint(row, @intCast(attr)) orelse continue;
-                slot.* = owners.get(port.slot) orelse missing;
+            const relating = self.endpoint(row, 4);
+            if (relating) |port| joint.owners[0] = owners.get(port.slot) orelse missing;
+            if (self.endpoint(row, 5)) |port| {
+                // IFC4 NoSelfReference compares port instances. Two different
+                // ports on the same element still contribute both directions.
+                if (table.schema == .ifc2x3 or relating == null or relating.?.slot != port.slot)
+                    joint.owners[1] = owners.get(port.slot) orelse missing;
             }
             joint.incomplete = joint.owners[0] == missing or joint.owners[1] == missing;
             if (joint.incomplete and outcomes[entry.key_ptr.*] != .paired) {

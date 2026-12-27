@@ -979,7 +979,7 @@ fn prepare(run: *Run) !void {
             });
             const coverage = &result.coverage[@backingInt(types.Category.relationships)];
             coverage.state = .partial;
-            coverage.reason = "boundary_endpoint";
+            setCoverageReason(result, .relationships, "boundary_endpoint");
         }
         if (c.contains(.relationships) and (run.sides[0].routing.has_port_joints or run.sides[1].routing.has_port_joints)) {
             const ports = @import("port_connections.zig");
@@ -989,7 +989,7 @@ fn prepare(run: *Run) !void {
             }, run.audit_base)) {
                 const coverage = &result.coverage[@backingInt(types.Category.relationships)];
                 coverage.state = .partial;
-                coverage.reason = "port_ownership";
+                setCoverageReason(result, .relationships, "port_ownership");
             }
         }
     }

@@ -47,7 +47,9 @@ to check both views.
 For each view, the comparison looks up each `IfcPort` in two ownership
 relationships. `IfcRelNests` lists ports in `RelatedObjects` with an
 `IfcElement` as `RelatingObject`. `IfcRelConnectsPortToElement`, commonly
-used in IFC2X3, supplies `RelatingPort` and `RelatedElement`. Repeated claims
+used in IFC2X3, supplies `RelatingPort` and `RelatedElement`. Its owner can
+be any `IfcElement` in IFC2X3. IFC4 and IFC4X3 require an
+`IfcDistributionElement` for this relationship. Repeated claims
 for the same element agree. Direct nesting changes still appear on the nested
 product.
 
@@ -56,12 +58,19 @@ Reconnecting A–B to A–C changes all three owners, including A. Reversing a
 joint or changing only its `RealizingElement` leaves the two memberships
 unchanged. Two parallel joints contribute two occurrences of the neighbour.
 
-Missing, conflicting, wrongly typed or unkeyable owners make relationship
-coverage partial (`port_ownership`). Identifiable owners receive unresolved
+IFC4 and IFC4X3 require two distinct port instances. A self-reference makes
+the joint unresolved in these schemas. IFC2X3 allows the same port at both
+ends. Two different ports may belong to the same element in all three schemas.
+
+Relationship coverage becomes partial (`port_ownership`) when the schema
+disallows a self-reference or an owner is missing, conflicting, wrongly
+typed or unkeyable. Identifiable owners receive unresolved
 evidence for the affected role, including the counterpart of a matched joint.
 For unpaired joints, an uncertain connection can also qualify an apparent
 addition or removal sharing its known owner. If neither owner is known,
-coverage can be partial without an attributable product row.
+coverage can be partial without an attributable product row. When boundaries
+and port joints both have gaps, the summary keeps the first coverage reason
+and the detail rows retain evidence for both roles.
 
 The ownership index is built once per view. Pinned comparisons requesting
 relationships use the full comparison when the base or either overlay contains

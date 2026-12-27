@@ -16,6 +16,25 @@ const ports =
 ;
 const joint = "#220=IFCRELCONNECTSPORTS('0Cmp000000000000000100',#2,$,$,#200,#201,$);\n";
 
+test "compare #152: a self-connected port preserves the earlier boundary gap and both unresolved roles" {
+    const source = try ct.Fixture.source(a, .{ .extra_records = ports ++
+        \\#220=IFCRELCONNECTSPORTS('0Cmp000000000000000100',#2,$,$,#200,#200,$);
+        \\#230=IFCRELSPACEBOUNDARY('0Cmp000000000000000230',#2,$,$,#40,#120,$,.PHYSICAL.,.INTERNAL.);
+        \\
+    });
+    defer a.free(source);
+    const result = try ct.compareSources(source, source, .{ .categories = .init(.{ .relationships = true }) });
+    defer result.destroy();
+    const coverage = result.coverage[@backingInt(compare.Category.relationships)];
+    try t.expectEqual(.partial, coverage.state);
+    try t.expectEqualStrings("boundary_endpoint", coverage.reason);
+    try t.expectEqual(2, result.entries.items.len);
+    for (result.entries.items, [_][]const u8{ "PortConnections", "BoundedSpaces" }) |entry, role| {
+        try t.expectEqual(.unresolved, entry.section);
+        try t.expectEqualStrings(role, entry.role);
+    }
+}
+
 test "compare #152: regenerated and reversed joint cannot prove a loss on an unowned port" {
     const before = try ct.Fixture.source(a, .{ .extra_records = ports ++ joint });
     defer a.free(before);
