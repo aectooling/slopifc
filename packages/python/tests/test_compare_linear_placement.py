@@ -588,6 +588,34 @@ def test_nearly_parallel_parent_preserves_projected_direction(local, axis, ref, 
      "41.0000000000000000000000000041E-12", "1e-9"),
 ])
 def test_rescaled_parent_cannot_cancel_lateral_move(station, offset, x, scaled_x, limit, local, axis, ref, scaled_ref):
+    check_rescaled_parent(station, offset, x, scaled_x, limit, local, axis, ref, scaled_ref)
+
+
+@pytest.mark.parametrize(("station", "offset", "limit"), [
+    ("10.", "-1e-9", "1e-9"),
+    ("9000000.3", "1.00000001e-9", "1e-9"),
+    ("284832.65", "-0.0003", "0.0003"),
+    ("9000000.3", "0.0003000000000001", "0.0003"),
+])
+def test_rescaled_direction_ignores_decimal_padding(station, offset, limit):
+    # All spellings have 20 significant digits. Even the longest record
+    # fits the 64 KiB budget, including its sign and explicit exponent.
+    digits = "12345678901234567891"
+    value = "1.2345678901234567891"
+    for y in [
+        value.rjust(32767, "0"), value.rjust(32768, "0"),
+        "+" + value.ljust(65000, "0") + "e+0",
+        "0." + "0" * 40000 + digits + "E+40001",
+        digits + "0" * 40000 + ".E-40019",
+    ]:
+        assert Decimal(y) == Decimal(value)
+        check_rescaled_parent(station, offset, "1.0000000000000000000000000001E-12",
+                              "4.10000000000000000000000000041E-11", limit, False,
+                              y + ",3.7037036703703703673", "0.12345678901234567891,0.37037036703703703673",
+                              "5.06172834950617283531,15.18518504851851850593")
+
+
+def check_rescaled_parent(station, offset, x, scaled_x, limit, local, axis, ref, scaled_ref):
     # Both references project onto X. A small error in the parent's rotation
     # can mimic or cancel a lateral offset far down the child's directrix.
     source = extra(f"""#10=IFCDIRECTION((0.,{axis}));
@@ -612,12 +640,15 @@ def test_rescaled_parent_cannot_cancel_lateral_move(station, offset, x, scaled_x
     moved = int(abs(Decimal(offset)) > Decimal(limit))
     with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as base:
         # Retarget only the product so the automatic comparison uses the census.
-        for placement, changed in [(21, 0), (22, moved), (23, moved)]:
+        # Check the rescaled move first on both cold and warm views.
+        for placement, changed in [(23, moved), (21, 0), (22, moved)]:
             options = {} if placement == 21 or limit == "1e-9" else {"geometry_tolerance_metres": float(limit)}
             independent(source, source.replace("$,#20,$", f"$,#{placement},$"), changed=changed, **options)
             model.commit([(9, 5, Ref(placement))])
             with model.acquire_view() as edited:
                 revisions(base, edited, changed=changed, indexed=True, **options)
+                if placement == 23:
+                    revisions(base, edited, changed=changed, indexed=True, **options)
 
 
 @pytest.mark.parametrize(("residual", "changed"), [("1e-28", 0), ("1e-27", 1)])
@@ -901,9 +932,29 @@ def test_declared_precision_matches_override_at_placement_threshold(local, unit,
         check_placement_threshold(model, changed, metres, "override", geometry_tolerance_metres=metres)
 
 
+@pytest.mark.parametrize(("precision", "valid"), [
+    ("$", False), ("0x1.0p-1", False), ("0.3_0", False), ("+.3", False),
+    ("0.3", True), ("+3.E-1", True),
+])
+def test_only_step_reals_supply_declared_precision(precision, valid):
+    source = extra(f"""#30=IFCUNITASSIGNMENT((#31));
+#31=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#40=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,{precision},#5,$);
+#13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.25),$,$,$,#4);
+#14=IFCAXIS2PLACEMENTLINEAR(#13,$,$);
+#15=IFCLINEARPLACEMENT($,#14,$);""",
+                   LAMP.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,(#40),#30"))
+    # A false declaration of 0.3 or 0.5 mm would hide a real 0.25 mm move.
+    if valid:
+        check_placement_threshold(source, 0, 0.0003, "declared")
+    else:
+        check_placement_threshold(source, 1)
+
+
 @pytest.mark.parametrize(("left", "right", "expected"), [
     (("0.2", "0.09"), "0.12", 0.00009),
     (("0.2", "-1."), "0.09", 0.00009),
+    (("0.5", "0.3_0"), "0.6", 0.0005),
     (("2.", "$"), "3.", 0.001),
     (("0.", "-1."), "0.09", None),
 ])

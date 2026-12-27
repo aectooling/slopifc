@@ -3,7 +3,6 @@
 const std = @import("std");
 const vec = @import("vec.zig");
 const lazy = @import("../parser/lazy_value.zig");
-const Tokenizer = @import("../parser/step_tokenizer.zig").LazyTokenizer;
 const Decimal = @import("../parser/step_decimal.zig");
 const V3 = vec.Vec3;
 pub const Vector = [3]f128;
@@ -98,18 +97,10 @@ pub fn exactInteger(value: f64, token: []const u8) bool {
     return value == 0 or (@abs(value) < 0x1p53 and token[token.len - 1] == '.');
 }
 
-// lazy.scan parses integers strictly, but its floating-point fallback also
-// accepts Zig spellings such as 1_0. and 0x1.0p1. Require one STEP real.
-pub fn validReal(text: []const u8) bool {
-    if (text.len == 2 and std.ascii.isDigit(text[0]) and text[1] == '.') return true;
-    var tokens = Tokenizer.init(text);
-    return (tokens.next() catch return false) == .real and tokens.position() == text.len;
-}
-
 pub fn number(v: lazy.Value) ?f128 {
     return switch (v.kind) {
         .integer => @floatFromInt(v.integer),
-        .real => if (!validReal(v.text)) null else if (exactInteger(v.real, v.text)) v.real else std.fmt.parseFloat(f128, v.text) catch null,
+        .real => if (!Decimal.validReal(v.text)) null else if (exactInteger(v.real, v.text)) v.real else std.fmt.parseFloat(f128, v.text) catch null,
         else => null,
     };
 }

@@ -56,6 +56,8 @@ rotations to prevent scale drift along long chains. It also converts
 declared context precision to metres using the project's extended-precision
 SI prefix or nested conversion factors. A declared precision of 0.09 mm
 therefore gives the same tolerance as an explicit 0.00009 m override.
+Only positive, finite STEP reals can supply context precision. A malformed
+declaration is ignored when selecting the strictest valid precision.
 
 For example, a northing of 9,000,000.2 m plus a 0.1 m
 northward offset compares equal to 9,000,000.3 m. The displayed coordinates
@@ -81,7 +83,8 @@ ratios before taking the cross product can create a small rotation that
 moves a distant child. Comparison uses exact products for small integer
 ratios. Where two products can cancel, it keeps up to 64 significant
 digits per STEP component and subtracts the products before rounding
-the difference. Numeric inputs use extended precision.
+the difference. Leading and trailing zero padding does not consume this
+precision. Numeric inputs use extended precision.
 
 Near the cutoff, comparison evaluates
 `10^24 * |Axis × RefDirection|² > |Axis|² * |RefDirection|²` with integers.

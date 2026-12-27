@@ -91,7 +91,7 @@ const Ratio = struct {
 // Subtract the two products before rounding. If aligning them overflows
 // 512 bits, their magnitudes differ by more than 24 orders and the
 // ordinary binary128 subtraction has no cancellation to recover.
-pub fn crossComponent(axis: [3][]const u8, ref: [3][]const u8, j: usize, k: usize) ?f128 {
+pub fn crossComponent(axis: [3][]const u8, ref: [3][]const u8, j: usize, k: usize, binary: f128) ?f128 {
     const aj = Ratio.read(axis[j]) orelse return null;
     const ak = Ratio.read(axis[k]) orelse return null;
     const bj = Ratio.read(ref[j]) orelse return null;
@@ -101,9 +101,9 @@ pub fn crossComponent(axis: [3][]const u8, ref: [3][]const u8, j: usize, k: usiz
     const le = aj.exponent + bk.exponent;
     const re = ak.exponent + bj.exponent;
     if (le != re) {
-        const factor = std.math.powi(i512, 10, @abs(le - re)) catch return null;
+        const factor = std.math.powi(i512, 10, @abs(le - re)) catch return binary;
         const larger_exponent = if (le > re) &lhs else &rhs;
-        larger_exponent.* = std.math.mul(i512, larger_exponent.*, factor) catch return null;
+        larger_exponent.* = std.math.mul(i512, larger_exponent.*, factor) catch return binary;
     }
     if (lhs == rhs) return 0;
     const diff = std.math.sub(i512, lhs, rhs) catch return null;

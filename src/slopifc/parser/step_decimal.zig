@@ -2,12 +2,21 @@
 //! Keep coefficient * 10^exponent exact or return null. No allocation
 //! or work proportional to an input exponent.
 const std = @import("std");
+const Tokenizer = @import("step_tokenizer.zig").LazyTokenizer;
 const Decimal = @This();
 
 coefficient: i128 = 0,
 exponent: i32 = 0,
 
 pub const one: Decimal = .{ .coefficient = 1 };
+
+// lazy.scan parses integers strictly, but its floating-point fallback also
+// accepts Zig spellings such as 1_0. and 0x1.0p1. Require one STEP real.
+pub fn validReal(text: []const u8) bool {
+    if (text.len == 2 and std.ascii.isDigit(text[0]) and text[1] == '.') return true;
+    var tokens = Tokenizer.init(text);
+    return (tokens.next() catch return false) == .real and tokens.position() == text.len;
+}
 
 // Keep the significant digits as two slices around the decimal point. Even
 // coefficients too wide for arithmetic need spelling-independent evidence.
@@ -18,13 +27,14 @@ const Parts = struct {
     exponent: i32 = 0,
 };
 
-// The caller has already validated the STEP number. Limit each exponent
-// and mantissa length to i16 so eight factors and a shift fit easily in i32.
+// The caller has already validated the STEP number. Normalize before
+// bounding the exponent: a long run of zeros can cancel an explicit
+// exponent, or pad a short coefficient without changing its value.
 pub fn parts(text: []const u8) ?Parts {
     const end = std.mem.indexOfAny(u8, text, "eE") orelse text.len;
-    if (end == 0 or end > std.math.maxInt(i16)) return null;
+    if (end == 0 or end > std.math.maxInt(u32)) return null;
     const mantissa = text[0..end];
-    var exponent: i32 = if (end == text.len) 0 else std.fmt.parseInt(i16, text[end + 1 ..], 10) catch return null;
+    var exponent: i64 = if (end == text.len) 0 else std.fmt.parseInt(i32, text[end + 1 ..], 10) catch return null;
     const start: usize = @intFromBool(mantissa[0] == '-' or mantissa[0] == '+');
     const point = std.mem.indexOfScalar(u8, mantissa, '.') orelse end;
     var high = std.mem.trimStart(u8, mantissa[start..point], "0");
@@ -38,7 +48,11 @@ pub fn parts(text: []const u8) ?Parts {
         exponent += @intCast(high.len - trimmed.len);
         high = trimmed;
     }
-    return .{ .negative = mantissa[0] == '-', .high = high, .low = low, .exponent = exponent };
+    // Leave room for eight conversion factors, shifts and exponent
+    // differences in i32, including the digits dropped by a ratio.
+    const limit = std.math.maxInt(i32) / 32;
+    if (@abs(exponent) > limit or high.len + low.len > limit) return null;
+    return .{ .negative = mantissa[0] == '-', .high = high, .low = low, .exponent = @intCast(exponent) };
 }
 
 pub fn parse(text: []const u8) ?Decimal {

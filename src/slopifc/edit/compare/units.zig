@@ -132,7 +132,8 @@ pub fn resolveProject(a: std.mem.Allocator, evidence: *ev.Evidence, project: pin
             if (!table.is(row.type_id, table.ids.geometric_context) or table.is(row.type_id, table.ids.geometric_subcontext)) continue;
             const precision_raw = borrow.attribute(row, 3) orelse continue;
             const precision = lazy.scan(precision_raw) orelse continue;
-            if (precision.kind != .real or !(precision.real > 0) or !std.math.isFinite(precision.real)) continue;
+            if (precision.kind != .real or !(precision.real > 0) or !std.math.isFinite(precision.real) or
+                !Decimal.validReal(precision.text)) continue;
             // Keep the STEP decimal through conversion to metres. Rounding
             // 0.09 mm before scaling makes the declared tolerance too small.
             const wide = std.fmt.parseFloat(f128, precision.text) catch continue;
