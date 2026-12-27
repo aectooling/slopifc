@@ -34,14 +34,17 @@ fn offset(e: Entity, index: usize) ?f64 {
 pub fn pointFrame(file: *const IfcFile, expr: Entity) ?Mat4 {
     if (!expr.isType("IFCPOINTBYDISTANCEEXPRESSION")) return null;
     const curve = file.refAt(expr, 4) orelse return null;
-    var frame = curveFrame(file, curve, length(expr, 0) orelse return null) orelse return null;
+    const station = length(expr, 0) orelse return null;
     // The longitudinal offset is a translation in the evaluated tangent
     // frame, not another distance to follow around the bend.
-    const p = frame.transformPoint(.{
+    const offsets: V3 = .{
         offset(expr, 3) orelse return null,
         offset(expr, 1) orelse return null,
         offset(expr, 2) orelse return null,
-    });
+    };
+    if (curve.isType("IFCPOLYLINE")) return polylineFrame(file, curve, station, offsets);
+    var frame = curveFrame(file, curve, station) orelse return null;
+    const p = frame.transformPoint(offsets);
     for (p, 0..) |x, i| {
         if (!std.math.isFinite(x)) return null;
         frame.m[4 * i + 3] = x;
@@ -51,7 +54,7 @@ pub fn pointFrame(file: *const IfcFile, expr: Entity) ?Mat4 {
 
 pub fn curveFrame(file: *const IfcFile, curve: Entity, station: f64) ?Mat4 {
     if (!std.math.isFinite(station) or station < 0) return null;
-    if (curve.isType("IFCPOLYLINE")) return polyline(file, curve, station);
+    if (curve.isType("IFCPOLYLINE")) return polylineFrame(file, curve, station, @splat(0));
     const rolled = curve.isType("IFCSEGMENTEDREFERENCECURVE");
     const grade = if (rolled) file.refAt(curve, 2) orelse return null else curve;
     const gradient = grade.isType("IFCGRADIENTCURVE");
@@ -87,7 +90,7 @@ fn polylinePoint(file: *const IfcFile, id: u64) ?polyline_station.Point {
     return .{ .coords = .{ v[0], v[1], v[2] }, .dimension = 3 };
 }
 
-fn polyline(file: *const IfcFile, line: Entity, station: f64) ?Mat4 {
+pub fn polylineFrame(file: *const IfcFile, line: Entity, station: f64, offsets: V3) ?Mat4 {
     const refs = line.listAt(0) orelse return null;
     if (refs.len < 2 or refs.len > max_segments + 1) return null;
     var a = polylinePoint(file, refs[0].value.asRef() orelse return null) orelse return null;
@@ -96,7 +99,13 @@ fn polyline(file: *const IfcFile, line: Entity, station: f64) ?Mat4 {
         const b = polylinePoint(file, ref.value.asRef() orelse return null) orelse return null;
         lookup.advance(a, b, refs.len == 2) catch return null;
         if (lookup.frame) |f| {
-            return Mat4.fromBasis(.{ .origin = f.origin, .x = f.x, .y = f.y, .z = f.z });
+            const p = polyline_station.translate(f.origin, f.axes, .{ offsets[0], offsets[1], offsets[2] });
+            var origin: V3 = undefined;
+            for (&origin, p) |*v, value| {
+                v.* = @floatCast(value);
+                if (!std.math.isFinite(v.*)) return null;
+            }
+            return Mat4.fromBasis(.{ .origin = origin, .x = f.axes[0], .y = f.axes[1], .z = f.axes[2] });
         }
         a = b;
     }

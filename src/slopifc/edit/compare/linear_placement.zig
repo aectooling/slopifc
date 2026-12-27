@@ -32,18 +32,10 @@ fn reference(p: *Placements, row: pin.Row, index: u32) !u64 {
     return value.ref;
 }
 
-fn number(value: lazy.Value) !f64 {
-    return switch (value.kind) {
-        .real => value.real,
-        .integer => @floatFromInt(value.integer),
-        else => error.Unsupported,
-    };
-}
-
-fn offset(p: *Placements, row: pin.Row, index: u32) !f64 {
+fn offset(p: *Placements, row: pin.Row, index: u32) !f128 {
     const value = try attribute(p, row, index);
     if (value.kind == .omitted) return 0;
-    return number(value);
+    return polyline.number(value) orelse error.Unsupported;
 }
 
 fn coordinates(p: *Placements, id: u64, name: []const u8) !placement.Coordinates {
@@ -61,7 +53,7 @@ fn stationFrame(p: *Placements, expr: pin.Row) !Transform {
     if (measure.kind != .typed or
         !(std.ascii.eqlIgnoreCase(measure.payload, "IFCLENGTHMEASURE") or
             std.ascii.eqlIgnoreCase(measure.payload, "IFCNONNEGATIVELENGTHMEASURE"))) return error.Unsupported;
-    const distance = try number(lazy.scan(measure.inner) orelse return error.Unsupported);
+    const distance = polyline.number(lazy.scan(measure.inner) orelse return error.Unsupported) orelse return error.Unsupported;
     var lookup = polyline.Station.init(distance) orelse return error.Unsupported;
     const line = try resolve(p, try reference(p, expr, 4), "IFCPOLYLINE", 1);
     var refs = (try attribute(p, line, 0)).refs() catch return error.Unsupported;
@@ -79,7 +71,10 @@ fn stationFrame(p: *Placements, expr: pin.Row) !Transform {
         a = b;
     }
     const f = lookup.frame orelse return error.Unsupported;
-    return .{ .origin = f.origin, .axes = .{ f.x, f.y, f.z } };
+    // Offsets are in the station frame, before the optional axes.
+    const offsets = [3]f128{ try offset(p, expr, 3), try offset(p, expr, 1), try offset(p, expr, 2) };
+    const station: Transform = .{ .axes = f.axes };
+    return station.withOrigin(polyline.translate(f.origin, f.axes, offsets)) orelse error.Unsupported;
 }
 
 fn direction(p: *Placements, row: pin.Row, index: u32) !?placement.Coordinates {
@@ -114,10 +109,7 @@ pub fn evaluate(p: *Placements, row: pin.Row) !Transform {
         if (point.dimension != 3) return error.Unsupported;
         _ = try orientation(p, axis, false);
     }
-    var local = try orientation(p, position, true);
-    // Offsets are in the moving station frame, before the optional axes.
-    local.origin = .{ try offset(p, expr, 3), try offset(p, expr, 1), try offset(p, expr, 2) };
-    return station.checkedCompose(local) orelse error.Unsupported;
+    return station.checkedCompose(try orientation(p, position, true)) orelse error.Unsupported;
 }
 
 test "linear placement on a pin agrees with the geometry reader (#158)" {
@@ -156,9 +148,19 @@ test "linear placement on a pin agrees with the geometry reader (#158)" {
         "#41=IFCAXIS2PLACEMENTLINEAR(#40,$,$);",
         "#42=IFCLINEARPLACEMENT(#22,#41,$);",
         "#44=IFCLIGHTFIXTURE('0000000000000000000004',$,$,$,$,#42,$,$,$);",
+        // Rounding the station before adding the offset changes its northing.
+        "#50=IFCCARTESIANPOINT((500000.,9000000.2));",
+        "#51=IFCCARTESIANPOINT((500100.,9000000.2));",
+        "#52=IFCPOLYLINE((#50,#51));",
+        "#53=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),0.1,$,$,#52);",
+        "#54=IFCAXIS2PLACEMENTLINEAR(#53,$,$);",
+        "#55=IFCLINEARPLACEMENT($,#54,$);",
+        "#56=IFCLIGHTFIXTURE('0000000000000000000005',$,$,$,$,#55,$,$,$);",
     });
     var file = try parser.parseBytes(t.allocator, src, "linear.ifc");
     defer file.deinit();
+    const survey = @import("../../geom/linear_axis.zig").pointFrame(&file, file.byId(53).?).?;
+    try t.expectEqual(@as(f64, 9000000.3), survey.m[7]);
     const model = try @import("../pin_test.zig").Model.open(t.allocator, src, 1);
     defer model.deinit();
     const snapshot = try model.acquire();
@@ -170,12 +172,13 @@ test "linear placement on a pin agrees with the geometry reader (#158)" {
     var work: ev.Work = .{};
     var placements: Placements = .{ .allocator = t.allocator, .borrow = &borrow, .table = &table, .work = &work, .length_scale = 1 };
     defer placements.deinit();
-    for ([_]u64{ 14, 24, 34, 44 }) |id| {
+    for ([_]u64{ 14, 24, 34, 44, 56 }) |id| {
         var issues: @import("../../geom/diagnostics.zig").Issues = .{};
         const expected = mapping.productPlacementCached(&file, file.byId(id).?, &issues, null).?;
         try t.expect(!issues.incomplete());
         const actual = try placements.ofProduct(borrow.byId(id).?);
         try t.expectEqual(.ok, actual.status);
+        if (id == 56) try t.expectEqual(survey.m[7], actual.transform.origin[1]);
         for (0..3) |i| {
             try t.expectApproxEqAbs(expected.m[4 * i + 3], actual.transform.origin[i], 1e-12);
             for (0..3) |j| try t.expectApproxEqAbs(expected.m[4 * i + j], actual.transform.axes[j][i], 1e-12);

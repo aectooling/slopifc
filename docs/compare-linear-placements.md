@@ -21,7 +21,8 @@ share these station rules.
   `1e-11 * max(1, distance)` model units of a segment end snap to that end.
 * Apply longitudinal, lateral and vertical offsets along the tangent,
   horizontal left normal and local up direction, respectively. Longitudinal
-  offset translates along the tangent even at a bend.
+  offset translates along the tangent even at a bend. Apply these offsets
+  before rounding the station origin to double precision.
 * Apply the optional 3D Axis and RefDirection in this moving frame, then
   compose the parent placements. If present, a valid CartesianPosition is
   redundant. Comparison never substitutes it for an unknown station.
@@ -39,7 +40,12 @@ can leave the placement unchanged.
 
 The existing placement tolerance applies to the origin distance in metres
 and to the largest displacement of a one-metre basis vector. It has a
-1e-9 m floor. Incompatible length units leave placement unresolved.
+1e-9 m floor. Comparison retains the rounding remainder of each origin
+through parent composition and subtracts it along with the reported
+coordinates. For example, a northing of 9,000,000.2 m plus a 0.1 m
+northward offset compares equal to 9,000,000.3 m. The displayed coordinates
+remain double precision, so a very small movement can have identical
+printed origins. Incompatible length units leave placement unresolved.
 
 ## Coverage and limits
 

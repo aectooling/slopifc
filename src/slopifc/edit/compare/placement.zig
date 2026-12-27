@@ -9,6 +9,7 @@ const std = @import("std");
 const pin = @import("../pin.zig");
 const lazy = @import("../../parser/lazy_value.zig");
 const vec = @import("../../geom/vec.zig");
+const polyline = @import("../../geom/polyline_station.zig");
 const ev = @import("evidence.zig");
 const linear = @import("linear_placement.zig");
 const cutoff = @import("direction_cutoff.zig");
@@ -19,6 +20,27 @@ pub const Status = enum(u8) { ok, absent, unsupported, cycle, dangling };
 pub const Transform = struct {
     axes: [3][3]f64 = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
     origin: [3]f64 = .{ 0, 0, 0 },
+    // Retain the rounding error across memo hits and parent composition.
+    // Reports and numeric callers continue to use the f64 origin.
+    origin_low: [3]f64 = @splat(0),
+
+    pub fn withOrigin(self: Transform, p: [3]f128) ?Transform {
+        var out = self;
+        for (p, 0..) |v, i| {
+            out.origin[i] = @floatCast(v);
+            if (!std.math.isFinite(out.origin[i])) return null;
+            out.origin_low[i] = @floatCast(v - out.origin[i]);
+        }
+        return out;
+    }
+
+    fn coordinate(self: Transform, i: usize) f128 {
+        return @as(f128, self.origin[i]) + self.origin_low[i];
+    }
+
+    fn preciseOrigin(self: Transform) [3]f128 {
+        return .{ self.coordinate(0), self.coordinate(1), self.coordinate(2) };
+    }
 
     pub fn compose(parent: Transform, local: Transform) Transform {
         var out: Transform = .{};
@@ -29,8 +51,14 @@ pub const Transform = struct {
     }
 
     pub fn checkedCompose(parent: Transform, local: Transform) ?Transform {
-        const out = parent.compose(local);
-        return if (out.rigidBasis()) out else null;
+        // A shared identity parent is common for storeys with many products.
+        if (std.meta.eql(parent.origin, (Transform{}).origin) and std.meta.eql(parent.axes, (Transform{}).axes))
+            return if (local.rigidBasis()) local else null;
+        var out = parent;
+        for (0..3) |c| out.axes[c] = parent.apply(local.axes[c]);
+        if (!out.rigidBasis()) return null;
+        if (std.meta.eql(local.origin, (Transform{}).origin)) return out;
+        return out.withOrigin(polyline.translate(parent.preciseOrigin(), parent.axes, local.preciseOrigin()));
     }
 
     // Match geometry's rigidity tolerance, including after parent composition.
@@ -159,14 +187,22 @@ pub const Placements = struct {
         const dim: usize = if (three) 3 else 2;
         var attrs = self.borrow.attributes(row);
         const point = lazy.scan(attrs.next() orelse return null) orelse return null;
-        const origin = (self.localVector(point, self.table.ids.cartesian_point, dim) orelse return null).values;
+        const origin = self.localVector(point, self.table.ids.cartesian_point, dim) orelse return null;
         const first = lazy.scan(attrs.next() orelse return null) orelse return null;
         const ref = if (three) lazy.scan(attrs.next() orelse return null) orelse return null else first;
         if (attrs.next() != null or (first.kind == .omitted) != (ref.kind == .omitted)) return null;
-        if (ref.kind == .omitted) return .{ .origin = origin };
-        const x = self.localVector(ref, self.table.ids.direction, dim) orelse return null;
-        const z = if (three) self.localVector(first, self.table.ids.direction, dim) orelse return null else null;
-        return placementFrame(origin, z, x);
+        var result: Transform = .{ .origin = origin.values };
+        if (ref.kind != .omitted) {
+            const x = self.localVector(ref, self.table.ids.direction, dim) orelse return null;
+            const z = if (three) self.localVector(first, self.table.ids.direction, dim) orelse return null else null;
+            result = placementFrame(origin.values, z, x) orelse return null;
+        }
+        for (origin.values, origin.text.?, 0..) |v, token, i| {
+            if (polyline.exactInteger(v, token)) continue;
+            const precise = std.fmt.parseFloat(f128, token) catch return null;
+            result.origin_low[i] = @floatCast(precise - v);
+        }
+        return result;
     }
 
     fn localVector(self: *Placements, value: lazy.Value, expected: ?u16, dim: usize) ?Coordinates {
@@ -310,7 +346,12 @@ pub const Delta = struct {
 pub fn delta(left: Transform, left_scale: f64, right: Transform, right_scale: f64) Delta {
     var t: f64 = 0;
     for (0..3) |i| {
-        const d = left.origin[i] * left_scale - right.origin[i] * right_scale;
+        // Subtract like units before scaling. Nearby high parts subtract
+        // exactly, but the low parts can decide a nanometre or 1 mm test.
+        const d: f64 = if (left_scale == right_scale)
+            ((left.origin[i] - right.origin[i]) + (left.origin_low[i] - right.origin_low[i])) * left_scale
+        else
+            @floatCast(left.coordinate(i) * left_scale - right.coordinate(i) * right_scale);
         t += d * d;
     }
     var basis: f64 = 0;

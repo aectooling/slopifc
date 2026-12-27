@@ -12,7 +12,33 @@ pub fn endSlack(station: f64) f64 {
     return 1e-11 * @max(1, station);
 }
 
-pub const Frame = struct { origin: V3, x: V3, y: V3, z: V3 };
+pub const Frame = struct { origin: [3]f128, axes: [3]V3 };
+
+/// Apply a translation in the moving frame before rounding the origin.
+/// The spacing between f64 northings can exceed the comparison tolerance.
+pub fn translate(origin: [3]f128, axes: [3]V3, offset: [3]f128) [3]f128 {
+    var p = origin;
+    for (axes, offset) |axis, distance| {
+        if (distance == 0) continue;
+        for (&p, axis) |*v, component| {
+            if (component != 0) v.* += distance * component;
+        }
+    }
+    return p;
+}
+
+// Compact integer spellings such as "100." are already exact in f64.
+pub fn exactInteger(value: f64, token: []const u8) bool {
+    return value == 0 or (@abs(value) < 0x1p53 and token[token.len - 1] == '.');
+}
+
+pub fn number(v: lazy.Value) ?f128 {
+    return switch (v.kind) {
+        .integer => @floatFromInt(v.integer),
+        .real => if (exactInteger(v.real, v.text)) v.real else std.fmt.parseFloat(f128, v.text) catch null,
+        else => null,
+    };
+}
 
 /// Preserve the STEP decimals until after subtraction. At a survey
 /// northing of 6,000,000 m, rounding the endpoints to f64 first can
@@ -28,15 +54,7 @@ pub const Point = struct {
         while (it.nextChecked() catch return null) |raw| {
             if (result.dimension == 3) return null;
             const v = lazy.scan(raw) orelse return null;
-            result.coords[result.dimension] = switch (v.kind) {
-                .integer => @floatFromInt(v.integer),
-                // Compact integer spellings such as "100." are already exact.
-                .real => if (v.real == 0 or (@abs(v.real) < 0x1p53 and v.text[v.text.len - 1] == '.'))
-                    v.real
-                else
-                    std.fmt.parseFloat(f128, v.text) catch return null,
-                else => return null,
-            };
+            result.coords[result.dimension] = number(v) orelse return null;
             result.dimension += 1;
         }
         return if (result.dimension >= 2) result else null;
@@ -48,9 +66,9 @@ pub const Station = struct {
     slack: f64,
     frame: ?Frame = null,
 
-    pub fn init(distance: f64) ?Station {
-        if (!std.math.isFinite(distance) or distance < 0) return null;
-        return .{ .remaining = distance, .slack = endSlack(distance) };
+    pub fn init(distance: f128) ?Station {
+        if (!std.math.isFinite(@as(f64, @floatCast(distance))) or distance < 0) return null;
+        return .{ .remaining = distance, .slack = endSlack(@floatCast(distance)) };
     }
 
     /// Keep the incoming tangent at a bend. A two-point directrix defines
@@ -84,14 +102,14 @@ pub const Station = struct {
         if (!(span > vec.normalization_tolerance)) return error.Unsupported;
         const snap = @abs(d - span) <= self.slack;
         var x: V3 = undefined;
-        var p: V3 = undefined;
+        var p: [3]f128 = undefined;
         for (0..3) |i| {
             const tangent = if (components == 1) std.math.sign(delta[i]) else delta[i] / span;
             x[i] = @floatCast(tangent);
-            p[i] = @floatCast(if (snap) b.coords[i] else a.coords[i] + tangent * d);
-            if (!std.math.isFinite(p[i])) return error.Unsupported;
+            p[i] = if (snap) b.coords[i] else a.coords[i] + tangent * d;
+            if (!std.math.isFinite(@as(f64, @floatCast(p[i])))) return error.Unsupported;
         }
         const y = vec.normalize(.{ -x[1], x[0], 0 }) orelse return error.Unsupported;
-        self.frame = .{ .origin = p, .x = x, .y = y, .z = vec.cross(x, y) };
+        self.frame = .{ .origin = p, .axes = .{ x, y, vec.cross(x, y) } };
     }
 };

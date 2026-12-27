@@ -106,6 +106,59 @@ def test_offsets_axes_and_mixed_parents():
     independent(source, source.replace("(#6,$,$)", "(#6,#13,$)"), changed=1)
 
 
+@pytest.mark.parametrize(("dimension", "rotated"), [(2, False), (3, False), (3, True)])
+def test_survey_offsets_preserve_position_and_tolerance(dimension, rotated):
+    # At this northing adjacent f64 values are about 1.86 nm apart. The
+    # same world position can round differently before and after an offset.
+    z = ",0." if dimension == 3 else ""
+    base = (LAMP.replace("((0.,0.,0.))", f"((500000.,9000000.2{z}))")
+            .replace("(100.,0.,0.)", f"(500100.,9000000.2{z})")
+            .replace("(10.),$,$,$", "(10.),0.1,$,$"))
+    if rotated:
+        base = extra("""#16=IFCCARTESIANPOINT((100000.,200000.,0.));
+#17=IFCDIRECTION((0.,0.,1.));
+#18=IFCDIRECTION((3.,4.,0.));
+#19=IFCAXIS2PLACEMENT3D(#16,#17,#18);
+#20=IFCLOCALPLACEMENT($,#19);""", base)
+    for lateral, tolerance, changed in [
+        ("0.", None, 0), ("0.0000000011", None, 1),
+        ("-0.000999999", 0.001, 0), ("-0.001", 0.001, 0), ("-0.001000001", 0.001, 1),
+    ]:
+        source = extra(f"""#10=IFCCARTESIANPOINT((500000.,9000000.3{z}));
+#11=IFCCARTESIANPOINT((500100.,9000000.3{z}));
+#12=IFCPOLYLINE((#10,#11));
+#13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),{lateral},$,$,#12);
+#14=IFCAXIS2PLACEMENTLINEAR(#13,$,$);
+#15=IFCLINEARPLACEMENT($,#14,$);""", base)
+        if rotated:
+            source = source.replace("IFCLINEARPLACEMENT($,", "IFCLINEARPLACEMENT(#20,")
+        options = {} if tolerance is None else {"geometry_tolerance_metres": tolerance}
+        independent(source, source.replace("$,#8,$", "$,#15,$"), changed=changed, **options)
+        with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as before:
+            model.commit([(9, 5, Ref(15))])
+            with model.acquire_view() as after:
+                revisions(before, after, changed=changed, indexed=True, **options)
+
+
+def test_survey_offsets_through_local_children():
+    source = extra("""#10=IFCCARTESIANPOINT((0.,0.1,0.));
+#11=IFCAXIS2PLACEMENT3D(#10,$,$);
+#12=IFCLOCALPLACEMENT(#8,#11);
+#13=IFCLOCALPLACEMENT(#12,#11);
+#14=IFCLOCALPLACEMENT(#13,#11);
+#15=IFCCARTESIANPOINT((500010.2,9000000.6,0.));
+#16=IFCAXIS2PLACEMENT3D(#15,$,$);
+#17=IFCLOCALPLACEMENT($,#16);""",
+                   LAMP.replace("((0.,0.,0.))", "((500000.,9000000.2,0.))")
+                   .replace("(100.,0.,0.)", "(500100.,9000000.2,0.)")
+                   .replace("(10.),$,$,$", "(10.1),0.1,$,0.1").replace("$,#8,$", "$,#14,$"))
+    independent(source, source.replace("$,#14,$", "$,#17,$"))
+    with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as before:
+        model.commit([(9, 5, Ref(17))])
+        with model.acquire_view() as after:
+            revisions(before, after, indexed=True)
+
+
 @pytest.mark.parametrize(("options", "approach_changed"), [
     ({}, 1), ({"geometry_tolerance_metres": 0.001}, 0),
 ])
