@@ -25,11 +25,39 @@ public sealed partial class IfcRayIndex
         public Vec Abs => new(Math.Abs(X), Math.Abs(Y), Math.Abs(Z));
         public double Magnitude => Math.Max(Math.Abs(X), Math.Max(Math.Abs(Y), Math.Abs(Z)));
         public int Largest => X > Y ? (X > Z ? 0 : 2) : (Y > Z ? 1 : 2);
-        // Power-of-two scaling preserves direction ratios, including exact parallelism.
-        public Vec Rescale()
+    }
+
+    private readonly struct RayDirection
+    {
+        public readonly Vec Scaled, Original, Uncertainty;
+        public readonly double Length;
+        public readonly int Downshift;
+
+        public RayDirection(Vec direction)
         {
-            int shift = -Math.ILogB(Magnitude);
-            return new(Math.ScaleB(X, shift), Math.ScaleB(Y, shift), Math.ScaleB(Z, shift));
+            Original = direction;
+            int shift = -Math.ILogB(direction.Magnitude);
+            Scaled = new(Math.ScaleB(direction.X, shift), Math.ScaleB(direction.Y, shift), Math.ScaleB(direction.Z, shift));
+            Length = Math.Sqrt(Scaled.Dot(Scaled));
+
+            // Power-of-two scaling is exact except when a component underflows.
+            // In that case use the original direction for every triangle predicate.
+            static bool Tiny(double x, double scaled) => x != 0 && !double.IsNormal(scaled);
+            if (shift < 0 && (Tiny(direction.X, Scaled.X) || Tiny(direction.Y, Scaled.Y) || Tiny(direction.Z, Scaled.Z)))
+            {
+                Downshift = -shift;
+                // Half a subnormal step times any finite ray parameter is below 2^-51.
+                const double bound = 2 * Roundoff;
+                Uncertainty = new(bound, bound, bound);
+            }
+        }
+
+        public Vec Displacement(double t)
+        {
+            if (Downshift == 0) return Scaled * t;
+            var originalT = Math.ScaleB(t, -Downshift);
+            double Delta(double scaled, double raw) => double.IsNormal(scaled) ? scaled * t : raw * originalT;
+            return new(Delta(Scaled.X, Original.X), Delta(Scaled.Y, Original.Y), Delta(Scaled.Z, Original.Z));
         }
     }
 
@@ -173,21 +201,22 @@ public sealed partial class IfcRayIndex
         }
     }
 
-    private ulong Nearest(Vec origin, Vec direction, HashSet<ulong>? products, out double distance)
+    private ulong Nearest(Vec origin, in RayDirection ray, HashSet<ulong>? products, out double distance)
     {
+        var direction = ray.Scaled;
         var best = new Hit(0, double.PositiveInfinity, double.PositiveInfinity, double.PositiveInfinity, default);
         // A 2/3 split reaches a leaf in fewer than 64 steps even for int.MaxValue items.
         Span<int> meshStack = stackalloc int[64];
-        var outer = new Traversal(scene, origin, direction, stackalloc int[64], best.Upper);
+        var outer = new Traversal(scene, origin, direction, stackalloc int[64], best.Upper, ray.Uncertainty);
         while (outer.Next(best.Upper, out int i))
         {
             ref readonly var instance = ref instances[i];
             if (products != null && !products.Contains(instance.Product)) continue;
-            if (instance.Bounds.Entry(origin, direction, best.Upper) == double.PositiveInfinity) continue;
+            if (instance.Bounds.Entry(origin, direction, best.Upper, ray.Uncertainty) == double.PositiveInfinity) continue;
             var mesh = instance.Mesh;
             var placement = instance.Placement;
             var inner = new Traversal(mesh.Tree, instance.ToLocal(origin - placement.Origin),
-                instance.ToLocal(direction), meshStack, best.Upper, instance.Padding(origin));
+                instance.ToLocal(direction), meshStack, best.Upper, instance.Padding(origin, ray.Uncertainty));
             var vertices = mesh.Vertices.Span;
             var indices = mesh.Indices.Span;
             while (inner.Next(best.Upper, out int triangle))
@@ -196,10 +225,21 @@ public sealed partial class IfcRayIndex
                 var a = placement.Point(Vec.Vertex(vertices, (int)indices[k] * mesh.Stride));
                 var b = placement.Point(Vec.Vertex(vertices, (int)indices[k + 1] * mesh.Stride));
                 var c = placement.Point(Vec.Vertex(vertices, (int)indices[k + 2] * mesh.Stride));
-                Consider(origin, direction, new(a, b, c), instance.Product, ref best);
+                if (ray.Downshift == 0)
+                    Consider(origin, direction, new(a, b, c), instance.Product, ref best);
+                else
+                    ResolveExact(origin, ray.Original, new(a, b, c), instance.Product, ref best, ray.Downshift);
             }
         }
         distance = best.T;
+        // A grazing crossing can have certain signs and order but a poorly conditioned
+        // quotient. Refine only the final parameter if its interval spans over 2^-36
+        // of the estimate. This output precision check never decides a hit or a tie.
+        if (best.Product != 0 && best.Upper - best.Lower > best.T * (1.0 / (1L << 36)))
+        {
+            var (n, d) = ExactIntersection(origin, direction, best.Face);
+            distance = Quotient(n, d);
+        }
         return best.Product;
     }
 
@@ -251,7 +291,8 @@ public sealed partial class IfcRayIndex
 
     // Ambiguous signs and overlapping distance intervals require the original binary
     // inputs. Compare rational ray parameters before rounding either one to double.
-    private static void ResolveExact(in Vec origin, in Vec direction, in Triangle face, ulong product, ref Hit best)
+    private static void ResolveExact(in Vec origin, in Vec direction, in Triangle face, ulong product, ref Hit best,
+        int downshift = 0)
     {
         var (n, d) = ExactIntersection(origin, direction, face);
         if (d.IsZero) return;
@@ -262,12 +303,12 @@ public sealed partial class IfcRayIndex
             if (order > 0 || (order == 0 && product >= best.Product))
             {
                 // Round the winner the same way regardless of traversal order.
-                var previous = Quotient(oldN, oldD);
+                var previous = Quotient(oldN << downshift, oldD);
                 best = new(best.Product, previous, previous, previous, best.Face);
                 return;
             }
         }
-        var t = Quotient(n, d);
+        var t = Quotient(n << downshift, d);
         if (double.IsFinite(t)) best = new(product, t, t, t, face);
     }
 

@@ -102,6 +102,35 @@ internal static class RayChecks
             "exact surface starts on both sides and coplanar ray with fractional inputs");
 
         var high = Triangle(42, [0, 0, 0, 4, 0, 0, 0, 4, 0]);
+        var extreme = high.CreateRayIndex().FirstHits(
+            [1, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1],
+            [4, 0, double.Epsilon, 1e100, 0, 1e-300, -1e-300, 0, -1e100, 1e-300, 0, -1e100]);
+        check(extreme.Products.SequenceEqual([42ul, 42ul, 0ul, 42ul]) && extreme.Distances[0] == 0 &&
+            extreme.Distances[1] == 0 && extreme.Distances[3] == 1,
+            "underflow during ray scaling preserves crossings and the side of an edge");
+
+        // The local triangle has Z = 0, so changing the third column cannot move it.
+        foreach (double z in new[] { 1.3, .3001 })
+        {
+            var skew = Triangle(7, [0, 0, 0, 1, 0, 0, 0, 1, 0]) with
+            {
+                WorldFromModel = [1, 0, 0, 0, .2, 1, .3, 0, .2, 1, z, 0, 0, 0, 0, 1],
+            };
+            var edge = skew.CreateRayIndex().FirstHits(
+                [.1, .5, .15, .2, 1, 1, Math.BitIncrement(.1), .5, 1, Math.BitDecrement(.1), .5, 1], [0, 0, -1]);
+            check(edge.Products.SequenceEqual([7ul, 7ul, 7ul, 0ul]) && edge.Distances[0] == 0,
+                "inverse roundoff cannot cull the surface, vertex or just-inside hit");
+        }
+
+        // Aim through the interior of z = x + y at parameter 8. Both determinants
+        // have certain signs, but their floating-point quotient loses precision.
+        var dzGrazing = Math.ScaleB(1d, -41);
+        double[] grazingDirection = [1.1, 1, 2.1 + dzGrazing];
+        var grazing = Triangle(7, [0, 0, 0, 48, 0, 48, 0, 48, 48]).CreateRayIndex()
+            .FirstHits([8.8, 8, 16.8 - 8 * dzGrazing], grazingDirection);
+        check(grazing.Products[0] == 7 && grazing.Distances[0] == 8 * Math.Sqrt(grazingDirection.Sum(x => x * x)) &&
+            grazing.Points.SequenceEqual([17.6, 16, 33.6]), "refine grazing distance and world point");
+
         var low = high with { EntityExpressIds = [7] };
         var dz = Math.ScaleB(1d, -49);
         var translated = (double[])high.WorldFromModel.Clone();

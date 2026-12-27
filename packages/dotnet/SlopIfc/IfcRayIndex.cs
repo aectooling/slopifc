@@ -113,16 +113,14 @@ public sealed partial class IfcRayIndex
     }
 
     private readonly record struct Instance(ulong Product, Mesh Mesh, Placement Placement, Box Bounds,
-        Vec RowX, Vec RowY, Vec RowZ)
+        Vec RowX, Vec RowY, Vec RowZ, Vec BasePadding)
     {
         public Vec ToLocal(Vec v) => new(RowX.Dot(v), RowY.Dot(v), RowZ.Dot(v));
 
-        // Bound the scale of the world-to-local dot products along the ray up to the
-        // instance bounds, including cancellation at rotated or translated vertices.
-        public Vec Padding(Vec origin)
+        public Vec Padding(Vec origin, Vec uncertainty)
         {
-            var scale = origin.Abs + Placement.Origin.Abs + Bounds.Min.Abs.Max(Bounds.Max.Abs);
-            return new Vec(RowX.Abs.Dot(scale), RowY.Abs.Dot(scale), RowZ.Abs.Dot(scale)) * (16 * Roundoff);
+            var scale = origin.Abs * (16 * Roundoff) + uncertainty;
+            return BasePadding + new Vec(RowX.Abs.Dot(scale), RowY.Abs.Dot(scale), RowZ.Abs.Dot(scale));
         }
     }
 
@@ -185,7 +183,20 @@ public sealed partial class IfcRayIndex
             var bounds = mesh.Tree.Root.Transform(placement);
             if (!bounds.Min.Finite || !bounds.Max.Finite)
                 throw new ArgumentException("Placement overflows world coordinates.");
-            items.Add(new(product, mesh, placement, bounds, y.Cross(z) / det, z.Cross(x) / det, x.Cross(y) / det));
+            Vec rx = y.Cross(z) / det, ry = z.Cross(x) / det, rz = x.Cross(y) / det;
+            var extent = mesh.Tree.Root.Min.Abs.Max(mesh.Tree.Root.Max.Abs);
+            var scale = origin.Abs + bounds.Min.Abs.Max(bounds.Max.Abs) +
+                x.Abs * extent.X + y.Abs * extent.Y + z.Abs * extent.Z;
+
+            // Bound (inverse * forward - I) over the whole mesh. Cancellation when
+            // computing the inverse can move a ray outside even a zero-width leaf.
+            double Padding(Vec row, Vec axis)
+            {
+                var residual = new Vec(row.Dot(x), row.Dot(y), row.Dot(z)) - axis;
+                return residual.Abs.Dot(extent) + 16 * Roundoff * row.Abs.Dot(scale);
+            }
+            var padding = new Vec(Padding(rx, new(1, 0, 0)), Padding(ry, new(0, 1, 0)), Padding(rz, new(0, 0, 1)));
+            items.Add(new(product, mesh, placement, bounds, rx, ry, rz, padding));
         }
     }
 }

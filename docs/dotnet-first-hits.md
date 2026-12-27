@@ -98,14 +98,19 @@ chunks from all batches outside the iterator's native memory budget.
 
 A bounding volume hierarchy covers instances in world space. Each referenced
 mesh has one local triangle hierarchy. Inverse placements transform rays
-for traversal. Only bounding boxes receive a roundoff allowance. The index
+for traversal. The index stores three padding values per instance to
+account for inverse roundoff when testing mesh bounds. The index
 keeps the forward transform too (nine extra doubles per instance) to test
 candidate triangles directly in world space. Directions are scaled by a
 power of two and the winning ray parameter is converted to metres.
+If scaling underflows a component, triangle tests use the original direction.
 When floating-point error bounds leave a crossing or its order uncertain,
 the query uses integer determinants of the binary coordinates and compares
 the ray parameters before rounding. Even two distances that round to the
-same double can have a definite order. This protects the triangle tests
+same double can have a definite order. A grazing ray can have a clear
+winner but a poorly determined distance. The query refines that final
+distance from the integer determinants if the error interval spans more
+than 2⁻³⁶ of the estimate. This protects the triangle tests
 on the transformed vertices. It cannot restore features already lost to
 mesh or world-coordinate precision.
 
@@ -117,7 +122,7 @@ and tree buffers. Managed allocations are outside `GetMemoryStats()`.
 Each query allocates 40 bytes per ray for output payload (one `ulong`, four
 `double` values), plus array headers, the result object and an optional
 product set. Ambiguous intersections can allocate temporary `BigInteger`
-storage, especially on shared edges and coincident surfaces.
+storage, especially on shared edges, grazing rays and coincident surfaces.
 For large inputs, send smaller batches to the same preparation
 or index.
 
