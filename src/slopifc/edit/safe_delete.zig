@@ -1618,6 +1618,17 @@ const Work = struct {
             if (batch_dependents.items.len != 0)
                 try self.removeDependentBatch(batch_dependents.items, options, owned, &holders);
         }
+        // A later filling can own a part that lost its required inverse in
+        // an earlier batch. Keep only live dependents, in discovery order.
+        if (options.cascade_parts and options.cascade_fillings) {
+            var live: usize = 0;
+            for (missing.items) |item| {
+                if (try checks.rowForId(self.o, self.base, item.entity) == null) continue;
+                missing.items[live] = item;
+                live += 1;
+            }
+            missing.items.len = live;
+        }
         try self.checkMissingInverses(missing.items);
     }
 

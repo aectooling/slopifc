@@ -289,6 +289,54 @@ test "cascade parts bounds cycles and refuses ambiguous ownership before publica
     }
 }
 
+test "later filling parts clear only their own missing inverses and preserve refusal order" {
+    const doc = fixture.document("IFC4", &.{
+        "#1=IFCWALL('0000000000000000000001',$,'Host',$,$,$,$,$,$);",
+        "#2=IFCOPENINGELEMENT('0000000000000000000002',$,$,$,$,$,$,$,.OPENING.);",
+        "#3=IFCWALL('0000000000000000000003',$,'First filling',$,$,$,$,$,$);",
+        "#4=IFCOPENINGELEMENT('0000000000000000000004',$,$,$,$,$,$,$,.OPENING.);",
+        "#5=IFCWALL('0000000000000000000005',$,'Second filling',$,$,$,$,$,$);",
+        "#6=IFCOPENINGELEMENT('0000000000000000000006',$,$,$,$,$,$,$,.OPENING.);",
+        "#7=IFCRELVOIDSELEMENT('0000000000000000000007',$,$,$,#1,#2);",
+        "#8=IFCRELVOIDSELEMENT('0000000000000000000008',$,$,$,#1,#4);",
+        "#9=IFCRELVOIDSELEMENT('0000000000000000000009',$,$,$,#1,#6);",
+        "#10=IFCRELFILLSELEMENT('0000000000000000000010',$,$,$,#2,#3);",
+        "#11=IFCRELFILLSELEMENT('0000000000000000000011',$,$,$,#4,#5);",
+        "#12=IFCRELNESTS('0000000000000000000012',$,$,$,#1,(#2));",
+        "#13=IFCRELNESTS('0000000000000000000013',$,$,$,#3,(#4));",
+        "#14=IFCRELNESTS('0000000000000000000014',$,$,$,#5,(#6));",
+        // Unlike #6, these openings survive both filling batches.
+        "#15=IFCOPENINGELEMENT('0000000000000000000015',$,$,$,$,$,$,$,.OPENING.);",
+        "#16=IFCOPENINGELEMENT('0000000000000000000016',$,$,$,$,$,$,$,.OPENING.);",
+        "#17=IFCRELVOIDSELEMENT('0000000000000000000017',$,$,$,#1,#16);",
+        "#18=IFCRELVOIDSELEMENT('0000000000000000000018',$,$,$,#1,#15);",
+    });
+    var store = try fixtureStore(doc);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = schema };
+    var o = edit.EditOverlay.init(a, @intCast(store.count()));
+    defer o.deinit();
+    const options: safe.ProductOptions = .{ .cascade_parts = true, .cascade_fillings = true, .cascade_dependents = false };
+    for ([_]bool{ true, false }) |dry| {
+        var attempt = options;
+        attempt.dry_run = dry;
+        try t.expectError(error.RequiredInverse, safe.removeProduct(&o, base, 1, attempt, a));
+        try t.expectEqual(2, o.last_required_inverses.len);
+        try t.expectEqual(16, o.last_required_inverses[0].entity);
+        try t.expectEqual(15, o.last_required_inverses[1].entity);
+        try t.expectEqual(16, o.last_write_failure.?.entity);
+        try t.expectEqual(@as(?u64, 17), o.last_write_failure.?.referenced_id);
+        try t.expect(o.pending == null and o.revision == 0 and !o.dirty());
+        const saved = (try writer.buffered(a, base, &o)).bytes;
+        defer a.free(saved);
+        try t.expectEqualStrings(doc, saved);
+    }
+    const result = try safe.removeProducts(&o, base, &.{ 1, 15, 16 }, options, a);
+    defer result.deinit(a);
+    try t.expectEqual(18, result.removed_ids.len);
+    try validateSave(base, &o, doc);
+}
+
 test "IFC2X3 required port inverse still cascades or refuses before reporting survivors" {
     const doc = fixture.document("IFC2X3", &.{
         "#1=IFCFLOWTERMINAL('0000000000000000000001',$,'Unit',$,$,$,$,$);",

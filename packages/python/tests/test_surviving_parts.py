@@ -196,3 +196,36 @@ ENDSEC;END-ISO-10303-21;"""
             with pytest.raises(edit.ReferencedEntityError):
                 model.remove_products([1], cascade_parts=True, dry_run=dry)
             assert model.get_state().undo_count == 0 and model.save_buffered().bytes == blocked
+
+
+def test_later_filling_batch_removes_an_opening_that_lost_its_host():
+    with slopifc.create("IFC4") as model:
+        guid = slopifc.generate_global_id
+        with model.transaction() as tx:
+            walls, openings, links = [], [], []
+            for _ in range(3):
+                walls.append(tx.create_typed("IfcWall", [guid(), None, None, None, None, None, None, None, None]))
+                openings.append(tx.create_typed("IfcOpeningElement", [
+                    guid(), None, None, None, None, None, None, None, E("OPENING")]))
+            for opening in openings:
+                links.append(tx.create_typed("IfcRelVoidsElement", [
+                    guid(), None, None, None, Ref(walls[0]), Ref(opening)]))
+            for opening, filling in zip(openings, walls[1:]):
+                links.append(tx.create_typed("IfcRelFillsElement", [
+                    guid(), None, None, None, Ref(opening), Ref(filling)]))
+            for wall, opening in zip(walls, openings):
+                links.append(tx.create_typed("IfcRelNests", [
+                    guid(), None, None, None, Ref(wall), [Ref(opening)]]))
+
+        before = model.save_buffered().bytes
+        history = model.get_state().undo_count
+        flags = dict(cascade_parts=True, cascade_fillings=True, cascade_dependents=False)
+        explicit = model.remove_products([walls[0], openings[-1]], dry_run=True, **flags)
+        preview = model.remove_product(walls[0], dry_run=True, **flags)
+        assert preview.removed_ids == explicit.removed_ids == tuple(sorted(walls + openings + links))
+        assert model.save_buffered().bytes == before and model.get_state().undo_count == history
+        result = model.remove_product(walls[0], expected_revision=preview.revision, **flags)
+        assert result.removed_ids == preview.removed_ids and result.surviving_part_ids == ()
+        assert model.get_state().undo_count == history + 1
+        model.undo()
+        assert model.save_buffered().bytes == before and model.get_state().undo_count == history
