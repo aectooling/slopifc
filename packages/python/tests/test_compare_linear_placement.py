@@ -996,6 +996,38 @@ def test_metre_and_thousand_millimetres_at_survey_origin(precision):
             independent(target, source, changed=changed, categories=["placement"], **options)
 
 
+@pytest.mark.parametrize("precision", ["0.000000001497", "0.00000007767"])
+def test_cancelled_unit_offsets_preserve_millimetres_at_survey_origin(precision):
+    # The two offsets cancel exactly, so only the lamp's lateral move counts.
+    base = (LAMP.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,(#40),#30")
+            .replace("((0.,0.,0.))", "((0.,9000000000.,0.))")
+            .replace("((100.,0.,0.))", "((100000.,9000000000.,0.))")
+            .replace("(10.)", "(10000.)"))
+    for move, changed in adjacent_moves(precision):
+        source = extra(f"""#30=IFCUNITASSIGNMENT((#39));
+#31=IFCCONVERSIONBASEDUNITWITHOFFSET(#32,.LENGTHUNIT.,'recentered',#33,1.);
+#32=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);
+#33=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(1.),#34);
+#34=IFCCONVERSIONBASEDUNITWITHOFFSET(#32,.LENGTHUNIT.,'shifted',#35,-1.);
+#35=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(1.),#39);
+#39=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#40=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,{1000 * Decimal(precision):f},#5,$);
+#13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10000.),{-1000 * move:f},$,$,#4);
+#14=IFCAXIS2PLACEMENTLINEAR(#13,$,$);
+#15=IFCLINEARPLACEMENT($,#14,$);""", base)
+        target = source.replace("ASSIGNMENT((#39))", "ASSIGNMENT((#31))").replace("$,#8,$", "$,#15,$")
+        with (
+            slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as before,
+            slopifc.open_for_edit_bytes(target.encode()) as other, other.acquire_view() as independent_view,
+        ):
+            model.commit([(30, 0, [Ref(31)]), (9, 5, Ref(15))])
+            with model.acquire_view() as after:
+                for options in [{}, {"geometry_tolerance_metres": float(precision)}]:
+                    for view in (after, independent_view):
+                        revisions(before, view, changed=changed, categories=["placement"], **options)
+                        revisions(view, before, changed=changed, categories=["placement"], **options)
+
+
 @pytest.mark.parametrize(("child_axis", "child_ref", "flat_origin", "flat_ref"), [
     (10, 11, "7.8,14.6", "0.28,0.96"),  # Same directions, different origins.
     (10, 12, "15.,5.", "1.,0."),  # Inverse rotation.

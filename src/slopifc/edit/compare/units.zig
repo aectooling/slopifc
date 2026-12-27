@@ -222,7 +222,7 @@ fn rankineMultiple(factor: Decimal) ?Decimal {
     return if (std.math.isPowerOfTwo(@as(u128, @intCast(c)))) multiple else null;
 }
 
-fn convert(unit: *Unit, scale: *Scale, value: []const u8, temperature: bool, local: Decimal, last_shift: bool) ?void {
+fn convert(unit: *Unit, scale: *Scale, value: []const u8, temperature: bool, local: Decimal, outer: std.meta.Tag(Scale)) ?void {
     const factor = if (temperature or scale.* == .length or scale.* == .exact) Decimal.parse(value) else null;
     if (factor) |f| if (f.coefficient <= 0) return null;
     const degrees = if (temperature and factor != null) rankineMultiple(factor.?) else null;
@@ -235,7 +235,8 @@ fn convert(unit: *Unit, scale: *Scale, value: []const u8, temperature: bool, loc
                 return;
             }
         }
-        scale.* = .{ .wide_length = Coordinate.fromDecimal(scale.length) };
+        const accumulated = Coordinate.fromDecimal(scale.length);
+        scale.* = .{ .wide_length = accumulated };
     }
     if (scale.* == .wide_length) {
         const wide = std.fmt.parseFloat(f128, value) catch return null;
@@ -261,7 +262,17 @@ fn convert(unit: *Unit, scale: *Scale, value: []const u8, temperature: bool, loc
     unit.exact_offset = unit.exact_offset.mul(divisor) orelse return null;
     const wide = numerator.toFloat(f128) / unit.divisor.toFloat(f128);
     unit.scale = @floatCast(wide);
-    scale.* = if (last_shift) .{ .plain = wide } else .{ .exact = numerator };
+    // Resume the caller's scale representation after the outermost shift.
+    // Cancelling shifts must preserve the same length factor as direct SI.
+    scale.* = switch (outer) {
+        .exact => .{ .exact = numerator },
+        .plain => .{ .plain = wide },
+        .length => if (numerator.divideExact(unit.divisor)) |d|
+            .{ .length = d }
+        else
+            .{ .wide_length = Coordinate.fromDecimal(numerator).div(Coordinate.fromDecimal(unit.divisor)) },
+        .wide_length => unreachable, // Only entered while unwinding nested conversions.
+    };
     if (local.coefficient == 0) return;
 
     const delta = local.mul(numerator) orelse return null;
@@ -273,6 +284,20 @@ fn convert(unit: *Unit, scale: *Scale, value: []const u8, temperature: bool, loc
         !std.math.isFinite(contribution) or offset == unit.offset or
         (unit.offset != 0 and offset == -contribution)) return null;
     unit.offset = offset;
+}
+
+test "nested length factors preserve the decimal product when widening" {
+    const t = std.testing;
+    var unit: Unit = .{};
+    var scale: Scale = .{ .length = Decimal.one };
+    const factor = "1.000000000000001";
+    // The square fits the checked coefficient. The cube needs 46 digits.
+    for (0..2) |_| convert(&unit, &scale, factor, false, .{}, .length) orelse return error.TestUnexpectedResult;
+    try t.expect(scale == .length);
+    convert(&unit, &scale, factor, false, .{}, .length) orelse return error.TestUnexpectedResult;
+    try t.expect(scale == .wide_length);
+    const expected = Coordinate.fromStep(1, "1.000000000000003000000000000003000000000000001");
+    try t.expect(@abs(scale.wide_length.sub(expected).hi) < 1e-60);
 }
 
 fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale, need_wide: bool) !Unit {
@@ -326,15 +351,15 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale,
             if (offset.kind != .real and offset.kind != .integer) return unit;
             break :blk Decimal.parse(offset.text) orelse return unit;
         } else .{};
-        const last_shift = local.coefficient != 0 and scale.* != .exact;
-        if (last_shift) scale.* = .{ .exact = Decimal.one };
+        const outer = std.meta.activeTag(scale.*);
+        if (local.coefficient != 0) scale.* = .{ .exact = Decimal.one };
         const inner = try resolveScale(evidence, inner_row, depth + 1, scale, true);
         if (inner.state != .resolved) return unit;
         unit.offset = inner.offset;
         unit.exact_offset = inner.exact_offset;
         unit.divisor = inner.divisor;
         const temperature = std.mem.eql(u8, enumAt(borrow, row, 1) orelse "", "THERMODYNAMICTEMPERATUREUNIT");
-        convert(&unit, scale, value, temperature, local, last_shift) orelse return unit;
+        convert(&unit, scale, value, temperature, local, outer) orelse return unit;
         if (!std.math.isFinite(unit.scale) or unit.scale <= 0) return unit;
         unit.state = .resolved;
         return unit;
