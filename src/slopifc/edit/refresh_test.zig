@@ -357,6 +357,37 @@ test "refresh: mapped placements move only their rows in the displayed millimetr
         try t.expectApproxEqAbs(want, got, 1e-6);
 }
 
+test "refresh: cancellation stops short moves and preserves the scene and earlier patch" {
+    const s = try Session.open(document("IFC4", &sg.base_rows));
+    defer s.deinit();
+    const model = s.model();
+    try model.overlay.begin();
+    try model.replace(94, "#94=IFCCARTESIANPOINT((5000.,3500.,250.));");
+    try commit(s);
+    var cancel = std.atomic.Value(u32).init(1);
+    s.options.limits.scene_percent = 100;
+    s.options.cancellation = &cancel;
+    try t.expectError(error.Cancelled, s.refreshNow());
+
+    try s.registerInstances();
+    const generation = s.scene.generation;
+    const stamp = s.scene.stamp();
+    try t.expectError(error.Cancelled, s.refreshNow());
+    cancel.store(0, .release);
+    const pending = try s.refreshNow();
+    defer pending.destroy();
+    try t.expect(pending.plan.moves != null);
+    try t.expect(pending.plan.counts.visits < 1024);
+    cancel.store(1, .release);
+    try t.expectError(error.Cancelled, s.refreshNow());
+    try t.expectEqual(generation, s.scene.generation);
+    try t.expect(s.scene.stamp().eql(stamp));
+    try t.expect(s.scene.layout != null);
+    cancel.store(0, .release);
+    try s.scene.publish(pending);
+    try t.expect(s.scene.stamp().eql(pending.to));
+}
+
 test "refresh: a same-revision full stream invalidates pending moves" {
     const s = try Session.open(document("IFC4", &sg.base_rows));
     defer s.deinit();

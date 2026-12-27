@@ -580,24 +580,27 @@ const Bounds = struct {
     low: Vec,
     high: Vec,
 
-    fn of(matrix: [16]f32, precision: MeshPrecision.Summary) Bounds {
+    fn interval(matrix: *const [16]f32, precision: *const MeshPrecision.Summary, i: usize) [2]f64 {
         @setFloatMode(.strict);
+        var low: f64 = matrix[12 + i];
+        var high = low;
+        var magnitude = @abs(low);
+        for (0..3) |j| {
+            const coefficient: f64 = matrix[4 * j + i];
+            const a = coefficient * precision[j];
+            const b = coefficient * precision[4 + j];
+            low += @min(a, b);
+            high += @max(a, b);
+            magnitude += @max(@abs(a), @abs(b));
+        }
+        const margin = max_displacement + 4 * 0x1p-24 * 1.00001 * magnitude;
+        return .{ low - margin, high + margin };
+    }
+
+    fn of(matrix: *const [16]f32, precision: *const MeshPrecision.Summary) Bounds {
         var box: Bounds = undefined;
         for (0..3) |i| {
-            var low: f64 = matrix[12 + i];
-            var high = low;
-            var magnitude = @abs(low);
-            for (0..3) |j| {
-                const coefficient: f64 = matrix[4 * j + i];
-                const a = coefficient * precision[j];
-                const b = coefficient * precision[4 + j];
-                low += @min(a, b);
-                high += @max(a, b);
-                magnitude += @max(@abs(a), @abs(b));
-            }
-            const margin = max_displacement + 4 * 0x1p-24 * 1.00001 * magnitude;
-            box.low[i] = low - margin;
-            box.high[i] = high + margin;
+            box.low[i], box.high[i] = interval(matrix, precision, i);
         }
         return box;
     }
@@ -611,6 +614,104 @@ const Bounds = struct {
 const max_siblings = 64;
 const Sibling = struct { original: Bounds, target: Bounds };
 
+/// Sweep all moving rows, including distinct products under a common
+/// placement. Sort the result in place to keep the same byte cap. The
+/// active set bounds both scratch and candidate checks per visited row.
+const Sweep = struct {
+    layout: *const Layout,
+    moves: Moves,
+    target: bool,
+    axis: usize = 0,
+
+    fn matrix(self: Sweep, i: usize) *const [16]f32 {
+        return if (self.target) &self.moves.matrices[i] else &self.layout.matrices[self.moves.rows[i]];
+    }
+
+    fn bounds(self: Sweep, i: usize) Bounds {
+        return Bounds.of(self.matrix(i), &self.layout.precision[self.moves.rows[i]]);
+    }
+
+    fn low(self: Sweep, i: usize) f64 {
+        return Bounds.interval(self.matrix(i), &self.layout.precision[self.moves.rows[i]], self.axis)[0];
+    }
+
+    pub fn lessThan(self: Sweep, i: usize, j: usize) bool {
+        return self.low(i) < self.low(j);
+    }
+
+    pub fn swap(self: Sweep, i: usize, j: usize) void {
+        std.mem.swap(u32, &self.moves.rows[i], &self.moves.rows[j]);
+        std.mem.swap([16]f32, &self.moves.matrices[i], &self.moves.matrices[j]);
+    }
+
+    /// Exact copies of one placed definition are already coincident. An
+    /// equal box or rounded matrix alone cannot establish that identity.
+    /// Within each product we have already proved the rows disjoint.
+    fn sameOccurrence(self: Sweep, analysis: anytype, i: usize, j: usize) !bool {
+        const a = self.moves.rows[i];
+        const b = self.moves.rows[j];
+        const l = self.layout;
+        if (l.owners[a] == l.owners[b] or !std.meta.eql(l.matrices[a], l.matrices[b]) or
+            !std.meta.eql(self.moves.matrices[i], self.moves.matrices[j]) or
+            !std.meta.eql(l.precision[a], l.precision[b])) return false;
+        const p = analysis.pins[1];
+        try analysis.visit();
+        const left = p.byId(l.owners[a]) orelse return false;
+        try analysis.visit();
+        const right = p.byId(l.owners[b]) orelse return false;
+        if (left.type_id != right.type_id) return false;
+        for ([_]u32{ 5, 6 }) |attr| {
+            const id = reference(p, left, attr) orelse return false;
+            if (id != (reference(p, right, attr) orelse return false)) return false;
+        }
+        return true;
+    }
+
+    fn separated(self: *Sweep, analysis: anytype) !bool {
+        try analysis.check();
+        const count = self.moves.rows.len;
+        // Prefer the widest spread of interval starts. A crowded projection
+        // may still exceed the fixed capacity, in which case decline moves.
+        var min = self.bounds(0).low;
+        var max = min;
+        for (1..count) |i| {
+            for (self.bounds(i).low, 0..) |v, axis| {
+                min[axis] = @min(min[axis], v);
+                max[axis] = @max(max[axis], v);
+            }
+        }
+        for (1..3) |axis| {
+            if (max[axis] - min[axis] > max[self.axis] - min[self.axis]) self.axis = axis;
+        }
+        std.sort.heapContext(0, count, self.*);
+        const Active = struct { box: Bounds, index: usize };
+        var active: [128]Active = undefined;
+        var n: usize = 0;
+        rows: for (0..count) |i| {
+            if (i & 1023 == 0) try analysis.check();
+            const box = self.bounds(i);
+            var j: usize = 0;
+            while (j < n) {
+                const other = active[j];
+                if (other.box.high[self.axis] < box.low[self.axis]) {
+                    n -= 1;
+                    active[j] = active[n];
+                    continue;
+                }
+                if (!box.separated(other.box)) {
+                    if (try self.sameOccurrence(analysis, i, other.index)) continue :rows;
+                    return false;
+                }
+                j += 1;
+            }
+            if (n == active.len) return false;
+            active[n] = .{ .box = box, .index = i };
+            n += 1;
+        }
+        return true;
+    }
+};
+
 const Product = struct {
     original: ?Transform,
     first: u32 = end,
@@ -619,6 +720,7 @@ const Product = struct {
 
 pub const Layout = struct {
     products: roles.LiveMap(u64, Product) = .empty,
+    owners: []u64 = &.{},
     next: []u32 = &.{},
     matrices: [][16]f32 = &.{},
     precision: []MeshPrecision.Summary = &.{},
@@ -635,6 +737,7 @@ pub const Layout = struct {
         defer globals.deinit();
         var self: Layout = .{ .scale = host.units.resolveLength(&globals.file).scale_to_metres, .frame = frame };
         errdefer self.deinit(a);
+        self.owners = try a.dupe(u64, instances.products);
         self.matrices = try a.dupe([16]f32, instances.matrices);
         self.precision = try a.dupe(MeshPrecision.Summary, instances.precision);
         self.next = try a.alloc(u32, instances.products.len);
@@ -657,6 +760,7 @@ pub const Layout = struct {
 
     pub fn deinit(self: *Layout, a: Allocator) void {
         self.products.deinit(a);
+        a.free(self.owners);
         a.free(self.matrices);
         a.free(self.precision);
         a.free(self.next);
@@ -714,8 +818,10 @@ pub const Layout = struct {
     }
 
     pub fn build(self: *const Layout, analysis: anytype) !?Moves {
+        try analysis.check();
         const p = analysis.pins[1];
         var count: usize = 0;
+        var products: usize = 0;
         var it = analysis.products.keyIterator();
         while (it.next()) |id| {
             const row = p.byId(id.*) orelse return null;
@@ -728,6 +834,7 @@ pub const Layout = struct {
             if (product.original == null) return null;
             if (!analysis.visited.contains(reference(p, row, 5) orelse return null)) continue;
             if (product.count > max_siblings) return null;
+            products += 1;
             count += product.count;
         }
         if (count == 0) return null;
@@ -761,8 +868,8 @@ pub const Layout = struct {
                 matrices[i] = self.moved(product.original.?, target, self.matrices[index], self.precision[index]) orelse return null;
                 if (product.count > 1) {
                     const current: Sibling = .{
-                        .original = Bounds.of(self.matrices[index], self.precision[index]),
-                        .target = Bounds.of(matrices[i], self.precision[index]),
+                        .original = Bounds.of(&self.matrices[index], &self.precision[index]),
+                        .target = Bounds.of(&matrices[i], &self.precision[index]),
                     };
                     for (siblings[0 .. i - start]) |other| {
                         try analysis.visit();
@@ -774,7 +881,14 @@ pub const Layout = struct {
             }
         }
         std.debug.assert(i == count);
+        const moves: Moves = .{ .rows = rows, .matrices = matrices };
+        if (products > 1) {
+            for ([_]bool{ false, true }) |target| {
+                var sweep: Sweep = .{ .layout = self, .moves = moves, .target = target };
+                if (!try sweep.separated(analysis)) return null;
+            }
+        }
         keep = true;
-        return .{ .rows = rows, .matrices = matrices };
+        return moves;
     }
 };

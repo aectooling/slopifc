@@ -10,20 +10,17 @@ const point = x => ({ expressID: 60n, attribute: 0, value: {
   kind: 'list', values: [x, -2.9, 0.25].map(value => ({ kind: 'real64', value })),
 } })
 // The test runner shares its STEP fixtures with the packaged worker.
-const slots = process.argv.slice(2)
+const slots = process.argv.slice(2).map(arg => JSON.parse(arg))
 for (const worker of [false, true]) {
-  for (const [index, slot] of slots.entries()) {
-    const expressID = index === 1 ? 18n : 17n
-    const coordinates = index === 1 ? [1, 0, 0] : [0, index === 3 ? 511.950007 : 511.99998, 0]
-    const siblings = index >= 2
-    const slotted = await runtime.openSession(Buffer.from(slot, 'base64'), { worker })
+  for (const { input, expressID, coordinates, rows } of slots) {
+    const slotted = await runtime.openSession(Buffer.from(input, 'base64'), { worker })
     try {
       const { renderData } = await slotted.prepareSnapshot()
-      assert.deepEqual(ids(renderData), siblings ? [90n, 100n, 100n] : [90n, 100n])
+      assert.deepEqual(ids(renderData).sort(), [90n, ...rows.map(BigInt)].sort())
       await slotted.enterEditing()
       const options = { modelOrigin: renderData.modelOrigin }
-      const scene = await slotted.openGeometryRefreshScene({ ...options, sceneProducts: 2, cacheState: 'snapshot' })
-      await slotted.commit([{ expressID, attribute: 0, value: {
+      const scene = await slotted.openGeometryRefreshScene({ ...options, sceneProducts: new Set(rows).size + 1, cacheState: 'snapshot' })
+      await slotted.commit([{ expressID: BigInt(expressID), attribute: 0, value: {
         kind: 'list', values: coordinates.map(value => ({ kind: 'real64', value })),
       } }])
       const result = await slotted.refreshGeometry(scene, { fullRefresh: 'capped' })
@@ -34,8 +31,13 @@ for (const worker of [false, true]) {
       assert.ok(row >= 0)
       if (result.kind === 'patch') await slotted.publishGeometryRefresh(scene, result)
       const fresh = (await slotted.prepareEditedGeometry(options)).renderData
-      assert.deepEqual(shown.instances.matrices.slice(16 * row), fresh.instances.matrices.slice(16))
-      if (!siblings) {
+      // Snapshot and edited preparations can group mapped products differently.
+      const matrices = (data, id) => ids(data).flatMap((product, i) =>
+        product === id ? [data.instances.matrices.slice(16 * i, 16 * i + 16)] : [])
+      for (const id of new Set(rows.map(BigInt))) {
+        assert.deepEqual(matrices(shown, id), matrices(fresh, id))
+      }
+      if (rows.length === 1) {
         const y = shown.instances.matrices[16 * row + 13]
         assert.equal(Math.fround(y + Math.fround(0.000025)) - y, 2 ** -15)
       }

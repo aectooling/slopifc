@@ -217,10 +217,16 @@ it('keeps mixed edits, shared shape points, openings, invalid axes and alignment
 })
 
 it('round-trips snapshot moves in local and packaged worker sessions', async () => {
-  const direct = slottedPlate(false, false, false, true)
-  const mapped = slottedPlate(true, true, false, true)
+  const slot = (source: Uint8Array, expressID: number, coordinates: number[], rows: number[]) =>
+    JSON.stringify({ input: Buffer.from(source).toString('base64'), expressID, coordinates, rows })
   await promisify(execFile)('bun', [fileURLToPath(new URL('fixtures/refresh-moves.mjs', import.meta.url)),
-    ...[direct, mapped, twinPlate(false), twinPlate(true)].map(input => Buffer.from(input).toString('base64'))], { timeout: 30_000 })
+    slot(slottedPlate(false, false, false, true), 17, [0, 511.99998, 0], [100]),
+    slot(slottedPlate(true, true, false, true), 18, [1, 0, 0], [100]),
+    slot(twinPlate({}), 17, [0, 511.99998, 0], [100, 100]),
+    slot(twinPlate({ mapped: true }), 17, [0, 511.950007, 0], [100, 100]),
+    slot(twinPlate({ assembly: true }), 17, [0, 511.950007, 0], [100, 101]),
+    slot(twinPlate({ assembly: true, mapped: true, turn: true }), 18, [1, 0, 0], [100, 101]),
+  ], { timeout: 30_000 })
 }, 35_000)
 
 // Each map doubles the radius. The final circle needs exactly 32 chords
@@ -606,26 +612,25 @@ it('preserves clearance between nonincident slot walls under translation and rot
   }
 })
 
-// Independently safe solids. The clearance comes from the two mapping
-// targets or from the coordinates baked into two separate polylines.
-function twinPlate(mapped: boolean, turn = false, wide = false) {
-  const point = turn ? '-131.124994,511.99998' : mapped ? '0.,511.999001' : '0.,511.87499'
-  return document(`
-${mapped ? `#8=IFCCARTESIANPOINT((0.,${wide ? '0.15' : '0.050025'},0.));
+// Independently safe solids. The gap comes from the mapping targets,
+// child placements or coordinates baked into separate polylines.
+function twinPlate({ mapped = false, turn = false, wide = false, assembly = false }) {
+  const point = turn ? (assembly ? '-131.125,511.950006' : '-131.124994,511.99998')
+    : mapped || assembly ? '0.,511.999001' : '0.,511.87499'
+  const rectangles = `#8=IFCCARTESIANPOINT((0.,${wide ? '0.15' : '0.050025'},0.));
 #10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.02);
 #11=IFCEXTRUDEDAREASOLID(#10,#3,#2,0.5);
 #12=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.08);
-#13=IFCEXTRUDEDAREASOLID(#12,#3,#2,0.5);
-#30=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#11));
+#13=IFCEXTRUDEDAREASOLID(#12,#3,#2,0.5);`
+  const maps = `#30=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#11));
 #31=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#13));
 #32=IFCREPRESENTATIONMAP(#3,#30);
 #33=IFCREPRESENTATIONMAP(#3,#31);
 #34=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);
 #35=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#8,1.,$);
 #36=IFCMAPPEDITEM(#32,#34);
-#37=IFCMAPPEDITEM(#33,#35);
-#15=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#36,#37));`
-    : `#30=IFCCARTESIANPOINT((-1.,-1.));
+#37=IFCMAPPEDITEM(#33,#35);`
+  const polylines = `#30=IFCCARTESIANPOINT((-1.,-1.));
 #31=IFCCARTESIANPOINT((1.,-1.));
 #32=IFCCARTESIANPOINT((1.,0.));
 #33=IFCCARTESIANPOINT((-1.,0.));
@@ -638,8 +643,13 @@ ${mapped ? `#8=IFCCARTESIANPOINT((0.,${wide ? '0.15' : '0.050025'},0.));
 #10=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#8);
 #11=IFCEXTRUDEDAREASOLID(#10,#3,#2,1.);
 #12=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#9);
-#13=IFCEXTRUDEDAREASOLID(#12,#3,#2,1.);
-#15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#11,#13));`}
+#13=IFCEXTRUDEDAREASOLID(#12,#3,#2,1.);`
+  const type = mapped ? 'MappedRepresentation' : 'SweptSolid'
+  const [one, two] = mapped ? ['#36', '#37'] : ['#11', '#13']
+  return document(`
+${mapped || assembly ? rectangles : polylines}
+${mapped ? maps : assembly ? '#48=IFCAXIS2PLACEMENT3D(#8,$,$);' : ''}
+#15=IFCSHAPEREPRESENTATION(#6,'Body','${type}',(${assembly ? one : [one, two].join(',')}));
 #16=IFCPRODUCTDEFINITIONSHAPE($,$,(#15));
 #17=IFCCARTESIANPOINT((${point},0.));
 #18=IFCDIRECTION((${turn ? '0.,1.' : '1.,0.'},0.));
@@ -651,13 +661,20 @@ ${mapped ? `#8=IFCCARTESIANPOINT((0.,${wide ? '0.15' : '0.050025'},0.));
 #83=IFCPRODUCTDEFINITIONSHAPE($,$,(#82));
 #84=IFCLOCALPLACEMENT($,#3);
 #90=IFCPLATE('0YvctVUKr0kugbFTf53O9N',$,'Stationary',$,$,#84,#83,$,$);
-#100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Twin plate',$,$,#20,#16,$,$);`)
+${assembly ? `#21=IFCLOCALPLACEMENT(#20,#3);
+#22=IFCLOCALPLACEMENT(#20,#${mapped ? 3 : 48});
+#45=IFCSHAPEREPRESENTATION(#6,'Body','${type}',(${two}));
+#46=IFCPRODUCTDEFINITIONSHAPE($,$,(#45));
+#101=IFCPLATE('0YvctVUKr0kugbFTf53O9P',$,'Plate two',$,$,#22,#46,$,$);
+#120=IFCELEMENTASSEMBLY('0YvctVUKr0kugbFTf53O9Q',$,'Panel',$,$,#20,$,$,$,.NOTDEFINED.);
+#121=IFCRELAGGREGATES('0YvctVUKr0kugbFTf53O9R',$,$,$,#120,(#100,#101));` : ''}
+#100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Twin plate',$,$,#${assembly ? 21 : 20},#16,$,$);`)
 }
 
-it('checks clearance between sibling rows under translation and rotation', async () => {
+it.each([false, true])('checks clearance between rows under translation and rotation (assembly %s)', async assembly => {
   const runtime = await createSlopIfc({ wasmBinary })
   for (const mapped of [false, true]) for (const turn of [false, true]) for (const wide of [false, true]) {
-    const model = await runtime.open(twinPlate(mapped, turn, wide))
+    const model = await runtime.open(twinPlate({ mapped, turn, wide, assembly }))
     try {
       const options = { modelOrigin: [0, 0, 0], includeBounds: false }
       const { renderData, stats } = model.prepareEditedGeometry(options)
@@ -665,7 +682,7 @@ it('checks clearance between sibling rows under translation and rotation', async
       const scene = model.openGeometryRefreshScene({
         ...options, modelOrigin: renderData.modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
       })
-      model.edit.commit([turn ? xyz(18n, 1, 0, 0) : xyz(17n, 0, mapped ? 511.950007 : 511.99998, 0)])
+      model.edit.commit([turn ? xyz(18n, 1, 0, 0) : xyz(17n, 0, mapped || assembly ? 511.950007 : 511.99998, 0)])
       const result = model.refreshGeometry(scene)
       if (wide) {
         expect(moves(result).rows).toHaveLength(2)
@@ -684,6 +701,66 @@ it('checks clearance between sibling rows under translation and rotation', async
           return { low: Math.min(...values), high: Math.max(...values) }
         }).sort((a, b) => a.low - b.low)
         expect(walls[1]!.low - walls[0]!.high).toBeGreaterThan(0)
+      }
+      model.discardGeometryRefresh(result)
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})
+
+it('does not infer duplicate occurrences from equal boxes and matrices', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const references of ['#125,#16', '#25,#116']) {
+    const model = await runtime.open(source(1, `
+#125=IFCLOCALPLACEMENT(#23,#24);
+#116=IFCPRODUCTDEFINITIONSHAPE($,$,(#15));
+#101=IFCPLATE('0YvctVUKr0kugbFTf53O9P',$,'Other',$,$,${references},$,$);`))
+    try {
+      const { renderData } = model.prepareEditedGeometry()
+      const scene = model.openGeometryRefreshScene({ modelOrigin: renderData.modelOrigin })
+      model.edit.commit([xyz(18n, 0, 1, 0)])
+      const result = model.refreshGeometry(scene)
+      expect(result.kind).toBe('patch')
+      model.discardGeometryRefresh(result)
+      model.closeGeometryRefreshScene(scene)
+    } finally { model.close() }
+  }
+})
+
+it('limits the number of active intervals across co-moving products', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const count of [128, 129]) {
+    // All intervals overlap on X, the widest spread of interval starts.
+    // The plates are separated on Y and have distinct local placements.
+    const products = Array.from({ length: count }, (_, i) => {
+      const id = 200 + 4 * i
+      return `#${id}=IFCCARTESIANPOINT((${i}.,${(i * 0.75).toFixed(2)},0.));
+#${id + 1}=IFCAXIS2PLACEMENT3D(#${id},$,$);
+#${id + 2}=IFCLOCALPLACEMENT(#20,#${id + 1});
+#${id + 3}=IFCPLATE('${String(i + 1).padStart(22, '0')}',$,'Plate',$,$,#${id + 2},#16,$,$);`
+    }).join('\n')
+    const model = await runtime.open(document(`
+#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,150.,0.5);
+#11=IFCEXTRUDEDAREASOLID(#10,#3,#2,1.);
+#15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#11));
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#15));
+#17=IFCCARTESIANPOINT((0.,0.,0.));
+#19=IFCAXIS2PLACEMENT3D(#17,$,$);
+#20=IFCLOCALPLACEMENT($,#19);
+${products}`))
+    try {
+      const { renderData } = model.prepareEditedGeometry()
+      const scene = model.openGeometryRefreshScene({ modelOrigin: renderData.modelOrigin })
+      model.edit.commit([xyz(17n, 0, 4, 0)])
+      const result = model.refreshGeometry(scene)
+      if (count === 128) {
+        const move = moves(result)
+        expect(move.rows).toHaveLength(count)
+        apply(renderData, move)
+        const fresh = model.prepareEditedGeometry({ modelOrigin: renderData.modelOrigin }).renderData
+        expect(renderData.instances.matrices).toEqual(fresh.instances.matrices)
+      } else {
+        expect(result.kind).toBe('patch')
       }
       model.discardGeometryRefresh(result)
       model.closeGeometryRefreshScene(scene)

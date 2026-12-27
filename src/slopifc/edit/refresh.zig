@@ -553,10 +553,12 @@ const Analysis = struct {
     pub fn visit(self: *Analysis) !void {
         self.plan.counts.visits += 1;
         if (self.plan.counts.visits > self.options.limits.max_visits) return self.route(.routing_budget, 0);
-        if (self.plan.counts.visits & 1023 == 0) {
-            for (self.pins) |p| try p.check();
-            if (self.options.cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
-        }
+        if (self.plan.counts.visits & 1023 == 0) try self.check();
+    }
+
+    pub fn check(self: *const Analysis) !void {
+        for (self.pins) |p| try p.check();
+        if (self.options.cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
     }
 
     pub fn checkRemaining(self: *Analysis, rows: usize) !void {
@@ -1089,6 +1091,9 @@ fn run(self: *Analysis) !void {
     if (self.moving and self.products.count() != 0) {
         if (try self.options.layout.?.build(self)) |moves| {
             self.plan.moves = moves;
+            // Moves bypass live.prepare, including its final cancellation
+            // check. Even a walk shorter than one polling interval must stop.
+            try self.check();
             self.plan.counts.affected = self.products.count();
             return;
         }

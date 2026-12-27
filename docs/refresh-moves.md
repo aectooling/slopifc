@@ -157,7 +157,18 @@ original and target positions. It expands each box by the 0.1 mm movement
 error budget and a bound on float32 evaluation error. If no world axis
 separates a pair, the whole update uses ordinary refresh, even if the
 actual solids might be disjoint. The check accepts up to 64 rows per
-product and charges one visit per pair. Single-row products skip it.
+product and charges one visit per pair within the product.
+
+Products moved together can lose clearance in the same way. When several
+products move, the core also sweeps the expanded boxes of all moving rows
+twice, once in each position. It sorts the output rows and matrices together
+in place, choosing the axis with the widest spread of interval starts.
+It keeps at most 128 active intervals. A denser projection or an unresolved
+overlap routes the entire update through ordinary refresh. Exact copies of
+one placed definition can share an interval when their product types,
+placement and shape references, original and target matrices, and mesh
+summaries match. The scene retains the product ID for each instance
+(8 bytes) to check that identity. Each product lookup costs a visit.
 
 On each move, the core bounds float32 rounding using the original and
 target matrices, including rotation, mapped scales and the mesh extent.
@@ -173,7 +184,8 @@ can reappear.
 
 Moves bypass `maxProducts` and `scenePercent`. The reverse index and
 `maxVisits` still apply, including placement resolution, representation,
-direction and profile checks, and instance rows.
+direction and profile checks, and instance rows. The native core checks
+cancellation before returning moves even on short walks.
 `maxRequestBytes` limits the result to 68 bytes per row. The first refresh
 may build the index. Use `prepareDeleteIndex()` before interaction to warm
 it. The refresh WASM ABI is version 6.
