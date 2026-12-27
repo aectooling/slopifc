@@ -7,7 +7,7 @@ type Refresh = import('../core/geometry-refresh.types.js').IfcGeometryRefresh
 /** A refresh result with its owned arrays in transfer form. */
 export type GeometryRefreshWire =
   | (Omit<Extract<Refresh, { kind: 'patch' }>, 'renderData'> & { renderData?: RenderDataWire | undefined })
-  | Extract<Refresh, { kind: 'full_refresh_required' | 'stale' }>
+  | Extract<Refresh, { kind: 'moves' | 'full_refresh_required' | 'stale' }>
   | (Omit<Extract<Refresh, { kind: 'full' }>, 'geometry'> & { geometry: EditedGeometryWire })
   | (Omit<Extract<Refresh, { kind: 'full_stream' }>, 'stream'> & { summary: StreamSummary | undefined })
 
@@ -103,9 +103,9 @@ export type ParserWorkerSessionRequest =
   | { type: 'viewGeometry'; requestID: number; selection: import('../core/read-view.js').ViewSelection | number; options: import('../core/edited-geometry.types.js').IfcViewGeometryOptions }
   | { type: 'beginEditedGeometryBatches'; requestID: number; options: import('../core/edited-geometry.types.js').IfcEditedGeometryBatchOptions }
   | { type: 'nextEditedGeometryBatch' | 'closeEditedGeometryBatches' | 'editedGeometryStats' | 'geometryAdmission'; requestID: number }
-  | { type: 'openRefreshScene'; requestID: number; options: import('../core/geometry-refresh.types.js').IfcGeometryRefreshSceneOptions }
+  | { type: 'openRefreshScene'; requestID: number; options: import('../core/geometry-refresh.types.js').IfcGeometryRefreshSceneOptions; layout?: import('../core/geometry-options.js').RefreshSource | undefined }
   | { type: 'refreshGeometry'; requestID: number; scene: import('../core/geometry-refresh.types.js').IfcGeometryRefreshScene; options: import('../core/geometry-refresh.types.js').IfcGeometryRefreshOptions }
-  | { type: 'publishRefresh'; requestID: number; scene: import('../core/geometry-refresh.types.js').IfcGeometryRefreshScene; token: number; owner: bigint; patchScene: number; preparationKey: string; kind?: 'patch' | 'full_stream' }
+  | { type: 'publishRefresh'; requestID: number; scene: import('../core/geometry-refresh.types.js').IfcGeometryRefreshScene; token: number; owner: bigint; patchScene: number; preparationKey: string; kind?: 'patch' | 'moves' | 'full_stream' }
   | { type: 'beginEditedGeometryStream'; requestID: number; options: import('../core/geometry-stream.types.js').IfcEditedGeometryStreamOptions }
   | ({ type: 'nextEditedGeometryStream' | 'closeEditedGeometryStream'; requestID: number } & StreamTarget)
   /**
@@ -157,7 +157,7 @@ export type ParserWorkerResponse = { revision?: number } & (
   | { type: 'geometryBatchesBegun' | 'geometryBatchesCancelled' | 'geometryBatchesClosed'; requestID: number; report: GeometryReport | undefined; memory: IfcGeometryBatchMemory | undefined }
   | ({ type: 'geometryBatch'; requestID: number; report: GeometryReport | undefined; memory: IfcGeometryBatchMemory | undefined } &
       ({ done: false; renderData: RenderDataWire } | { done: true; renderData?: never }))
-  | { type: 'editedGeometry'; requestID: number; geometry: EditedGeometryWire }
+  | { type: 'editedGeometry'; requestID: number; geometry: EditedGeometryWire; layout?: import('../core/geometry-options.js').RefreshSource | undefined }
   | { type: 'editedGeometryBatchesBegun'; requestID: number; pinnedRevision: bigint }
   | ({ type: 'editedGeometryBatch'; requestID: number; stats: import('../core/edited-geometry.types.js').IfcEditedGeometryStats | undefined; memory: IfcGeometryBatchMemory | undefined } &
       ({ done: false; renderData: RenderDataWire } | { done: true; renderData?: never }))
@@ -165,7 +165,7 @@ export type ParserWorkerResponse = { revision?: number } & (
   | { type: 'editedGeometryStats'; requestID: number; stats: import('../core/edited-geometry.types.js').IfcEditedGeometryStats }
   | { type: 'geometryAdmission'; requestID: number; admission: import('../core/edited-geometry.types.js').IfcGeometryAdmission }
   | { type: 'refreshScene'; requestID: number; scene: import('../core/geometry-refresh.types.js').IfcGeometryRefreshScene }
-  | { type: 'refreshGeometry'; requestID: number; refresh: GeometryRefreshWire }
+  | { type: 'refreshGeometry'; requestID: number; refresh: GeometryRefreshWire; layout?: import('../core/geometry-options.js').RefreshSource | undefined }
   | { type: 'refreshReleased'; requestID: number }
   | { type: 'editedGeometryStreamBegun'; requestID: number; pinnedRevision: bigint; summary: StreamSummary | undefined }
   | ({ type: 'editedGeometryStreamStep'; requestID: number; summary: StreamSummary | undefined } &
@@ -180,7 +180,7 @@ export type ParserWorkerResponse = { revision?: number } & (
   | { type: 'result'; snapshot: SnapshotWire }
   | { type: 'opened'; requestID: number; source?: Blob }
   | { type: 'elementIdentity'; requestID: number; identity: IfcElementIdentitySnapshot | undefined }
-  | { type: 'snapshot'; requestID: number; snapshot: SnapshotWire }
+  | { type: 'snapshot'; requestID: number; snapshot: SnapshotWire; layout?: import('../core/geometry-options.js').RefreshSource | undefined }
   | {
       type: 'elementData'
       requestID: number

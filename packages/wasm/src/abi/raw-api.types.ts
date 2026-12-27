@@ -140,6 +140,7 @@ export interface WasmAbiExports {
   slopifc_wasm_edit_live_stream_info?: (handle: number, out: number) => number
   slopifc_wasm_edit_live_close_stream?: (handle: number) => number
   slopifc_wasm_edit_refresh_version?: () => number
+  slopifc_wasm_edit_refresh_precision?: (vertices: number, floats: number, stride: number, indices: number, count: number, first: number, out: number) => number
   slopifc_wasm_edit_refresh_scene_open?: (handle: number, pin: number, owner: bigint, options: number, out: number) => number
   slopifc_wasm_edit_refresh_scene_info?: (handle: number, scene: number, owner: bigint, out: number) => number
   slopifc_wasm_edit_refresh_scene_close?: (handle: number, scene: number, owner: bigint) => number
@@ -570,7 +571,7 @@ export interface RawLiveStats {
   projectionBytes: number
 }
 
-/** SceneOptionsV1 (`wasm/refresh_exports.zig`). */
+/** SceneOptionsV3 (`wasm/refresh_exports.zig`). */
 export interface RawRefreshSceneOptions {
   flags: number
   /** The displayed scene's rebase origin (metres), when it is rebased. */
@@ -581,6 +582,11 @@ export interface RawRefreshSceneOptions {
   limitBytes: bigint
   /** The displayed preparation's bailout: 0 unknown, 1 bailed out, 2 none. */
   bail: 0 | 1 | 2
+  /** Original scene order. The native scene takes its own copy. */
+  instances?: { products: BigUint64Array; matrices: Float32Array; precision: Float32Array } | undefined
+  /** Automatic, fixed model origin, unknown or explicit stream frame. */
+  originKind?: 1 | 2 | 3 | 4
+  reference?: readonly number[] | undefined
 }
 
 /** SceneInfoV1: a displayed scene's revision, frame and cache record. */
@@ -588,7 +594,8 @@ export interface RawRefreshSceneInfo {
   scene: number
   preflightEnabled: boolean
   cache: 0 | 1 | 2
-  hasFrame: boolean
+  /** 0 absent, 1 known, 2 redraw origin only. */
+  hasFrame: number
   /** 0 unknown, 1 bailed out, 2 none. */
   bail: 0 | 1 | 2
   revision: bigint
@@ -610,34 +617,21 @@ export interface RawRefreshOptions {
   limitBytes: bigint
 }
 
-/** RefreshInfoV1: one patch or full-refresh reason. */
+/** RefreshInfoV2: one patch or full-refresh reason. */
 export interface RawRefreshInfo {
+  /** Offsets into patch-owned memory, valid until publication or discard. */
+  moveCount: number
+  moveRows: number
+  moveMatrices: number
+  batchReference: number[] | undefined
   patch: number
   reason: number
   batch: number
   metadataOnly: boolean
-  indexBuilt: boolean
-  prepareCount: number
-  removedCount: number
-  companionCount: number
   fromRevision: bigint
-  fromStorage: bigint
   toRevision: bigint
-  toStorage: bigint
   reasonID: bigint
-  changedRows: number
-  geometryRows: number
-  metadataRows: number
-  overlayRows: number
-  visits: number
-  affected: number
-  maps: number
-  deleted: number
-  peakBytes: number
-  retainedBytes: number
-  indexBytes: number
-  pagesBefore: number
-  pagesAfter: number
+  counts: import('../core/geometry-refresh.types.js').IfcGeometryRefreshCounts
 }
 
 export interface RawBatchMemory {

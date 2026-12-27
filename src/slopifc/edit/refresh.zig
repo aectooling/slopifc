@@ -4,7 +4,8 @@
 //!
 //! A `Scene` records one displayed full scene: its revision pin, prepare
 //! flags, rebase frame and mapped-mesh cache state. `refresh` compares the
-//! displayed pin with a target pin and either returns a `Patch` (owned
+//! displayed pin with a target pin and either returns moves (scene rows
+//! and matrices for proven rigid edits), a `Patch` (owned
 //! geometry of the changed products in the scene's frame, plus removals) or
 //! a full-refresh reason. `Scene.publish` swaps the displayed pin to the
 //! patch's target only while the scene still shows the patch's source
@@ -64,6 +65,9 @@ const prepared = cold_host.geom_prepared_geometry;
 const geom = cold_host.geom;
 const Schema = cold_host.schema_metadata.Schema;
 const AttrIterator = cold_host.parser_record_store.AttrIterator;
+const motion = @import("refresh_moves.zig");
+pub const Instances = motion.Instances;
+pub const MeshPrecision = motion.MeshPrecision;
 
 pub const RenderFrame = prepared.RenderFrame;
 const Set = roles.LiveMap(u64, void);
@@ -88,8 +92,7 @@ pub const Reason = enum(u8) {
     // 7 is retired (was `options`): a patch is bound to the scene that
     // refreshed it, and `Scene.publish` refuses any other scene's patch
     // with `error.SceneMismatch`.
-    /// The displayed scene has no usable frame: no product the scope renders
-    /// fixed one within `SceneOptions.max_frame_attempts`.
+    /// No usable frame, or the target's reference changes rebase rounding.
     frame = 8,
 };
 
@@ -121,7 +124,9 @@ pub const Kinds = struct {
         space: bool = false,
         site: bool = false,
         annotation: bool = false,
-        _: u5 = 0,
+        placement: motion.Kind = .other,
+        placement_dependent: bool = false,
+        _: u1 = 0,
     };
 
     kinds: []Kind,
@@ -171,6 +176,9 @@ pub const Kinds = struct {
                 .space = deps.isA(schema, t, &cold_host.geom_scope.analytical_types),
                 .site = deps.isA(schema, t, &.{"IFCSITE"}),
                 .annotation = deps.isA(schema, t, &.{"IFCANNOTATION"}),
+                .placement = motion.Kind.of(schema.entityName(t)),
+                .placement_dependent = deps.isA(schema, t, &.{ "IFCFEATUREELEMENT", "IFCGRID", "IFCRELPOSITIONS" }) or
+                    std.mem.startsWith(u8, schema.entityName(t), "IFCALIGNMENT"),
             };
             if (product) {
                 for (deps.product_attributes) |name| self.geometry[t] |= attrBit(schema, t, name);
@@ -267,6 +275,7 @@ pub const Counts = struct {
 /// The analysis of one displayed/target pair.
 pub const Plan = struct {
     reason: Reason = .none,
+    moves: ?motion.Moves = null,
     /// Products to prepare from the target, ascending: affected products
     /// live in the target, users of a map whose master moved, companions.
     prepare: []u64 = &.{},
@@ -293,6 +302,7 @@ pub const Plan = struct {
     counts: Counts = .{},
 
     pub fn deinit(self: *Plan, a: std.mem.Allocator) void {
+        if (self.moves) |moves| moves.deinit(a);
         a.free(self.prepare);
         a.free(self.companions);
         a.free(self.deleted);
@@ -415,6 +425,9 @@ pub const Bail = enum(u8) {
 
 pub const AnalysisOptions = struct {
     limits: Limits = .{},
+    layout: ?*const motion.Layout = null,
+    reference_product: u64 = 0,
+    limit_bytes: usize = std.math.maxInt(usize),
     /// Rendered products of the displayed scene (for the percentage ceiling).
     scene_products: u64 = 0,
     /// Cache preflight of the displayed scene; null skips the map analysis.
@@ -500,6 +513,7 @@ const Analysis = struct {
     index: *const delete_index.Index,
     base: edit.Base,
     options: AnalysisOptions,
+    moving: bool,
     plan: Plan = .{},
     edges: std.ArrayList(OverlayEdge) = .empty,
     visited: Set = .empty,
@@ -536,13 +550,19 @@ const Analysis = struct {
         return self.kinds.of(row.type_id) orelse self.route(.unsupported, row.id);
     }
 
-    fn visit(self: *Analysis) !void {
+    pub fn visit(self: *Analysis) !void {
         self.plan.counts.visits += 1;
         if (self.plan.counts.visits > self.options.limits.max_visits) return self.route(.routing_budget, 0);
-        if (self.plan.counts.visits & 1023 == 0) {
-            for (self.pins) |p| try p.check();
-            if (self.options.cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
-        }
+        if (self.plan.counts.visits & 1023 == 0) try self.check();
+    }
+
+    pub fn check(self: *const Analysis) !void {
+        for (self.pins) |p| try p.check();
+        if (self.options.cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
+    }
+
+    pub fn checkRemaining(self: *Analysis, rows: usize) !void {
+        if (rows > self.options.limits.max_visits - self.plan.counts.visits) return self.route(.routing_budget, 0);
     }
 
     // -- 1. Changes -------------------------------------------------------
@@ -570,6 +590,7 @@ const Analysis = struct {
         self.plan.counts.changed_rows += 1;
         if (rd != null and rt != null and rd.?.id == rt.?.id and rd.?.type_id == rt.?.type_id) {
             const kind = try self.kindOf(rt.?);
+            if (!kind.placement.seed()) self.moving = false;
             if (!kind.relevant) {
                 self.plan.counts.metadata_rows += 1;
                 return;
@@ -587,6 +608,7 @@ const Analysis = struct {
             try self.seed(rt.?.id);
             return;
         }
+        self.moving = false;
         var geometric = false;
         for ([_]?pin.Row{ rd, rt }) |maybe| {
             const row = maybe orelse continue;
@@ -602,6 +624,7 @@ const Analysis = struct {
     fn seed(self: *Analysis, id: u64) !void {
         const entry = try self.visited.getOrPut(self.a, id);
         if (entry.found_existing) return;
+        if (self.moving and self.visited.count() > self.options.limits.max_visits) return self.route(.routing_budget, 0);
         try self.stack.append(self.a, id);
     }
 
@@ -653,9 +676,14 @@ const Analysis = struct {
     /// Follow `holder` (a live row on `side`) of `target` when the render
     /// closure would expand the edge.
     fn holder(self: *Analysis, borrow: *const pin.Borrow, row: pin.Row, target: u64, visited: *Set, stack: *std.ArrayList(u64)) !void {
-        if (visited.contains(row.id)) return;
         const kind = self.kinds.of(row.type_id) orelse return self.route(.unsupported, row.id);
+        if (kind.placement_dependent) self.moving = false;
         if (kind.inert) return;
+        if (self.moving and kind.product) {
+            const at = borrow.value(row, &.{5}) catch null;
+            if (at == null or at.?.kind != .ref or at.?.ref != target) self.moving = false;
+        }
+        if (visited.contains(row.id)) return;
         const skip = self.kinds.skip[row.type_id];
         if (skip != 0) {
             const side: u64 = @intFromBool(borrow == self.pins[1] and borrow != self.pins[0]);
@@ -667,6 +695,7 @@ const Analysis = struct {
             }
             if (!Delta.contains(entry.value_ptr.*, target)) return;
         }
+        if (self.moving and visited.count() >= self.options.limits.max_visits) return self.route(.routing_budget, 0);
         try visited.put(self.a, row.id, {});
         try stack.append(self.a, row.id);
     }
@@ -717,6 +746,7 @@ const Analysis = struct {
                 var scanner = ref_scan.Scanner.initFragment(raw);
                 while (scanner.next()) |target| {
                     if (visited.contains(target)) continue;
+                    if (self.moving and visited.count() >= self.options.limits.max_visits) return self.route(.routing_budget, 0);
                     try visited.put(self.a, target, {});
                     try stack.append(self.a, target);
                 }
@@ -731,10 +761,13 @@ const Analysis = struct {
                 const row = p.byId(id) orelse continue;
                 const kind = try self.kindOf(row);
                 if (kind.global) return self.route(.scene_wide, id);
+                // Any path through a representation, opening, projection,
+                // grid or linear placement forfeits the ceiling exemption.
+                if (kind.placement_dependent or (!kind.product and kind.placement == .other)) self.moving = false;
                 if (kind.product) try self.products.put(self.a, id, {});
             }
             try self.expand(id, 0b11, &self.visited, &self.stack);
-            if (self.products.count() > self.ceiling()) return self.route(.product_ceiling, 0);
+            if (!self.moving and self.products.count() > self.ceiling()) return self.route(.product_ceiling, 0);
         }
     }
 
@@ -949,7 +982,7 @@ const Analysis = struct {
     }
 
     /// In scope and with a representation, by the scene's flags.
-    fn renderable(self: *const Analysis, borrow: *const pin.Borrow, id: u64, flags: u32) bool {
+    pub fn renderable(self: *const Analysis, borrow: *const pin.Borrow, id: u64, flags: u32) bool {
         const row = borrow.byId(id) orelse return false;
         if (!self.kinds.matches(borrow, row, flags)) return false;
         const attribute = borrow.schema().attrIndex(row.type_id, "Representation") orelse return false;
@@ -1004,6 +1037,7 @@ pub fn analyse(a: std.mem.Allocator, displayed: *const pin.Borrow, target: *cons
         .index = index,
         .base = target.snapshot.reader.editBase(),
         .options = options,
+        .moving = options.layout != null and options.flags != null,
     };
     defer self.deinit();
     errdefer self.plan.deinit(a);
@@ -1021,7 +1055,7 @@ pub fn analyse(a: std.mem.Allocator, displayed: *const pin.Borrow, target: *cons
         self.plan.masters = &.{};
         return self.plan;
     }
-    try self.finish();
+    if (self.plan.moves == null) try self.finish();
     self.plan.metadata_only = self.plan.counts.changed_rows != 0 and self.plan.counts.geometry_rows == 0;
     return self.plan;
 }
@@ -1054,6 +1088,18 @@ fn run(self: *Analysis) !void {
     try self.changes();
     if (self.plan.reason != .none) return;
     try self.walk();
+    if (self.moving and self.products.count() != 0) {
+        if (try self.options.layout.?.build(self)) |moves| {
+            self.plan.moves = moves;
+            // Moves bypass live.prepare, including its final cancellation
+            // check. Even a walk shorter than one polling interval must stop.
+            try self.check();
+            self.plan.counts.affected = self.products.count();
+            return;
+        }
+        self.moving = false;
+        if (self.products.count() > self.ceiling()) return self.route(.product_ceiling, 0);
+    }
     try self.sharedMaps();
 }
 
@@ -1062,6 +1108,8 @@ fn run(self: *Analysis) !void {
 
 pub const SceneOptions = struct {
     flags: u32,
+    /// Table of the displayed full preparation, in host instance order.
+    instances: ?Instances = null,
     /// The displayed scene's rebase origin in metres (its `model_origin`).
     /// Required when `flags` rebase to the origin.
     origin: ?[3]f64 = null,
@@ -1083,6 +1131,10 @@ pub const SceneOptions = struct {
     /// reference. When none fixes it, the scene opens without a frame and
     /// every refresh routes `frame`.
     max_frame_attempts: u32 = 64,
+    /// Explicit modelOrigin uses zero. A stream can supply its own reference.
+    reference: ?[3]f64 = null,
+    /// A copied origin without its file-space reference.
+    unknown_origin: bool = false,
 };
 
 /// Scene identities, unique per process, so a patch names its scene even
@@ -1116,14 +1168,20 @@ pub const Scene = struct {
     kinds: Kinds,
     /// First occurrence of every map at the displayed revision.
     masters: Masters = .empty,
-    /// Published patches since open.
+    layout: ?motion.Layout = null,
+    /// Geometry publications since open, including same-revision streams.
     generation: u64 = 0,
+    unknown_origin: bool = false,
 
     /// Takes its own reference on `snapshot`. The caller holds the owner lock.
     pub fn open(a: std.mem.Allocator, snapshot: *pin.Snapshot, context: Context, options: SceneOptions) !*Scene {
         try live.validateFlags(options.flags);
         const rebased = options.flags & prepared.prepare_flag_coordinate_to_origin != 0;
         if (rebased != (options.origin != null)) return error.InvalidOptions;
+        if (options.unknown_origin and (!rebased or options.reference != null or options.instances != null)) return error.InvalidOptions;
+        if (options.reference) |reference| {
+            if (!rebased or (options.instances != null and !std.meta.eql(reference, [3]f64{ 0, 0, 0 }))) return error.InvalidOptions;
+        }
         var borrow = try pin.Borrow.begin(snapshot);
         defer borrow.end();
         const preflight = scoped.admissionOf(&borrow).preflight_enabled;
@@ -1156,6 +1214,7 @@ pub const Scene = struct {
             .snapshot = snapshot,
             .flags = options.flags,
             .frame = null,
+            .unknown_origin = options.unknown_origin,
             .preflight_enabled = preflight,
             .cache = cache,
             .bail = bail,
@@ -1166,20 +1225,110 @@ pub const Scene = struct {
         errdefer self.kinds.deinit(a);
         self.masters = try buildMasters(a, &borrow, &self.kinds);
         errdefer self.masters.deinit(a);
-        if (options.origin) |origin| try self.captureFrame(&borrow, context, origin, options);
+        if (options.unknown_origin) {
+            // Keep the requested rebase for a full redraw. The displayed
+            // reference could be arbitrary, even when auto and zero agree.
+            self.frame = .{ .fixed = true, .origin = options.origin.? };
+        } else if (options.origin != null or options.instances != null) {
+            var delta = try roles.Delta.build(context.delta_allocator, &borrow, context.role_base);
+            defer delta.deinit(context.delta_allocator);
+            const view: roles.View = .{ .base = context.role_base, .delta = &delta, .borrow = &borrow };
+            if (options.origin) |origin| {
+                if (options.reference) |reference| {
+                    self.frame = .{ .fixed = true, .reference = reference, .origin = origin };
+                } else if (try self.captureFrame(view, origin, .{ .limit_bytes = options.limit_bytes, .max_attempts = options.max_frame_attempts })) |captured| {
+                    self.frame = captured.frame;
+                    self.reference_product = captured.product;
+                }
+            }
+            if (options.instances) |instances| {
+                if (!rebased or self.frame != null) self.layout = try motion.Layout.init(a, view, instances, self.frame orelse .{});
+            }
+        }
         snapshot.retain();
         return self;
     }
+
+    // A formerly omitted group can become the first upload. Appended rows
+    // have no stable slot order, so recheck whenever the lead is appended.
+    fn referenceAffected(self: *const Scene, target: *const pin.Borrow, ids: []const u64) bool {
+        const first = target.byId(self.reference_product) orelse return true;
+        if (first.slot >= baseRows(target)) return true;
+        for (ids) |id| {
+            const candidate = target.byId(id) orelse continue;
+            if (candidate.slot <= first.slot) return true;
+        }
+        return false;
+    }
+
+    // A changed reference can reround a stationary product or any child
+    // even when both endpoints agree. For a small ordinary patch compare
+    // every target row under the displayed and fixed-origin frames. Keep
+    // only a bounded matrix table between probes, never two mesh batches.
+    fn sameRows(self: *const Scene, target: *const pin.Borrow, ids: []const u64, options: RefreshOptions, peak: *u64) !bool {
+        const current = self.frame.?;
+        if (!self.unknown_origin and std.meta.eql(current.reference, [3]f64{ 0, 0, 0 })) return true;
+        if (target.slotBound() > 512) return false;
+        // No retained products means the patch can switch frames directly.
+        const product = target.schema().entityIndex("IFCPRODUCT") orelse return false;
+        var rows = target.rowsOfType(product, true);
+        while (try rows.next()) |row| {
+            if (self.kinds.matches(target, row, self.flags) and std.mem.indexOfScalar(u64, ids, row.id) == null) break;
+        } else return true;
+
+        if (self.unknown_origin) return false;
+
+        const Row = struct { id: u64, geometry: u32, matrix: [16]f32 };
+        var table: [128]Row = undefined;
+        var count: usize = 0;
+        var frames = [_]RenderFrame{ current, .{ .fixed = true, .origin = current.origin } };
+        for (&frames, 0..) |*frame, pass| {
+            var stats: scoped.Stats = .{};
+            defer peak.* = @max(peak.*, stats.peak_bytes);
+            const batch = live.prepare(self.allocator, target, .{
+                .flags = self.flags,
+                .scope = .full,
+                .quality = self.quality,
+                .limit_bytes = @min(options.limit_bytes, 24 * 1024 * 1024),
+                .cancellation = options.cancellation,
+                .frame = frame,
+                .force_cache = self.cache == .enabled and !self.preflight_enabled,
+            }, &stats) catch |err| switch (err) {
+                error.OutOfMemory, error.ClosedModel, error.Cancelled => return err,
+                else => return false,
+            };
+            defer batch.destroy();
+            const data = batch.result.render_storage;
+            const n = data.instance_entity_indices.len;
+            if (n > table.len or (pass != 0 and n != count)) return false;
+            count = n;
+            for (data.instance_entity_indices, 0..) |entity, i| {
+                const row: Row = .{
+                    .id = data.entity_express_ids[entity],
+                    .geometry = data.instance_geometry_indices[i],
+                    .matrix = data.instance_matrices[16 * i ..][0..16].*,
+                };
+                if (pass == 0) table[i] = row else if (!std.meta.eql(table[i], row)) return false;
+            }
+        }
+        return true;
+    }
+
+    const Captured = struct { frame: RenderFrame, product: u64 };
+    const CaptureOptions = struct {
+        limit_bytes: usize,
+        max_attempts: u32 = 64,
+        cancellation: ?*const std.atomic.Value(u32) = null,
+        peak: ?*u64 = null,
+    };
 
     /// The full scene takes its reference from the first product, in saved
     /// order, whose first group uploads. Prepare the products the scope
     /// renders alone in that order until one does. If none does within
     /// `max_frame_attempts`, the scene keeps no frame.
-    fn captureFrame(self: *Scene, borrow: *const pin.Borrow, context: Context, origin: [3]f64, options: SceneOptions) !void {
-        const product = borrow.schema().entityIndex("IFCPRODUCT") orelse return;
-        var delta = try roles.Delta.build(context.delta_allocator, borrow, context.role_base);
-        defer delta.deinit(context.delta_allocator);
-        const view: roles.View = .{ .base = context.role_base, .delta = &delta, .borrow = borrow };
+    fn captureFrame(self: *const Scene, view: roles.View, origin: [3]f64, options: CaptureOptions) !?Captured {
+        const borrow = view.borrow;
+        const product = borrow.schema().entityIndex("IFCPRODUCT") orelse return null;
         var rows = borrow.rowsOfType(product, true);
         var attempts: u32 = 0;
         while (try rows.next()) |row| {
@@ -1188,10 +1337,13 @@ pub const Scene = struct {
             const representation = borrow.schema().attrIndex(row.type_id, "Representation") orelse continue;
             const value = edit.EditOverlay.attr(borrow.record(row), representation) orelse continue;
             if (std.mem.eql(u8, std.mem.trim(u8, value, " \t\r\n"), "$")) continue;
-            if (attempts == options.max_frame_attempts) return;
+            if (attempts == options.max_attempts) return null;
             attempts += 1;
             var frame: RenderFrame = .{};
             var stats: scoped.Stats = .{};
+            defer if (options.peak) |peak| {
+                peak.* = @max(peak.*, stats.peak_bytes);
+            };
             const ids = [_]u64{row.id};
             const batch = live.prepare(self.allocator, borrow, .{
                 .flags = self.flags,
@@ -1199,6 +1351,7 @@ pub const Scene = struct {
                 .index = view,
                 .quality = self.quality,
                 .limit_bytes = options.limit_bytes,
+                .cancellation = options.cancellation,
                 .frame = &frame,
             }, &stats) catch |err| switch (err) {
                 error.OutOfMemory, error.ResourceLimit, error.ClosedModel, error.Cancelled => return err,
@@ -1206,10 +1359,9 @@ pub const Scene = struct {
             };
             batch.destroy();
             if (!frame.captured) continue;
-            self.frame = .{ .fixed = true, .reference = frame.reference, .origin = origin };
-            self.reference_product = row.id;
-            return;
+            return .{ .frame = .{ .fixed = true, .reference = frame.reference, .origin = origin }, .product = row.id };
         }
+        return null;
     }
 
     /// Caller holds the owner lock.
@@ -1218,7 +1370,13 @@ pub const Scene = struct {
         self.snapshot.releaseLocked();
         self.kinds.deinit(a);
         self.masters.deinit(a);
+        self.dropLayout();
         a.destroy(self);
+    }
+
+    fn dropLayout(self: *Scene) void {
+        if (self.layout) |*layout| layout.deinit(self.allocator);
+        self.layout = null;
     }
 
     pub fn stamp(self: *const Scene) pin.Stamp {
@@ -1227,11 +1385,16 @@ pub const Scene = struct {
 
     /// Install a patch: the scene now shows its target revision. Refused,
     /// with the scene unchanged, unless this scene refreshed the patch
-    /// (`SceneMismatch`), it still shows the patch's source revision
-    /// (`StaleResult`) and the patch carries geometry or metadata only.
+    /// (`SceneMismatch`), it still shows the patch's source revision and
+    /// retains any row layout the patch depends on (`StaleResult`).
     pub fn publish(self: *Scene, patch: *Patch) !void {
         if (patch.scene != self.serial) return error.SceneMismatch;
         if (!self.snapshot.stamp.eql(patch.from)) return error.StaleResult;
+        // A full stream can repack the table and replace its reference
+        // without changing the revision. A pending replacement, removal
+        // or move still belongs to the old geometry generation.
+        const geometry = patch.plan.moves != null or patch.plan.prepare.len != 0 or patch.removed.len != 0;
+        if (geometry and patch.generation != self.generation) return error.StaleResult;
         if (patch.stream) |windows| return self.publishFull(patch, windows);
         if (patch.plan.reason != .none) return error.FullRefreshRequired;
         const next = patch.target orelse return error.StaleResult;
@@ -1244,6 +1407,16 @@ pub const Scene = struct {
         self.snapshot.releaseLocked();
         self.snapshot = next;
         self.preflight_enabled = patch.preflight_enabled;
+        // No-op and label-only patches have no authority over the frame.
+        if (!geometry) return;
+        if (self.reference_product != 0 and patch.reference_product == 0) {
+            if (self.frame) |*frame| frame.reference = .{ 0, 0, 0 };
+        }
+        self.reference_product = patch.reference_product;
+        self.unknown_origin = false;
+        // Replacement geometry may be packed in any order by the host.
+        // Keep the original row map only across moves and metadata edits.
+        if (patch.plan.prepare.len != 0 or patch.removed.len != 0) self.dropLayout();
         if (self.products != 0) {
             const count = @as(i128, self.products) + patch.plan.rendered_delta;
             self.products = @intCast(@max(1, count));
@@ -1273,6 +1446,7 @@ pub const Scene = struct {
         if (rebased and !windows.frame.fixed and windows.stats.rendered_products != 0) return error.FrameUnavailable;
         self.masters.deinit(self.allocator);
         self.masters = masters;
+        self.dropLayout();
         patch.target = null;
         self.snapshot.releaseLocked();
         self.snapshot = next;
@@ -1280,9 +1454,10 @@ pub const Scene = struct {
         self.cache = if (admission.enabled) .enabled else .disabled;
         self.bail = if (admission.bailed_out) .bailed else .clean;
         self.products = windows.stats.rendered_products;
-        if (rebased and self.frame == null and windows.frame.fixed) {
+        if (rebased and windows.frame.fixed) {
             self.frame = windows.frame;
-            self.reference_product = 0;
+            self.unknown_origin = false;
+            self.reference_product = patch.reference_product;
         }
         self.generation += 1;
     }
@@ -1315,6 +1490,8 @@ pub const Patch = struct {
     /// A full patch (`beginFull`): the stream of the whole target scene.
     /// The host pulls it to the end, then publishes the patch.
     stream: ?*live.Windows = null,
+    generation: u64 = 0,
+    reference_product: u64 = 0,
 
     pub fn reason(self: *const Patch) Reason {
         return self.plan.reason;
@@ -1348,6 +1525,8 @@ pub fn refresh(a: std.mem.Allocator, scene: *const Scene, target: *pin.Snapshot,
     const self = try a.create(Patch);
     errdefer a.destroy(self);
     self.* = .{ .allocator = a, .scene = scene.serial, .from = scene.snapshot.stamp, .to = target.stamp, .target = null, .plan = .{} };
+    self.generation = scene.generation;
+    self.reference_product = scene.reference_product;
     var displayed = try pin.Borrow.begin(scene.snapshot);
     defer displayed.end();
     var borrow = try pin.Borrow.begin(target);
@@ -1358,6 +1537,9 @@ pub fn refresh(a: std.mem.Allocator, scene: *const Scene, target: *pin.Snapshot,
     } else if (index) |reverse| {
         self.plan = try analyse(a, &displayed, &borrow, &scene.kinds, reverse, .{
             .limits = options.limits,
+            .layout = if (scene.layout) |*layout| layout else null,
+            .reference_product = scene.reference_product,
+            .limit_bytes = options.limit_bytes,
             .scene_products = scene.products,
             .preflight_enabled = scene.preflight_enabled,
             .cache = scene.cache,
@@ -1371,14 +1553,45 @@ pub fn refresh(a: std.mem.Allocator, scene: *const Scene, target: *pin.Snapshot,
     }
     errdefer self.plan.deinit(a);
     if (self.plan.reason == .none and scene.flags & prepared.prepare_flag_coordinate_to_origin != 0 and scene.frame == null) self.plan.reason = .frame;
-    if (self.plan.reason == .none and self.plan.prepare.len != 0) {
+    if (self.plan.moves) |moves| {
+        self.stats.peak_bytes = moves.bytes();
+        if (moves.fixed_origin) self.reference_product = 0;
+    } else if (self.plan.reason == .none and (self.plan.prepare.len != 0 or self.plan.deleted.len != 0)) ordinary: {
         var delta = try roles.Delta.build(context.delta_allocator, &borrow, context.role_base);
         defer delta.deinit(context.delta_allocator);
         var frame: ?RenderFrame = scene.frame;
+        const view: roles.View = .{ .base = context.role_base, .delta = &delta, .borrow = &borrow };
+        var capture_peak: u64 = 0;
+        // An unknown frame cannot be mixed with retained rows.
+        var switch_frame = scene.unknown_origin;
+        if (!switch_frame and scene.reference_product != 0 and scene.referenceAffected(&borrow, self.plan.prepare)) {
+            const displayed_frame = scene.frame.?;
+            const captured = try scene.captureFrame(view, displayed_frame.origin, .{
+                .limit_bytes = options.limit_bytes,
+                .cancellation = options.cancellation,
+                .peak = &capture_peak,
+            });
+            switch_frame = captured == null or captured.?.product != scene.reference_product or
+                !std.meta.eql(captured.?.frame.reference, displayed_frame.reference);
+        }
+        if (switch_frame) {
+            if (!try scene.sameRows(&borrow, self.plan.prepare, options, &capture_peak)) {
+                self.plan.reason = .frame;
+                self.stats.peak_bytes = capture_peak;
+                break :ordinary;
+            }
+            frame = .{ .fixed = true, .origin = scene.frame.?.origin };
+            self.reference_product = 0;
+        }
+        if (self.plan.prepare.len == 0) {
+            self.removed = try a.dupe(u64, self.plan.deleted);
+            self.stats.peak_bytes = capture_peak;
+            break :ordinary;
+        }
         const batch = try live.prepare(a, &borrow, .{
             .flags = scene.flags,
             .scope = .{ .selected = self.plan.prepare },
-            .index = .{ .base = context.role_base, .delta = &delta, .borrow = &borrow },
+            .index = view,
             .quality = scene.quality,
             .report = options.report,
             .cancellation = options.cancellation,
@@ -1387,6 +1600,7 @@ pub fn refresh(a: std.mem.Allocator, scene: *const Scene, target: *pin.Snapshot,
             .force_cache = scene.cache == .enabled and !self.preflight_enabled,
         }, &self.stats);
         errdefer batch.destroy();
+        self.stats.peak_bytes = @max(self.stats.peak_bytes, capture_peak);
         const admission = self.stats.admission;
         if (self.plan.counts.maps != 0 and (admission.bailed_out or (scene.cache == .disabled and admission.enabled))) {
             // The patch's cache ran unlike the displayed scene's.
@@ -1398,8 +1612,6 @@ pub fn refresh(a: std.mem.Allocator, scene: *const Scene, target: *pin.Snapshot,
             self.removed = try removals(a, &self.plan, &batch.result);
             self.batch = batch;
         }
-    } else if (self.plan.reason == .none) {
-        self.removed = try a.dupe(u64, self.plan.deleted);
     }
     target.retain();
     self.target = target;
@@ -1431,6 +1643,8 @@ pub fn beginFull(a: std.mem.Allocator, scene: *const Scene, target: *pin.Snapsho
     self.* = .{ .allocator = a, .scene = scene.serial, .from = scene.snapshot.stamp, .to = target.stamp, .target = null, .plan = .{ .reason = options.reason } };
     var local: live.StreamStats = .{};
     const stats = options.stats orelse &local;
+    // Match a full prepare with an explicit modelOrigin across windows.
+    const frame: ?RenderFrame = if (scene.frame) |current| .{ .fixed = true, .origin = current.origin } else null;
     self.stream = try live.Windows.create(a, target, .{
         .flags = scene.flags,
         .index = context.role_base,
@@ -1440,7 +1654,7 @@ pub fn beginFull(a: std.mem.Allocator, scene: *const Scene, target: *pin.Snapsho
         .quality = scene.quality,
         .cancellation = options.cancellation,
         .details = options.details,
-        .frame = scene.frame,
+        .frame = frame,
         .limit_bytes = options.limit_bytes,
     }, stats);
     self.preflight_enabled = stats.admission.preflight_enabled;

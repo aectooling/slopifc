@@ -13,7 +13,7 @@ import { profileSync, profileBytes } from './diagnostics/edit-profile.js'
 import { inspectEditing } from './snapshot/edit-inspection.js'
 import { buildEditLedger, buildEditLedgers, editLedgerElements, prepareEditLedger } from './snapshot/edit-ledger.js'
 import { modelEditingControl } from './core/model-access.js'
-import { nativePublishConsumed } from './core/geometry-options.js'
+import { nativePublishConsumed, refreshSources } from './core/geometry-options.js'
 import { withCallerSaveOwner } from './core/property-copies.js'
 import { driveDeleteIndex, yieldToEvents } from './core/delete-index.js'
 import { workerDeleteIndexPrepares } from './snapshot/worker-delete-index-controls.js'
@@ -244,6 +244,18 @@ async function handleOneShot(
   postResponse({ type: 'result', snapshot: wire }, { transfer })
 }
 
+function assertSessionModel(value: IfcModel | undefined): asserts value is IfcModel {
+  if (!value) throw new IfcInvalidStateError('the parser session is not open')
+}
+
+function assertEditable(value: IfcModel | undefined): asserts value is IfcModel {
+  if (!value || !['open', 'editing'].includes(value.getState())) throw new IfcInvalidStateError('enter editing first')
+}
+
+function geometryTransferables(renderData: import('./tables/render-data.types.js').IfcRenderData | undefined) {
+  return collectSnapshotTransferables({ renderData, metadata: undefined, grids: undefined })
+}
+
 async function handleSession(
   message: ParserWorkerSessionRequest,
 ): Promise<void> {
@@ -283,7 +295,7 @@ async function handleSession(
       return
     }
     case 'beginGeometryBatches': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       if (batches) throw new IfcInvalidStateError('geometry batches already begun; close them first')
       lastBatchReport = undefined
       lastBatchMemory = undefined
@@ -306,7 +318,7 @@ async function handleSession(
           batches = undefined
           postResponse({ type: 'geometryBatch', requestID, done: true, report, memory })
         } else {
-          const transfer = collectSnapshotTransferables({ renderData: result.value, metadata: undefined, grids: undefined })
+          const transfer = geometryTransferables(result.value)
           postResponse({
             type: 'geometryBatch', requestID, done: false,
             renderData: toRenderDataWire(result.value), report, memory,
@@ -321,7 +333,7 @@ async function handleSession(
     case 'cancelGeometryBatches':
     case 'closeGeometryBatches': {
       if (message.type === 'cancelGeometryBatches') {
-        if (!model) throw new IfcInvalidStateError('the parser session is not open')
+        assertSessionModel(model)
         batches?.cancel()
       } else closeBatches() // Closing remains idempotent even after session disposal.
       const report = batches?.getReport() ?? lastBatchReport
@@ -331,14 +343,15 @@ async function handleSession(
     }
     case 'viewGeometry':
     case 'editedGeometry': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       const geometry = message.type === 'viewGeometry' ? prepareSelectedViewGeometry(model, message.selection, message.options) : model.prepareEditedGeometry(message.options)
-      const transfer = collectSnapshotTransferables({ renderData: geometry.renderData, metadata: undefined, grids: undefined })
-      postResponse({ type: 'editedGeometry', requestID, geometry: { ...geometry, renderData: toRenderDataWire(geometry.renderData) } }, { transfer })
+      const transfer = geometryTransferables(geometry.renderData)
+      const layout = refreshSources.get(geometry.renderData.modelOrigin)
+      postResponse({ type: 'editedGeometry', requestID, layout, geometry: { ...geometry, renderData: toRenderDataWire(geometry.renderData) } }, { transfer })
       return
     }
     case 'beginEditedGeometryBatches': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       if (editedBatches) throw new IfcInvalidStateError('edited geometry batches already begun; close them first')
       editedBatches = model.iterEditedGeometry(message.options)
       postResponse({ type: 'editedGeometryBatchesBegun', requestID, pinnedRevision: editedBatches.revision })
@@ -355,7 +368,7 @@ async function handleSession(
           editedBatches = undefined
           postResponse({ type: 'editedGeometryBatch', requestID, done: true, stats, memory })
         } else {
-          const transfer = collectSnapshotTransferables({ renderData: result.value, metadata: undefined, grids: undefined })
+          const transfer = geometryTransferables(result.value)
           postResponse({ type: 'editedGeometryBatch', requestID, done: false, renderData: toRenderDataWire(result.value), stats, memory }, { transfer })
         }
       } catch (error) {
@@ -373,7 +386,7 @@ async function handleSession(
       return
     }
     case 'beginEditedGeometryStream': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       if (editedStream) throw new IfcInvalidStateError('an edited geometry stream is already active; close it first')
       cancelledStreams.delete(streamKey(undefined))
       editedStream = model.streamEditedGeometry(message.options)
@@ -406,7 +419,7 @@ async function handleSession(
         return
       }
       if (step.kind === 'batch') {
-        const transfer = collectSnapshotTransferables({ renderData: step.renderData, metadata: undefined, grids: undefined })
+        const transfer = geometryTransferables(step.renderData)
         postResponse({ type: 'editedGeometryStreamStep', requestID, step: 'batch', renderData: toRenderDataWire(step.renderData), summary: stream.getSummary() }, { transfer })
       } else {
         if (step.kind === 'done' && message.token === undefined && editedStream === stream) editedStream = undefined
@@ -432,29 +445,33 @@ async function handleSession(
       return
     }
     case 'editedGeometryStats': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       postResponse({ type: 'editedGeometryStats', requestID, stats: model.getEditedGeometryStats() })
       return
     }
     case 'geometryAdmission': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       postResponse({ type: 'geometryAdmission', requestID, admission: model.getGeometryAdmission() })
       return
     }
     case 'openRefreshScene': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
+      if (message.layout !== undefined && message.options.modelOrigin) refreshSources.set(message.options.modelOrigin, message.layout)
       postResponse({ type: 'refreshScene', requestID, scene: model.openGeometryRefreshScene(message.options) })
       return
     }
     case 'refreshGeometry': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       const refresh = model.refreshGeometry(message.scene, message.options)
-      if (refresh.kind === 'patch') {
-        const transfer = refresh.renderData === undefined ? [] : collectSnapshotTransferables({ renderData: refresh.renderData, metadata: undefined, grids: undefined })
-        postResponse({ type: 'refreshGeometry', requestID, refresh: { ...refresh, renderData: refresh.renderData === undefined ? undefined : toRenderDataWire(refresh.renderData) } }, { transfer })
+      if (refresh.kind === 'moves') {
+        postResponse({ type: 'refreshGeometry', requestID, refresh }, { transfer: [refresh.rows.buffer, refresh.matrices.buffer] })
+      } else if (refresh.kind === 'patch') {
+        const transfer = geometryTransferables(refresh.renderData)
+        postResponse({ type: 'refreshGeometry', requestID, layout: refresh.renderData && refreshSources.get(refresh.renderData.modelOrigin), refresh: { ...refresh, renderData: refresh.renderData === undefined ? undefined : toRenderDataWire(refresh.renderData) } }, { transfer })
       } else if (refresh.kind === 'full') {
-        const transfer = collectSnapshotTransferables({ renderData: refresh.geometry.renderData, metadata: undefined, grids: undefined })
-        postResponse({ type: 'refreshGeometry', requestID, refresh: { ...refresh, geometry: { ...refresh.geometry, renderData: toRenderDataWire(refresh.geometry.renderData) } } }, { transfer })
+        const transfer = geometryTransferables(refresh.geometry.renderData)
+        const layout = refreshSources.get(refresh.geometry.renderData.modelOrigin)
+        postResponse({ type: 'refreshGeometry', requestID, layout, refresh: { ...refresh, geometry: { ...refresh.geometry, renderData: toRenderDataWire(refresh.geometry.renderData) } } }, { transfer })
       } else if (refresh.kind === 'full_stream') {
         fullStreams.set(refresh.token, refresh)
         const { stream, ...wire } = refresh
@@ -463,7 +480,7 @@ async function handleSession(
       return
     }
     case 'publishRefresh': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       const stored = fullStreams.get(message.token)
       // A full-stream token is only ever published as one, with every check
       // below: never through the plain patch path, whatever `kind` claims.
@@ -481,7 +498,7 @@ async function handleSession(
       // The model refuses an undrained stream before reaching WASM; keep
       // the patch for a later publish or discard then.
       if (full && full.stream.getSummary()?.finished !== true) throw new IfcInvalidStateError('drain the full refresh stream before publishing it')
-      const request = full ?? { kind: 'patch', token: message.token, owner: message.owner, scene: message.patchScene, preparationKey: message.preparationKey } as import('./core/geometry-refresh.types.js').IfcGeometryRefresh
+      const request = full ?? { kind: message.kind ?? 'patch', token: message.token, owner: message.owner, scene: message.patchScene, preparationKey: message.preparationKey } as import('./core/geometry-refresh.types.js').IfcGeometryRefresh
       try {
         const scene = model.publishGeometryRefresh(message.scene, request)
         postResponse({ type: 'refreshScene', requestID, scene })
@@ -515,7 +532,7 @@ async function handleSession(
     }
     case 'prepare': {
       if (batches) throw new IfcInvalidStateError('close geometry batches before preparing')
-      if (model === undefined) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       if (snapshotReady || prepared !== undefined) {
         throw new IfcInvalidStateError('session.prepareSnapshot() may only be called once')
       }
@@ -551,7 +568,7 @@ async function handleSession(
         },
       })
       postResponse(
-        { type: 'snapshot', requestID, snapshot: wire },
+        { type: 'snapshot', requestID, snapshot: wire, layout: snapshot.renderData && refreshSources.get(snapshot.renderData.modelOrigin) },
         { transfer },
       )
       return
@@ -566,12 +583,12 @@ async function handleSession(
       return
     }
     case 'changeSummary': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       postResponse({ type: 'changeSummary', requestID, change: modelEditingControl(model).summary() })
       return
     }
     case 'refreshRevision': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       const control = modelEditingControl(model)
       const change = control.summary()
       const index = control.refresh(change, () => { resolver?.dispose(); resolver = undefined }, message.rebuild)
@@ -581,7 +598,7 @@ async function handleSession(
       return
     }
     case 'sessionEdit': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       let result
       try { result = dispatchSessionEdit(model, message.call) }
       finally { if (!isSessionEditRead(message.call.method)) { resolver?.dispose(); resolver = undefined } }
@@ -593,7 +610,7 @@ async function handleSession(
     case 'deleteEntities':
     case 'removeAddedPropertySet':
     case 'addPropertySet': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       // model.edit refreshes the model's owned semantics; discard the old resolver too.
       try {
         if (message.type === 'propertyValues') model.edit.setPropertyValues(message.edits, undefined, message.options)
@@ -614,7 +631,7 @@ async function handleSession(
       prepares.set(requestID, control)
       activePrepare = control
       try {
-        if (!model) throw new IfcInvalidStateError('the parser session is not open')
+        assertSessionModel(model)
         const edit = model.edit
         const info = await driveDeleteIndex(
           () => edit.advanceDeleteIndex(message.budget),
@@ -642,7 +659,7 @@ async function handleSession(
     }
     case 'releaseDeleteIndex':
     case 'deleteIndexInfo': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       const info = message.type === 'releaseDeleteIndex' ? model.edit.releaseDeleteIndex() : model.edit.getDeleteIndexInfo()
       postResponse({ type: 'deleteIndexInfo', requestID, info })
       return
@@ -655,13 +672,13 @@ async function handleSession(
       return
     }
     case 'inspectEdits': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       if (!message.expressIDs.length || message.expressIDs.length > 500) throw new IfcInvalidArgumentError('Inspect between 1 and 500 elements.')
       postResponse({ type: 'editInspections', requestID, inspections: message.expressIDs.map(expressID => inspectEditing(model!, { expressID }, revision)) })
       return
     }
     case 'inspectEdit': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       postResponse({ type: 'editInspection', requestID, inspection: inspectEditing(model, { expressID: message.expressID }, revision) })
       return
     }
@@ -671,12 +688,12 @@ async function handleSession(
       return
     }
     case 'propertyScope': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       postResponse({ type: 'propertyScope', requestID, scope: readPropertyScope(model, message.set, message.property, message.offset, message.includeIds) })
       return
     }
     case 'pullSave': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       // The worker's own owner counter is not the caller's: never default it.
       if (message.op === 'begin' && (!Number.isInteger(message.owner) || message.owner < 1)) throw new IfcInvalidArgumentError('beginSave needs the owner its caller drew.')
       if (message.op === 'begin') { const { chunkSize, options, owner } = message, edit = model.edit; postResponse({ type: 'pullSave', requestID, begun: withCallerSaveOwner(owner, () => edit.beginSave(chunkSize, options)) }); return }
@@ -692,7 +709,7 @@ async function handleSession(
       return
     }
     case 'saveBuffered': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       // The worker's own issuer counter is not the caller's: never default it.
       if (!Number.isInteger(message.owner) || message.owner < 1) throw new IfcInvalidArgumentError('saveBuffered needs the owner its caller drew.')
       const edit = model.edit, options = message.options
@@ -704,13 +721,13 @@ async function handleSession(
     case 'readView': {
       // M6 A1a: one bounded page or pin operation per queued request, so a
       // pin snapshots committed state between requests. Pages transfer.
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       const result = dispatchReadView(model, message.call)
       postResponse({ type: 'readView', requestID, result }, { transfer: readViewTransferables(result) })
       return
     }
     case 'clash': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       let clashReport
       try {
         clashReport = sessionClash(model, message.options)
@@ -729,7 +746,7 @@ async function handleSession(
     case 'compare': {
       // M7 C1b: one Compare call per queued request; a store streams its
       // Blob in bounded slices inside this request.
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       const result = await dispatchCompare(model, message.call, () => retired)
       // The SDK rejected this request when it disposed; post nothing.
       if (compareReplyClosed(message.call)) return
@@ -737,7 +754,7 @@ async function handleSession(
       return
     }
     case 'transform': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       const call = message.call
       const deadline = performance.now() + 16
       let result = dispatchTransform(model, call)
@@ -754,47 +771,47 @@ async function handleSession(
       return
     }
     case 'ids': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       postResponse({ type:'ids', requestID, result:dispatchIds(model,message.call) })
       return
     }
     case 'validate': {
       // M6 A1b: one validation or preflight per queued request, over pins
       // of committed state; the JSON crosses as a string.
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       postResponse({ type: 'validate', requestID, result: dispatchValidate(model, message.call) })
       return
     }
     case 'diff': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       postResponse({ type: 'diff', requestID, diff: model.edit.diff(message.baseline) })
       return
     }
     case 'editLedger': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       postResponse({ type: 'editLedger', requestID, ledger: buildEditLedger(model, message.baseline) })
       return
     }
     case 'editLedgers': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       postResponse({ type: 'editLedgers', requestID, ledgers: buildEditLedgers(model) })
       return
     }
     case 'ledgerElements': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       postResponse({ type: 'ledgerElements', requestID, elements: editLedgerElements(model, message.ids, message.options.filter, message.options.offset, message.options.limit) })
       return
     }
     case 'markSaved':
     case 'releaseSave': {
-      if (!model || !['open', 'editing'].includes(model.getState())) throw new IfcInvalidStateError('enter editing first')
+      assertEditable(model)
       if (message.type === 'markSaved') model.edit.markSaved(message.token, message.options)
       else { postResponse({ type: 'saveReleased', requestID, released: model.edit.releaseSave(message.token) }); return }
       postResponse({ type: 'saveAcknowledged', requestID })
       return
     }
     case 'clearHistoryPreflight': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       postResponse({ type: 'clearHistoryPreflight', requestID, preflight: modelEditingControl(model).canClearHistory() })
       return
     }
@@ -802,7 +819,7 @@ async function handleSession(
     case 'commit':
     case 'undo':
     case 'redo': {
-      if (!model) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       checkExpectedRevision(model.edit.getRevision(), message.options)
       const result = modelEditingControl(model).mutate(message.type, message.type === 'commit' ? message.edits : [], () => { resolver?.dispose(); resolver = undefined })
       revision = result.change.revision
@@ -830,12 +847,12 @@ async function handleSession(
       return
     }
     case 'sourceDigest': {
-      if (model === undefined) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       postResponse({ type: 'sourceDigest', requestID, digest: model.getSourceDigest() })
       return
     }
     case 'memoryStats': {
-      if (model === undefined) throw new IfcInvalidStateError('the parser session is not open')
+      assertSessionModel(model)
       postResponse({
         type: 'memoryStats', requestID, memoryStats: model.getMemoryStats(),
       })

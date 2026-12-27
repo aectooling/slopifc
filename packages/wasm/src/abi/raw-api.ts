@@ -97,7 +97,7 @@ export type {
  */
 export const SLOPIFC_LIVE_ABI_VERSION = 3
 /** The refresh exports (`slopifc_wasm_edit_refresh_version`) this package speaks. */
-export const SLOPIFC_REFRESH_ABI_VERSION = 2
+export const SLOPIFC_REFRESH_ABI_VERSION = 6
 
 export const RENDER_DESCRIPTOR_SIZE = 280
 export const METADATA_DESCRIPTOR_SIZE = 48
@@ -1065,23 +1065,32 @@ export function createWasmRawApi(
     return { ptr, len: encoded.length }
   }
 
-  /** LiveStatsV1 (`wasm/live_exports.zig`), 200 bytes at the scratch block. */
+  // All live statistics, batch, stream and refresh results use byte
+  // offsets in the same scratch block. Reacquire the view after growth.
+  const word = (offset: number) => dataView().getUint32(scratchPtr + offset, true)
+  const big = (offset: number) => dataView().getBigUint64(scratchPtr + offset, true)
+  const size = (offset: number) => Number(big(offset))
+  const triple = (offset: number): [number, number, number] => [0, 1, 2].map(i => dataView().getFloat64(scratchPtr + offset + i * 8, true)) as [number, number, number]
+  const readBatchMemory = (): import('./raw-api.types.js').RawBatchMemory => ({
+    outputPeak: word(0), scratchCurrent: word(4), scratchPeak: word(8),
+    contextCurrent: word(12), contextPeak: word(16), cacheCurrent: word(20),
+    consumerPinnedCurrent: word(24), consumerPinnedPeak: word(28), controlBytes: word(32),
+  })
+
+  /** LiveStatsV1 (`wasm/live_exports.zig`), 208 bytes at the scratch block. */
   const readLiveStats = (): import('./raw-api.types.js').RawLiveStats => {
-    const view = dataView()
-    const word = (offset: number) => view.getUint32(scratchPtr + offset, true)
-    const size = (offset: number) => Number(view.getBigUint64(scratchPtr + offset, true))
     if (word(0) !== 1 || word(4) !== 208) throw new IfcAbiError('incompatible live geometry statistics layout')
     return {
       topology: word(8) === 1 ? 'window' : 'hook',
       scope: word(12) === 1 ? 'selected' : 'full',
-      status: view.getInt32(scratchPtr + 16, true),
+      status: dataView().getInt32(scratchPtr + 16, true),
       normalMode: word(20) === 1 ? 'legacy_cached' : 'unknown',
       preflightEnabled: word(24) === 1,
       cacheEnabled: word(28) === 1,
       cacheBailedOut: word(32) === 1,
       instanceCount: word(36),
-      revision: view.getBigUint64(scratchPtr + 40, true),
-      storage: view.getBigUint64(scratchPtr + 48, true),
+      revision: big(40),
+      storage: big(48),
       closureRows: size(56), projectedRows: size(64), patchedRows: size(72),
       windowRows: size(80), windowBytes: size(88), unresolvedReferences: size(96),
       mappedItems: size(104), representationMaps: size(112),
@@ -1094,15 +1103,12 @@ export function createWasmRawApi(
 
   /** SceneInfoV1 (`wasm/refresh_exports.zig`), 120 bytes at the scratch block. */
   const readRefreshScene = (): import('./raw-api.types.js').RawRefreshSceneInfo => {
-    const view = dataView()
-    const word = (offset: number) => view.getUint32(scratchPtr + offset, true)
     if (word(0) !== 1 || word(4) !== 120) throw new IfcAbiError('incompatible refresh scene layout')
-    const triple = (offset: number): [number, number, number] => [0, 1, 2].map(i => view.getFloat64(scratchPtr + offset + i * 8, true)) as [number, number, number]
     return {
-      scene: word(8), preflightEnabled: word(12) === 1, cache: word(16) as 0 | 1 | 2, hasFrame: word(20) === 1, bail: word(24) as 0 | 1 | 2,
-      revision: view.getBigUint64(scratchPtr + 32, true), storage: view.getBigUint64(scratchPtr + 40, true),
-      owner: view.getBigUint64(scratchPtr + 48, true), referenceProduct: view.getBigUint64(scratchPtr + 56, true),
-      reference: triple(64), origin: triple(88), products: view.getBigUint64(scratchPtr + 112, true),
+      scene: word(8), preflightEnabled: word(12) === 1, cache: word(16) as 0 | 1 | 2, hasFrame: word(20), bail: word(24) as 0 | 1 | 2,
+      revision: big(32), storage: big(40),
+      owner: big(48), referenceProduct: big(56),
+      reference: triple(64), origin: triple(88), products: big(112),
     }
   }
 
@@ -1128,9 +1134,8 @@ export function createWasmRawApi(
   }
 
   const readStreamStep = (): import('./raw-api.types.js').RawStreamStep => {
-    const view = dataView()
-    const batch = view.getUint32(scratchPtr, true)
-    const state = view.getUint32(scratchPtr + 4, true)
+    const batch = word(0)
+    const state = word(4)
     if (state === 1) return { state: 'batch', batch }
     if (state === 2) return { state: 'pending' }
     if (state === 0) return { state: 'done' }
@@ -1139,12 +1144,7 @@ export function createWasmRawApi(
 
   const streamModes = ['base', 'window', 'walk'] as const
   const readStreamInfo = (): import('./raw-api.types.js').RawLiveStreamInfo => {
-    const view = dataView()
-    const word = (offset: number) => view.getUint32(scratchPtr + offset, true)
-    const big = (offset: number) => view.getBigUint64(scratchPtr + offset, true)
-    const size = (offset: number) => Number(big(offset))
     if (word(0) !== 1 || word(4) !== 232) throw new IfcAbiError('incompatible stream info layout')
-    const triple = (offset: number): [number, number, number] => [0, 1, 2].map(i => view.getFloat64(scratchPtr + offset + i * 8, true)) as [number, number, number]
     const mode = streamModes[word(8)]
     if (mode === undefined) throw new IfcAbiError('incompatible stream mode')
     return {
@@ -2626,7 +2626,7 @@ export function createWasmRawApi(
     },
     nextBatch(handle: number): number {
       check(requiredExport('slopifc_wasm_next_batch')(handle, scratchPtr))
-      return dataView().getUint32(scratchPtr, true)
+      return word(0)
     },
     batchDescriptor(handle: number): RawRenderDescriptor {
       if (scratchLen < RENDER_DESCRIPTOR_SIZE ||
@@ -2647,12 +2647,11 @@ export function createWasmRawApi(
     cancelBatches(handle: number) { check(requiredExport('slopifc_wasm_cancel_batches')(handle)) },
     batchMemory(handle: number): import('./raw-api.types.js').RawBatchMemory {
       check(requiredExport('slopifc_wasm_batch_memory_v1')(handle, scratchPtr))
-      const view = dataView()
-      return { outputPeak: view.getUint32(scratchPtr, true), scratchCurrent: view.getUint32(scratchPtr + 4, true), scratchPeak: view.getUint32(scratchPtr + 8, true), contextCurrent: view.getUint32(scratchPtr + 12, true), contextPeak: view.getUint32(scratchPtr + 16, true), cacheCurrent: view.getUint32(scratchPtr + 20, true), consumerPinnedCurrent: view.getUint32(scratchPtr + 24, true), consumerPinnedPeak: view.getUint32(scratchPtr + 28, true), controlBytes: view.getUint32(scratchPtr + 32, true) }
+      return readBatchMemory()
     },
     batchReport(handle: number): unknown {
       check(requiredExport('slopifc_wasm_batch_report_copy')(handle, scratchPtr))
-      const report = dataView().getUint32(scratchPtr, true)
+      const report = word(0)
       return withCleanup(() => {
         check(requiredExport('slopifc_wasm_batch_report_json')(report, scratchPtr))
         return JSON.parse(readStringSpan()) as unknown
@@ -2666,8 +2665,7 @@ export function createWasmRawApi(
      * identity on its first pin, as read views do; never reuse one across instances. */
     livePin(handle: number, nonce: bigint = viewNonce()): import('./raw-api.types.js').RawLivePin {
       check(requiredLiveExport('slopifc_wasm_edit_live_pin')(handle, BigInt.asUintN(64, nonce), scratchPtr))
-      const view = dataView()
-      return { id: view.getUint32(scratchPtr, true), revision: view.getBigUint64(scratchPtr + 8, true), storage: view.getBigUint64(scratchPtr + 16, true), owner: view.getBigUint64(scratchPtr + 24, true) }
+      return { id: word(0), revision: big(8), storage: big(16), owner: big(24) }
     },
     /** Every pin call passes the `owner` the pin reported (`RawLivePin.owner`); another model's pin is refused. */
     livePinRelease(handle: number, pin: number, owner: bigint): void {
@@ -2689,7 +2687,7 @@ export function createWasmRawApi(
         if (origin) for (let axis = 0; axis < 3; axis++) view.setFloat64(scratchPtr + 144 + axis * 8, origin[axis]!, true)
         if (owner === undefined) check(requiredLiveExport('slopifc_wasm_edit_live_prepare_view')(handle, pin, flags, ptr, count, scratchPtr + 128, scratchPtr))
         else check(requiredLiveExport('slopifc_wasm_edit_live_prepare')(handle, pin, BigInt.asUintN(64, owner), flags, ptr, count, scratchPtr + 128, scratchPtr))
-        return dataView().getUint32(scratchPtr, true)
+        return word(0)
       }, () => {
         if (count > 0) check(requiredExport('slopifc_wasm_ids_free')(ptr, count))
       })
@@ -2715,13 +2713,12 @@ export function createWasmRawApi(
     },
     liveNextBatch(handle: number): number {
       check(requiredLiveExport('slopifc_wasm_edit_live_next_batch')(handle, scratchPtr))
-      return dataView().getUint32(scratchPtr, true)
+      return word(0)
     },
     liveCloseBatches(handle: number): void { check(requiredLiveExport('slopifc_wasm_edit_live_close_batches')(handle)) },
     liveBatchMemory(handle: number): import('./raw-api.types.js').RawBatchMemory {
       check(requiredLiveExport('slopifc_wasm_edit_live_batch_memory')(handle, scratchPtr))
-      const view = dataView()
-      return { outputPeak: view.getUint32(scratchPtr, true), scratchCurrent: view.getUint32(scratchPtr + 4, true), scratchPeak: view.getUint32(scratchPtr + 8, true), contextCurrent: view.getUint32(scratchPtr + 12, true), contextPeak: view.getUint32(scratchPtr + 16, true), cacheCurrent: view.getUint32(scratchPtr + 20, true), consumerPinnedCurrent: view.getUint32(scratchPtr + 24, true), consumerPinnedPeak: view.getUint32(scratchPtr + 28, true), controlBytes: view.getUint32(scratchPtr + 32, true) }
+      return readBatchMemory()
     },
     /** The active live iterator's own statistics; later operations never change them. */
     liveBatchStats(handle: number): import('./raw-api.types.js').RawLiveStats {
@@ -2772,23 +2769,66 @@ export function createWasmRawApi(
       const version = exports.slopifc_wasm_edit_refresh_version
       return typeof version === 'function' && version() === SLOPIFC_REFRESH_ABI_VERSION
     },
+    refreshPrecision(vertices: Float32Array, indices: Uint32Array, stride: number, first: number, out: Float32Array, offset: number, sealed: boolean) {
+      const measure = exports.slopifc_wasm_edit_refresh_precision
+      if (!measure || !this.refreshSupported()) return
+      // Borrow a snapshot in place. An owned edited batch can also be
+      // prepared while sealed, when only the existing scratch is writable.
+      const borrowed = vertices.buffer === memory.buffer
+      const bytes = vertices.byteLength + indices.byteLength
+      const allocate = !borrowed && bytes > scratchLen - 28
+      if (allocate && sealed) return
+      try {
+        withIDs(allocate ? Math.ceil(bytes / 8) : 0, transfer => {
+          const ptr = transfer || scratchPtr + 28
+          const indexPtr = borrowed ? indices.byteOffset : ptr + vertices.byteLength
+          if (!borrowed) {
+            new Float32Array(memory.buffer, ptr, vertices.length).set(vertices)
+            new Uint32Array(memory.buffer, indexPtr, indices.length).set(indices)
+          }
+          check(measure(borrowed ? vertices.byteOffset : ptr, vertices.length, stride, indexPtr, indices.length, first, scratchPtr))
+          out.set(new Float32Array(memory.buffer, scratchPtr, 7), offset)
+        })
+      } catch (error) {
+        // Failure to allocate optional scratch must not lose a valid table.
+        if (!(error instanceof IfcOutOfMemoryError)) throw error
+      }
+    },
     /** `owner` is the pin's (`RawLivePin.owner`); another model's pin is refused. */
     refreshSceneOpen(handle: number, pin: number, owner: bigint, options: import('./raw-api.types.js').RawRefreshSceneOptions): import('./raw-api.types.js').RawRefreshSceneInfo {
       if (!Number.isInteger(options.flags) || options.flags < 0 || options.flags > 0xffffffff) throw new IfcInvalidArgumentError('refresh scene flags must be uint32')
       if (options.origin !== undefined && (options.origin.length !== 3 || options.origin.some(v => typeof v !== 'number' || !Number.isFinite(v)))) throw new IfcInvalidArgumentError('refresh scene origin must be three finite numbers')
       const base = scratchPtr + 512
       const view = dataView()
-      view.setUint32(base, 1, true)
+      view.setUint32(base, 3, true)
       view.setUint32(base + 4, options.flags >>> 0, true)
-      view.setUint32(base + 8, options.origin === undefined ? 0 : 1, true)
+      view.setUint32(base + 8, options.origin === undefined ? 0 : options.originKind ?? 1, true)
+      if (options.originKind === 4) {
+        view.setUint32(base + 68, base + 72, true)
+        for (let i = 0; i < 3; i++) view.setFloat64(base + 72 + i * 8, options.reference![i]!, true)
+      }
       view.setUint32(base + 12, options.cache, true)
       for (let i = 0; i < 3; i++) view.setFloat64(base + 16 + i * 8, options.origin?.[i] ?? 0, true)
       view.setBigUint64(base + 40, BigInt.asUintN(64, options.products), true)
       view.setBigUint64(base + 48, BigInt.asUintN(64, options.limitBytes), true)
       view.setUint32(base + 56, options.bail, true)
-      view.setUint32(base + 60, 0, true)
-      check(requiredLiveExport('slopifc_wasm_edit_refresh_scene_open')(handle, pin, BigInt.asUintN(64, owner), base, scratchPtr))
-      return readRefreshScene()
+      const instances = options.instances
+      const count = instances?.products.length ?? 0
+      if (instances && (instances.matrices.length !== 16 * count || instances.precision.length !== 7 * count)) {
+        throw new IfcInvalidArgumentError('refresh requires a matrix and precision summary per instance')
+      }
+      // 8-byte product ID, 64-byte matrix and 28-byte local bounds and radius.
+      return withIDs(Math.ceil(100 * count / 8), ptr => {
+        if (instances) {
+          new BigUint64Array(memory.buffer, ptr, count).set(instances.products)
+          new Float32Array(memory.buffer, ptr + 8 * count, 16 * count).set(instances.matrices)
+          new Float32Array(memory.buffer, ptr + 72 * count, 7 * count).set(instances.precision)
+        }
+        dataView().setUint32(base + 60, ptr, true)
+        dataView().setUint32(base + 64, count, true)
+        check(requiredLiveExport('slopifc_wasm_edit_refresh_scene_open')(handle, pin, BigInt.asUintN(64, owner), base, scratchPtr))
+        return readRefreshScene()
+      })
     },
     /** `owner` is the identity the scene reported (`RawRefreshSceneInfo.owner`); another model's is refused. */
     refreshSceneInfo(handle: number, scene: number, owner: bigint): import('./raw-api.types.js').RawRefreshSceneInfo {
@@ -2809,18 +2849,17 @@ export function createWasmRawApi(
       view.setUint32(base + 20, options.scenePercent >>> 0, true)
       view.setBigUint64(base + 24, BigInt.asUintN(64, options.limitBytes), true)
       check(requiredLiveExport('slopifc_wasm_edit_refresh')(handle, scene, BigInt.asUintN(64, owner), BigInt.asUintN(64, nonce), base, scratchPtr))
-      const out = dataView()
-      const word = (offset: number) => out.getUint32(scratchPtr + offset, true)
-      const big = (offset: number) => out.getBigUint64(scratchPtr + offset, true)
-      const size = (offset: number) => Number(big(offset))
-      if (word(0) !== 1 || word(4) !== 176) throw new IfcAbiError('incompatible refresh result layout')
+      if (word(0) !== 2 || word(4) !== 192) throw new IfcAbiError('incompatible refresh result layout')
       return {
-        patch: word(8), reason: word(12), batch: word(16), metadataOnly: word(20) === 1, indexBuilt: word(24) === 1,
-        prepareCount: word(28), removedCount: word(32), companionCount: word(36),
-        fromRevision: big(40), fromStorage: big(48), toRevision: big(56), toStorage: big(64), reasonID: big(72),
-        changedRows: size(80), geometryRows: size(88), metadataRows: size(96), overlayRows: size(104), visits: size(112),
-        affected: size(120), maps: size(128), deleted: size(136), peakBytes: size(144), retainedBytes: size(152), indexBytes: size(160),
-        pagesBefore: word(168), pagesAfter: word(172),
+        patch: word(8), reason: word(12), batch: word(16), metadataOnly: word(20) === 1,
+        fromRevision: big(40), toRevision: big(56), reasonID: big(72),
+        counts: {
+          changedRows: size(80), geometryRows: size(88), metadataRows: size(96), overlayRows: size(104),
+          visits: size(112), affected: size(120), maps: size(128), deleted: size(136), indexBuilt: word(24) === 1,
+          indexBytes: size(160), peakBytes: size(144), retainedBytes: size(152), pagesBefore: word(168), pagesAfter: word(172),
+        },
+        batchReference: word(188) ? triple(word(188) - scratchPtr) : undefined,
+        moveCount: word(176), moveRows: word(180), moveMatrices: word(184),
       }
     },
     /** Copied patch product IDs: 0 prepared, 1 removed, 2 companions, 3 deleted, 4 relabeled. */
@@ -2841,7 +2880,7 @@ export function createWasmRawApi(
     refreshFullBegin(handle: number, scene: number, owner: bigint, options: import('./raw-api.types.js').RawStreamOptions, nonce: bigint = viewNonce()): number {
       const base = writeStreamOptions(options)
       check(requiredLiveExport('slopifc_wasm_edit_refresh_full_begin')(handle, scene, BigInt.asUintN(64, owner), BigInt.asUintN(64, nonce), base, scratchPtr))
-      return dataView().getUint32(scratchPtr, true)
+      return word(0)
     },
     refreshFullNext(handle: number, patch: number, owner: bigint): import('./raw-api.types.js').RawStreamStep {
       check(requiredLiveExport('slopifc_wasm_edit_refresh_full_next')(handle, patch, BigInt.asUintN(64, owner), scratchPtr, scratchPtr + 4))

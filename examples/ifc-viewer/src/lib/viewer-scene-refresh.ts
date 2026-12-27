@@ -1,4 +1,4 @@
-import type { IfcGeometryPatch, IfcOwnedSnapshot, IfcRenderData } from '@aectooling/slopifc-wasm'
+import type { IfcGeometryMoves, IfcGeometryPatch, IfcOwnedSnapshot, IfcRenderData } from '@aectooling/slopifc-wasm'
 import { Matrix4 } from 'three'
 import type { LoadedIfc } from '../types'
 import { createViewerRenderResources, rootTransformFromRenderData } from './batched-mesh-groups'
@@ -7,7 +7,7 @@ import { clearIssueIdentityCache } from './geometry-issues'
 import { createGeometryRefresher, displayedSnapshot, type AppliedGeometryPatch, type GeometryRefresher } from './geometry-refresh'
 import { boundsFromRenderData, buildInstances, VIEWER_SNAPSHOT_OPTIONS } from './load-ifc'
 import { extractModelStructure } from './model-structure'
-import { patchRenderData, streamRenderData } from './patch-render-data'
+import { moveRenderData, patchRenderData, streamRenderData } from './patch-render-data'
 import { buildRoomsFromSnapshots } from './room-data'
 import { SectionOutlineController } from './section-outline-controller'
 import { resolveInstanceLevels } from './viewer-spatial'
@@ -37,7 +37,7 @@ export function createViewerSceneRefresh(model: LoadedIfc, isLive: () => boolean
   const valid = (revision: bigint) => !disposed && isLive() && BigInt(model.revision ?? 0) === revision
   const release = (task?: Promise<GeometryRefresher | undefined>) => task?.then(value => value?.dispose()).catch(() => {})
 
-  const stage = async (data: IfcRenderData, revision: bigint, patch?: IfcGeometryPatch): Promise<AppliedGeometryPatch | false> => {
+  const stage = async (data: IfcRenderData, revision: bigint, patch?: IfcGeometryPatch | IfcGeometryMoves): Promise<AppliedGeometryPatch | false> => {
     const previous = idsInScene(model)
     const structure = await session.readSceneStructure([...new Set(data.entities.typeIDs)], { expectedRevision: revision })
     if (!valid(revision)) return false
@@ -60,7 +60,8 @@ export function createViewerSceneRefresh(model: LoadedIfc, isLive: () => boolean
     const instances = resolveInstanceLevels(built.instances, levels)
     const rooms = buildRoomsFromSnapshots(structure.rooms, structure.productStructure, instances)
     const current = idsInScene({ instances, levels, grids, rooms })
-    const missing = new Set([...previous, ...(patch?.removed ?? []).map(Number)].filter(id => Number.isSafeInteger(id) && !current.has(id)))
+    const removedIDs = patch?.kind === 'patch' ? patch.removed.map(Number) : []
+    const missing = new Set([...previous, ...removedIDs].filter(id => Number.isSafeInteger(id) && !current.has(id)))
     // A product can lose its last mesh and still have a live IFC identity.
     // Only tombstones should lose selection or persisted visibility filters.
     const removed = new Set<number>()
@@ -92,7 +93,9 @@ export function createViewerSceneRefresh(model: LoadedIfc, isLive: () => boolean
         retire(oldDispose ?? (() => { oldCache?.(); oldSections.dispose(); oldResources.dispose() }))
         // The clash quick check re-checks these; a full stream has no product list.
         const changes = model.sceneChanges ??= { products: new Set(), full: false }
-        if (patch) for (const id of [...patch.products, ...patch.removed]) changes.products.add(Number(id))
+        if (patch?.kind === 'moves') {
+          for (const row of patch.rows) changes.products.add(Number(data.entities.expressIDs[data.instances.entityIndices[row]]))
+        } else if (patch) for (const id of [...patch.products, ...patch.removed]) changes.products.add(Number(id))
         else changes.full = true
         notify(removed)
       },
@@ -100,7 +103,7 @@ export function createViewerSceneRefresh(model: LoadedIfc, isLive: () => boolean
   }
 
   // Install a staged candidate as the displayed scene once native publication succeeds.
-  const candidateAt = async (data: IfcRenderData, revision: bigint, patch?: IfcGeometryPatch): Promise<AppliedGeometryPatch | false> => {
+  const candidateAt = async (data: IfcRenderData, revision: bigint, patch?: IfcGeometryPatch | IfcGeometryMoves): Promise<AppliedGeometryPatch | false> => {
     if (!valid(revision)) return false
     const candidate = await stage(data, revision, patch)
     if (!candidate) return false
@@ -108,7 +111,11 @@ export function createViewerSceneRefresh(model: LoadedIfc, isLive: () => boolean
   }
   // B1 patches first; any routed refresh streams the full scene (M6 PR 3).
   const controller: Promise<GeometryRefresher | undefined> = createGeometryRefresher(session, displayed, {
-    apply: patch => candidateAt(patch.metadataOnly ? displayed.renderData : patchRenderData(displayed.renderData, patch), patch.contentRevision, patch),
+    apply: patch => {
+      const data = displayed.renderData
+      const candidate = patch.kind === 'moves' ? moveRenderData(data, patch) : patch.metadataOnly ? data : patchRenderData(data, patch)
+      return candidateAt(candidate, patch.contentRevision, patch)
+    },
     applyFull: (batches, revision) => candidateAt(streamRenderData(batches, displayed.renderData), revision),
   }, { scene: renderOptions, refresh: { buildIndex: false, fullRefresh: 'stream' } }).catch(() => undefined)
   // Begin before the first structural edit so the safe plan can use indexed holders.

@@ -1,3 +1,4 @@
+import { refreshSources } from '../core/geometry-options.js'
 import { createEngine } from '../core/engine.js'
 import type { CreateSlopIfcOptions, IfcSource, SlopIfcEngine } from '../core/runtime.types.js'
 import type {
@@ -212,6 +213,9 @@ async function prepareSessionSnapshotWithProgress(
       ...(renderData === undefined ? {} : { renderData }),
       ...(metadata === undefined ? {} : { metadata }),
     })
+    // Only this owned copy has the prepared snapshot's instance order.
+    const source = renderData && refreshSources.get(renderData.modelOrigin)
+    if (source && snapshot.renderData) refreshSources.set(snapshot.renderData.modelOrigin, source)
     return { snapshot, prepared }
   } catch (error) {
     prepared.dispose()

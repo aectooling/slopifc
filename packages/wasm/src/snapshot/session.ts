@@ -16,7 +16,7 @@ import { registerSessionRefresh } from './session-internal.js'
 import type { EditValueInput, IfcAttributeEdit, IfcMutationResult } from './editing.types.js'
 import { createAsyncBatches, type BatchSnapshot } from './session-batches.js'
 import { fromRenderDataWire } from './render-data-wire.js'
-import { copyEditedOptions, createAsyncEditedGeometry, createAsyncEditedGeometryStream, copyStreamOptions, assertPatchScene, copyRefreshOptions, copySceneOptions } from '../core/geometry-options.js'
+import { copyEditedOptions, createAsyncEditedGeometry, createAsyncEditedGeometryStream, copyStreamOptions, assertPatchScene, copyRefreshOptions, copySceneOptions, refreshSources } from '../core/geometry-options.js'
 import type { IfcGeometryBatchMemory } from '../core/geometry-batches.types.js'
 import { workerInput } from './input-transfer.js'
 import { shouldUseWorker, startParserWorker, workerCrashMessage } from './parser-worker.js'
@@ -106,6 +106,12 @@ async function openWorkerSession(
    */
   /** This session's worker full refreshes: ownership, checked before anything changes. */
   const workerOwned = new WeakSet<object>()
+  // Layout IDs belong to this worker. Stream and scene frames carry
+  // their own reference but can never identify a one-shot table.
+  const layouts = new WeakMap<object, import('../core/geometry-options.js').RefreshSource>()
+  const rememberFrame = (frame: import('../core/geometry-stream.types.js').IfcGeometryStreamFrame | undefined) => {
+    if (frame && !refreshSources.has(frame.origin)) refreshSources.set(frame.origin, { origin: [...frame.origin], reference: [...frame.reference] })
+  }
   /** Worker full refreshes published or discarded: a later cancel changes nothing. */
   const workerSettled = new WeakSet<object>()
   /** Worker full refreshes cancelled through their stream: never published. */
@@ -127,7 +133,15 @@ async function openWorkerSession(
         const response = await request({ type: 'nextEditedGeometryStream', requestID: nextRequestID++, ...target })
         if (response.type !== 'editedGeometryStreamStep') throw new IfcParseError('unexpected edited geometry stream response')
         summary = response.summary ?? summary
-        if (response.step === 'batch') return { kind: 'batch' as const, renderData: fromRenderDataWire(response.renderData) }
+        if (response.step === 'batch') {
+          const renderData = fromRenderDataWire(response.renderData)
+          const frame = summary?.frame
+          if (frame) {
+            rememberFrame(frame)
+            refreshSources.set(renderData.modelOrigin, refreshSources.get(frame.origin)!)
+          }
+          return { kind: 'batch' as const, renderData }
+        }
         return { kind: response.step }
       },
       async () => {
@@ -141,7 +155,10 @@ async function openWorkerSession(
         if (response.type !== 'editedGeometryStreamClosed') throw new IfcParseError('unexpected edited geometry stream response')
         summary = response.summary ?? summary
       },
-      () => summary,
+      () => {
+        rememberFrame(summary?.frame)
+        return summary
+      },
       release,
       assertUsable,
       onCancel !== undefined,
@@ -350,14 +367,18 @@ async function openWorkerSession(
       try { response = await request({ type: 'viewGeometry', requestID: nextRequestID++, selection, options: copied }) }
       catch (error) { throw readViewError(error) }
       if (response.type !== 'editedGeometry') throw new IfcParseError('unexpected view geometry response')
-      return Object.freeze({ ...response.geometry, renderData: fromRenderDataWire(response.geometry.renderData) })
+      const renderData = fromRenderDataWire(response.geometry.renderData)
+      if (response.layout) layouts.set(renderData.modelOrigin, response.layout)
+      return Object.freeze({ ...response.geometry, renderData })
     },
     async prepareEditedGeometry(options) {
       assertUsable()
       const copied = copyEditedOptions(options)
       const response = await request({ type: 'editedGeometry', requestID: nextRequestID++, options: copied })
       if (response.type !== 'editedGeometry') throw new IfcParseError('unexpected edited geometry response')
-      return Object.freeze({ ...response.geometry, renderData: fromRenderDataWire(response.geometry.renderData) })
+      const renderData = fromRenderDataWire(response.geometry.renderData)
+      if (response.layout !== undefined) layouts.set(renderData.modelOrigin, response.layout)
+      return Object.freeze({ ...response.geometry, renderData })
     },
     async iterEditedGeometry(options) {
       assertUsable()
@@ -409,9 +430,11 @@ async function openWorkerSession(
     },
     async openGeometryRefreshScene(options) {
       assertUsable()
-      const copied = copySceneOptions(options)
-      const response = await request({ type: 'openRefreshScene', requestID: nextRequestID++, options: copied })
+      const copied = copySceneOptions(options, layouts)
+      const layout = copied.modelOrigin === undefined ? undefined : layouts.get(copied.modelOrigin)
+      const response = await request({ type: 'openRefreshScene', requestID: nextRequestID++, options: copied, layout })
       if (response.type !== 'refreshScene') throw new IfcParseError('unexpected geometry refresh response')
+      if (!response.scene.frame?.unverified) rememberFrame(response.scene.frame)
       return response.scene
     },
     async refreshGeometry(scene, options) {
@@ -420,8 +443,17 @@ async function openWorkerSession(
       const response = await request({ type: 'refreshGeometry', requestID: nextRequestID++, scene, options: copied })
       if (response.type !== 'refreshGeometry') throw new IfcParseError('unexpected geometry refresh response')
       const wire = response.refresh
-      if (wire.kind === 'patch') return Object.freeze({ ...wire, renderData: wire.renderData === undefined ? undefined : fromRenderDataWire(wire.renderData) })
-      if (wire.kind === 'full') return Object.freeze({ ...wire, geometry: Object.freeze({ ...wire.geometry, renderData: fromRenderDataWire(wire.geometry.renderData) }) })
+      if (wire.kind === 'moves') return Object.freeze(wire)
+      if (wire.kind === 'patch') {
+        const renderData = wire.renderData && fromRenderDataWire(wire.renderData)
+        if (renderData && response.layout) layouts.set(renderData.modelOrigin, response.layout)
+        return Object.freeze({ ...wire, renderData })
+      }
+      if (wire.kind === 'full') {
+        const renderData = fromRenderDataWire(wire.geometry.renderData)
+        if (response.layout !== undefined) layouts.set(renderData.modelOrigin, response.layout)
+        return Object.freeze({ ...wire, geometry: Object.freeze({ ...wire.geometry, renderData }) })
+      }
       if (wire.kind === 'full_stream') {
         const { summary, ...rest } = wire
         let wrapped: import('../core/geometry-refresh.types.js').IfcAsyncGeometryFullStream
@@ -454,10 +486,11 @@ async function openWorkerSession(
         workerSettled.add(refresh)
         await refresh.stream.close().catch(() => {})
       }
+      if (!response.scene.frame?.unverified) rememberFrame(response.scene.frame)
       return response.scene
     },
     async discardGeometryRefresh(refresh) {
-      if (refresh.kind !== 'patch' && refresh.kind !== 'full_refresh_required' && refresh.kind !== 'full_stream') return
+      if (refresh.kind !== 'moves' && refresh.kind !== 'patch' && refresh.kind !== 'full_refresh_required' && refresh.kind !== 'full_stream') return
       assertWorkerOwned(refresh)
       if (refresh.kind === 'full_stream') {
         if (workerSettled.has(refresh) || workerCancelled.has(refresh)) return
@@ -540,6 +573,7 @@ async function openWorkerSession(
           throw new IfcParseError('parser worker returned an unexpected response')
         }
         const snapshot = fromSnapshotWire(response.snapshot)
+        if (response.layout !== undefined && snapshot.renderData) layouts.set(snapshot.renderData.modelOrigin, response.layout)
         snapshotReady = true
         return snapshot
       } catch (error) {
