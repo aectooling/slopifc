@@ -405,6 +405,18 @@ public sealed partial class IfcEditModel
         }
     }
 
+    private static readonly UTF8Encoding HeaderNameEncoding = new(false, true);
+
+    private static NativeSpan HeaderName(EditInputs inputs, string? name)
+    {
+        if (name is null) return default;
+        try { return inputs.Pin(HeaderNameEncoding.GetBytes(name)); }
+        catch (EncoderFallbackException)
+        {
+            throw new IfcEditException(IfcEditErrorCode.InvalidValue, "InvalidHeaderStamp: Name contains an unpaired UTF-16 surrogate.");
+        }
+    }
+
     private static EditHeaderFields HeaderFields(EditInputs inputs, IfcHeaderStamp stamp) => new()
     {
         Flags = (stamp.Description is null ? 0u : 1u) | (stamp.Organizations is null ? 0u : 2u) |
@@ -412,7 +424,7 @@ public sealed partial class IfcEditModel
         Description = inputs.Pin(stamp.Description?.Select(inputs.Text).ToArray()),
         Organizations = inputs.Pin(stamp.Organizations?.Select(inputs.Text).ToArray()),
         PreprocessorVersion = inputs.Text(stamp.PreprocessorVersion),
-        Name = inputs.Text(stamp.Name),
+        Name = HeaderName(inputs, stamp.Name),
     };
 
     private static EditHeaderStamp HeaderInput(EditInputs inputs, IfcHeaderStamp stamp) => new()

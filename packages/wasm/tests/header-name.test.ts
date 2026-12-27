@@ -1,10 +1,17 @@
+import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { expect, it } from 'vitest'
 import { createSlopIfc } from '../src/index.js'
 
 const wasmBinary = readFileSync(new URL('../dist/slopifc.wasm', import.meta.url))
 const stamp = { timestamp: '2026-01-01T00:00:00Z', authors: ['Anne'], originatingSystem: 'CAD' }
 const named = "FILE_NAME('O''Brien-\\X2\\99C5\\X0\\.ifc',"
+
+it('snapshots inherited stamp getters in local and packaged worker sessions', async () => {
+  await promisify(execFile)('bun', [fileURLToPath(new URL('fixtures/header-name.mjs', import.meta.url))])
+}, 30_000)
 
 it('updates the FILE_NAME name during bootstrap and as an undoable stamp', async () => {
   const runtime = await createSlopIfc({ wasmBinary })

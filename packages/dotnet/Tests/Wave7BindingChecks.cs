@@ -377,13 +377,29 @@ internal static class Wave7BindingChecks
     private static void CheckIssue126HeaderName(Action<bool, string> check)
     {
         const string timestamp = "2026-01-01T00:00:00Z";
+        using (var empty = IfcEditModel.Create())
+        {
+            using var before = empty.SaveBuffered();
+            var revision = empty.GetRevision();
+            foreach (var name in new[] { "x\ud800.ifc", "x\udc00.ifc" })
+            {
+                var invalid = new IfcHeaderStamp(timestamp, ["Anne"], "CAD") { Name = name, Description = ["Changed"] };
+                Throws<IfcEditException>(() => empty.Bootstrap(new("Station") { Header = invalid }), check,
+                    "#126 invalid bootstrap name", e => e.Code == IfcEditErrorCode.InvalidValue && e.Message.Contains("Name"));
+                Throws<IfcEditException>(() => empty.StampHeader(invalid), check,
+                    "#126 invalid stamp name", e => e.Code == IfcEditErrorCode.InvalidValue && e.Message.Contains("Name"));
+                using var after = empty.SaveBuffered();
+                check(empty.GetRevision() == revision && after.Bytes.AsSpan().SequenceEqual(before.Bytes),
+                    "#126 malformed names leave revision and bytes unchanged");
+            }
+        }
         using var model = IfcEditModel.Create(IfcEditSchema.Ifc4,
             new IfcBootstrapOptions("Station") { Header = new(timestamp) { Name = "station.ifc" } }, out _, timestamp);
         using var original = model.SaveBuffered();
         check(Encoding.UTF8.GetString(original.Bytes).Contains("FILE_NAME('station.ifc',"), "#126 bootstrap name");
-        model.StampHeader(new(timestamp) { Name = "O'Brien-駅.ifc" });
+        model.StampHeader(new(timestamp) { Name = "O'Brien-駅-🚉.ifc" });
         using var named = model.SaveBuffered();
-        const string expected = @"FILE_NAME('O''Brien-\X2\99C5\X0\.ifc',";
+        const string expected = @"FILE_NAME('O''Brien-\X2\99C5\X0\-\X4\0001F689\X0\.ifc',";
         check(Encoding.UTF8.GetString(named.Bytes).Contains(expected), "#126 escaped name");
         model.Undo();
         using var undone = model.SaveBuffered();

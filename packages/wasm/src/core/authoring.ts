@@ -153,11 +153,31 @@ const text = (value: string): EditValue => ({ kind: 'string', value })
 const list = (values: readonly EditValue[]): EditValue => ({ kind: 'list', values })
 const omitted: EditValue = { kind: 'omitted' }
 
-export function encodeHeaderStamp(stamp: IfcHeaderStamp): EditValue {
+function checkHeaderStampKeys(stamp: IfcHeaderStamp): void {
   for (const key of Object.keys(stamp)) {
     if (!['timestamp', 'authors', 'originatingSystem', 'description', 'organizations', 'preprocessorVersion', 'name'].includes(key))
       throw new IfcInvalidArgumentError(`Unknown header stamp field: ${key}`)
   }
+}
+
+// Snapshot getters before handing a request to an async session or worker.
+export function copyHeaderStamp(stamp: IfcHeaderStamp): IfcHeaderStamp {
+  checkHeaderStampKeys(stamp)
+  const { timestamp, authors, originatingSystem, name, description, organizations, preprocessorVersion } = stamp
+  const strings = (items: readonly string[]) => {
+    if (!Array.isArray(items)) throw new IfcInvalidArgumentError('Expected an array of header strings')
+    return [...items]
+  }
+  const copy: IfcHeaderStamp = { timestamp, authors: strings(authors), originatingSystem }
+  if (name !== undefined) copy.name = name
+  if (description !== undefined) copy.description = strings(description)
+  if (organizations !== undefined) copy.organizations = strings(organizations)
+  if (preprocessorVersion !== undefined) copy.preprocessorVersion = preprocessorVersion
+  return copy
+}
+
+export function encodeHeaderStamp(stamp: IfcHeaderStamp): EditValue {
+  checkHeaderStampKeys(stamp)
   const fields = [text(stamp.timestamp), list(stamp.authors.map(text)), text(stamp.originatingSystem)]
   if (stamp.description !== undefined || stamp.organizations !== undefined || stamp.preprocessorVersion !== undefined || stamp.name !== undefined) {
     fields.push(stamp.description === undefined ? omitted : list(stamp.description.map(text)),

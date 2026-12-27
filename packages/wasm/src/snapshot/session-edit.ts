@@ -9,7 +9,7 @@ import { copyArray, copyBytes, copyEditValue } from '../abi/edit-values.js'
 import { copyPropertyEdits } from '../core/property-copies.js'
 import type { IfcPropertyEditor } from '../core/property-editor.js'
 import { brepEncoding, copyAnalyticBrepColumns, copyMappedItemColumns, copyProductColumns, copySweptSolidColumns, builderAbortReason } from '../core/builders.js'
-import { copyPlacedProduct } from '../core/authoring.js'
+import { copyHeaderStamp, copyPlacedProduct } from '../core/authoring.js'
 import type { readSceneStructure } from './session-edit-dispatch.js'
 
 type Methods = {
@@ -204,7 +204,7 @@ function copySessionEdit(call: SessionEditCall): SessionEditCall {
     case 'stampHeader': {
       const [stamp, options] = call.args
       const settings = copyMutationOptions(options)
-      return { method: call.method, args: [structuredClone(stamp), settings] }
+      return { method: call.method, args: [copyHeaderStamp(stamp), settings] }
     }
     case 'addAnalyticBreps': {
       const [columns, options] = call.args
