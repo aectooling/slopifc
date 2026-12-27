@@ -1,6 +1,8 @@
 # Roof heights at project XY coordinates
 
-Pass the whole set of points in one call. The model prepares the selected geometry once from the current committed revision. This also works on imported geometry without recognizing an authoring recipe.
+Call `model.edit.roofAt()` while the model is open or editing. Pass the whole set of points in one call. The model prepares the selected geometry once from the current committed revision. This also works on imported geometry without recognizing an authoring recipe.
+
+If you plan to call `model.prepare()`, run the direct query first. Preparation seals the model. While it is sealed, pass `prepared.renderData` to [`roofAtGeometry`](#prepared-worker-and-historical-geometry) before disposing the prepared scene. The direct query is available again after `model.enterEditing()`.
 
 ```ts
 const hits = model.edit.roofAt({

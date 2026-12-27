@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
-import { createSlopIfc, IfcInvalidArgumentError, roofAtGeometry, type IfcRenderData } from '../src/index.js'
+import { createSlopIfc, IfcInvalidArgumentError, IfcInvalidStateError, roofAtGeometry, type IfcRenderData } from '../src/index.js'
 
 const runtime = createSlopIfc({ wasmBinary: readFileSync(new URL('../dist/slopifc.wasm', import.meta.url)) })
 
@@ -92,6 +92,19 @@ it('leaves holes empty even with void bodies present and includes the rim and co
   } finally { model.close() }
 })
 
+it('uses the prepared scene while sealed and supports direct queries again after entering editing', async () => {
+  const model = await (await runtime).open(new TextEncoder().encode(cutRoof))
+  try {
+    const points = [[10, -2], [12, -2]] as const
+    const expected = model.edit.roofAt({ roofId: 20, points })
+    const { renderData } = await model.prepare()
+    expect(() => model.edit.roofAt({ roofId: 20, points })).toThrow(IfcInvalidStateError)
+    expect(roofAtGeometry({ renderData: renderData!, productIds: [20], points })).toEqual(expected)
+    model.enterEditing()
+    expect(model.edit.roofAt({ roofId: 20, points })).toEqual(expected)
+  } finally { model.close() }
+})
+
 it('resolves mapped slabs by batch-local entity index and restores each preparation origin', async () => {
   const mapped = readFileSync(new URL('../../../src/slopifc/testing/geometry.ifc.txt', import.meta.url), 'utf8')
     .replaceAll('IFCCOLUMN(', 'IFCSLAB(').replaceAll('.COLUMN.', '.ROOF.')
@@ -164,6 +177,22 @@ async function meshFactory(origin: readonly [number, number, number], u: number,
     worldFromModel: Float64Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...origin, 1),
   })
 }
+
+it('keeps the one micrometre tie inclusive on horizontal faces and snapped edges', async () => {
+  const vertices = [0, 0, 0, 10, 0, 0, 0, 10, 0]
+  // Use distinct f64 world origins so the separation survives float32 mesh storage.
+  const low = (await meshFactory([0, 0, 0], 1, 0, 1))(8n, 0, vertices, [1, 2, 3])
+  const points = [[1.66, 0], [1.66, 0.25], [1.66, -9e-7], [1.66, -1.1e-6]] as const
+  const ulp = 2 ** -72 // One double-precision step at 1e-6.
+  for (const dz of [1e-6, 1e-6 - ulp, 1e-6 + ulp]) {
+    const high = (await meshFactory([0, 0, dz], 1, 0, 1))(18n, 0, vertices, [1, 2, 3])
+    const upper = { slabId: 18n, top: dz, underside: dz }
+    const winner = dz <= 1e-6 ? { slabId: 8n, top: 0, underside: 0 } : upper
+    const renderData = [high, low]
+    expect(roofAtGeometry({ renderData, productIds: [8, 18], points })).toEqual([winner, winner, winner, null])
+    expect(roofAtGeometry({ renderData, productIds: [18], points })).toEqual([upper, upper, upper, null])
+  }
+})
 
 it('preserves the plane z=x on both sides of a thin shared seam', async () => {
   const mesh = await meshFactory([0, 0, 0], 1, 0, 1)

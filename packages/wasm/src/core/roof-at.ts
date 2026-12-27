@@ -148,7 +148,7 @@ function nearestEdgeHeight(x: number, y: number, a: IfcPoint3, b: IfcPoint3, c: 
     const distanceSquared = (px - t * dx) ** 2 + (py - t * dy) ** 2
     if (distanceSquared <= best) {
       best = distanceSquared
-      height = (1 - t) * p[2] + t * q[2]
+      height = t <= 0.5 ? p[2] + t * (q[2] - p[2]) : q[2] + (1 - t) * (p[2] - q[2])
     }
   }
   edge(a, b)
@@ -184,10 +184,15 @@ function triangle(points: Sample[], slabId: bigint, p: IfcPoint3, q: IfcPoint3, 
     const c = (ux * (y - ay) - uy * (x - ax)) / det
     const a = 1 - b - c
     if (a < -ea || b < -eb || c < -ec) continue
-    const z = a >= 0 && b >= 0 && c >= 0
-      ? (a * az + b * bz + c * cz) / (a + b + c)
-      : nearestEdgeHeight(x, y, p, q, r)
-    if (z === undefined) continue
+    // Anchor at the largest weight and interpolate differences. Constant
+    // heights stay exact, including at the inclusive one-micrometre tie.
+    let z: number | undefined
+    if (a < 0 || b < 0 || c < 0) {
+      z = nearestEdgeHeight(x, y, p, q, r)
+      if (z === undefined) continue
+    } else if (a >= b && a >= c) z = az + (b * (bz - az) + c * (cz - az))
+    else if (b >= c) z = bz + (a * (az - bz) + c * (cz - bz))
+    else z = cz + (a * (az - cz) + b * (bz - cz))
     const hit = hits.get(slabId)
     if (!hit) hits.set(slabId, { slabId, top: z, underside: z })
     else {
