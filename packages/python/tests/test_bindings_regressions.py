@@ -555,10 +555,16 @@ def test_detect_room_boundary_opened_file_matches_created_and_scales_cleanly(tmp
             "create_straight_wall", storey_id=storey, name="W", start=a, end=b, base_z=0, thickness=0.1, height=2.8
         )["wall_id"]
         rooms = 30
-        for y in (0, 5):
-            wall(at.storey, (0, y), (3.6 * rooms, y))
-        for k in range(rooms + 1):
-            wall(at.storey, (3.6 * k, 0), (3.6 * k, 5))
+        long_walls = [wall(at.storey, (0, y), (3.6 * rooms, y)) for y in (0, 5)]
+        cross_walls = [wall(at.storey, (3.6 * k, 0), (3.6 * k, 5)) for k in range(rooms + 1)]
+        expected_ids = {*long_walls, *cross_walls[:2]}
+
+        def assert_first_room(result):
+            assert len(result["wall_ids"]) == len(expected_ids) == 4
+            assert set(result["wall_ids"]) == expected_ids
+            # Clear dimensions exclude half the wall thickness on each side.
+            assert result["area"] == pytest.approx((3.6 - 0.1) * (5 - 0.1), rel=1e-9)
+
         far = Ref(wall(do("create_storey", building_id=at.building, name="1", elevation=3.0)["id"], (0, 0), (9, 0)))
         with model.transaction() as tx:
             for i in range(2000):
@@ -566,6 +572,7 @@ def test_detect_room_boundary_opened_file_matches_created_and_scales_cleanly(tmp
                 tx.create_typed("IfcRelVoidsElement", [f"1{i:021d}", None, None, None, far, product])
 
         created = model.execute_bim_query("detect_room_boundary", {"storey_id": at.storey, "point": (1.8, 2.5)})
+        assert_first_room(created)
         path = tmp_path / "rooms.ifc"
         model.save(path)
 
@@ -573,9 +580,12 @@ def test_detect_room_boundary_opened_file_matches_created_and_scales_cleanly(tmp
         t0 = time.perf_counter()
         opened = again.execute_bim_query("detect_room_boundary", {"storey_id": at.storey, "point": (1.8, 2.5)})
         elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert_first_room(opened)
         assert opened["wall_ids"] == created["wall_ids"]
         assert math.isclose(opened["area"], created["area"], rel_tol=1e-9)
         assert elapsed_ms < 50.0
         again.prepare_reference_index()
         indexed = again.execute_bim_query("detect_room_boundary", {"storey_id": at.storey, "point": (1.8, 2.5)})
+        assert_first_room(indexed)
         assert indexed["wall_ids"] == created["wall_ids"]
+        assert math.isclose(indexed["area"], created["area"], rel_tol=1e-9)
