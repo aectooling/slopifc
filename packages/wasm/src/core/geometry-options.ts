@@ -301,18 +301,29 @@ export function validateRefreshOptions(options: IfcGeometryRefreshOptions) {
   if (options.fullMaxRequestBytes !== undefined) resolveRequestCap(options.fullMaxRequestBytes)
   return native
 }
+
+function copyRefreshRecord<T extends IfcGeometryRefreshOptions | IfcGeometryRefreshSceneOptions>(options: T | undefined, name: string): T {
+  if (options === undefined) return {} as T
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new IfcInvalidArgumentError(`${name} options must be an object`)
+  return { ...options }
+}
+
 /** Read caller options once and validate them, before they cross a worker boundary. */
 export function copyRefreshOptions(options: IfcGeometryRefreshOptions | undefined): IfcGeometryRefreshOptions {
-  if (options === undefined) return {}
-  if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new IfcInvalidArgumentError('refresh options must be an object')
-  const copy = { ...options }
+  const copy = copyRefreshRecord(options, 'refresh')
   validateRefreshOptions(copy)
   return copy
 }
 
 // A full preparation owns an instance order. Stream and scene frames
 // carry only the reference. Neither record retains the geometry.
-export type RefreshSource = { id?: number; origin: readonly number[]; reference?: readonly number[] | undefined }
+export type RefreshSource = {
+  id?: number
+  revision?: bigint
+  key?: string
+  origin: readonly number[]
+  reference?: readonly number[] | undefined
+}
 export const refreshSources = new WeakMap<object, RefreshSource>()
 let nextLayoutID = 1
 
@@ -321,17 +332,15 @@ export function rememberBatch(origin: Float64Array, reference: readonly number[]
   refreshSources.set(origin, { origin: [...origin], reference })
 }
 
-export function refreshSource(origin: Float64Array, fixed = false): RefreshSource {
-  const source = refreshSources.get(origin) ?? { id: nextLayoutID++, origin: [...origin], reference: fixed ? [0, 0, 0] : undefined }
+export function refreshSource(origin: Float64Array, revision: bigint, key: string, fixed = false): RefreshSource {
+  const source = refreshSources.get(origin) ?? { id: nextLayoutID++, revision, key, origin: [...origin], reference: fixed ? [0, 0, 0] : undefined }
   refreshSources.set(origin, source)
   return source
 }
 
 /** Read scene options once, copying `modelOrigin` by index. */
 export function copySceneOptions(options: IfcGeometryRefreshSceneOptions | undefined, layouts = refreshSources): IfcGeometryRefreshSceneOptions {
-  if (options === undefined) return {}
-  if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new IfcInvalidArgumentError('refresh scene options must be an object')
-  const copy = { ...options }
+  const copy = copyRefreshRecord(options, 'refresh scene')
   if (copy.modelOrigin !== undefined) {
     const origin = copy.modelOrigin
     copy.modelOrigin = triple(origin, 'modelOrigin')

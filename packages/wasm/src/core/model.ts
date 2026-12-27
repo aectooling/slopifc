@@ -17,7 +17,7 @@ import type { CurveQualityOptions } from './prepare-options.types.js'
 import { createGeometryBatchIterator } from './geometry-batches.js'
 import type { IfcGeometryBatchIterator, IfcGeometryBatchOptions } from './geometry-batches.types.js'
 import { createEditedGeometryIterator, editedGeometryAdmission, lastEditedGeometryStats, prepareEditedGeometry, pinCurrent } from './edited-geometry.js'
-import { copyEditedOptions, resolveBatchLimits, validateEditedOptions, assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed, copyStreamFrame, copyStreamOptions, resolveWindowBytes, refreshSources, rememberBatch } from './geometry-options.js'
+import { copyEditedOptions, resolveBatchLimits, validateEditedOptions, assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed, copyStreamFrame, copyStreamOptions, resolveWindowBytes, refreshSource, refreshSources, rememberBatch } from './geometry-options.js'
 import type { IfcGeometryPrepareOptions, IfcViewGeometryOptions, IfcEditedGeometryBatchOptions, IfcEditedGeometryIterator, IfcEditedGeometryOptions } from './edited-geometry.types.js'
 import { captureRefreshInstances, openGeometryRefreshScene, refreshEditedGeometry, sceneOf } from './geometry-refresh.js'
 import { createEditedGeometryStream } from './geometry-stream.js'
@@ -122,6 +122,8 @@ function prepareFlags(resolved: ReturnType<typeof resolvePrepareOptions>) {
   return flags
 }
 
+let nextModelID = 1
+
 export function createIfcModel(
   initialRaw: WasmRawApi,
   initialMemory: WebAssembly.Memory,
@@ -167,7 +169,12 @@ export function createIfcModel(
   }
   let configuredQuality: Required<CurveQualityOptions> | null | undefined
   const sceneQualities = new Map<number, { quality: Required<CurveQualityOptions> | null; explicit: boolean }>()
-  let snapshotRenderFlags: number | undefined
+  // Worker layout IDs are already session-local. Within one JS realm
+  // distinguish independent models even when both are at revision zero.
+  const modelID = nextModelID++
+  const refreshKey = (flags: number, quality: Required<CurveQualityOptions> | null) =>
+    [modelID, flags, quality?.chordErrorMetres, quality?.maxAngleRadians, quality?.maxSegments].join('/')
+  let snapshotKey: string | undefined
   let sealedDescriptor: Uint8Array | undefined
   let snapshotLayout: ReturnType<typeof captureRefreshInstances> | undefined
   let editedLayout: ReturnType<typeof captureRefreshInstances> | undefined
@@ -586,7 +593,7 @@ export function createIfcModel(
       applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
       const result = prepareEditedGeometry(activeRaw, requireMemory(), handle, request.flags, request.ids, request.cap, request.expected, request.options.modelOrigin)
       if (result.scope === 'selected' && request.options.modelOrigin) rememberBatch(result.renderData.modelOrigin)
-      if (result.scope === 'full') editedLayout = captureRefreshInstances(activeRaw, result.renderData, result.revision, request.flags, request.curveQuality, state === 'sealed', request.options.modelOrigin !== undefined)
+      if (result.scope === 'full') editedLayout = captureRefreshInstances(activeRaw, result.renderData, result.revision, refreshKey(request.flags, request.curveQuality), state === 'sealed', request.options.modelOrigin !== undefined)
       return result
     },
     iterEditedGeometry(caller: IfcEditedGeometryBatchOptions = {}) {
@@ -659,7 +666,7 @@ export function createIfcModel(
       const snapshot = options.cacheState === 'snapshot'
       const layout = snapshot ? snapshotLayout : editedLayout
       const scene = openGeometryRefreshScene(activeRaw, handle, request.flags, options, request.expected,
-        state !== 'sealed' && layout && sameCurveQuality(layout.quality, request.curveQuality) ? layout : undefined)
+        refreshKey(request.flags, request.curveQuality), state === 'sealed' ? undefined : layout)
       sceneQualities.set(scene.id, { quality: request.curveQuality, explicit: request.explicitQuality })
       return scene
     },
@@ -685,7 +692,7 @@ export function createIfcModel(
       })
       if (result.kind === 'full') {
         const saved = sceneQualities.get(scene.id)
-        if (saved) editedLayout = captureRefreshInstances(activeRaw, result.geometry.renderData, result.contentRevision, scene.flags, saved.quality, state === 'sealed', !!scene.frame)
+        if (saved) editedLayout = captureRefreshInstances(activeRaw, result.geometry.renderData, result.contentRevision, refreshKey(scene.flags, saved.quality), state === 'sealed', !!scene.frame)
       }
       return result
     },
@@ -763,7 +770,6 @@ export function createIfcModel(
         }
         if (selected === undefined) activeRaw.prepare(handle, prepareFlags(resolved))
         else activeRaw.prepareSelected(handle, prepareFlags(resolved), selected)
-        if (render && selected === undefined) snapshotRenderFlags = prepareFlags({ render, metadata: undefined, semanticIndex: false }) & ~PREPARE_FLAG_RENDER
         const report = diagnosticsConfigured ? activeRaw.geometryReport(handle) : undefined
         state = 'sealed'
         const activeMemory = requireMemory()
@@ -774,6 +780,11 @@ export function createIfcModel(
         sealedMemory = sealed
         const descriptor = render && activeRaw.renderDescriptor(handle)
         const renderData = descriptor === undefined ? undefined : createRenderData(sealed, descriptor)
+        if (render && renderData && selected === undefined) {
+          const flags = prepareFlags({ render, metadata: undefined, semanticIndex: false }) & ~PREPARE_FLAG_RENDER
+          snapshotKey = refreshKey(flags, configuredQuality ?? null)
+          refreshSource(renderData.modelOrigin, BigInt(nativeRevision), snapshotKey)
+        }
         if (descriptor !== undefined) sealedDescriptor = new Uint8Array(sealed.buffer, descriptor, RENDER_DESCRIPTOR_SIZE).slice()
         const metadata =
           projection === undefined
@@ -1173,8 +1184,8 @@ export function createIfcModel(
       const nextAnchors = policy === 'owned' ? ownProductAnchors(model) : undefined
       modelEditingControl(model).rebindSessionPrepared()
       const displayed = preparedControl?.prepared.renderData
-      if (displayed && snapshotRenderFlags !== undefined) {
-        snapshotLayout = captureRefreshInstances(requireRaw(), displayed, BigInt(nativeRevision), snapshotRenderFlags, configuredQuality ?? null, true)
+      if (displayed && snapshotKey !== undefined) {
+        snapshotLayout = captureRefreshInstances(requireRaw(), displayed, BigInt(nativeRevision), snapshotKey, true)
       }
       // Without a prepared index, editing builds one on the first rich query.
       const index = preparedControl?.prepared.getSemanticIndex()

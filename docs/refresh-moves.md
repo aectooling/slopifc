@@ -99,10 +99,17 @@ Register streamed geometry with the original origin array from its
 summary or a batch. These arrays and verified scene frames preserve
 the actual file reference, including an explicitly supplied nonzero
 reference, across worker sessions. They never identify a moves table.
-A retained one-shot origin still identifies its rebase after a later
-preparation has replaced its row table.
+A retained automatic origin identifies its rebase only at the original
+model revision, with matching render flags and curve quality. Another
+preparation at that revision does not change the reference.
 
-A copied or modified array loses its reference. An arbitrary stream
+Moves and patches can switch the displayed reference to zero while
+leaving the table's original `modelOrigin` array in place. To reopen
+after publishing, pass the returned scene's `frame.origin` for ordinary
+refresh. The original automatic array from an earlier revision cannot
+identify the new reference, even after undo or redo.
+
+A copied or modified array also loses its reference. An arbitrary stream
 reference can produce different rounding even when the automatic and
 zero references agree. Such a scene reports `frame.unverified` and uses
 its origin only for redraw. If any product would be retained, a geometry

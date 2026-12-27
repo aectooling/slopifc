@@ -1,7 +1,6 @@
 import type { WasmRawApi } from '../abi/raw-api.js'
 import type { RawRefreshSceneInfo } from '../abi/raw-api.types.js'
 import type { IfcRenderData } from '../tables/render-data.types.js'
-import type { CurveQualityOptions } from './prepare-options.types.js'
 import { withCleanup } from '../cleanup.js'
 import { IfcError, IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
 import { createOwnedBatchRenderData } from '../tables/render-data.js'
@@ -30,12 +29,12 @@ const cacheStates = ['unknown', 'enabled', 'disabled'] as const
 
 /** Keep the full preparation's instance columns and precision summaries. The render data itself
  * may be detached by enterEditing or transferred out of the worker. */
-export function captureRefreshInstances(raw: WasmRawApi, data: IfcRenderData, revision: bigint, flags: number, quality: Required<CurveQualityOptions> | null, sealed: boolean, fixedOrigin = false) {
+export function captureRefreshInstances(raw: WasmRawApi, data: IfcRenderData, revision: bigint, key: string, sealed: boolean, fixedOrigin = false) {
   const { entityIndices, matrices } = data.instances
   const { expressIDs } = data.entities
   const products = new BigUint64Array(entityIndices.length)
   for (let i = 0; i < products.length; i++) products[i] = expressIDs[entityIndices[i]!]!
-  const layout = { id: refreshSource(data.modelOrigin, fixedOrigin).id, revision, flags, quality, products, matrices: matrices.slice(), precision: captureRefreshPrecision(raw, data, sealed) }
+  const layout = { id: refreshSource(data.modelOrigin, revision, key, fixedOrigin).id, revision, products, matrices: matrices.slice(), precision: captureRefreshPrecision(raw, data, sealed) }
   return layout
 }
 
@@ -68,7 +67,7 @@ export function sceneOf(flags: number, info: RawRefreshSceneInfo): IfcGeometryRe
  * Open a refresh scene for the full scene displayed at the current revision
  * (or `expected`). `flags` are the scene's prepare flags.
  */
-export function openGeometryRefreshScene(raw: WasmRawApi, handle: number, flags: number, options: IfcGeometryRefreshSceneOptions, expected: bigint | undefined, layout?: ReturnType<typeof captureRefreshInstances>): IfcGeometryRefreshScene {
+export function openGeometryRefreshScene(raw: WasmRawApi, handle: number, flags: number, options: IfcGeometryRefreshSceneOptions, expected: bigint | undefined, key: string, layout?: ReturnType<typeof captureRefreshInstances>): IfcGeometryRefreshScene {
   const rebased = (flags & 0x40) !== 0
   if (rebased && options.modelOrigin === undefined) throw new IfcInvalidArgumentError('a rebased scene (coordinateToOrigin) requires its modelOrigin')
   const products = options.sceneProducts === undefined ? 0 : positive(options.sceneProducts, 'sceneProducts', 0, Number.MAX_SAFE_INTEGER)
@@ -79,16 +78,19 @@ export function openGeometryRefreshScene(raw: WasmRawApi, handle: number, flags:
   const pin = raw.livePin(handle)
   return withCleanup(() => {
     if (expected !== undefined && pin.revision !== expected) throw new IfcInvalidStateError(`refresh scene: the model is at revision ${pin.revision}, not the expected ${expected}`)
-    const origin = rebased ? Array.from(options.modelOrigin!, Number) as [number, number, number] : undefined
     const source = options.modelOrigin && refreshSources.get(options.modelOrigin)
+    // In-place moves and merged replacements can leave the original origin
+    // array on a newer table. Only recapture an automatic reference from
+    // the model, revision and preparation that produced that array.
+    const current = source?.revision === pin.revision && source.key === key
     const info = raw.refreshSceneOpen(handle, pin.id, pin.owner, {
       flags,
-      origin,
-      originKind: !source ? 3 : !source.reference ? 1 : source.id ? 2 : 4,
+      origin: rebased ? options.modelOrigin as [number, number, number] : undefined,
+      originKind: source?.reference ? (source.id ? 2 : 4) : current ? 1 : 3,
       reference: source?.reference,
       // copySceneOptions validated the origin. Only its current owning
       // table can identify rows, even if the frame is known independently.
-      instances: layout && source?.id && source.id === layout.id && layout.revision === pin.revision && layout.flags === flags ? layout : undefined,
+      instances: current && layout && source.id === layout.id ? layout : undefined,
       cache: cache as 0 | 1 | 2 | 3,
       products: BigInt(products),
       limitBytes: resolveRequestCap(options.maxRequestBytes),

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { createSlopIfc } from '../../dist/index.js'
+import { patchRenderData } from '../../../../examples/ifc-viewer/src/lib/patch-render-data.ts'
 
 const wasmBinary = await readFile(new URL('../../dist/slopifc.wasm', import.meta.url))
 const runtime = await createSlopIfc({ wasmBinary })
@@ -280,19 +281,85 @@ for (const mode of ['direct', 'local', 'worker']) {
 #100=IFCPLATE`)
   const openPlates = text => mode === 'direct' ? runtime.open(Buffer.from(text)) : runtime.openSession(Buffer.from(text), { worker: mode === 'worker' })
   const closePlates = model => mode === 'direct' ? model.close() : model.dispose()
-  const editPoint = (expressID, x, y) => ({ expressID, attribute: 0, value: {
-    kind: 'list', values: [x, y, 0].map(value => ({ kind: 'real64', value })),
+  const editPoint = (expressID, x, y, z = 0) => ({ expressID, attribute: 0, value: {
+    kind: 'list', values: [x, y, z].map(value => ({ kind: 'real64', value })),
   } })
   const edge = (data, id) => {
     const row = ids(data).indexOf(id)
     const g = data.instances.geometryIndices[row]
     return Math.fround(data.instances.matrices[16 * row + 12] + data.geometries.bounds[6 * g + (id === 100n ? 3 : 0)])
   }
+  // An all-row move and the viewer's replacement merge both keep the
+  // original array after the displayed reference changes to zero.
+  for (const all of [true, false]) {
+    const text = all ? input.replace('-300000.015', '-10000.015')
+      .replace('6000512000.030518', '6000510000.00002').replace('6000514000.', '6000513000.0001')
+      .replace('1400000,400000', '1000.,1000.').replace('6000000000,0,-2000.', '5999480000.,0.,-2000.')
+      .replace('ENDSEC;\nEND-ISO', `#54=IFCCARTESIANPOINT((6000520000.,0.,-2000.));
+#55=IFCAXIS2PLACEMENT3D(#54,$,$);
+#56=IFCLOCALPLACEMENT($,#55);
+#91=IFCPLATE('0YvctVUKr0kugbFTf53O9R',$,'Anchor',$,$,#56,#43,$,$);
+ENDSEC;\nEND-ISO`)
+      : input.replace('6000510000.00002', '6000510000.').replace('6000512000.030518', '6000512000.091553')
+    const model = await openPlates(text)
+    try {
+      const edit = model.edit ?? model
+      const snapshot = !all && mode !== 'direct'
+      const start = snapshot ? await model.prepareSnapshot() : await model.prepareEditedGeometry()
+      const data = start.renderData
+      if (snapshot) await model.enterEditing()
+      const open = (modelOrigin, cacheState) => model.openGeometryRefreshScene({ modelOrigin, cacheState })
+      const scene = await open(data.modelOrigin, snapshot ? 'snapshot' : undefined)
+      assert.equal(scene.frame.referenceProduct, 99n)
+      await edit.commit(all ? [
+        editPoint(51n, 6000511000.081553, 2000), editPoint(17n, 6000512000.091553, 0),
+        editPoint(21n, 6000514000, 0), editPoint(44n, 5999480000, 100, -2000), editPoint(54n, 6000520000, 100, -2000),
+      ] : [editPoint(51n, 6000510000.000001, 2000)])
+      const change = await model.refreshGeometry(scene, { scenePercent: 100 })
+      assert.equal(change.kind, all ? 'moves' : 'patch')
+      const shown = all ? data : patchRenderData(data, change)
+      if (all) {
+        assert.equal(change.rows.length, 5)
+        for (const [i, row] of change.rows.entries()) data.instances.matrices.set(change.matrices.subarray(i * 16, i * 16 + 16), row * 16)
+      }
+      assert.equal(shown.modelOrigin, data.modelOrigin)
+      // A different preparation at the target revision remains automatic.
+      const other = (await model.prepareEditedGeometry()).renderData
+      const published = await model.publishGeometryRefresh(scene, change)
+      assert.equal(published.frame.referenceProduct, 0n)
+      await model.closeGeometryRefreshScene(published)
+      const independent = await open(other.modelOrigin)
+      assert.equal(independent.frame.referenceProduct, 99n)
+      await model.closeGeometryRefreshScene(independent)
+      const control = await open(published.frame.origin)
+      const retained = await open(shown.modelOrigin)
+      assert.equal(retained.frame.unverified, true)
+      await edit.commit([editPoint(21n, 6000513000.091553, 0)])
+      for (const active of [control, retained]) {
+        const next = await model.refreshGeometry(active, { scenePercent: 100, fullRefresh: 'capped' })
+        assert.equal(next.kind, active === control ? 'patch' : 'full')
+        if (next.kind === 'full') assert.equal(next.reason, 'frame')
+        const updated = next.kind === 'patch' ? patchRenderData(shown, next) : next.geometry.renderData
+        assert.equal(edge(updated, 101n) - edge(updated, 100n), 2 ** -15)
+        await model.discardGeometryRefresh(next)
+        await model.closeGeometryRefreshScene(active)
+      }
+      await edit.undo()
+      const restored = await open(other.modelOrigin)
+      assert.equal(restored.frame.unverified, true)
+      await model.closeGeometryRefreshScene(restored)
+    } finally { closePlates(model) }
+  }
+
   const prior = await openPlates(input)
-  let frame, batch, base
+  let frame, batch, base, oldOrigin
   try {
     const first = await prior.prepareEditedGeometry()
-    base = await prior.openGeometryRefreshScene({ modelOrigin: first.renderData.modelOrigin })
+    oldOrigin = first.renderData.modelOrigin
+    base = await prior.openGeometryRefreshScene({ modelOrigin: oldOrigin })
+    const different = await prior.openGeometryRefreshScene({ modelOrigin: oldOrigin, includeBounds: false })
+    assert.equal(different.frame.unverified, true)
+    await prior.closeGeometryRefreshScene(different)
     await (prior.edit ?? prior).commit([editPoint(51n, 6000510000, 2000)])
     const stream = await prior.streamEditedGeometry({ frame: base.frame })
     const batches = await Array.fromAsync(stream)
@@ -304,6 +371,10 @@ for (const mode of ['direct', 'local', 'worker']) {
   const plates = await openPlates(input.replace('6000510000.00002', '6000510000.'))
   try {
     const open = modelOrigin => plates.openGeometryRefreshScene({ modelOrigin })
+    // Both models start at revision zero, with different first products.
+    const foreign = await open(oldOrigin)
+    assert.equal(foreign.frame.unverified, true)
+    await plates.closeGeometryRefreshScene(foreign)
     let unknown = await open(frame.origin.slice())
     const untrusted = []
     for (const label of [false, true]) {
