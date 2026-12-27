@@ -157,6 +157,43 @@ function nearestEdgeHeight(x: number, y: number, a: IfcPoint3, b: IfcPoint3, c: 
   return height
 }
 
+// Every finite binary64 coordinate is an integer multiple of 2^-1074.
+// Keep the original bits until after subtraction on the uncertain path.
+const bits = new DataView(new ArrayBuffer(8))
+function binary64Units(value: number): bigint {
+  bits.setFloat64(0, value)
+  const raw = bits.getBigUint64(0)
+  const exponent = (raw >> 52n) & 0x7ffn
+  const fraction = raw & ((1n << 52n) - 1n)
+  const magnitude = exponent ? ((1n << 52n) | fraction) << (exponent - 1n) : fraction
+  return value < 0 ? -magnitude : magnitude
+}
+
+function edgeWeight(ax: number, ay: number, bx: number, by: number, x: number, y: number, det: number) {
+  const left = (ax - x) * (by - y), right = (ay - y) * (bx - x)
+  const area = left - right
+  // Only trust a sign outside the roundoff bound for the differences,
+  // products and final subtraction. Axis-aligned edges often give two exact zeros.
+  const bound = 4 * Number.EPSILON * (Math.abs(left) + Math.abs(right))
+  if (Math.abs(area) > Math.max(bound, 4 * Number.MIN_VALUE)) {
+    const weight = area / det
+    if (weight !== 0) return weight
+  }
+  if ((ax === x || by === y) && (ay === y || bx === x)) return 0
+  const px = binary64Units(x), py = binary64Units(y)
+  const exact = (binary64Units(ax) - px) * (binary64Units(by) - py)
+    - (binary64Units(ay) - py) * (binary64Units(bx) - px)
+  if (exact === 0n) return 0
+  // The determinant has two factors of 2^-1074. Remove an even number
+  // of low bits before converting, then undo the scale in two steps.
+  const magnitude = exact < 0n ? -exact : exact
+  const shift = Math.max(0, Math.floor((magnitude.toString(2).length - 64) / 2))
+  const scale = 2 ** (shift - 1074)
+  const weight = Number(magnitude >> BigInt(2 * shift)) * scale / Math.abs(det) * scale
+  const nonzero = weight || Number.MIN_VALUE // retain the exact side even on underflow
+  return (exact < 0n) === (det < 0) ? nonzero : -nonzero
+}
+
 function triangle(points: Sample[], slabId: bigint, p: IfcPoint3, q: IfcPoint3, r: IfcPoint3) {
   const [ax, ay, az] = p, [bx, by, bz] = q, [cx, cy, cz] = r
   const ux = bx - ax, uy = by - ay, vx = cx - ax, vy = cy - ay
@@ -182,9 +219,9 @@ function triangle(points: Sample[], slabId: bigint, p: IfcPoint3, q: IfcPoint3, 
     if (y < minY || y > maxY) continue
     // Use the same two products for either orientation of a shared edge.
     // Computing one weight as 1 - b - c can lose a face on an exact rim.
-    const a = ((bx - x) * (cy - y) - (by - y) * (cx - x)) / det
-    const b = ((cx - x) * (ay - y) - (cy - y) * (ax - x)) / det
-    const c = ((ax - x) * (by - y) - (ay - y) * (bx - x)) / det
+    const a = edgeWeight(bx, by, cx, cy, x, y, det)
+    const b = edgeWeight(cx, cy, ax, ay, x, y, det)
+    const c = edgeWeight(ax, ay, bx, by, x, y, det)
     if (a < -ea || b < -eb || c < -ec) continue
     // A nearby edge is a fallback only if this product has no actual
     // intersection. Otherwise a snapped internal seam can change its extrema.

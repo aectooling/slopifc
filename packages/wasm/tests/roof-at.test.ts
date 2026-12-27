@@ -240,6 +240,45 @@ it('keeps both faces on a rim even if the two faces use different triangle order
   expect(roofAtGeometry({ renderData: [top, bottom], productIds: [7], points })).toEqual([hit, hit, null])
 })
 
+it('classifies a slanted rim consistently across subdivisions and winding orders', async () => {
+  const mesh = await meshFactory([0, 0, 0], 1, 0, 1)
+  const edge = (z: number, splits: number[], reverse: boolean) => {
+    const vertices = [-1, 3, z], indices: number[] = []
+    for (const y of splits) {
+      vertices.push(3 * y, y, z)
+      const n = vertices.length / 3
+      if (n > 2) indices.push(1, n - 1, n)
+    }
+    return mesh(105n, 0, vertices, reverse ? indices.reverse() : indices)
+  }
+  const rim = [0.059, 0.062, 0.5, 1, 1.25, 2.375].map(y => [3 * y, y] as const)
+  for (const [x, y] of rim) expect(x - 2 * y).toBe(y)
+  const points = rim.flatMap(([x, y]) => [[x, y], [x, y - 5e-7], [x, y + 5e-7], [x, y - 2e-6]] as const)
+  const hit = { slabId: 105n, top: 0.25, underside: 0 }
+  for (const reverse of [false, true]) {
+    for (const splits of [[0, 1, 3], [0, 0.125, 0.5, 1.5, 2.75, 3]]) {
+      const renderData = [edge(0.25, [0, 3], reverse), edge(0, splits, !reverse)]
+      expect(roofAtGeometry({ renderData, productIds: [105], points })).toEqual(rim.flatMap(() => [hit, hit, hit, null]))
+    }
+  }
+})
+
+it('distinguishes the two sides of a rim one representable step away', async () => {
+  const mesh = await meshFactory([0, 0, 0], 1, 0, 1)
+  // Two surfaces of one product. Only actual intersections contribute
+  // when a point is inside one face and within tolerance of the other.
+  const above = mesh(7n, 1, [0, 0, 0, 9, 3, 0, -1, 3, 0], [1, 2, 3])
+  const below = mesh(7n, 0, [0, 0, 0, 3, 1, 0, 1, -3, 0], [3, 2, 1])
+  const step = 2 ** -57
+  const points = [0.059, 0.062].flatMap(y => [-step, 0, step].map(d => [3 * y, y + d] as const))
+  const hits = roofAtGeometry({ renderData: [above, below], productIds: [7], points })
+  expect(hits.map(h => [h?.underside, h?.top])).toEqual([[0, 0], [0, 1], [1, 1], [0, 0], [0, 1], [1, 1]])
+  // z = 9y - 3x also checks the magnitude of the small interior weight.
+  const slope = mesh(7n, 0, [0, 0, 0, 9, 3, 0, -1, 3, 30], [1, 2, 3])
+  const heights = roofAtGeometry({ renderData: slope, productIds: [7], points })
+  expect(heights.map(h => h?.top)).toEqual([0, 0, 9 * step, 0, 0, 9 * step])
+})
+
 it('preserves the plane z=x on both sides of a thin shared seam', async () => {
   const mesh = await meshFactory([0, 0, 0], 1, 0, 1)
   const points = [[5, 0], [5, -9e-7], [5, 9e-7], [5, -2e-6], [5, 2e-6], [0, 0], [10, 0]] as const
