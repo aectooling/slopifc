@@ -95,12 +95,20 @@ A capped redraw and every window of a full stream use the displayed
 origin when available, just like `prepareEditedGeometry({ modelOrigin })`.
 In this frame the file reference is zero and `referenceProduct` is
 `0n`. No deleted or moved product determines subsequent rounding.
-Register a stream with the origin array from its summary. It carries
-the actual reference, including an explicitly supplied nonzero reference.
+Register streamed geometry with the original origin array from its
+summary or a batch. These arrays and verified scene frames preserve
+the actual file reference, including an explicitly supplied nonzero
+reference, across worker sessions. They never identify a moves table.
 A retained one-shot origin still identifies its rebase after a later
-preparation has replaced its row table. A copied origin loses this
-information. For such a registration the bounded check above compares
-automatic and fixed-origin results before applying a geometry patch.
+preparation has replaced its row table.
+
+A copied or modified array loses its reference. An arbitrary stream
+reference can produce different rounding even when the automatic and
+zero references agree. Such a scene reports `frame.unverified` and uses
+its origin only for redraw. If any product would be retained, a geometry
+change requires a full refresh with reason `frame`. No-op and metadata
+publications leave the frame unverified. A completed full redraw or a
+bounded patch that replaces all products establishes a known frame.
 
 Metadata-only patches preserve the row mapping. Once a product replacement,
 removal or full stream publishes, the host chooses how to pack its tables.
@@ -119,7 +127,7 @@ after the first preparation. The SDK carries the identity of the full
 preparation through an owned snapshot and worker transfer. If memory
 growth detaches borrowed views, the SDK checks the sealed descriptor
 before carrying the identity over to the new views. A copied,
-omitted, older or different session's origin gives ordinary refresh.
+omitted, older or different session's origin cannot enable moves.
 Already registered scenes keep their row mappings.
 
 Iterators, streams, selected preparations and read views can order rows

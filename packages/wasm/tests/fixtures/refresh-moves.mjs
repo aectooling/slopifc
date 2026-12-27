@@ -267,6 +267,86 @@ for (const mode of ['direct', 'local', 'worker']) {
     await session.closeGeometryRefreshScene(copy)
   } finally { if (mode === 'direct') session.close(); else session.dispose() }
 
+  // The automatic and zero references agree with each other but disagree
+  // with a stream that retains the first product's previous reference.
+  const input = geo.toString().replace('#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1000.,1000.);', `#80=IFCCARTESIANPOINT((-300000.015,0.));
+#81=IFCAXIS2PLACEMENT2D(#80,$);
+#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,#81,999.97,1000.);`)
+    .replace('6000512000.153553', '6000512000.030518').replace('6000511000.081553', '6000514000.')
+    .replace('#100=IFCPLATE', `#51=IFCCARTESIANPOINT((6000510000.00002,2000.,0.));
+#52=IFCAXIS2PLACEMENT3D(#51,$,$);
+#53=IFCLOCALPLACEMENT($,#52);
+#99=IFCPLATE('0YvctVUKr0kugbFTf53O9Q',$,'First',$,$,#53,#16,$,$);
+#100=IFCPLATE`)
+  const openPlates = text => mode === 'direct' ? runtime.open(Buffer.from(text)) : runtime.openSession(Buffer.from(text), { worker: mode === 'worker' })
+  const closePlates = model => mode === 'direct' ? model.close() : model.dispose()
+  const editPoint = (expressID, x, y) => ({ expressID, attribute: 0, value: {
+    kind: 'list', values: [x, y, 0].map(value => ({ kind: 'real64', value })),
+  } })
+  const edge = (data, id) => {
+    const row = ids(data).indexOf(id)
+    const g = data.instances.geometryIndices[row]
+    return Math.fround(data.instances.matrices[16 * row + 12] + data.geometries.bounds[6 * g + (id === 100n ? 3 : 0)])
+  }
+  const prior = await openPlates(input)
+  let frame, batch, base
+  try {
+    const first = await prior.prepareEditedGeometry()
+    base = await prior.openGeometryRefreshScene({ modelOrigin: first.renderData.modelOrigin })
+    await (prior.edit ?? prior).commit([editPoint(51n, 6000510000, 2000)])
+    const stream = await prior.streamEditedGeometry({ frame: base.frame })
+    const batches = await Array.fromAsync(stream)
+    assert.equal(batches.length, 1)
+    batch = batches[0]
+    frame = stream.getFrame()
+  } finally { closePlates(prior) }
+
+  const plates = await openPlates(input.replace('6000510000.00002', '6000510000.'))
+  try {
+    const open = modelOrigin => plates.openGeometryRefreshScene({ modelOrigin })
+    let unknown = await open(frame.origin.slice())
+    const untrusted = []
+    for (const label of [false, true]) {
+      if (label) await (plates.edit ?? plates).commit([{ expressID: 101n, attribute: 2, value: { kind: 'string', value: 'Changed' } }])
+      const patch = await plates.refreshGeometry(unknown)
+      assert.equal(patch.kind, 'patch')
+      if (label) assert.equal(patch.metadataOnly, true)
+      unknown = await plates.publishGeometryRefresh(unknown, patch)
+      untrusted.push(unknown.frame.origin)
+    }
+    const copied = await open(untrusted[0])
+    const relabeled = await open(untrusted[1])
+    const trusted = []
+    for (const origin of [base.frame.origin, frame.origin, batch.modelOrigin]) {
+      const scene = await open(origin)
+      assert.deepEqual(scene.frame.reference, frame.reference)
+      trusted.push(scene)
+    }
+    await (plates.edit ?? plates).commit([editPoint(21n, 6000513000.030518, 0)])
+    for (const scene of trusted) {
+      const patch = await plates.refreshGeometry(scene)
+      assert.equal(patch.kind, 'patch')
+      assert.equal(edge(patch.renderData, 101n) - edge(batch, 100n), 2 ** -15)
+      await plates.closeGeometryRefreshScene(await plates.publishGeometryRefresh(scene, patch))
+    }
+    for (const scene of [copied, relabeled]) {
+      const full = await plates.refreshGeometry(scene, { fullRefresh: 'capped' })
+      assert.equal(full.kind, 'full')
+      assert.equal(full.reason, 'frame')
+      const data = full.geometry.renderData
+      assert.equal(edge(data, 101n) - edge(data, 100n), 2 ** -15)
+      await plates.closeGeometryRefreshScene(scene)
+    }
+    const redraw = await plates.refreshGeometry(unknown, { fullRefresh: 'stream', windowBytes: 1 })
+    assert.equal(redraw.kind, 'full_stream')
+    const windows = await Array.fromAsync(redraw.stream)
+    const at = id => edge(windows.find(data => ids(data).includes(id)), id)
+    assert.equal(at(101n) - at(100n), 2 ** -15)
+    const published = await plates.publishGeometryRefresh(unknown, redraw)
+    assert.ok(!published.frame.unverified)
+    await plates.closeGeometryRefreshScene(published)
+  } finally { closePlates(plates) }
+
   // A reopened model starts with no history of the table still on screen.
   // Worker-local numeric IDs can repeat in a new worker.
   const openWalls = () => mode === 'direct' ? runtime.open(walls) : runtime.openSession(walls, { worker: mode === 'worker' })
@@ -540,7 +620,12 @@ for (const mode of ['direct', 'local', 'worker']) {
     const oneShot = await model.openGeometryRefreshScene({ ...options, modelOrigin: fresh.renderData.modelOrigin })
     const again = await model.openGeometryRefreshScene({ ...options, modelOrigin: [...options.modelOrigin] })
     await commit([moveEastWall])
-    for (const active of [staged, reopened, reused, again]) {
+    const copied = await model.refreshGeometry(again, { scenePercent: 100 })
+    assert.equal(copied.kind, 'full_refresh_required')
+    assert.equal(copied.reason, 'frame')
+    await model.discardGeometryRefresh(copied)
+    await model.closeGeometryRefreshScene(again)
+    for (const active of [staged, reopened, reused]) {
       const result = await model.refreshGeometry(active, { scenePercent: 100 })
       assert.equal(result.kind, 'patch')
       assert.deepEqual(ids(result.renderData), [77n, 83n])

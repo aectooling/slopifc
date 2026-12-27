@@ -124,6 +124,9 @@ pub const RefreshInfoV2 = extern struct {
     move_count: u32 = 0,
     move_rows: u32 = 0,
     move_matrices: u32 = 0,
+    /// Source reference for a replacement batch, read before the next
+    /// call. Zero denotes direct subtraction of the model origin.
+    batch_reference: u32 = 0,
 };
 
 comptime {
@@ -140,6 +143,7 @@ comptime {
     std.debug.assert(@sizeOf(RefreshOptionsV1) == 32);
     std.debug.assert(@sizeOf(RefreshInfoV2) == 192);
     std.debug.assert(@offsetOf(RefreshInfoV2, "move_count") == 176);
+    std.debug.assert(@offsetOf(RefreshInfoV2, "batch_reference") == 188);
     std.debug.assert(@offsetOf(RefreshInfoV2, "from_revision") == 40);
     std.debug.assert(@offsetOf(RefreshInfoV2, "peak_bytes") == 144);
     std.debug.assert(@offsetOf(RefreshInfoV2, "pages_before") == 168);
@@ -265,7 +269,7 @@ fn info(id: u32, scene: *const refresh.Scene) SceneInfoV1 {
         .scene = id,
         .preflight_enabled = @intFromBool(scene.preflight_enabled),
         .cache = @backingInt(scene.cache),
-        .has_frame = @intFromBool(scene.frame != null),
+        .has_frame = if (scene.unknown_origin) 2 else @intFromBool(scene.frame != null),
         .bail = @backingInt(scene.bail),
         .products = scene.products,
         .revision = scene.snapshot.stamp.revision,
@@ -403,6 +407,10 @@ pub export fn slopifc_wasm_edit_refresh(handle: u32, scene_id: u32, owner: u64, 
         result.retained_bytes = moves.bytes();
     } else if (patch.takeBatch()) |batch| {
         result.retained_bytes = batch.output.active_bytes;
+        if (scene.frame) |*frame| {
+            if (scene.reference_product == patch.reference_product)
+                result.batch_reference = mem.offsetOf(&frame.reference);
+        }
         result.batch = live.registerBatch(batch);
     }
     state.patches.appendAssumeCapacity(.{ .id = id, .patch = patch });

@@ -12,9 +12,15 @@ import type {
   IfcEditedGeometryStreamSummary,
 } from './geometry-stream.types.js'
 
+export function freezeFrame<T extends import('./geometry-stream.types.js').IfcGeometryStreamFrame>(frame: T, verified = true): T {
+  Object.freeze(frame.origin)
+  Object.freeze(frame.reference)
+  if (verified) refreshSources.set(frame.origin, frame)
+  return Object.freeze(frame)
+}
+
 export function summaryOf(info: RawLiveStreamInfo): IfcEditedGeometryStreamSummary {
-  const frame = info.hasFrame ? Object.freeze({ reference: Object.freeze(info.reference), origin: Object.freeze(info.origin) }) : undefined
-  if (frame) refreshSources.set(frame.origin, frame)
+  const frame = info.hasFrame ? freezeFrame({ reference: info.reference, origin: info.origin }) : undefined
   return Object.freeze({
     revision: info.revision,
     mode: info.mode,
@@ -98,6 +104,7 @@ export function createEditedGeometryStream(
         summary = summaryOf(source.info(activeRaw))
         if (step.state === 'batch') {
           const renderData = withCleanup(() => createOwnedBatchRenderData(liveBatchReader(activeRaw), activeMemory, step.batch), () => activeRaw.liveCloseBatch(step.batch))
+          if (summary.frame) refreshSources.set(renderData.modelOrigin, summary.frame)
           return { kind: 'batch', renderData }
         }
         if (step.state === 'pending') return { kind: 'pending' }

@@ -1105,7 +1105,7 @@ export function createWasmRawApi(
   const readRefreshScene = (): import('./raw-api.types.js').RawRefreshSceneInfo => {
     if (word(0) !== 1 || word(4) !== 120) throw new IfcAbiError('incompatible refresh scene layout')
     return {
-      scene: word(8), preflightEnabled: word(12) === 1, cache: word(16) as 0 | 1 | 2, hasFrame: word(20) === 1, bail: word(24) as 0 | 1 | 2,
+      scene: word(8), preflightEnabled: word(12) === 1, cache: word(16) as 0 | 1 | 2, hasFrame: word(20), bail: word(24) as 0 | 1 | 2,
       revision: big(32), storage: big(40),
       owner: big(48), referenceProduct: big(56),
       reference: triple(64), origin: triple(88), products: big(112),
@@ -2851,12 +2851,14 @@ export function createWasmRawApi(
       check(requiredLiveExport('slopifc_wasm_edit_refresh')(handle, scene, BigInt.asUintN(64, owner), BigInt.asUintN(64, nonce), base, scratchPtr))
       if (word(0) !== 2 || word(4) !== 192) throw new IfcAbiError('incompatible refresh result layout')
       return {
-        patch: word(8), reason: word(12), batch: word(16), metadataOnly: word(20) === 1, indexBuilt: word(24) === 1,
-        prepareCount: word(28), removedCount: word(32), companionCount: word(36),
-        fromRevision: big(40), fromStorage: big(48), toRevision: big(56), toStorage: big(64), reasonID: big(72),
-        changedRows: size(80), geometryRows: size(88), metadataRows: size(96), overlayRows: size(104), visits: size(112),
-        affected: size(120), maps: size(128), deleted: size(136), peakBytes: size(144), retainedBytes: size(152), indexBytes: size(160),
-        pagesBefore: word(168), pagesAfter: word(172),
+        patch: word(8), reason: word(12), batch: word(16), metadataOnly: word(20) === 1,
+        fromRevision: big(40), toRevision: big(56), reasonID: big(72),
+        counts: {
+          changedRows: size(80), geometryRows: size(88), metadataRows: size(96), overlayRows: size(104),
+          visits: size(112), affected: size(120), maps: size(128), deleted: size(136), indexBuilt: word(24) === 1,
+          indexBytes: size(160), peakBytes: size(144), retainedBytes: size(152), pagesBefore: word(168), pagesAfter: word(172),
+        },
+        batchReference: word(188) ? triple(word(188) - scratchPtr) : undefined,
         moveCount: word(176), moveRows: word(180), moveMatrices: word(184),
       }
     },

@@ -17,7 +17,7 @@ import type { CurveQualityOptions } from './prepare-options.types.js'
 import { createGeometryBatchIterator } from './geometry-batches.js'
 import type { IfcGeometryBatchIterator, IfcGeometryBatchOptions } from './geometry-batches.types.js'
 import { createEditedGeometryIterator, editedGeometryAdmission, lastEditedGeometryStats, prepareEditedGeometry, pinCurrent } from './edited-geometry.js'
-import { copyEditedOptions, resolveBatchLimits, validateEditedOptions, assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed, copyStreamFrame, copyStreamOptions, resolveWindowBytes, refreshSources } from './geometry-options.js'
+import { copyEditedOptions, resolveBatchLimits, validateEditedOptions, assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed, copyStreamFrame, copyStreamOptions, resolveWindowBytes, refreshSources, rememberBatch } from './geometry-options.js'
 import type { IfcGeometryPrepareOptions, IfcViewGeometryOptions, IfcEditedGeometryBatchOptions, IfcEditedGeometryIterator, IfcEditedGeometryOptions } from './edited-geometry.types.js'
 import { captureRefreshInstances, openGeometryRefreshScene, refreshEditedGeometry, sceneOf } from './geometry-refresh.js'
 import { createEditedGeometryStream } from './geometry-stream.js'
@@ -585,6 +585,7 @@ export function createIfcModel(
       const activeRaw = requireRaw()
       applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
       const result = prepareEditedGeometry(activeRaw, requireMemory(), handle, request.flags, request.ids, request.cap, request.expected, request.options.modelOrigin)
+      if (result.scope === 'selected' && request.options.modelOrigin) rememberBatch(result.renderData.modelOrigin)
       if (result.scope === 'full') editedLayout = captureRefreshInstances(activeRaw, result.renderData, result.revision, request.flags, request.curveQuality, state === 'sealed', request.options.modelOrigin !== undefined)
       return result
     },
@@ -1310,6 +1311,7 @@ export function prepareSelectedViewGeometry(model: IfcModel, selection: ViewSele
       () => prepareEditedGeometry(raw, memory, handle, prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, ids, cap, undefined, options.modelOrigin, view),
       () => { if (acquired) raw.viewRelease(handle, view) },
     )
+    if (options.modelOrigin) rememberBatch(result.renderData.modelOrigin)
     return result
   } catch (error) {
     throw readViewError(error)

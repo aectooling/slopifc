@@ -316,6 +316,11 @@ export type RefreshSource = { id?: number; origin: readonly number[]; reference?
 export const refreshSources = new WeakMap<object, RefreshSource>()
 let nextLayoutID = 1
 
+/** A batch has a frame but never identifies a one-shot row table. */
+export function rememberBatch(origin: Float64Array, reference: readonly number[] = [0, 0, 0]) {
+  refreshSources.set(origin, { origin: [...origin], reference })
+}
+
 export function refreshSource(origin: Float64Array, fixed = false): RefreshSource {
   const source = refreshSources.get(origin) ?? { id: nextLayoutID++, origin: [...origin], reference: fixed ? [0, 0, 0] : undefined }
   refreshSources.set(origin, source)
@@ -329,9 +334,10 @@ export function copySceneOptions(options: IfcGeometryRefreshSceneOptions | undef
   const copy = { ...options }
   if (copy.modelOrigin !== undefined) {
     const origin = copy.modelOrigin
-    if (origin === null || typeof origin !== 'object' || typeof origin.length !== 'number' || origin.length !== 3) throw new IfcInvalidArgumentError('modelOrigin must hold three numbers')
-    copy.modelOrigin = [Number(origin[0]), Number(origin[1]), Number(origin[2])]
-    const layout = layouts.get(origin)
+    copy.modelOrigin = triple(origin, 'modelOrigin')
+    // Frames survive worker replacement. Never import another worker's row ID.
+    const source = refreshSources.get(origin)
+    const layout = layouts.get(origin) ?? (source?.id ? undefined : source)
     if (layout?.origin.every((value, i) => value === copy.modelOrigin![i])) layouts.set(copy.modelOrigin, layout)
   }
   if (copy.curveQuality !== undefined) copy.curveQuality = copyCurveQuality(copy.curveQuality)

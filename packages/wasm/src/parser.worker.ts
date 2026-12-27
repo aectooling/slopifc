@@ -467,7 +467,7 @@ async function handleSession(
         postResponse({ type: 'refreshGeometry', requestID, refresh }, { transfer: [refresh.rows.buffer, refresh.matrices.buffer] })
       } else if (refresh.kind === 'patch') {
         const transfer = geometryTransferables(refresh.renderData)
-        postResponse({ type: 'refreshGeometry', requestID, refresh: { ...refresh, renderData: refresh.renderData === undefined ? undefined : toRenderDataWire(refresh.renderData) } }, { transfer })
+        postResponse({ type: 'refreshGeometry', requestID, layout: refresh.renderData && refreshSources.get(refresh.renderData.modelOrigin), refresh: { ...refresh, renderData: refresh.renderData === undefined ? undefined : toRenderDataWire(refresh.renderData) } }, { transfer })
       } else if (refresh.kind === 'full') {
         const transfer = geometryTransferables(refresh.geometry.renderData)
         const layout = refreshSources.get(refresh.geometry.renderData.modelOrigin)

@@ -1,18 +1,17 @@
 import type { WasmRawApi } from '../abi/raw-api.js'
-import type { RawRefreshInfo, RawRefreshSceneInfo } from '../abi/raw-api.types.js'
+import type { RawRefreshSceneInfo } from '../abi/raw-api.types.js'
 import type { IfcRenderData } from '../tables/render-data.types.js'
 import type { CurveQualityOptions } from './prepare-options.types.js'
 import { withCleanup } from '../cleanup.js'
 import { IfcError, IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
 import { createOwnedBatchRenderData } from '../tables/render-data.js'
 import { liveBatchReader, prepareEditedGeometry } from './edited-geometry.js'
-import { positive, refreshSource, refreshSources, resolveBatchLimits, resolveRequestCap, validateRefreshOptions, resolveWindowBytes } from './geometry-options.js'
-import { createEditedGeometryStream } from './geometry-stream.js'
+import { positive, rememberBatch, refreshSource, refreshSources, resolveBatchLimits, resolveRequestCap, validateRefreshOptions, resolveWindowBytes } from './geometry-options.js'
+import { createEditedGeometryStream, freezeFrame } from './geometry-stream.js'
 import { captureRefreshPrecision } from './refresh-precision.js'
 import type { IfcEditedGeometryStats } from './edited-geometry.types.js'
 import type {
   IfcGeometryRefresh,
-  IfcGeometryRefreshCounts,
   IfcGeometryRefreshOptions,
   IfcGeometryRefreshReason,
   IfcGeometryRefreshScene,
@@ -46,8 +45,10 @@ export function preparationKey(flags: number, info: RawRefreshSceneInfo): string
 }
 
 export function sceneOf(flags: number, info: RawRefreshSceneInfo): IfcGeometryRefreshScene {
-  const frame = info.hasFrame ? Object.freeze({ reference: Object.freeze(info.reference), origin: Object.freeze(info.origin), referenceProduct: info.referenceProduct }) : undefined
-  if (frame?.referenceProduct === 0n) refreshSources.set(frame.origin, frame)
+  const frame = info.hasFrame ? freezeFrame({
+    reference: info.reference, origin: info.origin, referenceProduct: info.referenceProduct,
+    ...(info.hasFrame === 2 && { unverified: true }),
+  }, info.hasFrame === 1) : undefined
   return Object.freeze({
     id: info.scene,
     owner: info.owner,
@@ -97,14 +98,6 @@ export function openGeometryRefreshScene(raw: WasmRawApi, handle: number, flags:
   }, () => raw.livePinRelease(handle, pin.id, pin.owner))
 }
 
-function countsOf(info: RawRefreshInfo): IfcGeometryRefreshCounts {
-  return Object.freeze({
-    changedRows: info.changedRows, geometryRows: info.geometryRows, metadataRows: info.metadataRows, overlayRows: info.overlayRows,
-    visits: info.visits, affected: info.affected, maps: info.maps, deleted: info.deleted, indexBuilt: info.indexBuilt,
-    indexBytes: info.indexBytes, peakBytes: info.peakBytes, retainedBytes: info.retainedBytes, pagesBefore: info.pagesBefore, pagesAfter: info.pagesAfter,
-  })
-}
-
 /**
  * Refresh `scene` to the current revision. A patch or full-refresh result
  * holds a native patch until `publish`/`discard`. With `fullRefresh:
@@ -115,7 +108,7 @@ export function refreshEditedGeometry(raw: WasmRawApi, memory: WebAssembly.Memor
   const info = raw.refresh(handle, scene.id, scene.owner, validateRefreshOptions(options))
   try {
     const revisions = { owner: scene.owner, fromRenderedRevision: info.fromRevision, contentRevision: info.toRevision }
-    const token = { ...revisions, token: info.patch, counts: countsOf(info) }
+    const token = { ...revisions, token: info.patch, counts: Object.freeze(info.counts) }
     const reason = reasons[info.reason]
     if (info.reason !== 0) {
       if (info.batch !== 0) raw.liveCloseBatch(info.batch)
@@ -145,6 +138,7 @@ export function refreshEditedGeometry(raw: WasmRawApi, memory: WebAssembly.Memor
       return Object.freeze({ ...patch, kind: 'moves' as const, rows, matrices })
     }
     const renderData = info.batch === 0 ? undefined : withCleanup(() => createOwnedBatchRenderData(liveBatchReader(raw), memory, info.batch), () => raw.liveCloseBatch(info.batch))
+    if (renderData) rememberBatch(renderData.modelOrigin, info.batchReference)
     const ids = (kind: 0 | 1 | 2 | 4) => Object.freeze(raw.refreshIds(handle, info.patch, kind, scene.owner))
     return Object.freeze({
       ...patch, kind: 'patch' as const, renderData,

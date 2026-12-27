@@ -265,12 +265,13 @@ it('keeps georeferenced clearance when a move changes the first uploaded referen
   for (const axis of [0, 1]) for (const stationary of [false, true]) {
     const model = await runtime.open(georeferenced(axis, stationary))
     try {
-      model.prepareEditedGeometry()
+      const previous = model.prepareEditedGeometry().renderData
       const { renderData: data, stats } = model.prepareEditedGeometry()
       const scene = (modelOrigin: Float64Array) => model.openGeometryRefreshScene({
         modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
       })
-      const indexed = scene(data.modelOrigin), ordinary = scene(data.modelOrigin.slice())
+      const indexed = scene(data.modelOrigin), ordinary = scene(previous.modelOrigin)
+      const unknown = scene(data.modelOrigin.slice())
       const position = (table: IfcRenderData, id: bigint) => {
         const row = Array.from(table.instances.entityIndices, i => table.entities.expressIDs[i]).indexOf(id)
         expect(row).toBeGreaterThanOrEqual(0)
@@ -281,9 +282,9 @@ it('keeps georeferenced clearance when a move changes the first uploaded referen
       const fresh = model.prepareEditedGeometry().renderData
       expect(fresh.modelOrigin).toEqual(data.modelOrigin)
       const expected = position(fresh, 100n)
-      for (const active of [indexed, ordinary]) {
+      for (const active of [indexed, ordinary, unknown]) {
         const result = model.refreshGeometry(active, { fullRefresh: 'capped' })
-        if (stationary) {
+        if (stationary && active !== unknown) {
           expect(result.kind).toBe(active === indexed ? 'moves' : 'patch')
           if (result.kind === 'moves') apply(data, result)
           expect(position(result.kind === 'patch' ? result.renderData! : data, 100n)).toBe(expected)

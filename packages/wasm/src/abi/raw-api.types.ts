@@ -594,7 +594,8 @@ export interface RawRefreshSceneInfo {
   scene: number
   preflightEnabled: boolean
   cache: 0 | 1 | 2
-  hasFrame: boolean
+  /** 0 absent, 1 known, 2 redraw origin only. */
+  hasFrame: number
   /** 0 unknown, 1 bailed out, 2 none. */
   bail: 0 | 1 | 2
   revision: bigint
@@ -622,32 +623,15 @@ export interface RawRefreshInfo {
   moveCount: number
   moveRows: number
   moveMatrices: number
+  batchReference: number[] | undefined
   patch: number
   reason: number
   batch: number
   metadataOnly: boolean
-  indexBuilt: boolean
-  prepareCount: number
-  removedCount: number
-  companionCount: number
   fromRevision: bigint
-  fromStorage: bigint
   toRevision: bigint
-  toStorage: bigint
   reasonID: bigint
-  changedRows: number
-  geometryRows: number
-  metadataRows: number
-  overlayRows: number
-  visits: number
-  affected: number
-  maps: number
-  deleted: number
-  peakBytes: number
-  retainedBytes: number
-  indexBytes: number
-  pagesBefore: number
-  pagesAfter: number
+  counts: import('../core/geometry-refresh.types.js').IfcGeometryRefreshCounts
 }
 
 export interface RawBatchMemory {

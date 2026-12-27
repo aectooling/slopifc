@@ -1225,7 +1225,11 @@ pub const Scene = struct {
         errdefer self.kinds.deinit(a);
         self.masters = try buildMasters(a, &borrow, &self.kinds);
         errdefer self.masters.deinit(a);
-        if (options.origin != null or options.instances != null) {
+        if (options.unknown_origin) {
+            // Keep the requested rebase for a full redraw. The displayed
+            // reference could be arbitrary, even when auto and zero agree.
+            self.frame = .{ .fixed = true, .origin = options.origin.? };
+        } else if (options.origin != null or options.instances != null) {
             var delta = try roles.Delta.build(context.delta_allocator, &borrow, context.role_base);
             defer delta.deinit(context.delta_allocator);
             const view: roles.View = .{ .base = context.role_base, .delta = &delta, .borrow = &borrow };
@@ -1263,7 +1267,7 @@ pub const Scene = struct {
     // only a bounded matrix table between probes, never two mesh batches.
     fn sameRows(self: *const Scene, target: *const pin.Borrow, ids: []const u64, options: RefreshOptions, peak: *u64) !bool {
         const current = self.frame.?;
-        if (std.meta.eql(current.reference, [3]f64{ 0, 0, 0 })) return true;
+        if (!self.unknown_origin and std.meta.eql(current.reference, [3]f64{ 0, 0, 0 })) return true;
         if (target.slotBound() > 512) return false;
         // No retained products means the patch can switch frames directly.
         const product = target.schema().entityIndex("IFCPRODUCT") orelse return false;
@@ -1271,6 +1275,8 @@ pub const Scene = struct {
         while (try rows.next()) |row| {
             if (self.kinds.matches(target, row, self.flags) and std.mem.indexOfScalar(u64, ids, row.id) == null) break;
         } else return true;
+
+        if (self.unknown_origin) return false;
 
         const Row = struct { id: u64, geometry: u32, matrix: [16]f32 };
         var table: [128]Row = undefined;
@@ -1556,8 +1562,7 @@ pub fn refresh(a: std.mem.Allocator, scene: *const Scene, target: *pin.Snapshot,
         var frame: ?RenderFrame = scene.frame;
         const view: roles.View = .{ .base = context.role_base, .delta = &delta, .borrow = &borrow };
         var capture_peak: u64 = 0;
-        // A copied origin identifies neither the automatic nor the fixed
-        // rebase. Only mix rows if both would produce the same table.
+        // An unknown frame cannot be mixed with retained rows.
         var switch_frame = scene.unknown_origin;
         if (!switch_frame and scene.reference_product != 0 and scene.referenceAffected(&borrow, self.plan.prepare)) {
             const displayed_frame = scene.frame.?;

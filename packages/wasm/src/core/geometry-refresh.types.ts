@@ -46,6 +46,8 @@ export interface IfcGeometryRefreshFrame {
   readonly origin: readonly [number, number, number]
   /** The product whose geometry fixed `reference`, or 0n for a fixed model origin. */
   readonly referenceProduct: bigint
+  /** Only the redraw origin is known. The displayed reference was lost on copy. */
+  readonly unverified?: boolean
 }
 
 /** A displayed scene record. Its revision pin is held natively until close. */
