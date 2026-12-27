@@ -4,6 +4,7 @@ const std = @import("std");
 const vec = @import("vec.zig");
 const lazy = @import("../parser/lazy_value.zig");
 const Decimal = @import("../parser/step_decimal.zig");
+const Interval = @import("station_interval.zig");
 const V3 = vec.Vec3;
 pub const Vector = [3]f128;
 pub const Basis = [3]Position;
@@ -229,6 +230,8 @@ pub const Station = struct {
     distance: Distance,
     // Keep the exact prefix until a non-decimal or oversized span intervenes.
     prefix: ?Decimal = .{},
+    interval: ?Interval = null,
+    refining: bool = false,
     remaining: Coordinate,
     slack: f128,
     frame: ?Frame = null,
@@ -271,7 +274,23 @@ pub const Station = struct {
         return (error_at_end.sub(allowance) orelse return null).coefficient <= 0;
     }
 
+    fn refine(self: *Station, a: *const Point, b: *const Point, needed: bool) error{Refine}!void {
+        if (needed and !self.refining) {
+            const interval = Interval.init(self.distance.token) orelse return;
+            const passed = self.prefix == null or self.prefix.?.coefficient != 0;
+            if (passed) self.* = Station.init(self.distance).?;
+            self.interval = interval;
+            self.refining = true;
+            if (passed) return error.Refine;
+        }
+        if (self.interval) |*interval| {
+            if (!interval.advance(a.tokens[0..a.dimension], b.tokens[0..b.dimension])) self.interval = null;
+        }
+    }
+
     fn withinSlack(self: *const Station, residual: Coordinate) bool {
+        if (self.interval) |*interval| return interval.snaps();
+        // Numeric geometry queries can lack the STEP source.
         // Compare |station - end| * 10^11 <= max(1, station) without
         // rounding the allowance or discarding either remainder.
         const station = Coordinate.fromStep(self.distance.value, self.distance.token);
@@ -284,7 +303,9 @@ pub const Station = struct {
     /// Keep the incoming tangent at a bend. A two-point directrix defines
     /// a line which can extend past its second control point. Callers can
     /// continue past the station to validate the rest of the polyline.
-    pub fn advance(self: *Station, a: Point, b: Point, two_points: bool) error{Unsupported}!void {
+    /// On Refine the station has reset. Replay the same vertices once,
+    /// so only a boundary query needs integer roots for its whole prefix.
+    pub fn advance(self: *Station, a: Point, b: Point, two_points: bool) error{ Unsupported, Refine }!void {
         if (self.frame != null and a.clearlyValidSpan(&b)) return;
         var direction: Position = undefined;
         var components: usize = 0;
@@ -312,6 +333,7 @@ pub const Station = struct {
         if (near_end or (!two_points and d > span)) {
             const end = self.endpoint(&a, &b);
             const exact = if (near_end and end != null) self.decimalSnap(end.?) else null;
+            try self.refine(&a, &b, near_end and exact == null);
             const residual = if (end == null or (near_end and exact == null)) blk: {
                 const step = if (components == 1) direction[axis].mul(std.math.sign(direction[axis].hi)) else correctedLength(direction, span);
                 break :blk self.localDistance().sub(step);

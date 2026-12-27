@@ -24,9 +24,16 @@ reader and comparison share these station rules.
   The boundary is inclusive. Near it, both readers compare the STEP distance
   and accumulated lengths in decimal arithmetic when they fit the bounded
   decimal representation. This includes diagonals and slopes whose squared
-  lengths are perfect squares in common decimal units. For other spans,
-  station lookup retains the length remainder when subtracting each span.
-  A collinear vertex on a diagonal should not move a later station.
+  lengths are perfect squares in common decimal units. When the decimal
+  calculation cannot decide, the reader can stream the prefix once more
+  to bound its length with integer square roots. Comparison charges the
+  extra vertex reads to the same work budget. One grid unit is
+  `10^(floor(log10(max(1, distance))) - 93)` model units. Each non-square
+  root contributes strictly between zero and one extra grid unit. Truncating
+  coordinates to the grid can change a span by less than four units.
+  If the resulting bounds still straddle an edge, the reader treats it as
+  an inclusive tie. Station interpolation retains the length remainders
+  independently of the snap decision.
 * Apply longitudinal, lateral and vertical offsets along the tangent,
   horizontal left normal and local up direction, respectively. Longitudinal
   offset translates along the tangent even at a bend. Apply these offsets

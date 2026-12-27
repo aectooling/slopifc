@@ -54,7 +54,9 @@ fn stationFrame(p: *Placements, expr: pin.Row) !Frame {
     const line = try resolve(p, try reference(p, expr, 4), "IFCPOLYLINE", 1);
     var refs = (try attribute(p, line, 0)).refs() catch return error.Unsupported;
     const first = (refs.next() catch return error.Unsupported) orelse return error.Unsupported;
-    var a = try vertex(p, first);
+    const start = try vertex(p, first);
+    const rest = refs;
+    var a = start;
     var count: usize = 0;
     // Even a bad reference or collapsed segment beyond the station prevents
     // certifying two placements as equal.
@@ -63,7 +65,15 @@ fn stationFrame(p: *Placements, expr: pin.Row) !Frame {
         count += 1;
         const b = try vertex(p, id);
         if (a.dimension != b.dimension) return error.Unsupported;
-        try lookup.advance(a, b, count == 1 and refs.elements.done);
+        lookup.advance(a, b, count == 1 and refs.elements.done) catch |err| switch (err) {
+            error.Unsupported => return error.Unsupported,
+            error.Refine => {
+                refs = rest;
+                a = start;
+                count = 0;
+                continue;
+            },
+        };
         a = b;
     }
     const f = lookup.frame orelse return error.Unsupported;

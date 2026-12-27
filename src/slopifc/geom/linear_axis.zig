@@ -114,11 +114,22 @@ pub fn polylineFrame(file: *const IfcFile, line: Entity, expr: ?Entity, station:
 pub fn polylineFrameSpan(file: *const IfcFile, line: Entity, distance: polyline_station.Distance, shift: polyline_station.Vector) ?mapping.LinearFrameSpan {
     const refs = line.listAt(0) orelse return null;
     if (refs.len < 2 or refs.len > max_segments + 1) return null;
-    var a = polylinePoint(file, refs[0].value.asRef() orelse return null) orelse return null;
+    const first = polylinePoint(file, refs[0].value.asRef() orelse return null) orelse return null;
+    var a = first;
     var lookup = polyline_station.Station.init(distance) orelse return null;
-    for (refs[1..]) |ref| {
+    var remaining = refs[1..];
+    while (remaining.len != 0) {
+        const ref = remaining[0];
+        remaining = remaining[1..];
         const b = polylinePoint(file, ref.value.asRef() orelse return null) orelse return null;
-        lookup.advance(a, b, refs.len == 2) catch return null;
+        lookup.advance(a, b, refs.len == 2) catch |err| switch (err) {
+            error.Unsupported => return null,
+            error.Refine => {
+                remaining = refs[1..];
+                a = first;
+                continue;
+            },
+        };
         if (lookup.frame) |f| {
             const p = polyline_station.translate(f.origin, f.axes, polyline_station.position(shift));
             var origin: V3 = undefined;

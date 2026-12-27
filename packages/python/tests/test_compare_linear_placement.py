@@ -397,36 +397,60 @@ def test_diagonal_bend_keeps_tangent_after_midpoint_insertion(direction, station
     assert split == pytest.approx(original, abs=1e-7)
 
 
-@pytest.mark.parametrize(("north", "rise"), [(0, "1e-17"), (9000000, "1e-28")])
+@pytest.mark.parametrize(("station", "rise", "fraction", "east", "north"), [
+    ("7.", "1e-17", "0.5", "0.", 0),
+    ("7.", "1e-28", "0.5", "0.", 9000000),
+    ("7.", "1e-34", "0.3", "0.", 0),
+    ("100.", "0.", None, "0.", 0),
+    ("2000000.", "1e-28", "0.2", "0.", 0),
+    ("7.12345678901234567890123456789", "0.", "0.2", "500000.12345678901234567890123456789012345", 9000000),
+])
 @pytest.mark.parametrize("z", ["", ",0."])
-@pytest.mark.parametrize("distance", ["6.99999999999", "7.", "7.00000000001"])
-def test_shallow_bend_snap_after_midpoint_insertion(north, rise, z, distance):
-    # The run alone is exactly one allowance short of 7 m. The tiny rise
-    # makes the true span slightly longer, even when the root rounds to the run.
-    run = Decimal("6.99999999993")
+@pytest.mark.parametrize("shift", ["-1e-11", -1, 0, 1, "1e-11"])
+def test_bend_snap_after_subdivision(station, rise, fraction, east, north, z, shift):
+    # Vary the station by one unit in the 64th significant place, then
+    # cross even the bends where the rise contributes more than that.
     with localcontext() as ctx:
-        ctx.prec = 80
-        mid = north + Decimal(rise) / 2
-        end = north + Decimal(rise)
-    source = extra(f"""#10=IFCCARTESIANPOINT(({run},{north + 10}.{z}));
+        ctx.prec = 115
+        d, rise, east = map(Decimal, (station, rise, east))
+        run = d * Decimal("0.99999999999")
+        distance = d + (Decimal(shift) if isinstance(shift, str) else Decimal(shift).scaleb(d.adjusted() - 63))
+        length = (run ** 2 + rise ** 2).sqrt()
+        turned = distance - length > distance * Decimal("1e-11")
+        mid_x = east + (run * Decimal(fraction) if fraction else Decimal("0." + "3" * 37))
+        mid_y = north + rise * Decimal(fraction or "0")
+        end_x, end_y = east + run, north + rise
+    source = extra(f"""#10=IFCCARTESIANPOINT(({end_x:f},{north + 10}.{z}));
 #11=IFCCARTESIANPOINT((0.,0.,0.));
-#12=IFCCARTESIANPOINT(({run / 2},{mid:f}{z}));
-#13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({distance}),1.,$,$,#20);
+#12=IFCCARTESIANPOINT(({mid_x:f},{mid_y:f}{z}));
+#13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({distance:f}),1.,$,$,#20);
 #14=IFCAXIS2PLACEMENTLINEAR(#13,$,$);
 #15=IFCLINEARPLACEMENT($,#14,$);
 #20=IFCPOLYLINE((#2,#12,#3,#10));""",
-                   LAMP.replace("((0.,0.,0.))", f"((0.,{north}.{z}))")
-                   .replace("((100.,0.,0.))", f"(({run},{end:f}{z}))")
-                   .replace("#2,#3", "#2,#3,#10").replace("(10.),$,$,$", "(7.),1.,$,$")
+                   LAMP.replace("((0.,0.,0.))", f"(({east:f},{north}.{z}))")
+                   .replace("((100.,0.,0.))", f"(({end_x:f},{end_y:f}{z}))")
+                   .replace("#2,#3", "#2,#3,#10").replace("(10.),$,$,$", f"({station}),1.,$,$")
                    .replace("IFCAXIS2PLACEMENT3D(#2", "IFCAXIS2PLACEMENT3D(#11"))
-    turned = Decimal(distance) > 7
     check_placement_threshold(source, int(turned))
     original = prepared_linear_matrix(source)
     split = prepared_linear_matrix(source.replace("$,#8,$", "$,#15,$"))
     assert original[:3, 0] == pytest.approx([1, 0, 0], abs=1e-8)
     assert split[:3, 0] == pytest.approx([0, 1, 0] if turned else [1, 0, 0], abs=1e-8)
-    position = [float(run) - 1, north, 0] if turned else [float(run), north + 1, 0]
+    position = ([float(end_x) - 1, north + float(distance - length), 0] if turned
+                else [float(end_x), north + 1, 0])
     assert split[:3, 3] == pytest.approx(position, abs=1e-7)
+
+
+@pytest.mark.parametrize("rise", ["0.", "1.E-34"])
+def test_snap_before_bend_distinguishes_exact_and_irrational_spans(rise):
+    # Both tangents point east. At the early edge only the origin reveals
+    # whether the extra length from the rise prevented a snap.
+    source = extra(f"""#10=IFCCARTESIANPOINT((7.00000000007,10.,0.));
+#11=IFCCARTESIANPOINT((2.100000000021,{Decimal(rise) * 3 / 10:f},0.));""",
+                   LAMP.replace("100.,0.,0.", f"7.00000000007,{rise},0.")
+                   .replace("(10.)", "(7.)").replace("#2,#3", "#2,#11,#3,#10"))
+    expected = 7.00000000007 if not Decimal(rise) else 7.
+    assert prepared_linear_matrix(source)[0, 3] == pytest.approx(expected, abs=1e-13)
 
 
 @pytest.mark.parametrize("token", ["1_0.", "0x1.0p1", "+.5", "1.E1_0"])
