@@ -274,6 +274,7 @@ pub const Iterator = struct {
         }
         // Best effort can exclude every product of a batch; that batch is not
         // the end of the stream, so keep building until rows are exhausted.
+        const products_before = self.products;
         while (self.next_row != self.file.instanceCount()) {
             if (self.checked.cancelled()) {
                 self.report.fatal(.cancelled);
@@ -326,6 +327,9 @@ pub const Iterator = struct {
                 self.backing.destroy(batch);
                 continue;
             }
+            // Report everything since the previous returned batch, including
+            // skipped empty batches. Only the iterator sees trailing exclusions.
+            batch.result.setProducts(self.products.since(products_before));
             self.ledger.references += 1;
             self.ledger.bytes += batch.retainedBytes();
             self.ledger.peak = @max(self.ledger.peak, self.ledger.bytes);
@@ -436,4 +440,188 @@ fn worldVertex(result: native.Result, instance: usize, vertex: usize) [3]f64 {
     for (0..3) |axis| out[axis] = s.model_origin[axis] + @as(f64, matrix[12 + axis]) +
         @as(f64, matrix[axis]) * xyz[0] + @as(f64, matrix[4 + axis]) * xyz[1] + @as(f64, matrix[8 + axis]) * xyz[2];
     return out;
+}
+
+const PipeLine = struct {
+    alternating: bool = false,
+    solid_offset: bool = false,
+
+    fn kilometre(self: PipeLine, row: usize) usize {
+        if (!self.alternating) return row;
+        return if (row % 2 == 0) row / 2 else 40 - row / 2;
+    }
+
+    fn load(self: PipeLine) !IfcFile {
+        const a = std.testing.allocator;
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        const w = &out.writer;
+        try w.writeAll(
+            \\ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+            \\#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCAXIS2PLACEMENT3D(#1,$,$);#3=IFCDIRECTION((0.,0.,1.));
+            \\#4=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+            \\#6=IFCUNITASSIGNMENT((#5));#7=IFCPROJECT('p',$,$,$,$,$,$,(#4),#6);
+            \\#8=IFCDIRECTION((0.919909908,0.388931671,0.049979169));#9=IFCDIRECTION((0.389418342,-0.921060994,0.));
+            \\#10=IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,$,$,0.1875,0.0375);#11=IFCLOCALPLACEMENT($,#2);
+            \\
+        );
+        for (0..41) |row| {
+            const n = 100 + row * 10;
+            try w.print("#{d}=IFCCARTESIANPOINT(({d}.,0.,0.));#{d}=IFCAXIS2PLACEMENT3D(#{d},#8,#9);#{d}=IFCLOCALPLACEMENT($,#{d});\n", .{ n, self.kilometre(row) * 1000, n + 1, n, n + 2, n + 1 });
+            try w.print("#{d}=IFCEXTRUDEDAREASOLID(#10,#{d},#3,20.);#{d}=IFCSHAPEREPRESENTATION(#4,'Body','SweptSolid',(#{d}));#{d}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{d}));\n", .{ n + 3, if (self.solid_offset) n + 1 else 2, n + 4, n + 3, n + 5, n + 4 });
+            try w.print("#{d}=IFCPIPESEGMENT('{d}',$,$,$,$,#{d},#{d},$,$);\n", .{ n + 6, row, if (self.solid_offset) 11 else n + 2, n + 5 });
+        }
+        try w.writeAll("ENDSEC;END-ISO-10303-21;");
+        var file = IfcFile.init(a, "pipes.ifc");
+        errdefer file.deinit();
+        try file.loadFromBytes(out.written());
+        return file;
+    }
+};
+
+test "spatial batches restore a 40 km pipe line once in file order across worker runs" {
+    if (!threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]PipeLine{ .{}, .{ .alternating = true }, .{ .solid_offset = true } }) |line| {
+        var file = try line.load();
+        defer file.deinit();
+        // All pipes are translations of this one, prepared in isolation.
+        var first = try native.prepare(a, &file, test_flags, .{ .express_ids = &.{106} });
+        defer first.render_storage.deinit(a);
+        try std.testing.expectEqual(1, first.render.instance_count);
+        for ([_]u32{ 1, 4 }) |workers| {
+            var records: [41]geom.diagnostics.Record = undefined;
+            const it = try Iterator.create(a, &file, test_flags, null, .{ .workers = workers }, null, &records);
+            defer it.destroy();
+            var row: usize = 0;
+            var batches: usize = 0;
+            while (try it.next()) |batch| {
+                defer batch.destroy();
+                const r = batch.result;
+                const s = r.render_storage;
+                try std.testing.expectEqualSlices(f64, s.model_origin, s.world_from_model[12..15]);
+                try std.testing.expectEqual(r.render.instance_count, r.products.with_body);
+                try std.testing.expectEqual(0, r.products.left_out);
+                for (s.instance_entity_indices, s.instance_geometry_indices, 0..) |entity, g, i| {
+                    try std.testing.expectEqual(106 + 10 * row, s.entity_express_ids[entity]);
+                    try std.testing.expectEqual(first.render_storage.geometry_vertex_counts[0], s.geometry_vertex_counts[g]);
+                    for (0..s.geometry_vertex_counts[g]) |v| {
+                        var want = worldVertex(first, 0, v);
+                        want[0] += @floatFromInt(line.kilometre(row) * 1000);
+                        const got = worldVertex(r, i, v);
+                        try std.testing.expect(@import("geom/vec.zig").distance(want, got) <= 0.001);
+                    }
+                    row += 1;
+                }
+                // The next product may already have been walked.
+                try std.testing.expectEqual(row, it.report.counts.attempted_products);
+                try std.testing.expectEqual(row, it.products.emitted);
+                batches += 1;
+            }
+            try std.testing.expectEqual(41, row);
+            try std.testing.expectEqual(@as(usize, if (line.alternating) 34 else 6), batches);
+            try std.testing.expect((try it.next()) == null);
+        }
+    }
+}
+
+test "spatial batches hold mapped meshes through final checks and respect strict and world modes" {
+    if (!threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const source = try std.mem.replaceOwned(u8, a, @embedFile("testing/geometry.ifc.txt"), "1002000.", "41002000.");
+    defer a.free(source);
+    var file = IfcFile.init(a, "");
+    defer file.deinit();
+    try file.loadFromBytes(source);
+    const ids = [_]u64{ 4294967396, 100, 100 };
+    for ([_]usize{ 0, 1024 * 1024 }) |cache| {
+        const options = Options{ .cache_limit_bytes = cache, .target_bytes = 64 * 1024, .output_limit_bytes = 256 * 1024 };
+        const it = try Iterator.create(a, &file, test_flags, &ids, options, null, &.{});
+        defer it.destroy();
+        for ([_]u64{ 100, 4294967396 }, 0..) |id, i| {
+            const b = (try it.next()).?;
+            defer b.destroy();
+            try std.testing.expectEqualSlices(u64, &.{id}, b.result.render_storage.entity_express_ids);
+            try std.testing.expectApproxEqAbs(@as(f64, if (i == 0) 1000 else 41002), b.result.render_storage.model_origin[0], 1e-6);
+            try std.testing.expectEqual(i + 1, it.report.counts.attempted_products);
+        }
+        try std.testing.expect((try it.next()) == null);
+        try std.testing.expect(it.memory().output_peak_bytes <= options.output_limit_bytes);
+        try std.testing.expect(it.memory().context_peak_bytes <= options.context_limit_bytes);
+        try std.testing.expectEqual(0, it.memory().consumer_pinned_bytes);
+    }
+
+    // Strict and explicit world retain their byte-only boundaries.
+    for ([_]bool{ false, true }) |strict| {
+        const flags = if (strict) test_flags else test_flags & ~prepared.prepare_flag_coordinate_to_origin;
+        const it = try Iterator.create(a, &file, flags, null, .{ .mode = if (strict) .strict else .best_effort }, null, &.{});
+        defer it.destroy();
+        if (strict) {
+            try std.testing.expectError(error.IncompleteGeometry, it.next());
+        } else {
+            const b = (try it.next()).?;
+            defer b.destroy();
+            try std.testing.expectEqual(0, b.result.render_storage.model_origin[0]);
+            try std.testing.expect((try it.next()) == null);
+        }
+        try std.testing.expectEqual(2, it.report.counts.attempted_products);
+    }
+}
+
+test "spatial batches release pending products on early close or cancellation" {
+    if (!threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var file = try (PipeLine{ .alternating = true }).load();
+    defer file.deinit();
+    for ([_]u32{ 1, 4 }) |workers| for ([_]bool{ false, true }) |cancel| {
+        var token = std.atomic.Value(u32).init(0);
+        const it = try Iterator.create(a, &file, test_flags, null, .{ .workers = workers }, &token, &.{});
+        const first = (try it.next()).?;
+        defer first.destroy();
+        {
+            defer it.destroy();
+            try std.testing.expectEqual(1, it.products.emitted);
+            if (cancel) {
+                token.store(1, .release);
+                try std.testing.expectError(error.Cancelled, it.next());
+                try std.testing.expectError(error.IteratorFailed, it.next());
+                try std.testing.expectEqual(1, it.report.counts.attempted_products);
+            }
+        }
+        try std.testing.expectEqualSlices(u64, &.{106}, first.result.render_storage.entity_express_ids);
+    };
+}
+
+test "spatial batches keep oversized products whole and subtract openings on the pending host" {
+    if (!threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var file = IfcFile.init(a, "");
+    defer file.deinit();
+    try file.loadFromBytes(
+        \\ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+        \\#1=IFCDIRECTION((0.,0.,1.));#2=IFCCARTESIANPOINT((0.,0.,0.));#3=IFCAXIS2PLACEMENT3D(#2,$,$);
+        \\#4=IFCCARTESIANPOINT((10000.,0.,0.));#5=IFCAXIS2PLACEMENT3D(#4,$,$);#6=IFCLOCALPLACEMENT($,#5);
+        \\#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,0.25);#11=IFCEXTRUDEDAREASOLID(#10,#3,#1,3.);#12=IFCEXTRUDEDAREASOLID(#10,#5,#1,3.);
+        \\#13=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#11,#12));#14=IFCPRODUCTDEFINITIONSHAPE($,$,(#13));
+        \\#15=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#11));#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#15));
+        \\#20=IFCWALL('wide',$,$,$,$,$,#14,$,$);#21=IFCWALL('host',$,$,$,$,#6,#16,$,$);
+        \\#30=IFCCARTESIANPOINT((0.,0.,0.5));#31=IFCAXIS2PLACEMENT3D(#30,$,$);#32=IFCLOCALPLACEMENT(#6,#31);
+        \\#40=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.5);#41=IFCEXTRUDEDAREASOLID(#40,$,#1,2.);
+        \\#42=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#41));#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));
+        \\#50=IFCOPENINGELEMENT('opening',$,$,$,$,#32,#43,$,$);#60=IFCRELVOIDSELEMENT('cut',$,$,$,#21,#50);
+        \\ENDSEC;END-ISO-10303-21;
+    );
+    const flags = test_flags | prepared.prepare_flag_subtract_openings;
+    const it = try Iterator.create(a, &file, flags, &.{ 21, 20 }, .{}, null, &.{});
+    defer it.destroy();
+    const wide = (try it.next()).?;
+    defer wide.destroy();
+    try std.testing.expectEqual(2, wide.result.render.instance_count);
+    try std.testing.expectEqualSlices(u64, &.{20}, wide.result.render_storage.entity_express_ids);
+    const host = (try it.next()).?;
+    defer host.destroy();
+    try std.testing.expectEqualSlices(u64, &.{21}, host.result.render_storage.entity_express_ids);
+    try std.testing.expectEqual(0, it.products.opening_fallbacks);
+    try std.testing.expect(host.result.render_storage.geometry_index_counts[0] > wide.result.render_storage.geometry_index_counts[0]);
+    try std.testing.expect((try it.next()) == null);
 }
