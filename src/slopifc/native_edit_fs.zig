@@ -114,6 +114,9 @@ pub fn resolve(absolute: []const u8) !Destination {
         };
         if (resolved) |actual| {
             defer a.free(actual);
+            // Manual Windows link resolution is only for missing targets.
+            // Never replace an existing file that the original path failed to open.
+            if (os == .windows and redirected != null) return error.DestinationIdentityUnavailable;
             return resolveParent(actual);
         }
 
@@ -487,6 +490,7 @@ fn windowsListed(input: []const u8) !?[]u8 {
     const search = FindFirstFileW(wide.ptr, &found);
     if (search == win_invalid_handle) return if (w.GetLastError() == .FILE_NOT_FOUND) error.MissingLeaf else null;
     _ = FindClose(search);
+    if (found.attributes & 0x10 != 0) return error.DestinationIsFolder; // FILE_ATTRIBUTE_DIRECTORY
     // Links and junctions have the name-surrogate bit; cloud files do not.
     if (found.attributes & 0x400 != 0 and found.reparse_tag & 0x20000000 != 0) return null;
     const leaf = try std.unicode.utf16LeToUtf8Alloc(a, std.mem.sliceTo(&found.name, 0));
@@ -547,18 +551,35 @@ fn windowsLinkTarget(name: []const u8) !?[]u8 {
         try validateInput(absolute[4..]);
         return absolute;
     }
-    // Resolve ".." against the link's actual directory, even when reached
-    // through a junction. Strip the extended prefix for drive/share semantics.
-    const final = try windowsFinal(handle, 0) orelse return error.DestinationIdentityUnavailable;
-    defer a.free(final);
-    if (!std.mem.startsWith(u16, final, std.unicode.utf8ToUtf16LeStringLiteral("\\\\?\\"))) return error.DestinationIdentityUnavailable;
-    final[1] = '?';
-    const dos = try w.ntToWin32Namespace(final, final);
-    const actual = try std.unicode.utf16LeToUtf8Alloc(a, dos);
-    defer a.free(actual);
+    // A relative ".." can traverse different parents through a directory
+    // junction. With no target handle to confirm which file Windows means,
+    // refuse ambiguous paths before creating anything in either directory.
     const relative = try std.unicode.utf16LeToUtf8Alloc(a, target);
     defer a.free(relative);
-    const parent = path.dirname(actual) orelse return error.InvalidDestinationPath;
+    try validateInput(relative);
+    if (path.isAbsolute(relative)) return error.DestinationIdentityUnavailable;
+    var components = std.mem.tokenizeAny(u8, relative, "/\\");
+    while (components.next()) |component| {
+        if (!std.mem.eql(u8, component, "..")) continue;
+        const final = try windowsFinal(handle, 0) orelse return error.DestinationIdentityUnavailable;
+        defer a.free(final);
+        const physical = try std.unicode.utf16LeToUtf8Alloc(a, final);
+        defer a.free(physical);
+        const requested_parent = path.dirname(name) orelse return error.InvalidDestinationPath;
+        const physical_parent = path.dirname(physical) orelse return error.InvalidDestinationPath;
+        if (!std.mem.eql(u8, requested_parent, physical_parent)) return error.DestinationIdentityUnavailable;
+        break;
+    }
+    // Preserve the caller's directory through a chain of relative links.
+    // Strip the extended prefix for drive/share semantics.
+    if (!std.mem.startsWith(u8, name, "\\\\?\\")) return error.DestinationIdentityUnavailable;
+    const wide = try std.unicode.utf8ToUtf16LeAlloc(a, name);
+    defer a.free(wide);
+    wide[1] = '?';
+    const dos = try w.ntToWin32Namespace(wide, wide);
+    const requested = try std.unicode.utf16LeToUtf8Alloc(a, dos);
+    defer a.free(requested);
+    const parent = path.dirname(requested) orelse return error.InvalidDestinationPath;
     const resolved = try path.resolve(a, &.{ parent, relative });
     defer a.free(resolved);
     return try capture(resolved);
