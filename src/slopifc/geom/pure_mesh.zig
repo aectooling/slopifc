@@ -45,18 +45,6 @@ const MeshBuilder = struct {
         return @intCast(index);
     }
 
-    fn addTriangle(self: *MeshBuilder, a: u32, b: u32, c: u32) !void {
-        if (a == b or b == c or c == a) return;
-        const pa = self.vertex(a);
-        const pb = self.vertex(b);
-        const pc = self.vertex(c);
-        const n = vec.cross(vec.sub(pb, pa), vec.sub(pc, pa));
-        // Vertices are f32 promoted to f64. Only an actual collapse in
-        // storage makes a triangle degenerate, regardless of the file unit.
-        if (vec.dot(n, n) == 0) return;
-        try self.tris.appendSlice(self.allocator, &.{ a, b, c });
-    }
-
     // Sweeps must remain closed and outward-wound after the f32
     // conversion. A discarded or flipped triangle cannot be published as a
     // successful mesh: the caller must report an incomplete profile instead.
@@ -559,24 +547,45 @@ pub fn tessellateRevolutionWithQuality(
         loop_start += length;
     }
 
-    var max_radius: f64 = 0;
-    var radial_basis: ?Vec3 = null;
-    for (loop) |p| {
-        const rel = vec.sub(p, axis_point);
-        const radial = vec.sub(rel, vec.scale(axis, vec.dot(rel, axis)));
-        const radius = vec.length(radial);
-        if (radius > max_radius) {
-            max_radius = radius;
-            radial_basis = vec.normalize(radial);
-        }
-    }
-    const radial_x = radial_basis orelse return error.InvalidRevolution;
-    if (!isPlanar(loop, profile_normal, 1e-6)) return error.InvalidRevolution;
-
+    const limits = @import("revolution_limits.zig");
     const abs_angle = @abs(angle);
-    const revolution_limits = @import("revolution_limits.zig");
-    const full_turn = @abs(abs_angle - revolution_limits.full_turn) <= revolution_limits.full_turn_tolerance;
-    const min_segments: u32 = if (full_turn) 3 else 1;
+    if (abs_angle > limits.max_angle or !isFinitePoint(axis_point)) return error.InvalidRevolution;
+    const full_turn = @abs(abs_angle - limits.full_turn) <= limits.full_turn_tolerance;
+    // The profile and the axis define a meridian plane. Signed radii
+    // distinguish a pole from a crossing, even for an oblique axis.
+    const plane_tolerance = @sqrt(std.math.floatEps(f64));
+    if (@abs(vec.dot(axis, profile_normal)) > plane_tolerance) return error.InvalidRevolution;
+    const across = vec.normalize(vec.cross(axis, profile_normal)) orelse return error.InvalidRevolution;
+    const radii = try scratch.alloc(f64, loop.len);
+    defer scratch.free(radii);
+    var reach: f64 = 0;
+    for (loop) |p| reach = @max(reach, vec.length(vec.sub(p, axis_point)));
+    // Subtracting a translated axis anchor can leave either sign of
+    // roundoff at a pole. Bound the radial component of one f32 rounding
+    // of an axial displacement over the section. Use a common bound for
+    // both ends of an axis edge, even when one is the anchor itself.
+    // Perpendicular coordinate axes have zero leakage into the radius.
+    var leakage: f64 = 0;
+    for (axis, across) |a, n| leakage += @abs(a * n);
+    const tolerance = 0.5 * std.math.floatEps(f32) * leakage * reach;
+    var side: f64 = 0;
+    var max_radius: f64 = 0;
+    for (loop, radii) |p, *radius| {
+        const rel = vec.sub(p, axis_point);
+        if (@abs(vec.dot(rel, profile_normal)) > plane_tolerance * reach) return error.InvalidRevolution;
+        const signed = vec.dot(rel, across);
+        radius.* = if (@abs(signed) <= tolerance) 0 else @abs(signed);
+        if (radius.* == 0) continue;
+        if (side * signed < 0) return error.InvalidRevolution;
+        side = std.math.sign(signed);
+        max_radius = @max(max_radius, radius.*);
+    }
+    if (side == 0) return error.InvalidRevolution;
+    const radial_x = vec.scale(across, side);
+    // across x axis points along the outer loop normal.
+    const reverse_sides = side * angle > 0;
+    // A single half-turn chord would put both caps in the same plane.
+    const min_segments: u32 = if (full_turn) 3 else if (abs_angle >= std.math.pi) 2 else 1;
     const segments: usize = if (quality) |requested|
         try requested.segments(max_radius, abs_angle, min_segments)
     else legacy: {
@@ -592,17 +601,6 @@ pub fn tessellateRevolutionWithQuality(
     const cap_count = if (full_turn) 0 else std.math.mul(usize, loop.len + 2 * inner_loops.len - 2, 2) catch return error.MeshTooLarge;
     try Mesh.checkCounts(point_count, std.math.add(usize, side_count, cap_count) catch return error.MeshTooLarge);
     if (point_count > std.math.maxInt(usize) / @sizeOf(u32)) return error.MeshTooLarge;
-
-    // Signed area in radius/axis coordinates sets side-face winding.
-    const profile_2d = try scratch.alloc(Point2, outer.len);
-    defer scratch.free(profile_2d);
-    for (outer, 0..) |p, i| {
-        const rel = vec.sub(p, axis_point);
-        profile_2d[i] = .{ vec.dot(rel, radial_x), vec.dot(rel, axis) };
-    }
-    const profile_area = signedArea(profile_2d);
-    if (@abs(profile_area) <= epsilon) return error.InvalidRevolution;
-    const reverse_sides = profile_area * angle > 0;
 
     // Even a full turn, which has no caps, needs voids inside the profile.
     const cap_tris: [][3]u32 = if (inner_loops.len != 0) voided: {
@@ -622,63 +620,62 @@ pub fn tessellateRevolutionWithQuality(
     const indices = try scratch.alloc(u32, point_count);
     defer scratch.free(indices);
 
-    // Collapse profile vertices on the revolution axis.
-    const axis_indices = try scratch.alloc(?u32, loop.len);
-    defer scratch.free(axis_indices);
-    @memset(axis_indices, null);
-
+    // A pole has one stationary index across all rings. On a full turn
+    // an isolated contact has two separate fans meeting at the same point.
+    // Give each its own pole so their links and normals stay independent.
+    // On a partial turn the caps connect the two fans at a single vertex.
+    const outgoing = try scratch.alloc(?u32, loop.len);
+    defer scratch.free(outgoing);
+    @memset(outgoing, null);
+    const step = angle / @as(f64, @floatFromInt(segments));
     for (0..rings) |ring| {
-        const theta = angle * @as(f64, @floatFromInt(ring)) /
-            @as(f64, @floatFromInt(segments));
-        for (loop, 0..) |p, pi| {
-            const rel = vec.sub(p, axis_point);
-            const axial = vec.scale(axis, vec.dot(rel, axis));
-            const radial = vec.sub(rel, axial);
-            if (vec.length(radial) <= epsilon) {
-                if (axis_indices[pi] == null)
-                    axis_indices[pi] = try builder.addVertex(vec.add(axis_point, axial));
-                indices[ring * loop.len + pi] = axis_indices[pi].?;
-            } else {
-                indices[ring * loop.len + pi] =
-                    try builder.addVertex(vec.add(axis_point, vec.add(axial, rotateAroundAxis(radial, axis, theta))));
+        const radial = rotateAroundAxis(radial_x, axis, step * @as(f64, @floatFromInt(ring)));
+        for (loop, radii, 0..) |p, radius, i| {
+            const index = &indices[ring * loop.len + i];
+            if (ring != 0 and radius == 0) {
+                index.* = indices[i];
+                continue;
             }
+            const centre = vec.add(axis_point, vec.scale(axis, vec.dot(vec.sub(p, axis_point), axis)));
+            index.* = try builder.addVertex(vec.add(centre, vec.scale(radial, radius)));
+        }
+    }
+    if (full_turn) {
+        for (following, 0..) |i, prev| {
+            if (radii[i] == 0 and radii[prev] > 0 and radii[following[i]] > 0)
+                outgoing[i] = try builder.addVertex(builder.vertex(indices[i]));
         }
     }
 
     for (0..segments) |segment| {
         const next_ring = if (full_turn) (segment + 1) % rings else segment + 1;
-        for (0..loop.len) |i| {
-            const j = following[i];
-            const a = indices[segment * loop.len + i];
+        const theta = step * @as(f64, @floatFromInt(segment));
+        const radial = rotateAroundAxis(radial_x, axis, theta);
+        const chord = vec.sub(rotateAroundAxis(radial_x, axis, theta + step), radial);
+        for (following, 0..) |j, i| {
+            if (radii[i] == 0 and radii[j] == 0) continue;
+            const a = outgoing[i] orelse indices[segment * loop.len + i];
             const b = indices[segment * loop.len + j];
             const c = indices[next_ring * loop.len + j];
-            const d = indices[next_ring * loop.len + i];
-            if (reverse_sides) {
-                try builder.addTriangle(a, c, b);
-                try builder.addTriangle(a, d, c);
-            } else {
-                try builder.addTriangle(a, b, c);
-                try builder.addTriangle(a, c, d);
-            }
+            const d = outgoing[i] orelse indices[next_ring * loop.len + i];
+            // Each swept edge is a planar trapezoid, or one triangle
+            // at a pole. Never silently discard a collapsed f32 face.
+            const edge = vec.add(vec.scale(axis, vec.dot(vec.sub(loop[j], loop[i]), axis)), vec.scale(radial, radii[j] - radii[i]));
+            const normal = if (reverse_sides) vec.cross(chord, edge) else vec.cross(edge, chord);
+            if (b != c) try builder.addTriangleChecked(a, if (reverse_sides) c else b, if (reverse_sides) b else c, normal);
+            if (a != d) try builder.addTriangleChecked(a, if (reverse_sides) d else c, if (reverse_sides) c else d, normal);
         }
     }
 
     if (!full_turn) {
+        const start_normal = if (reverse_sides) profile_normal else vec.scale(profile_normal, -1);
+        const end_normal = vec.scale(rotateAroundAxis(start_normal, axis, angle), -1);
+        const end = segments * loop.len;
         for (cap_tris) |tri| {
-            const s0 = indices[tri[0]];
-            const s1 = indices[tri[1]];
-            const s2 = indices[tri[2]];
-            const end = segments * loop.len;
-            const e0 = indices[end + tri[0]];
-            const e1 = indices[end + tri[1]];
-            const e2 = indices[end + tri[2]];
-            if (reverse_sides) {
-                try builder.addTriangle(s0, s1, s2);
-                try builder.addTriangle(e2, e1, e0);
-            } else {
-                try builder.addTriangle(s2, s1, s0);
-                try builder.addTriangle(e0, e1, e2);
-            }
+            const first = if (reverse_sides) tri[0] else tri[2];
+            const last = if (reverse_sides) tri[2] else tri[0];
+            try builder.addTriangleChecked(indices[first], indices[tri[1]], indices[last], start_normal);
+            try builder.addTriangleChecked(indices[end + last], indices[end + tri[1]], indices[end + first], end_normal);
         }
     }
     return builder.finish();
@@ -1859,6 +1856,38 @@ test "full and partial revolutions produce finite closed meshes" {
     defer half.deinit();
     try expectClosed(half);
     try expectPositiveVolume(half);
+}
+
+test "revolution poles and sub-epsilon bores remain distinct at any scale" {
+    const a = std.testing.allocator;
+    for ([_]f64{ 1, 1000 }) |scale| {
+        for ([_]f64{ 0, 1e-11 }) |gap| {
+            const r = 0.02 * scale;
+            const x = gap * scale;
+            const profile = [_]Point3{ .{ x, 0, 0 }, .{ r, 0, 0 }, .{ r, r, 0 }, .{ x, r, 0 } };
+            for ([_]f64{ 2 * std.math.pi, -std.math.pi / 2.0 }) |angle| {
+                var mesh = try tessellateRevolution(a, a, &profile, @splat(0), .{ 0, 1, 0 }, angle, 1e3, 0.5);
+                defer mesh.deinit();
+                try expectClosed(mesh);
+                const full = angle > 0;
+                const n: u32 = if (full) 13 else 4;
+                const rings = if (full) n else n + 1;
+                try std.testing.expectEqual(if (gap == 0) 2 * rings + 2 else 4 * rings, mesh.nv);
+                const count: f64 = @floatFromInt(n);
+                const exact = (r * r - x * x) * r / 2 * count * @sin(@abs(angle) / count);
+                try std.testing.expectApproxEqRel(exact, signedMeshVolume(mesh), 1e-6);
+            }
+        }
+    }
+}
+
+test "revolution refuses crossings, noncoplanar axes and faces lost in storage" {
+    const a = std.testing.allocator;
+    const profile = [_]Point3{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 1, 1, 0 }, .{ 0, 1, 0 } };
+    for ([_]Point3{ .{ 0.01, 0, 0 }, .{ 0, 0, 1 } }) |origin|
+        try std.testing.expectError(error.InvalidRevolution, tessellateRevolution(a, a, &profile, origin, .{ 0, 1, 0 }, 1, 0.1, 0.5));
+    const far = [_]Point3{ .{ 0, 1e9, 0 }, .{ 1, 1e9, 0 }, .{ 1, 1e9 + 1, 0 }, .{ 0, 1e9 + 1, 0 } };
+    try std.testing.expectError(error.InvalidPolygon, tessellateRevolution(a, a, &far, .{ 0, 1e9, 0 }, .{ 0, 1, 0 }, 1, 0.1, 0.5));
 }
 
 test "revolutions subtract voids of either winding and refuse ones outside the profile" {
