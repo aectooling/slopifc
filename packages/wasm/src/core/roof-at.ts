@@ -138,22 +138,27 @@ function sample(batches: Iterable<IfcRenderData>, products: Set<bigint>, points:
 
 // Outside a triangle, clamping barycentric weights can move the sample far
 // along a narrow face. Measure XY distance to the finite edges instead.
-function nearestEdgeHeight(x: number, y: number, a: IfcPoint3, b: IfcPoint3, c: IfcPoint3) {
-  let best = tolerance * tolerance
+function nearestEdgeHeight(x: number, y: number, p: IfcPoint3, q: IfcPoint3, r: IfcPoint3, a: number, b: number, c: number) {
+  let best = Infinity
   let height: number | undefined
-  function edge(p: IfcPoint3, q: IfcPoint3) {
-    const dx = q[0] - p[0], dy = q[1] - p[1]
-    const px = x - p[0], py = y - p[1]
+  function edge(start: IfcPoint3, end: IfcPoint3) {
+    const dx = end[0] - start[0], dy = end[1] - start[1]
+    const px = x - start[0], py = y - start[1]
     const t = Math.max(0, Math.min(1, (px * dx + py * dy) / (dx * dx + dy * dy)))
     const distanceSquared = (px - t * dx) ** 2 + (py - t * dy) ** 2
-    if (distanceSquared <= best) {
-      best = distanceSquared
-      height = t <= 0.5 ? p[2] + t * (q[2] - p[2]) : q[2] + (1 - t) * (p[2] - q[2])
-    }
+    if (distanceSquared > best) return
+    // Projecting onto a long segment can cancel most of px or py.
+    // Bound roundoff in local lengths, not relative to the tiny residual.
+    const error = 32 * Number.EPSILON * Math.max(tolerance, Math.abs(px), Math.abs(py), Math.abs(dx), Math.abs(dy))
+    if (distanceSquared > (tolerance + error) ** 2) return
+    if (distanceSquared >= Math.max(0, tolerance - error) ** 2 && !withinEdgeTolerance(x, y, start, end)) return
+    best = distanceSquared
+    height = t <= 0.5 ? start[2] + t * (end[2] - start[2]) : end[2] + (1 - t) * (start[2] - end[2])
   }
-  edge(a, b)
-  edge(b, c)
-  edge(c, a)
+  // The closest point lies on at least one edge facing the outside sample.
+  if (a < 0) edge(q, r)
+  if (b < 0) edge(r, p)
+  if (c < 0) edge(p, q)
   return height
 }
 
@@ -167,6 +172,21 @@ function binary64Units(value: number): bigint {
   const fraction = raw & ((1n << 52n) - 1n)
   const magnitude = exponent ? ((1n << 52n) | fraction) << (exponent - 1n) : fraction
   return value < 0 ? -magnitude : magnitude
+}
+
+const toleranceSquared = binary64Units(tolerance) ** 2n
+
+function withinEdgeTolerance(x: number, y: number, start: IfcPoint3, end: IfcPoint3) {
+  const ax = binary64Units(start[0]), ay = binary64Units(start[1])
+  const dx = binary64Units(end[0]) - ax, dy = binary64Units(end[1]) - ay
+  const px = binary64Units(x) - ax, py = binary64Units(y) - ay
+  const dot = px * dx + py * dy
+  if (dot <= 0n) return px * px + py * py <= toleranceSquared
+  const lengthSquared = dx * dx + dy * dy
+  if (dot >= lengthSquared) return (px - dx) ** 2n + (py - dy) ** 2n <= toleranceSquared
+  // In the interior, compare squared perpendicular distances without division.
+  const cross = px * dy - py * dx
+  return cross * cross <= toleranceSquared * lengthSquared
 }
 
 function edgeWeight(ax: number, ay: number, bx: number, by: number, x: number, y: number, det: number) {
@@ -211,8 +231,6 @@ function triangle(points: Sample[], slabId: bigint, p: IfcPoint3, q: IfcPoint3, 
     if (points[mid]!.x < minX) lo = mid + 1
     else hi = mid
   }
-  const eps = tolerance / Math.abs(det)
-  const ea = eps * Math.hypot(bx - cx, by - cy), eb = eps * Math.hypot(vx, vy), ec = eps * Math.hypot(ux, uy)
   for (let i = lo; i < points.length; i++) {
     const { x, y, hits } = points[i]!
     if (x > maxX) break
@@ -222,7 +240,6 @@ function triangle(points: Sample[], slabId: bigint, p: IfcPoint3, q: IfcPoint3, 
     const a = edgeWeight(bx, by, cx, cy, x, y, det)
     const b = edgeWeight(cx, cy, ax, ay, x, y, det)
     const c = edgeWeight(ax, ay, bx, by, x, y, det)
-    if (a < -ea || b < -eb || c < -ec) continue
     // A nearby edge is a fallback only if this product has no actual
     // intersection. Otherwise a snapped internal seam can change its extrema.
     const exact = a >= 0 && b >= 0 && c >= 0
@@ -231,7 +248,7 @@ function triangle(points: Sample[], slabId: bigint, p: IfcPoint3, q: IfcPoint3, 
     // Anchor at the largest weight so constant heights stay exact.
     let z: number | undefined
     if (!exact) {
-      z = nearestEdgeHeight(x, y, p, q, r)
+      z = nearestEdgeHeight(x, y, p, q, r, a, b, c)
       if (z === undefined) continue
     } else if (a >= b && a >= c) z = az + (b * (bz - az) + c * (cz - az))
     else if (b >= c) z = bz + (a * (az - bz) + c * (cz - bz))

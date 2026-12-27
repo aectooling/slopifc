@@ -240,6 +240,28 @@ it('keeps both faces on a rim even if the two faces use different triangle order
   expect(roofAtGeometry({ renderData: [top, bottom], productIds: [7], points })).toEqual([hit, hit, null])
 })
 
+it('includes the one micrometre limit along an edge and at its endpoints', async () => {
+  const mesh = await meshFactory([0, 0, 0], 1, 0, 1)
+  const vertices = [0, 0, 0, 10, 0, 5, 0, 4, 0]
+  const ulp = 2 ** -72
+  const points = [
+    [0.04, -1e-6], [0.04, -1e-6 + ulp], [0.04, -1e-6 - ulp],
+    [0, -1e-6], [-6e-7, -8e-7], [-1e-6, -(2 ** -85)],
+  ] as const
+  for (const indices of [[1, 2, 3], [3, 2, 1]]) {
+    const renderData = [mesh(8n, 0, vertices, indices), mesh(8n, -0.5, vertices, indices)]
+    const hits = roofAtGeometry({ renderData, productIds: [8], points })
+    for (const i of [0, 1, 3, 4]) {
+      const top = Math.max(0, points[i]![0] / 2)
+      expect(hits[i]?.top).toBeCloseTo(top, 12)
+      expect(hits[i]?.underside).toBeCloseTo(top - 0.5, 12)
+    }
+    expect(hits[2]).toBeNull()
+    // The small Y component disappears in a floating-point sum of squares.
+    expect(hits[5]).toBeNull()
+  }
+})
+
 it('classifies a slanted rim consistently across subdivisions and winding orders', async () => {
   const mesh = await meshFactory([0, 0, 0], 1, 0, 1)
   const edge = (z: number, splits: number[], reverse: boolean) => {
@@ -254,11 +276,16 @@ it('classifies a slanted rim consistently across subdivisions and winding orders
   const rim = [0.059, 0.062, 0.5, 1, 1.25, 2.375].map(y => [3 * y, y] as const)
   for (const [x, y] of rim) expect(x - 2 * y).toBe(y)
   const points = rim.flatMap(([x, y]) => [[x, y], [x, y - 5e-7], [x, y + 5e-7], [x, y - 2e-6]] as const)
+  // (x - 3y)^2 <= 10 * (1e-6)^2 holds for the first X in each pair,
+  // but not its next binary64 neighbour.
+  const limit = [[0.027003162277660163, 0.009], [0.030003162277660166, 0.01]] as const
+  const nearLimit = limit.flatMap(([x, y]) => [[x, y], [x + 2 ** -58, y]] as const)
   const hit = { slabId: 105n, top: 0.25, underside: 0 }
   for (const reverse of [false, true]) {
     for (const splits of [[0, 1, 3], [0, 0.125, 0.5, 1.5, 2.75, 3]]) {
       const renderData = [edge(0.25, [0, 3], reverse), edge(0, splits, !reverse)]
       expect(roofAtGeometry({ renderData, productIds: [105], points })).toEqual(rim.flatMap(() => [hit, hit, hit, null]))
+      expect(roofAtGeometry({ renderData, productIds: [105], points: nearLimit })).toEqual([hit, null, hit, null])
     }
   }
 })
