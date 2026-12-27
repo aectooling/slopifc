@@ -1,5 +1,55 @@
 import type { IfcGeometryMoves, IfcGeometryPatch, IfcRenderData } from '@aectooling/slopifc-wasm'
-import { Box3, Matrix4, Vector3 } from 'three'
+
+/** Enclose float32 shader evaluation, including reassociation and contraction.
+ * Use the absolute term sum so cancellation near zero cannot shrink the error
+ * allowance. See render_rounding.rowEstimate in the geometry core. */
+function instanceBounds(bounds: ArrayLike<number>, geometry: Uint32Array, matrices: Float32Array, count: number) {
+  if (!count) return new Float32Array(6)
+  const model = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity]
+  const normal = 2 ** -126, u = 2 ** -24
+  // One multiply and at most three additions, plus the JS accumulation.
+  const relative = 4 * u / (1 - 4 * u) + 8 * Number.EPSILON
+  for (let row = 0; row < count; row++) {
+    const start = geometry[row] * 6
+    for (let axis = 0; axis < 3; axis++) {
+      const offset = row * 16 + axis, t = matrices[offset + 12]
+      let low = Math.abs(t) < normal ? Math.min(t, 0) : t
+      let high = Math.abs(t) < normal ? Math.max(t, 0) : t
+      let magnitude = Math.abs(t), terms = 0
+      for (let c = 0; c < 3; c++) {
+        const coefficient = matrices[offset + c * 4]
+        if (coefficient === 0) continue
+        terms += Math.abs(coefficient) === 1 ? 1 : 2
+        const min = bounds[start + c], max = bounds[start + c + 3]
+        const a = coefficient * min, b = coefficient * max
+        // A subnormal input can be treated as zero by the GPU.
+        const flush = Math.abs(coefficient) < normal || (min < normal && max > -normal)
+        low += flush ? Math.min(0, a, b) : Math.min(a, b)
+        high += flush ? Math.max(0, a, b) : Math.max(a, b)
+        magnitude += Math.max(Math.abs(a), Math.abs(b))
+      }
+      // A signed unit axis has just one rounded sum. Outward endpoint
+      // rounding covers it exactly, apart from flushing a tiny result.
+      const error = terms <= 1 ? 0 : relative * magnitude + 8 * normal
+      if (low < normal && high > -normal) {
+        low = Math.min(low, 0)
+        high = Math.max(high, 0)
+      }
+      model[axis] = Math.min(model[axis], low - error)
+      model[axis + 3] = Math.max(model[axis + 3], high + error)
+    }
+  }
+  // Round the six final endpoints outwards, once for the whole scene.
+  const result = Float32Array.from(model), bits = new Uint32Array(result.buffer)
+  for (let i = 0; i < 6; i++) {
+    const upper = i >= 3
+    if (upper ? result[i] < model[i] : result[i] > model[i]) {
+      if (result[i] === 0) result[i] = upper ? 2 ** -149 : -(2 ** -149)
+      else bits[i] += (result[i] > 0) === upper ? 1 : -1
+    }
+  }
+  return result
+}
 
 /** Replace only affected instances. Reuse the vertex and index pools of surviving geometry. */
 export function patchRenderData(base: IfcRenderData, patch: IfcGeometryPatch): IfcRenderData {
@@ -17,14 +67,7 @@ export function moveRenderData(base: IfcRenderData, moves: IfcGeometryMoves): If
     matrices.set(moves.matrices.subarray(i * 16, i * 16 + 16), row * 16)
   }
   // Recompute bounds because an extreme instance can move back inside.
-  const model = new Box3(), box = new Box3(), matrix = new Matrix4()
-  for (let row = 0; row < base.instances.count; row++) {
-    const offset = base.instances.geometryIndices[row] * 6
-    box.min.fromArray(bounds, offset)
-    box.max.fromArray(bounds, offset + 3)
-    model.union(box.applyMatrix4(matrix.fromArray(matrices, row * 16)))
-  }
-  const modelBounds = model.isEmpty() ? new Float32Array(6) : Float32Array.from([...model.min, ...model.max])
+  const modelBounds = instanceBounds(bounds, base.instances.geometryIndices, matrices, base.instances.count)
   return { ...base, instances: { ...base.instances, matrices }, modelBounds }
 }
 
@@ -58,8 +101,6 @@ function mergeRenderData(parts: readonly { data: IfcRenderData; excluded?: Reado
   const capacity = parts.reduce((sum, part) => sum + part.data.instances.count, 0)
   const geometryIndices = new Uint32Array(capacity), materialIndices = new Uint32Array(capacity), entityIndices = new Uint32Array(capacity)
   const matrices = new Float32Array(capacity * 16), flags = new Uint8Array(capacity)
-  const model = new Box3(), box = new Box3(), matrix = new Matrix4()
-  const vmin = new Vector3(), vmax = new Vector3()
   let count = 0
 
   const append = (data: IfcRenderData, excluded: ReadonlySet<bigint> | undefined) => {
@@ -106,8 +147,6 @@ function mergeRenderData(parts: readonly { data: IfcRenderData; excluded?: Reado
         entityIndices[count] = entityMap.get(entity)!
         flags[count] = data.instances.flags[i]
         matrices.set(data.instances.matrices.subarray(i * 16, i * 16 + 16), count * 16)
-        box.set(vmin.fromArray(geometries.bounds, geometry * 6), vmax.fromArray(geometries.bounds, geometry * 6 + 3))
-        model.union(box.applyMatrix4(matrix.fromArray(data.instances.matrices, i * 16)))
         count++
       }
       if (count === start) continue
@@ -127,7 +166,7 @@ function mergeRenderData(parts: readonly { data: IfcRenderData; excluded?: Reado
   return {
     vertexStride: frame.vertexStride, vertexChunks, indexChunks,
     worldFromModel: frame.worldFromModel, modelOrigin: frame.modelOrigin,
-    modelBounds: model.isEmpty() ? new Float32Array(6) : Float32Array.from([...model.min, ...model.max]),
+    modelBounds: instanceBounds(geometries.bounds, geometryIndices, matrices, count),
     entities: { expressIDs: BigUint64Array.from(expressIDs), typeIDs: Uint16Array.from(typeIDs) },
     materials: { count: materialNames.length, name: i => materialNames[i], rgba: Float32Array.from(rgba), nameData, nameOffsets },
     geometries: {

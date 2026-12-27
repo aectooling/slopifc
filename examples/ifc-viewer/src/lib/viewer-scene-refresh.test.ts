@@ -1,15 +1,35 @@
 import { readFileSync } from 'node:fs'
-import { createSlopIfc, type IfcModelSession, type IfcRenderData } from '@aectooling/slopifc-wasm'
+import { createSlopIfc, type IfcGeometryMoves, type IfcModelSession, type IfcRenderData } from '@aectooling/slopifc-wasm'
 import { Matrix4 } from 'three'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { LoadedIfc } from '../types'
 import { createViewerRenderResources, rootTransformFromRenderData } from './batched-mesh-groups'
 import { buildInstances, VIEWER_SNAPSHOT_OPTIONS } from './load-ifc'
-import { streamRenderData } from './patch-render-data'
+import { moveRenderData, streamRenderData } from './patch-render-data'
 import { SectionOutlineController } from './section-outline-controller'
 import { createViewerSceneRefresh } from './viewer-scene-refresh'
 
 afterEach(() => vi.unstubAllGlobals())
+
+it.each([100.1, -100.1, 1.1, -1.1])('encloses both float32 shader extrema after a turn at X = %s', translation => {
+  const base = {
+    geometries: { bounds: Float32Array.of(-1, -0.5, 0, 1, 0.5, 0.5) },
+    instances: { count: 1, geometryIndices: Uint32Array.of(0), matrices: new Float32Array(16) },
+  } as unknown as IfcRenderData
+  const matrices = Float32Array.of(0.8, 0.6, 0, 0, -0.6, 0.8, 0, 0, 0, 0, 1, 0, translation, 0, 0, 1)
+  const { modelBounds } = moveRenderData(base, { rows: Uint32Array.of(0), matrices } as IfcGeometryMoves)
+  const f = Math.fround, t = matrices[12]
+  for (const x of [-1, 1]) for (const y of [-0.5, 0.5]) {
+    const a = matrices[0] * x, b = matrices[4] * y
+    for (const value of [t + a + b, f(f(t + f(a)) + f(b)), f(f(t + f(b)) + f(a)), f(t + f(a + b))]) {
+      expect(modelBounds[0]).toBeLessThanOrEqual(value)
+      expect(modelBounds[3]).toBeGreaterThanOrEqual(value)
+    }
+  }
+  expect(modelBounds[0]).toBeCloseTo(t - 1.1, 4)
+  expect(modelBounds[3]).toBeCloseTo(t + 1.1, 4)
+  expect([modelBounds[2], modelBounds[5]]).toEqual([0, 0.5])
+})
 
 it('stages moves without touching the displayed rows, then updates bounds and clash IDs on publication', async () => {
   const runtime = await createSlopIfc({ wasmBinary: readFileSync(new URL('../../../../packages/wasm/dist/slopifc.wasm', import.meta.url)) })

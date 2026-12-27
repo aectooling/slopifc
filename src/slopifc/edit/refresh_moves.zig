@@ -315,10 +315,47 @@ const Rotation = struct {
     }
 };
 
+/// The uploaded matrix has already lost its low bits. Use it only to
+/// identify the local frame chosen by preparation, never as an operand
+/// in a new placement. The row order need not follow representation order.
+/// If two frames round alike at registration they must agree at the target.
+const SourceFrames = struct {
+    layout: *const Layout,
+    placement: Rotation,
+    first: u32,
+    output: [][16]f32,
+    matched: [max_siblings]bool = @splat(false),
+
+    fn consider(self: *SourceFrames, local: Mat4) bool {
+        const original = self.layout.serialize(self.placement.before.mul(local));
+        const target = self.layout.serialize(self.placement.after.mul(local));
+        var index = self.first;
+        for (self.output, 0..) |*out, j| {
+            if (std.mem.eql(f32, &self.layout.matrices[index], &original)) {
+                if (self.matched[j] and !std.mem.eql(f32, out, &target)) return false;
+                self.matched[j] = true;
+                out.* = target;
+            }
+            index = self.layout.next[index];
+        }
+        return true;
+    }
+
+    // Preparation may bake the linear part and defer only the offset.
+    fn considerMap(self: *SourceFrames, local: Mat4) bool {
+        if (local.isIdentity()) return true;
+        if (!self.consider(local)) return false;
+        var offset = Mat4.identity();
+        for (0..3) |i| offset.m[4 * i + 3] = local.m[4 * i + 3];
+        return offset.isIdentity() or std.mem.eql(f64, &local.m, &offset.m) or self.consider(offset);
+    }
+};
+
 /// The mesh summary cannot certify the renderer's placed-prism test:
 /// nonadjacent edges can meet without merging any pair of vertices. Require
 /// a perpendicular sweep in the solid's own frame even for translations.
-fn movableItem(analysis: anytype, item: pin.Row, rotation: ?*const Rotation, mapped: Mat4) !bool {
+fn movableItem(analysis: anytype, item: pin.Row, rotation: ?*const Rotation, mapped: Mat4, frames: *SourceFrames) !bool {
+    if (!frames.considerMap(mapped)) return false;
     const p = analysis.pins[1];
     const name = typeName(p, item);
     if (std.mem.eql(u8, name, "IFCTRIANGULATEDFACESET") or std.mem.eql(u8, name, "IFCPOLYGONALFACESET") or
@@ -335,6 +372,18 @@ fn movableItem(analysis: anytype, item: pin.Row, rotation: ?*const Rotation, map
         const axis = try linked(analysis, item, 1) orelse return false;
         if (kind(p, axis) != .axis3) return false;
         const local = try axisMatrix(p, axis, analysis) orelse return false;
+        if (!local.isIdentity()) {
+            if (mapped.isIdentity()) {
+                if (!frames.considerMap(local)) return false;
+            } else {
+                // Localized mapped solids can retain the map's basis with
+                // the transformed solid origin as their translation.
+                var anchored = mapped;
+                const at = mapped.transformPoint(.{ local.m[3], local.m[7], local.m[11] });
+                for (0..3) |i| anchored.m[4 * i + 3] = at[i];
+                if (!frames.considerMap(anchored)) return false;
+            }
+        }
         if (rotation) |turn| {
             if (!turn.accepts(mapped.mul(local))) return false;
         }
@@ -351,9 +400,8 @@ fn movableItem(analysis: anytype, item: pin.Row, rotation: ?*const Rotation, map
     return std.mem.eql(u8, typeName(p, curve), "IFCPOLYLINE");
 }
 
-/// A nonuniform map can turn a normal sweep into an oblique one. For a
-/// translation we need only certify the operator is a similarity. For a
-/// rotation compose MappingTarget * inverse(MappingOrigin) at every level.
+/// A nonuniform map can turn a normal sweep into an oblique one.
+/// Compose MappingTarget * inverse(MappingOrigin) even on translations.
 fn mapLevel(analysis: anytype, item: pin.Row, map: pin.Row, rotating: bool) !?Mat4 {
     const p = analysis.pins[1];
     const target = try linked(analysis, item, 1) orelse return null;
@@ -373,15 +421,17 @@ fn mapLevel(analysis: anytype, item: pin.Row, map: pin.Row, rotating: bool) !?Ma
     const point = vector(p, target, 2, 3, null) orelse return null;
     const axis = try linked(analysis, map, 0) orelse return null;
     const origin = try axisMatrix(p, axis, analysis) orelse return null;
-    if (!rotating) return Mat4.identity();
-    var translation = Mat4.identity();
-    for (0..3) |i| translation.m[4 * i + 3] = point[i];
-    return translation.mul(origin.invertOrthonormal());
+    var operator = Mat4.identity();
+    for (0..3) |i| {
+        operator.m[4 * i + i] = factor;
+        operator.m[4 * i + 3] = point[i];
+    }
+    return operator.mul(origin.invertOrthonormal());
 }
 
 /// Follow every occurrence, including repeated mappings. The renderer's
 /// 16-map depth limit also bounds cycles, and every edge costs a visit.
-fn movableRepresentation(analysis: anytype, rep: pin.Row, depth: u8, remaining: *u32, rotation: ?*const Rotation, transform: Mat4) error{ ClosedModel, Cancelled, Routed }!bool {
+fn movableRepresentation(analysis: anytype, rep: pin.Row, depth: u8, remaining: *u32, rotation: ?*const Rotation, transform: Mat4, frames: *SourceFrames) error{ ClosedModel, Cancelled, Routed }!bool {
     const p = analysis.pins[1];
     if (!std.mem.eql(u8, typeName(p, rep), "IFCSHAPEREPRESENTATION")) return false;
     const list = p.value(rep, &.{3}) catch return false;
@@ -399,9 +449,9 @@ fn movableRepresentation(analysis: anytype, rep: pin.Row, depth: u8, remaining: 
                 if (!turn.accepts(combined)) return false;
             }
             const mapped = try linked(analysis, map, 1) orelse return false;
-            if (!try movableRepresentation(analysis, mapped, depth + 1, remaining, rotation, combined)) return false;
+            if (!try movableRepresentation(analysis, mapped, depth + 1, remaining, rotation, combined, frames)) return false;
         } else {
-            if (remaining.* == 0 or !try movableItem(analysis, item, rotation, transform)) return false;
+            if (remaining.* == 0 or !try movableItem(analysis, item, rotation, transform, frames)) return false;
             remaining.* -= 1;
         }
     }
@@ -411,7 +461,9 @@ fn movableRepresentation(analysis: anytype, rep: pin.Row, depth: u8, remaining: 
 /// An omitted sibling could reappear even on translation. Check the whole
 /// unchanged source graph. Rotation can also change transformedQuality by
 /// one ulp, enough to cross a segment count or maxSegments boundary.
-fn movableShape(analysis: anytype, product: pin.Row, rows: u32, rotation: ?*const Rotation) !bool {
+fn movableShape(analysis: anytype, product: pin.Row, rows: u32, rotation: ?*const Rotation, frames: *SourceFrames) !bool {
+    // Unmapped meshes and fully baked mappings use the product frame.
+    if (!frames.consider(Mat4.identity())) return false;
     const p = analysis.pins[1];
     const shape = try linked(analysis, product, 6) orelse return false;
     if (!std.mem.eql(u8, typeName(p, shape), "IFCPRODUCTDEFINITIONSHAPE")) return false;
@@ -421,9 +473,9 @@ fn movableShape(analysis: anytype, product: pin.Row, rows: u32, rotation: ?*cons
     while (reps.next() catch return false) |id| {
         try analysis.visit();
         const rep = p.byId(id) orelse return false;
-        if (!try movableRepresentation(analysis, rep, 0, &remaining, rotation, Mat4.identity())) return false;
+        if (!try movableRepresentation(analysis, rep, 0, &remaining, rotation, Mat4.identity(), frames)) return false;
     }
-    return remaining == 0;
+    return remaining == 0 and std.mem.allEqual(bool, frames.matched[0..rows], true);
 }
 
 fn vector(p: *const pin.Borrow, axis: pin.Row, index: u32, dim: usize, default: ?Vec) ?Vec {
@@ -776,45 +828,41 @@ pub const Layout = struct {
         return out;
     }
 
-    /// Apply target * inverse(original) on the left, preserving every
-    /// instance's local mapping, scale, reflection and mesh anchor.
-    fn moved(self: *const Layout, before: Transform, after: Transform, matrix: [16]f32, precision: MeshPrecision.Summary) ?[16]f32 {
+    /// Match prepared_geometry.appendMatrix, including subtraction of
+    /// the file-space reference before scaling to metres.
+    fn serialize(self: *const Layout, matrix: Mat4) [16]f32 {
         @setFloatMode(.strict);
-        const from = self.origin(before);
-        const to = self.origin(after);
-        var out = matrix;
+        var out: [16]f32 = undefined;
+        for (0..4) |column| {
+            for (0..4) |row| {
+                const value = matrix.m[row * 4 + column];
+                out[column * 4 + row] = @floatCast(if (column == 3 and row < 3) blk: {
+                    const ref = self.frame.reference[row];
+                    break :blk (value - ref) * self.scale - (self.frame.origin[row] - ref * self.scale);
+                } else value);
+            }
+        }
+        return out;
+    }
+
+    fn accurate(self: *const Layout, before: Transform, after: Transform, matrix: [16]f32, out: [16]f32, precision: MeshPrecision.Summary) bool {
+        @setFloatMode(.strict);
+        for (out) |v| if (!std.math.isFinite(v)) return false;
         const translate_only = std.meta.eql(before.axes, after.axes);
         if (translate_only and std.meta.eql(before.origin, after.origin)) {
-            return if (precisionSafe(matrix, matrix, precision, 0, 0)) matrix else null;
+            return precisionSafe(matrix, out, precision, 0, 0);
         }
-        // For original B and target A, A(Bᵀ - B⁻¹) = A(BᵀB - I)B⁻¹.
-        // With both defects below 1/2, ||A|| ||B⁻¹|| <= sqrt(3) < 2.
-        // Allow another defect for amplification of input rounding, and
-        // margin for the f64 Gram products, affine dots and frame arithmetic.
+        // Keep the rigid displacement bound, including amplification of
+        // basis defects at anchors far from the product placement.
         const defect = if (translate_only) 0 else @max(basisDefect(before.axes), basisDefect(after.axes));
-        if (!(defect < 0.5)) return null;
+        if (!(defect < 0.5)) return false;
         const roundoff = 64 * std.math.floatEps(f64);
         const relative_error = 3 * defect + roundoff;
         const frame_size = vec.length(self.frame.origin) + @abs(self.scale) *
             (vec.length(before.origin) + vec.length(after.origin) + vec.length(self.frame.reference));
-        var translation_error = roundoff * frame_size;
-        for (0..4) |column| {
-            if (translate_only and column != 3) continue;
-            var v: Vec = undefined;
-            for (0..3) |i| v[i] = matrix[column * 4 + i] - (if (column == 3) from[i] else 0);
-            // The rebased matrix can be near zero while the mesh anchor
-            // is very far from the placement whose basis we invert.
-            if (column == 3) translation_error += relative_error * vec.length(v);
-            const local = Vec{ vec.dot(before.axes[0], v), vec.dot(before.axes[1], v), vec.dot(before.axes[2], v) };
-            for (0..3) |i| {
-                const rotated = if (translate_only) v[i] else after.axes[0][i] * local[0] + after.axes[1][i] * local[1] + after.axes[2][i] * local[2];
-                const n = rotated + (if (column == 3) to[i] else 0);
-                const rounded: f32 = @floatCast(n);
-                if (!std.math.isFinite(rounded)) return null;
-                out[column * 4 + i] = rounded;
-            }
-        }
-        return if (precisionSafe(matrix, out, precision, relative_error, translation_error)) out else null;
+        const anchor = vec.sub(.{ matrix[12], matrix[13], matrix[14] }, self.origin(before));
+        const translation_error = roundoff * frame_size + relative_error * vec.length(anchor);
+        return precisionSafe(matrix, out, precision, relative_error, translation_error);
     }
 
     pub fn build(self: *const Layout, analysis: anytype) !?Moves {
@@ -854,18 +902,21 @@ pub const Layout = struct {
             const row = p.byId(id.*).?;
             if (!analysis.visited.contains(reference(p, row, 5).?)) continue;
             const target = try resolve(p, row, analysis) orelse return null;
-            const rotation: ?*const Rotation = if (std.meta.eql(product.original.?.axes, target.axes)) null else &.{
-                .before = asMatrix(product.original.?),
-                .after = asMatrix(target),
+            var frames: SourceFrames = .{
+                .layout = self,
+                .placement = .{ .before = asMatrix(product.original.?), .after = asMatrix(target) },
+                .first = product.first,
+                .output = matrices[i..][0..product.count],
             };
-            if (!try movableShape(analysis, row, product.count, rotation)) return null;
+            const rotation = if (std.meta.eql(product.original.?.axes, target.axes)) null else &frames.placement;
+            if (!try movableShape(analysis, row, product.count, rotation, &frames)) return null;
             var siblings: [max_siblings]Sibling = undefined;
             const start = i;
             var index = product.first;
             while (index != end) : (index = self.next[index]) {
                 try analysis.visit();
                 rows[i] = index;
-                matrices[i] = self.moved(product.original.?, target, self.matrices[index], self.precision[index]) orelse return null;
+                if (!self.accurate(product.original.?, target, self.matrices[index], matrices[i], self.precision[index])) return null;
                 if (product.count > 1) {
                     const current: Sibling = .{
                         .original = Bounds.of(&self.matrices[index], &self.precision[index]),

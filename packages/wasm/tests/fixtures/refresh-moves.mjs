@@ -12,7 +12,7 @@ const point = x => ({ expressID: 60n, attribute: 0, value: {
 // The test runner shares its STEP fixtures with the packaged worker.
 const slots = process.argv.slice(2).map(arg => JSON.parse(arg))
 for (const worker of [false, true]) {
-  for (const { input, expressID, coordinates, rows } of slots) {
+  for (const { input, expressID, coordinates, rows, stationary } of slots) {
     const slotted = await runtime.openSession(Buffer.from(input, 'base64'), { worker })
     try {
       const { renderData } = await slotted.prepareSnapshot()
@@ -24,6 +24,17 @@ for (const worker of [false, true]) {
         kind: 'list', values: coordinates.map(value => ({ kind: 'real64', value })),
       } }])
       const result = await slotted.refreshGeometry(scene, { fullRefresh: 'capped' })
+      if (stationary) {
+        assert.equal(result.kind, 'moves')
+        assert.deepEqual(Array.from(result.rows, row => ids(renderData)[row]), [101n])
+        assert.equal(result.matrices[13], Math.fround(511.950007 + 0.050025))
+        const fresh = (await slotted.prepareEditedGeometry(options)).renderData
+        const offset = ids(fresh).indexOf(101n) * 16
+        assert.deepEqual(result.matrices, fresh.instances.matrices.slice(offset, offset + 16))
+        await slotted.discardGeometryRefresh(result)
+        await slotted.closeGeometryRefreshScene(scene)
+        continue
+      }
       // A mapped snapshot can require full preparation for cache admission.
       assert.ok(result.kind === 'patch' || result.kind === 'full')
       const shown = result.kind === 'patch' ? result.renderData : result.geometry.renderData

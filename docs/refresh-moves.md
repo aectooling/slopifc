@@ -60,12 +60,21 @@ Use the full snapshot's render options and `cacheState: 'snapshot'` after
 entering editing. A full `prepareEditedGeometry()` can also supply the
 displayed table. Register it at the same revision with its render options,
 origin and cache state. The SDK keeps product IDs, original instance
-matrices and precision summaries across worker transfers. A registered scene indexes those rows
-and records their original product placements. It applies each target
-placement relative to that basis, preserving local body transforms, mapped
-occurrences and the scene's unit conversion. The source matrices are
-float32, so results can differ from a fresh preparation by rounding.
-Successive edits do not accumulate the rounding of earlier results.
+matrices and precision summaries across worker transfers. A registered
+scene indexes those rows and records their original product placements.
+The core reconstructs local frames from the unchanged IFC representation,
+including mapped occurrences and extrusion positions. It checks which
+frames reproduce each registered matrix after unit conversion, rebasing
+and float32 rounding. An unmatched row, or matching frames that disagree
+at the target, sends the whole update through ordinary refresh.
+
+For each accepted row the core composes the target placement and local
+frame in double precision before rounding the result once. This keeps
+the original matrix's rounding out of the new position, even beside a
+stationary product or a neighbor moved in an earlier publication. There
+is no search over stationary rows. The viewer recomputes the scene bounds
+from all displayed matrices and local boxes, accounting for float32
+shader evaluation error and rounding the final endpoints outwards.
 
 Metadata-only patches preserve the row mapping. Once a product replacement,
 removal or full stream publishes, the host chooses how to pack its tables.

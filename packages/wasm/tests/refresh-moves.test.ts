@@ -217,8 +217,8 @@ it('keeps mixed edits, shared shape points, openings, invalid axes and alignment
 })
 
 it('round-trips snapshot moves in local and packaged worker sessions', async () => {
-  const slot = (source: Uint8Array, expressID: number, coordinates: number[], rows: number[]) =>
-    JSON.stringify({ input: Buffer.from(source).toString('base64'), expressID, coordinates, rows })
+  const slot = (source: Uint8Array, expressID: number, coordinates: number[], rows: number[], stationary = false) =>
+    JSON.stringify({ input: Buffer.from(source).toString('base64'), expressID, coordinates, rows, stationary })
   await promisify(execFile)('bun', [fileURLToPath(new URL('fixtures/refresh-moves.mjs', import.meta.url)),
     slot(slottedPlate(false, false, false, true), 17, [0, 511.99998, 0], [100]),
     slot(slottedPlate(true, true, false, true), 18, [1, 0, 0], [100]),
@@ -226,6 +226,7 @@ it('round-trips snapshot moves in local and packaged worker sessions', async () 
     slot(twinPlate({ mapped: true }), 17, [0, 511.950007, 0], [100, 100]),
     slot(twinPlate({ assembly: true }), 17, [0, 511.950007, 0], [100, 101]),
     slot(twinPlate({ assembly: true, mapped: true, turn: true }), 18, [1, 0, 0], [100, 101]),
+    slot(twinPlate({ assembly: true, mapped: true, stationary: true }), 17, [0, 511.950007, 0], [100, 101], true),
   ], { timeout: 30_000 })
 }, 35_000)
 
@@ -614,10 +615,10 @@ it('preserves clearance between nonincident slot walls under translation and rot
 
 // Independently safe solids. The gap comes from the mapping targets,
 // child placements or coordinates baked into separate polylines.
-function twinPlate({ mapped = false, turn = false, wide = false, assembly = false }) {
-  const point = turn ? (assembly ? '-131.125,511.950006' : '-131.124994,511.99998')
+function twinPlate({ mapped = false, turn = false, wide = false, assembly = false, stationary = false, offset = 0.050025 }) {
+  const point = stationary ? '0.,511.950060' : turn ? (assembly ? '-131.125,511.950006' : '-131.124994,511.99998')
     : mapped || assembly ? '0.,511.999001' : '0.,511.87499'
-  const rectangles = `#8=IFCCARTESIANPOINT((0.,${wide ? '0.15' : '0.050025'},0.));
+  const rectangles = `#8=IFCCARTESIANPOINT((0.,${wide ? 0.15 : offset},0.));
 #10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.02);
 #11=IFCEXTRUDEDAREASOLID(#10,#3,#2,0.5);
 #12=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,0.08);
@@ -654,22 +655,81 @@ ${mapped ? maps : assembly ? '#48=IFCAXIS2PLACEMENT3D(#8,$,$);' : ''}
 #17=IFCCARTESIANPOINT((${point},0.));
 #18=IFCDIRECTION((${turn ? '0.,1.' : '1.,0.'},0.));
 #19=IFCAXIS2PLACEMENT3D(#17,#2,#18);
-#20=IFCLOCALPLACEMENT($,#19);
+#20=IFCLOCALPLACEMENT(${stationary ? '#51' : '$'},#19);
 #80=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,400.,1400.);
 #81=IFCEXTRUDEDAREASOLID(#80,#3,#2,1.);
 #82=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#81));
 #83=IFCPRODUCTDEFINITIONSHAPE($,$,(#82));
 #84=IFCLOCALPLACEMENT($,#3);
 #90=IFCPLATE('0YvctVUKr0kugbFTf53O9N',$,'Stationary',$,$,#84,#83,$,$);
-${assembly ? `#21=IFCLOCALPLACEMENT(#20,#3);
+${stationary ? `#49=IFCCARTESIANPOINT((0.,511.950007,0.));
+#50=IFCAXIS2PLACEMENT3D(#49,$,$);
+#51=IFCLOCALPLACEMENT($,#3);` : ''}
+${assembly ? `#21=IFCLOCALPLACEMENT(${stationary ? '#51,#50' : '#20,#3'});
 #22=IFCLOCALPLACEMENT(#20,#${mapped ? 3 : 48});
 #45=IFCSHAPEREPRESENTATION(#6,'Body','${type}',(${two}));
 #46=IFCPRODUCTDEFINITIONSHAPE($,$,(#45));
 #101=IFCPLATE('0YvctVUKr0kugbFTf53O9P',$,'Plate two',$,$,#22,#46,$,$);
-#120=IFCELEMENTASSEMBLY('0YvctVUKr0kugbFTf53O9Q',$,'Panel',$,$,#20,$,$,$,.NOTDEFINED.);
+#120=IFCELEMENTASSEMBLY('0YvctVUKr0kugbFTf53O9Q',$,'Panel',$,$,#${stationary ? 51 : 20},$,$,$,.NOTDEFINED.);
 #121=IFCRELAGGREGATES('0YvctVUKr0kugbFTf53O9R',$,$,$,#120,(#100,#101));` : ''}
 #100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Twin plate',$,$,#${assembly ? 21 : 20},#16,$,$);`)
 }
+
+it.each([false, true])('rounds each placement once beside a stationary or previously moved plate (mapped %s)', async mapped => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.open(twinPlate({ mapped, assembly: true, stationary: true }))
+  try {
+    const options = { modelOrigin: [0, 0, 0] }
+    const { renderData, stats } = model.prepareEditedGeometry(options)
+    let scene = model.openGeometryRefreshScene({
+      ...options, modelOrigin: renderData.modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+    })
+    const ids = Array.from(renderData.instances.entityIndices, i => renderData.entities.expressIDs[i])
+    const move = (point: bigint, y: number) => {
+      model.edit.commit([xyz(point, 0, y, 0)])
+      const result = moves(model.refreshGeometry(scene))
+      expect(Array.from(result.rows, row => ids[row])).toEqual([point === 17n ? 101n : 100n])
+      apply(renderData, result)
+      scene = model.publishGeometryRefresh(scene, result)
+      const fresh = model.prepareEditedGeometry(options).renderData
+      expect(renderData.instances.matrices).toEqual(fresh.instances.matrices)
+    }
+    // Carrying the old translation's rounding across this 53 µm edit
+    // would put the second plate at 512 and reverse the sign of the gap.
+    move(17n, 511.950007)
+    const gap = () => {
+      const y = (id: bigint) => renderData.instances.matrices[16 * ids.indexOf(id) + 13]!
+      expect(y(101n)).toBe(Math.fround(511.950007 + 0.050025))
+      expect(Math.fround(y(101n) - Math.fround(0.04)) - Math.fround(y(100n) + Math.fround(0.01))).toBe(2 ** -15)
+    }
+    gap()
+    move(49n, 511.9499)
+    move(17n, 511.950060)
+    move(49n, 511.950007)
+    move(17n, 511.950007)
+    gap()
+    model.closeGeometryRefreshScene(scene)
+  } finally { model.close() }
+})
+
+it('declines source frames that round alike at registration but diverge at the target', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const offset = 0.000001
+  expect(Math.fround(511.950060 + offset)).toBe(Math.fround(511.950060))
+  const model = await runtime.open(twinPlate({ mapped: true, assembly: true, stationary: true, offset }))
+  try {
+    const options = { modelOrigin: [0, 0, 0] }
+    const { renderData, stats } = model.prepareEditedGeometry(options)
+    const scene = model.openGeometryRefreshScene({
+      ...options, modelOrigin: renderData.modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+    })
+    model.edit.commit([xyz(17n, 0, 0, 0)])
+    const result = model.refreshGeometry(scene)
+    expect(result.kind).toBe('patch')
+    model.discardGeometryRefresh(result)
+    model.closeGeometryRefreshScene(scene)
+  } finally { model.close() }
+})
 
 it.each([false, true])('checks clearance between rows under translation and rotation (assembly %s)', async assembly => {
   const runtime = await createSlopIfc({ wasmBinary })
