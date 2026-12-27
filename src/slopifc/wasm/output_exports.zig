@@ -245,9 +245,10 @@ pub export fn slopifc_wasm_validate(handle: u32, max_diagnostics: u32, work_budg
     defer temporary.deinit();
     // Validation needs all topology rows. Reuse the full cache, or release the
     // compact cache before promotion unless an active iterator still borrows it.
-    const file = model.operationProjection(true, &temporary) catch |err| return switch (err) {
+    var detail: @import("../parser/record_store.zig").OpenErrorDetail = .{};
+    const file = model.operationProjectionWithDetail(true, &temporary, &detail) catch |err| return switch (err) {
         error.OutOfMemory => outOfMemory(),
-        else => fail(.parse, "validation source could not be decoded: {s}", .{@errorName(err)}),
+        else => fail(.parse, "validation source could not be decoded: {s}", .{detail.slice() orelse @errorName(err)}),
     };
     const buffer = abi_allocator.alloc(u8, conversion_writer_buffer_bytes) catch return outOfMemory();
     defer abi_allocator.free(buffer);

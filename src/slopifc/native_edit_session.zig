@@ -456,10 +456,7 @@ pub const Owner = struct {
             .entityCount = self.schema.entityCount(),
         };
         const poller = if (token) |t| t.asPoller() else null;
-        self.store = if (borrowed)
-            try records.RecordStore.initEditableBorrowed(allocator, source, lookup, poller)
-        else
-            try records.RecordStore.initEditable(allocator, source, lookup, poller);
+        self.store = try records.RecordStore.initEditIndex(allocator, source, lookup, !borrowed, true, poller, detail);
         errdefer self.store.deinit();
         const count = std.math.cast(u32, self.store.count()) orelse return error.ResourceLimit;
         for (1..@max(1, count)) |row| {
@@ -470,7 +467,7 @@ pub const Owner = struct {
             for (self.order, 0..) |*entry, i| entry.* = @intCast(i);
             std.sort.pdq(u32, self.order, &self.store, less);
             for (self.order[1..], self.order[0 .. count - 1]) |next, prev| {
-                if (self.store.express_ids.at(prev) == self.store.express_ids.at(next)) return error.DuplicateId;
+                if (self.store.express_ids.at(prev) == self.store.express_ids.at(next)) return self.store.duplicate(detail, @max(prev, next));
             }
             break;
         }

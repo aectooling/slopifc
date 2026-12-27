@@ -144,7 +144,7 @@ pub const NativeFile = struct {
             @memset(table, no_row);
             for (0..count) |row| {
                 const slot = &table[@intCast(store.express_ids.at(row))];
-                if (slot.* != no_row) return error.DuplicateId;
+                if (slot.* != no_row) return store.duplicate(detail, row);
                 slot.* = @intCast(row);
             }
             self.rows = .{ .dense = table };
@@ -154,7 +154,7 @@ pub const NativeFile = struct {
             try map.ensureTotalCapacity(allocator, @intCast(count));
             for (0..count) |row| {
                 const entry = map.getOrPutAssumeCapacity(store.express_ids.at(row));
-                if (entry.found_existing) return error.DuplicateId;
+                if (entry.found_existing) return store.duplicate(detail, row);
                 entry.value_ptr.* = @intCast(row);
             }
             self.rows = .{ .sparse = map };

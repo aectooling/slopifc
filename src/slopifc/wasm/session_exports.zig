@@ -180,7 +180,7 @@ pub export fn slopifc_wasm_open(ptr: ?[*]u8, len: u32, out_handle: *align(1) u32
         .entityCount = 0,
         .entityName = noSchemaName,
     };
-    const file = LazyFile.initOwnedWithExtensions(abi_allocator, source, lookup) catch |err| return failedOpen(model, err);
+    const file = LazyFile.initEditIndex(abi_allocator, source, lookup, true, false, null, &detail) catch |err| return failedOpen(model, err, detail.slice());
     return finishOpen(model, file, schema, len, out_handle);
 }
 
@@ -198,10 +198,11 @@ inline fn finishOpen(model: *Model, file: LazyFile, schema: ?Schema, len: u32, o
     model.entity_type_ids = model.file.type_ids;
     model.type_instance_counts = model.file.type_counts;
 
-    buildIdOrder(model) catch |err| {
+    var detail: record_store.OpenErrorDetail = .{};
+    buildIdOrder(model, &detail) catch |err| {
         model.deinit();
         return switch (err) {
-            error.DuplicateId => fail(.parse, "the IFC source contains a duplicate Express ID", .{}),
+            error.DuplicateId => fail(.parse, "{s}", .{detail.slice().?}),
             error.OutOfMemory => outOfMemory(),
         };
     };
@@ -223,8 +224,9 @@ inline fn finishOpen(model: *Model, file: LazyFile, schema: ?Schema, len: u32, o
 }
 
 /// The failed index has already released the source.
-noinline fn failedOpen(model: *Model, err: anyerror) i32 {
+noinline fn failedOpen(model: *Model, err: anyerror, detail: ?[]const u8) i32 {
     abi_allocator.destroy(model);
+    if (detail) |msg| return fail(.parse, "{s}", .{msg});
     return switch (err) {
         error.OutOfMemory => outOfMemory(),
         error.ComplexEntityNotEditable => fail(.parse, "the IFC source contains a complex entity instance", .{}),

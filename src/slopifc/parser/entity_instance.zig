@@ -202,7 +202,7 @@ pub fn validateParameter(
         .l_paren => try validateParameterList(tk, depth + 1),
         .keyword => |name| {
             if (Tokenizer_.isExchangeMarker(name)) return Error.MalformedToken;
-            if (try tk.next() != .l_paren) return Error.MalformedToken;
+            try wrapperOpen(tk);
             if (depth >= max_aggregate_nesting) return Error.NestingLimit;
             try validateParameter(tk, try tk.next(), depth + 1);
             if (try tk.next() != .r_paren) return Error.MalformedToken;
@@ -372,12 +372,21 @@ fn parseTypedWrapper(
     depth: usize,
 ) Error!Argument {
     if (Tokenizer_.isExchangeMarker(name)) return Error.MalformedToken;
-    const open = try tk.next();
-    if (open != .l_paren) return Error.MalformedToken;
+    try wrapperOpen(tk);
     return .{ .value = .{ .typed_wrapper = .{
         .name = name,
         .inner = try parseListElements(tk, arena, scratch, depth),
     } } };
+}
+
+/// A bare keyword such as nan is the offending value, even if the next
+/// token after it is on another physical line.
+fn wrapperOpen(tk: *Tokenizer) Error!void {
+    const keyword = tk.diagnostic_pos;
+    if (try tk.next() != .l_paren) {
+        tk.diagnostic_pos = keyword;
+        return Error.MalformedToken;
+    }
 }
 
 fn parseOneArgDepth(

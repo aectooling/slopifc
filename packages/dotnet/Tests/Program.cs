@@ -1027,5 +1027,6 @@ SlopIfc.Tests.BimAuthoringChecks.Run(Check);
     Check(mixedGeom.CopySnapshot().IndexChunks.Sum(chunk => chunk.Length) > 0, "mixed-size spheres produce triangles");
 }
 
+OpenDiagnosticChecks.Run(Check);
 Throws<IfcException>(() => IfcModel.Open(Encoding.UTF8.GetBytes("not IFC")).Dispose());
 Console.WriteLine($"SlopIfc managed smoke tests passed: {checks} checks.");
