@@ -972,6 +972,15 @@ fn prepare(run: *Run) !void {
                 s.routing = try routing.build(a, &s.evidence, s.roots);
             }
         }
+        if (c.contains(.relationships) and (run.sides[0].routing.boundary_gap or run.sides[1].routing.boundary_gap)) {
+            if (!run.audit_base) try @import("boundary.zig").qualify(a, &run.join, .{
+                .{ .evidence = &run.sides[0].evidence, .roots = run.sides[0].roots, .routes = &run.sides[0].routing },
+                .{ .evidence = &run.sides[1].evidence, .roots = run.sides[1].roots, .routes = &run.sides[1].routing },
+            });
+            const coverage = &result.coverage[@backingInt(types.Category.relationships)];
+            coverage.state = .partial;
+            coverage.reason = "boundary_endpoint";
+        }
         if (c.contains(.relationships) and (run.sides[0].routing.has_port_joints or run.sides[1].routing.has_port_joints)) {
             const ports = @import("port_connections.zig");
             if (try ports.route(a, &run.join, .{

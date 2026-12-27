@@ -21,9 +21,26 @@ can still produce an `identity_changed` entry.
 `IfcRelSpaceBoundary` and its first- and second-level subtypes connect
 `RelatingSpace` and `RelatedBuildingElement`. Moving a boundary from wall A
 to wall B produces three `membership_changed` entries. The room exchanges A
-for B, A loses the room, and B gains it. An omitted building element
-(optional in IFC2X3) contributes no edge. A change confined to connection geometry, classification,
-parent boundary, or corresponding boundary stays on the relationship.
+for B, A loses the room, and B gains it. A change confined to connection
+geometry, classification, parent boundary, or corresponding boundary stays
+on the relationship.
+
+Each endpoint must be a single reference. The space must be an `IfcSpace`
+or, in IFC4 and IFC4X3, an `IfcExternalSpatialElement`. The building element
+must be an `IfcElement`. IFC2X3 also permits an omitted building element,
+which contributes no edge.
+
+A missing required reference, list, wrong class, dangling reference or
+ambiguous endpoint identity makes relationship coverage partial
+(`boundary_endpoint`). A repair preserves the relationship edit. The
+comparison marks affected memberships unresolved on both sides because the
+bad endpoint cannot establish what the previous connection was. If neither
+endpoint can be identified, coverage can be partial without a product row.
+
+Valid boundaries use incremental routing on pinned views. The comparison
+looks up peers once per distinct space GlobalId, even when all boundary IDs
+are regenerated together. Uncertain endpoints can require a full comparison
+to check both views.
 
 ## Connected ports
 
@@ -49,4 +66,4 @@ coverage can be partial without an attributable product row.
 The ownership index is built once per view. Pinned comparisons requesting
 relationships use the full comparison when the base or either overlay contains
 port joints. This covers edits to ownership records even when no joint record
-changed. Space boundaries use ordinary incremental routing.
+changed.

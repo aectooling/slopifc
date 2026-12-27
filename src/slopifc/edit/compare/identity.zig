@@ -282,6 +282,12 @@ pub fn roleKey(evidence: *ev.Evidence, row: pin.Row, with_members: bool) !?[32]u
     const table = evidence.table;
     const role = relRole(table, row.type_id) orelse return null;
     const borrow = evidence.borrow;
+    if (table.is(row.type_id, table.ids.rel_boundary)) {
+        var resolver: @import("resolve.zig").Resolver = .{};
+        const boundary = @import("boundary.zig");
+        const ends = boundary.read(borrow, table, &resolver, row, evidence.duplicates);
+        if (ends.space == boundary.missing or (with_members and ends.incomplete())) return null;
+    }
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     const name = table.typeName(row.type_id);
     h.update(name);

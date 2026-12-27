@@ -59,6 +59,99 @@ test "compare #152: pinned second-level space boundary routes only its first two
     }
 }
 
+test "compare #152: invalid overlay boundary and a repair with regenerated GUID cannot prove membership" {
+    const source = try ct.Fixture.source(a, .{ .extra_records =
+        \\#201=IFCSPACE('0Cmp000000000000000201',#2,'Room',$,$,$,$,$,.ELEMENT.,$,$);
+        \\#202=IFCRELSPACEBOUNDARY('0Cmp000000000000000202',#2,$,$,#201,#110,$,.PHYSICAL.,.INTERNAL.);
+        \\
+    });
+    defer a.free(source);
+    const model = try ct.openModel(source, 1);
+    defer model.deinit();
+    const base = try model.acquire();
+    defer base.releaseLocked();
+    for ([_][]const u8{
+        "#202=IFCRELSPACEBOUNDARY('0Cmp000000000000000202',#2,$,$,#201,(#110,#120),$,.PHYSICAL.,.INTERNAL.);",
+        "#202=IFCRELSPACEBOUNDARY('0Cmp000000000000000203',#2,$,$,#130,#110,$,.PHYSICAL.,.INTERNAL.);",
+    }) |statement| {
+        try model.overlay.begin();
+        try model.replace(202, statement);
+        _ = try model.overlay.commit(model.base());
+        const head = try model.acquire();
+        defer head.releaseLocked();
+        for ([_]bool{ false, true }) |reverse| {
+            const result = if (reverse) try parity(head, base, 0) else try parity(base, head, 0);
+            defer result.destroy();
+            try t.expectEqual(.partial, result.coverage[@backingInt(compare.Category.relationships)].state);
+            try t.expectEqual(2, result.products.items.len);
+            for (result.products.items) |p| {
+                try t.expectEqual(.unresolved, p.status);
+                try t.expect(p.from.?.id == 201 or p.from.?.id == 110);
+            }
+        }
+    }
+}
+
+// Count traversal checkpoints rather than timing the machine. Re-scanning
+// every holder for every boundary would take at least n*n checkpoints.
+test "compare #152: bulk boundary identity edits visit a shared space's holders once" {
+    const control = @import("control.zig");
+    const Probe = struct {
+        visits: std.atomic.Value(u32) = .init(0),
+
+        fn observe(ctx: *anyopaque, phase: control.Phase, _: usize, after: bool) void {
+            if (after or phase != .traversal) return;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.visits.fetchAdd(1, .monotonic);
+        }
+    };
+    const n = 256;
+    var rows = std.Io.Writer.Allocating.init(a);
+    defer rows.deinit();
+    try rows.writer.writeAll("#201=IFCSPACE('0Cmp000000000000000201',#2,'Room',$,$,$,$,$,.ELEMENT.,$,$);\n");
+    const pattern = "#{d}=IFCRELSPACEBOUNDARY('0Cmp{d:0>18}',#2,$,$,#201,#{d},$,.PHYSICAL.,.INTERNAL.);";
+    for (0..n) |i| {
+        try rows.writer.print("#{d}=IFCWALL('0Cmp{d:0>18}',#2,$,$,$,$,$,$,$);\n", .{ 1000 + i, 1000 + i });
+        try rows.writer.print(pattern ++ "\n", .{ 2000 + i, 2000 + i, 1000 + i });
+    }
+    const source = try ct.Fixture.source(a, .{ .extra_records = rows.written() });
+    defer a.free(source);
+    const model = try ct.openModel(source, 1);
+    defer model.deinit();
+    const base = try model.acquire();
+    defer base.releaseLocked();
+    for ([_]bool{ false, true }) |remove| {
+        try model.overlay.begin();
+        for (0..n) |i| {
+            if (remove) {
+                _ = try model.overlay.delete(model.base(), model.rowOf(2000 + i));
+            } else {
+                var buf: [128]u8 = undefined;
+                try model.replace(2000 + i, try std.fmt.bufPrint(&buf, pattern, .{ 2000 + i, 3000 + i, 1000 + i }));
+            }
+        }
+        _ = try model.overlay.commit(model.base());
+        const head = try model.acquire();
+        defer head.releaseLocked();
+        var pair = try ct.Pair.initSnapshots(base, head);
+        defer pair.deinit();
+        var probe: Probe = .{};
+        const result = try pair.runWithCensus(.{
+            .categories = .init(.{ .relationships = true }),
+            .control = .{ .probe = .{ .context = &probe, .observe = Probe.observe } },
+        });
+        defer result.destroy();
+        try t.expect(result.execution.fast_path);
+        try t.expect(probe.visits.load(.monotonic) < n * 128);
+        if (remove) {
+            try t.expectEqual(n + 1, result.products.items.len);
+        } else {
+            try t.expectEqual(n, result.counts.owner_path_pairs);
+            try t.expectEqual(0, result.products.items.len);
+        }
+    }
+}
+
 fn parity(base: *pin.Snapshot, head: *pin.Snapshot, expected: usize) !*compare.Result {
     var pair = try ct.Pair.initSnapshots(base, head);
     defer pair.deinit();

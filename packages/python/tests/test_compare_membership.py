@@ -92,6 +92,63 @@ def test_boundary_payload_and_identity_are_not_membership():
         assert not _members(rows)
 
 
+def _boundary_file(ends, *, space="IFCSPACE", schema="IFC4"):
+    tail = ".ELEMENT.,$,$" if space == "IFCSPACE" else ".EXTERNAL."
+    return _file(f"""#1={space}('0000000000000000000001',$,'Room',$,$,$,$,$,{tail});
+#2=IFCWALL('0000000000000000000002',$,'A',$,$,$,$,$,$);
+#3=IFCWALL('0000000000000000000003',$,'B',$,$,$,$,$,$);
+#4=IFCRELSPACEBOUNDARY('0000000000000000000004',$,$,$,{ends},$,.PHYSICAL.,.INTERNAL.);
+#5=IFCSPACE('0000000000000000000005',$,'Other',$,$,$,$,$,.ELEMENT.,$,$);
+#6=IFCCARTESIANPOINT((0.,0.,0.));""", schema)
+
+
+@pytest.mark.parametrize("ends", [
+    "#3,#2", "(#1,#3),#2", "#1,(#2,#3)", "#1,#6", "#1,#5", "#1,$", "$,#2", "#98,#99",
+])
+def test_repair_of_invalid_boundary_is_unresolved_in_both_directions(ends):
+    with slopifc.open_for_edit_bytes(_boundary_file(ends)) as model:
+        model.commit([(4, 4, Ref(1)), (4, 5, Ref(2))])
+        summary, rows = _compare(model, group="same_change")
+        assert summary["coverage"]["relationships"]["state"] == "partial"
+        assert not _members(rows)
+        assert any(r["from"]["id"] == "4" for r in rows)
+        assert {r["from"]["id"] for r in rows if r.get("role")} == {"1", "2"}
+
+    with (
+        slopifc.open_for_edit_bytes(_boundary_file(ends)) as bad,
+        slopifc.open_for_edit_bytes(_boundary_file("#1,#2")) as good,
+        bad.acquire_view("current") as x,
+        good.acquire_view("current") as y,
+    ):
+        for a, b in ((x, y), (y, x)):
+            with slopifc.compare(a, b, categories=["relationships"]) as result:
+                assert result.summary["coverage"]["relationships"]["state"] == "partial"
+                assert result.summary["counts"]["products"]["changed"] == 0
+                assert result.summary["counts"]["products"]["unresolved"] == 2
+
+
+@pytest.mark.parametrize("ends", ["#1,#6", "#98,#99", "#1,#5"])
+def test_invalid_base_boundary_qualifies_even_without_endpoint_edits(ends):
+    with slopifc.open_for_edit_bytes(_boundary_file(ends)) as model:
+        model.commit([(6, 0, [2., 0., 0.])])
+        summary, rows = _compare(model, categories=["relationships"])
+        assert summary["coverage"]["relationships"]["state"] == "partial"
+        assert not _members(rows)
+        assert all(row["from"]["id"] == "1" for row in rows)
+        attrs, _ = _compare(model, categories=["attributes"])
+        assert attrs["coverage"]["relationships"]["state"] == "not_requested"
+
+
+@pytest.mark.parametrize("schema", ["IFC4", "IFC4X3_ADD2"])
+def test_external_spatial_element_is_a_valid_boundary_space(schema):
+    data = _boundary_file("#1,#2", space="IFCEXTERNALSPATIALELEMENT", schema=schema)
+    with slopifc.open_for_edit_bytes(data) as model:
+        model.commit([(4, 5, Ref(3))])
+        summary, rows = _compare(model)
+        assert summary["coverage"]["relationships"]["state"] == "complete"
+        assert _members(rows).keys() == {"1", "2", "3"}
+
+
 def _pipes(schema="IFC4"):
     kind = "IFCFLOWSEGMENT" if schema == "IFC2X3" else "IFCPIPESEGMENT"
     tail = "$" if schema == "IFC2X3" else "$,.RIGIDSEGMENT."
