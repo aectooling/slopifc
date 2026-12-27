@@ -176,7 +176,7 @@ internal struct EditHeaderStamp
 internal struct EditHeaderFields
 {
     public ulong Flags;
-    public NativeSpan Description, Organizations, PreprocessorVersion;
+    public NativeSpan Description, Organizations, PreprocessorVersion, Name;
 }
 
 [StructLayout(LayoutKind.Sequential)]

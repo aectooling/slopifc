@@ -204,7 +204,7 @@ function copySessionEdit(call: SessionEditCall): SessionEditCall {
     case 'stampHeader': {
       const [stamp, options] = call.args
       const settings = copyMutationOptions(options)
-      return { method: call.method, args: [{ timestamp: String(stamp.timestamp), authors: Array.from(stamp.authors, String), originatingSystem: String(stamp.originatingSystem) }, settings] }
+      return { method: call.method, args: [structuredClone(stamp), settings] }
     }
     case 'addAnalyticBreps': {
       const [columns, options] = call.args

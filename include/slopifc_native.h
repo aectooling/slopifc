@@ -868,7 +868,9 @@ typedef struct {
 /* To edit optional header fields, pass &request.prefix with descriptor_size
    set to sizeof(request). Set the stamp's abi_version to 2 (including the
    embedded stamp in bootstrap). Set flags 1 for description, 2 for organizations,
-   4 for preprocessor_version. Omitted fields retain their original values. */
+   4 for preprocessor_version, 8 for the FILE_NAME name. Omitted fields retain
+   their original values. Older descriptors ending before name remain valid
+   when flag 8 is clear. */
 typedef struct {
  uint64_t flags;
  const SlopIfcEditBytes *description;
@@ -876,6 +878,7 @@ typedef struct {
  const SlopIfcEditBytes *organizations;
  uint64_t organization_count;
  SlopIfcEditBytes preprocessor_version;
+ SlopIfcEditBytes name;
 } SlopIfcEditHeaderFields;
 typedef struct { SlopIfcEditHeaderStamp prefix; SlopIfcEditHeaderFields fields; } SlopIfcEditHeaderStampExtended;
 typedef struct { SlopIfcEditBootstrap prefix; SlopIfcEditHeaderFields fields; } SlopIfcEditBootstrapExtended;
@@ -913,8 +916,8 @@ SlopIfcEditStatus slopifc_native_edit_bim_command(SlopIfcEditModel *, uint32_t v
    their defaults and an omitted random_bytes (base64) is drawn from the OS.
    result.bytes is the typed result as JSON. request_len is at most 4 MiB. */
 SlopIfcEditStatus slopifc_native_edit_bim_execute(SlopIfcEditModel *, const uint8_t *request_json, uint64_t request_len, const SlopIfcEditOptions *, SlopIfcEditResult **, SlopIfcEditError **);
-/* Rewrites FILE_NAME's time stamp, author and originating system, keeping its
-   other fields and spelling. An unchanged stamp is a same-revision no-op. */
+/* Updates the time stamp, author, originating system and any explicitly
+   supplied optional fields. An unchanged stamp is a same-revision no-op. */
 SlopIfcEditStatus slopifc_native_edit_stamp_header(SlopIfcEditModel *, const SlopIfcEditHeaderStamp *, const SlopIfcEditOptions *, SlopIfcEditResult **, SlopIfcEditError **);
 
 /* Explicit transactions. Tokens increase per model. A wrong token returns

@@ -12,6 +12,7 @@ pub const Stamp = struct {
     timestamp: []const u8,
     authors: []const []const u8,
     originating_system: []const u8,
+    name: ?[]const u8 = null,
     description: ?[]const []const u8 = null,
     organizations: ?[]const []const u8 = null,
     preprocessor_version: ?[]const u8 = null,
@@ -124,6 +125,7 @@ pub fn stage(o: *edit.EditOverlay, base: edit.Base, stamp: Stamp) !void {
     try validateTimestamp(stamp.timestamp);
     for (stamp.authors) |author| try validateText(author);
     try validateText(stamp.originating_system);
+    if (stamp.name) |name| try validateText(name);
 
     for ([_]?[]const []const u8{ stamp.description, stamp.organizations }) |optional| {
         if (optional) |items| {
@@ -205,6 +207,7 @@ fn writeFields(w: *std.Io.Writer, statement: []const u8, stamp: Stamp, descripti
         if (description) {
             if (index != 0) continue;
         } else switch (index) {
+            0 => if (stamp.name == null) continue,
             1, 2, 5 => {},
             3 => if (stamp.organizations == null) continue,
             4 => if (stamp.preprocessor_version == null) continue,
@@ -222,7 +225,7 @@ fn writeFields(w: *std.Io.Writer, statement: []const u8, stamp: Stamp, descripti
         const offset = @intFromPtr(field.ptr) - @intFromPtr(statement.ptr);
         try w.writeAll(statement[cursor .. offset + first]);
         switch (index) {
-            0 => try writeList(w, stamp.description.?),
+            0 => if (description) try writeList(w, stamp.description.?) else try edit.values.writeStep(.{ .string = stamp.name.? }, w),
             1 => try edit.values.writeStep(.{ .string = stamp.timestamp }, w),
             2 => try writeList(w, stamp.authors),
             3 => try writeList(w, stamp.organizations.?),

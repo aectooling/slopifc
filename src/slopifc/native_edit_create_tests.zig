@@ -152,6 +152,36 @@ test "an empty value path reads the whole record as one list" {
     }
 }
 
+test "old v2 header descriptors preserve the name and reject a missing name tail" {
+    const Legacy = extern struct {
+        prefix: create.HeaderStamp,
+        flags: u64 = 4,
+        description: ?[*]const Bytes = null,
+        description_count: u64 = 0,
+        organizations: ?[*]const Bytes = null,
+        organization_count: u64 = 0,
+        preprocessor_version: Bytes,
+    };
+    const owner = try newModel(0);
+    defer close(owner);
+    var request = Legacy{
+        .prefix = bootstrapRequest("", false, false).header_stamp,
+        .preprocessor_version = utf8("v2"),
+    };
+    request.prefix.abi_version = 2;
+    request.prefix.descriptor_size = @sizeOf(Legacy);
+    var result: ?*Result = null;
+    try eq(Status.ok, create.slopifc_native_edit_stamp_header(owner, &request.prefix, null, &result, null));
+    result.?.release();
+    const saved = try save(owner, false);
+    defer t.allocator.free(saved);
+    try expect(std.mem.indexOf(u8, saved, "FILE_NAME('model.ifc',") != null);
+    try expect(std.mem.indexOf(u8, saved, "'v2','slopifc native tests'") != null);
+    request.flags |= 8;
+    try eq(Status.invalid_argument, create.slopifc_native_edit_stamp_header(owner, &request.prefix, null, &result, null));
+    try eq(@as(u64, 1), (try state(owner)).revision);
+}
+
 test "bootstrap stamps the header, creates project, units and contexts and round-trips GlobalIds" {
     const random = fixedEntropy(7 * 16, 3);
     for ([_]u32{ 0, 1, 2 }) |schema| {

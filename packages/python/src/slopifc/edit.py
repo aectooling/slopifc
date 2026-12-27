@@ -3430,6 +3430,7 @@ class EditableFile(_Builders):
         ``application_identifier``, ``application_version``, ``timestamp``).
         Pass ``global_ids`` in project, site, building, storey order or supply
         only the project ID without a spatial tree. Omit ``random_bytes`` then.
+        ``header_stamp`` accepts the same keys as :meth:`stamp_header`.
         """
         _require("bootstrap")
         keep = _Keep(self)
@@ -3468,7 +3469,7 @@ class EditableFile(_Builders):
     @staticmethod
     def _header_stamp(keep: _Keep, stamp: Mapping, structure, fields) -> None:
         allowed = {"timestamp", "authors", "originating_system", "originatingSystem",
-                   "description", "organizations", "preprocessor_version", "preprocessorVersion"}
+                   "description", "organizations", "preprocessor_version", "preprocessorVersion", "name"}
         for name in stamp:
             if name not in allowed:
                 raise ValueError(f"Unknown header stamp field: {name!r}")
@@ -3500,6 +3501,12 @@ class EditableFile(_Builders):
                 raise TypeError("preprocessor_version must be a string")
             fields.flags |= 4
             fields.preprocessor_version = keep.bytes(version)
+        if "name" in stamp:
+            name = stamp["name"]
+            if not isinstance(name, str):
+                raise TypeError("name must be a string")
+            fields.flags |= 8
+            fields.name = keep.bytes(name)
         if fields.flags:
             structure.abi_version = 2
 
@@ -3516,7 +3523,9 @@ class EditableFile(_Builders):
         """Update the STEP timestamp, authors and originating system atomically.
 
         Optional keys are description and organizations (nonempty lists of
-        strings), and preprocessor_version (a string). Omitted fields survive.
+        strings), preprocessor_version and name (strings). The name is the
+        first FILE_NAME field, initially ``model.ifc``. Omitted fields survive
+        and saving to a different path never changes the name.
         """
         _require("bootstrap")
         keep = _Keep(self)

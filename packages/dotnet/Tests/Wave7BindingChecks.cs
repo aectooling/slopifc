@@ -12,6 +12,7 @@ internal static class Wave7BindingChecks
         CheckIssue174NullArrayConversions(check);
         CheckIssue172UnitsDefaultsAndClosedGeometry(check);
         CheckIssue121OptionalHeaderStampFields(check);
+        CheckIssue126HeaderName(check);
         CheckIssue142EditValueEqualityOperators(check);
         CheckIssue176InvalidUtf8DetectionAndPreservation(check);
     }
@@ -371,6 +372,26 @@ internal static class Wave7BindingChecks
             legacy.PlaceGeometry(new IfcGeometryAsset(tetraPositions, tetraTriangles), ids.Storey, "Desk", null, "IfcFurniture");
             check(legacy.QueryType("IfcFacetedBrep").Count == 1, "#172: IFC2X3 Closed=true emits IfcFacetedBrep");
         }
+    }
+
+    private static void CheckIssue126HeaderName(Action<bool, string> check)
+    {
+        const string timestamp = "2026-01-01T00:00:00Z";
+        using var model = IfcEditModel.Create(IfcEditSchema.Ifc4,
+            new IfcBootstrapOptions("Station") { Header = new(timestamp) { Name = "station.ifc" } }, out _, timestamp);
+        using var original = model.SaveBuffered();
+        check(Encoding.UTF8.GetString(original.Bytes).Contains("FILE_NAME('station.ifc',"), "#126 bootstrap name");
+        model.StampHeader(new(timestamp) { Name = "O'Brien-駅.ifc" });
+        using var named = model.SaveBuffered();
+        const string expected = @"FILE_NAME('O''Brien-\X2\99C5\X0\.ifc',";
+        check(Encoding.UTF8.GetString(named.Bytes).Contains(expected), "#126 escaped name");
+        model.Undo();
+        using var undone = model.SaveBuffered();
+        check(undone.Bytes.AsSpan().SequenceEqual(original.Bytes), "#126 undo restores bootstrap name");
+        model.Redo();
+        model.StampHeader(new(timestamp) { Organizations = ["Office"] });
+        using var saved = model.SaveBuffered();
+        check(Encoding.UTF8.GetString(saved.Bytes).Contains(expected), "#126 unrelated stamp preserves name");
     }
 
     // #121: optional Authors and OriginatingSystem on IfcHeaderStamp preserve existing values or default safely.

@@ -13,6 +13,8 @@ public sealed record IfcBootstrapOwner(string Person, string Organization, strin
 /// (defaulting to a single empty author or <c>"SlopIfc"</c> when the model has none).</summary>
 public sealed record IfcHeaderStamp(string Timestamp, IReadOnlyList<string>? Authors = null, string? OriginatingSystem = null)
 {
+    /// <summary>First FILE_NAME field. Null preserves the current name (initially model.ifc), independent of the save path.</summary>
+    public string? Name { get; init; }
     public IReadOnlyList<string>? Description { get; init; }
     public IReadOnlyList<string>? Organizations { get; init; }
     public string? PreprocessorVersion { get; init; }
@@ -406,10 +408,11 @@ public sealed partial class IfcEditModel
     private static EditHeaderFields HeaderFields(EditInputs inputs, IfcHeaderStamp stamp) => new()
     {
         Flags = (stamp.Description is null ? 0u : 1u) | (stamp.Organizations is null ? 0u : 2u) |
-            (stamp.PreprocessorVersion is null ? 0u : 4u),
+            (stamp.PreprocessorVersion is null ? 0u : 4u) | (stamp.Name is null ? 0u : 8u),
         Description = inputs.Pin(stamp.Description?.Select(inputs.Text).ToArray()),
         Organizations = inputs.Pin(stamp.Organizations?.Select(inputs.Text).ToArray()),
         PreprocessorVersion = inputs.Text(stamp.PreprocessorVersion),
+        Name = inputs.Text(stamp.Name),
     };
 
     private static EditHeaderStamp HeaderInput(EditInputs inputs, IfcHeaderStamp stamp) => new()
