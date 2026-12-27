@@ -2,19 +2,13 @@
 
 from __future__ import annotations
 
+from itertools import count
+
 import pytest
 import slopifc
 from slopifc import Enumeration as E, Ref, TypedValue
 
-
-def _validate_ifcopenshell(ifc_bytes: bytes) -> None:
-    ifcopenshell = pytest.importorskip("ifcopenshell")
-    import ifcopenshell.validate
-
-    parsed = ifcopenshell.file.from_string(ifc_bytes.decode("utf-8"))
-    logger = ifcopenshell.validate.json_logger()
-    ifcopenshell.validate.validate(parsed, logger, express_rules=True)
-    assert not logger.statements, logger.statements
+from _ifc_validation import validate_ifcopenshell as _validate_ifcopenshell
 
 
 def _tetra_asset(height: float, *, rgba=(0.6, 0.5, 0.4, 1.0)) -> dict:
@@ -460,8 +454,13 @@ def test_issue_136_metadata_relations_edit_in_place_and_clean_remove_product(ext
     """#136: template/declares/document/classification relations do not force pset copies or block remove_product."""
     def build():
         model = slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z")
-        project = model.bootstrap("Template").created_ids.bootstrap.project
-        guid = slopifc.generate_global_id
+        # Keep IDs distinct within each model and stable across edit modes.
+        project = model.bootstrap("Template", random_bytes=bytes(16)).created_ids.bootstrap.project
+        ids = count(1)
+
+        def guid():
+            return slopifc.generate_global_id(next(ids).to_bytes(16, "big"))
+
         with model.transaction() as tx:
             new = lambda kind, **values: Ref(tx.create_typed(kind, **values))
             pump = new("IfcPump", GlobalId=guid(), Name="Pump")

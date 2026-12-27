@@ -11,6 +11,8 @@ from slopifc import Enumeration as E, Ref, TypedValue
 from slopifc._edit_abi import ResultView, _ptr, _u8, _u32, _u64
 from slopifc.edit import _lib
 
+from _ifc_validation import validate_ifcopenshell as _validate_ifcopenshell
+
 
 class _TransformRequest(ctypes.Structure):
     _fields_ = [
@@ -135,16 +137,6 @@ def _merge_sessions(target, donor) -> tuple[dict, bytes | None]:
 def _merge_bytes(target_bytes: bytes, donor_bytes: bytes) -> tuple[dict, bytes | None]:
     with slopifc.open_for_edit_bytes(target_bytes) as target, slopifc.open_for_edit_bytes(donor_bytes) as donor:
         return _merge_sessions(target, donor)
-
-
-def _validate_ifcopenshell(ifc_bytes: bytes) -> None:
-    ifcopenshell = pytest.importorskip("ifcopenshell")
-    import ifcopenshell.validate
-
-    parsed = ifcopenshell.file.from_string(ifc_bytes.decode("utf-8"))
-    logger = ifcopenshell.validate.json_logger()
-    ifcopenshell.validate.validate(parsed, logger, express_rules=True)
-    assert not logger.statements, logger.statements
 
 
 def _ifc4(body: str) -> bytes:
@@ -430,14 +422,14 @@ def test_issue_248_deduplicate_materials_styles_sets_and_undo_redo():
         assert merged_undo is not None
         assert _count(merged_undo, "IFCMATERIAL") == 1
         assert _count(merged_undo, "IFCMATERIALLAYERSET") == 1
-        _validate_ifcopenshell(merged_undo)
+        assert merged_undo == merged
 
         donor.redo()
         report_redo, merged_redo = _merge_sessions(target, donor)
         assert report_redo["conflict"] is None
         assert merged_redo is not None
         assert _count(merged_redo, "IFCMATERIAL") == 2
-        _validate_ifcopenshell(merged_redo)
+        assert merged_redo == merged_diff
     finally:
         target.close()
         donor.close()
