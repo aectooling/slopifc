@@ -41,6 +41,7 @@ pub fn valuesJson(allocator: std.mem.Allocator, schema: Schema, type_name: []con
 }
 
 pub const type_attributes_bit: u64 = 1 << 36;
+pub const schema_inspection_bit: u64 = 1 << 45;
 
 /// STEP slots include inherited attributes and redeclarations as derived.
 fn typeAttributesJson(allocator: std.mem.Allocator, schema: Schema, type_name: []const u8) ![]u8 {
@@ -81,6 +82,10 @@ pub export fn slopifc_native_edit_enumeration_values(schema_id: u32, type_name: 
 
 pub export fn slopifc_native_edit_type_attributes(schema_id: u32, type_name: ?[*]const u8, len: u64, out: ?*?*Result, err_out: ?*?*Error) Status {
     return schemaQuery(typeAttributesJson, schema_id, type_name, len, out, err_out);
+}
+
+pub export fn slopifc_native_edit_entity_info(schema_id: u32, type_name: ?[*]const u8, len: u64, out: ?*?*Result, err_out: ?*?*Error) Status {
+    return schemaQuery(@import("schema/inspection.zig").entityJson, schema_id, type_name, len, out, err_out);
 }
 
 fn schemaQuery(comptime encode: anytype, schema_id: u32, type_name: ?[*]const u8, len: u64, out: ?*?*Result, err_out: ?*?*Error) Status {

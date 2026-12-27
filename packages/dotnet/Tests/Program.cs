@@ -990,6 +990,7 @@ using (var m = IfcEditModel.Create(IfcEditSchema.Ifc4,
 SlopIfc.Tests.Wave7BindingChecks.Run(Check);
 SlopIfc.Tests.Wave8AttributeChecks.Run(Check);
 SlopIfc.Tests.EnumeratedPropertyChecks.Run(Check);
+SlopIfc.Tests.SchemaInspectionChecks.Run(Check);
 SlopIfc.Tests.EditGlobalIdChecks.Run(Check);
 SlopIfc.Tests.ProductShapeChecks.Run(Check);
 SlopIfc.Tests.BimAuthoringChecks.Run(Check);

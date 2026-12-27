@@ -92,6 +92,7 @@ FEATURE_BYOG = 1 << 35
 FEATURE_STOREYS = 1 << 33
 FEATURE_BIM = 1 << 34
 FEATURE_TYPE_ATTRIBUTES = 1 << 36
+FEATURE_SCHEMA_INSPECTION = 1 << 45
 FEATURE_BUILDER_IDS = 1 << 38
 FEATURE_PRODUCT_ATTRIBUTES = 1 << 39
 FEATURE_REMOVE_PRODUCTS = 1 << 40
@@ -724,6 +725,7 @@ def configure(lib):
         features = int(lib.slopifc_native_edit_features())
         for feature, signatures in ((FEATURE_COMPARE_V1, COMPARE_SIGNATURES),
                                     (FEATURE_TYPE_ATTRIBUTES, (("slopifc_native_edit_type_attributes", _S, [_u32, _ptr, _u64, PP, PP]),)),
+                                    (FEATURE_SCHEMA_INSPECTION, (("slopifc_native_edit_entity_info", _S, [_u32, _ptr, _u64, PP, PP]),)),
                                     (FEATURE_BIM, (("slopifc_native_edit_bim_execute", _S, [_ptr, _ptr, _u64, P(Options), PP, PP]),)),
                                     (FEATURE_ANALYTIC_BREPS, BREP_SIGNATURES),
                                     (FEATURE_BYOG, (("slopifc_native_edit_byog", _S, [_ptr, P(ByogRequest), P(Options), PP, PP]),)),

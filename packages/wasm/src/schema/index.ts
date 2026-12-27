@@ -1,11 +1,15 @@
 /**
  * Schema lookups that need no model or WASM module. They carry the schema
- * tables (about 450 KB), so they are not part of the main entry.
+ * tables, so they are not part of the main entry.
  */
 import { EDIT_SCHEMAS } from '../core/schema-tables.js'
+import { schemaRelease } from './release.js'
+
+export { ifcEntityInfo, ifcAttributes } from './inspection.js'
+export type { IfcAggregateInfo, IfcAttributeInfo, IfcEntityInfo } from './inspection.js'
 
 function schemaTable(schema: string) {
-  return EDIT_SCHEMAS[schema.toUpperCase().replace('IFC2X3TC1', 'IFC2X3').replace(/^IFC4ADD2(?:TC1)?$/, 'IFC4')]
+  return EDIT_SCHEMAS[schemaRelease(schema)]
 }
 
 /** Schema-declared literals; a fresh array prevents callers mutating shared metadata. */

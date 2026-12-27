@@ -274,6 +274,7 @@ def edit_features() -> int:
 _ROW_FEATURE = {
     "bim": abi.FEATURE_BIM,
     "type attributes": abi.FEATURE_TYPE_ATTRIBUTES,
+    "schema inspection": abi.FEATURE_SCHEMA_INSPECTION,
     "staged builders": abi.FEATURE_STAGED_BUILDERS,
     "builder IDs": abi.FEATURE_BUILDER_IDS,
     "product attributes": abi.FEATURE_PRODUCT_ATTRIBUTES,

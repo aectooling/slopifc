@@ -2,7 +2,7 @@ import * as slopIfc from '@aectooling/slopifc-wasm'
 import { parseGlb, parseStl, parseObj } from '@aectooling/slopifc-wasm/importers'
 import { readBcfArchive, writeBcfArchive } from '@aectooling/slopifc-wasm/bcf'
 import { slicePlanCut, emitPlanSvg, emitPlanDxf } from '@aectooling/slopifc-wasm/plan'
-import { ifcAttributeIndex } from '@aectooling/slopifc-wasm/schema'
+import { ifcAttributeIndex, ifcAttributes, ifcEntityInfo } from '@aectooling/slopifc-wasm/schema'
 import assert from 'node:assert/strict'
 import packageMetadata from '@aectooling/slopifc-wasm/package.json' with { type: 'json' }
 
@@ -86,6 +86,9 @@ assert.equal(slopIfc.IfcBrepItemKind.surface, 1)
 assert.equal(slopIfc.IfcBrepSurfaceKind.bspline, 4)
 assert.equal(slopIfc.IfcBrepCurveKind.polyline, 3)
 assert.equal(ifcAttributeIndex('IfcWall', 'Tag', 'IFC4'), 7)
+assert.equal(ifcAttributes('IfcMaterial', 'IFC4')[2].typeName, 'IfcLabel')
+assert.equal(ifcEntityInfo('IfcRoot').abstract, true)
+assert.equal(ifcEntityInfo('IfcRoad', 'IFC2X3'), undefined)
 
 const archive = { version: '2.1', topics: [], extraEntries: new Map() }
 for (const fn of [slicePlanCut, emitPlanSvg, emitPlanDxf]) assert.equal(typeof fn, 'function')
