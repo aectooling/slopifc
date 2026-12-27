@@ -136,7 +136,29 @@ function sample(batches: Iterable<IfcRenderData>, products: Set<bigint>, points:
   })
 }
 
-function triangle(points: Sample[], slabId: bigint, [ax, ay, az]: IfcPoint3, [bx, by, bz]: IfcPoint3, [cx, cy, cz]: IfcPoint3) {
+// Outside a triangle, clamping barycentric weights can move the sample far
+// along a narrow face. Measure XY distance to the finite edges instead.
+function nearestEdgeHeight(x: number, y: number, a: IfcPoint3, b: IfcPoint3, c: IfcPoint3) {
+  let best = tolerance * tolerance
+  let height: number | undefined
+  function edge(p: IfcPoint3, q: IfcPoint3) {
+    const dx = q[0] - p[0], dy = q[1] - p[1]
+    const px = x - p[0], py = y - p[1]
+    const t = Math.max(0, Math.min(1, (px * dx + py * dy) / (dx * dx + dy * dy)))
+    const distanceSquared = (px - t * dx) ** 2 + (py - t * dy) ** 2
+    if (distanceSquared <= best) {
+      best = distanceSquared
+      height = (1 - t) * p[2] + t * q[2]
+    }
+  }
+  edge(a, b)
+  edge(b, c)
+  edge(c, a)
+  return height
+}
+
+function triangle(points: Sample[], slabId: bigint, p: IfcPoint3, q: IfcPoint3, r: IfcPoint3) {
+  const [ax, ay, az] = p, [bx, by, bz] = q, [cx, cy, cz] = r
   const ux = bx - ax, uy = by - ay, vx = cx - ax, vy = cy - ay
   const det = ux * vy - uy * vx
   // Translation into distant engineering coordinates can give a vertical
@@ -162,9 +184,10 @@ function triangle(points: Sample[], slabId: bigint, [ax, ay, az]: IfcPoint3, [bx
     const c = (ux * (y - ay) - uy * (x - ax)) / det
     const a = 1 - b - c
     if (a < -ea || b < -eb || c < -ec) continue
-    // Clamp edge hits to the triangle instead of extrapolating a steep slope.
-    const wa = Math.max(0, a), wb = Math.max(0, b), wc = Math.max(0, c)
-    const z = (wa * az + wb * bz + wc * cz) / (wa + wb + wc)
+    const z = a >= 0 && b >= 0 && c >= 0
+      ? (a * az + b * bz + c * cz) / (a + b + c)
+      : nearestEdgeHeight(x, y, p, q, r)
+    if (z === undefined) continue
     const hit = hits.get(slabId)
     if (!hit) hits.set(slabId, { slabId, top: z, underside: z })
     else {

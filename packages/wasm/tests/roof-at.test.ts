@@ -141,14 +141,11 @@ it('cuts a vertical opening through an imported sloping component of a roof', as
   } finally { model.close() }
 })
 
-it('includes shared edges and vertices under scaled rotation and ignores vertical faces', async () => {
+async function meshFactory(origin: readonly [number, number, number], u: number, v: number, zScale: number) {
   const model = await (await runtime).open(new TextEncoder().encode(cutRoof))
   const { renderData: base } = model.prepareEditedGeometry({ expressIDs: [20], includeNormals: false })
   model.close()
-  const origin = [500000, 5000000, 10] as const
-  const angle = 0.43, u = Math.cos(angle) * 3, v = Math.sin(angle) * 3
-  const at = (x: number, y: number) => [origin[0] + u * x - v * y, origin[1] + v * x + u * y] as const
-  const mesh = (id: bigint, z: number, vertices: number[], indices: number[]): IfcRenderData => ({
+  return (id: bigint, z: number, vertices: number[], indices: number[]): IfcRenderData => ({
     ...base,
     // Nonzero chunk and index offsets. The indices already include the dummy vertex.
     vertexChunks: [new Float32Array(), Float32Array.of(0, 0, 0, ...vertices)],
@@ -160,12 +157,51 @@ it('includes shared edges and vertices under scaled rotation and ignores vertica
     },
     instances: {
       ...base.instances, count: 1, geometryIndices: Uint32Array.of(0), entityIndices: Uint32Array.of(0),
-      matrices: Float32Array.of(u, v, 0, 0, -v, u, 0, 0, 0, 0, 2, 0, 0, 0, z, 1),
+      matrices: Float32Array.of(u, v, 0, 0, -v, u, 0, 0, 0, 0, zScale, 0, 0, 0, z, 1),
     },
     entities: { expressIDs: BigUint64Array.of(id), typeIDs: Uint16Array.of(1) },
     modelOrigin: Float64Array.from(origin),
     worldFromModel: Float64Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...origin, 1),
   })
+}
+
+it('preserves the plane z=x on both sides of a thin shared seam', async () => {
+  const mesh = await meshFactory([0, 0, 0], 1, 0, 1)
+  const points = [[5, 0], [5, -9e-7], [5, 9e-7], [5, -2e-6], [5, 2e-6], [0, 0], [10, 0]] as const
+  for (const width of [0.5, 0.05, 0.01, 0.001]) {
+    const renderData = mesh(7n, 0, [0, 0, 0, 10, 0, 10, 10, width, 10, 0, -width, 0], [1, 2, 3, 2, 1, 4])
+    const hits = roofAtGeometry({ renderData, productIds: [7], points })
+    for (const [i, [x]] of points.entries()) {
+      expect(hits[i]?.top).toBeCloseTo(x, 12)
+      expect(hits[i]?.underside).toBeCloseTo(x, 12)
+    }
+  }
+})
+
+it('preserves interior heights and limits snapping to a micrometre from the finite triangle', async () => {
+  const mesh = await meshFactory([0, 0, 0], 1, 0, 1)
+  // The acute corner at the origin lies between y=0 and y=x. A point
+  // beyond both segments can pass the individual edge and box tests.
+  const renderData = mesh(7n, 0, [0, 0, 1, 1, 0, 2, 1, 1, 4], [1, 2, 3])
+  const points = [
+    [0.5, 9e-7], [0.5, -9e-7], [0.5, -1.1e-6], [-6e-7, -6e-7], [-8e-7, -8e-7],
+    [0.5, 0.500001], [0.5, 0.5000015],
+  ] as const
+  const hits = roofAtGeometry({ renderData, productIds: [7], points })
+  expect(hits[0]?.top).toBeCloseTo(1.5 + 1.8e-6, 12)
+  expect(hits[1]?.top).toBe(1.5)
+  expect(hits[2]).toBeNull()
+  expect(hits[3]?.top).toBe(1)
+  expect(hits[4]).toBeNull()
+  expect(hits[5]?.top).toBeCloseTo(1 + 3 * 0.5000005, 12)
+  expect(hits[6]).toBeNull()
+})
+
+it('includes shared edges and vertices under scaled rotation and ignores vertical faces', async () => {
+  const origin = [500000, 5000000, 10] as const
+  const angle = 0.43, u = Math.cos(angle) * 3, v = Math.sin(angle) * 3
+  const at = (x: number, y: number) => [origin[0] + u * x - v * y, origin[1] + v * x + u * y] as const
+  const mesh = await meshFactory(origin, u, v, 2)
   const a = [0, 0, 0, 1, 0, 0, 1, 1, 1], b = [0, 0, 0, 1, 1, 1, 0, 1, 1]
   const vertical = mesh(1n, 50, [0, 0, 0, 1, 1, 0, 0.37, 0.37, 1], [1, 2, 3])
   const points = [at(0, 0), at(0.5, 0.5), at(1, 1), at(0.75, 0.25), at(0.25, 0.75), at(1.01, 1)]
