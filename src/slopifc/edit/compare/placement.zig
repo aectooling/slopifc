@@ -384,18 +384,25 @@ pub const Delta = struct {
     basis: f64,
 };
 
+fn originDistance(left: *const Transform, left_scale: f64, right: *const Transform, right_scale: f64) f64 {
+    if (left_scale == right_scale and std.meta.eql(left.origin, right.origin) and
+        std.meta.eql(left.origin_low, right.origin_low)) return 0;
+    var displacement: Vector = @splat(0);
+    for (0..3) |i| {
+        // Rounding each projected component can put an exact 1 mm move
+        // above the tolerance. Round only the final Euclidean distance.
+        if (left_scale == right_scale) {
+            if (left.origin[i] == right.origin[i] and left.origin_low[i] == right.origin_low[i]) continue;
+            displacement[i] = (left.coordinate(i) - right.coordinate(i)) * left_scale;
+        } else {
+            displacement[i] = left.coordinate(i) * left_scale - right.coordinate(i) * right_scale;
+        }
+    }
+    return @floatCast(polyline.length(displacement));
+}
+
 /// Placement difference after scaling both origins to metres.
 pub fn delta(left: Transform, left_scale: f64, right: Transform, right_scale: f64) Delta {
-    var t: f64 = 0;
-    for (0..3) |i| {
-        // Subtract like units before scaling. Nearby high parts subtract
-        // exactly, but the low parts can decide a nanometre or 1 mm test.
-        const d: f64 = if (left_scale == right_scale)
-            ((left.origin[i] - right.origin[i]) + (left.origin_low[i] - right.origin_low[i])) * left_scale
-        else
-            @floatCast(left.coordinate(i) * left_scale - right.coordinate(i) * right_scale);
-        t += d * d;
-    }
     var basis: f64 = 0;
     for (0..3) |c| {
         var b: f64 = 0;
@@ -405,5 +412,5 @@ pub fn delta(left: Transform, left_scale: f64, right: Transform, right_scale: f6
         }
         basis = @max(basis, @sqrt(b));
     }
-    return .{ .translation = @sqrt(t), .basis = basis };
+    return .{ .translation = originDistance(&left, left_scale, &right, right_scale), .basis = basis };
 }

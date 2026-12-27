@@ -45,8 +45,10 @@ and to the largest displacement of a one-metre basis vector. It has a
 1e-9 m floor. Comparison normalizes axes and composes parent placements
 in extended precision, including when a cached parent is reused. Even a
 tiny rounding error in a unit axis can move a distant child. Comparison
-retains the rounding remainder of the final origin when subtracting the
-reported coordinates. For example, a northing of 9,000,000.2 m plus a 0.1 m
+retains the rounding remainder of each origin through subtraction, unit
+conversion and the Euclidean norm. It rounds only the final distance, so
+an exact 1 mm move along an oblique axis stays within a 1 mm tolerance.
+For example, a northing of 9,000,000.2 m plus a 0.1 m
 northward offset compares equal to 9,000,000.3 m. The displayed coordinates
 remain double precision, so a very small movement can have identical
 printed origins. Incompatible length units leave placement unresolved.

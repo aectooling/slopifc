@@ -43,6 +43,17 @@ fn refinedRoot(squared: f128, seed: f128) f128 {
     return (seed + squared / seed) * 0.5;
 }
 
+pub fn length(v: Vector) f128 {
+    const m = @max(@abs(v[0]), @abs(v[1]), @abs(v[2]));
+    if ((v[0] == 0 and v[1] == 0) or (v[2] == 0 and (v[0] == 0 or v[1] == 0))) return m;
+    const squared = normSquared(v);
+    if (squared >= std.math.floatMin(f64) and squared <= std.math.floatMax(f64))
+        return refinedRoot(squared, @sqrt(@as(f64, @floatCast(squared))));
+    // Only the seed needs a normal f64 squared length.
+    const scaled = normSquared(.{ v[0] / m, v[1] / m, v[2] / m });
+    return m * refinedRoot(scaled, @sqrt(@as(f64, @floatCast(scaled))));
+}
+
 pub fn unit(v: Vector) ?Vector {
     // Axis-aligned directions are exact, regardless of scale.
     const m = @max(@abs(v[0]), @abs(v[1]), @abs(v[2]));
@@ -122,6 +133,9 @@ pub const Station = struct {
     remaining: f128,
     slack: f128,
     frame: ?Frame = null,
+    /// Length of the segment that supplied the frame. The remaining
+    /// distance is still measured from this segment's start.
+    segment_length: f128 = 0,
 
     pub fn init(distance: f128) ?Station {
         if (!std.math.isFinite(@as(f64, @floatCast(distance))) or distance < 0) return null;
@@ -167,6 +181,7 @@ pub const Station = struct {
         const left: Vector = .{ -x[1], x[0], 0 };
         if (normSquared(left) <= vec.normalization_tolerance * vec.normalization_tolerance) return error.Unsupported;
         const y = unit(left) orelse return error.Unsupported;
+        self.segment_length = span;
         self.frame = .{ .origin = p, .axes = .{ x, y, cross(x, y) } };
     }
 };

@@ -2595,11 +2595,14 @@ fn bsplineArcLengthAtParam(file: *const IfcFile, curve_ent: EntityInstance, u: f
     return s_acc;
 }
 
-const LinearFrameSpan = struct {
+pub const LinearFrameSpan = struct {
     frame: Mat4,
     /// Smooth basis segment [seg_lo, seg_hi] containing the evaluated station.
     seg_lo: f64,
     seg_hi: f64,
+    /// On a straight segment with constant axes, origin speed per station.
+    /// A nested offset can change this speed even when its tangent is fixed.
+    linear_speed: ?f64 = null,
 };
 
 fn linearBSplineFrameSpan(file: *const IfcFile, curve_ent: EntityInstance, measure: LinearMeasure) ?LinearFrameSpan {
@@ -2894,29 +2897,14 @@ fn linearIndexedPolyCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, 
 /// Evaluate a polyline or alignment curve via `linear_axis.zig` and compute
 /// the smooth basis segment interval `[seg_lo, seg_hi]` containing `station`
 /// so offset-curve differentiation never crosses a basis corner or join.
-fn linearAxisCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, station: f64) ?LinearFrameSpan {
+fn linearAxisCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, station: f64, source: ?*const EntityInstance) ?LinearFrameSpan {
     const linear_axis = @import("linear_axis.zig");
+    if (curve.isType("IFCPOLYLINE")) {
+        const distance = linear_axis.polylineDistance(file, source, station);
+        return linear_axis.polylineFrameSpan(file, curve, distance, @splat(0));
+    }
     const frame = linear_axis.curveFrame(file, curve, station) orelse return null;
     const slack = 1e-11 * @max(1.0, station);
-    if (curve.isType("IFCPOLYLINE")) {
-        const refs = curve.listAt(0) orelse return null;
-        if (refs.len < 2) return null;
-        if (refs.len == 2) return .{ .frame = frame, .seg_lo = 0, .seg_hi = std.math.inf(f64) };
-        const curves = @import("../analytic/curves.zig");
-        var a = curves.point(file, refs[0].value.asRef() orelse return null) catch return null;
-        var s_acc: f64 = 0;
-        for (refs[1..]) |ref| {
-            const b = curves.point(file, ref.value.asRef() orelse return null) catch return null;
-            const span = vec.length(vec.sub(b, a));
-            if (!(span > 0) or !std.math.isFinite(span)) return null;
-            if (station <= s_acc + span + slack) {
-                return .{ .frame = frame, .seg_lo = s_acc, .seg_hi = s_acc + span };
-            }
-            s_acc += span;
-            a = b;
-        }
-        return .{ .frame = frame, .seg_lo = 0, .seg_hi = s_acc };
-    }
     var lo: f64 = 0;
     var hi: f64 = std.math.inf(f64);
     const rolled = curve.isType("IFCSEGMENTEDREFERENCECURVE");
@@ -3073,7 +3061,7 @@ fn sameFrameRotation(a: Mat4, b: Mat4, tol: f64) bool {
     return true;
 }
 
-fn linearOffsetCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measure: LinearMeasure, ancestors: *[8]u64, depth: usize) ?LinearFrameSpan {
+fn linearOffsetCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measure: LinearMeasure, ancestors: *[8]u64, depth: usize, source: ?*const EntityInstance) ?LinearFrameSpan {
     const basis = file.refAt(curve, 0) orelse return null;
     const station = switch (measure) {
         .length => |l| l,
@@ -3086,7 +3074,7 @@ fn linearOffsetCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measu
     const vals = curve.listAt(1) orelse return null;
     if (vals.len == 0 or vals.len > 65536) return null;
     const piece = resolveOffsetPiece(file, basis, vals, station) orelse return null;
-    const base_span = linearCurveFrameSpan(file, basis, .{ .length = station }, ancestors, depth + 1) orelse return null;
+    const base_span = linearCurveFrameSpan(file, basis, .{ .length = station }, ancestors, depth + 1, source) orelse return null;
     const base = base_span.frame;
     const p = base.transformPoint(piece.o_ref);
     for (p) |c| if (!std.math.isFinite(c)) return null;
@@ -3100,7 +3088,20 @@ fn linearOffsetCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measu
     if (piece.o_ref[0] == 0 and piece.o_ref[1] == 0 and piece.o_ref[2] == 0 and
         piece.slope[0] == 0 and piece.slope[1] == 0 and piece.slope[2] == 0)
     {
-        return .{ .frame = base, .seg_lo = smooth_lo, .seg_hi = smooth_hi };
+        return .{ .frame = base, .seg_lo = smooth_lo, .seg_hi = smooth_hi, .linear_speed = base_span.linear_speed };
+    }
+
+    // On a polyline segment the moving axes are constant. Differentiate
+    // the affine offset directly, even at a snapped station where a finite
+    // difference could sample the other tangent or two identical points.
+    if (base_span.linear_speed) |speed| {
+        var velocity = piece.slope;
+        velocity[0] += speed;
+        const next_speed = vec.length(velocity);
+        const min_speed = @max(1e-7, 1e-9 * (speed + vec.length(piece.slope)));
+        if (!(next_speed > min_speed) or !std.math.isFinite(next_speed)) return null;
+        const frame = tangentFrame(p, base.transformVec(velocity)) orelse return null;
+        return .{ .frame = frame, .seg_lo = smooth_lo, .seg_hi = smooth_hi, .linear_speed = next_speed };
     }
 
     const avail_left = @max(0.0, station - smooth_lo);
@@ -3132,8 +3133,8 @@ fn linearOffsetCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measu
         if (s_mid >= smooth_lo and s_mid <= smooth_hi and s_mid >= 0 and
             s_far >= smooth_lo and s_far <= smooth_hi and s_far >= 0)
         {
-            if (linearCurveFrameSpan(file, basis, .{ .length = s_mid }, ancestors, depth + 1)) |sp_mid| {
-                if (linearCurveFrameSpan(file, basis, .{ .length = s_far }, ancestors, depth + 1)) |sp_far| {
+            if (linearCurveFrameSpan(file, basis, .{ .length = s_mid }, ancestors, depth + 1, null)) |sp_mid| {
+                if (linearCurveFrameSpan(file, basis, .{ .length = s_far }, ancestors, depth + 1, null)) |sp_far| {
                     if (sameFrameRotation(base, sp_mid.frame, 1e-11) and sameFrameRotation(base, sp_far.frame, 1e-11)) {
                         const b0 = base.transformPoint(.{ 0, 0, 0 });
                         const bm = sp_mid.frame.transformPoint(.{ 0, 0, 0 });
@@ -3165,10 +3166,10 @@ fn linearOffsetCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measu
             const in_bounds_1 = s1 >= smooth_lo and s1 <= smooth_hi and s1 >= 0;
             const in_bounds_2 = s2 >= smooth_lo and s2 <= smooth_hi and s2 >= 0;
             if (in_bounds_1) {
-                if (linearCurveFrameSpan(file, basis, .{ .length = s1 }, ancestors, depth + 1)) |sp1| {
+                if (linearCurveFrameSpan(file, basis, .{ .length = s1 }, ancestors, depth + 1, null)) |sp1| {
                     const p1 = sp1.frame.transformPoint(piece.at(s1));
                     if (in_bounds_2) {
-                        if (linearCurveFrameSpan(file, basis, .{ .length = s2 }, ancestors, depth + 1)) |sp2| {
+                        if (linearCurveFrameSpan(file, basis, .{ .length = s2 }, ancestors, depth + 1, null)) |sp2| {
                             const p2 = sp2.frame.transformPoint(piece.at(s2));
                             // BDF2: sign * (-3*p + 4*p1 - p2) / (2*h)
                             const raw = vec.add(vec.scale(p, -3.0), vec.sub(vec.scale(p1, 4.0), p2));
@@ -3197,12 +3198,12 @@ fn linearOffsetCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measu
     return .{ .frame = frame, .seg_lo = smooth_lo, .seg_hi = smooth_hi };
 }
 
-fn linearCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measure: LinearMeasure, ancestors: *[8]u64, depth: usize) ?LinearFrameSpan {
+fn linearCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measure: LinearMeasure, ancestors: *[8]u64, depth: usize, source: ?*const EntityInstance) ?LinearFrameSpan {
     if (depth >= ancestors.len) return null;
     for (ancestors[0..depth]) |id| if (id == curve.id) return null;
     ancestors[depth] = curve.id;
     if (curve.isType("IFCOFFSETCURVEBYDISTANCES")) {
-        return linearOffsetCurveFrameSpan(file, curve, measure, ancestors, depth);
+        return linearOffsetCurveFrameSpan(file, curve, measure, ancestors, depth, source);
     }
     if (curve.isType("IFCBSPLINECURVEWITHKNOTS") or curve.isType("IFCRATIONALBSPLINECURVEWITHKNOTS")) {
         return linearBSplineFrameSpan(file, curve, measure);
@@ -3211,13 +3212,9 @@ fn linearCurveFrameSpan(file: *const IfcFile, curve: EntityInstance, measure: Li
         return linearIndexedPolyCurveFrameSpan(file, curve, measure);
     }
     return switch (measure) {
-        .length => |l| linearAxisCurveFrameSpan(file, curve, l),
+        .length => |l| linearAxisCurveFrameSpan(file, curve, l, source),
         .parameter => null,
     };
-}
-
-fn linearCurveFrame(file: *const IfcFile, curve: EntityInstance, measure: LinearMeasure, ancestors: *[8]u64, depth: usize) ?Mat4 {
-    return (linearCurveFrameSpan(file, curve, measure, ancestors, depth) orelse return null).frame;
 }
 
 fn linearPointFrame(file: *const IfcFile, expr: EntityInstance) ?Mat4 {
@@ -3231,7 +3228,7 @@ fn linearPointFrame(file: *const IfcFile, expr: EntityInstance) ?Mat4 {
     if (measure == .length and curve.isType("IFCPOLYLINE"))
         return @import("linear_axis.zig").polylineFrame(file, curve, expr, measure.length, .{ off_long, off_lat, off_vert });
     var ancestors: [8]u64 = undefined;
-    var frame = linearCurveFrame(file, curve, measure, &ancestors, 0) orelse return null;
+    var frame = (linearCurveFrameSpan(file, curve, measure, &ancestors, 0, &expr) orelse return null).frame;
     const p = frame.transformPoint(.{ off_long, off_lat, off_vert });
     for (p, 0..) |x, i| {
         if (!std.math.isFinite(x)) return null;
@@ -7914,6 +7911,48 @@ test "linear placement Round-3 edge cases: translated B-splines (1e4..1e8 m) and
         try std.testing.expectApproxEqAbs(@as(f64, 0.0), tan[0], 1e-12);
         try std.testing.expectApproxEqAbs(@as(f64, 1.0), tan[1], 1e-12);
     }
+}
+
+test "linear placement offset curves inherit the selected polyline span and speed" {
+    const text =
+        \\ISO-10303-21;
+        \\HEADER;
+        \\FILE_DESCRIPTION((''),'2;1');
+        \\FILE_NAME('','',(''),(''),'','','');
+        \\FILE_SCHEMA(('IFC4X3_ADD2'));
+        \\ENDSEC;
+        \\DATA;
+        \\#1=IFCCARTESIANPOINT((500000.,6000000.));
+        \\#2=IFCCARTESIANPOINT((500000.,6000010.1));
+        \\#3=IFCCARTESIANPOINT((500100.,6000010.1));
+        \\#4=IFCPOLYLINE((#1,#2,#3));
+        \\#5=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,0.,#4);
+        \\#6=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(20.),$,$,20.,#4);
+        \\#7=IFCOFFSETCURVEBYDISTANCES(#4,(#5,#6),$);
+        \\#8=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),0.,$,$,#7);
+        \\#9=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(20.),20.,$,$,#7);
+        \\#10=IFCOFFSETCURVEBYDISTANCES(#7,(#8,#9),$);
+        \\#11=IFCPOLYLINE((#1,#2));
+        \\ENDSEC;
+        \\END-ISO-10303-21;
+    ;
+    var file = try parser.parseBytes(std.testing.allocator, text, "offset.ifc");
+    defer file.deinit();
+    var ancestors: [8]u64 = undefined;
+    const curve = file.byId(10).?;
+    for ([_]f64{ 10.0995, 10.1, 10.10000000005, 10.1000000002, 10.1005 }) |s| {
+        const span = linearCurveFrameSpan(&file, curve, .{ .length = s }, &ancestors, 0, null).?;
+        const incoming = s <= 10.10000000005;
+        try std.testing.expectEqual(if (incoming) @as(f64, 0) else 10.1, span.seg_lo);
+        try std.testing.expectEqual(if (incoming) @as(f64, 10.1) else 20, span.seg_hi);
+        // Inner longitudinal slope doubles speed, outer lateral slope is one.
+        const velocity: V3 = if (incoming) .{ -1, 2, 0 } else .{ 2, 1, 0 };
+        const tangent = span.frame.transformVec(.{ 1, 0, 0 });
+        for (velocity, tangent) |v, t| try std.testing.expectApproxEqAbs(v, span.linear_speed.? * t, 1e-12);
+    }
+    const extended = linearAxisCurveFrameSpan(&file, file.byId(11).?, 120, null).?;
+    try std.testing.expectEqual(std.math.inf(f64), extended.seg_hi);
+    try std.testing.expect(linearAxisCurveFrameSpan(&file, file.byId(4).?, 120, null) == null);
 }
 
 test "linear placement Round-4 edge cases: curved d_long=-1 ramps and nested straight collapsed offsets" {

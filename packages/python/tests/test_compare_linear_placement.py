@@ -248,6 +248,40 @@ def test_step_station_snap_agrees_with_product_geometry(measure, distance, turne
         assert matrix[:3, 3] == pytest.approx([9, 1e-10, 0] if turned else [10, 1, 0], abs=1e-12)
 
 
+@pytest.mark.parametrize("z", ["", ",0."])
+@pytest.mark.parametrize("north", [0, 6000000])
+@pytest.mark.parametrize(("station", "turned"), [
+    ("10.0995", False), ("10.1", False),
+    # The same f64 station falls on opposite sides of the STEP snap boundary.
+    ("10.100000000101", False), ("10.100000000101000000002", True),
+    ("10.1005", True), ("110.1", True),
+    ("120.", False),  # Two-point line extends beyond its last vertex.
+])
+def test_offset_curve_follows_polyline_frame_at_survey_bend(z, north, station, turned):
+    refs = "#10,#11" if station == "120." else "#10,#11,#12"
+    source = extra(f"""#10=IFCCARTESIANPOINT((500000.,{north}.{z}));
+#11=IFCCARTESIANPOINT((500000.,{north + 10}.1{z}));
+#12=IFCCARTESIANPOINT((500100.,{north + 10}.1{z}));
+#13=IFCPOLYLINE(({refs}));
+#14=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),2.,$,$,#13);
+#15=IFCOFFSETCURVEBYDISTANCES(#13,(#14),$);
+#16=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-7,#5,$);
+#17=IFCBLOCK(#5,2.,1.,1.);
+#18=IFCSHAPEREPRESENTATION(#16,'Body','CSG',(#17));
+#19=IFCPRODUCTDEFINITIONSHAPE($,$,(#18));""",
+                   LAMP.replace("(10.),$,$,$,#4", f"({station}),-2.,$,$,#15")
+                   .replace("$,#8,$,$,$", "$,#8,#19,$,$"))
+    # Cancelling the lateral offset in the placement must restore the direct
+    # frame, even when f64 endpoint subtraction would pick the next segment.
+    for model in (source, source.replace("-2.,$,$,#15", "$,$,$,#13")):
+        with slopifc.open_bytes(model.encode()) as file:
+            geometry = file.prepare_geometry()
+            matrix = geometry.world_from_model @ geometry.instances.matrices[0]
+            assert matrix[:3, 0] == pytest.approx([1, 0, 0] if turned else [0, 1, 0], abs=1e-8)
+            x, y = (float(station) - 10.1, 10.1) if turned else (0, float(station))
+            assert matrix[:3, 3] == pytest.approx([500000 + x, north + y, 0], abs=1e-7)
+
+
 def test_survey_offsets_through_local_children():
     source = extra("""#10=IFCCARTESIANPOINT((0.,0.1,0.));
 #11=IFCAXIS2PLACEMENT3D(#10,$,$);
@@ -538,6 +572,52 @@ def test_cached_placement_failures_count_parent_links(links, overflow):
         with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as pin:
             rows = revisions(pin, pin, unresolved=2, indexed=True)
             assert {row["key"]: row["kind"] for row in rows} == expected
+
+
+@pytest.mark.parametrize("kind", ["local", "mixed", "2D", "3D"])
+@pytest.mark.parametrize("millimetres", [False, True])
+def test_rotated_translation_rounds_only_after_measuring_distance(kind, millimetres):
+    start = "10000." if millimetres else "10."
+    source = LAMP.replace("(10.)", f"({start})")
+    if millimetres:
+        source = extra("""#30=IFCUNITASSIGNMENT((#31));
+#31=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);""",
+                       source.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,$,#30"))
+    if kind in ("local", "mixed"):
+        source = extra("""#10=IFCDIRECTION((0.,0.,1.));
+#11=IFCDIRECTION((31.,6.,0.));
+#12=IFCAXIS2PLACEMENT3D(#2,#10,#11);
+#13=IFCLOCALPLACEMENT($,#12);""", source.replace("($,#7,$)", "(#13,#7,$)"))
+    else:
+        z = ",0." if kind == "3D" else ""
+        source = (source.replace("((0.,0.,0.))", f"((0.,0.{z}))")
+                  .replace("((100.,0.,0.))", f"((31.,6.{z}))")
+                  .replace("#5=IFCAXIS2PLACEMENT3D(#2,$,$);", ""))
+    if kind == "local":
+        source = extra(f"""#14=IFCCARTESIANPOINT(({start},0.,0.));
+#15=IFCAXIS2PLACEMENT3D(#14,$,$);""",
+                       source.replace("IFCLINEARPLACEMENT(#13,#7,$)", "IFCLOCALPLACEMENT(#13,#15)"))
+    for metres, mm, changed in [
+        ("10.000999999", "10000.999999", 0),
+        ("10.001", "10001.", 0),
+        ("10.001000001", "10001.000001", 1),
+    ]:
+        end = mm if millimetres else metres
+        if kind == "local":
+            target = extra(f"""#16=IFCCARTESIANPOINT(({end},0.,0.));
+#17=IFCAXIS2PLACEMENT3D(#16,$,$);
+#18=IFCLOCALPLACEMENT(#13,#17);""", source)
+        else:
+            parent = "#13" if kind == "mixed" else "$"
+            target = extra(f"""#16=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({end}),$,$,$,#4);
+#17=IFCAXIS2PLACEMENTLINEAR(#16,$,$);
+#18=IFCLINEARPLACEMENT({parent},#17,$);""", source)
+        independent(target, target.replace("$,#8,$", "$,#18,$"), changed=changed, geometry_tolerance_metres=0.001)
+        with slopifc.open_for_edit_bytes(target.encode()) as model, model.acquire_view() as before:
+            model.commit([(9, 5, Ref(18))])
+            with model.acquire_view() as after:
+                for _ in range(2):  # Cold and warm census.
+                    revisions(before, after, changed=changed, indexed=True, geometry_tolerance_metres=0.001)
 
 
 def test_model_units_and_tolerance():
