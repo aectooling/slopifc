@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import ctypes
 import json
+from functools import lru_cache
 
 import pytest
 import slopifc
 from slopifc import Enumeration as E, Ref, TypedValue
 from slopifc._edit_abi import ResultView, _ptr, _u8, _u32, _u64
 from slopifc.edit import _lib
-
-from _ifc_validation import validate_ifcopenshell as _validate_ifcopenshell
 
 
 class _TransformRequest(ctypes.Structure):
@@ -137,6 +136,19 @@ def _merge_sessions(target, donor) -> tuple[dict, bytes | None]:
 def _merge_bytes(target_bytes: bytes, donor_bytes: bytes) -> tuple[dict, bytes | None]:
     with slopifc.open_for_edit_bytes(target_bytes) as target, slopifc.open_for_edit_bytes(donor_bytes) as donor:
         return _merge_sessions(target, donor)
+
+
+# Only successful checks are cached, keyed by the complete serialized model.
+@lru_cache(maxsize=64)
+def _validate_ifcopenshell(ifc_bytes: bytes) -> None:
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+    import ifcopenshell.validate
+
+    parsed = ifcopenshell.file.from_string(ifc_bytes.decode("utf-8"))
+    logger = ifcopenshell.validate.json_logger()
+    ifcopenshell.validate.validate(parsed, logger, express_rules=True)
+    if logger.statements:
+        raise AssertionError(logger.statements)
 
 
 def _ifc4(body: str) -> bytes:

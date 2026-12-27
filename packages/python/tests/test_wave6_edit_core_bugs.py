@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from itertools import count
 
 import pytest
 import slopifc
 from slopifc import Enumeration as E, Ref, TypedValue
 
-from _ifc_validation import validate_ifcopenshell as _validate_ifcopenshell
+
+# Only successful checks are cached, keyed by the complete serialized model.
+@lru_cache(maxsize=64)
+def _validate_ifcopenshell(ifc_bytes: bytes) -> None:
+    ifcopenshell = pytest.importorskip("ifcopenshell")
+    import ifcopenshell.validate
+
+    parsed = ifcopenshell.file.from_string(ifc_bytes.decode("utf-8"))
+    logger = ifcopenshell.validate.json_logger()
+    ifcopenshell.validate.validate(parsed, logger, express_rules=True)
+    if logger.statements:
+        raise AssertionError(logger.statements)
 
 
 def _tetra_asset(height: float, *, rgba=(0.6, 0.5, 0.4, 1.0)) -> dict:
