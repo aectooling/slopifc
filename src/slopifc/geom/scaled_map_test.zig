@@ -153,6 +153,64 @@ test "scaled maps compose nested rotations and translations with nonuniform scal
     };
 }
 
+test "scaled maps transform shared smooth extrusion normals and split sharp corners on request" {
+    const box =
+        \\#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);
+        \\#11=IFCEXTRUDEDAREASOLID(#10,$,#7,1.);
+        \\#14=IFCDIRECTION((0.,1.,0.));
+    ;
+    const copies =
+        \\#20=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);
+        \\#21=IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM($,$,#1,1.,$,1.,4.);
+        \\#22=IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM(#14,$,#1,3.,#7,0.5,6.);
+    ;
+    var file = try parser.parseBytes(a, fixture(box, copies, ""), "smooth.ifc");
+    defer file.deinit();
+    for ([_]bool{ false, true }) |crease| {
+        const extra = if (crease) prepared.prepare_flag_crease_normals else 0;
+        var result = try native.prepare(a, &file, flags | extra, .{ .quality = adaptive });
+        defer result.render_storage.deinit(a);
+        const s = result.render_storage;
+        try testing.expectEqual(3, result.render.instance_count);
+        const g = s.instance_geometry_indices[2];
+        if (crease) {
+            try testing.expectEqual(24, s.geometry_vertex_counts[g]);
+            try testing.expectEqual(0, s.instance_flags[2]);
+        } else {
+            try testing.expectEqualSlices(u32, &.{ 0, 0, 0 }, s.instance_geometry_indices);
+            try testing.expectEqual(8, s.geometry_vertex_counts[g]);
+            try testing.expectEqualSlices(f32, &.{ 0, 3, 0, 0, -0.5, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 1 }, s.instance_matrices[32..48]);
+        }
+        const v = s.vertex_chunks.chunks[s.geometry_vertex_chunk_indices[g]];
+        const indices = s.index_chunks.chunks[s.geometry_index_chunk_indices[g]][s.geometry_index_offsets[g]..][0..36];
+        var sums: [8]vec.Vec3 = @splat(@splat(0));
+        for (0..12) |i| {
+            const face = indices[i * 3 ..][0..3];
+            var p: [3]vec.Vec3 = undefined;
+            for (face, &p) |index, *point| {
+                const b = index * 6;
+                point.* = if (crease) .{ v[b], v[b + 1], v[b + 2] } else .{ -0.5 * v[b + 1], 3 * v[b], 6 * v[b + 2] };
+            }
+            const n = vec.normalize(vec.cross(vec.sub(p[1], p[0]), vec.sub(p[2], p[0]))).?;
+            for (face) |index| {
+                const b = index * 6;
+                if (crease) {
+                    try testing.expectApproxEqAbs(@as(f64, 1), vec.dot(n, .{ v[b + 3], v[b + 4], v[b + 5] }), 1e-6);
+                } else {
+                    // A unit source face normal transforms with the reciprocal
+                    // stretch along its world axis. Sum before normalizing.
+                    sums[index] = vec.add(sums[index], .{ 2 * n[0], n[1] / 3, n[2] / 6 });
+                }
+            }
+        }
+        if (!crease) for (sums, 0..) |sum, i| {
+            const b = 6 * i;
+            const normal = vec.normalize(.{ -2 * v[b + 4], v[b + 3] / 3, v[b + 5] / 6 }).?;
+            try testing.expectApproxEqAbs(@as(f64, 1), vec.dot(normal, vec.normalize(sum).?), 1e-6);
+        };
+    }
+}
+
 test "scaled maps do not admit a singular operator or let a coarse cached rod hide a segment limit" {
     const singular =
         \\#20=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);
@@ -271,6 +329,69 @@ test "scaled maps retry from f64 when scaling would amplify a local cast beyond 
     try testing.expectEqualSlices(u32, &.{ 0, 0, 1 }, s.instance_geometry_indices);
     try testing.expectEqual(@as(f32, 110000), s.geometry_bounds[9]);
     try testing.expectEqual(@as(f32, 1), s.instance_matrices[32]);
+}
+
+fn singleMap(comptime source: []const u8, comptime operator: []const u8) []const u8 {
+    return @import("../testing/step_fixture.zig").document("IFC4", &.{
+        context,                                                               source,                                      operator,
+        "#12=IFCSHAPEREPRESENTATION(#3,'Body','Model',(#11));",                "#13=IFCREPRESENTATIONMAP(#2,#12);",         "#30=IFCMAPPEDITEM(#13,#20);",
+        "#33=IFCSHAPEREPRESENTATION(#3,'Body','MappedRepresentation',(#30));", "#34=IFCPRODUCTDEFINITIONSHAPE($,$,(#33));", "#35=IFCMEMBER('member',$,$,$,$,$,#34,$,$);",
+    });
+}
+
+fn expectBakedSpan(bytes: []const u8, axis: usize, expected: f32) !void {
+    var file = try parser.parseBytes(a, bytes, "precision.ifc");
+    defer file.deinit();
+    var report = diagnostics.Report{ .mode = .strict };
+    var result = try native.prepare(a, &file, flags | prepared.prepare_flag_coordinate_to_origin, .{ .quality = adaptive, .report = &report });
+    defer result.render_storage.deinit(a);
+    const s = result.render_storage;
+    try testing.expectEqual(1, result.render.instance_count);
+    try testing.expectEqual(@as(f32, 1), s.instance_matrices[5 * axis]);
+    try testing.expectEqual(expected, s.geometry_bounds[axis + 3] - s.geometry_bounds[axis]);
+}
+
+test "scaled maps bake a distant triangle when the rounded scale loses its offset cancellation" {
+    const triangle =
+        \\#10=IFCCARTESIANPOINTLIST3D(((15000.,0.,0.),(15010.,0.,0.),(15000.,10.,0.)));
+        \\#11=IFCTRIANGULATEDFACESET(#10,$,.F.,((1,2,3)),$);
+        \\#14=IFCCARTESIANPOINT((-61500.,0.,0.));
+    ;
+    try expectBakedSpan(singleMap(triangle, "#20=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#14,4.1,$);"), 0, 41);
+}
+
+test "scaled maps bake a long extrusion when axial matrix rounding exceeds precision" {
+    const column =
+        \\#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);
+        \\#11=IFCEXTRUDEDAREASOLID(#10,$,#7,50000.);
+    ;
+    try expectBakedSpan(singleMap(column, "#20=IFCCARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM($,$,#1,1.,$,1.,1.1);"), 2, 55000);
+}
+
+test "scaled maps include the SI upload in the strict source budget" {
+    const triangle =
+        \\#10=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(100.,0.,0.),(0.,100.,0.)));
+        \\#11=IFCTRIANGULATEDFACESET(#10,$,.F.,((1,2,3)),$);
+    ;
+    const bytes = singleMap(triangle, "#20=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,10.,$);");
+    const mm = try std.mem.replaceOwned(u8, a, bytes, "$,.METRE.", ".MILLI.,.METRE.");
+    defer a.free(mm);
+    try expectBakedSpan(mm, 0, 1);
+}
+
+test "scaled maps preserve the normal of a tiny YZ triangle enlarged to a metre" {
+    const triangle =
+        \\#10=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(0.,4.76837158203125E-7,0.),(0.,0.,4.76837158203125E-7)));
+        \\#11=IFCTRIANGULATEDFACESET(#10,$,.F.,((1,2,3)),$);
+    ;
+    const bytes = singleMap(triangle, "#20=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,2097152.,$);");
+    var file = try parser.parseBytes(a, bytes, "normal.ifc");
+    defer file.deinit();
+    var result = try native.prepare(a, &file, flags, .{ .quality = adaptive });
+    defer result.render_storage.deinit(a);
+    try testing.expectEqual(1, result.render.instance_count);
+    const v = result.render_storage.vertex_chunks.chunks[0];
+    for (0..3) |i| try testing.expectEqualSlices(f32, &.{ 1, 0, 0 }, v[6 * i + 3 ..][0..3]);
 }
 
 test "scaled maps survive a postponed 40 km batch in millimetres with and without a cache" {

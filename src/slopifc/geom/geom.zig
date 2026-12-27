@@ -1537,8 +1537,9 @@ fn buildAnalyticExtrude(
 
 // Preserve the established scalar normal field, including finite small sums.
 // Source-normal recovery is intentionally deferred; geometry is checked separately.
-fn finishFacetedNormals(normals: []f32) error{IncompleteGeometry}!void {
+fn finishFacetedNormals(normals: []f32) error{IncompleteGeometry}!bool {
     @setFloatMode(.strict);
+    var used_fallback = false;
     var base: usize = 0;
     while (base < normals.len) : (base += 3) {
         const nx = normals[base];
@@ -1552,6 +1553,7 @@ fn finishFacetedNormals(normals: []f32) error{IncompleteGeometry}!void {
                 normals[base + 1] = ny / length;
                 normals[base + 2] = nz / length;
             } else {
+                used_fallback = true;
                 normals[base] = 0;
                 normals[base + 1] = 0;
                 normals[base + 2] = 1;
@@ -1569,6 +1571,7 @@ fn finishFacetedNormals(normals: []f32) error{IncompleteGeometry}!void {
             normals[base + 2] = @floatCast(z / scaled_length);
         }
     }
+    return used_fallback;
 }
 
 // Shared original scalar cross and authored corner-order f32 accumulation.
@@ -1623,7 +1626,7 @@ fn buildMeshFromIndexedFaceted(
         tris[3 * ti + 2] = t[2];
         ti += 1;
     }
-    try finishFacetedNormals(norms);
+    const used_fallback = try finishFacetedNormals(norms);
 
     for (f.verts, 0..) |p, i| {
         verts[3 * i + 0] = @floatCast(p[0]);
@@ -1639,6 +1642,7 @@ fn buildMeshFromIndexedFaceted(
         .verts = verts,
         .norms = norms,
         .tris = tris,
+        .faceted_normal_fallback = used_fallback,
         .raw_bounds = Mesh.computeRawBounds(verts, nv),
     };
 }
@@ -1763,7 +1767,7 @@ fn buildMeshFromFaceted(
         accumulateFacetedTriangle(f.verts[t[0]], f.verts[t[1]], f.verts[t[2]], .{ tris[3 * ti], tris[3 * ti + 1], tris[3 * ti + 2] }, norms);
         ti += 1;
     }
-    try finishFacetedNormals(norms);
+    const used_fallback = try finishFacetedNormals(norms);
     const verts = try mesh_alloc.alloc(f32, @as(usize, nv) * 3);
     errdefer mesh_alloc.free(verts);
     var entries = weld.iterator();
@@ -1780,6 +1784,7 @@ fn buildMeshFromFaceted(
         .tris = tris,
         .tri_faces = tri_faces,
         .source_face_count = if (has_face_map) f.source_face_count else 0,
+        .faceted_normal_fallback = used_fallback,
         .raw_bounds = Mesh.computeRawBounds(verts, nv),
     };
 }
@@ -1793,13 +1798,35 @@ const MapSampling = struct {
     // Occurrence-specific. Never part of the master or its sampling key.
     precision: ?f64 = null,
 
-    fn fits(self: MapSampling, before: ?absolute.Bound, placement: mapping_mod.Mat4, transform: mapping_mod.Mat4) bool {
+    fn fits(self: MapSampling, mesh: Mesh, before: ?absolute.Bound, placement: mapping_mod.Mat4, transform: mapping_mod.Mat4, unit_scale: ?f64) bool {
+        if (mesh.faceted_normal_fallback) return false;
         const bound = before orelse return false;
-        const precision = self.precision orelse return true;
-        const world = mapping_mod.Mat4.mul(placement, transform);
+        const scale = unit_scale orelse return false;
+        const sf = @import("source_frame.zig");
+        const precision = if (self.precision) |p|
+            render_rounding.multiply(sf.exact(p), sf.exact(scale)).low
+        else
+            @import("render_tolerance.zig").displacement_metres;
+
+        // Only the linear part changes when we bake. Translation and the
+        // final batch origin are still checked together after placement.
+        var linear = mapping_mod.Mat4.mul(placement, transform);
+        for (0..3) |row| linear.m[4 * row + 3] = 0;
+        var rounded: [16]f32 = undefined;
+        for (0..4) |row| for (0..4) |col| {
+            rounded[4 * col + row] = @floatCast(linear.m[4 * row + col]);
+        };
+        var bounds = mesh.raw_bounds orelse Mesh.computeRawBounds(mesh.verts, mesh.nv) orelse return false;
         var placed: absolute.Bound = @splat(0);
-        absolute.occurrence(&placed, bound, @splat(0), @splat(0), world, world, 1) catch return false;
-        return absolute.within(placed, precision);
+        if (scale == 1) {
+            absolute.occurrence(&placed, bound, @splat(0), @splat(0), linear, linear, 1) catch return false;
+        } else {
+            // Predict the same direct binary32 SI upload as the shared table.
+            absolute.scaledUpload(&placed, bound, mesh.verts, null, 3, mesh.nv, linear, scale) catch return false;
+            for (&bounds) |*v| v.* = @floatCast(@as(f64, v.*) * scale);
+        }
+        return absolute.within(placed, precision) and
+            absolute.finalPreparedWholeBox(bounds, placed, linear, &rounded, scale, @splat(0), precision);
     }
 };
 
@@ -3226,11 +3253,11 @@ fn mapBodyItemMesh(
             };
         }
         if (master) |mesh| {
-            // A scaled copy needs a measured source. Baking from f64 can
-            // avoid amplifying a local cast beyond the declared precision.
+            // Baking from f64 can avoid errors in the source, SI upload,
+            // rounded scale or local normals that a master would amplify.
             // An automatic midpoint would also introduce an extra frame
             // unknown to placement refresh.
-            if (!accum.isRigid() and (used_origin != null or error_out == null or !plan.fits(error_out.?.*, placement, accum))) {
+            if (!accum.isRigid() and (used_origin != null or error_out == null or !plan.fits(mesh, error_out.?.*, placement, accum, context.strict_unit_scale))) {
                 var refused = mesh;
                 refused.deinit();
                 found = .{};

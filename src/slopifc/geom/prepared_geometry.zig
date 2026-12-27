@@ -1879,30 +1879,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             return sv.sigma_min * summary.min_distinct_gap > 2 * r * (1 + 1e-6);
         }
 
-        /// O(1) whole-AABB enclosure matching `faceted_error.finalPrepared`'s fast path.
-        /// Returns true only when every vertex in `bounds` is guaranteed within `precision`.
-        fn finalPreparedWholeBox(bounds: [6]f32, error_bound: absolute.Bound, instance: mapping.Mat4, serialized: []const f32, scale: f64, origin: [3]f64, precision: f64) bool {
-            if (!std.math.isFinite(precision) or precision <= 0 or !std.math.isFinite(scale) or scale <= 0 or serialized.len != 16) return false;
-            for (error_bound) |value| if (!std.math.isFinite(value) or value < 0) return false;
-            const sf = @import("source_frame.zig");
-            var difference: [3]render_rounding.Interval = undefined;
-            for (0..3) |axis| {
-                const row = [4]f32{ serialized[axis], serialized[4 + axis], serialized[8 + axis], serialized[12 + axis] };
-                const roundoff = render_rounding.rowError(row, bounds) orelse return false;
-                const trans = render_rounding.subtract(render_rounding.multiply(sf.exact(instance.m[axis * 4 + 3]), sf.exact(scale)), sf.exact(origin[axis]));
-                if (!sf.finite(trans)) return false;
-                difference[axis] = render_rounding.subtract(sf.exact(row[3]), trans);
-                for (0..3) |col| {
-                    const nom = instance.m[axis * 4 + col];
-                    if (!std.math.isFinite(nom)) return false;
-                    const change = render_rounding.subtract(sf.exact(row[col]), sf.exact(nom));
-                    difference[axis] = sf.add(difference[axis], render_rounding.multiply(change, .{ .low = bounds[col], .high = bounds[col + 3] }));
-                }
-                difference[axis] = sf.add(sf.add(difference[axis], .{ .low = -error_bound[axis], .high = error_bound[axis] }), .{ .low = -roundoff, .high = roundoff });
-            }
-            return render_rounding.displacement(difference, .{ 0, 0, 0 }) <= precision;
-        }
-
         /// O(1) sound certificate for `render_tolerance.acceptableWithBounds` (and
         /// zero canonical triangle loss when `zero_loss_out` is set to true).
         fn acceptableOccurrenceFast(summary: *MeshSummary, vertices: []const f32, indices: []const u32, stride: usize, vertex_offset: u32, count: usize, bounds: [6]f32, residual: absolute.Bound, nominal: mapping.Mat4, serialized: []const f32, scale: f64, reference: [3]f64, origin_offset: [3]f64, closed: bool, zero_loss_out: ?*bool) bool {
@@ -2822,7 +2798,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             // Try O(1) whole-box declared-precision proof first. If that misses in
                             // best-effort mode, try the O(1) SI recovery + zero-loss certificate
                             // before falling into `absolute.finalPrepared`'s per-vertex interval loop.
-                            const whole_box_declared = finalPreparedWholeBox(g_bounds, error_bound, instance.matrix, serialized, data.unit_scale, data.origin, declared);
+                            const whole_box_declared = absolute.finalPreparedWholeBox(g_bounds, error_bound, instance.matrix, serialized, data.unit_scale, data.origin, declared);
                             if (!whole_box_declared and data.exclude_failed_products) {
                                 const closed_fast = if (ordinary_faceted) (!instance.double_sided_surface and geom.closedSolidItem(data.geom_file, representation_item.?)) else true;
                                 var zero_loss = false;

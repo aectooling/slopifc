@@ -825,6 +825,7 @@ fn packMasterIntoArena(arena_alloc: std.mem.Allocator, src: Mesh) error{OutOfMem
             .nv = src.nv,
             .nt = src.nt,
             .raw_bounds = src.raw_bounds,
+            .faceted_normal_fallback = src.faceted_normal_fallback,
             .oblique = src.oblique,
         };
     }
@@ -847,6 +848,7 @@ fn packMasterIntoArena(arena_alloc: std.mem.Allocator, src: Mesh) error{OutOfMem
         .nv = src.nv,
         .nt = src.nt,
         .raw_bounds = src.raw_bounds,
+        .faceted_normal_fallback = src.faceted_normal_fallback,
         .oblique = src.oblique,
     };
 }
@@ -981,6 +983,7 @@ fn cloneAndTransform(
     };
     mesh.tri_faces = tri_faces;
     mesh.source_face_count = master.source_face_count;
+    mesh.faceted_normal_fallback = master.faceted_normal_fallback;
     mesh.oblique = master.oblique;
     if (master.nv > mesh.nv) {
         var invalid = mesh;

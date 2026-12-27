@@ -120,52 +120,83 @@ pub fn occurrences(bound: *Bound, before: Bound, source: []const f32, output: []
                 return;
             }
         } else {
-            // Identical finite transforms make translation and (M-I)*output
-            // identically zero. Bound |scale*source - output| per column in one
-            // pass (entering outward interval arithmetic only on new maxima),
-            // then propagate the enclosing box through M once.
-            var max_err: [3]f64 = .{ 0, 0, 0 };
-            const eps_guard = 8.0 * std.math.floatEps(f64);
-            const min_guard = 8.0 * std.math.floatTrueMin(f64);
-            for (0..count) |i| {
-                const s_base = 3 * i;
-                const o_base = stride * i;
-                inline for (0..3) |col| {
-                    const s = source[s_base + col];
-                    const o = output[o_base + col];
-                    if (!std.math.isFinite(s) or !std.math.isFinite(o)) return error.IncompleteGeometry;
-                    const prod = scale * @as(f64, s);
-                    const diff = @abs(prod - @as(f64, o));
-                    const upper_est = diff + (@abs(prod) + diff) * eps_guard + min_guard;
-                    if (!(upper_est < max_err[col])) {
-                        const point = r.subtract(r.multiply(f.exact(scale), f.exact(s)), f.exact(o));
-                        if (!f.finite(point)) return error.IncompleteGeometry;
-                        const rad = r.maxF64(@abs(point.low), @abs(point.high));
-                        if (rad > max_err[col]) max_err[col] = rad;
-                    }
-                }
-            }
-            var delta: [3]r.Interval = undefined;
-            for (0..3) |col| {
-                delta[col] = f.add(
-                    .{ .low = -max_err[col], .high = max_err[col] },
-                    r.multiply(f.exact(scale), .{ .low = -before[col], .high = before[col] }),
-                );
-            }
-            var difference: [3]r.Interval = undefined;
-            for (0..3) |axis| {
-                difference[axis] = f.exact(0);
-                for (0..3) |col| {
-                    difference[axis] = f.add(difference[axis], r.multiply(f.exact(source_world.m[axis * 4 + col]), delta[col]));
-                }
-            }
-            try include(bound, difference);
-            return;
+            return scaledUpload(bound, before, source, output, stride, count, source_world, scale);
         }
     }
     for (0..count) |i| {
         try occurrence(bound, before, .{ source[3 * i], source[3 * i + 1], source[3 * i + 2] }, .{ output[stride * i], output[stride * i + 1], output[stride * i + 2] }, source_world, instance, scale);
     }
+}
+
+/// Common finite transform and non-unit SI conversion. With no output buffer,
+/// predict the direct local upload before committing to a scaled instance.
+pub fn scaledUpload(bound: *Bound, before: Bound, source: []const f32, output: ?[]const f32, stride: usize, count: usize, source_world: Mat4, scale: f64) error{IncompleteGeometry}!void {
+    @setFloatMode(.strict);
+    // Identical finite transforms make translation and (M-I)*output
+    // identically zero. Bound |scale*source - output| per column in one
+    // pass (entering outward interval arithmetic only on new maxima),
+    // then propagate the enclosing box through M once.
+    var max_err: [3]f64 = .{ 0, 0, 0 };
+    const eps_guard = 8.0 * std.math.floatEps(f64);
+    const min_guard = 8.0 * std.math.floatTrueMin(f64);
+    for (0..count) |i| {
+        const s_base = 3 * i;
+        const o_base = stride * i;
+        inline for (0..3) |col| {
+            const s = source[s_base + col];
+            const prod = scale * @as(f64, s);
+            const o: f32 = if (output) |fields| fields[o_base + col] else @floatCast(prod);
+            if (!std.math.isFinite(s) or !std.math.isFinite(o)) return error.IncompleteGeometry;
+            const diff = @abs(prod - @as(f64, o));
+            const upper_est = diff + (@abs(prod) + diff) * eps_guard + min_guard;
+            if (!(upper_est < max_err[col])) {
+                const point = r.subtract(r.multiply(f.exact(scale), f.exact(s)), f.exact(o));
+                if (!f.finite(point)) return error.IncompleteGeometry;
+                const rad = r.maxF64(@abs(point.low), @abs(point.high));
+                if (rad > max_err[col]) max_err[col] = rad;
+            }
+        }
+    }
+    var delta: [3]r.Interval = undefined;
+    for (0..3) |col| {
+        delta[col] = f.add(
+            .{ .low = -max_err[col], .high = max_err[col] },
+            r.multiply(f.exact(scale), .{ .low = -before[col], .high = before[col] }),
+        );
+    }
+    var difference: [3]r.Interval = undefined;
+    for (0..3) |axis| {
+        difference[axis] = f.exact(0);
+        for (0..3) |col| {
+            difference[axis] = f.add(difference[axis], r.multiply(f.exact(source_world.m[axis * 4 + col]), delta[col]));
+        }
+    }
+    try include(bound, difference);
+}
+
+/// Whole-box enclosure shared by retained-map selection and final preparation.
+/// Returns true only when every vertex in `bounds` is guaranteed within `precision`.
+pub fn finalPreparedWholeBox(bounds: [6]f32, error_bound: Bound, instance: Mat4, serialized: []const f32, scale: f64, origin: [3]f64, precision: f64) bool {
+    if (!std.math.isFinite(precision) or precision <= 0 or !std.math.isFinite(scale) or scale <= 0 or serialized.len != 16) return false;
+    for (error_bound) |value| if (!std.math.isFinite(value) or value < 0) return false;
+    var difference: [3]r.Interval = undefined;
+    for (0..3) |axis| {
+        const row = [4]f32{ serialized[axis], serialized[4 + axis], serialized[8 + axis], serialized[12 + axis] };
+        const roundoff = r.rowError(row, bounds) orelse return false;
+        const trans = r.subtract(r.multiply(f.exact(instance.m[axis * 4 + 3]), f.exact(scale)), f.exact(origin[axis]));
+        if (!f.finite(trans)) return false;
+        difference[axis] = r.subtract(f.exact(row[3]), trans);
+        for (0..3) |col| {
+            const nom = instance.m[axis * 4 + col];
+            if (!std.math.isFinite(nom)) return false;
+            // Cancel the common coefficient before multiplying by the
+            // actual point range. Separate transformed AABBs lose it.
+            const change = r.subtract(f.exact(row[col]), f.exact(nom));
+            difference[axis] = f.add(difference[axis], r.multiply(change, .{ .low = bounds[col], .high = bounds[col + 3] }));
+        }
+        difference[axis] = f.add(f.add(difference[axis], .{ .low = -error_bound[axis], .high = error_bound[axis] }), .{ .low = -roundoff, .high = roundoff });
+    }
+    return r.displacement(difference, .{ 0, 0, 0 }) <= precision;
 }
 
 pub fn final(vertices: []const f32, stride: usize, count: usize, bound: Bound, instance: Mat4, serialized: []const f32, scale: f64, origin: [3]f64, precision: f64) bool {
@@ -182,12 +213,6 @@ pub fn finalPrepared(vertices: []const f32, stride: usize, count: usize, bound: 
 fn finalImpl(vertices: []const f32, stride: usize, count: usize, bound: Bound, instance: Mat4, serialized: []const f32, scale: f64, origin: [3]f64, precision: f64, uploaded_bounds: ?[6]f32) bool {
     if (!std.math.isFinite(precision) or precision <= 0 or !std.math.isFinite(scale) or scale <= 0 or serialized.len != 16 or (stride != 3 and stride != 6) or count > vertices.len / stride) return false;
     for (bound) |value| if (!std.math.isFinite(value) or value < 0) return false;
-    var rows: [3][4]f32 = undefined;
-    var translations: [3]r.Interval = undefined;
-    for (0..3) |axis| {
-        rows[axis] = .{ serialized[axis], serialized[4 + axis], serialized[8 + axis], serialized[12 + axis] };
-        translations[axis] = r.subtract(r.multiply(f.exact(instance.m[axis * 4 + 3]), f.exact(scale)), f.exact(origin[axis]));
-    }
     if (count > 1) whole: {
         var bounds: [6]f32 = uploaded_bounds orelse .{ std.math.inf(f32), std.math.inf(f32), std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
         if (uploaded_bounds == null) for (0..count) |i| for (0..3) |axis| {
@@ -196,22 +221,13 @@ fn finalImpl(vertices: []const f32, stride: usize, count: usize, bound: Bound, i
             bounds[axis] = @min(bounds[axis], q);
             bounds[axis + 3] = @max(bounds[axis + 3], q);
         };
-        var difference: [3]r.Interval = undefined;
-        for (0..3) |axis| {
-            const roundoff = r.rowError(rows[axis], bounds) orelse break :whole;
-            if (!f.finite(translations[axis])) break :whole;
-            difference[axis] = r.subtract(f.exact(rows[axis][3]), translations[axis]);
-            for (0..3) |column| {
-                const nominal = instance.m[axis * 4 + column];
-                if (!std.math.isFinite(nominal)) break :whole;
-                // Cancel the common coefficient before multiplying by the
-                // actual point range; separate transformed AABBs lose it.
-                const change = r.subtract(f.exact(rows[axis][column]), f.exact(nominal));
-                difference[axis] = f.add(difference[axis], r.multiply(change, .{ .low = bounds[column], .high = bounds[column + 3] }));
-            }
-            difference[axis] = f.add(f.add(difference[axis], .{ .low = -bound[axis], .high = bound[axis] }), .{ .low = -roundoff, .high = roundoff });
-        }
-        if (r.displacement(difference, .{ 0, 0, 0 }) <= precision) return true;
+        if (finalPreparedWholeBox(bounds, bound, instance, serialized, scale, origin, precision)) return true;
+    }
+    var rows: [3][4]f32 = undefined;
+    var translations: [3]r.Interval = undefined;
+    for (0..3) |axis| {
+        rows[axis] = .{ serialized[axis], serialized[4 + axis], serialized[8 + axis], serialized[12 + axis] };
+        translations[axis] = r.subtract(r.multiply(f.exact(instance.m[axis * 4 + 3]), f.exact(scale)), f.exact(origin[axis]));
     }
     for (0..count) |i| {
         const q: [3]f32 = .{ vertices[i * stride], vertices[i * stride + 1], vertices[i * stride + 2] };

@@ -27,14 +27,36 @@ to each occurrence.
   mesh in the shared cache, the current product and the upload. A level can
   use more segments than a single exact-scale build. If it exceeds the
   requested segment limit, the original per-copy calculation decides.
-* The renderer checks the measured source error after scaling. If that error
-  would exceed the declared precision, it retries from the source coordinates.
-  Upload and final matrix rounding are checked separately for each copy.
+* Before retaining a scale, the renderer accounts for the measured source
+  error, conversion to binary32 metres and rounding of the linear transform
+  over the mesh bounds. If the bound exceeds the precision budget, it bakes
+  that copy from the source coordinates. Final checks still cover the actual
+  upload, placement and batch origin for every copy.
+* A faceted mesh can use a substitute normal when the sum of its incident
+  area vectors is too small to normalize. A scaled copy of such a mesh is
+  rebuilt so the normal is computed at the new size.
 * Reflections, shear, subtraction of host openings and nonuniform scales
   with crease normals keep the baked path. The same fallback applies to
   unmeasured sources, unsupported profile enlargements and masters requiring
   an automatic midpoint. Other curved solids keep their previous sampling
   and sharing rules. World and text exporters retain their existing paths.
+
+## Smooth shading under nonuniform scale
+
+Default preparation keeps shared vertex indices for topology operations.
+An extrusion stores one smooth normal per vertex, formed from the unit
+normals of its incident source triangles. Instances transform that sum by
+the inverse transpose and normalize the result. Under nonuniform scale,
+the lengths of the transformed face normals differ. Normalizing each face
+before summing, as a newly tessellated extrusion does, gives a different
+weight to each face.
+
+This can visibly change smooth shading at a sharp corner. In the test box
+scaled by (3, 0.5, 6) and turned 90 degrees, the largest difference from
+an independently built box is 51.34 degrees. The face directions and
+winding agree. Use crease normals for sharp edges. In this mode the box
+has 24 vertices, each with the normal of its face, and the scaled and
+independently built boxes agree. GLB already uses crease normals.
 
 ## Reproduction
 
@@ -70,5 +92,6 @@ Its scale lies between 0.85 and 1.15. The original forest file was unavailable.
 The [focused tests](../../../src/slopifc/geom/scaled_map_test.zig) verify
 endpoints, profile orientation, chord bounds, nested transforms, normals,
 winding, bounds, opening volume and spatial batches. They also exercise
-singular scales, insufficient segment budgets and a local cast whose error
-would grow above 2 mm.
+singular scales, insufficient segment budgets, a local cast whose error
+would grow above 2 mm, cancellation at a distant map origin, a 50 km
+extrusion, millimetre uploads and a tiny YZ triangle enlarged to a metre.
