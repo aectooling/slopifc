@@ -78,6 +78,12 @@ internal static class RayChecks
         var vertex = rotated.CreateRayIndex().FirstHits([3, 1, 2, 3, Math.BitIncrement(1d), 2], [0, 0, -1]);
         check(vertex.Products.SequenceEqual([7ul, 0ul]) && vertex.Distances[0] == 2,
             "scaled rotation includes the vertex but excludes a point one ULP outside");
+        var scaled = (rotated with
+        {
+            InstanceMatrices = [1, 8, 0, 0, -8, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+        }).CreateRayIndex().FirstHits([1, 8, 2, 1, 8, 2], [0, 0, -1, 0, 0, -1.1]);
+        check(scaled.Products.SequenceEqual([7ul, 7ul]) && scaled.Distances.All(t => t == 2),
+            "direction scaling preserves the transformed vertex");
 
         var slope = Triangle(7, [0, 0, 0, 4, 0, 4, 0, 4, 8]).CreateRayIndex(); // z = x + 2y
         var along = slope.FirstHits([-1, -1, -3, 1, 1, 3], [2, 2, 6, 2, 2, Math.BitIncrement(6d)]);
@@ -87,6 +93,13 @@ internal static class RayChecks
             .FirstHits([1, 1, 2, 1, 1, Math.BitDecrement(2d)], [3, 1, -1]);
         check(start.Products.SequenceEqual([7ul, 0ul]) && start.Distances[0] == 0,
             "start on slope and one ULP behind");
+        // 2.1 - 1.1 is exactly 1 in binary64, but 9 * 2.1 - 9 * 1.1 can round away from 9.
+        var plane = Triangle(7, [0, 0, 0, 3, 0, 3, 0, 3, 3]).CreateRayIndex();
+        var decimalInputs = plane.FirstHits([1.1, 1, 2.1, 1.1, 1, 2.1, .5, .5, 1],
+            [0, 0, 1, 0, 0, -1, 1.1, 1, 2.1]);
+        check(decimalInputs.Products.SequenceEqual([7ul, 7ul, 0ul]) &&
+            decimalInputs.Distances[0] == 0 && decimalInputs.Distances[1] == 0,
+            "exact surface starts on both sides and coplanar ray with fractional inputs");
 
         var high = Triangle(42, [0, 0, 0, 4, 0, 0, 0, 4, 0]);
         var low = high with { EntityExpressIds = [7] };
@@ -110,8 +123,20 @@ internal static class RayChecks
         var south = Triangle(7, [0, 0, 0, 4, 0, 0, 0, -3, -1]);
         foreach (var pair in new[] { new[] { north, south }, new[] { south, north } })
         {
-            var ridge = IfcRayIndex.Create(pair).FirstHits([.2, 0, 3], [0, 0, -1]);
-            check(ridge.Products[0] == 7 && ridge.Distances[0] == 3, "two slopes meet at the ridge");
+            var ridge = IfcRayIndex.Create(pair).FirstHits([.2, 0, 3, 1, 0, .1, 1, 0, 1.1], [0, 0, -1]);
+            check(ridge.Products.All(id => id == 7) && ridge.Distances.SequenceEqual([3d, .1, 1.1]),
+                "two slopes meet at the ridge");
+        }
+
+        // Both distances round to one metre. Only the higher-ID product is closer.
+        translated = (double[])high.WorldFromModel.Clone();
+        translated[14] = Math.ScaleB(1d, -60);
+        closer = high with { WorldFromModel = translated, ModelOrigin = [0, 0, translated[14]] };
+        foreach (var pair in new[] { new[] { low, closer }, new[] { closer, low } })
+        {
+            var distinct = IfcRayIndex.Create(pair).FirstHits([.25, .5, 1], [0, 0, -1]);
+            check(distinct.Products[0] == 42 && distinct.Distances[0] == 1,
+                "compare distances before rounding to double");
         }
     }
 

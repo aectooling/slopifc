@@ -101,9 +101,14 @@ mesh has one local triangle hierarchy. Inverse placements transform rays
 for traversal. Only bounding boxes receive a roundoff allowance. The index
 keeps the forward transform too (nine extra doubles per instance) to test
 candidate triangles directly in world space. Directions are scaled by a
-power of two and the winning ray parameter is converted to metres. The
-triangle tests use double precision, so extremely ill-conditioned geometry
-or features below world-coordinate precision can still lose accuracy.
+power of two and the winning ray parameter is converted to metres.
+When floating-point error bounds leave a crossing or its order uncertain,
+the query uses integer determinants of the binary coordinates and compares
+the ray parameters before rounding. Even two distances that round to the
+same double can have a definite order. This protects the triangle tests
+on the transformed vertices. It cannot restore features already lost to
+mesh or world-coordinate precision.
+
 Placements must be finite, affine and invertible. Repeated instances add placement and tree data without
 duplicating triangles. Index storage grows with the number of instances
 plus triangles in shared meshes. Construction also uses temporary bounds
@@ -111,7 +116,9 @@ and tree buffers. Managed allocations are outside `GetMemoryStats()`.
 
 Each query allocates 40 bytes per ray for output payload (one `ulong`, four
 `double` values), plus array headers, the result object and an optional
-product set. For large inputs, send smaller batches to the same preparation
+product set. Ambiguous intersections can allocate temporary `BigInteger`
+storage, especially on shared edges and coincident surfaces.
+For large inputs, send smaller batches to the same preparation
 or index.
 
 ## Reproduce the microbenchmark

@@ -182,8 +182,10 @@ public sealed partial class IfcRayIndex
                 throw new ArgumentException("Expected a finite, invertible placement.");
 
             var placement = new Placement(origin, x, y, z);
-            items.Add(new(product, mesh, placement, mesh.Tree.Root.Transform(placement),
-                y.Cross(z) / det, z.Cross(x) / det, x.Cross(y) / det));
+            var bounds = mesh.Tree.Root.Transform(placement);
+            if (!bounds.Min.Finite || !bounds.Max.Finite)
+                throw new ArgumentException("Placement overflows world coordinates.");
+            items.Add(new(product, mesh, placement, bounds, y.Cross(z) / det, z.Cross(x) / det, x.Cross(y) / det));
         }
     }
 }

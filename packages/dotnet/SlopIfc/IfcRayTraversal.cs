@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Runtime.CompilerServices;
 
 namespace SlopIfc;
@@ -22,11 +23,12 @@ public sealed partial class IfcRayIndex
         public Vec Min(Vec b) => new(Math.Min(X, b.X), Math.Min(Y, b.Y), Math.Min(Z, b.Z));
         public Vec Max(Vec b) => new(Math.Max(X, b.X), Math.Max(Y, b.Y), Math.Max(Z, b.Z));
         public Vec Abs => new(Math.Abs(X), Math.Abs(Y), Math.Abs(Z));
+        public double Magnitude => Math.Max(Math.Abs(X), Math.Max(Math.Abs(Y), Math.Abs(Z)));
         public int Largest => X > Y ? (X > Z ? 0 : 2) : (Y > Z ? 1 : 2);
         // Power-of-two scaling preserves direction ratios, including exact parallelism.
         public Vec Rescale()
         {
-            int shift = -Math.ILogB(Abs[Abs.Largest]);
+            int shift = -Math.ILogB(Magnitude);
             return new(Math.ScaleB(X, shift), Math.ScaleB(Y, shift), Math.ScaleB(Z, shift));
         }
     }
@@ -171,62 +173,163 @@ public sealed partial class IfcRayIndex
         }
     }
 
-    private ulong Nearest(Vec origin, Vec direction, HashSet<ulong>? products, ref double distance)
+    private ulong Nearest(Vec origin, Vec direction, HashSet<ulong>? products, out double distance)
     {
-        ulong product = 0;
+        var best = new Hit(0, double.PositiveInfinity, double.PositiveInfinity, double.PositiveInfinity, default);
         // A 2/3 split reaches a leaf in fewer than 64 steps even for int.MaxValue items.
         Span<int> meshStack = stackalloc int[64];
-        var outer = new Traversal(scene, origin, direction, stackalloc int[64], distance);
-        while (outer.Next(distance, out int i))
+        var outer = new Traversal(scene, origin, direction, stackalloc int[64], best.Upper);
+        while (outer.Next(best.Upper, out int i))
         {
             ref readonly var instance = ref instances[i];
             if (products != null && !products.Contains(instance.Product)) continue;
-            if (instance.Bounds.Entry(origin, direction, distance) == double.PositiveInfinity) continue;
+            if (instance.Bounds.Entry(origin, direction, best.Upper) == double.PositiveInfinity) continue;
             var mesh = instance.Mesh;
             var placement = instance.Placement;
             var inner = new Traversal(mesh.Tree, instance.ToLocal(origin - placement.Origin),
-                instance.ToLocal(direction), meshStack, distance, instance.Padding(origin));
+                instance.ToLocal(direction), meshStack, best.Upper, instance.Padding(origin));
             var vertices = mesh.Vertices.Span;
             var indices = mesh.Indices.Span;
-            while (inner.Next(distance, out int triangle))
+            while (inner.Next(best.Upper, out int triangle))
             {
                 var k = mesh.Offset + triangle * 3;
                 var a = placement.Point(Vec.Vertex(vertices, (int)indices[k] * mesh.Stride));
                 var b = placement.Point(Vec.Vertex(vertices, (int)indices[k + 1] * mesh.Stride));
                 var c = placement.Point(Vec.Vertex(vertices, (int)indices[k + 2] * mesh.Stride));
-                var t = Intersection(origin, direction, a, b, c);
-                if (t >= 0 && (t < distance || (t == distance && instance.Product < product)))
+                Consider(origin, direction, new(a, b, c), instance.Product, ref best);
+            }
+        }
+        distance = best.T;
+        return best.Product;
+    }
+
+    private readonly record struct Triangle(Vec A, Vec B, Vec C);
+    private readonly record struct Hit(ulong Product, double T, double Lower, double Upper, Triangle Face);
+
+    private static void Consider(in Vec origin, in Vec direction, in Triangle face, ulong product, ref Hit best)
+    {
+        var ab = face.B - face.A;
+        var ac = face.C - face.A;
+        var offset = origin - face.A;
+        var normal = ab.Cross(ac);
+        var den = normal.Dot(direction);
+        // Common axis-aligned parallel faces can be rejected without an exact determinant.
+        if (den == 0 && ((direction.X == 0 && ab.X == 0 && ac.X == 0) ||
+                         (direction.Y == 0 && ab.Y == 0 && ac.Y == 0) ||
+                         (direction.Z == 0 && ab.Z == 0 && ac.Z == 0))) return;
+        var num = -normal.Dot(offset);
+        var cross = offset.Cross(direction);
+        double u = cross.Dot(ab), v = -cross.Dot(ac);
+        if (den < 0) (den, num, u, v) = (-den, -num, -u, -v);
+        var w = den - u - v;
+
+        // Filter only. A scalar triple product sums six signed products with at most
+        // eight roundings each (including the initial coordinate differences).
+        // Bound each by the product of max components. |direction|_inf < 2.
+        const double error = 64 * Roundoff;
+        double x = ab.Magnitude, y = ac.Magnitude, z = offset.Magnitude;
+        double denError = 2 * error * x * y, numError = error * x * y * z;
+        double edgeError = denError + 2 * error * (x + y) * z; // includes subtraction for w
+        if (den > denError && double.IsNormal(denError) && double.IsNormal(numError) && double.IsFinite(edgeError))
+        {
+            if (u < -edgeError || v < -edgeError || w < -edgeError || num < -numError) return;
+            if (u > edgeError && v > edgeError && w > edgeError && num > numError)
+            {
+                // Prune using an upper bound, never the possibly rounded-down best estimate.
+                var lower = (num - numError) / (den + denError);
+                if (lower > best.Upper) return;
+                var upper = (num + numError) / (den - denError);
+                if (upper < best.Lower)
                 {
-                    distance = t;
-                    product = instance.Product;
+                    best = new(product, num / den, lower, upper, face);
+                    return;
                 }
             }
         }
-        return product;
+        ResolveExact(origin, direction, face, product, ref best);
     }
 
-    private static bool Before(Vec a, Vec b) =>
-        a.X != b.X ? a.X < b.X : a.Y != b.Y ? a.Y < b.Y : a.Z < b.Z;
-
-    // Intersect the plane directly. This avoids introducing a nonzero depth at the ray
-    // origin or a spurious crossing when projecting a coplanar ray onto an axis.
-    private static double Intersection(in Vec origin, in Vec direction, Vec a, Vec b, Vec c)
+    // Ambiguous signs and overlapping distance intervals require the original binary
+    // inputs. Compare rational ray parameters before rounding either one to double.
+    private static void ResolveExact(in Vec origin, in Vec direction, in Triangle face, ulong product, ref Hit best)
     {
-        // A canonical vertex order keeps plane and edge tests identical under reindexing.
-        if (Before(b, a)) (a, b) = (b, a);
-        if (Before(c, a)) (a, c) = (c, a);
-        if (Before(c, b)) (b, c) = (c, b);
-        var ab = b - a;
-        var ac = c - a;
+        var (n, d) = ExactIntersection(origin, direction, face);
+        if (d.IsZero) return;
+        if (best.Product != 0)
+        {
+            var (oldN, oldD) = ExactIntersection(origin, direction, best.Face);
+            int order = (n * oldD).CompareTo(oldN * d);
+            if (order > 0 || (order == 0 && product >= best.Product))
+            {
+                // Round the winner the same way regardless of traversal order.
+                var previous = Quotient(oldN, oldD);
+                best = new(best.Product, previous, previous, previous, best.Face);
+                return;
+            }
+        }
+        var t = Quotient(n, d);
+        if (double.IsFinite(t)) best = new(product, t, t, t, face);
+    }
+
+    private static (BigInteger Numerator, BigInteger Denominator) ExactIntersection(
+        in Vec origin, in Vec direction, in Triangle face)
+    {
+        // The same power of two multiplies all coordinates. Its cube cancels in t.
+        int scale = Math.Min(Math.Min(Exponent(origin), Exponent(direction)),
+            Math.Min(Exponent(face.A), Math.Min(Exponent(face.B), Exponent(face.C))));
+        var a = IntegerVec.From(face.A, scale);
+        var ab = IntegerVec.From(face.B, scale) - a;
+        var ac = IntegerVec.From(face.C, scale) - a;
+        var offset = IntegerVec.From(origin, scale) - a;
+        var ray = IntegerVec.From(direction, scale);
         var normal = ab.Cross(ac);
-        double denominator = normal.Dot(direction);
-        if (denominator == 0) return -1;
-        var offset = origin - a;
-        var cross = offset.Cross(direction);
-        double u = cross.Dot(ab), v = -cross.Dot(ac);
-        if (denominator < 0 ? u > 0 || v > 0 : u < 0 || v < 0) return -1;
-        double w = (origin - b).Cross(direction).Dot(c - b);
-        if (denominator < 0 ? w > 0 : w < 0) return -1;
-        return -normal.Dot(offset) / denominator;
+        var den = normal.Dot(ray);
+        if (den.IsZero) return default;
+        var num = -normal.Dot(offset);
+        var cross = offset.Cross(ray);
+        var u = cross.Dot(ab);
+        var v = -cross.Dot(ac);
+        if (den.Sign < 0) (den, num, u, v) = (-den, -num, -u, -v);
+        return num.Sign < 0 || u.Sign < 0 || v.Sign < 0 || u + v > den ? default : (num, den);
+    }
+
+    private static int Exponent(Vec v)
+    {
+        static int Lowest(double x) => x == 0 ? int.MaxValue : Math.ILogB(x);
+        return Math.Min(Lowest(v.X), Math.Min(Lowest(v.Y), Lowest(v.Z)));
+    }
+
+    private readonly record struct IntegerVec(BigInteger X, BigInteger Y, BigInteger Z)
+    {
+        public static IntegerVec From(Vec v, int scale)
+        {
+            BigInteger Units(double x)
+            {
+                if (x == 0) return default;
+                int exponent = Math.ILogB(x);
+                long significand = (long)Math.ScaleB(x, 52 - exponent);
+                return new BigInteger(significand) << (exponent - scale);
+            }
+            return new(Units(v.X), Units(v.Y), Units(v.Z));
+        }
+
+        public static IntegerVec operator -(IntegerVec a, IntegerVec b) => new(a.X - b.X, a.Y - b.Y, a.Z - b.Z);
+        public BigInteger Dot(IntegerVec b) => X * b.X + Y * b.Y + Z * b.Z;
+        public IntegerVec Cross(IntegerVec b) => new(Y * b.Z - Z * b.Y, Z * b.X - X * b.Z, X * b.Y - Y * b.X);
+    }
+
+    // Round a nonnegative ratio once, to nearest with ties to even. The determinants
+    // themselves can exceed double range even when their ratio is small.
+    private static double Quotient(BigInteger n, BigInteger d)
+    {
+        if (n.IsZero) return 0;
+        int exponent = (int)(n.GetBitLength() - d.GetBitLength());
+        if ((n << -exponent) < d) exponent--;
+        int shift = Math.Min(1074, 52 - exponent);
+        if (shift >= 0) n <<= shift; else d <<= -shift;
+        var q = BigInteger.DivRem(n, d, out var remainder);
+        int half = (remainder << 1).CompareTo(d);
+        if (half > 0 || (half == 0 && !q.IsEven)) q++;
+        return Math.ScaleB((double)q, -shift);
     }
 }

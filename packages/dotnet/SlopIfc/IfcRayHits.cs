@@ -130,8 +130,7 @@ public sealed partial class IfcRayIndex
             var origin = Vec.Read(origins, i);
             var direction = directions.Length == 3 ? parallel : Vec.Read(directions, i).Rescale();
             var length = directions.Length == 3 ? parallelLength : Math.Sqrt(direction.Dot(direction));
-            var t = double.PositiveInfinity;
-            var product = Nearest(origin, direction, products, ref t);
+            var product = Nearest(origin, direction, products, out var t);
             hits.Products[i / 3] = product;
             hits.Distances[i / 3] = t * length;
             hits.Points[i] = product == 0 ? double.NaN : origin.X + direction.X * t;
