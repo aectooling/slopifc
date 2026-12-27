@@ -433,9 +433,9 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             }
         };
 
-        // Walks products in row order for one consumer: `take` hands out the
-        // next product and `done` lets go of it. Threads walk ahead of the
-        // consumer in short runs of consecutive products. Each product keeps
+        // Walks products in row order for one consumer: `peek` selects the
+        // next product, `take` commits it and `done` lets go of it. Threads
+        // walk ahead in short runs of consecutive products. Each product keeps
         // its own limits, report, markers and measurements, and each thread its
         // own memory, so an outcome does not depend on who walked the product or
         // when. With no threads the consumer walks every product.
@@ -481,6 +481,14 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     if (self.result catch null) |groups| for (groups) |*group| group.mesh.deinit();
                     self.result = null;
                     mesh_cache.Masters.release(&self.masters);
+                }
+
+                // Only the group headers live in the reusable walk arena.
+                // Keep their meshes and any borrowed masters in this slot.
+                fn retainHeaders(self: *Walked, groups: []geom.ItemMesh) error{OutOfMemory}!void {
+                    self.headers.clearRetainingCapacity();
+                    try self.headers.appendSlice(self.measurements.allocator, groups);
+                    self.result = self.headers.items;
                 }
 
                 fn bytes(self: *const Walked) usize {
@@ -531,6 +539,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             cancellation: ?*const std.atomic.Value(u32),
             own: Walked,
             current: *Walked = undefined,
+            pending_row: ?usize = null,
 
             threads: []std.Thread = &.{},
             started: usize = 0,
@@ -689,18 +698,20 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             fn walkAhead(self: *Walker, item: *Walked, scratch: *Scratch, row: usize) void {
                 self.walk(item, scratch, null, row);
                 const groups = (item.result catch null) orelse return mesh_cache.Masters.release(&item.masters);
-                // The group headers live in this thread's scratch.
-                item.headers.clearRetainingCapacity();
-                if (item.headers.appendSlice(self.shared, groups)) {
-                    item.result = item.headers.items;
-                } else |err| {
+                item.retainHeaders(groups) catch |err| {
                     item.discard();
                     item.result = err;
-                }
+                };
             }
 
-            /// The next product's meshes, which the caller frees before `done`.
-            fn take(self: *Walker, row: usize, backing_limit: ?*bool, markers: *SourceMarkers, report: *geom.diagnostics.Report, id: u64) RenderBuildError!?[]geom.ItemMesh {
+            /// Do not publish the walk's report or source obligations until
+            /// this batch accepts the product. Errors are consumed by take.
+            fn peek(self: *Walker, row: usize, backing_limit: ?*bool) error{Cancelled}!?[]geom.ItemMesh {
+                if (self.pending_row) |pending| {
+                    std.debug.assert(pending == row);
+                    self.pending_row = null;
+                    return self.current.result catch unreachable;
+                }
                 self.current = &self.own;
                 if (self.started != 0) {
                     const slot = &self.slots[(self.cursor / run_len) % self.slots.len];
@@ -714,9 +725,22 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 }
                 if (self.cancelled()) return error.Cancelled;
                 if (self.started == 0) self.walk(&self.own, &self.scratch, backing_limit, row);
+                if (self.current.record_oom) return null;
+                return self.current.result catch null;
+            }
 
+            /// Leave the worker cursor on this slot. The calling thread also
+            /// needs its headers to survive the current batch's final checks.
+            fn postpone(self: *Walker, row: usize, groups: []geom.ItemMesh) error{OutOfMemory}!void {
+                if (self.started == 0) try self.own.retainHeaders(groups);
+                self.pending_row = row;
+            }
+
+            /// The next product's meshes, which the caller frees before `done`.
+            fn take(self: *Walker, markers: *SourceMarkers, report: *geom.diagnostics.Report, id: u64) RenderBuildError!?[]geom.ItemMesh {
                 const item = self.current;
                 errdefer item.discard();
+                if (self.cancelled()) return error.Cancelled;
                 if (item.record_oom) {
                     report.fatal(.out_of_memory);
                     return error.OutOfMemory;
@@ -778,6 +802,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         /// so threads can walk ahead of the batch being filled.
         pub const Stream = struct {
             walker: ?*Walker = null,
+            /// Live projections keep their existing byte boundaries.
+            spatial_batches: bool = true,
             /// Memory of all threads and the mesh cache.
             shared: std.mem.Allocator,
 
@@ -2267,6 +2293,153 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             if (point[2] > bounds[5]) bounds[5] = point[2];
         }
 
+        fn meshToWorld(group: *const geom.ItemMesh) mapping.Mat4 {
+            const mesh_to_product = if (group.map_transform_baked) mapping.Mat4.identity() else group.map_transform;
+            return mapping.Mat4.mul(group.placement_transform, mesh_to_product);
+        }
+
+        /// Tight bounds in metres relative to the batch reference. Use the
+        /// same calculation for admission and upload, including baked maps.
+        fn extendGroupBounds(product_bounds: *[6]f64, group: *const geom.ItemMesh, mesh_to_world: mapping.Mat4, bounds_reference: [3]f64, unit_scale: f64) error{GeometryTooLarge}!void {
+            const ref_delta = [3]f64{
+                mesh_to_world.m[3] - bounds_reference[0],
+                mesh_to_world.m[7] - bounds_reference[1],
+                mesh_to_world.m[11] - bounds_reference[2],
+            };
+            var fast_bounds_done = false;
+            if (group.mesh.raw_bounds) |rb| {
+                // Exact O(1) bounds for finite signed-axis linear transforms (identity,
+                // 90-degree rotations, axis reflections): bit-identical to scanning all verts.
+                const m = mesh_to_world.m;
+                var active_col: [3]usize = undefined;
+                var active_sign: [3]f64 = undefined;
+                var is_signed = true;
+                for (0..3) |row| {
+                    var found = false;
+                    for (0..3) |col| {
+                        const c = m[row * 4 + col];
+                        if (c == 0) continue;
+                        if (found or (c != 1 and c != -1)) {
+                            is_signed = false;
+                            break;
+                        }
+                        found = true;
+                        active_col[row] = col;
+                        active_sign[row] = c;
+                    }
+                    if (!found or !is_signed) {
+                        is_signed = false;
+                        break;
+                    }
+                }
+                if (is_signed) {
+                    var lo: [3]f64 = undefined;
+                    var hi: [3]f64 = undefined;
+                    for (0..3) |row| {
+                        const col = active_col[row];
+                        const d_lo = if (active_sign[row] > 0) @as(f64, rb[col]) else -@as(f64, rb[col + 3]);
+                        const d_hi = if (active_sign[row] > 0) @as(f64, rb[col + 3]) else -@as(f64, rb[col]);
+                        lo[row] = (d_lo + ref_delta[row]) * unit_scale;
+                        hi[row] = (d_hi + ref_delta[row]) * unit_scale;
+                        if (!std.math.isFinite(lo[row]) or !std.math.isFinite(hi[row])) return error.GeometryTooLarge;
+                    }
+                    updateBounds(product_bounds, lo);
+                    updateBounds(product_bounds, hi);
+                    fast_bounds_done = true;
+                }
+            }
+            if (!fast_bounds_done) {
+                const m = mesh_to_world.m;
+                const V = @Vector(4, f64);
+                const inf_v: V = @splat(std.math.inf(f64));
+                var vx_lo: V = @splat(std.math.inf(f64));
+                var vx_hi: V = @splat(-std.math.inf(f64));
+                var vy_lo: V = @splat(std.math.inf(f64));
+                var vy_hi: V = @splat(-std.math.inf(f64));
+                var vz_lo: V = @splat(std.math.inf(f64));
+                var vz_hi: V = @splat(-std.math.inf(f64));
+                const m00: V = @splat(m[0]);
+                const m01: V = @splat(m[1]);
+                const m02: V = @splat(m[2]);
+                const m10: V = @splat(m[4]);
+                const m11: V = @splat(m[5]);
+                const m12: V = @splat(m[6]);
+                const m20: V = @splat(m[8]);
+                const m21: V = @splat(m[9]);
+                const m22: V = @splat(m[10]);
+                const verts = group.mesh.verts;
+                const nv: usize = group.mesh.nv;
+                var vi: usize = 0;
+                if (unit_scale > 0) {
+                    while (vi + 4 <= nv) : (vi += 4) {
+                        const b = vi * 3;
+                        const px: V = .{ verts[b], verts[b + 3], verts[b + 6], verts[b + 9] };
+                        const py: V = .{ verts[b + 1], verts[b + 4], verts[b + 7], verts[b + 10] };
+                        const pz: V = .{ verts[b + 2], verts[b + 5], verts[b + 8], verts[b + 11] };
+                        const dx = m00 * px + m01 * py + m02 * pz;
+                        const dy = m10 * px + m11 * py + m12 * pz;
+                        const dz = m20 * px + m21 * py + m22 * pz;
+                        if (!@reduce(.And, @abs(dx) < inf_v) or !@reduce(.And, @abs(dy) < inf_v) or !@reduce(.And, @abs(dz) < inf_v)) return error.GeometryTooLarge;
+                        vx_lo = @min(vx_lo, dx);
+                        vx_hi = @max(vx_hi, dx);
+                        vy_lo = @min(vy_lo, dy);
+                        vy_hi = @max(vy_hi, dy);
+                        vz_lo = @min(vz_lo, dz);
+                        vz_hi = @max(vz_hi, dz);
+                    }
+                    if (vi > 0) {
+                        const lo = [3]f64{
+                            (@reduce(.Min, vx_lo) + ref_delta[0]) * unit_scale,
+                            (@reduce(.Min, vy_lo) + ref_delta[1]) * unit_scale,
+                            (@reduce(.Min, vz_lo) + ref_delta[2]) * unit_scale,
+                        };
+                        const hi = [3]f64{
+                            (@reduce(.Max, vx_hi) + ref_delta[0]) * unit_scale,
+                            (@reduce(.Max, vy_hi) + ref_delta[1]) * unit_scale,
+                            (@reduce(.Max, vz_hi) + ref_delta[2]) * unit_scale,
+                        };
+                        for (0..3) |axis| {
+                            if (!std.math.isFinite(lo[axis]) or !std.math.isFinite(hi[axis])) return error.GeometryTooLarge;
+                        }
+                        updateBounds(product_bounds, lo);
+                        updateBounds(product_bounds, hi);
+                    }
+                }
+                while (vi < nv) : (vi += 1) {
+                    const base = vi * 3;
+                    const displacement = mesh_to_world.transformVec(.{
+                        verts[base],
+                        verts[base + 1],
+                        verts[base + 2],
+                    });
+                    const sx = (displacement[0] + ref_delta[0]) * unit_scale;
+                    const sy = (displacement[1] + ref_delta[1]) * unit_scale;
+                    const sz = (displacement[2] + ref_delta[2]) * unit_scale;
+                    if (!std.math.isFinite(sx) or !std.math.isFinite(sy) or !std.math.isFinite(sz)) return error.GeometryTooLarge;
+                    updateBounds(product_bounds, .{ sx, sy, sz });
+                }
+            }
+        }
+
+        fn walkedBounds(groups: []const geom.ItemMesh, reference: [3]f64, scale: f64) ?[6]f64 {
+            var bounds = empty_bounds;
+            for (groups) |*group| {
+                if (group.mesh.nv == 0 or group.mesh.nt == 0) continue;
+                // Leave any failure to upload for normal attribution and rollback.
+                extendGroupBounds(&bounds, group, meshToWorld(group), reference, scale) catch return null;
+            }
+            return if (bounds[0] <= bounds[3]) bounds else null;
+        }
+
+        fn exceedsBatchSpan(current: [6]f64, candidate: [6]f64) bool {
+            // Aim for at most 4 km from the midpoint. This is a batching
+            // heuristic only. The final serialized transforms still need proof.
+            var combined = current;
+            updateBounds(&combined, candidate[0..3].*);
+            updateBounds(&combined, candidate[3..6].*);
+            return vec.distance(combined[0..3].*, combined[3..6].*) > 8000;
+        }
+
         fn ownList(comptime T: type, abi_allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged(T)) RenderBuildError![]T {
             return list.toOwnedSlice(abi_allocator) catch return error.OutOfMemory;
         }
@@ -3053,6 +3226,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             precisions.enter();
             defer precisions.leave();
             const backing_limit = context.scratch_backing_limit;
+            const spatial_batches = threaded and batch != null and context.stream != null and context.stream.?.spatial_batches and
+                context.frame == null and coordinate_to_origin and exclude_failed_products;
             var product_filter = geom_scope.ProductFilter.init(geom_file, opts);
             for ((if (batch) |b| b.next_row else 0)..geom_file.instanceCount()) |entity_index| {
                 if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
@@ -3071,9 +3246,23 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 // A limit hit by an earlier product must not classify this
                 // product's allocation failure as product-local.
                 clearProductLimits(product_scratch, &product_mesh_limit, backing_limit);
+                var preview_bounds: ?[6]f64 = null;
+                if (threaded) {
+                    const candidate = walker.peek(entity_index, backing_limit) catch |err| return sourceFailure(report, err);
+                    // Always admit the first product, even if it alone exceeds
+                    // the span. A postponed row starts the next batch.
+                    if (spatial_batches and has_bounds and candidate != null) {
+                        preview_bounds = walkedBounds(candidate.?, bounds_reference, unit_scale);
+                        if (preview_bounds) |bounds| if (exceedsBatchSpan(world_bounds, bounds)) {
+                            try walker.postpone(entity_index, candidate.?);
+                            batch.?.next_row = entity_index;
+                            break;
+                        };
+                    }
+                }
                 defer if (threaded) walker.done();
                 const walked_groups = if (threaded)
-                    walker.take(entity_index, backing_limit, &source_markers, report.?, product.id)
+                    walker.take(&source_markers, report.?, product.id)
                 else
                     geom.walkElementGroupedForRenderMeasured(
                         preparation,
@@ -3142,7 +3331,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 product_shared_inserts.clearRetainingCapacity();
                 product_precision_undo.clearRetainingCapacity();
                 const reference_checkpoint = .{ has_reference, bounds_reference };
-                var product_bounds = empty_bounds;
+                var product_bounds = preview_bounds orelse empty_bounds;
                 var failing_location: geom.diagnostics.Location = .{};
                 errdefer if (report) |observed| observed.attribute(product.id, failing_location.item_id);
                 var group_marker = marker_start;
@@ -3162,138 +3351,13 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         continue;
                     }
 
-                    const mesh_to_product = if (group.map_transform_baked)
-                        mapping.Mat4.identity()
-                    else
-                        group.map_transform;
-                    const mesh_to_world = mapping.Mat4.mul(group.placement_transform, mesh_to_product);
-                    const world_translation = [3]f64{
-                        mesh_to_world.m[3],
-                        mesh_to_world.m[7],
-                        mesh_to_world.m[11],
-                    };
+                    const mesh_to_world = meshToWorld(group);
                     if (!has_reference) {
-                        bounds_reference = world_translation;
+                        bounds_reference = .{ mesh_to_world.m[3], mesh_to_world.m[7], mesh_to_world.m[11] };
                         has_reference = true;
                     }
-                    const ref_delta = [3]f64{
-                        world_translation[0] - bounds_reference[0],
-                        world_translation[1] - bounds_reference[1],
-                        world_translation[2] - bounds_reference[2],
-                    };
-                    var fast_bounds_done = false;
-                    if (group.mesh.raw_bounds) |rb| {
-                        // Exact O(1) bounds for finite signed-axis linear transforms (identity,
-                        // 90-degree rotations, axis reflections): bit-identical to scanning all verts.
-                        const m = mesh_to_world.m;
-                        var active_col: [3]usize = undefined;
-                        var active_sign: [3]f64 = undefined;
-                        var is_signed = true;
-                        for (0..3) |row| {
-                            var found = false;
-                            for (0..3) |col| {
-                                const c = m[row * 4 + col];
-                                if (c == 0) continue;
-                                if (found or (c != 1 and c != -1)) {
-                                    is_signed = false;
-                                    break;
-                                }
-                                found = true;
-                                active_col[row] = col;
-                                active_sign[row] = c;
-                            }
-                            if (!found or !is_signed) {
-                                is_signed = false;
-                                break;
-                            }
-                        }
-                        if (is_signed) {
-                            var lo: [3]f64 = undefined;
-                            var hi: [3]f64 = undefined;
-                            for (0..3) |row| {
-                                const col = active_col[row];
-                                const d_lo = if (active_sign[row] > 0) @as(f64, rb[col]) else -@as(f64, rb[col + 3]);
-                                const d_hi = if (active_sign[row] > 0) @as(f64, rb[col + 3]) else -@as(f64, rb[col]);
-                                lo[row] = (d_lo + ref_delta[row]) * unit_scale;
-                                hi[row] = (d_hi + ref_delta[row]) * unit_scale;
-                                if (!std.math.isFinite(lo[row]) or !std.math.isFinite(hi[row])) break :upload error.GeometryTooLarge;
-                            }
-                            updateBounds(&product_bounds, lo);
-                            updateBounds(&product_bounds, hi);
-                            fast_bounds_done = true;
-                        }
-                    }
-                    if (!fast_bounds_done) {
-                        const m = mesh_to_world.m;
-                        const V = @Vector(4, f64);
-                        const inf_v: V = @splat(std.math.inf(f64));
-                        var vx_lo: V = @splat(std.math.inf(f64));
-                        var vx_hi: V = @splat(-std.math.inf(f64));
-                        var vy_lo: V = @splat(std.math.inf(f64));
-                        var vy_hi: V = @splat(-std.math.inf(f64));
-                        var vz_lo: V = @splat(std.math.inf(f64));
-                        var vz_hi: V = @splat(-std.math.inf(f64));
-                        const m00: V = @splat(m[0]);
-                        const m01: V = @splat(m[1]);
-                        const m02: V = @splat(m[2]);
-                        const m10: V = @splat(m[4]);
-                        const m11: V = @splat(m[5]);
-                        const m12: V = @splat(m[6]);
-                        const m20: V = @splat(m[8]);
-                        const m21: V = @splat(m[9]);
-                        const m22: V = @splat(m[10]);
-                        const verts = group.mesh.verts;
-                        const nv: usize = group.mesh.nv;
-                        var vi: usize = 0;
-                        if (unit_scale > 0) {
-                            while (vi + 4 <= nv) : (vi += 4) {
-                                const b = vi * 3;
-                                const px: V = .{ verts[b], verts[b + 3], verts[b + 6], verts[b + 9] };
-                                const py: V = .{ verts[b + 1], verts[b + 4], verts[b + 7], verts[b + 10] };
-                                const pz: V = .{ verts[b + 2], verts[b + 5], verts[b + 8], verts[b + 11] };
-                                const dx = m00 * px + m01 * py + m02 * pz;
-                                const dy = m10 * px + m11 * py + m12 * pz;
-                                const dz = m20 * px + m21 * py + m22 * pz;
-                                if (!@reduce(.And, @abs(dx) < inf_v) or !@reduce(.And, @abs(dy) < inf_v) or !@reduce(.And, @abs(dz) < inf_v)) break :upload error.GeometryTooLarge;
-                                vx_lo = @min(vx_lo, dx);
-                                vx_hi = @max(vx_hi, dx);
-                                vy_lo = @min(vy_lo, dy);
-                                vy_hi = @max(vy_hi, dy);
-                                vz_lo = @min(vz_lo, dz);
-                                vz_hi = @max(vz_hi, dz);
-                            }
-                            if (vi > 0) {
-                                const lo = [3]f64{
-                                    (@reduce(.Min, vx_lo) + ref_delta[0]) * unit_scale,
-                                    (@reduce(.Min, vy_lo) + ref_delta[1]) * unit_scale,
-                                    (@reduce(.Min, vz_lo) + ref_delta[2]) * unit_scale,
-                                };
-                                const hi = [3]f64{
-                                    (@reduce(.Max, vx_hi) + ref_delta[0]) * unit_scale,
-                                    (@reduce(.Max, vy_hi) + ref_delta[1]) * unit_scale,
-                                    (@reduce(.Max, vz_hi) + ref_delta[2]) * unit_scale,
-                                };
-                                for (0..3) |axis| {
-                                    if (!std.math.isFinite(lo[axis]) or !std.math.isFinite(hi[axis])) break :upload error.GeometryTooLarge;
-                                }
-                                updateBounds(&product_bounds, lo);
-                                updateBounds(&product_bounds, hi);
-                            }
-                        }
-                        while (vi < nv) : (vi += 1) {
-                            const base = vi * 3;
-                            const displacement = mesh_to_world.transformVec(.{
-                                verts[base],
-                                verts[base + 1],
-                                verts[base + 2],
-                            });
-                            const sx = (displacement[0] + ref_delta[0]) * unit_scale;
-                            const sy = (displacement[1] + ref_delta[1]) * unit_scale;
-                            const sz = (displacement[2] + ref_delta[2]) * unit_scale;
-                            if (!std.math.isFinite(sx) or !std.math.isFinite(sy) or !std.math.isFinite(sz)) break :upload error.GeometryTooLarge;
-                            updateBounds(&product_bounds, .{ sx, sy, sz });
-                        }
-                    }
+                    if (preview_bounds == null)
+                        extendGroupBounds(&product_bounds, group, mesh_to_world, bounds_reference, unit_scale) catch |err| break :upload err;
 
                     const combined = mapping.Mat4.mul(
                         group.placement_transform,

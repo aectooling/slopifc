@@ -230,6 +230,7 @@ pub const Batches = struct {
         defer self.projection.unbind(previous);
         self.iterator = try batches.Iterator.createWithQuality(self.budget.allocator(), &self.projection.file, options.flags, self.selection, batch_options, options.cancellation, options.details, options.quality);
         errdefer self.iterator.destroy();
+        self.iterator.stream.spatial_batches = false;
         // Admission from the revision's whole-model counts, as save/reopen.
         const cache = &self.iterator.preparation.map_meshes;
         const cache_allocator = cache.alloc;
