@@ -1,5 +1,7 @@
 """IFC4.3 polyline stations on independent files and pinned revisions (#158)."""
 
+from decimal import Decimal
+
 import pytest
 
 import slopifc
@@ -618,6 +620,70 @@ def test_rotated_translation_rounds_only_after_measuring_distance(kind, millimet
             with model.acquire_view() as after:
                 for _ in range(2):  # Cold and warm census.
                     revisions(before, after, changed=changed, indexed=True, geometry_tolerance_metres=0.001)
+
+
+FOOT = """#31=IFCCONVERSIONBASEDUNIT(#32,.LENGTHUNIT.,'foot',#33);
+#32=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);
+#33=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(0.3048),#34);
+#34=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);"""
+NESTED_FOOT = """#31=IFCCONVERSIONBASEDUNIT(#32,.LENGTHUNIT.,'foot',#33);
+#32=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);
+#33=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(12.),#34);
+#34=IFCCONVERSIONBASEDUNIT(#32,.LENGTHUNIT.,'inch',#35);
+#35=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(25.4),#36);
+#36=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);"""
+
+
+@pytest.mark.parametrize(("unit", "step", "tolerance"), [
+    ("#31=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);", "0.3", 0.0003),
+    ("#31=IFCSIUNIT(*,.LENGTHUNIT.,.CENTI.,.METRE.);", "0.03", 0.0003),
+    (FOOT, "0.0001", 0.00003048),
+    (NESTED_FOOT, "0.0001", 0.00003048),
+])
+@pytest.mark.parametrize("local", [False, True])
+def test_project_scale_preserves_inclusive_placement_tolerance(unit, step, tolerance, local):
+    # All three end coordinates would round to the same double in model units.
+    for correction in ("-1e-16", "0", "1e-16"):
+        end = Decimal(10000) + Decimal(step) + Decimal(correction)
+        source = extra(f"""#30=IFCUNITASSIGNMENT((#31));
+{unit}
+#10=IFCDIRECTION((0.,0.,1.));
+#11=IFCDIRECTION((31.,6.,0.));
+#12=IFCAXIS2PLACEMENT3D(#2,#10,#11);
+#13=IFCLOCALPLACEMENT($,#12);
+#14=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({end}),$,$,$,#4);
+#15=IFCAXIS2PLACEMENTLINEAR(#14,$,$);
+#16=IFCLINEARPLACEMENT(#13,#15,$);""",
+                       LAMP.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,$,#30")
+                       .replace("(10.)", "(10000.)").replace("($,#7,$)", "(#13,#7,$)"))
+        if local:
+            source = extra(f"""#17=IFCCARTESIANPOINT((10000.,0.,0.));
+#18=IFCCARTESIANPOINT(({end},0.,0.));
+#19=IFCAXIS2PLACEMENT3D(#17,$,$);
+#20=IFCAXIS2PLACEMENT3D(#18,$,$);""",
+                           source.replace("IFCLINEARPLACEMENT(#13,#7,$)", "IFCLOCALPLACEMENT($,#19)")
+                           .replace("IFCLINEARPLACEMENT(#13,#15,$)", "IFCLOCALPLACEMENT($,#20)"))
+        changed = int(Decimal(correction) > 0)
+        independent(source, source.replace("$,#8,$", "$,#16,$"), changed=changed, geometry_tolerance_metres=tolerance)
+        with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as before:
+            model.commit([(9, 5, Ref(16))])
+            with model.acquire_view() as after:
+                for _ in range(2):
+                    revisions(before, after, changed=changed, indexed=True, geometry_tolerance_metres=tolerance)
+
+
+def test_equivalent_unit_declarations_keep_distinct_placement_factors():
+    def model(units, station):
+        return extra(f"#30=IFCUNITASSIGNMENT((#31));\n{units}",
+                     LAMP.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,$,#30")
+                     .replace("(10.)", f"({station})"))
+
+    before = model(FOOT, "10000.")
+    options = dict(categories=["placement"], geometry_tolerance_metres=0.00003048)
+    independent(before, model(NESTED_FOOT, "10000.0001"), **options)
+    # Equivalent for unit matching, identical in f64, distinct as STEP decimals.
+    longer = FOOT.replace("0.3048", "0.304800000000000001")
+    independent(before, model(longer, "10000.0001"), changed=1, **options)
 
 
 def test_model_units_and_tolerance():

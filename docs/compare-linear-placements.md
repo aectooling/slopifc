@@ -46,8 +46,10 @@ and to the largest displacement of a one-metre basis vector. It has a
 in extended precision, including when a cached parent is reused. Even a
 tiny rounding error in a unit axis can move a distant child. Comparison
 retains the rounding remainder of each origin through subtraction, unit
-conversion and the Euclidean norm. It rounds only the final distance, so
-an exact 1 mm move along an oblique axis stays within a 1 mm tolerance.
+conversion and the Euclidean norm. It reads SI prefixes and nested length
+conversion factors in extended precision once per project. It rounds only
+the final distance, so a 0.3 mm move along an oblique axis stays within a
+0.0003 m tolerance.
 For example, a northing of 9,000,000.2 m plus a 0.1 m
 northward offset compares equal to 9,000,000.3 m. The displayed coordinates
 remain double precision, so a very small movement can have identical

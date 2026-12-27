@@ -384,7 +384,7 @@ pub const Delta = struct {
     basis: f64,
 };
 
-fn originDistance(left: *const Transform, left_scale: f64, right: *const Transform, right_scale: f64) f64 {
+fn originDistance(left: *const Transform, left_scale: f128, right: *const Transform, right_scale: f128) f64 {
     if (left_scale == right_scale and std.meta.eql(left.origin, right.origin) and
         std.meta.eql(left.origin_low, right.origin_low)) return 0;
     var displacement: Vector = @splat(0);
@@ -402,7 +402,7 @@ fn originDistance(left: *const Transform, left_scale: f64, right: *const Transfo
 }
 
 /// Placement difference after scaling both origins to metres.
-pub fn delta(left: Transform, left_scale: f64, right: Transform, right_scale: f64) Delta {
+pub fn delta(left: Transform, left_scale: f128, right: Transform, right_scale: f128) Delta {
     var basis: f64 = 0;
     for (0..3) |c| {
         var b: f64 = 0;

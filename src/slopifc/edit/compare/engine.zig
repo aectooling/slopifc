@@ -1279,7 +1279,7 @@ fn pairQuiet(run: *Run, pair: identity.Pair, l: pin.Row, r: pin.Row, is_product:
             const pr = try rs.placements.ofProduct(r);
             if (pl.status != pr.status or (pl.status != .ok and pl.status != .absent)) return false;
             if (pl.status == .ok) {
-                const d = placement.delta(pl.transform, ls.length_scale orelse 1, pr.transform, rs.length_scale orelse 1);
+                const d = placement.delta(pl.transform, ls.units.placement_scale, pr.transform, rs.units.placement_scale);
                 const limit = @max(run.result.tolerance, placement_floor);
                 if (d.translation > limit or d.basis > limit) return false;
             }
@@ -1636,7 +1636,7 @@ fn placementPair(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: typ
     const limit = @max(result.tolerance, placement_floor);
     var changed = pl.status != pr.status;
     if (!changed) {
-        const d = placement.delta(pl.transform, lscale, pr.transform, rscale);
+        const d = placement.delta(pl.transform, ls.units.placement_scale, pr.transform, rs.units.placement_scale);
         changed = d.translation > limit or d.basis > limit;
     }
     if (!changed) return;

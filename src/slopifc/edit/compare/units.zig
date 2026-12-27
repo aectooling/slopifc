@@ -9,7 +9,7 @@
 const std = @import("std");
 const pin = @import("../pin.zig");
 const lazy = @import("../../parser/lazy_value.zig");
-const siPrefixScale = @import("../../units.zig").siPrefixScale;
+const siPrefixScaleAs = @import("../../units.zig").siPrefixScaleAs;
 const ev = @import("evidence.zig");
 const Control = @import("control.zig").Control;
 
@@ -37,6 +37,9 @@ pub const Units = struct {
     assignment: u64 = 0,
     /// Valid declared precisions of geometric contexts, in model length units.
     precision: ?f64 = null,
+    /// Per-project scale for measuring placement deltas. Unit equivalence,
+    /// displayed values and declared tolerances keep the usual f64 scale.
+    placement_scale: f128 = 1,
 
     pub fn deinit(self: *Units, a: std.mem.Allocator) void {
         self.entries.deinit(a);
@@ -90,6 +93,7 @@ pub fn resolveProject(a: std.mem.Allocator, evidence: *ev.Evidence, project: pin
     errdefer self.deinit(a);
     const borrow = evidence.borrow;
     const table = evidence.table;
+    var placement_scale: f128 = 1;
     self.project = project.id;
     // IfcContext/IfcProject: ..., RepresentationContexts (7), UnitsInContext (8).
     if (borrow.attribute(project, 8)) |raw| if (lazy.scan(raw)) |value| if (value.kind == .ref) {
@@ -103,7 +107,8 @@ pub fn resolveProject(a: std.mem.Allocator, evidence: *ev.Evidence, project: pin
                     if (member.kind != .ref) continue;
                     const row = borrow.byId(member.ref) orelse continue;
                     const unit_type = unitTypeOf(evidence, row) orelse continue;
-                    const unit = try resolveUnit(evidence, row, 0);
+                    const length = std.mem.eql(u8, unit_type, "LENGTHUNIT");
+                    const unit = try resolveWithScale(evidence, row, 0, if (length) &placement_scale else null);
                     try self.entries.append(a, .{ .unit_type = unit_type, .unit = unit });
                 }
             };
@@ -135,6 +140,7 @@ pub fn resolveProject(a: std.mem.Allocator, evidence: *ev.Evidence, project: pin
             } else j += 1;
         }
     }
+    if (self.lengthScale() != null) self.placement_scale = placement_scale;
     return self;
 }
 
@@ -164,12 +170,16 @@ fn siNameScale(name: []const u8) ?struct { scale: f64, offset: f64 } {
 /// A declaration that cannot be resolved keeps its canonical digest, so two
 /// identical unresolved declarations are still equivalent.
 pub fn resolveUnit(evidence: *ev.Evidence, row: pin.Row, depth: u32) anyerror!Unit {
-    var unit = try resolveScale(evidence, row, depth);
+    return resolveWithScale(evidence, row, depth, null);
+}
+
+fn resolveWithScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, wide: ?*f128) anyerror!Unit {
+    var unit = try resolveScale(evidence, row, depth, wide);
     if (unit.state == .unresolved) unit.digest = (try evidence.nodeDigest(row.slot)).bytes;
     return unit;
 }
 
-fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32) !Unit {
+fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, wide: ?*f128) !Unit {
     const borrow = evidence.borrow;
     try evidence.work.checkNow(borrow);
     const table = evidence.table;
@@ -180,11 +190,15 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32) !Unit {
         const base = siNameScale(name) orelse return unit;
         var scale = base.scale;
         if (borrow.attribute(row, 2)) |raw| if (lazy.scan(raw)) |prefix| if (prefix.kind == .enum_) {
-            scale *= siPrefixScale(prefix.text) orelse return unit;
+            scale *= siPrefixScaleAs(f64, prefix.text) orelse return unit;
+            if (wide) |out| out.* = siPrefixScaleAs(f128, prefix.text) orelse return unit;
         };
         const power: f64 = if (std.mem.startsWith(u8, name, "SQUARE_")) 2 else if (std.mem.startsWith(u8, name, "CUBIC_")) 3 else 1;
         const prefixed = scale / base.scale;
         unit.scale = base.scale * std.math.pow(f64, prefixed, power);
+        if (wide) |out| {
+            if (!std.mem.eql(u8, name, "METRE")) out.* = unit.scale;
+        }
         unit.offset = base.offset;
         unit.state = .resolved;
         return unit;
@@ -195,14 +209,24 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32) !Unit {
         if (factor.kind != .ref) return unit;
         const measure = borrow.byId(factor.ref) orelse return unit;
         if (!table.is(measure.type_id, table.ids.measure_with_unit)) return unit;
-        const value = numericValue(borrow, measure, 0) orelse return unit;
+        const factor_value = numericValue(borrow, measure, 0) orelse return unit;
+        const value: f64 = if (factor_value.kind == .real) factor_value.real else @floatFromInt(factor_value.integer);
         const component_raw = borrow.attribute(measure, 1) orelse return unit;
         const component = lazy.scan(component_raw) orelse return unit;
         if (component.kind != .ref) return unit;
         const inner_row = borrow.byId(component.ref) orelse return unit;
-        const inner = try resolveUnit(evidence, inner_row, depth + 1);
+        const inner = try resolveWithScale(evidence, inner_row, depth + 1, wide);
         if (inner.state != .resolved) return unit;
         unit.scale = value * inner.scale;
+        // Keep each authored decimal through nested conversion units. Even
+        // widening the rounded product can move a distance across tolerance.
+        if (wide) |out| {
+            const factor_wide: f128 = if (factor_value.kind == .integer)
+                @floatFromInt(factor_value.integer)
+            else
+                std.fmt.parseFloat(f128, factor_value.text) catch value;
+            out.* *= factor_wide;
+        }
         unit.offset = inner.offset;
         if (table.is(row.type_id, table.ids.conversion_offset_unit)) {
             const offset_raw = borrow.attribute(row, 4) orelse return unit;
@@ -235,6 +259,7 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32) !Unit {
             scale *= std.math.pow(f64, resolved.scale, @floatFromInt(exponent.integer));
         }
         unit.scale = scale;
+        if (wide) |out| out.* = scale;
         unit.state = .resolved;
         return unit;
     }
@@ -245,15 +270,11 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32) !Unit {
     return unit;
 }
 
-fn numericValue(borrow: *const pin.Borrow, row: pin.Row, index: u32) ?f64 {
+fn numericValue(borrow: *const pin.Borrow, row: pin.Row, index: u32) ?lazy.Value {
     const raw = borrow.attribute(row, index) orelse return null;
     var value = lazy.scan(raw) orelse return null;
     if (value.kind == .typed) value = value.child(0) orelse return null;
-    return switch (value.kind) {
-        .real => value.real,
-        .integer => @floatFromInt(value.integer),
-        else => null,
-    };
+    return if (value.kind == .real or value.kind == .integer) value else null;
 }
 
 /// The unit type a measure wrapper name depends on, e.g. `IFCLENGTHMEASURE`
