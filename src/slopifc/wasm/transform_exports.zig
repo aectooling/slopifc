@@ -621,7 +621,7 @@ fn openTarget(model: *models.Model, registry: *Registry, id: u32, view_id: u32, 
     if (budget < relay_buffers) return error.MemoryLimit;
     const schema = std.enums.fromInt(Schema, input[48]) orelse return error.InvalidArgument;
     const flags = input[50];
-    if (input[49] > 1 or (flags != 0 and flags != 1 and flags != 3) or input[51] > 1) return error.InvalidArgument;
+    if (input[49] > 1 or flags > 7 or flags & 3 == 2 or input[51] > 1) return error.InvalidArgument;
     const donor_stamp = readStamp(input[24..48]);
     const rows = std.mem.readInt(u32, input[52..56], .little);
     const existing = if (id == 0) null else registry.plans.items[registry.find(id) orelse return error.UnknownTransform];
@@ -656,6 +656,7 @@ fn openTarget(model: *models.Model, registry: *Registry, id: u32, view_id: u32, 
         .pin_bytes = pin_bytes,
         .request = .{
             .regenerate_donor_conflicts = flags & 1 != 0,
+            .join_spaces_and_zones = flags & 4 != 0,
             .entropy = if (flags & 2 != 0) input[56..72].* else null,
         },
     };

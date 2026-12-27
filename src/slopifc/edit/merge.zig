@@ -102,6 +102,7 @@ fn hashScale(hash: *Hash, exponent: []const u8, shift: i128, allocator: Allocato
 
 pub const Request = struct {
     regenerate_donor_conflicts: bool = false,
+    join_spaces_and_zones: bool = false,
     entropy: ?[16]u8 = null,
 };
 
@@ -277,7 +278,7 @@ pub const Plan = struct {
     conflict: ?transform.Conflict = null,
     conflict_side: InputSide = .donor,
     conflict_holder_side: ?InputSide = null,
-    regenerate_donor_conflicts: bool,
+    policy: transform.Policy,
     metadata: std.heap.ArenaAllocator,
     keep: Mask = .{},
     unchanged: Mask = .{},
@@ -414,7 +415,10 @@ pub const Planner = struct {
                 .allocator = a,
                 .stamp = target.stamp(),
                 .donor_stamp = donor.stamp(),
-                .regenerate_donor_conflicts = request.regenerate_donor_conflicts,
+                .policy = .{ .merge = .{
+                    .regenerate_donor_conflicts = request.regenerate_donor_conflicts,
+                    .join_spaces_and_zones = request.join_spaces_and_zones,
+                } },
                 .metadata = .init(a),
                 .summary = .{ .input_rows = std.math.add(u32, target.count(), donor.count()) catch return error.ResourceLimit },
             },
@@ -617,7 +621,7 @@ pub const Planner = struct {
                     self.phase = .unique;
                     continue;
                 };
-                if (Work.spatialAnchor(w.donor.source.schema(), row)) try w.spatial(row, 0);
+                if (w.spatialAnchor(row)) try w.spatial(row, 0);
             },
             .unique => {
                 if (self.index == w.donor.unique_rows.items.len) {
@@ -839,6 +843,10 @@ pub const Planner = struct {
                 try w.charge(16);
                 if (map.kind != .remapped) continue;
                 if (w.prune_candidates.isSet(index)) {
+                    // Malformed metadata on an absorbed row can point at a
+                    // product. Never discard a root as an unused dependency.
+                    if (self.request.join_spaces_and_zones and w.donor.source.schema().isA(w.donor.source.byID(map.donor).?.type_id, self.donor_types.root))
+                        return w.fail(&w.donor, .unsupported_edge, map.donor, null, "Pruned IfcRoot");
                     map.kind = .pruned;
                     continue;
                 }
@@ -2752,9 +2760,33 @@ const Work = struct {
         map.metadata_differs = walk.fields.items.len != 0 or map.metadata_fields_truncated;
     }
 
-    fn spatialAnchor(schema: Schema, row: Row) bool {
+    fn spaceOrZone(schema: Schema, row: Row) bool {
+        return row.type_id == schema.entityIndex("IFCSPACE") or row.type_id == schema.entityIndex("IFCSPATIALZONE");
+    }
+
+    fn spatialAnchor(self: *Work, row: Row) bool {
+        const schema = self.donor.source.schema();
         return row.type_id == schema.entityIndex("IFCSITE") or row.type_id == schema.entityIndex("IFCBUILDING") or
-            row.type_id == schema.entityIndex("IFCBUILDINGSTOREY");
+            row.type_id == schema.entityIndex("IFCBUILDINGSTOREY") or
+            (self.plan.policy.merge.join_spaces_and_zones and spaceOrZone(schema, row));
+    }
+
+    fn representation(self: *Work, side: *Side, row: Row) !?Row {
+        return placementRef(side.source, row, "Representation", "IFCPRODUCTREPRESENTATION") catch
+            return self.fail(side, .spatial_anchor_conflict, row.id, null, "Representation");
+    }
+
+    // A donor stub may omit its shape. Absorbing a distinct donor shape
+    // would orphan it, even when the two placements agree.
+    fn checkSpaceShape(self: *Work, row: Row, peer: Row) !void {
+        const target = try self.representation(&self.target, peer);
+        const donor = try self.representation(&self.donor, row) orelse return;
+        if (target) |shape| {
+            const a = try self.anchorDigest(&self.target, shape.id, .spatial_anchor_conflict);
+            const b = try self.anchorDigest(&self.donor, donor.id, .spatial_anchor_conflict);
+            if (std.mem.eql(u8, &a, &b)) return;
+        }
+        return self.fail(&self.donor, .spatial_anchor_conflict, row.id, .{ .target = peer.id }, "Representation");
     }
 
     fn spatial(self: *Work, row: Row, depth: u32) anyerror!void {
@@ -2772,9 +2804,16 @@ const Work = struct {
         const dp = d.parents.get(row.id) orelse return self.fail(d, .spatial_anchor_conflict, row.id, .{ .target = peer.id }, "Decomposes");
         const tp = t.parents.get(peer.id) orelse return self.fail(t, .spatial_anchor_conflict, peer.id, .{ .donor = row.id }, "Decomposes");
         const donor_parent = d.source.byID(dp.owner).?;
-        if (spatialAnchor(schema, donor_parent)) try self.spatial(donor_parent, depth + 1);
+        if (self.spatialAnchor(donor_parent)) try self.spatial(donor_parent, depth + 1);
         if (self.plan.mapping(dp.owner).target != tp.owner)
             return self.fail(d, .spatial_anchor_conflict, row.id, .{ .target = peer.id }, "Decomposes");
+        if (spaceOrZone(schema, row)) {
+            // Zones need not decompose a spatial structure. Only join those
+            // with one unambiguous aggregation path to a matched parent.
+            if (d.containers.get(row.id)) |p| return self.fail(d, .spatial_anchor_conflict, row.id, .{ .same = p.relation }, "ContainedInStructure");
+            if (t.containers.get(peer.id)) |p| return self.fail(t, .spatial_anchor_conflict, peer.id, .{ .same = p.relation }, "ContainedInStructure");
+            try self.checkSpaceShape(row, peer);
+        }
         const dr = attr(d.source, row, "ObjectPlacement") orelse "";
         const tr = attr(t.source, peer, "ObjectPlacement") orelse "";
         const dl = lazy.scan(dr) orelse return self.fail(d, .spatial_anchor_conflict, row.id, .{ .target = peer.id }, "ObjectPlacement");
@@ -2943,7 +2982,7 @@ const Work = struct {
         var guid_buf: [22]u8 = undefined;
         const old = guidOf(bytes, &guid_buf).?;
         if (t.guids.contains(old)) {
-            if (!request.regenerate_donor_conflicts or spatialAnchor(d.source.schema(), row))
+            if (!request.regenerate_donor_conflicts or self.spatialAnchor(row))
                 return self.fail(d, .duplicate_global_id, row.id, .{ .target = t.guids.get(old).? }, "GlobalId");
             const seed = request.entropy orelse return self.fail(d, .missing_entropy, row.id, null, "GlobalId");
             var attempt: u32 = 0;
@@ -4329,7 +4368,7 @@ pub const Pull = struct {
         return .{
             .input = plan.stamp,
             .donor = plan.donor_stamp,
-            .policy = .{ .merge = .{ .regenerate_donor_conflicts = plan.regenerate_donor_conflicts } },
+            .policy = plan.policy,
             .emitted_bytes = self.accepted,
             .digest = hash.finalResult(),
         };

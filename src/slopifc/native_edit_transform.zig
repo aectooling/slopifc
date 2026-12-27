@@ -47,8 +47,7 @@ pub const Plan = struct {
     }
     pub fn policy(self: *const Plan) core.Policy {
         return switch (self.data) {
-            .single => |plan| plan.policy,
-            .merge => |plan| .{ .merge = .{ .regenerate_donor_conflicts = plan.regenerate_donor_conflicts } },
+            inline else => |plan| plan.policy,
         };
     }
     pub fn report(self: *const Plan, out: *std.Io.Writer, offset: u32, limit: u32) !void {

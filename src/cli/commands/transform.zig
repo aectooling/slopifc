@@ -33,7 +33,7 @@ pub fn run(ctx: Context, iter: *std.process.Args.Iterator, operation: Operation)
             try ctx.err.print("usage: zigcconvert {s} {s} (--output OUT.ifc | --dry-run)\n", .{ @tagName(operation), switch (operation) {
                 .extract => "INPUT.ifc [--product ID]... [--spatial-branch ID]...",
                 .strip => "INPUT.ifc [--geometry] [--properties]",
-                .merge => "TARGET.ifc DONOR.ifc [--regenerate-donor-conflicts --entropy HEX]",
+                .merge => "TARGET.ifc DONOR.ifc [--join-spaces-and-zones] [--regenerate-donor-conflicts --entropy HEX]",
             } });
         return err;
     };
@@ -66,6 +66,8 @@ fn runInner(ctx: Context, iter: *std.process.Args.Iterator, operation: Operation
             flags.geometry = true;
         } else if (options and operation == .strip and eql(arg, "--properties")) {
             flags.properties = true;
+        } else if (options and operation == .merge and eql(arg, "--join-spaces-and-zones")) {
+            merge.join_spaces_and_zones = true;
         } else if (options and operation == .merge and eql(arg, "--regenerate-donor-conflicts")) {
             merge.regenerate_donor_conflicts = true;
         } else if (options and operation == .merge and eql(arg, "--entropy") and merge.entropy == null) {
