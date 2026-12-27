@@ -1281,16 +1281,61 @@ pub fn copySource(owner: *Owner, source: []const u8, token: ?*Cancellation) ![]u
     return bytes;
 }
 
-pub fn readSource(owner: *Owner, path: []const u8, token: ?*Cancellation) ![]u8 {
-    // Zig 0.17's Windows openFile writes UTF-16 into a fixed PATH_MAX_WIDE
-    // stack buffer without checking length first, and calcUtf16LeLen panics on
-    // truncated multibyte UTF-8 tails, so validate UTF-8 and length first.
-    if (!std.unicode.utf8ValidateSlice(path)) return error.BadPathName;
-    if (builtin.os.tag == .windows) {
-        const wide_len = std.unicode.calcUtf16LeLen(path) catch return error.BadPathName;
-        if (wide_len > std.os.windows.PATH_MAX_WIDE) return error.NameTooLong;
+// Zig 0.17.1's Threaded.wToPrefixedFileW alone needs over 1 MiB of
+// stack in Debug. Do the cwd conversion in heap storage, then use the
+// same NT open as Dir.openFile for sharing, symlinks and error mapping.
+fn openWindowsSource(path: []const u8) !std.Io.File {
+    const w = std.os.windows;
+    const open = std.Io.Threaded.dirOpenFileWtf16;
+    const wide_len = std.unicode.calcUtf16LeLen(path) catch return error.BadPathName;
+    if (wide_len > w.PATH_MAX_WIDE) return error.NameTooLong;
+    const wide = try a.allocSentinel(u16, wide_len, 0);
+    defer a.free(wide);
+    _ = std.unicode.utf8ToUtf16Le(wide, path) catch return error.BadPathName;
+    const prefix = std.unicode.utf8ToUtf16LeStringLiteral("\\??\\");
+    if (w.hasCommonNtPrefix(u16, wide) or std.mem.startsWith(u8, path, "\\\\?\\")) {
+        @memcpy(wide[0..prefix.len], prefix);
+        return open(null, wide, .{});
     }
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+
+    const kind = std.Io.Dir.path.getWin32PathType(u16, wide);
+    if (kind == .root_local_device) return open(null, prefix, .{});
+    const buffer = try a.alloc(u16, w.PATH_MAX_WIDE + 1);
+    defer a.free(buffer);
+    if (kind == .relative) {
+        // Leading parents that escape the relative path need the full cwd.
+        @memcpy(buffer[0..wide.len], wide);
+        if (w.normalizePath(u16, buffer[0..wide.len])) |len| {
+            return open(std.Io.Dir.cwd().handle, buffer[0..len], .{});
+        } else |err| switch (err) {
+            error.TooManyParentDirs => {},
+        }
+    }
+    // Replace a device prefix in place, or leave room to turn \\server
+    // into \??\UNC\server and ordinary drive paths into \??\C:\...
+    const nt: []const u16 = if (kind == .unc_absolute) std.unicode.utf8ToUtf16LeStringLiteral("\\??\\UNC\\") else prefix;
+    const offset: usize = switch (kind) {
+        .local_device => 0,
+        .unc_absolute => nt.len - 2,
+        else => prefix.len,
+    };
+    const capacity: u32 = @intCast((buffer.len - offset) * 2);
+    const bytes = w.ntdll.RtlGetFullPathName_U(wide.ptr, capacity, buffer[offset..].ptr, null);
+    if (bytes == 0) return error.BadPathName;
+    if (bytes >= capacity) return error.NameTooLong;
+    const len = offset + bytes / 2;
+    if (len < nt.len) return error.BadPathName;
+    @memcpy(buffer[0..nt.len], nt);
+    return open(null, buffer[0..len], .{});
+}
+
+pub fn readSource(owner: *Owner, path: []const u8, token: ?*Cancellation) ![]u8 {
+    // calcUtf16LeLen assumes multibyte sequences are complete.
+    if (!std.unicode.utf8ValidateSlice(path)) return error.BadPathName;
+    const file = if (builtin.os.tag == .windows)
+        try openWindowsSource(path)
+    else
+        try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     const stat = try file.stat(io);
     if (stat.kind == .directory) return error.IsDir;
