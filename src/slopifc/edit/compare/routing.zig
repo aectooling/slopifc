@@ -2,7 +2,7 @@
 //!
 //! One compact routing index per side lists, for each product or type, the
 //! relationship roles that reach it (containment, aggregation, nesting, type,
-//! material, classification, group, openings, fillings and property
+//! material, classification, group, openings, fillings, boundaries, connected elements and property
 //! definitions). It is built from the root table, never by a second
 //! all-edge index. Membership roles are compared from the member's side, so
 //! a regenerated relationship GUID with identical roles and members
@@ -16,6 +16,11 @@ const identity = @import("identity.zig");
 const units = @import("units.zig");
 const types = @import("types.zig");
 const Resolver = @import("resolve.zig").Resolver;
+const boundary = @import("boundary.zig");
+
+test {
+    _ = @import("membership_test.zig");
+}
 
 pub const Role = enum(u8) {
     storey,
@@ -29,6 +34,9 @@ pub const Role = enum(u8) {
     voids,
     fills,
     properties,
+    boundary_elements,
+    bounded_spaces,
+    port_connections,
 
     /// Canonical role key (the stable field key of a membership).
     pub fn key(self: Role) []const u8 {
@@ -44,6 +52,9 @@ pub const Role = enum(u8) {
             .voids => "Voids",
             .fills => "Fills",
             .properties => "Properties",
+            .boundary_elements => "BoundaryElements",
+            .bounded_spaces => "BoundedSpaces",
+            .port_connections => "PortConnections",
         };
     }
 };
@@ -54,7 +65,7 @@ pub const Edge = struct {
     rel: u32,
     role: Role,
 
-    fn less(_: void, x: Edge, y: Edge) bool {
+    pub fn less(_: void, x: Edge, y: Edge) bool {
         if (x.member != y.member) return x.member < y.member;
         if (x.role != y.role) return @backingInt(x.role) < @backingInt(y.role);
         if (x.target != y.target) return x.target < y.target;
@@ -69,6 +80,8 @@ pub const Routing = struct {
     base: ?*const Routing = null,
     members: std.AutoHashMapUnmanaged(u32, []const Edge) = .empty,
     edge_count: usize = 0,
+    has_port_joints: bool = false,
+    boundary_gap: bool = false,
 
     pub fn deinit(self: *Routing, a: std.mem.Allocator) void {
         var patches = self.members.valueIterator();
@@ -140,6 +153,7 @@ pub fn spec(table: *const ev.TypeTable, t: u16) ?Spec {
         .{ .id = ids.rel_group, .spec = .{ .role_member = .group, .member_attr = 4, .target_attr = 6 } },
         .{ .id = ids.rel_voids, .spec = .{ .role_member = .voids, .member_attr = 5, .target_attr = 4, .inverse = .openings } },
         .{ .id = ids.rel_fills, .spec = .{ .role_member = .fills, .member_attr = 5, .target_attr = 4 } },
+        .{ .id = ids.rel_boundary, .spec = .{ .role_member = .boundary_elements, .member_attr = 4, .target_attr = 5, .inverse = .bounded_spaces } },
     };
     for (entries) |entry| if (entry.id) |id| if (table.schema.isA(t, id)) return entry.spec;
     return null;
@@ -226,6 +240,13 @@ pub fn appendRefSlots(borrow: *const pin.Borrow, row: pin.Row, index: u16, out: 
     }
 }
 
+fn appendBoundary(a: std.mem.Allocator, edges: *std.ArrayList(Edge), rel: u32, ends: boundary.Boundary, gap: *bool) !void {
+    gap.* = gap.* or ends.incomplete();
+    if (ends.omitted) return;
+    if (ends.space != dangling) try edges.append(a, .{ .member = ends.space, .target = ends.element, .rel = rel, .role = .boundary_elements });
+    if (ends.element != dangling) try edges.append(a, .{ .member = ends.element, .target = ends.space, .rel = rel, .role = .bounded_spaces });
+}
+
 pub fn build(a: std.mem.Allocator, evidence: *ev.Evidence, roots: []const identity.Root) !Routing {
     const borrow = evidence.borrow;
     const control = evidence.work.control orelse Control{};
@@ -236,12 +257,20 @@ pub fn build(a: std.mem.Allocator, evidence: *ev.Evidence, roots: []const identi
     var targets: std.ArrayList(u32) = .empty;
     defer targets.deinit(a);
     var resolver: Resolver = .{};
+    var has_port_joints = false;
+    var boundary_gap = false;
     for (roots, 0..) |root, i| {
         try control.rows(.traversal, i);
         if (!evidence.table.flagsOf(root.type_id).relationship) continue;
+        if (evidence.table.is(root.type_id, evidence.table.ids.rel_ports)) has_port_joints = true;
         const s = spec(evidence.table, root.type_id) orelse continue;
         try evidence.work.charge(1, borrow);
         const row = borrow.rowAt(root.slot) orelse continue;
+        if (s.role_member == .boundary_elements) {
+            const ends = boundary.read(borrow, evidence.table, &resolver, row, evidence.duplicates);
+            try appendBoundary(a, &edges, row.slot, ends, &boundary_gap);
+            continue;
+        }
         try refsOf(borrow, &resolver, row, s.member_attr, &members, a, control);
         try refsOf(borrow, &resolver, row, s.target_attr, &targets, a, control);
         for (members.items, 0..) |member, j| {
@@ -264,7 +293,7 @@ pub fn build(a: std.mem.Allocator, evidence: *ev.Evidence, roots: []const identi
     const slice = try edges.toOwnedSlice(a);
     errdefer a.free(slice);
     try control.sort(a, .traversal, Edge, slice, {}, Edge.less);
-    return .{ .edges = slice, .edge_count = slice.len };
+    return .{ .edges = slice, .edge_count = slice.len, .has_port_joints = has_port_joints, .boundary_gap = boundary_gap };
 }
 
 /// Build base routing directly from a list of relationship slots (no `Evidence` or work charge).
@@ -276,10 +305,16 @@ pub fn buildFromSlots(a: std.mem.Allocator, borrow: *const pin.Borrow, table: *c
     var targets: std.ArrayList(u32) = .empty;
     defer targets.deinit(a);
     var resolver: Resolver = .{};
+    var boundary_gap = false;
     for (rel_slots, 0..) |slot, i| {
         try control.rows(.traversal, i);
         const row = borrow.rowAt(slot) orelse continue;
         const s = spec(table, row.type_id) orelse continue;
+        if (s.role_member == .boundary_elements) {
+            const ends = boundary.read(borrow, table, &resolver, row, null);
+            try appendBoundary(a, &edges, row.slot, ends, &boundary_gap);
+            continue;
+        }
         try refsOf(borrow, &resolver, row, s.member_attr, &members, a, control);
         try refsOf(borrow, &resolver, row, s.target_attr, &targets, a, control);
         for (members.items, 0..) |member, j| {
@@ -302,7 +337,7 @@ pub fn buildFromSlots(a: std.mem.Allocator, borrow: *const pin.Borrow, table: *c
     const slice = try edges.toOwnedSlice(a);
     errdefer a.free(slice);
     try control.sort(a, .traversal, Edge, slice, {}, Edge.less);
-    return .{ .edges = slice, .edge_count = slice.len };
+    return .{ .edges = slice, .edge_count = slice.len, .boundary_gap = boundary_gap };
 }
 
 // ---------------------------------------------------------------------------
