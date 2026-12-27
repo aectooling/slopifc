@@ -25,6 +25,11 @@ resolved before the turn, so a server that does not answer holds up only the
 calls that name it. On Windows a save can fail with `destination_in_use`
 or `replacement_failed` while something else has the file open, such as opening
 a model from that path or looking at it through a symbolic link.
+If a Windows symlink points to a missing file using `..` and its physical
+parent path differs from the requested parent path, the save returns
+`destination_identity_unavailable`. This can happen when a directory
+junction gives the link two possible parent paths. Save directly to the
+intended file in that case.
 
 The additive `slopifc_native_georeferencing` create/get-JSON/close functions
 return an owned report with explicit per-operation statuses and matrices. They

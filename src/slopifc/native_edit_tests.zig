@@ -356,6 +356,83 @@ test "a path that does not answer holds up no other save or look" {
     }
 }
 
+// Reserve the MSVC default stack explicitly. Zig's test executable can give
+// ordinary worker threads a much larger reserve, masking debug DLL overflows.
+fn windowsSave(owner: *session.Owner, name: []const u8) !*publication.Outcome {
+    const w = std.os.windows;
+    const Caller = struct {
+        owner: *session.Owner,
+        name: []const u8,
+        status: Status = .invalid_argument,
+        outcome: ?*publication.Outcome = null,
+
+        extern "kernel32" fn CreateThread(?*anyopaque, usize, *const fn (*@This()) callconv(.winapi) u32, *@This(), u32, ?*u32) callconv(.winapi) ?w.HANDLE;
+
+        fn run(self: *@This()) callconv(.winapi) u32 {
+            self.status = native.slopifc_native_edit_save_publish_path_ex(self.owner, self.name.ptr, self.name.len, null, null, null, 0, &self.outcome, null);
+            return 0;
+        }
+    };
+    var caller: Caller = .{ .owner = owner, .name = name };
+    const stack_size_param_is_a_reservation = 0x10000;
+    const thread = Caller.CreateThread(null, 1024 * 1024, Caller.run, &caller, stack_size_param_is_a_reservation, null) orelse return error.ThreadCreationFailed;
+    defer w.CloseHandle(thread);
+    try eq(w.NTSTATUS.WAIT_0, w.ntdll.NtWaitForSingleObject(thread, .FALSE, null));
+    try eq(Status.ok, caller.status);
+    return caller.outcome orelse error.MissingOutcome;
+}
+
+test "Windows saves new and existing files on a 1 MiB caller stack" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var box = try Harness.init();
+    defer box.deinit();
+    const owner = try model();
+    defer close(owner);
+    const name = try box.name("target.ifc");
+    defer a.free(name);
+    for (0..2) |i| {
+        if (i == 1) try editName(owner);
+        const outcome = try windowsSave(owner, name);
+        defer outcome.release();
+        try box.holds("target.ifc", outcome.view.sha256);
+    }
+    const missing = try box.name("missing/target.ifc");
+    defer a.free(missing);
+    try std.testing.expectError(error.FileNotFound, publication.publish(owner, missing, .{}));
+    try box.only(&.{"target.ifc"});
+}
+
+test "Windows saves through a dangling link on a 1 MiB caller stack" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var box = try Harness.init();
+    defer box.deinit();
+    const owner = try model();
+    defer close(owner);
+    const name = try box.name("target.ifc");
+    defer a.free(name);
+    const link = try box.name("sub/link.ifc");
+    defer a.free(link);
+    try box.sandbox.dir.createDir(io, "sub", .default_dir);
+    box.sandbox.dir.symLink(io, "..\\target.ifc", "sub/link.ifc", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.FileSystem => return error.SkipZigTest,
+        else => return err,
+    };
+    try box.sandbox.dir.symLink(io, link, "alias.ifc", .{});
+    const alias = try box.name("alias.ifc");
+    defer a.free(alias);
+    const direct = try publication.PathIdentity.capture(name);
+    defer direct.release();
+    const seen = try publication.PathIdentity.capture(link);
+    defer seen.release();
+    try expect(direct.destination.sameKey(seen.destination));
+    const saved = try windowsSave(owner, alias);
+    defer saved.release();
+    try box.holds("target.ifc", saved.view.sha256);
+    const after = try publication.PathIdentity.capture(alias);
+    defer after.release();
+    try expect(direct.destination.sameKey(after.destination));
+}
+
 test "another spelling and a link name the same destination" {
     var box = try Harness.init();
     defer box.deinit();
