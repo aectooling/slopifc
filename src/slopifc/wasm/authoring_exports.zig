@@ -54,8 +54,10 @@ fn headerList(a: std.mem.Allocator, input: values.Value) ![]const []const u8 {
 }
 
 fn stamp(a: std.mem.Allocator, input: values.Value) !header.Stamp {
-    const extended = input == .list and input.list.len == 6;
-    const args = try fields(input, if (extended) 6 else 3);
+    if (input != .list) return error.MalformedValue;
+    const args = input.list;
+    if (args.len != 3 and args.len != 6 and args.len != 7) return error.MalformedValue;
+    const extended = args.len >= 6;
     return .{
         .timestamp = try string(args[0]),
         .authors = try headerList(a, args[1]),
@@ -63,6 +65,7 @@ fn stamp(a: std.mem.Allocator, input: values.Value) !header.Stamp {
         .description = if (extended and args[3] != .omitted) try headerList(a, args[3]) else null,
         .organizations = if (extended and args[4] != .omitted) try headerList(a, args[4]) else null,
         .preprocessor_version = if (extended and args[5] != .omitted) try string(args[5]) else null,
+        .name = if (args.len == 7 and args[6] != .omitted) try string(args[6]) else null,
     };
 }
 fn owner(input: values.Value) !authoring.Owner {

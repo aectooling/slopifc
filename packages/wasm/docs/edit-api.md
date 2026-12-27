@@ -170,6 +170,8 @@ export interface IfcHeaderStamp {
   timestamp: string
   authors: readonly string[]
   originatingSystem: string
+  /** First FILE_NAME field. Omission preserves the current name (initially model.ifc), independent of the save path. */
+  name?: string
   description?: readonly string[]
   organizations?: readonly string[]
   preprocessorVersion?: string
