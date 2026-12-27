@@ -76,6 +76,14 @@ is no search over stationary rows. The viewer recomputes the scene bounds
 from all displayed matrices and local boxes, accounting for float32
 shader evaluation error and rounding the final endpoints outwards.
 
+Rebasing uses a file-space reference from the first uploaded group and
+a displayed origin in metres. Moving the reference can change rounding
+during unit conversion, even with an unchanged origin. When the two
+references disagree on the converted distance or the float32 endpoint
+positions, both moves and ordinary replacements route to a full refresh
+with reason `frame`. A full stream uses the target reference in every
+window and keeps the displayed origin.
+
 Metadata-only patches preserve the row mapping. Once a product replacement,
 removal or full stream publishes, the host chooses how to pack its tables.
 Pending moves fail to publish with `stale_revision` even when a full
@@ -87,23 +95,23 @@ publication leaves existing registrations intact.
 
 For a fresh full edited preparation, pass its own `renderData.modelOrigin`
 array when registering the table, even for unrebased geometry. The SDK
-uses that array to identify the preparation if multiple tables can share a
-revision and frame. A copied or omitted origin then gives ordinary refresh.
+uses that array to identify the preparation after the model has exposed
+more than one layout. A copied, omitted or older origin then gives
+ordinary refresh.
 Use the stream summary's frame when registering streamed rows. A host
 can stage a second scene before publishing a refresh. Returning a patch
 or moves, or starting to read a full refresh stream, therefore rules out
-inferring row order for that revision even before publication. Discarding
+inferring row order even before publication. Discarding
 an unread stream exposes no competing rows.
 
 Immutable and edited iterators, streams, selected preparations and read
 views can place two products in a different order from a one-shot table,
 even at the same revision, origin and product count. Starting an iterator
 or stream, or preparing a selection or view, therefore rules out inferring
-row order for that revision. Undo can restore the original content at a
-later revision. Immutable preparations and read views also count as
-competing layouts at the current revision in that case. This applies to
-an owned snapshot when its order is ambiguous. Already registered scenes
-keep their row mappings.
+row order for the lifetime of that model. Undo and redo can restore
+earlier content at a new revision while the host still displays the
+old layout. This also applies to an owned snapshot when its order is
+ambiguous. Already registered scenes keep their row mappings.
 Mismatched options or origins and scenes without a matching full table
 use ordinary refresh.
 

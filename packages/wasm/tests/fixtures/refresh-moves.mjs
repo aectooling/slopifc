@@ -24,6 +24,28 @@ for (const worker of [false, true]) {
         kind: 'list', values: coordinates.map(value => ({ kind: 'real64', value })),
       } }])
       const result = await slotted.refreshGeometry(scene, { fullRefresh: 'capped' })
+      if (stationary === 'georef') {
+        assert.equal(result.kind, 'full')
+        assert.equal(result.reason, 'frame')
+        const full = result.geometry.renderData
+        const tx = (data, id) => data.instances.matrices[16 * ids(data).indexOf(id) + 12]
+        assert.equal(Math.fround(tx(full, 100n) - 0.5) - Math.fround(tx(full, 101n) + 0.5), 2 ** -15)
+        const streamed = await slotted.refreshGeometry(scene, { fullRefresh: 'stream', windowBytes: 1 })
+        assert.equal(streamed.kind, 'full_stream')
+        const seen = []
+        for await (const batch of streamed.stream) {
+          for (const id of ids(batch)) {
+            assert.equal(tx(batch, id), tx(full, id))
+            seen.push(id)
+          }
+        }
+        assert.deepEqual(seen.sort(), ids(full).sort())
+        const published = await slotted.publishGeometryRefresh(scene, streamed)
+        assert.equal(published.frame.reference[0], coordinates[0])
+        assert.deepEqual(published.frame.origin, scene.frame.origin)
+        await slotted.closeGeometryRefreshScene(published)
+        continue
+      }
       if (stationary === 'plate') {
         assert.equal(result.kind, 'moves')
         assert.deepEqual(Array.from(result.rows, row => ids(renderData)[row]), [101n])
@@ -185,17 +207,18 @@ for (const mode of ['direct', 'local', 'worker']) {
   // previously detected layout can mask a missing registration guard.
   const paths = ['iterGeometry', 'iterEditedGeometry', 'selected', 'selectedSnapshot']
   if (mode !== 'direct') paths.push('original', 'pinned')
-  for (const path of paths) for (const order of ['initial', 'undo-first', 'undo-last', 'undo-sealed']) {
+  for (const path of paths) for (const order of ['initial', 'undo-first', 'undo-last', 'undo-sealed', 'retained']) {
     if (order === 'undo-sealed' && path !== 'selectedSnapshot') continue
-    if (order !== 'initial' && !['iterGeometry', 'selectedSnapshot', 'original', 'pinned'].includes(path)) continue
+    if (order !== 'initial' && order !== 'retained' && !['iterGeometry', 'selectedSnapshot', 'original', 'pinned'].includes(path)) continue
     const model = mode === 'direct' ? await runtime.open(walls) : await runtime.openSession(walls, { worker: mode === 'worker' })
     try {
       const view = path === 'pinned' ? await model.acquireReadView() : undefined
       const afterUndo = order !== 'initial'
-      if (afterUndo) {
+      const editAndUndo = async () => {
         if (mode === 'direct') { model.edit.commit([moveEastWall]); model.edit.undo() }
         else { await model.commit([moveEastWall]); await model.undo() }
       }
+      if (afterUndo && order !== 'retained') await editAndUndo()
       const batches = path.startsWith('iter')
       const options = { coordinateToOrigin: !afterUndo && !batches && path !== 'selectedSnapshot' }
       let full = order === 'initial' || order === 'undo-first' ? await model.prepareEditedGeometry(options) : undefined
@@ -228,6 +251,9 @@ for (const mode of ['direct', 'local', 'worker']) {
           }
         } finally { await view?.release() }
       }
+      // The host can still display these batches after undo restores the
+      // same content at a later revision. No intervening render is needed.
+      if (order === 'retained') await editAndUndo()
       const { renderData: other, stats, revision } = full ?? await model.prepareEditedGeometry(options)
       assert.equal(revision, afterUndo ? 2n : 0n)
       assert.deepEqual(ids(other), [54n, 67n, 77n, 83n, 78n])
@@ -260,6 +286,35 @@ for (const mode of ['direct', 'local', 'worker']) {
       await model.closeGeometryRefreshScene(exact)
     } finally { if (mode === 'direct') model.close(); else model.dispose() }
   }
+
+  // A prior one-shot origin survives undo and redo, but cannot identify
+  // the newly prepared table even when both have the same values.
+  const replay = mode === 'direct' ? await runtime.open(walls) : await runtime.openSession(walls, { worker: mode === 'worker' })
+  try {
+    const edit = mode === 'direct' ? replay.edit : replay
+    await edit.commit([{ expressID: 50n, attribute: 3, value: { kind: 'real64', value: 9 } }])
+    const options = { coordinateToOrigin: false }
+    const prior = await replay.prepareEditedGeometry(options)
+    await edit.undo()
+    await edit.redo()
+    const current = await replay.prepareEditedGeometry(options)
+    assert.equal(current.revision, 3n)
+    assert.deepEqual(prior.renderData.modelOrigin, current.renderData.modelOrigin)
+    const open = data => replay.openGeometryRefreshScene({
+      ...options, modelOrigin: data.modelOrigin, sceneProducts: 5,
+      cacheState: current.stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: current.stats.cacheBailedOut,
+    })
+    const retained = await open(prior.renderData)
+    const exact = await open(current.renderData)
+    await edit.commit([moveEastWall])
+    for (const scene of [retained, exact]) {
+      const result = await replay.refreshGeometry(scene, { scenePercent: 100 })
+      assert.equal(result.kind, scene === exact ? 'moves' : 'patch')
+      if (result.kind === 'moves') assert.deepEqual(Array.from(result.rows, row => ids(current.renderData)[row]), [83n])
+      await replay.discardGeometryRefresh(result)
+      await replay.closeGeometryRefreshScene(scene)
+    }
+  } finally { if (mode === 'direct') replay.close(); else replay.dispose() }
 
   // Stage a replacement table before publication. Appending the patch
   // puts #78 in the row that the concurrent one-shot uses for #83.
@@ -310,7 +365,7 @@ for (const mode of ['direct', 'local', 'worker']) {
     assert.equal(refused.kind, 'full_stream')
     await assert.rejects(async () => model.publishGeometryRefresh(scene, refused), /drain/)
     await model.discardGeometryRefresh(refused)
-    const independent = await model.openGeometryRefreshScene(frame)
+    const independent = await model.openGeometryRefreshScene({ modelOrigin: other.renderData.modelOrigin })
 
     const stale = await model.refreshGeometry(scene, route)
     for await (const _ of stale.stream) { /* drain but do not publish yet */ }

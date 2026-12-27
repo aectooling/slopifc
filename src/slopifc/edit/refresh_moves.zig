@@ -325,10 +325,18 @@ const SourceFrames = struct {
     first: u32,
     output: [][16]f32,
     matched: [max_siblings]bool = @splat(false),
+    reference_product: bool,
+    found_reference: bool = false,
 
     fn consider(self: *SourceFrames, local: Mat4) bool {
-        const original = self.layout.serialize(self.placement.before.mul(local));
-        const target = self.layout.serialize(self.placement.after.mul(local));
+        const before = self.placement.before.mul(local);
+        const after = self.placement.after.mul(local);
+        if (self.reference_product and std.meta.eql(translation(before), self.layout.frame.reference)) {
+            self.found_reference = true;
+            if (!compatibleReference(self.layout.frame, translation(after), self.layout.scale)) return false;
+        }
+        const original = self.layout.serialize(before);
+        const target = self.layout.serialize(after);
         var index = self.first;
         for (self.output, 0..) |*out, j| {
             if (std.mem.eql(f32, &self.layout.matrices[index], &original)) {
@@ -840,6 +848,36 @@ const Product = struct {
     count: u32 = 0,
 };
 
+fn translation(matrix: Mat4) Vec {
+    return .{ matrix.m[3], matrix.m[7], matrix.m[11] };
+}
+
+/// A redraw takes its file-space reference from the first uploaded group.
+/// A change smaller than one double ulp in world coordinates can cross a
+/// float midpoint after rebasing. Check conversion and subtraction in both
+/// frames before mixing rows prepared under different references.
+pub fn compatibleReference(frame: Frame, next: Vec, scale: f64) bool {
+    @setFloatMode(.strict);
+    for (frame.reference, next, frame.origin) |old, new, origin_m| {
+        if (old == new) continue;
+        const delta = (new - old) * scale;
+        const a = old * scale;
+        const b = new * scale;
+        if (@as(f32, @floatCast(delta)) != @as(f32, @floatCast(b - a)) or
+            @as(f32, @floatCast(delta - (origin_m - a))) != @as(f32, @floatCast(b - origin_m)) or
+            @as(f32, @floatCast(-delta - (origin_m - b))) != @as(f32, @floatCast(a - origin_m))) return false;
+    }
+    return true;
+}
+
+pub fn lengthScale(a: Allocator, view: roles.View) !f64 {
+    var globals: host.scoped_geometry.Projection = undefined;
+    var stats: host.scoped_geometry.Stats = .{};
+    try globals.init(a, view.borrow, .{ .scope = .{ .selected = &.{} }, .index = view }, &stats);
+    defer globals.deinit();
+    return host.units.resolveLength(&globals.file).scale_to_metres;
+}
+
 pub const Layout = struct {
     products: roles.LiveMap(u64, Product) = .empty,
     owners: []u64 = &.{},
@@ -853,11 +891,7 @@ pub const Layout = struct {
         if (instances.products.len != instances.matrices.len or instances.products.len != instances.precision.len) return error.InvalidOptions;
         // The same global rows and unit reader as a selected preparation.
         // No product roots, meshes, uploads or per-refresh unit scans.
-        var globals: host.scoped_geometry.Projection = undefined;
-        var stats: host.scoped_geometry.Stats = .{};
-        try globals.init(a, view.borrow, .{ .scope = .{ .selected = &.{} }, .index = view }, &stats);
-        defer globals.deinit();
-        var self: Layout = .{ .scale = host.units.resolveLength(&globals.file).scale_to_metres, .frame = frame };
+        var self: Layout = .{ .scale = try lengthScale(a, view), .frame = frame };
         errdefer self.deinit(a);
         self.owners = try a.dupe(u64, instances.products);
         self.matrices = try a.dupe([16]f32, instances.matrices);
@@ -974,12 +1008,14 @@ pub const Layout = struct {
             const target = try resolve(p, row, analysis) orelse return null;
             var frames: SourceFrames = .{
                 .layout = self,
+                .reference_product = id.* == analysis.options.reference_product,
                 .placement = .{ .before = asMatrix(product.original.?), .after = asMatrix(target) },
                 .first = product.first,
                 .output = matrices[i..][0..product.count],
             };
             const rotation = if (std.meta.eql(product.original.?.axes, target.axes)) null else &frames.placement;
             if (!try movableShape(analysis, row, product.count, rotation, &frames)) return null;
+            if (frames.reference_product and !frames.found_reference) return null;
             var siblings: [max_siblings]Sibling = undefined;
             const start = i;
             var index = product.first;

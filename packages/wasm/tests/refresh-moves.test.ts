@@ -217,7 +217,7 @@ it('keeps mixed edits, shared shape points, openings, invalid axes and alignment
 })
 
 it('round-trips snapshot moves in local and packaged worker sessions', async () => {
-  const slot = (source: Uint8Array, expressID: number, coordinates: number[], rows: number[], stationary?: 'plate' | 'block') =>
+  const slot = (source: Uint8Array, expressID: number, coordinates: number[], rows: number[], stationary?: 'plate' | 'block' | 'georef') =>
     JSON.stringify({ input: Buffer.from(source).toString('base64'), expressID, coordinates, rows, stationary })
   await promisify(execFile)('bun', [fileURLToPath(new URL('fixtures/refresh-moves.mjs', import.meta.url)),
     slot(slottedPlate(false, false, false, true), 17, [0, 511.99998, 0], [100]),
@@ -228,8 +228,77 @@ it('round-trips snapshot moves in local and packaged worker sessions', async () 
     slot(twinPlate({ assembly: true, mapped: true, turn: true }), 18, [1, 0, 0], [100, 101]),
     slot(twinPlate({ assembly: true, mapped: true, stationary: true }), 17, [0, 511.950007, 0], [100, 101], 'plate'),
     slot(facetedBlock('triangles'), 17, [0, 0, 0], [100, 101], 'block'),
+    slot(georeferenced(), 17, [6000512000.091553, 0, 0], [100, 101], 'georef'),
   ], { timeout: 30_000 })
 }, 35_000)
+
+function georeferenced(axis = 0, groundFirst = false) {
+  const xy = (x: number, y: number) => axis ? `${y},${x}` : `${x},${y}`
+  const ground = `#90=IFCPLATE('0YvctVUKr0kugbFTf53O9N',$,'Ground',$,$,#46,#43,$,$);`
+  const source = document(`
+#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1000.,1000.);
+#11=IFCEXTRUDEDAREASOLID(#10,#3,#2,1000.);
+#30=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#11));
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#30));
+#17=IFCCARTESIANPOINT((${xy(6000512000.153553, 0)},0.));
+#19=IFCAXIS2PLACEMENT3D(#17,$,$);
+#20=IFCLOCALPLACEMENT($,#19);
+#21=IFCCARTESIANPOINT((${xy(6000511000.081553, 0)},0.));
+#22=IFCAXIS2PLACEMENT3D(#21,$,$);
+#23=IFCLOCALPLACEMENT($,#22);
+#40=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,${xy(1400000, 400000)});
+#41=IFCEXTRUDEDAREASOLID(#40,#3,#2,1000.);
+#42=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#41));
+#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));
+#44=IFCCARTESIANPOINT((${xy(6000000000, 0)},-2000.));
+#45=IFCAXIS2PLACEMENT3D(#44,$,$);
+#46=IFCLOCALPLACEMENT($,#45);
+${groundFirst ? ground : ''}
+#100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Moving',$,$,#20,#16,$,$);
+#101=IFCPLATE('0YvctVUKr0kugbFTf53O9P',$,'Stationary',$,$,#23,#16,$,$);
+${groundFirst ? '' : ground}`)
+  return new TextEncoder().encode(new TextDecoder().decode(source).replace('.LENGTHUNIT.,$,.METRE.', '.LENGTHUNIT.,.MILLI.,.METRE.'))
+}
+
+it('keeps georeferenced clearance when a move changes the first uploaded reference', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const axis of [0, 1]) for (const stationary of [false, true]) {
+    const model = await runtime.open(georeferenced(axis, stationary))
+    try {
+      model.prepareEditedGeometry()
+      const { renderData: data, stats } = model.prepareEditedGeometry()
+      const scene = (modelOrigin: Float64Array) => model.openGeometryRefreshScene({
+        modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+      })
+      const indexed = scene(data.modelOrigin), ordinary = scene(data.modelOrigin.slice())
+      const position = (table: IfcRenderData, id: bigint) => {
+        const row = Array.from(table.instances.entityIndices, i => table.entities.expressIDs[i]).indexOf(id)
+        expect(row).toBeGreaterThanOrEqual(0)
+        return table.instances.matrices[16 * row + 12 + axis]!
+      }
+      const target = 6000512000.091553
+      model.edit.commit([xyz(17n, axis ? 0 : target, axis ? target : 0, 0)])
+      const fresh = model.prepareEditedGeometry().renderData
+      expect(fresh.modelOrigin).toEqual(data.modelOrigin)
+      const expected = position(fresh, 100n)
+      for (const active of [indexed, ordinary]) {
+        const result = model.refreshGeometry(active, { fullRefresh: 'capped' })
+        if (stationary) {
+          expect(result.kind).toBe(active === indexed ? 'moves' : 'patch')
+          if (result.kind === 'moves') apply(data, result)
+          expect(position(result.kind === 'patch' ? result.renderData! : data, 100n)).toBe(expected)
+          model.discardGeometryRefresh(result)
+        } else {
+          if (result.kind !== 'full') throw new Error(result.kind)
+          expect(result.reason).toBe('frame')
+          expect(position(result.geometry.renderData, 100n)).toBe(expected)
+          expect(Math.fround(expected - 0.5) - Math.fround(position(fresh, 101n) + 0.5)).toBe(2 ** -15)
+        }
+        model.closeGeometryRefreshScene(active)
+      }
+    } finally { model.close() }
+  }
+})
 
 // When the map cancels the large source offset, the remaining 20 µm
 // disappears in the registered matrix and becomes visible at the target.
