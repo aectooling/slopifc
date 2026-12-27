@@ -384,9 +384,13 @@ internal static class Wave7BindingChecks
             foreach (var name in new[] { "x\ud800.ifc", "x\udc00.ifc" })
             {
                 var invalid = new IfcHeaderStamp(timestamp, ["Anne"], "CAD") { Name = name, Description = ["Changed"] };
+                Throws<IfcStaleRevisionException>(() => empty.Bootstrap(new("Station") { Header = invalid }, expectedRevision: revision + 1),
+                    check, "#126 stale revision takes precedence over invalid bootstrap name");
+                Throws<IfcStaleRevisionException>(() => empty.StampHeader(invalid, expectedRevision: revision + 1),
+                    check, "#126 stale revision takes precedence over invalid stamp name");
                 Throws<IfcEditException>(() => empty.Bootstrap(new("Station") { Header = invalid }), check,
                     "#126 invalid bootstrap name", e => e.Code == IfcEditErrorCode.InvalidValue && e.Message.Contains("Name"));
-                Throws<IfcEditException>(() => empty.StampHeader(invalid), check,
+                Throws<IfcEditException>(() => empty.StampHeader(invalid, expectedRevision: revision), check,
                     "#126 invalid stamp name", e => e.Code == IfcEditErrorCode.InvalidValue && e.Message.Contains("Name"));
                 using var after = empty.SaveBuffered();
                 check(empty.GetRevision() == revision && after.Bytes.AsSpan().SequenceEqual(before.Bytes),

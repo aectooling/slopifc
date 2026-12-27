@@ -13,6 +13,33 @@ it('snapshots inherited stamp getters in local and packaged worker sessions', as
   await promisify(execFile)('bun', [fileURLToPath(new URL('fixtures/header-name.mjs', import.meta.url))])
 }, 30_000)
 
+it('reads each optional header field once per direct bootstrap or stamp', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.createModel({ timestamp: stamp.timestamp })
+  const saved = () => new TextDecoder().decode(model.edit.save())
+  try {
+    let names = 0, descriptions = 0, organizations = 0, versions = 0
+    const headerStamp = { ...stamp, get name() { return `station-${++names}.ifc` } }
+    model.edit.bootstrap({ projectName: 'Station', headerStamp })
+    expect(saved()).toContain("FILE_NAME('station-1.ifc',")
+    expect(names).toBe(1)
+
+    model.edit.stampHeader({
+      ...stamp,
+      get name() { return `station-${++names}.ifc` },
+      get description() { return [`View ${++descriptions}`] },
+      get organizations() { return [`Office ${++organizations}`] },
+      get preprocessorVersion() { return `v${++versions}` },
+    })
+    const result = saved()
+    expect(result).toContain("FILE_DESCRIPTION(('View 1'),")
+    expect(result).toContain("FILE_NAME('station-2.ifc','2026-01-01T00:00:00Z',('Anne'),('Office 1'),'v1','CAD'")
+    expect([names, descriptions, organizations, versions]).toEqual([2, 1, 1, 1])
+  } finally {
+    model.close()
+  }
+})
+
 it('updates the FILE_NAME name during bootstrap and as an undoable stamp', async () => {
   const runtime = await createSlopIfc({ wasmBinary })
   const model = await runtime.createModel({ timestamp: stamp.timestamp })

@@ -258,7 +258,7 @@ public sealed partial class IfcEditModel
                     Person = inputs.Text(options.Owner?.Person), Organization = inputs.Text(options.Owner?.Organization),
                     Application = inputs.Text(options.Owner?.Application), ApplicationIdentifier = inputs.Text(options.Owner?.ApplicationIdentifier),
                     ApplicationVersion = inputs.Text(options.Owner?.ApplicationVersion), OwnerTimestamp = options.Owner?.Timestamp ?? 0,
-                    Fields = resolvedHeader is { } stamp ? HeaderFields(inputs, stamp) : default,
+                    Fields = resolvedHeader is { } stamp ? HeaderFields(inputs, stamp, expectedRevision) : default,
                     HeaderStamp = resolvedHeader is { } header ? HeaderInput(inputs, header) : default,
                     Random = inputs.Pin(ids.Bytes),
                 };
@@ -292,7 +292,11 @@ public sealed partial class IfcEditModel
                 using var lease = Lease();
                 using var cancellation = new EditCancellation(cancellationToken);
                 using var inputs = new EditInputs();
-                var input = new ExtendedHeaderStamp { Prefix = HeaderInput(inputs, resolved), Fields = HeaderFields(inputs, resolved) };
+                var input = new ExtendedHeaderStamp
+                {
+                    Prefix = HeaderInput(inputs, resolved),
+                    Fields = HeaderFields(inputs, resolved, expectedRevision),
+                };
                 input.Prefix.Header = EditHeader.For<ExtendedHeaderStamp>();
                 if (input.Fields.Flags != 0) input.Prefix.Header.AbiVersion = 2;
                 var operation = Options(cancellation, effectiveRevision);
@@ -407,24 +411,27 @@ public sealed partial class IfcEditModel
 
     private static readonly UTF8Encoding HeaderNameEncoding = new(false, true);
 
-    private static NativeSpan HeaderName(EditInputs inputs, string? name)
+    private NativeSpan HeaderName(EditInputs inputs, string? name, ulong? expectedRevision)
     {
         if (name is null) return default;
         try { return inputs.Pin(HeaderNameEncoding.GetBytes(name)); }
         catch (EncoderFallbackException)
         {
+            // Native header edits check the caller's revision before validating fields.
+            if (expectedRevision is { } expected && GetRevision() != expected)
+                throw new IfcStaleRevisionException("The expected edit revision does not match the current revision.", null);
             throw new IfcEditException(IfcEditErrorCode.InvalidValue, "InvalidHeaderStamp: Name contains an unpaired UTF-16 surrogate.");
         }
     }
 
-    private static EditHeaderFields HeaderFields(EditInputs inputs, IfcHeaderStamp stamp) => new()
+    private EditHeaderFields HeaderFields(EditInputs inputs, IfcHeaderStamp stamp, ulong? expectedRevision) => new()
     {
         Flags = (stamp.Description is null ? 0u : 1u) | (stamp.Organizations is null ? 0u : 2u) |
             (stamp.PreprocessorVersion is null ? 0u : 4u) | (stamp.Name is null ? 0u : 8u),
         Description = inputs.Pin(stamp.Description?.Select(inputs.Text).ToArray()),
         Organizations = inputs.Pin(stamp.Organizations?.Select(inputs.Text).ToArray()),
         PreprocessorVersion = inputs.Text(stamp.PreprocessorVersion),
-        Name = HeaderName(inputs, stamp.Name),
+        Name = HeaderName(inputs, stamp.Name, expectedRevision),
     };
 
     private static EditHeaderStamp HeaderInput(EditInputs inputs, IfcHeaderStamp stamp) => new()

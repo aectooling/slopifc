@@ -178,12 +178,13 @@ export function copyHeaderStamp(stamp: IfcHeaderStamp): IfcHeaderStamp {
 
 export function encodeHeaderStamp(stamp: IfcHeaderStamp): EditValue {
   checkHeaderStampKeys(stamp)
-  const fields = [text(stamp.timestamp), list(stamp.authors.map(text)), text(stamp.originatingSystem)]
-  if (stamp.description !== undefined || stamp.organizations !== undefined || stamp.preprocessorVersion !== undefined || stamp.name !== undefined) {
-    fields.push(stamp.description === undefined ? omitted : list(stamp.description.map(text)),
-      stamp.organizations === undefined ? omitted : list(stamp.organizations.map(text)),
-      stamp.preprocessorVersion === undefined ? omitted : text(stamp.preprocessorVersion))
-    if (stamp.name !== undefined) fields.push(text(stamp.name))
+  const { timestamp, authors, originatingSystem, name, description, organizations, preprocessorVersion } = stamp
+  const fields = [text(timestamp), list(authors.map(text)), text(originatingSystem)]
+  if (description !== undefined || organizations !== undefined || preprocessorVersion !== undefined || name !== undefined) {
+    fields.push(description === undefined ? omitted : list(description.map(text)),
+      organizations === undefined ? omitted : list(organizations.map(text)),
+      preprocessorVersion === undefined ? omitted : text(preprocessorVersion))
+    if (name !== undefined) fields.push(text(name))
   }
   return list(fields)
 }
