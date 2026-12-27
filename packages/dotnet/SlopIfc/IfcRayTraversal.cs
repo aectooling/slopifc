@@ -1,10 +1,15 @@
+using System.Runtime.CompilerServices;
+
 namespace SlopIfc;
 
 public sealed partial class IfcRayIndex
 {
+    private const double Roundoff = 2.220446049250313e-16;
+
     private readonly record struct Vec(double X, double Y, double Z)
     {
         public static Vec Read(ReadOnlySpan<double> a, int i) => new(a[i], a[i + 1], a[i + 2]);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vec Vertex(ReadOnlySpan<float> a, int i) => new(a[i], a[i + 1], a[i + 2]);
         public bool Finite => double.IsFinite(X) && double.IsFinite(Y) && double.IsFinite(Z);
         public double this[int axis] => axis == 0 ? X : axis == 1 ? Y : Z;
@@ -18,10 +23,11 @@ public sealed partial class IfcRayIndex
         public Vec Max(Vec b) => new(Math.Max(X, b.X), Math.Max(Y, b.Y), Math.Max(Z, b.Z));
         public Vec Abs => new(Math.Abs(X), Math.Abs(Y), Math.Abs(Z));
         public int Largest => X > Y ? (X > Z ? 0 : 2) : (Y > Z ? 1 : 2);
-        public Vec Unit()
+        // Power-of-two scaling preserves direction ratios, including exact parallelism.
+        public Vec Rescale()
         {
-            var scaled = this / Abs[Abs.Largest];
-            return scaled / Math.Sqrt(scaled.Dot(scaled));
+            int shift = -Math.ILogB(Abs[Abs.Largest]);
+            return new(Math.ScaleB(X, shift), Math.ScaleB(Y, shift), Math.ScaleB(Z, shift));
         }
     }
 
@@ -30,40 +36,46 @@ public sealed partial class IfcRayIndex
         public Box Include(Vec p) => new(Min.Min(p), Max.Max(p));
         public Box Union(Box b) => new(Min.Min(b.Min), Max.Max(b.Max));
 
-        public static Box Transform(Box local, Vec origin, Vec x, Vec y, Vec z)
+        public Box Transform(in Placement p)
         {
-            var a = x * local.Min.X;
-            var b = x * local.Max.X;
-            var c = y * local.Min.Y;
-            var d = y * local.Max.Y;
-            var e = z * local.Min.Z;
-            var f = z * local.Max.Z;
-            return new(origin + (a.Min(b) + c.Min(d) + e.Min(f)), origin + (a.Max(b) + c.Max(d) + e.Max(f)));
+            var a = p.X * Min.X;
+            var b = p.X * Max.X;
+            var c = p.Y * Min.Y;
+            var d = p.Y * Max.Y;
+            var e = p.Z * Min.Z;
+            var f = p.Z * Max.Z;
+            return new(p.Origin + (a.Min(b) + c.Min(d) + e.Min(f)), p.Origin + (a.Max(b) + c.Max(d) + e.Max(f)));
         }
 
         // Return the entry distance so the nearer subtree can shorten the search first.
-        public double Entry(Vec o, Vec d, double limit)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public double Entry(in Vec o, in Vec d, double limit, in Vec padding = default)
         {
             double near = 0;
-            // A triangle's weighted depth can round just below its box entry. Keep ties in play.
-            if (double.IsFinite(limit)) limit = Math.BitIncrement(limit);
-            return Clip(o.X, d.X, Min.X, Max.X, ref near, ref limit) &&
-                   Clip(o.Y, d.Y, Min.Y, Max.Y, ref near, ref limit) &&
-                   Clip(o.Z, d.Z, Min.Z, Max.Z, ref near, ref limit) ? near : double.PositiveInfinity;
+            return Clip(o.X, d.X, Min.X - padding.X, Max.X + padding.X, ref near, ref limit) &&
+                   Clip(o.Y, d.Y, Min.Y - padding.Y, Max.Y + padding.Y, ref near, ref limit) &&
+                   Clip(o.Z, d.Z, Min.Z - padding.Z, Max.Z + padding.Z, ref near, ref limit) ? near : double.PositiveInfinity;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static bool Clip(double o, double d, double lo, double hi, ref double near, ref double far)
         {
             if (d == 0) return o >= lo && o <= hi;
+            if (d < 0) (lo, hi) = (hi, lo);
             var a = (lo - o) / d;
             var b = (hi - o) / d;
-            near = Math.Max(near, Math.Min(a, b));
-            far = Math.Min(far, Math.Max(a, b));
-            return near <= far;
+            if (a > near) near = a;
+            if (b < far) far = b;
+            // Allow for rounding of the slab and triangle divisions during culling only.
+            return near <= far * (1 + 8 * Roundoff);
         }
     }
 
-    private readonly record struct Node(Box Bounds, int Start, int Count);
+    private readonly struct Node(Box bounds, int start, int count)
+    {
+        public readonly Box Bounds = bounds;
+        public readonly int Start = start, Count = count;
+    }
 
     // Both levels use the same flat BVH. Reorder only integer references, never the source data.
     private sealed class Tree
@@ -119,15 +131,17 @@ public sealed partial class IfcRayIndex
         private readonly Tree tree;
         private readonly Vec origin, direction;
         private readonly Span<int> stack;
+        private readonly Vec padding;
         private int depth, next, end;
 
-        public Traversal(Tree tree, Vec origin, Vec direction, Span<int> stack, double limit)
+        public Traversal(Tree tree, Vec origin, Vec direction, Span<int> stack, double limit, Vec padding = default)
         {
             this.tree = tree;
             this.origin = origin;
             this.direction = direction;
             this.stack = stack;
-            if (tree.Nodes.Length != 0 && tree.Root.Entry(origin, direction, limit) < double.PositiveInfinity)
+            this.padding = padding;
+            if (tree.Nodes.Length != 0 && tree.Root.Entry(origin, direction, limit, padding) < double.PositiveInfinity)
                 stack[depth++] = 0;
         }
 
@@ -146,8 +160,8 @@ public sealed partial class IfcRayIndex
 
                 var left = node.Start;
                 var right = left + 1;
-                var a = tree.Nodes[left].Bounds.Entry(origin, direction, limit);
-                var b = tree.Nodes[right].Bounds.Entry(origin, direction, limit);
+                var a = tree.Nodes[left].Bounds.Entry(origin, direction, limit, padding);
+                var b = tree.Nodes[right].Bounds.Entry(origin, direction, limit, padding);
                 if (a > b) { (left, right) = (right, left); (a, b) = (b, a); }
                 if (b < double.PositiveInfinity) stack[depth++] = right;
                 if (a < double.PositiveInfinity) stack[depth++] = left;
@@ -169,20 +183,18 @@ public sealed partial class IfcRayIndex
             if (products != null && !products.Contains(instance.Product)) continue;
             if (instance.Bounds.Entry(origin, direction, distance) == double.PositiveInfinity) continue;
             var mesh = instance.Mesh;
-            var o = instance.ToLocal(origin - instance.Origin);
-            // Keep the world ray parameter under nonuniform scale and reflection.
-            var d = instance.ToLocal(direction);
-            var inner = new Traversal(mesh.Tree, o, d, meshStack, distance);
+            var placement = instance.Placement;
+            var inner = new Traversal(mesh.Tree, instance.ToLocal(origin - placement.Origin),
+                instance.ToLocal(direction), meshStack, distance, instance.Padding(origin));
             var vertices = mesh.Vertices.Span;
             var indices = mesh.Indices.Span;
-            var test = new TriangleTest(d);
             while (inner.Next(distance, out int triangle))
             {
                 var k = mesh.Offset + triangle * 3;
-                var a = Vec.Vertex(vertices, (int)indices[k] * mesh.Stride) - o;
-                var b = Vec.Vertex(vertices, (int)indices[k + 1] * mesh.Stride) - o;
-                var c = Vec.Vertex(vertices, (int)indices[k + 2] * mesh.Stride) - o;
-                var t = test.Distance(a, b, c);
+                var a = placement.Point(Vec.Vertex(vertices, (int)indices[k] * mesh.Stride));
+                var b = placement.Point(Vec.Vertex(vertices, (int)indices[k + 1] * mesh.Stride));
+                var c = placement.Point(Vec.Vertex(vertices, (int)indices[k + 2] * mesh.Stride));
+                var t = Intersection(origin, direction, a, b, c);
                 if (t >= 0 && (t < distance || (t == distance && instance.Product < product)))
                 {
                     distance = t;
@@ -193,32 +205,28 @@ public sealed partial class IfcRayIndex
         return product;
     }
 
-    // Shear the ray onto its dominant axis. Adjacent triangles evaluate the same projected
-    // edge with opposite sign, so a ray through a shared edge can hit either winding.
-    private readonly struct TriangleTest
+    private static bool Before(Vec a, Vec b) =>
+        a.X != b.X ? a.X < b.X : a.Y != b.Y ? a.Y < b.Y : a.Z < b.Z;
+
+    // Intersect the plane directly. This avoids introducing a nonzero depth at the ray
+    // origin or a spurious crossing when projecting a coplanar ray onto an axis.
+    private static double Intersection(in Vec origin, in Vec direction, Vec a, Vec b, Vec c)
     {
-        private readonly int x, y, z;
-        private readonly double sx, sy, sz;
-
-        public TriangleTest(Vec d)
-        {
-            z = d.Abs.Largest;
-            x = (z + 1) % 3;
-            y = (x + 1) % 3;
-            sx = d[x] / d[z];
-            sy = d[y] / d[z];
-            sz = 1 / d[z];
-        }
-
-        public double Distance(Vec a, Vec b, Vec c)
-        {
-            double ax = a[x] - sx * a[z], ay = a[y] - sy * a[z];
-            double bx = b[x] - sx * b[z], by = b[y] - sy * b[z];
-            double cx = c[x] - sx * c[z], cy = c[y] - sy * c[z];
-            double u = bx * cy - by * cx, v = cx * ay - cy * ax, w = ax * by - ay * bx;
-            if ((u < 0 || v < 0 || w < 0) && (u > 0 || v > 0 || w > 0)) return -1;
-            var det = u + v + w;
-            return det == 0 ? -1 : ((u * a[z] + v * b[z] + w * c[z]) / det) * sz;
-        }
+        // A canonical vertex order keeps plane and edge tests identical under reindexing.
+        if (Before(b, a)) (a, b) = (b, a);
+        if (Before(c, a)) (a, c) = (c, a);
+        if (Before(c, b)) (b, c) = (c, b);
+        var ab = b - a;
+        var ac = c - a;
+        var normal = ab.Cross(ac);
+        double denominator = normal.Dot(direction);
+        if (denominator == 0) return -1;
+        var offset = origin - a;
+        var cross = offset.Cross(direction);
+        double u = cross.Dot(ab), v = -cross.Dot(ac);
+        if (denominator < 0 ? u > 0 || v > 0 : u < 0 || v < 0) return -1;
+        double w = (origin - b).Cross(direction).Dot(c - b);
+        if (denominator < 0 ? w > 0 : w < 0) return -1;
+        return -normal.Dot(offset) / denominator;
     }
 }

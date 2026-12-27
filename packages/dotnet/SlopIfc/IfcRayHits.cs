@@ -123,18 +123,20 @@ public sealed partial class IfcRayIndex
     {
         var products = options?.Products?.ToHashSet();
         var hits = new IfcRayHits(origins.Length / 3);
-        var parallel = directions.Length == 3 ? Vec.Read(directions, 0).Unit() : default;
+        var parallel = directions.Length == 3 ? Vec.Read(directions, 0).Rescale() : default;
+        var parallelLength = Math.Sqrt(parallel.Dot(parallel));
         for (int i = 0; i < origins.Length; i += 3)
         {
             var origin = Vec.Read(origins, i);
-            var direction = directions.Length == 3 ? parallel : Vec.Read(directions, i).Unit();
-            var distance = double.PositiveInfinity;
-            var product = Nearest(origin, direction, products, ref distance);
+            var direction = directions.Length == 3 ? parallel : Vec.Read(directions, i).Rescale();
+            var length = directions.Length == 3 ? parallelLength : Math.Sqrt(direction.Dot(direction));
+            var t = double.PositiveInfinity;
+            var product = Nearest(origin, direction, products, ref t);
             hits.Products[i / 3] = product;
-            hits.Distances[i / 3] = distance;
-            hits.Points[i] = product == 0 ? double.NaN : origin.X + direction.X * distance;
-            hits.Points[i + 1] = product == 0 ? double.NaN : origin.Y + direction.Y * distance;
-            hits.Points[i + 2] = product == 0 ? double.NaN : origin.Z + direction.Z * distance;
+            hits.Distances[i / 3] = t * length;
+            hits.Points[i] = product == 0 ? double.NaN : origin.X + direction.X * t;
+            hits.Points[i + 1] = product == 0 ? double.NaN : origin.Y + direction.Y * t;
+            hits.Points[i + 2] = product == 0 ? double.NaN : origin.Z + direction.Z * t;
         }
         return hits;
     }

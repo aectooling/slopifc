@@ -56,7 +56,63 @@ internal static class RayChecks
         Throws<ArgumentException>(() => (snapshot with { GeometryIndexCounts = [5] }).CreateRayIndex());
 
         CompareSharedMeshes(snapshot, check);
+        Boundaries(snapshot, check);
         Roof(check);
+    }
+
+    private static void Boundaries(GeometrySnapshot template, Action<bool, string> check)
+    {
+        float[] identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+        GeometrySnapshot Triangle(ulong id, float[] vertices) => template with
+        {
+            VertexStride = 3, VertexChunks = [vertices], IndexChunks = [[0, 1, 2]],
+            GeometryVertexChunkIndices = [0], GeometryIndexChunkIndices = [0],
+            GeometryVertexOffsets = [0], GeometryIndexOffsets = [0], GeometryVertexCounts = [3], GeometryIndexCounts = [3],
+            InstanceGeometryIndices = [0], InstanceEntityIndices = [0], InstanceMatrices = identity,
+            EntityExpressIds = [id], ModelOrigin = [0, 0, 0], WorldFromModel = Array.ConvertAll(identity, x => (double)x),
+        };
+        var rotated = Triangle(7, [0, 0, 0, 1, 0, 0, 0, 1, 0]) with
+        {
+            InstanceMatrices = [3, 1, 0, 0, -1, 3, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+        };
+        var vertex = rotated.CreateRayIndex().FirstHits([3, 1, 2, 3, Math.BitIncrement(1d), 2], [0, 0, -1]);
+        check(vertex.Products.SequenceEqual([7ul, 0ul]) && vertex.Distances[0] == 2,
+            "scaled rotation includes the vertex but excludes a point one ULP outside");
+
+        var slope = Triangle(7, [0, 0, 0, 4, 0, 4, 0, 4, 8]).CreateRayIndex(); // z = x + 2y
+        var along = slope.FirstHits([-1, -1, -3, 1, 1, 3], [2, 2, 6, 2, 2, Math.BitIncrement(6d)]);
+        check(along.Products.SequenceEqual([0ul, 7ul]) && along.Distances[1] == 0,
+            "coplanar miss and nearly parallel crossing");
+        var start = Triangle(7, [0, 0, 0, 4, 0, 4, 0, 4, 4]).CreateRayIndex()
+            .FirstHits([1, 1, 2, 1, 1, Math.BitDecrement(2d)], [3, 1, -1]);
+        check(start.Products.SequenceEqual([7ul, 0ul]) && start.Distances[0] == 0,
+            "start on slope and one ULP behind");
+
+        var high = Triangle(42, [0, 0, 0, 4, 0, 0, 0, 4, 0]);
+        var low = high with { EntityExpressIds = [7] };
+        var dz = Math.ScaleB(1d, -49);
+        var translated = (double[])high.WorldFromModel.Clone();
+        translated[14] = dz;
+        var closer = high with { WorldFromModel = translated, ModelOrigin = [0, 0, dz] };
+        foreach (var order in new uint[][] { [0, 1, 2], [2, 0, 1], [1, 2, 0], [0, 2, 1], [1, 0, 2], [2, 1, 0] })
+        {
+            var permuted = low with { IndexChunks = [order] };
+            foreach (var index in new[] { IfcRayIndex.Create([high, permuted]), IfcRayIndex.Create([permuted, high]) })
+            {
+                var tied = index.FirstHits([.2, .7, 7, -1, -2, 1, 0, -2, -1], [0, 0, -1, 2, 3, -1, 1, 3, 1]);
+                check(tied.Products.All(id => id == 7), "coincident triangles prefer smaller ID in either order");
+            }
+            var distinct = IfcRayIndex.Create([permuted, closer]).FirstHits([.25, .5, 1], [0, 0, -1]);
+            check(distinct.Products[0] == 42 && distinct.Distances[0] == 1 - dz, "nearby planes stay distinct");
+        }
+
+        var north = Triangle(42, [0, 0, 0, 4, 0, 0, 0, 1, -1]);
+        var south = Triangle(7, [0, 0, 0, 4, 0, 0, 0, -3, -1]);
+        foreach (var pair in new[] { new[] { north, south }, new[] { south, north } })
+        {
+            var ridge = IfcRayIndex.Create(pair).FirstHits([.2, 0, 3], [0, 0, -1]);
+            check(ridge.Products[0] == 7 && ridge.Distances[0] == 3, "two slopes meet at the ridge");
+        }
     }
 
     private static void Roof(Action<bool, string> check)

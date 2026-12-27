@@ -20,7 +20,7 @@ for (int i = 0; i < hits.Count; i++)
 ```
 
 Inputs are flat XYZ triples of doubles. Pass one direction for all origins or
-one per origin. Directions are normalized internally. Incomplete triples,
+one per origin. Direction length does not affect the reported distance. Incomplete triples,
 mismatched counts, nonfinite components and zero directions throw
 `ArgumentException`. Empty origins and directions yield no results.
 
@@ -98,9 +98,13 @@ chunks from all batches outside the iterator's native memory budget.
 
 A bounding volume hierarchy covers instances in world space. Each referenced
 mesh has one local triangle hierarchy. Inverse placements transform rays
-without renormalizing the local direction, preserving world distance even
-under nonuniform scale and reflection. Placements must be finite, affine
-and invertible. Repeated instances add placement and tree data without
+for traversal. Only bounding boxes receive a roundoff allowance. The index
+keeps the forward transform too (nine extra doubles per instance) to test
+candidate triangles directly in world space. Directions are scaled by a
+power of two and the winning ray parameter is converted to metres. The
+triangle tests use double precision, so extremely ill-conditioned geometry
+or features below world-coordinate precision can still lose accuracy.
+Placements must be finite, affine and invertible. Repeated instances add placement and tree data without
 duplicating triangles. Index storage grows with the number of instances
 plus triangles in shared meshes. Construction also uses temporary bounds
 and tree buffers. Managed allocations are outside `GetMemoryStats()`.

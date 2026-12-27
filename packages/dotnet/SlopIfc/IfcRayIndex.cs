@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace SlopIfc;
 
 public sealed partial class IfcRayIndex
@@ -101,9 +103,27 @@ public sealed partial class IfcRayIndex
         }
     }
 
-    private readonly record struct Instance(ulong Product, Mesh Mesh, Vec Origin, Vec RowX, Vec RowY, Vec RowZ, Box Bounds)
+    private readonly record struct Placement(Vec Origin, Vec X, Vec Y, Vec Z)
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Vec Point(Vec v) => new(
+            Origin.X + (X.X * v.X + Y.X * v.Y + Z.X * v.Z),
+            Origin.Y + (X.Y * v.X + Y.Y * v.Y + Z.Y * v.Z),
+            Origin.Z + (X.Z * v.X + Y.Z * v.Y + Z.Z * v.Z));
+    }
+
+    private readonly record struct Instance(ulong Product, Mesh Mesh, Placement Placement, Box Bounds,
+        Vec RowX, Vec RowY, Vec RowZ)
     {
         public Vec ToLocal(Vec v) => new(RowX.Dot(v), RowY.Dot(v), RowZ.Dot(v));
+
+        // Bound the scale of the world-to-local dot products along the ray up to the
+        // instance bounds, including cancellation at rotated or translated vertices.
+        public Vec Padding(Vec origin)
+        {
+            var scale = origin.Abs + Placement.Origin.Abs + Bounds.Min.Abs.Max(Bounds.Max.Abs);
+            return new Vec(RowX.Abs.Dot(scale), RowY.Abs.Dot(scale), RowZ.Abs.Dot(scale)) * (16 * Roundoff);
+        }
     }
 
     private readonly Instance[] instances;
@@ -161,9 +181,9 @@ public sealed partial class IfcRayIndex
             if (!origin.Finite || !double.IsFinite(det) || det == 0)
                 throw new ArgumentException("Expected a finite, invertible placement.");
 
-            var box = mesh.Tree.Root;
-            var bounds = Box.Transform(box, origin, x, y, z);
-            items.Add(new(product, mesh, origin, y.Cross(z) / det, z.Cross(x) / det, x.Cross(y) / det, bounds));
+            var placement = new Placement(origin, x, y, z);
+            items.Add(new(product, mesh, placement, mesh.Tree.Root.Transform(placement),
+                y.Cross(z) / det, z.Cross(x) / det, x.Cross(y) / det));
         }
     }
 }
