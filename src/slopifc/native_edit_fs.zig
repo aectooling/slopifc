@@ -341,7 +341,7 @@ pub const Temporary = struct {
                 .EXIST => return error.DestinationExists,
                 .NOSYS, .OPNOTSUPP, .INVAL => return error.UnsupportedOperation,
                 .BUSY, .TXTBSY => return error.DestinationInUse,
-                else => return refusal(dest),
+                else => return posixRefusal(dest),
             }
         }
         self.installed = true;
@@ -367,11 +367,10 @@ pub const Temporary = struct {
 };
 
 /// Why the system refused to replace the destination, as far as it shows.
-fn refusal(dest: Destination) error{ DestinationIsFolder, DestinationReadOnly, ReplacementFailed } {
+fn posixRefusal(dest: Destination) error{ DestinationIsFolder, ReplacementFailed } {
     const stat = dest.parent.statFile(io, dest.leaf, .{ .follow_symlinks = false }) catch return error.ReplacementFailed;
     if (stat.kind == .directory) return error.DestinationIsFolder;
-    // Elsewhere a read-only file can be replaced, so the flag explains nothing.
-    return if (os == .windows and windowsReadOnly(dest)) error.DestinationReadOnly else error.ReplacementFailed;
+    return error.ReplacementFailed;
 }
 
 extern "c" fn realpath([*:0]const u8, ?[*]u8) ?[*:0]u8;
@@ -416,7 +415,6 @@ fn macLeafKey(parent: std.posix.fd_t, leaf: [:0]const u8) ![]u8 {
 
 const share_all = 7;
 const win_invalid_handle: w.HANDLE = @ptrFromInt(std.math.maxInt(usize));
-extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u32;
 extern "kernel32" fn FindFirstFileW([*:0]const u16, *FindData) callconv(.winapi) w.HANDLE;
 extern "kernel32" fn FindClose(w.HANDLE) callconv(.winapi) w.BOOL;
 extern "kernel32" fn GetFullPathNameW([*:0]const u16, u32, [*]u16, ?*[*]u16) callconv(.winapi) u32;
@@ -718,7 +716,7 @@ fn windowsInstall(file: File, dest: Destination, replace: bool) !void {
                 .SUCCESS => {},
                 .OBJECT_NAME_COLLISION => error.DestinationExists,
                 .SHARING_VIOLATION, .FILE_LOCK_CONFLICT => error.DestinationInUse,
-                .ACCESS_DENIED => if (try windowsDestinationOpen(dest)) error.DestinationInUse else refusal(dest),
+                .ACCESS_DENIED => windowsRefusal(dest, wide),
                 .INVALID_PARAMETER, .INVALID_INFO_CLASS, .NOT_SUPPORTED, .NOT_IMPLEMENTED => error.UnsupportedOperation,
                 else => error.ReplacementFailed,
             };
@@ -731,18 +729,23 @@ fn windowsInstall(file: File, dest: Destination, replace: bool) !void {
     return switch (w.GetLastError()) {
         .ALREADY_EXISTS, .FILE_EXISTS => error.DestinationExists,
         .SHARING_VIOLATION, .LOCK_VIOLATION => error.DestinationInUse,
-        .ACCESS_DENIED => if (try windowsDestinationOpen(dest)) error.DestinationInUse else refusal(dest),
+        .ACCESS_DENIED => windowsRefusal(dest, wide),
         .INVALID_FUNCTION, .NOT_SUPPORTED, .INVALID_PARAMETER => error.UnsupportedOperation,
         else => error.ReplacementFailed,
     };
 }
 
-/// The standard library's Windows `stat` reports no attributes.
-fn windowsReadOnly(dest: Destination) bool {
-    const wide = std.unicode.utf8ToUtf16LeAllocZ(a, dest.absolute) catch return false;
-    defer a.free(wide);
-    const attributes = GetFileAttributesW(wide.ptr);
-    return attributes != std.math.maxInt(u32) and attributes & 1 != 0;
+fn windowsRefusal(dest: Destination, leaf: []const u16) !void {
+    if (try windowsDestinationOpen(dest)) return error.DestinationInUse;
+    // statFile's Windows path conversion exceeds a 1 MiB Debug caller stack.
+    // Query the same parent and UTF-16 leaf used for the failed rename.
+    var name = w.UNICODE_STRING.init(leaf);
+    var info: w.FILE.BASIC_INFORMATION = undefined;
+    if (w.ntdll.NtQueryAttributesFile(&.{ .RootDirectory = dest.parent.handle, .ObjectName = &name }, &info) != .SUCCESS)
+        return error.ReplacementFailed;
+    if (info.FileAttributes.DIRECTORY) return error.DestinationIsFolder;
+    if (info.FileAttributes.READONLY) return error.DestinationReadOnly;
+    return error.ReplacementFailed;
 }
 
 fn windowsDestinationOpen(dest: Destination) !bool {
