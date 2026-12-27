@@ -2802,7 +2802,7 @@ export function createWasmRawApi(
       const view = dataView()
       view.setUint32(base, 3, true)
       view.setUint32(base + 4, options.flags >>> 0, true)
-      view.setUint32(base + 8, options.origin === undefined ? 0 : 1, true)
+      view.setUint32(base + 8, options.origin === undefined ? 0 : options.instances?.fixedOrigin ? 2 : 1, true)
       view.setUint32(base + 12, options.cache, true)
       for (let i = 0; i < 3; i++) view.setFloat64(base + 16 + i * 8, options.origin?.[i] ?? 0, true)
       view.setBigUint64(base + 40, BigInt.asUintN(64, options.products), true)

@@ -568,7 +568,7 @@ async function handleSession(
         },
       })
       postResponse(
-        { type: 'snapshot', requestID, snapshot: wire },
+        { type: 'snapshot', requestID, snapshot: wire, layoutID: snapshot.renderData && refreshLayoutIDs.get(snapshot.renderData.modelOrigin) },
         { transfer },
       )
       return

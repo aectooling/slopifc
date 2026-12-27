@@ -9,8 +9,8 @@ import type { IfcEditedGeometry, IfcEditedGeometryOptions, IfcEditedGeometryStat
 export interface IfcGeometryRefreshSceneOptions extends Omit<IfcEditedGeometryOptions, 'expressIDs' | 'entityTypes' | 'includeSubtypes' | 'maxRequestBytes'> {
   /**
    * The displayed scene's `renderData.modelOrigin` (rebase origin, metres).
-   * Pass the original array from a full edited preparation to identify its
-   * row order when other tables exist at the same revision and frame.
+   * Moves require the original array from this session's full edited
+   * preparation or owned snapshot, even when the scene is unrebased.
    */
   modelOrigin?: ArrayLike<number>
   /** Rendered products of the displayed scene; enables the 5% ceiling. */
@@ -40,11 +40,11 @@ export interface IfcGeometryRefreshSceneOptions extends Omit<IfcEditedGeometryOp
 }
 
 export interface IfcGeometryRefreshFrame {
-  /** Bounds reference in source length units: the first rendered product's first group. */
+  /** Bounds reference in source units, zero for a fixed model origin. */
   readonly reference: readonly [number, number, number]
   /** Rebase origin in metres, equal to the scene's `modelOrigin`. */
   readonly origin: readonly [number, number, number]
-  /** The product whose geometry fixed `reference`. */
+  /** The product whose geometry fixed `reference`, or 0n for a fixed model origin. */
   readonly referenceProduct: bigint
 }
 

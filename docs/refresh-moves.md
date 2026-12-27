@@ -76,13 +76,24 @@ is no search over stationary rows. The viewer recomputes the scene bounds
 from all displayed matrices and local boxes, accounting for float32
 shader evaluation error and rounding the final endpoints outwards.
 
-Rebasing uses a file-space reference from the first uploaded group and
-a displayed origin in metres. Moving the reference can change rounding
-during unit conversion, even with an unchanged origin. When the two
-references disagree on the converted distance or the float32 endpoint
-positions, both moves and ordinary replacements route to a full refresh
-with reason `frame`. A full stream uses the target reference in every
-window and keeps the displayed origin.
+An automatic origin uses the first uploaded group as its file-space
+reference. Moving or removing that group can change float32 rounding
+for any row, including a stationary neighbor. Moves can switch to a
+fixed origin when they replace every matrix. Otherwise a change of
+reference takes the ordinary path.
+
+If there are retained products, ordinary refresh checks that every target
+instance has the same owner, geometry index and matrix in both frames.
+This check is limited to 512 source slots, 128 instance rows and two
+sequential preparations of at most 24 MiB each, within the request cap.
+It transfers no geometry. Disagreement or an inconclusive check routes
+to a full refresh with reason `frame`. A patch that replaces all products
+can switch directly. This includes removing the last product.
+
+A capped redraw and every window of a full stream use the displayed
+origin when available, just like `prepareEditedGeometry({ modelOrigin })`.
+In this frame the file reference is zero and `referenceProduct` is
+`0n`. No deleted or moved product determines subsequent rounding.
 
 Metadata-only patches preserve the row mapping. Once a product replacement,
 removal or full stream publishes, the host chooses how to pack its tables.
@@ -93,27 +104,19 @@ registered. Closing and reopening the scene with the same revision, flags
 and origin cannot restore the previous row order. A discarded or refused
 publication leaves existing registrations intact.
 
-For a fresh full edited preparation, pass its own `renderData.modelOrigin`
-array when registering the table, even for unrebased geometry. The SDK
-uses that array to identify the preparation after the model has exposed
-more than one layout. A copied, omitted or older origin then gives
-ordinary refresh.
-Use the stream summary's frame when registering streamed rows. A host
-can stage a second scene before publishing a refresh. Returning a patch
-or moves, or starting to read a full refresh stream, therefore rules out
-inferring row order even before publication. Discarding
-an unread stream exposes no competing rows.
+Always register the displayed full table with its own
+`renderData.modelOrigin` array, even for unrebased geometry and even
+after the first preparation. The SDK carries the identity of the full
+preparation through an owned snapshot and worker transfer. A copied,
+omitted, older or different session's origin gives ordinary refresh.
+Already registered scenes keep their row mappings.
 
-Immutable and edited iterators, streams, selected preparations and read
-views can place two products in a different order from a one-shot table,
-even at the same revision, origin and product count. Starting an iterator
-or stream, or preparing a selection or view, therefore rules out inferring
-row order for the lifetime of that model. Undo and redo can restore
-earlier content at a new revision while the host still displays the
-old layout. This also applies to an owned snapshot when its order is
-ambiguous. Already registered scenes keep their row mappings.
-Mismatched options or origins and scenes without a matching full table
-use ordinary refresh.
+Iterators, streams, selected preparations and read views can order rows
+differently from a one-shot table at the same revision, origin and product
+count. Undo, redo and reopening the same file can restore earlier content
+while the host still displays the old table. Use the stream summary's
+frame when registering streamed rows. Such a registration uses ordinary
+refresh until the host displays and registers a new full preparation.
 
 The fast path accepts existing local placements, 2D and 3D axis placements,
 Cartesian points and directions. Both revisions' reference graphs must

@@ -41,7 +41,8 @@ for (const worker of [false, true]) {
         }
         assert.deepEqual(seen.sort(), ids(full).sort())
         const published = await slotted.publishGeometryRefresh(scene, streamed)
-        assert.equal(published.frame.reference[0], coordinates[0])
+        assert.deepEqual(published.frame.reference, [0, 0, 0])
+        assert.equal(published.frame.referenceProduct, 0n)
         assert.deepEqual(published.frame.origin, scene.frame.origin)
         await slotted.closeGeometryRefreshScene(published)
         continue
@@ -144,7 +145,7 @@ for (const worker of [false, true]) {
     await curves.closeGeometryRefreshScene(scene)
     const fresh = (await curves.prepareEditedGeometry(options)).renderData
     assert.deepEqual(ids(fresh), ids(data).filter(id => id !== 67n))
-    scene = await curves.openGeometryRefreshScene({ ...options, sceneProducts: ids(fresh).length })
+    scene = await curves.openGeometryRefreshScene({ ...options, modelOrigin: fresh.modelOrigin, sceneProducts: ids(fresh).length })
     await curves.undo()
     const restored = await curves.refreshGeometry(scene, { scenePercent: 100 })
     assert.equal(restored.kind, 'patch')
@@ -183,7 +184,7 @@ for (const worker of [false, true]) {
       assert.deepEqual(ids(fixed), ids(fresh))
       // Re-register even when the product has no rows. Moving back must
       // retry its representation rather than ignoring a missing product.
-      scene = await plates.openGeometryRefreshScene({ ...options, sceneProducts: ids(fixed).length })
+      scene = await plates.openGeometryRefreshScene({ ...options, modelOrigin: fixed.modelOrigin, sceneProducts: ids(fixed).length })
     }
     await plates.closeGeometryRefreshScene(scene)
   } finally { plates.dispose() }
@@ -203,6 +204,59 @@ const moveEastWall = { expressID: 80n, attribute: 0, value: {
   kind: 'list', values: [66, 1, 0].map(value => ({ kind: 'real64', value })),
 } }
 for (const mode of ['direct', 'local', 'worker']) {
+  // A reopened model starts with no history of the table still on screen.
+  // Worker-local numeric IDs can repeat in a new worker.
+  const openWalls = () => mode === 'direct' ? runtime.open(walls) : runtime.openSession(walls, { worker: mode === 'worker' })
+  const closeWalls = m => mode === 'direct' ? m.close() : m.dispose()
+  const previous = await openWalls()
+  let summary, priorFull, priorSnapshot
+  try {
+    const stream = await previous.streamEditedGeometry({ windowBytes: 1 })
+    const shown = []
+    for await (const batch of stream) shown.push(...ids(batch))
+    assert.deepEqual(shown, [54n, 67n, 77n, 78n, 83n])
+    summary = stream.getSummary()
+    priorFull = (await previous.prepareEditedGeometry({ modelOrigin: summary.frame.origin })).renderData.modelOrigin
+    if (mode !== 'direct') priorSnapshot = (await previous.prepareSnapshot()).renderData.modelOrigin
+  } finally { closeWalls(previous) }
+  for (const type of mode === 'direct' ? ['edited'] : ['edited', 'snapshot', 'clashes']) {
+    const current = await openWalls()
+    try {
+      let exact
+      if (type === 'snapshot') {
+        exact = (await current.prepareSnapshot()).renderData
+        await current.enterEditing()
+      } else if (type === 'clashes') await current.detectClashes()
+      else exact = (await current.prepareEditedGeometry({ modelOrigin: summary.frame.origin })).renderData
+      const register = modelOrigin => current.openGeometryRefreshScene({
+        modelOrigin, sceneProducts: summary.renderedProducts,
+        ...type === 'snapshot' ? { cacheState: 'snapshot' } : {
+          cacheState: summary.cache.enabled ? 'enabled' : 'disabled', cacheBailedOut: summary.cache.bailedOut,
+        },
+      })
+      const unknown = [summary.frame.origin, priorFull]
+      if (exact) unknown.push(exact.modelOrigin.slice())
+      if (priorSnapshot) unknown.push(priorSnapshot)
+      const scenes = []
+      for (const origin of unknown) scenes.push(await register(origin))
+      const own = exact && await register(exact.modelOrigin)
+      await (current.edit ?? current).commit([moveEastWall])
+      for (const scene of scenes) {
+        const result = await current.refreshGeometry(scene, { scenePercent: 100 })
+        assert.notEqual(result.kind, 'moves')
+        await current.discardGeometryRefresh(result)
+        await current.closeGeometryRefreshScene(scene)
+      }
+      if (own) {
+        const result = await current.refreshGeometry(own)
+        assert.equal(result.kind, 'moves')
+        assert.deepEqual(Array.from(result.rows, row => ids(exact)[row]), [83n])
+        await current.discardGeometryRefresh(result)
+        await current.closeGeometryRefreshScene(own)
+      }
+    } finally { closeWalls(current) }
+  }
+
   // Start each competing preparation with a clean model. Otherwise a
   // previously detected layout can mask a missing registration guard.
   const paths = ['iterGeometry', 'iterEditedGeometry', 'selected', 'selectedSnapshot']

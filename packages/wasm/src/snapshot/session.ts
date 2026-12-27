@@ -551,6 +551,7 @@ async function openWorkerSession(
           throw new IfcParseError('parser worker returned an unexpected response')
         }
         const snapshot = fromSnapshotWire(response.snapshot)
+        if (response.layoutID !== undefined && snapshot.renderData) layouts.set(snapshot.renderData.modelOrigin, response.layoutID)
         snapshotReady = true
         return snapshot
       } catch (error) {

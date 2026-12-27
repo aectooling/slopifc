@@ -312,6 +312,13 @@ export function copyRefreshOptions(options: IfcGeometryRefreshOptions | undefine
 // A full preparation owns a distinct modelOrigin array. Carry its identity
 // through defensive copies without retaining the table or modifying arrays.
 export const refreshLayoutIDs = new WeakMap<object, number>()
+let nextLayoutID = 1
+
+export function refreshLayoutID(origin: object): number {
+  const id = refreshLayoutIDs.get(origin) ?? nextLayoutID++
+  refreshLayoutIDs.set(origin, id)
+  return id
+}
 
 /** Read scene options once, copying `modelOrigin` by index. */
 export function copySceneOptions(options: IfcGeometryRefreshSceneOptions | undefined, layouts = refreshLayoutIDs): IfcGeometryRefreshSceneOptions {

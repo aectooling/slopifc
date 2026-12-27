@@ -6,7 +6,7 @@ import { withCleanup } from '../cleanup.js'
 import { IfcError, IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
 import { createOwnedBatchRenderData } from '../tables/render-data.js'
 import { liveBatchReader, prepareEditedGeometry } from './edited-geometry.js'
-import { positive, refreshLayoutIDs, resolveBatchLimits, resolveRequestCap, validateRefreshOptions, resolveWindowBytes } from './geometry-options.js'
+import { positive, refreshLayoutID, resolveBatchLimits, resolveRequestCap, validateRefreshOptions, resolveWindowBytes } from './geometry-options.js'
 import { createEditedGeometryStream } from './geometry-stream.js'
 import { captureRefreshPrecision } from './refresh-precision.js'
 import type { IfcEditedGeometryStats } from './edited-geometry.types.js'
@@ -28,17 +28,15 @@ const reasons: readonly (IfcGeometryRefreshReason | undefined)[] = [
 export const DEFAULT_FULL_REFRESH_BYTES = 128n * 1024n * 1024n
 
 const cacheStates = ['unknown', 'enabled', 'disabled'] as const
-let nextLayoutID = 1
 
 /** Keep the full preparation's instance columns and precision summaries. The render data itself
  * may be detached by enterEditing or transferred out of the worker. */
-export function captureRefreshInstances(raw: WasmRawApi, data: IfcRenderData, revision: bigint, flags: number, quality: Required<CurveQualityOptions> | null, sealed: boolean) {
+export function captureRefreshInstances(raw: WasmRawApi, data: IfcRenderData, revision: bigint, flags: number, quality: Required<CurveQualityOptions> | null, sealed: boolean, fixedOrigin = false) {
   const { entityIndices, matrices } = data.instances
   const { expressIDs } = data.entities
   const products = new BigUint64Array(entityIndices.length)
   for (let i = 0; i < products.length; i++) products[i] = expressIDs[entityIndices[i]!]!
-  const layout = { id: nextLayoutID++, revision, flags, quality, origin: data.modelOrigin.slice(), products, matrices: matrices.slice(), precision: captureRefreshPrecision(raw, data, sealed) }
-  refreshLayoutIDs.set(data.modelOrigin, layout.id)
+  const layout = { id: refreshLayoutID(data.modelOrigin), fixedOrigin, revision, flags, quality, origin: data.modelOrigin.slice(), products, matrices: matrices.slice(), precision: captureRefreshPrecision(raw, data, sealed) }
   return layout
 }
 
@@ -127,7 +125,7 @@ export function refreshEditedGeometry(raw: WasmRawApi, memory: WebAssembly.Memor
       const cap = options.fullMaxRequestBytes === undefined ? DEFAULT_FULL_REFRESH_BYTES : resolveRequestCap(options.fullMaxRequestBytes)
       try {
         beforeFullPrepare?.()
-        const geometry = prepareEditedGeometry(raw, memory, handle, scene.flags, undefined, cap, info.toRevision)
+        const geometry = prepareEditedGeometry(raw, memory, handle, scene.flags, undefined, cap, info.toRevision, scene.frame?.origin)
         return Object.freeze({ ...revisions, kind: 'full' as const, contentRevision: geometry.revision, reason: routed, geometry })
       } catch (error) {
         if (!(error instanceof IfcError) || error.code !== 'resource_limit') throw error
@@ -158,7 +156,6 @@ export function refreshEditedGeometry(raw: WasmRawApi, memory: WebAssembly.Memor
 /** The owner's register of open streams, so it can detach them on close or trap. */
 export interface StreamHooks {
   opened(stream: import('./geometry-stream.types.js').IfcEditedGeometryStream, detach: () => void): void
-  reading(revision: bigint): void
   closed(stream: import('./geometry-stream.types.js').IfcEditedGeometryStream): void
 }
 
@@ -183,11 +180,7 @@ function beginFullStream(
   const owner = scene.owner
   try {
     const created = createEditedGeometryStream(raw, memory, toRevision, {
-      next: active => {
-        // Discarding an unread stream exposes no competing rows.
-        streams?.reading(toRevision)
-        return active.refreshFullNext(handle, token, owner)
-      },
+      next: active => active.refreshFullNext(handle, token, owner),
       info: active => active.refreshFullInfo(handle, token, owner),
       // The patch outlives its stream until publish or discard.
       close: () => {},

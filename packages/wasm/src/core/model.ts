@@ -121,15 +121,6 @@ function prepareFlags(resolved: ReturnType<typeof resolvePrepareOptions>) {
   return flags
 }
 
-// Undo and redo can restore content at a later revision while the host
-// still displays an older table. Only the first, full preparation has
-// an unambiguous order without its own origin object. Read views live
-// outside createIfcModel, so keep one bit with their owning model too.
-const ambiguousLayouts = new WeakMap<IfcModel, boolean>()
-function noteLayout(model: IfcModel, full = false) {
-  ambiguousLayouts.set(model, !full || ambiguousLayouts.has(model))
-}
-
 export function createIfcModel(
   initialRaw: WasmRawApi,
   initialMemory: WebAssembly.Memory,
@@ -178,10 +169,6 @@ export function createIfcModel(
   let snapshotRenderFlags: number | undefined
   let snapshotLayout: ReturnType<typeof captureRefreshInstances> | undefined
   let editedLayout: ReturnType<typeof captureRefreshInstances> | undefined
-  const rememberEditedLayout = (layout: ReturnType<typeof captureRefreshInstances>) => {
-    noteLayout(model, true)
-    editedLayout = layout
-  }
   let subtypeQueriesSupported: boolean | undefined
   const typeNames = new Map<number, string>()
   const typeIDsByName = new Map<string, number | undefined>()
@@ -584,8 +571,6 @@ export function createIfcModel(
       activeRaw.beginBatches(handle, prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, selected, limits)
       try {
         activeBatchIterator = createGeometryBatchIterator(activeRaw, requireMemory(), handle, () => { activeBatchIterator = undefined })
-        // Undo can restore immutable content at a positive revision.
-        noteLayout(model)
         return activeBatchIterator
       } catch (error) {
         activeRaw.closeBatchIterator(handle)
@@ -598,8 +583,7 @@ export function createIfcModel(
       const activeRaw = requireRaw()
       applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
       const result = prepareEditedGeometry(activeRaw, requireMemory(), handle, request.flags, request.ids, request.cap, request.expected, request.options.modelOrigin)
-      if (result.scope === 'full') rememberEditedLayout(captureRefreshInstances(activeRaw, result.renderData, result.revision, request.flags, request.curveQuality, state === 'sealed'))
-      else noteLayout(model)
+      if (result.scope === 'full') editedLayout = captureRefreshInstances(activeRaw, result.renderData, result.revision, request.flags, request.curveQuality, state === 'sealed', request.options.modelOrigin !== undefined)
       return result
     },
     iterEditedGeometry(caller: IfcEditedGeometryBatchOptions = {}) {
@@ -617,7 +601,6 @@ export function createIfcModel(
         detachEditedIterator = undefined
       })
       activeEditedIterator = created.iterator
-      noteLayout(model)
       detachEditedIterator = created.detach
       return created.iterator
     },
@@ -650,7 +633,6 @@ export function createIfcModel(
         },
       }, () => { activeStreams.delete(created.stream) })
       activeStreams.set(created.stream, created.detach)
-      noteLayout(model)
       return created.stream
     },
     getGeometryAdmission() {
@@ -673,8 +655,9 @@ export function createIfcModel(
       applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
       const snapshot = options.cacheState === 'snapshot'
       let layout = snapshot ? snapshotLayout : editedLayout
-      if (layout && ambiguousLayouts.get(model) &&
-          (options.modelOrigin === undefined || refreshLayoutIDs.get(options.modelOrigin) !== layout.id)) layout = undefined
+      // Even the first preparation can compete with a retained stream
+      // from a closed session. Only the owning table identifies its rows.
+      if (!options.modelOrigin || refreshLayoutIDs.get(options.modelOrigin) !== layout?.id) layout = undefined
       const scene = openGeometryRefreshScene(activeRaw, handle, request.flags, options, request.expected,
         state !== 'sealed' && layout && sameCurveQuality(layout.quality, request.curveQuality) ? layout : undefined)
       sceneQualities.set(scene.id, { quality: request.curveQuality, explicit: request.explicitQuality })
@@ -690,7 +673,6 @@ export function createIfcModel(
       // A closed or trapped model detaches a full stream without entering WASM.
       const result = refreshEditedGeometry(activeRaw, requireMemory(), handle, scene, options, () => lastEditedGeometryStats(activeRaw, handle), {
         opened: (stream, detach) => { activeStreams.set(stream, detach) },
-        reading: () => noteLayout(model),
         closed: stream => { activeStreams.delete(stream) },
       }, () => {
         const saved = sceneQualities.get(scene.id)
@@ -703,11 +685,7 @@ export function createIfcModel(
       })
       if (result.kind === 'full') {
         const saved = sceneQualities.get(scene.id)
-        if (saved) rememberEditedLayout(captureRefreshInstances(activeRaw, result.geometry.renderData, result.contentRevision, scene.flags, saved.quality, state === 'sealed'))
-      } else if (result.kind === 'patch' || result.kind === 'moves') {
-        // A host can stage the candidate in another scene before publishing.
-        // Only the one-shot table's own origin can still identify its rows.
-        noteLayout(model)
+        if (saved) editedLayout = captureRefreshInstances(activeRaw, result.geometry.renderData, result.contentRevision, scene.flags, saved.quality, state === 'sealed', !!scene.frame)
       }
       return result
     },
@@ -734,7 +712,6 @@ export function createIfcModel(
       // Do this only after native publication succeeds. A pending, discarded
       // or stale patch has no authority over registrations for another scene.
       const info = activeRaw.refreshSceneInfo(handle, scene.id, scene.owner)
-      noteLayout(model)
       // Native scenes already registered retain their own copies. A newly
       // displayed table must not inherit an intervening preparation, even
       // if the caller reuses that preparation's origin object.
@@ -787,7 +764,6 @@ export function createIfcModel(
         if (selected === undefined) activeRaw.prepare(handle, prepareFlags(resolved))
         else activeRaw.prepareSelected(handle, prepareFlags(resolved), selected)
         if (render && selected === undefined) snapshotRenderFlags = prepareFlags({ render, metadata: undefined, semanticIndex: false }) & ~PREPARE_FLAG_RENDER
-        if (render) noteLayout(model, selected === undefined)
         const report = diagnosticsConfigured ? activeRaw.geometryReport(handle) : undefined
         state = 'sealed'
         const activeMemory = requireMemory()
@@ -1328,9 +1304,6 @@ export function prepareSelectedViewGeometry(model: IfcModel, selection: ViewSele
       () => prepareEditedGeometry(raw, memory, handle, prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, ids, cap, undefined, options.modelOrigin, view),
       () => { if (acquired) raw.viewRelease(handle, view) },
     )
-    // An original or pinned view can show the same content as the head
-    // after undo, even though the view still reports its older revision.
-    noteLayout(model)
     return result
   } catch (error) {
     throw readViewError(error)

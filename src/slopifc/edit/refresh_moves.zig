@@ -255,6 +255,7 @@ pub const MeshPrecision = struct {
 pub const Moves = struct {
     rows: []u32,
     matrices: [][16]f32,
+    fixed_origin: bool = false,
 
     pub fn deinit(self: Moves, a: Allocator) void {
         a.free(self.rows);
@@ -326,6 +327,7 @@ const SourceFrames = struct {
     output: [][16]f32,
     matched: [max_siblings]bool = @splat(false),
     reference_product: bool,
+    fixed_origin: bool,
     found_reference: bool = false,
 
     fn consider(self: *SourceFrames, local: Mat4) bool {
@@ -333,10 +335,12 @@ const SourceFrames = struct {
         const after = self.placement.after.mul(local);
         if (self.reference_product and std.meta.eql(translation(before), self.layout.frame.reference)) {
             self.found_reference = true;
-            if (!compatibleReference(self.layout.frame, translation(after), self.layout.scale)) return false;
+            // Changing the reference can reround any retained row. Only
+            // switch frames when we are replacing every single matrix.
+            if (!std.meta.eql(translation(after), self.layout.frame.reference)) return false;
         }
-        const original = self.layout.serialize(before);
-        const target = self.layout.serialize(after);
+        const original = self.layout.serialize(before, false);
+        const target = self.layout.serialize(after, self.fixed_origin);
         var index = self.first;
         for (self.output, 0..) |*out, j| {
             if (std.mem.eql(f32, &self.layout.matrices[index], &original)) {
@@ -852,25 +856,7 @@ fn translation(matrix: Mat4) Vec {
     return .{ matrix.m[3], matrix.m[7], matrix.m[11] };
 }
 
-/// A redraw takes its file-space reference from the first uploaded group.
-/// A change smaller than one double ulp in world coordinates can cross a
-/// float midpoint after rebasing. Check conversion and subtraction in both
-/// frames before mixing rows prepared under different references.
-pub fn compatibleReference(frame: Frame, next: Vec, scale: f64) bool {
-    @setFloatMode(.strict);
-    for (frame.reference, next, frame.origin) |old, new, origin_m| {
-        if (old == new) continue;
-        const delta = (new - old) * scale;
-        const a = old * scale;
-        const b = new * scale;
-        if (@as(f32, @floatCast(delta)) != @as(f32, @floatCast(b - a)) or
-            @as(f32, @floatCast(delta - (origin_m - a))) != @as(f32, @floatCast(b - origin_m)) or
-            @as(f32, @floatCast(-delta - (origin_m - b))) != @as(f32, @floatCast(a - origin_m))) return false;
-    }
-    return true;
-}
-
-pub fn lengthScale(a: Allocator, view: roles.View) !f64 {
+fn lengthScale(a: Allocator, view: roles.View) !f64 {
     var globals: host.scoped_geometry.Projection = undefined;
     var stats: host.scoped_geometry.Stats = .{};
     try globals.init(a, view.borrow, .{ .scope = .{ .selected = &.{} }, .index = view }, &stats);
@@ -934,14 +920,14 @@ pub const Layout = struct {
 
     /// Match prepared_geometry.appendMatrix, including subtraction of
     /// the file-space reference before scaling to metres.
-    fn serialize(self: *const Layout, matrix: Mat4) [16]f32 {
+    fn serialize(self: *const Layout, matrix: Mat4, fixed_origin: bool) [16]f32 {
         @setFloatMode(.strict);
         var out: [16]f32 = undefined;
         for (0..4) |column| {
             for (0..4) |row| {
                 const value = matrix.m[row * 4 + column];
                 out[column * 4 + row] = @floatCast(if (column == 3 and row < 3) blk: {
-                    const ref = self.frame.reference[row];
+                    const ref = if (fixed_origin) 0 else self.frame.reference[row];
                     break :blk (value - ref) * self.scale - (self.frame.origin[row] - ref * self.scale);
                 } else value);
             }
@@ -994,6 +980,9 @@ pub const Layout = struct {
         try analysis.checkRemaining(count);
         if (count > analysis.options.limit_bytes / (@sizeOf(u32) + @sizeOf([16]f32))) return error.ResourceLimit;
         const a = analysis.a;
+        // With complete coverage there are no retained rows. Serialize
+        // directly in the displayed origin, as a fixed-origin redraw does.
+        const fixed_origin = analysis.options.reference_product == 0 or count == self.owners.len;
         const rows = try a.alloc(u32, count);
         var keep = false;
         defer if (!keep) a.free(rows);
@@ -1008,7 +997,8 @@ pub const Layout = struct {
             const target = try resolve(p, row, analysis) orelse return null;
             var frames: SourceFrames = .{
                 .layout = self,
-                .reference_product = id.* == analysis.options.reference_product,
+                .reference_product = !fixed_origin and id.* == analysis.options.reference_product,
+                .fixed_origin = fixed_origin,
                 .placement = .{ .before = asMatrix(product.original.?), .after = asMatrix(target) },
                 .first = product.first,
                 .output = matrices[i..][0..product.count],
@@ -1038,7 +1028,7 @@ pub const Layout = struct {
             }
         }
         std.debug.assert(i == count);
-        const moves: Moves = .{ .rows = rows, .matrices = matrices };
+        const moves: Moves = .{ .rows = rows, .matrices = matrices, .fixed_origin = fixed_origin };
         if (products > 1) {
             for ([_]bool{ false, true }) |target| {
                 var sweep: Sweep = .{ .layout = self, .moves = moves, .target = target };

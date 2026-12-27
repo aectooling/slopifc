@@ -300,6 +300,72 @@ it('keeps georeferenced clearance when a move changes the first uploaded referen
   }
 })
 
+it('checks stationary and child rows when the reference moves or disappears', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  for (const edit of ['stationary', 'child', 'delete', 'mixed', 'empty']) {
+    const child = edit === 'child'
+    const remove = ['delete', 'mixed', 'empty'].includes(edit)
+    const target = child ? [6000512000, 2000, 0] : [6000511000.0764, 0, 0]
+    const source = new TextDecoder().decode(georeferenced())
+      .replace('6000512000.153553,0', child ? '6000513000.001,2000' : remove ? '6000511000.0764,0' : '6000510000.001,0')
+      .replace('6000511000.081553', child ? '6000511000.081553' : '6000512000.091553')
+      .replace('#100=IFCPLATE', (remove ? `
+#51=IFCCARTESIANPOINT((6000510000.001,2000.,0.));
+#52=IFCAXIS2PLACEMENT3D(#51,$,$);
+#53=IFCLOCALPLACEMENT($,#52);
+#99=IFCPLATE('0YvctVUKr0kugbFTf53O9Q',$,'First',$,$,#53,#16,$,$);
+` : '') + '#100=IFCPLATE')
+      .replace('ENDSEC;\nEND-ISO', (child ? `
+#24=IFCCARTESIANPOINT((0.091553,-2000.,0.));
+#25=IFCAXIS2PLACEMENT3D(#24,$,$);
+#26=IFCLOCALPLACEMENT(#20,#25);
+#103=IFCPLATE('0YvctVUKr0kugbFTf53O9Q',$,'Child',$,$,#26,#16,$,$);
+` : '') + 'ENDSEC;\nEND-ISO')
+    const model = await runtime.open(new TextEncoder().encode(source))
+    try {
+      const { renderData, stats } = model.prepareEditedGeometry()
+      const scene = (modelOrigin: Float64Array) => model.openGeometryRefreshScene({
+        modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+      })
+      const indexed = scene(renderData.modelOrigin), ordinary = scene(renderData.modelOrigin.slice())
+      expect(indexed.frame!.referenceProduct).toBe(remove ? 99n : 100n)
+      if (remove) model.edit.removeProducts(edit === 'empty' ? [99n, 100n, 101n, 90n] : [99n])
+      else model.edit.commit([xyz(17n, ...target)])
+      if (edit === 'mixed') model.edit.commit([xyz(17n, target[0]!, 1, 0)])
+      const fresh = model.prepareEditedGeometry({ modelOrigin: renderData.modelOrigin }).renderData
+      for (const active of [indexed, ordinary]) {
+        const result = model.refreshGeometry(active, { fullRefresh: 'capped' })
+        if (edit === 'empty') {
+          if (result.kind !== 'patch') throw new Error(result.kind)
+          expect(result.removed).toEqual([90n, 99n, 100n, 101n])
+          const next = model.publishGeometryRefresh(active, result)
+          expect(next.frame!.referenceProduct).toBe(0n)
+          expect(next.frame!.origin).toEqual(active.frame!.origin)
+          model.closeGeometryRefreshScene(next)
+          continue
+        }
+        if (result.kind !== 'full') throw new Error(edit + ': ' + result.kind)
+        expect(result.reason).toBe('frame')
+        const data = result.geometry.renderData
+        expect(data.modelOrigin).toEqual(renderData.modelOrigin)
+        expect(data.instances.matrices).toEqual(fresh.instances.matrices)
+        const x = (id: bigint) => {
+          const row = Array.from(data.instances.entityIndices, i => data.entities.expressIDs[i]).indexOf(id)
+          expect(row).toBeGreaterThanOrEqual(0)
+          return data.instances.matrices[16 * row + 12]!
+        }
+        const left = x(child ? 101n : 100n), right = x(child ? 103n : 101n)
+        expect(Math.fround(right - 0.5) - Math.fround(left + 0.5)).toBe(2 ** -15)
+        const reopened = scene(data.modelOrigin)
+        expect(reopened.frame!.referenceProduct).toBe(0n)
+        expect(reopened.frame!.reference).toEqual([0, 0, 0])
+        model.closeGeometryRefreshScene(reopened)
+        model.closeGeometryRefreshScene(active)
+      }
+    } finally { model.close() }
+  }
+})
+
 // When the map cancels the large source offset, the remaining 20 µm
 // disappears in the registered matrix and becomes visible at the target.
 function facetedBlock(type: 'triangles' | 'polygons' | 'brep', mapped = true, distant = true, scale = 1) {
@@ -484,7 +550,7 @@ it('resamples a rotating column at the default chord boundary but can translate 
     const options = { modelOrigin: [0, 0, 0] }
     const data = model.prepareEditedGeometry(options).renderData
     expect([...data.geometries.vertexCounts]).toEqual([64])
-    let scene = model.openGeometryRefreshScene(options)
+    let scene = model.openGeometryRefreshScene({ ...options, modelOrigin: data.modelOrigin })
     model.edit.commit([xyz(21n, 1, 2, 3)])
     const translation = moves(model.refreshGeometry(scene))
     expect([...translation.matrices.slice(12, 15)]).toEqual([1, 2, 3])
@@ -511,7 +577,7 @@ it('rechecks the segment cap for direct, mapped and nested items after rotation'
       const { renderData: data, stats } = model.prepareEditedGeometry(options)
       expect([...data.geometries.vertexCounts]).toEqual(depth ? [8, 64] : [64])
       const scene = model.openGeometryRefreshScene({
-        ...options, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+        ...options, modelOrigin: data.modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
       })
       model.edit.commit([xyz(17n, 1, 1, 1)])
       const result = model.refreshGeometry(scene)
@@ -604,7 +670,7 @@ it('checks renderer rigidity after the entire placement chain and each local tra
       const { renderData: data, stats } = model.prepareEditedGeometry(options)
       expect(data.instances.count).toBe(1)
       const scene = model.openGeometryRefreshScene({
-        ...options, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+        ...options, modelOrigin: data.modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
       })
       model.edit.commit([reverse ? xyz(18n, 0, 1, 0) : xyz(18n, 1, 0, 0.1000022)])
       const patch = model.refreshGeometry(scene)
@@ -675,7 +741,7 @@ it('declines the entire move when one solid loses thickness after translation or
       const options = { modelOrigin: [rotate ? 6 - 512.125 : 6, 4, 1], includeBounds: false, includeNormals: false }
       const data = model.prepareEditedGeometry(options).renderData
       expect(data.instances.count).toBe(2)
-      const scene = model.openGeometryRefreshScene(options)
+      const scene = model.openGeometryRefreshScene({ ...options, modelOrigin: data.modelOrigin })
       model.edit.commit([rotate ? xyz(18n, 0, 1, 0) : xyz(17n, 806, 4, 1)])
       const patch = model.refreshGeometry(scene)
       expect(patch).toMatchObject({ kind: 'patch', removed: [100n] })
@@ -695,7 +761,7 @@ it('distinguishes a full-size mapped plate from a scaled foil at the same scene 
       const { renderData: data, stats } = model.prepareEditedGeometry(options)
       expect(data.instances.count).toBe(1)
       const scene = model.openGeometryRefreshScene({
-        ...options, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
+        ...options, modelOrigin: data.modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
       })
       model.edit.commit([xyz(17n, 518.125, 4, 1)])
       const result = model.refreshGeometry(scene)

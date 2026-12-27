@@ -594,7 +594,9 @@ test "refresh: patched scenes equal the full oracle and save/reopen" {
     while (o.redo()) |_| {} else |_| {}
     _ = try s.expectPatch();
 
-    // Repeated selection on one owner keeps one frame.
-    try t.expectEqual(frame.reference, s.scene.frame.?.reference);
+    // The origin stays fixed after changing the first wall. No product
+    // fixes the reference once the two frames have proved equivalent.
+    try t.expectEqual(@as(u64, 0), s.scene.reference_product);
+    try t.expectEqual([3]f64{ 0, 0, 0 }, s.scene.frame.?.reference);
     try t.expectEqual(frame.origin, s.scene.frame.?.origin);
 }

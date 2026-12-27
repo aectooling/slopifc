@@ -180,7 +180,7 @@ export type ParserWorkerResponse = { revision?: number } & (
   | { type: 'result'; snapshot: SnapshotWire }
   | { type: 'opened'; requestID: number; source?: Blob }
   | { type: 'elementIdentity'; requestID: number; identity: IfcElementIdentitySnapshot | undefined }
-  | { type: 'snapshot'; requestID: number; snapshot: SnapshotWire }
+  | { type: 'snapshot'; requestID: number; snapshot: SnapshotWire; layoutID?: number | undefined }
   | {
       type: 'elementData'
       requestID: number

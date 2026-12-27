@@ -33,7 +33,7 @@ const owner_allocator = if (types.is_wasm) edit_memory.allocator else abi_alloca
 pub const SceneOptionsV3 = extern struct {
     version: u32 = 3,
     flags: u32 = 0,
-    /// 1 when `origin` is the displayed scene's rebase origin.
+    /// 1 for a natural rebase, 2 for an explicit fixed model origin.
     has_origin: u32 = 0,
     /// `refresh.CacheState` of the displayed scene: 0 unknown, 1 enabled,
     /// 2 disabled; 3 takes the cache run, bailout included, that the model's
@@ -186,7 +186,7 @@ pub export fn slopifc_wasm_edit_refresh_scene_open(handle: u32, pin_id: u32, own
         .model => |m| m,
     };
     const o = readOptions(SceneOptionsV3, options_ptr) orelse return mem.fail(.invalid_argument, "invalid refresh scene options pointer", .{});
-    if (o.version != 3 or o.cache > 3 or o.bail > 2 or o.has_origin > 1) return mem.fail(.invalid_argument, "invalid refresh scene options", .{});
+    if (o.version != 3 or o.cache > 3 or o.bail > 2 or o.has_origin > 2) return mem.fail(.invalid_argument, "invalid refresh scene options", .{});
     const instances: ?refresh.Instances = if (o.instance_count == 0) null else blk: {
         const Row = [@sizeOf(u64) + @sizeOf([16]f32) + @sizeOf(refresh.MeshPrecision.Summary)]u8;
         if (o.instances == 0 or o.instances % 8 != 0 or o.instance_count > std.math.maxInt(u32) / @sizeOf(Row))
@@ -210,7 +210,8 @@ pub export fn slopifc_wasm_edit_refresh_scene_open(handle: u32, pin_id: u32, own
     const scene = refresh.Scene.open(abi_allocator, snapshot, ctx, .{
         .flags = o.flags,
         .instances = instances,
-        .origin = if (o.has_origin == 1) o.origin else null,
+        .origin = if (o.has_origin != 0) o.origin else null,
+        .fixed_origin = o.has_origin == 2,
         .products = o.products,
         .cache = cache.cache,
         .bail = cache.bail,
