@@ -397,6 +397,38 @@ def test_diagonal_bend_keeps_tangent_after_midpoint_insertion(direction, station
     assert split == pytest.approx(original, abs=1e-7)
 
 
+@pytest.mark.parametrize(("north", "rise"), [(0, "1e-17"), (9000000, "1e-28")])
+@pytest.mark.parametrize("z", ["", ",0."])
+@pytest.mark.parametrize("distance", ["6.99999999999", "7.", "7.00000000001"])
+def test_shallow_bend_snap_after_midpoint_insertion(north, rise, z, distance):
+    # The run alone is exactly one allowance short of 7 m. The tiny rise
+    # makes the true span slightly longer, even when the root rounds to the run.
+    run = Decimal("6.99999999993")
+    with localcontext() as ctx:
+        ctx.prec = 80
+        mid = north + Decimal(rise) / 2
+        end = north + Decimal(rise)
+    source = extra(f"""#10=IFCCARTESIANPOINT(({run},{north + 10}.{z}));
+#11=IFCCARTESIANPOINT((0.,0.,0.));
+#12=IFCCARTESIANPOINT(({run / 2},{mid:f}{z}));
+#13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({distance}),1.,$,$,#20);
+#14=IFCAXIS2PLACEMENTLINEAR(#13,$,$);
+#15=IFCLINEARPLACEMENT($,#14,$);
+#20=IFCPOLYLINE((#2,#12,#3,#10));""",
+                   LAMP.replace("((0.,0.,0.))", f"((0.,{north}.{z}))")
+                   .replace("((100.,0.,0.))", f"(({run},{end:f}{z}))")
+                   .replace("#2,#3", "#2,#3,#10").replace("(10.),$,$,$", "(7.),1.,$,$")
+                   .replace("IFCAXIS2PLACEMENT3D(#2", "IFCAXIS2PLACEMENT3D(#11"))
+    turned = Decimal(distance) > 7
+    check_placement_threshold(source, int(turned))
+    original = prepared_linear_matrix(source)
+    split = prepared_linear_matrix(source.replace("$,#8,$", "$,#15,$"))
+    assert original[:3, 0] == pytest.approx([1, 0, 0], abs=1e-8)
+    assert split[:3, 0] == pytest.approx([0, 1, 0] if turned else [1, 0, 0], abs=1e-8)
+    position = [float(run) - 1, north, 0] if turned else [float(run), north + 1, 0]
+    assert split[:3, 3] == pytest.approx(position, abs=1e-7)
+
+
 @pytest.mark.parametrize("token", ["1_0.", "0x1.0p1", "+.5", "1.E1_0"])
 def test_placement_numbers_require_one_step_token(token):
     for source in [

@@ -261,14 +261,24 @@ pub const Station = struct {
         return Coordinate.fromStep(self.distance.value, self.distance.token).sub(Coordinate.fromDecimal(prefix));
     }
 
-    fn snaps(self: *const Station, end: Decimal) ?bool {
+    fn decimalSnap(self: *const Station, end: Decimal) ?bool {
         const station = Decimal.parse(self.distance.token) orelse return null;
         var error_at_end = station.sub(end) orelse return null;
         if (error_at_end.coefficient == std.math.minInt(i128)) return null;
         if (error_at_end.coefficient < 0) error_at_end.coefficient = -error_at_end.coefficient;
-        var allowance = if (self.distance.value > 1) station else Decimal.one;
+        var allowance = if ((station.sub(Decimal.one) orelse return null).coefficient > 0) station else Decimal.one;
         allowance.exponent -= 11;
         return (error_at_end.sub(allowance) orelse return null).coefficient <= 0;
+    }
+
+    fn withinSlack(self: *const Station, residual: Coordinate) bool {
+        // Compare |station - end| * 10^11 <= max(1, station) without
+        // rounding the allowance or discarding either remainder.
+        const station = Coordinate.fromStep(self.distance.value, self.distance.token);
+        const one: Coordinate = .{ .hi = 1 };
+        const limit = if (station.sub(one).hi > 0) station else one;
+        const scaled = residual.mul(if (residual.hi < 0) -1e11 else 1e11);
+        return scaled.sub(limit).hi <= 0;
     }
 
     /// Keep the incoming tangent at a bend. A two-point directrix defines
@@ -297,23 +307,21 @@ pub const Station = struct {
         // Near either boundary, rounding even the station itself to f128
         // can change an inclusive comparison. The filter only selects the
         // arithmetic. The actual allowance remains 1e-11 * max(1, station).
-        var snap = d >= span - self.slack and d <= span + self.slack;
         const near_end = @abs(d - span) <= 2 * self.slack;
-        const endpoint_distance = if (near_end or (!two_points and d > span)) self.endpoint(&a, &b) else null;
-        if (near_end) {
-            if (endpoint_distance) |exact| snap = self.snaps(exact) orelse snap;
-        }
-        if (!two_points and !snap and d > span) {
-            if (endpoint_distance != null) {
-                // The exact prefix is authoritative. Only a quick estimate
-                // is needed to decide whether to test the next endpoint.
-                self.remaining = self.remaining.sub(.{ .hi = span });
-            } else {
+        var snap = false;
+        if (near_end or (!two_points and d > span)) {
+            const end = self.endpoint(&a, &b);
+            const exact = if (near_end and end != null) self.decimalSnap(end.?) else null;
+            const residual = if (end == null or (near_end and exact == null)) blk: {
                 const step = if (components == 1) direction[axis].mul(std.math.sign(direction[axis].hi)) else correctedLength(direction, span);
-                self.remaining = self.localDistance().sub(step);
+                break :blk self.localDistance().sub(step);
+            } else self.remaining.sub(.{ .hi = span }); // Estimate only while the exact prefix is available.
+            snap = near_end and (exact orelse self.withinSlack(residual));
+            if (!two_points and !snap and residual.hi > 0) {
+                self.remaining = residual;
+                self.prefix = end;
+                return;
             }
-            self.prefix = endpoint_distance;
-            return;
         }
         if (!(span > vec.normalization_tolerance)) return error.Unsupported;
         const x = unit(direction) orelse return error.Unsupported;
