@@ -7,6 +7,7 @@ import { editIdentityCache, queueEditIdentityInvalidation } from './edit-identit
 import { copyEditValue, editEntityId } from '../abi/edit-values.js'
 import { editProfilingEnabled, profileSync } from '../diagnostics/edit-profile.js'
 import { createPropertyEditor } from './property-editor.js'
+import type { IfcRoofAtInput, IfcRoofHit } from './roof-at.js'
 import { findNamedProperty, findNamedProperties } from './property-lookup.js'
 import { editingCall } from '../abi/editing.js'
 import { ownProductAnchors } from '../snapshot/product-anchors.js'
@@ -134,6 +135,7 @@ export function createIfcModel(
     readonly sourceByteLength: number
     readonly sourceName: string
   },
+  roofQuery?: typeof import('./roof-at.js').roofAt,
 ) {
   let state: IfcModelState = 'open'
   let raw: WasmRawApi | undefined = initialRaw
@@ -384,7 +386,7 @@ export function createIfcModel(
   const modelTransform: import('./transform.js').IfcTransformMethods = transformMethods(async call => dispatchTransform(model, call))
   const model = {
     ...modelTransform,
-    edit: createPropertyEditor(requireRaw, handle, () => {
+    edit: Object.assign(createPropertyEditor(requireRaw, handle, () => {
       assertModelState(['open', 'editing'], 'model.edit')
       if (state === 'editing' && toSafeNumber(requireRaw().editRevision(handle), 'model revision') !== nativeRevision) {
         const control = modelEditingControl(model)
@@ -394,7 +396,12 @@ export function createIfcModel(
       typeIndex = base = undefined
       if (relocated) { valueOnlyEntries.clear(); wrapperGeneration++; observeMemory() }
       else refreshEditedInfo(operation)
-    }, () => editContext),
+    }, () => editContext), {
+      roofAt(input: IfcRoofAtInput): (IfcRoofHit | null)[] {
+        if (!roofQuery) throw new IfcInvalidStateError('roofAt requires a direct model')
+        return roofQuery(model, input)
+      },
+    }),
     getSchema() {
       assertReadable('model.getSchema()')
       return info.schema

@@ -1,0 +1,175 @@
+import { copyArray, editEntityId } from '../abi/edit-values.js'
+import { INSTANCE_FLAG_HIDDEN } from '../abi/constants.js'
+import { IfcInvalidArgumentError } from '../errors.js'
+import { resolveLengthScale } from '../snapshot/grid-axes.js'
+import type { IfcRenderData } from '../tables/render-data.types.js'
+import type { IfcModel } from './model.types.js'
+import type { IfcPoint3 } from './coordinates.js'
+
+export interface IfcRoofAtInput {
+  /** An IfcRoof (including its component slabs) or a single IfcSlab. */
+  roofId: bigint | number
+  /** Absolute engineering XY in project length units. */
+  points: readonly (readonly [number, number])[]
+}
+
+export interface IfcRoofGeometryInput {
+  /** One preparation or synchronous batches from the same revision. */
+  renderData: IfcRenderData | Iterable<IfcRenderData>
+  /** Explicit allowlist of roof and slab bodies, excluding opening products. */
+  productIds: readonly (bigint | number)[]
+  points: IfcRoofAtInput['points']
+  /** Metres per input and output unit. Defaults to 1 (metres). */
+  metresPerUnit?: number
+}
+
+export interface IfcRoofHit {
+  /** Highest and lowest intersection of the winning product, in project units. */
+  top: number
+  underside: number
+  /** Express ID of the slab, or the roof itself for an IfcRoof body. */
+  slabId: bigint
+}
+
+function roofProducts(model: IfcModel, id: bigint): bigint[] {
+  const entities = model.getEntities()
+  const type = entities.get(id)?.getTypeName().toUpperCase()
+  const isSlab = (name?: string) => name === 'IFCSLAB' || name === 'IFCSLABSTANDARDCASE' || name === 'IFCSLABELEMENTEDCASE'
+  if (isSlab(type)) return [id]
+  if (type !== 'IFCROOF') throw new IfcInvalidArgumentError('roofId must identify an IfcRoof or IfcSlab')
+  const ids = new Set([id])
+  for (const relation of entities.byType('IFCRELAGGREGATES')) {
+    const parent = relation.get('RelatingObject')
+    if (parent.kind !== 'ref' || parent.expressID !== id) continue
+    const children = relation.get('RelatedObjects')
+    if (children.kind !== 'list') continue
+    for (const child of children.values) {
+      if (child.kind === 'ref' && isSlab(entities.get(child.expressID)?.getTypeName().toUpperCase())) ids.add(child.expressID)
+    }
+  }
+  return [...ids]
+}
+
+export function roofAt(model: IfcModel, { roofId, points }: IfcRoofAtInput): (IfcRoofHit | null)[] {
+  const id = editEntityId(roofId)
+  const samples = copyPoints(points)
+  const products = roofProducts(model, id)
+  if (!samples.length) return []
+  const scale = resolveLengthScale(model)
+  const { renderData } = model.prepareEditedGeometry({
+    expressIDs: products, subtractOpenings: true, includeNormals: false, includeBounds: false,
+  })
+  return sample([renderData], new Set(products), samples, scale)
+}
+
+/** Sample already-cut roof geometry without needing a live model or authoring history. */
+export function roofAtGeometry({
+  renderData, productIds, points, metresPerUnit = 1,
+}: IfcRoofGeometryInput): (IfcRoofHit | null)[] {
+  if (!Number.isFinite(metresPerUnit) || metresPerUnit <= 0) {
+    throw new IfcInvalidArgumentError('metresPerUnit must be positive and finite')
+  }
+  return sample(Symbol.iterator in renderData ? renderData : [renderData],
+    new Set(copyArray(productIds, editEntityId)), copyPoints(points), metresPerUnit)
+}
+
+interface Sample {
+  x: number
+  y: number
+  hits: Map<bigint, IfcRoofHit>
+}
+
+function copyPoints(points: IfcRoofAtInput['points']): Sample[] {
+  return copyArray(points, point => {
+    const x = point?.[0], y = point?.[1]
+    if (point?.length !== 2 || !Number.isFinite(x) || !Number.isFinite(y)) {
+      throw new IfcInvalidArgumentError('roofAt requires finite XY pairs')
+    }
+    return { x, y, hits: new Map() }
+  })
+}
+
+// A micrometre in engineering space accommodates float32 seams at eaves and ridges.
+const tolerance = 1e-6
+
+function sample(batches: Iterable<IfcRenderData>, products: Set<bigint>, points: Sample[], scale: number) {
+  for (const p of points) {
+    p.x *= scale
+    p.y *= scale
+  }
+  // Index the queries, not the mesh. Each triangle visits only its X interval.
+  const sorted = points.slice().sort((a, b) => a.x - b.x)
+  for (const data of batches) {
+    const { instances, entities, geometries } = data
+    for (let i = 0; i < instances.count; i++) {
+      const id = entities.expressIDs[instances.entityIndices[i]!]!
+      if (!products.has(id) || (instances.flags[i]! & INSTANCE_FLAG_HIDDEN)) continue
+      const g = instances.geometryIndices[i]!
+      const vertices = data.vertexChunks[geometries.vertexChunkIndices[g]!]!
+      const indices = data.indexChunks[geometries.indexChunkIndices[g]!]!
+      const m = instances.matrices, base = 16 * i, w = data.worldFromModel
+      // Indices already address the chunk. worldFromModel includes modelOrigin.
+      const vertex = (j: number): IfcPoint3 => {
+        const k = indices[j]! * data.vertexStride
+        const x = vertices[k]!, y = vertices[k + 1]!, z = vertices[k + 2]!
+        const a = m[base]! * x + m[base + 4]! * y + m[base + 8]! * z + m[base + 12]!
+        const b = m[base + 1]! * x + m[base + 5]! * y + m[base + 9]! * z + m[base + 13]!
+        const c = m[base + 2]! * x + m[base + 6]! * y + m[base + 10]! * z + m[base + 14]!
+        return [
+          w[0]! * a + w[4]! * b + w[8]! * c + w[12]!,
+          w[1]! * a + w[5]! * b + w[9]! * c + w[13]!,
+          w[2]! * a + w[6]! * b + w[10]! * c + w[14]!,
+        ]
+      }
+      const start = geometries.indexOffsets[g]!, end = start + geometries.indexCounts[g]!
+      for (let j = start; j < end; j += 3) triangle(sorted, id, vertex(j), vertex(j + 1), vertex(j + 2))
+    }
+  }
+  return points.map(({ hits }) => {
+    let highest = -Infinity
+    for (const hit of hits.values()) highest = Math.max(highest, hit.top)
+    let winner: IfcRoofHit | undefined
+    for (const hit of hits.values()) {
+      if (hit.top >= highest - tolerance && (!winner || hit.slabId < winner.slabId)) winner = hit
+    }
+    return winner ? { slabId: winner.slabId, top: winner.top / scale, underside: winner.underside / scale } : null
+  })
+}
+
+function triangle(points: Sample[], slabId: bigint, [ax, ay, az]: IfcPoint3, [bx, by, bz]: IfcPoint3, [cx, cy, cz]: IfcPoint3) {
+  const ux = bx - ax, uy = by - ay, vx = cx - ax, vy = cy - ay
+  const det = ux * vy - uy * vx
+  // Translation into distant engineering coordinates can give a vertical
+  // face a small spurious XY area. Bound roundoff in the edge differences.
+  const magnitude = Math.max(Math.abs(ax), Math.abs(ay), Math.abs(bx), Math.abs(by), Math.abs(cx), Math.abs(cy))
+  const extent = Math.max(Math.abs(ux), Math.abs(uy), Math.abs(vx), Math.abs(vy))
+  if (Math.abs(det) <= 16 * Number.EPSILON * magnitude * extent) return
+  const minX = Math.min(ax, bx, cx) - tolerance, maxX = Math.max(ax, bx, cx) + tolerance
+  const minY = Math.min(ay, by, cy) - tolerance, maxY = Math.max(ay, by, cy) + tolerance
+  let lo = 0, hi = points.length
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2)
+    if (points[mid]!.x < minX) lo = mid + 1
+    else hi = mid
+  }
+  const eps = tolerance / Math.abs(det)
+  const ea = eps * Math.hypot(bx - cx, by - cy), eb = eps * Math.hypot(vx, vy), ec = eps * Math.hypot(ux, uy)
+  for (let i = lo; i < points.length; i++) {
+    const { x, y, hits } = points[i]!
+    if (x > maxX) break
+    if (y < minY || y > maxY) continue
+    const b = ((x - ax) * vy - (y - ay) * vx) / det
+    const c = (ux * (y - ay) - uy * (x - ax)) / det
+    const a = 1 - b - c
+    if (a < -ea || b < -eb || c < -ec) continue
+    // Clamp edge hits to the triangle instead of extrapolating a steep slope.
+    const wa = Math.max(0, a), wb = Math.max(0, b), wc = Math.max(0, c)
+    const z = (wa * az + wb * bz + wc * cz) / (wa + wb + wc)
+    const hit = hits.get(slabId)
+    if (!hit) hits.set(slabId, { slabId, top: z, underside: z })
+    else {
+      hit.top = Math.max(hit.top, z)
+      hit.underside = Math.min(hit.underside, z)
+    }
+  }
+}

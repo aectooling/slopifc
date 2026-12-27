@@ -34,7 +34,10 @@ export type IfcModelState = 'open' | 'preparing' | 'sealed' | 'editing' | 'close
 
 export interface IfcModel extends Disposable, IfcTransformMethods {
   /** Edit and author on open/editing models. Call enterEditing() before mutating sealed models. */
-  readonly edit: import('./property-editor.js').IfcPropertyEditor
+  readonly edit: import('./property-editor.js').IfcPropertyEditor & {
+    /** Sample the current roof or slab in absolute project coordinates, in input order. */
+    roofAt(input: import('./roof-at.js').IfcRoofAtInput): (import('./roof-at.js').IfcRoofHit | null)[]
+  }
   getSchema(): string
   /** Number of live records; this is not an iteration bound after edits. */
   getEntityCount(): number

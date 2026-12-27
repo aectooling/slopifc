@@ -1,0 +1,190 @@
+import { readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { expect, it } from 'vitest'
+import { createSlopIfc, IfcInvalidArgumentError, roofAtGeometry, type IfcRenderData } from '../src/index.js'
+
+const runtime = createSlopIfc({ wasmBinary: readFileSync(new URL('../dist/slopifc.wasm', import.meta.url)) })
+
+it.each([1, 1000])('samples both slopes, ridge, eaves and moved storey at %i units per metre', async units => {
+  const model = await (await runtime).createModel({ schema: 'IFC4' })
+  try {
+    const edit = model.edit
+    const { spatial } = edit.bootstrap({
+      projectName: 'P', ...(units === 1000 ? { lengthPrefix: 'milli' } : {}),
+      spatial: { site: 'S', building: 'B', storey: 'Ground' },
+    })
+    const storeyId = edit.createStorey({ buildingId: spatial!.building, name: 'Attic', elevation: 5.6 * units }).id
+    const { roofId, slab1Id, slab2Id } = edit.createGableRoof({
+      storeyId, name: 'Roof', ridgeStart: [-0.35 * units, 3.5 * units], ridgeEnd: [8.75 * units, 3.5 * units],
+      span: 7.8 * units, eaveZ: 0.5 * units, thickness: 0.22 * units, pitchRadians: 40 * Math.PI / 180,
+    })
+    const grid = [-0.35, 5.95, 8.75].flatMap(x => [-0.4, 2.65, 3.5, 5, 7.4].map(y => [x, y] as const))
+    const points = grid.map(([x, y]) => [x * units, y * units] as const)
+    const check = (elevation: number, angle: number) => {
+      const before = edit.getRevision()
+      const hits = edit.roofAt({ roofId, points })
+      expect(edit.getRevision()).toBe(before)
+      for (const [i, [, y]] of grid.entries()) {
+        const underside = elevation + 0.5 + (3.9 - Math.abs(y - 3.5)) * Math.tan(angle)
+        expect(hits[i]?.slabId).toBe(y <= 3.5 ? slab1Id : slab2Id)
+        expect(hits[i]!.underside / units).toBeCloseTo(underside, 5)
+        expect(hits[i]!.top / units).toBeCloseTo(underside + 0.22 / Math.cos(angle), 5)
+      }
+      const [front, back] = edit.roofAt({ roofId: slab1Id, points: [points[1]!, points[3]!] })
+      expect(front?.slabId).toBe(slab1Id)
+      expect(front!.top / units).toBeCloseTo(hits[1]!.top / units, 5)
+      expect(back).toBeNull()
+    }
+    check(5.6, 40 * Math.PI / 180)
+    edit.updateStorey({ storeyId, elevation: 6.6 * units })
+    edit.updateGableRoof({ roofId, pitchRadians: 50 * Math.PI / 180 })
+    check(6.6, 50 * Math.PI / 180)
+    expect(edit.roofAt({ roofId, points: [[0, -units], [9 * units, 3 * units]] })).toEqual([null, null])
+    expect(edit.roofAt({ roofId, points: [] })).toEqual([])
+    expect(() => edit.roofAt({ roofId: storeyId, points })).toThrow(IfcInvalidArgumentError)
+    expect(() => edit.roofAt({ roofId, points: [[NaN, 0]] })).toThrow(IfcInvalidArgumentError)
+  } finally { model.close() }
+})
+
+// A hand-written IFC, with a through-cut independent of any authoring recipe.
+const cutRoof = `ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Pierced roof'),'2;1');
+FILE_NAME('roof.ifc','2026-09-06',('A'),('B'),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCDIRECTION((0.,0.,1.));
+#2=IFCCARTESIANPOINT((10.,-2.,7.));
+#3=IFCAXIS2PLACEMENT3D(#2,$,$);
+#4=IFCLOCALPLACEMENT($,#3);
+#5=IFCCARTESIANPOINT((0.,0.,0.));
+#6=IFCAXIS2PLACEMENT3D(#5,$,$);
+#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,6.,4.);
+#11=IFCEXTRUDEDAREASOLID(#10,#6,#1,0.25);
+#12=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#11));
+#13=IFCPRODUCTDEFINITIONSHAPE($,$,(#12));
+#20=IFCROOF('R',$,'Flat',$,$,#4,#13,$,.FLAT_ROOF.);
+#30=IFCCARTESIANPOINT((0.,0.,-1.));
+#31=IFCAXIS2PLACEMENT3D(#30,$,$);
+#32=IFCLOCALPLACEMENT(#4,#31);
+#40=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);
+#41=IFCEXTRUDEDAREASOLID(#40,#6,#1,3.);
+#42=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#41));
+#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));
+#50=IFCOPENINGELEMENT('O',$,'Opening',$,$,#32,#43,$,.OPENING.);
+#60=IFCRELVOIDSELEMENT('V',$,$,$,#20,#50);
+ENDSEC;
+END-ISO-10303-21;`
+
+it('leaves holes empty even with void bodies present and includes the rim and corners', async () => {
+  const model = await (await runtime).open(new TextEncoder().encode(cutRoof))
+  try {
+    const points = [[10, -2], [9, -2], [11, -1], [12, -2], [7, 0], [13.01, -2], [10, -2]] as const
+    const hit = { slabId: 20n, top: 7.25, underside: 7 }
+    const expected = [null, hit, hit, hit, hit, null, null]
+    expect(model.edit.roofAt({ roofId: 20, points })).toEqual(expected)
+    const { renderData } = model.prepareEditedGeometry({ scopes: ['building', 'void'], modelOrigin: [22, 3, -4] })
+    expect(renderData.instances.count).toBeGreaterThan(1)
+    expect(roofAtGeometry({ renderData, productIds: [20], points })).toEqual(expected)
+    expect(() => model.edit.roofAt({ roofId: 50, points })).toThrow(IfcInvalidArgumentError)
+  } finally { model.close() }
+})
+
+it('resolves mapped slabs by batch-local entity index and restores each preparation origin', async () => {
+  const mapped = readFileSync(new URL('../../../src/slopifc/testing/geometry.ifc.txt', import.meta.url), 'utf8')
+    .replaceAll('IFCCOLUMN(', 'IFCSLAB(').replaceAll('.COLUMN.', '.ROOF.')
+  const model = await (await runtime).open(new TextEncoder().encode(mapped))
+  try {
+    const productIds = [100n, 4294967396n]
+    const points = [[1002000, 2000000], [1001000, 2000000], [1000000, 2000000]] as const
+    const expected = [{ slabId: 4294967396n, top: 3000, underside: 0 }, null, { slabId: 100n, top: 3000, underside: 0 }]
+    const batches = productIds.map(id => model.prepareEditedGeometry({ expressIDs: [id] }).renderData)
+    expect(batches[0]!.modelOrigin).not.toEqual(batches[1]!.modelOrigin)
+    for (const renderData of [batches, model.prepareEditedGeometry().renderData, model.iterEditedGeometry({ targetBytes: 1024 })]) {
+      expect(roofAtGeometry({ renderData, productIds, points, metresPerUnit: 0.001 })).toEqual(expected)
+    }
+    expect(model.edit.roofAt({ roofId: productIds[0]!, points })).toEqual([null, null, expected[2]])
+  } finally { model.close() }
+})
+
+it('cuts a vertical opening through an imported sloping component of a roof', async () => {
+  // Sweep a YZ section along X. The lower surface rises 0.25 m per metre along Y.
+  const slope = cutRoof.replace('#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,6.,4.);', `
+#100=IFCCARTESIANPOINT((-2.,-0.5));
+#101=IFCCARTESIANPOINT((2.,0.5));
+#102=IFCCARTESIANPOINT((2.,0.75));
+#103=IFCCARTESIANPOINT((-2.,-0.25));
+#104=IFCPOLYLINE((#100,#101,#102,#103,#100));
+#105=IFCCARTESIANPOINT((-3.,0.,0.));
+#106=IFCDIRECTION((1.,0.,0.));
+#107=IFCDIRECTION((0.,1.,0.));
+#108=IFCAXIS2PLACEMENT3D(#105,#106,#107);
+#10=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#104);`)
+    .replace('(#10,#6,#1,0.25)', '(#10,#108,#1,6.)')
+    .replace("#20=IFCROOF('R',$,'Flat',$,$,#4,#13,$,.FLAT_ROOF.);", `
+#20=IFCSLAB('S',$,'Slope',$,$,#4,#13,$,.ROOF.);
+#21=IFCROOF('R',$,'Roof',$,$,#4,$,$,.SHED_ROOF.);
+#22=IFCRELAGGREGATES('A',$,$,$,#21,(#20));`)
+  const model = await (await runtime).open(new TextEncoder().encode(slope))
+  try {
+    for (const roofId of [20, 21]) {
+      const hits = model.edit.roofAt({ roofId, points: [[10, -2], [8, -3], [12, -1]] })
+      expect(hits[0]).toBeNull()
+      for (const [i, z] of [[1, 6.75], [2, 7.25]] as const) {
+        expect(hits[i]?.slabId).toBe(20n)
+        expect(hits[i]?.top).toBeCloseTo(z + 0.25, 5)
+        expect(hits[i]?.underside).toBeCloseTo(z, 5)
+      }
+    }
+  } finally { model.close() }
+})
+
+it('includes shared edges and vertices under scaled rotation and ignores vertical faces', async () => {
+  const model = await (await runtime).open(new TextEncoder().encode(cutRoof))
+  const { renderData: base } = model.prepareEditedGeometry({ expressIDs: [20], includeNormals: false })
+  model.close()
+  const origin = [500000, 5000000, 10] as const
+  const angle = 0.43, u = Math.cos(angle) * 3, v = Math.sin(angle) * 3
+  const at = (x: number, y: number) => [origin[0] + u * x - v * y, origin[1] + v * x + u * y] as const
+  const mesh = (id: bigint, z: number, vertices: number[], indices: number[]): IfcRenderData => ({
+    ...base,
+    // Nonzero chunk and index offsets. The indices already include the dummy vertex.
+    vertexChunks: [new Float32Array(), Float32Array.of(0, 0, 0, ...vertices)],
+    indexChunks: [new Uint32Array(), Uint32Array.of(0, 0, 0, ...indices)],
+    geometries: {
+      ...base.geometries, vertexChunkIndices: Uint32Array.of(1), indexChunkIndices: Uint32Array.of(1),
+      vertexOffsets: Uint32Array.of(1), vertexCounts: Uint32Array.of(vertices.length / 3),
+      indexOffsets: Uint32Array.of(3), indexCounts: Uint32Array.of(indices.length),
+    },
+    instances: {
+      ...base.instances, count: 1, geometryIndices: Uint32Array.of(0), entityIndices: Uint32Array.of(0),
+      matrices: Float32Array.of(u, v, 0, 0, -v, u, 0, 0, 0, 0, 2, 0, 0, 0, z, 1),
+    },
+    entities: { expressIDs: BigUint64Array.of(id), typeIDs: Uint16Array.of(1) },
+    modelOrigin: Float64Array.from(origin),
+    worldFromModel: Float64Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...origin, 1),
+  })
+  const a = [0, 0, 0, 1, 0, 0, 1, 1, 1], b = [0, 0, 0, 1, 1, 1, 0, 1, 1]
+  const vertical = mesh(1n, 50, [0, 0, 0, 1, 1, 0, 0.37, 0.37, 1], [1, 2, 3])
+  const points = [at(0, 0), at(0.5, 0.5), at(1, 1), at(0.75, 0.25), at(0.25, 0.75), at(1.01, 1)]
+  const productIds = [1, 2, 3, 4]
+  expect(roofAtGeometry({ renderData: vertical, productIds, points })).toEqual(points.map(() => null))
+  const data = [
+    mesh(3n, 4, a, [1, 2, 3]), mesh(2n, 4, b, [3, 2, 1]), mesh(2n, 3, b, [1, 2, 3]),
+    mesh(4n, -4, b, [1, 2, 3]), vertical,
+  ]
+  for (const renderData of [data, data.slice().reverse()]) {
+    const hits = roofAtGeometry({ renderData, productIds, points })
+    expect(hits.map(hit => hit?.slabId)).toEqual([2n, 2n, 2n, 3n, 2n, undefined])
+    for (const [i, z] of [14, 15, 16, 14.5, 15.5].entries()) {
+      expect(hits[i]?.top).toBeCloseTo(z, 5)
+      expect(hits[i]?.underside).toBeCloseTo(i === 3 ? z : z - 1, 5)
+    }
+  }
+})
+
+it('uses historical worker geometry after deletion', () => {
+  execFileSync('bun', [fileURLToPath(new URL('fixtures/roof-at-worker.mjs', import.meta.url))], { timeout: 30000 })
+}, 35000)

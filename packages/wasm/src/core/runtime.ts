@@ -25,7 +25,12 @@ export async function createSlopIfc(
   planMemoryLayout(readModuleMemoryInfo(module), options.initialMemoryPages, options.maximumMemoryPages)
   // The engine is most of the package, and a page whose sessions run in a
   // worker never needs it on this thread: load it on first use.
-  const load = async () => (await import('./engine.js')).engineFromModule(module, options)
+  // Only direct models expose the synchronous roof query. Keep its triangle
+  // walk out of the parser worker, which sends prepared geometry to the page.
+  const load = async () => {
+    const [{ engineFromModule }, { roofAt }] = await Promise.all([import('./engine.js'), import('./roof-at.js')])
+    return engineFromModule(module, options, undefined, roofAt)
+  }
   const engine: SlopIfcEngine = {
     open: async (input, options) => (await load()).open(input, options),
     createModel: async options => (await load()).createModel(options),
