@@ -36,3 +36,32 @@ for (const [prefix, rest] of [
     }
   }
 }
+
+// A header-only edit can move an otherwise unchanged row across lines.
+const original = Buffer.from(
+  "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n" +
+  "FILE_NAME('','',('Old\nline 2\nline 3'),(''),'','','');\n" +
+  "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#73=IFCDIRECTION((nan,0.));" + end,
+)
+for (const worker of [false, true]) {
+  const session = await runtime.openSession(original, { worker })
+  try {
+    await assert.rejects(session.validate(), new RegExp('line 10, byte offset ' + original.indexOf('nan') + ', #73'))
+    await session.stampHeader({ timestamp: '2008-04-10T14:00:00', authors: ['Anne'], originatingSystem: 'CAD' })
+    await assert.rejects(session.validate(), (e) => {
+      assert.match(e.message, /ERR_INVALID_STATE.*view: MalformedToken/)
+      assert.doesNotMatch(e.message, /byte offset|at line/)
+      return true
+    })
+    const saved = Buffer.from(await session.save())
+    assert.notEqual(saved.indexOf('nan'), original.indexOf('nan'))
+    const reopened = await runtime.openSession(saved, { worker })
+    try {
+      await assert.rejects(reopened.validate(), new RegExp('line 8, byte offset ' + saved.indexOf('nan') + ', #73'))
+    } finally {
+      await reopened.dispose()
+    }
+  } finally {
+    await session.dispose()
+  }
+}

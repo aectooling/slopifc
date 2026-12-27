@@ -259,12 +259,18 @@ test "only the unchanged pin reports physical validation offsets" {
     const original = try model.acquire();
     defer original.releaseLocked();
     try model.overlay.begin();
+    try header.stage(&model.overlay, model.base(), .{ .timestamp = "2026-11-23T10:00:00", .authors = &.{"Anne"}, .originating_system = "CAD" });
+    _ = try model.overlay.commit(model.base());
+    const stamped = try model.acquire();
+    defer stamped.releaseLocked();
+    _ = try model.overlay.undo();
+    try model.overlay.begin();
     try model.replace(1, "#1=IFCCARTESIANPOINT((12345.,0.));");
     _ = try model.overlay.commit(model.base());
     const changed = try model.acquire();
     defer changed.releaseLocked();
 
-    for ([_]*pin.Snapshot{ original, changed }) |snapshot| {
+    for ([_]*pin.Snapshot{ original, stamped, changed }) |snapshot| {
         var borrow = try pin.Borrow.begin(snapshot);
         defer borrow.end();
         var detail: @import("../parser/record_store.zig").OpenErrorDetail = .{};

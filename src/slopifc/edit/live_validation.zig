@@ -177,9 +177,10 @@ pub const LiveSource = struct {
     /// row itself can give a physical position in the input file.
     fn describeFailure(self: *const LiveSource, detail: *OpenErrorDetail, err: anyerror) void {
         const row = self.failed_row orelse return;
-        const reader = self.borrow.reader();
-        if (reader.overlay) |overlay| if (!overlay.baseReadable() or overlay.header != null) return;
-        const store = reader.file;
+        // The row reader can omit a header-only overlay. Its replacement
+        // may change both byte offsets and line numbers of every record.
+        if (self.borrow.snapshot.overlay()) |overlay| if (!overlay.baseReadable() or overlay.header != null) return;
+        const store = self.borrow.reader().file;
         const original = store.recordAt(row.slot) orelse return;
         if (original.ptr != self.tokens.buf.ptr or original.len != self.tokens.buf.len) return;
         const reason = switch (err) {

@@ -78,6 +78,33 @@ def test_validation_identifies_the_malformed_value():
     assert issue["byte_offset"] == source.index(b"nan")
 
 
+@pytest.mark.parametrize("version", [1, 2])
+def test_unedited_live_validation_locates_the_same_token_as_the_reader(version):
+    source = (HEAD + "#73=IFCDIRECTION((nan,0.));\n" + END).encode()
+    with slopifc.open_bytes(source) as reader:
+        issue, = reader.validate()["diagnostics"]
+    assert (issue["instance_id"], issue["byte_offset"]) == ("73", source.index(b"nan"))
+    with slopifc.open_for_edit_bytes(source) as owner:
+        with pytest.raises(slopifc.IfcEditError) as error:
+            owner.validate(budget_version=version)
+        stopped = owner.validate(work_budget=0, budget_version=version)
+        assert stopped["verdict"] == "indeterminate"
+        assert any(d["name"] == "work_budget_exhausted" for d in stopped["diagnostics"])
+    assert error.value.code == "invalid_value"
+    assert f"MalformedToken at line 8, byte offset {issue['byte_offset']}, #73" in str(error.value)
+
+
+def test_live_validation_omits_stale_locations_after_header_stamp():
+    source = (HEAD + "#73=IFCDIRECTION((nan,0.));\n" + END).encode()
+    with slopifc.open_for_edit_bytes(source) as owner:
+        owner.stamp_header(dict(timestamp="2008-04-10T14:00:00", authors=["Anne"], originating_system="CAD"))
+        with pytest.raises(slopifc.IfcEditError) as error:
+            owner.validate()
+    assert error.value.code == "invalid_value"
+    assert "MalformedToken" in str(error.value)
+    assert "byte offset" not in str(error.value) and "at line" not in str(error.value)
+
+
 @pytest.mark.parametrize(("before", "after", "category", "reason"), [
     ("(", "nan /* #99 */\n,0.)", "parse_error", "parameter list"),
     ("(", "1E999,0.)", "invalid_value", "outside the supported range"),

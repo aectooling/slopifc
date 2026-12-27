@@ -7,6 +7,28 @@ internal static class OpenDiagnosticChecks
     {
         const string head = "ISO-10303-21;\r\nHEADER;\r\nFILE_SCHEMA(('IFC4'));\r\nENDSEC;\r\nDATA;\r\n";
         const string end = "\r\nENDSEC;\r\nEND-ISO-10303-21;";
+        var start = "\uFEFF" + head + "#73=IFCDIRECTION((";
+        var source = Encoding.UTF8.GetBytes(start + "nan,0.));" + end);
+        using (var reader = IfcModel.Open(source))
+        using (var owner = IfcEditModel.Open(source))
+        {
+            var diagnostic = reader.Validate().GetProperty("diagnostics")[0];
+            var position = diagnostic.GetProperty("byte_offset").GetInt32();
+            check(diagnostic.GetProperty("instance_id").GetString() == "73" &&
+                position == Encoding.UTF8.GetByteCount(start), diagnostic.ToString());
+            // Explicit work budget selects v1. Unlimited validation uses v2.
+            foreach (var budget in new ulong?[] { 1000, null })
+            {
+                try { owner.Validate(workBudget: budget); check(false, "expected live validation failure"); }
+                catch (IfcEditException e)
+                {
+                    check(e.Code == IfcEditErrorCode.InvalidValue &&
+                        e.Message.Contains($"MalformedToken at line 6, byte offset {position}, #73"), e.Message);
+                }
+            }
+            check(owner.Validate(workBudget: 0).GetProperty("verdict").GetString() == "indeterminate",
+                "a zero budget stops before decoding the bad row");
+        }
         foreach (var (prefix, suffix, reason) in new[]
         {
             ("#73=IFCWALL('D:", @"\Office');", @"\O is not a STEP escape"),
