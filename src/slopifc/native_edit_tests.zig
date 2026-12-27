@@ -356,20 +356,36 @@ test "a path that does not answer holds up no other save or look" {
     }
 }
 
+const WindowsSave = struct {
+    status: Status = .invalid_argument,
+    outcome: ?*publication.Outcome = null,
+    err: ?*native.testing.EditError = null,
+
+    fn deinit(self: WindowsSave) void {
+        if (self.outcome) |outcome| outcome.release();
+        native.slopifc_native_edit_error_release(self.err);
+    }
+
+    fn success(self: WindowsSave) !*publication.Outcome {
+        try eq(Status.ok, self.status);
+        try expect(self.err == null);
+        return self.outcome orelse error.MissingOutcome;
+    }
+};
+
 // Reserve the MSVC default stack explicitly. Zig's test executable can give
 // ordinary worker threads a much larger reserve, masking debug DLL overflows.
-fn windowsSave(owner: *session.Owner, name: []const u8) !*publication.Outcome {
+fn windowsSave(owner: *session.Owner, name: []const u8) !WindowsSave {
     const w = std.os.windows;
     const Caller = struct {
         owner: *session.Owner,
         name: []const u8,
-        status: Status = .invalid_argument,
-        outcome: ?*publication.Outcome = null,
+        result: WindowsSave = .{},
 
         extern "kernel32" fn CreateThread(?*anyopaque, usize, *const fn (*@This()) callconv(.winapi) u32, *@This(), u32, ?*u32) callconv(.winapi) ?w.HANDLE;
 
         fn run(self: *@This()) callconv(.winapi) u32 {
-            self.status = native.slopifc_native_edit_save_publish_path_ex(self.owner, self.name.ptr, self.name.len, null, null, null, 0, &self.outcome, null);
+            self.result.status = native.slopifc_native_edit_save_publish_path_ex(self.owner, self.name.ptr, self.name.len, null, null, null, 0, &self.result.outcome, &self.result.err);
             return 0;
         }
     };
@@ -378,8 +394,28 @@ fn windowsSave(owner: *session.Owner, name: []const u8) !*publication.Outcome {
     const thread = Caller.CreateThread(null, 1024 * 1024, Caller.run, &caller, stack_size_param_is_a_reservation, null) orelse return error.ThreadCreationFailed;
     defer w.CloseHandle(thread);
     try eq(w.NTSTATUS.WAIT_0, w.ntdll.NtWaitForSingleObject(thread, .FALSE, null));
-    try eq(Status.ok, caller.status);
-    return caller.outcome orelse error.MissingOutcome;
+    return caller.result;
+}
+
+fn windowsReadOnlySave(box: Harness, owner: *session.Owner, name: []const u8, previous: *publication.Outcome) !void {
+    const Win = struct {
+        extern "kernel32" fn SetFileAttributesW([*:0]const u16, u32) callconv(.winapi) std.os.windows.BOOL;
+    };
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, previous.name);
+    defer a.free(wide);
+    try expect(Win.SetFileAttributesW(wide.ptr, 1).toBool()); // FILE_ATTRIBUTE_READONLY
+    defer _ = Win.SetFileAttributesW(wide.ptr, 0x80); // FILE_ATTRIBUTE_NORMAL
+
+    const saved_revision = owner.overlay.saved_revision;
+    try editLabel(owner);
+    const refused = try windowsSave(owner, name);
+    defer refused.deinit();
+    try eq(Status.replacement_failed, refused.status);
+    try expect(refused.outcome == null and refused.err != null);
+    try expect(std.mem.startsWith(u8, try refused.err.?.view.reason.slice(), "DestinationReadOnly:"));
+    try expect(owner.overlay.dirty());
+    try eq(saved_revision, owner.overlay.saved_revision);
+    try box.holds("target.ifc", previous.view.sha256);
 }
 
 test "Windows saves new and existing files on a 1 MiB caller stack" {
@@ -392,9 +428,11 @@ test "Windows saves new and existing files on a 1 MiB caller stack" {
     defer a.free(name);
     for (0..2) |i| {
         if (i == 1) try editName(owner);
-        const outcome = try windowsSave(owner, name);
-        defer outcome.release();
+        const saved = try windowsSave(owner, name);
+        defer saved.deinit();
+        const outcome = try saved.success();
         try box.holds("target.ifc", outcome.view.sha256);
+        if (i == 1) try windowsReadOnlySave(box, owner, name, outcome);
     }
     const missing = try box.name("missing/target.ifc");
     defer a.free(missing);
@@ -426,8 +464,11 @@ test "Windows saves through a dangling link on a 1 MiB caller stack" {
     defer seen.release();
     try expect(direct.destination.sameKey(seen.destination));
     const saved = try windowsSave(owner, alias);
-    defer saved.release();
-    try box.holds("target.ifc", saved.view.sha256);
+    defer saved.deinit();
+    const outcome = try saved.success();
+    try box.holds("target.ifc", outcome.view.sha256);
+    try windowsReadOnlySave(box, owner, alias, outcome);
+    try box.only(&.{ "target.ifc", "sub", "alias.ifc" });
     const after = try publication.PathIdentity.capture(alias);
     defer after.release();
     try expect(direct.destination.sameKey(after.destination));
