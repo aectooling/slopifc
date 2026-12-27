@@ -355,6 +355,15 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             render_data_bytes: usize = 0,
             render_capacity_bytes: usize = 0,
             products: geom.diagnostics.Coverage = .{},
+
+            pub fn setProducts(self: *Result, products: geom.diagnostics.Coverage) void {
+                self.products = products;
+                if (@hasField(RenderDescriptor, "products_with_body")) {
+                    self.render.products_with_body = products.with_body;
+                    self.render.products_emitted = products.emitted;
+                    self.render.products_left_out = products.left_out;
+                }
+            }
         };
         pub const BuildError = geom.Error || error{ Parse, InvalidOptions };
         const RenderBuildError = BuildError || error{Cancelled};
@@ -4362,12 +4371,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             }
             result.render_data_bytes = renderStorageBytes(&storage);
             result.render_capacity_bytes = render_budget.retained_bytes;
-            result.products = geom.diagnostics.Coverage.of(&report.?.counts).since(products_before);
-            if (@hasField(RenderDescriptor, "products_with_body")) {
-                result.render.products_with_body = result.products.with_body;
-                result.render.products_emitted = result.products.emitted;
-                result.render.products_left_out = result.products.left_out;
-            }
+            result.setProducts(geom.diagnostics.Coverage.of(&report.?.counts).since(products_before));
             return result;
         }
     };

@@ -274,6 +274,7 @@ pub const Iterator = struct {
         }
         // Best effort can exclude every product of a batch; that batch is not
         // the end of the stream, so keep building until rows are exhausted.
+        const products_before = self.products;
         while (self.next_row != self.file.instanceCount()) {
             if (self.checked.cancelled()) {
                 self.report.fatal(.cancelled);
@@ -326,6 +327,9 @@ pub const Iterator = struct {
                 self.backing.destroy(batch);
                 continue;
             }
+            // Report everything since the previous returned batch, including
+            // skipped empty batches. Only the iterator sees trailing exclusions.
+            batch.result.setProducts(self.products.since(products_before));
             self.ledger.references += 1;
             self.ledger.bytes += batch.retainedBytes();
             self.ledger.peak = @max(self.ledger.peak, self.ledger.bytes);
