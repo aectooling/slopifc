@@ -52,13 +52,17 @@ coordinate through station offsets and cached parent translations.
 It subtracts the two origins before rounding the distance. This keeps
 the tolerance boundary inclusive even when the move is a few nanometres
 at a survey northing.
-STEP origin coordinates, station distances and offsets retain up to 64
-significant digits. Even a tiny rounding error in a unit axis can move a
-distant child. Comparison normalizes axes in extended precision after
-composing rotations to prevent scale drift along long chains.
+STEP origin coordinates, station distances, offsets and direction ratios
+retain up to 64 significant digits. Even a tiny rounding error in a unit
+axis can move a distant child. Station tangents and parent axes retain
+the remainder from normalization when applied to a distance. Comparison
+renormalizes composed axes to prevent scale drift along long chains.
 
 Comparison converts declared context precision to metres using the
-project's extended-precision SI prefix or nested conversion factors.
+project's SI prefix and nested conversion factors. It combines length
+factors as checked decimal products before converting to binary, so
+1000 millimetres and one metre have the same scale. Factors or products
+that exceed the decimal representation use extended precision.
 A declared precision of 0.09 mm therefore gives the same tolerance as
 an explicit 0.00009 m override.
 Only positive, finite STEP reals can supply context precision. A malformed
@@ -86,10 +90,9 @@ length at most 1e-12. This angular cutoff is independent of the placement
 tolerance. Even when two directions are well separated, rounding their
 ratios before taking the cross product can create a small rotation that
 moves a distant child. Comparison uses exact products for small integer
-ratios. Where two products can cancel, it keeps up to 64 significant
-digits per STEP component and subtracts the products before rounding
-the difference. Leading and trailing zero padding does not consume this
-precision. Numeric inputs use extended precision.
+ratios. Where two products can cancel, it retains each multiplication
+remainder through subtraction. Leading and trailing zero padding does
+not consume this precision. Numeric inputs use extended precision.
 
 Near the cutoff, comparison evaluates
 `10^24 * |Axis × RefDirection|² > |Axis|² * |RefDirection|²` with integers.

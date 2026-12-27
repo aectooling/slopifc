@@ -936,6 +936,61 @@ def test_survey_offset_at_adjacent_tolerances(origin, sign, offset, precision):
         check_placement_threshold(source, changed, limit, "override", geometry_tolerance_metres=limit)
 
 
+@pytest.mark.parametrize("precision", ["0.000000001497", "0.00000007767"])
+@pytest.mark.parametrize("parent", [True, False])
+def test_survey_rotation_and_midpoint_at_adjacent_tolerances(precision, parent):
+    # Both constructions land at (500000, 9000000). Compare with a flat
+    # local placement so the same rounding error cannot cancel on both sides.
+    if parent:
+        direction = "4.,3."
+        base = extra("""#16=IFCCARTESIANPOINT((5900000.,1800000.,0.));
+#17=IFCAXIS2PLACEMENT3D(#16,#10,#11);
+#18=IFCLOCALPLACEMENT($,#17);""",
+                     LAMP.replace("((0.,0.,0.))", "((-10.,9000000.,0.))")
+                     .replace("((100.,0.,0.))", "((90.,9000000.,0.))").replace("($,#7,$)", "(#18,#7,$)"))
+    else:
+        direction = "5.,12."
+        base = (LAMP.replace("((0.,0.,0.))", "((-2961540.,692304.,0.))")
+                .replace("((100.,0.,0.))", "((3961540.,17307696.,0.))").replace("(10.)", "(9000004.)"))
+    limit = float(precision)
+    for sign in (-1, 1):
+        for move, changed in adjacent_moves(precision):
+            with localcontext() as ctx:
+                ctx.prec = 50
+                northing = Decimal(9000000) + sign * move
+            source = extra(f"""#10=IFCDIRECTION((0.,0.,1.));
+#11=IFCDIRECTION(({direction},0.));
+#12=IFCCARTESIANPOINT((500000.,{northing},0.));
+#13=IFCAXIS2PLACEMENT3D(#12,#10,#11);
+#15=IFCLOCALPLACEMENT($,#13);
+#30=IFCUNITASSIGNMENT((#31));
+#31=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#40=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,{precision},#5,$);""",
+                           base.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,(#40),#30"))
+            check_placement_threshold(source, changed, limit, "declared")
+            check_placement_threshold(source, changed, limit, "override", geometry_tolerance_metres=limit)
+
+
+@pytest.mark.parametrize("precision", ["0.000000001497", "0.00000007767"])
+def test_metre_and_thousand_millimetres_at_survey_origin(precision):
+    direct = "#31=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);"
+    converted = """#31=IFCCONVERSIONBASEDUNIT(#32,.LENGTHUNIT.,'metre',#33);
+#32=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);
+#33=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(1000.),#34);
+#34=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);"""
+    source = extra(f"""#30=IFCUNITASSIGNMENT((#31));
+{direct}
+#40=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,{precision},#5,$);""",
+                   LAMP.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,(#40),#30")
+                   .replace("((0.,0.,0.))", "((499990.,9000000.,0.))")
+                   .replace("((100.,0.,0.))", "((500090.,9000000.,0.))"))
+    for move, changed in adjacent_moves(precision):
+        target = source.replace(direct, converted).replace("(10.),$,$,$", f"(10.),{-move:f},$,$")
+        for options in [{}, {"geometry_tolerance_metres": float(precision)}]:
+            independent(source, target, changed=changed, categories=["placement"], **options)
+            independent(target, source, changed=changed, categories=["placement"], **options)
+
+
 @pytest.mark.parametrize("first", ["1.,1.", "3.,4."])
 def test_nearby_stations_after_diagonal_prefix(first):
     # Both stations consume the same first segment. Its length may be

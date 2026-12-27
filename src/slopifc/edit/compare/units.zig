@@ -180,11 +180,11 @@ pub fn resolveUnit(evidence: *ev.Evidence, row: pin.Row, depth: u32) anyerror!Un
 }
 
 fn resolveWithScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, placement_scale: ?*f128) anyerror!Unit {
-    var scale: Scale = .{ .plain = 1 };
+    var scale: Scale = if (placement_scale != null) .{ .length = Decimal.one } else .{ .plain = 1 };
     var unit = try resolveScale(evidence, row, depth, &scale, depth != 0 or placement_scale != null);
     if (unit.state == .unresolved) unit.digest = (try evidence.nodeDigest(row.slot)).bytes;
     if (unit.state == .resolved) {
-        if (placement_scale) |out| out.* = scale.plain;
+        if (placement_scale) |out| out.* = if (scale == .length) scale.length.toFloat(f128) else scale.plain;
     }
     return unit;
 }
@@ -195,6 +195,9 @@ const max_depth = 8;
 // prefixes the scale and SI origin share Unit.divisor. Outside that prefix,
 // keep the wide scale through intermediate binary64 subnormals.
 const Scale = union(enum) {
+    // Compose project length factors before rounding to binary. Overflow
+    // falls back to the wide path, unlike a mandatory exact affine scale.
+    length: Decimal,
     plain: f128,
     exact: Decimal,
 };
@@ -213,10 +216,20 @@ fn rankineMultiple(factor: Decimal) ?Decimal {
 }
 
 fn convert(unit: *Unit, scale: *Scale, value: []const u8, temperature: bool, local: Decimal, last_shift: bool) ?void {
-    const factor = if (temperature or scale.* == .exact) Decimal.parse(value) else null;
+    const factor = if (temperature or scale.* != .plain) Decimal.parse(value) else null;
     if (factor) |f| if (f.coefficient <= 0) return null;
     const degrees = if (temperature and factor != null) rankineMultiple(factor.?) else null;
     const divisor: Decimal = if (degrees != null) .{ .coefficient = 18, .exponent = -1 } else Decimal.one;
+    if (scale.* == .length) {
+        if (!temperature and factor != null) {
+            if (scale.length.mul(factor.?)) |product| {
+                scale.length = product;
+                unit.scale = @floatCast(product.toFloat(f128));
+                return;
+            }
+        }
+        scale.* = .{ .plain = scale.length.toFloat(f128) };
+    }
     if (scale.* == .plain) {
         const multiplier = if (degrees) |d| d.toFloat(f128) / divisor.toFloat(f128) else std.fmt.parseFloat(f128, value) catch return null;
         scale.plain *= multiplier;
@@ -270,7 +283,11 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale,
             // All SI prefixes are powers of ten.
             const exponent: i32 = @intFromFloat(@round(@log10(prefix_scale)));
             const decimal: Decimal = .{ .coefficient = 1, .exponent = power * exponent - @as(i32, if (base == 1) 0 else 3) };
-            if (scale.* == .exact) scale.exact = decimal else scale.plain = decimal.toFloat(f128);
+            switch (scale.*) {
+                .length => scale.length = decimal,
+                .exact => scale.exact = decimal,
+                .plain => scale.plain = decimal.toFloat(f128),
+            }
         }
         unit.state = .resolved;
         return unit;
@@ -292,7 +309,7 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale,
             if (offset.kind != .real and offset.kind != .integer) return unit;
             break :blk Decimal.parse(offset.text) orelse return unit;
         } else .{};
-        const last_shift = local.coefficient != 0 and scale.* == .plain;
+        const last_shift = local.coefficient != 0 and scale.* != .exact;
         if (last_shift) scale.* = .{ .exact = Decimal.one };
         const inner = try resolveScale(evidence, inner_row, depth + 1, scale, true);
         if (inner.state != .resolved) return unit;
@@ -327,7 +344,7 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale,
             derived *= std.math.pow(f64, resolved.scale, @floatFromInt(exponent.integer));
         }
         unit.scale = derived;
-        if (scale.* == .exact) scale.exact = Decimal.fromFloat(derived) orelse return unit else scale.plain = derived;
+        if (scale.* == .exact) scale.exact = Decimal.fromFloat(derived) orelse return unit else scale.* = .{ .plain = derived };
         unit.state = .resolved;
         return unit;
     }

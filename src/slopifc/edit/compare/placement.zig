@@ -33,7 +33,7 @@ pub const Transform = struct {
 
     fn toFrame(self: Transform) Frame {
         var out: Frame = .{ .origin = polyline.position(widen(self.origin)) };
-        for (&out.axes, self.axes) |*axis, v| axis.* = widen(v);
+        for (&out.axes, self.axes) |*axis, v| axis.* = polyline.position(widen(v));
         return out;
     }
 
@@ -78,7 +78,7 @@ pub fn checkedCompose(parent: Frame, local: Frame) ?Frame {
     var out = parent;
     const rotated = !std.meta.eql(local.axes, Frame.identity);
     if (rotated) {
-        for (&out.axes, local.axes) |*axis, v| axis.* = polyline.rotate(parent.axes, v);
+        for (&out.axes, local.axes) |*axis, v| axis.* = polyline.translate(@splat(.{}), parent.axes, v);
     }
     if (!rigidBasis(out)) return null;
     // Products of rounded rotations accumulate a scale error. Remove it
@@ -237,10 +237,7 @@ pub const Placements = struct {
         const first = lazy.scan(attrs.next() orelse return null) orelse return null;
         const ref = if (three) lazy.scan(attrs.next() orelse return null) orelse return null else first;
         if (attrs.next() != null or (first.kind == .omitted) != (ref.kind == .omitted)) return null;
-        var p = polyline.position(widen(origin.values));
-        if (origin.text) |tokens| {
-            for (&p, tokens) |*v, token| v.* = polyline.Coordinate.fromStep(v.hi, token);
-        }
+        const p = origin.precise();
         if (ref.kind == .omitted) return .{ .origin = p };
         const x = self.localVector(ref, self.table.ids.direction, dim) orelse return null;
         const z = if (three) self.localVector(first, self.table.ids.direction, dim) orelse return null else null;
@@ -294,12 +291,12 @@ pub const Coordinates = struct {
         return true;
     }
 
-    fn wide(self: Coordinates) ?[3]f128 {
-        const tokens = self.text orelse return .{ self.values[0], self.values[1], self.values[2] };
-        var out: [3]f128 = undefined;
-        for (&out, tokens, self.values) |*v, token, value|
-            v.* = if (polyline.exactInteger(value, token)) value else std.fmt.parseFloat(f128, token) catch return null;
-        return out;
+    fn precise(self: Coordinates) Position {
+        var p = polyline.position(widen(self.values));
+        if (self.text) |tokens| {
+            for (&p, tokens) |*v, token| v.* = polyline.Coordinate.fromStep(v.hi, token);
+        }
+        return p;
     }
 };
 
@@ -343,7 +340,7 @@ fn placementFrame(origin: Position, axis: ?Coordinates, direction: ?Coordinates)
         if (vec.dot(cross, cross) != 0) {
             if (a.values[0] == 0 and a.values[1] == 0 and a.values[2] > 0 and cross[0] == 0 and cross[1] > 0)
                 return .{ .origin = origin };
-            return frame(origin, widen(a.values), widen(cross));
+            return frame(origin, polyline.position(widen(a.values)), polyline.position(widen(cross)));
         }
     }
     return preciseFrame(origin, a, b, direction == null);
@@ -353,13 +350,13 @@ fn placementFrame(origin: Position, axis: ?Coordinates, direction: ?Coordinates)
 // Widening already-rounded f64 ratios cannot recover those digits. The
 // products and their squares fit in f128 for every finite STEP f64 input.
 noinline fn preciseFrame(origin: Position, axis: Coordinates, ref: Coordinates, omitted: bool) ?Frame {
-    const a = axis.wide() orelse return null;
-    const b = ref.wide() orelse return null;
+    const a = axis.precise();
+    const b = ref.precise();
     var cross = polyline.cross(a, b);
     // |a x b| / (|a| |b|) is the sine of the angle. Only an omitted
     // linear reference permits a fallback to local Y.
-    const squared = polyline.normSquared(cross);
-    const limit = 1e-24 * polyline.normSquared(a) * polyline.normSquared(b);
+    const squared = polyline.normSquared(polyline.high(cross));
+    const limit = 1e-24 * polyline.normSquared(polyline.high(a)) * polyline.normSquared(polyline.high(b));
     // In f128 a cross component can lose ~12 decimal places at the
     // cutoff. Use the original decimals to decide close calls on either
     // side. The filter only selects the arithmetic, never the tolerance.
@@ -370,21 +367,12 @@ noinline fn preciseFrame(origin: Position, axis: Coordinates, ref: Coordinates, 
         squared > limit;
     if (!usable) {
         if (!omitted) return null;
-        cross = .{ -a[2], 0, a[0] };
-    } else if (axis.text != null and ref.text != null) {
-        // Even away from the cutoff, two same-sign products can cancel
-        // exactly in STEP but leave a spurious component in binary128.
-        for (0..3) |i| {
-            const j = (i + 1) % 3;
-            const k = (i + 2) % 3;
-            if ((a[j] * b[k]) * (a[k] * b[j]) <= 0) continue;
-            cross[i] = cutoff.crossComponent(axis.text.?, ref.text.?, j, k, cross[i]) orelse return null;
-        }
+        cross = .{ a[2].mul(-1), .{}, a[0] };
     }
     return frame(origin, a, cross);
 }
 
-fn frame(origin: Position, axis: Vector, cross: Vector) ?Frame {
+fn frame(origin: Position, axis: Position, cross: Position) ?Frame {
     const z = polyline.unit(axis) orelse return null;
     const y = polyline.unit(cross) orelse return null;
     const result: Frame = .{ .origin = origin, .axes = .{ polyline.cross(y, z), y, z } };
@@ -398,8 +386,8 @@ pub const Delta = struct {
     basis: f64,
 };
 
-fn distance(a: Vector, b: Vector) f128 {
-    return polyline.length(.{ a[0] - b[0], a[1] - b[1], a[2] - b[2] });
+fn distance(a: Position, b: Position) f128 {
+    return polyline.length(.{ a[0].sub(b[0]).hi, a[1].sub(b[1]).hi, a[2].sub(b[2]).hi });
 }
 
 fn originDistance(left: *const Frame, left_scale: f128, right: *const Frame, right_scale: f128) f128 {

@@ -1,4 +1,4 @@
-//! A placement origin can be millions of metres from the model origin.
+//! A unit direction can act on a displacement of millions of metres.
 //! Keep the rounding remainder until after subtracting two positions.
 const std = @import("std");
 const Decimal = @import("../parser/step_decimal.zig");
@@ -32,6 +32,17 @@ pub fn mul(a: Coordinate, b: f128) Coordinate {
     return sum(p, @mulAdd(f128, a.hi, b, -p) + a.lo * b);
 }
 
+pub fn product(a: Coordinate, b: Coordinate) Coordinate {
+    const p = a.mul(b.hi);
+    return if (b.lo == 0) p else p.add(.{ .hi = a.hi * b.lo });
+}
+
+pub fn div(a: Coordinate, b: Coordinate) Coordinate {
+    const q = a.hi / b.hi;
+    const remainder = @mulAdd(f128, -q, b.hi, a.hi) + (a.lo - q * b.lo);
+    return sum(q, remainder / b.hi);
+}
+
 // All powers in the table and all 32-digit chunks are exact in binary128.
 const powers = blk: {
     var result: [33]f128 = undefined;
@@ -46,10 +57,7 @@ fn scale(a: Coordinate, exponent: i32) Coordinate {
     while (n != 0) {
         const chunk = @min(32, n);
         const factor = powers[chunk];
-        if (exponent < 0) {
-            const q = v.hi / factor;
-            v = sum(q, (@mulAdd(f128, -q, factor, v.hi) + v.lo) / factor);
-        } else v = v.mul(factor);
+        v = if (exponent < 0) v.div(.{ .hi = factor }) else v.mul(factor);
         n -= chunk;
     }
     return v;

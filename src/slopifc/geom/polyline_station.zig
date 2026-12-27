@@ -6,12 +6,16 @@ const lazy = @import("../parser/lazy_value.zig");
 const Decimal = @import("../parser/step_decimal.zig");
 const V3 = vec.Vec3;
 pub const Vector = [3]f128;
-pub const Basis = [3]Vector;
+pub const Basis = [3]Position;
 pub const Coordinate = @import("placement_coordinate.zig");
 pub const Position = [3]Coordinate;
 
 pub fn position(v: Vector) Position {
     return .{ .{ .hi = v[0] }, .{ .hi = v[1] }, .{ .hi = v[2] } };
+}
+
+pub fn high(p: Position) Vector {
+    return .{ p[0].hi, p[1].hi, p[2].hi };
 }
 
 pub const max_segments = 4096;
@@ -27,17 +31,23 @@ pub const Frame = struct {
     origin: Position = @splat(.{}),
     axes: Basis = identity,
 
-    pub const identity: Basis = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+    pub const identity: Basis = .{ position(.{ 1, 0, 0 }), position(.{ 0, 1, 0 }), position(.{ 0, 0, 1 }) };
 
     pub fn axes64(self: *const Frame) [3]V3 {
         var out: [3]V3 = undefined;
-        for (&out, self.axes) |*axis, v| axis.* = .{ @floatCast(v[0]), @floatCast(v[1]), @floatCast(v[2]) };
+        for (&out, self.axes) |*axis, v| axis.* = .{ @floatCast(v[0].hi), @floatCast(v[1].hi), @floatCast(v[2].hi) };
         return out;
     }
 };
 
-pub fn cross(a: Vector, b: Vector) Vector {
-    return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+pub fn cross(a: Position, b: Position) Position {
+    var result: Position = undefined;
+    for (0..3) |i| {
+        const j = (i + 1) % 3;
+        const k = (i + 2) % 3;
+        result[i] = a[j].product(b[k]).sub(a[k].product(b[j]));
+    }
+    return result;
 }
 
 pub fn normSquared(v: Vector) f128 {
@@ -62,38 +72,22 @@ pub fn length(v: Vector) f128 {
     return m * refinedRoot(scaled, @sqrt(@as(f64, @floatCast(scaled))));
 }
 
-pub fn unit(v: Vector) ?Vector {
-    // Axis-aligned directions are exact, regardless of scale.
-    const m = @max(@abs(v[0]), @abs(v[1]), @abs(v[2]));
-    if (!(m > 0) or !std.math.isFinite(m)) return null;
+pub fn unit(direction: Position) ?Position {
+    const v = high(direction);
+    const magnitude = length(v);
+    if (!(magnitude > 0) or !std.math.isFinite(magnitude)) return null;
     if ((v[0] == 0 and v[1] == 0) or (v[2] == 0 and (v[0] == 0 or v[1] == 0)))
-        return .{ std.math.sign(v[0]), std.math.sign(v[1]), std.math.sign(v[2]) };
-    // Only extreme STEP ratios need rescaling to obtain a normal f64 seed.
-    const squared = normSquared(v);
-    if (squared >= std.math.floatMin(f64) and squared <= std.math.floatMax(f64))
-        return normalized(v, squared);
-    const scaled: Vector = .{ v[0] / m, v[1] / m, v[2] / m };
-    return normalized(scaled, normSquared(scaled));
-}
+        return position(.{ std.math.sign(v[0]), std.math.sign(v[1]), std.math.sign(v[2]) });
 
-fn normalized(v: Vector, squared: f128) Vector {
-    // A residual scale error after one step can survive inverse rotations
-    // and put a survey-scale child just over the nanometre floor.
-    const seed: f128 = 1 / @sqrt(@as(f64, @floatCast(squared)));
-    const first = seed * (1.5 - 0.5 * squared * seed * seed);
-    const inverse = first * (1.5 - 0.5 * squared * first * first);
-    return .{ v[0] * inverse, v[1] * inverse, v[2] * inverse };
-}
-
-pub fn rotate(axes: Basis, offset: Vector) Vector {
-    var p: Vector = @splat(0);
-    for (axes, offset) |axis, distance| {
-        if (distance == 0) continue;
-        for (&p, axis) |*v, component| {
-            if (component != 0) v.* += distance * component;
-        }
-    }
-    return p;
+    // One Newton correction recovers the length remainder. Keep it and the
+    // quotient remainder until the axis acts on a station or child origin.
+    var squared: Coordinate = .{};
+    for (direction) |c| squared = squared.add(c.product(c));
+    const residual = squared.sub((Coordinate{ .hi = magnitude }).mul(magnitude));
+    const norm: Coordinate = .{ .hi = magnitude, .lo = residual.hi / (2 * magnitude) };
+    var out: Position = undefined;
+    for (&out, direction) |*q, c| q.* = c.div(norm);
+    return out;
 }
 
 pub fn translate(origin: Position, axes: Basis, offset: Position) Position {
@@ -101,7 +95,7 @@ pub fn translate(origin: Position, axes: Basis, offset: Position) Position {
     for (axes, offset) |axis, distance| {
         if (distance.hi == 0) continue;
         for (&p, axis) |*v, component| {
-            if (component != 0) v.* = v.add(distance.mul(component));
+            if (component.hi != 0) v.* = v.add(distance.product(component));
         }
     }
     return p;
@@ -289,21 +283,29 @@ pub const Station = struct {
             return;
         }
         if (!(span > vec.normalization_tolerance)) return error.Unsupported;
-        var x: Vector = undefined;
+        var direction = position(delta);
+        if (components > 1) {
+            for (&direction, 0..) |*c, i| {
+                if (delta[i] != 0) c.* = Coordinate.fromStep(b.coords[i], b.tokens[i]).sub(Coordinate.fromStep(a.coords[i], a.tokens[i]));
+            }
+        }
+        const x = unit(direction) orelse return error.Unsupported;
         var p: Position = undefined;
         const start = if (snap) &b else &a;
         const along = if (snap) Coordinate{} else self.localDistance();
         for (0..3) |i| {
-            const tangent = if (components == 1) std.math.sign(delta[i]) else delta[i] / span;
-            x[i] = tangent;
             p[i] = Coordinate.fromStep(start.coords[i], start.tokens[i]);
-            if (!snap and tangent != 0) p[i] = p[i].add(along.mul(tangent));
+            if (!snap and x[i].hi != 0) p[i] = p[i].add(along.product(x[i]));
             if (!std.math.isFinite(@as(f64, @floatCast(p[i].hi)))) return error.Unsupported;
         }
-        const left: Vector = .{ -x[1], x[0], 0 };
-        if (normSquared(left) <= vec.normalization_tolerance * vec.normalization_tolerance) return error.Unsupported;
-        const y = unit(left) orelse return error.Unsupported;
+        const left: Position = .{ x[1].mul(-1), x[0], .{} };
+        // For a horizontal tangent, a quarter turn already gives unit Y.
+        const axes: Basis = if (x[2].hi == 0) .{ x, left, Frame.identity[2] } else blk: {
+            if (normSquared(high(left)) <= vec.normalization_tolerance * vec.normalization_tolerance) return error.Unsupported;
+            const y = unit(left) orelse return error.Unsupported;
+            break :blk .{ x, y, cross(x, y) };
+        };
         self.segment_length = span;
-        self.frame = .{ .origin = p, .axes = .{ x, y, cross(x, y) } };
+        self.frame = .{ .origin = p, .axes = axes };
     }
 };

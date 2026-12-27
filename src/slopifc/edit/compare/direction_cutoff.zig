@@ -2,7 +2,6 @@
 //! Each vector may be multiplied by its own positive power of ten. Keep
 //! 38 decimal places from its leading digit, with bounds for longer tails.
 const std = @import("std");
-const Decimal = @import("../../parser/step_decimal.zig");
 
 const digits = 38;
 const scale: comptime_int = std.math.powi(i128, 10, digits) catch unreachable;
@@ -63,54 +62,6 @@ const Vector = struct {
         return @as(i256, a.values[j]) * b.values[k] - @as(i256, a.values[k]) * b.values[j];
     }
 };
-
-// Keep 64 significant digits per operand, independent of the other
-// coordinates' exponents. Even at the 1e-12 cutoff, discarding further
-// digits leaves over 50 digits of absolute accuracy in the unit normal.
-const Ratio = struct {
-    coefficient: i256,
-    exponent: i32,
-
-    fn read(token: []const u8) ?Ratio {
-        const p = Decimal.parts(token) orelse return null;
-        var n: i256 = 0;
-        var used: usize = 0;
-        for ([_][]const u8{ p.high, p.low }) |part| {
-            for (part[0..@min(64 - used, part.len)]) |d| {
-                n = n * 10 + (d - '0');
-                used += 1;
-            }
-        }
-        return .{
-            .coefficient = if (p.negative) -n else n,
-            .exponent = p.exponent + @as(i32, @intCast(p.high.len + p.low.len - used)),
-        };
-    }
-};
-
-// Subtract the two products before rounding. If aligning them overflows
-// 512 bits, their magnitudes differ by more than 24 orders and the
-// ordinary binary128 subtraction has no cancellation to recover.
-pub fn crossComponent(axis: [3][]const u8, ref: [3][]const u8, j: usize, k: usize, binary: f128) ?f128 {
-    const aj = Ratio.read(axis[j]) orelse return null;
-    const ak = Ratio.read(axis[k]) orelse return null;
-    const bj = Ratio.read(ref[j]) orelse return null;
-    const bk = Ratio.read(ref[k]) orelse return null;
-    var lhs = @as(i512, aj.coefficient) * bk.coefficient;
-    var rhs = @as(i512, ak.coefficient) * bj.coefficient;
-    const le = aj.exponent + bk.exponent;
-    const re = ak.exponent + bj.exponent;
-    if (le != re) {
-        const factor = std.math.powi(i512, 10, @abs(le - re)) catch return binary;
-        const larger_exponent = if (le > re) &lhs else &rhs;
-        larger_exponent.* = std.math.mul(i512, larger_exponent.*, factor) catch return binary;
-    }
-    if (lhs == rhs) return 0;
-    const diff = std.math.sub(i512, lhs, rhs) catch return null;
-    var buf: [176]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, "{d}e{d}", .{ diff, @min(le, re) }) catch unreachable;
-    return std.fmt.parseFloat(f128, text) catch null;
-}
 
 // |component| < 10^38, so norm squares and cross components fit in
 // i256. Even after multiplying by 10^24 the fourth powers fit in i640.
