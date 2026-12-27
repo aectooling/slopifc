@@ -74,10 +74,16 @@ pub fn checkedCompose(parent: Frame, local: Frame) ?Frame {
         return out;
     }
     var out = parent;
-    if (!std.meta.eql(local.axes, Frame.identity)) {
+    const rotated = !std.meta.eql(local.axes, Frame.identity);
+    if (rotated) {
         for (&out.axes, local.axes) |*axis, v| axis.* = polyline.translate(@splat(0), parent.axes, v);
     }
     if (!rigidBasis(out)) return null;
+    // Products of rounded rotations accumulate a scale error. Remove it
+    // before caching the parent, retaining even tiny angular components.
+    if (rotated) {
+        for (&out.axes) |*axis| axis.* = polyline.unit(axis.*) orelse return null;
+    }
     out.origin = polyline.translate(parent.origin, parent.axes, local.origin);
     return out;
 }
@@ -304,7 +310,7 @@ pub fn coordinateList(raw: []const u8) ?Coordinates {
         const value = lazy.scan(element) orelse return null;
         tokens[i] = value.text;
         out[i] = switch (value.kind) {
-            .real => value.real,
+            .real => if (polyline.validReal(value.text)) value.real else return null,
             .integer => @floatFromInt(value.integer),
             else => return null,
         };
@@ -367,12 +373,7 @@ noinline fn preciseFrame(origin: Vector, axis: Coordinates, ref: Coordinates, om
             const j = (i + 1) % 3;
             const k = (i + 2) % 3;
             if ((a[j] * b[k]) * (a[k] * b[j]) <= 0) continue;
-            if (cutoff.crossComponent(axis.text.?, ref.text.?, j, k)) |value| {
-                cross[i] = value;
-            } else if (cutoff.crossDirection(axis.text.?, ref.text.?)) |direction| {
-                cross = direction;
-                break;
-            }
+            if (cutoff.crossComponent(axis.text.?, ref.text.?, j, k)) |value| cross[i] = value;
         }
     }
     return frame(origin, a, cross);

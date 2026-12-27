@@ -158,8 +158,10 @@ def test_survey_offsets_preserve_position_and_tolerance(dimension, left_parent, 
 
 @pytest.mark.parametrize("linear", [False, True])
 @pytest.mark.parametrize("millimetres", [False, True])
-@pytest.mark.parametrize(("a", "b"), [(3, 4), (1, 1), (1, 2), (31, 6)])
-def test_inverse_rotations_keep_survey_children_and_cached_parents_precise(linear, millimetres, a, b):
+@pytest.mark.parametrize(("a", "b", "pairs"), [
+    (3, 4, 1), (1, 1, 1), (1, 2, 1), (31, 6, 1), (1, 4, 96), (1, 4, 128),
+])
+def test_inverse_rotations_keep_survey_children_and_cached_parents_precise(linear, millimetres, a, b, pairs):
     # The other fixture shares the first rotation, so its cached frame is
     # also used as a parent. The inverse rotation must undo it exactly enough
     # to distinguish displacements a nanometre either side of 1 mm.
@@ -170,6 +172,14 @@ def test_inverse_rotations_keep_survey_children_and_cached_parents_precise(linea
             .replace("(10.)", "(0.)").replace("($,#7,$)", "(#17,#7,$)"))
     if not linear:
         base = base.replace("IFCLINEARPLACEMENT(#17,#7,$)", "IFCLOCALPLACEMENT(#17,#5)")
+    if pairs > 1:
+        # Extend the first inverse pair up to the 256-link parent limit.
+        parent = 17
+        chain = []
+        for i in range(2 * (pairs - 1)):
+            chain.append(f"#{100 + i}=IFCLOCALPLACEMENT(#{parent},#{13 if i % 2 == 0 else 16});")
+            parent = 100 + i
+        base = extra("\n".join(chain), base.replace("PLACEMENT(#17,", f"PLACEMENT(#{parent},"))
     if millimetres:
         base = extra("""#30=IFCUNITASSIGNMENT((#31));
 #31=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);""", base.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,$,#30"))
@@ -193,6 +203,13 @@ def test_inverse_rotations_keep_survey_children_and_cached_parents_precise(linea
 #21=IFCLIGHTFIXTURE('0000000000000000000000',$,'Other',$,$,#14,$,$,$);""", base)
         options = {"geometry_tolerance_metres": 0.001} if northing in (below, above) else {}
         independent(source, source.replace("$,#8,$", "$,#20,$"), changed=changed, **options)
+        if pairs > 1 and northing == y:
+            # Rotate the last parent by about 1e-14 radian. The child
+            # moves about 90 nm even though the angle alone is tiny.
+            last = f"#{parent}=IFCLOCALPLACEMENT(#{parent - 1},#16);"
+            rotated = extra("""#40=IFCDIRECTION((1.00000000000004,-3.99999999999999,0.));
+#41=IFCAXIS2PLACEMENT3D(#10,#11,#40);""", source.replace(last, last.replace("#16", "#41")))
+            independent(source, rotated, changed=1)
         with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as before:
             revisions(before, before, indexed=True)
             model.commit([(9, 5, Ref(20))])
@@ -329,16 +346,78 @@ def test_inclusive_station_boundary_survives_translation(north, station, correct
         source = extra(f"#12=IFCCARTESIANPOINT((500000.,{north + 1}.25,0.));",
                        source.replace("#2,#3", "#2,#12,#3"))
     check_placement_threshold(source, int(turned))
+    matrix = prepared_linear_matrix(source)
+    assert matrix[:3, 0] == pytest.approx([1, 0, 0] if turned else [0, 1, 0], abs=1e-8)
+    position = [500000, float(end) + 1, 0] if turned else [499999, float(end), 0]
+    assert matrix[:3, 3] == pytest.approx(position, abs=1e-7)
+
+
+def prepared_linear_matrix(source):
     rendered = extra("""#16=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-7,#5,$);
 #17=IFCBLOCK(#5,2.,1.,1.);
 #18=IFCSHAPEREPRESENTATION(#16,'Body','CSG',(#17));
-#19=IFCPRODUCTDEFINITIONSHAPE($,$,(#18));""", source.replace("$,#8,$,$,$", "$,#8,#19,$,$"))
+#19=IFCPRODUCTDEFINITIONSHAPE($,$,(#18));""",
+                     source.replace("$,#8,$,$,$", "$,#8,#19,$,$").replace("$,#15,$,$,$", "$,#15,#19,$,$"))
     with slopifc.open_bytes(rendered.encode()) as file:
         geometry = file.prepare_geometry()
-        matrix = geometry.world_from_model @ geometry.instances.matrices[0]
-        assert matrix[:3, 0] == pytest.approx([1, 0, 0] if turned else [0, 1, 0], abs=1e-8)
-        position = [500000, float(end) + 1, 0] if turned else [499999, float(end), 0]
-        assert matrix[:3, 3] == pytest.approx(position, abs=1e-7)
+        return geometry.world_from_model @ geometry.instances.matrices[0]
+
+
+@pytest.mark.parametrize(("direction", "station"), [((3, 4), 7), ((3, 4, 0), 7), ((0, 3, 4), 12)])
+@pytest.mark.parametrize("north", [0, 6000000])
+@pytest.mark.parametrize("shift", ["-1e-14", "0", "1e-14"])
+def test_diagonal_bend_keeps_tangent_after_midpoint_insertion(direction, station, north, shift):
+    # The first span is exactly one snap allowance shorter than the station.
+    span = station * Decimal("0.99999999999")
+    distance = Decimal(station) + Decimal(shift)
+
+    def point(length, east=0):
+        return ",".join(str(start + length * component / 5)
+                        for start, component in zip((east, north, 0), direction))
+
+    source = extra(f"""#10=IFCCARTESIANPOINT(({point(span, 1000)}));
+#11=IFCCARTESIANPOINT((0.,0.,0.));
+#12=IFCCARTESIANPOINT(({point(span / 2)}));
+#13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({distance}),1.,$,$,#20);
+#14=IFCAXIS2PLACEMENTLINEAR(#13,$,$);
+#15=IFCLINEARPLACEMENT($,#14,$);
+#20=IFCPOLYLINE((#2,#12,#3,#10));""",
+                   LAMP.replace("((0.,0.,0.))", f"(({point(Decimal(0))}))")
+                   .replace("((100.,0.,0.))", f"(({point(span)}))")
+                   .replace("#2,#3", "#2,#3,#10").replace("(10.),$,$,$", f"({distance}),1.,$,$")
+                   .replace("IFCAXIS2PLACEMENT3D(#2", "IFCAXIS2PLACEMENT3D(#11"))
+    check_placement_threshold(source, 0)
+    expected = [v / 5 for v in direction] + [0] * (3 - len(direction))
+    if distance > station:
+        expected = [1, 0, 0]
+    original = prepared_linear_matrix(source)
+    split = prepared_linear_matrix(source.replace("$,#8,$", "$,#15,$"))
+    assert original[:3, 0] == pytest.approx(expected, abs=1e-7)
+    assert split == pytest.approx(original, abs=1e-7)
+
+
+@pytest.mark.parametrize("token", ["1_0.", "0x1.0p1", "+.5", "1.E1_0"])
+def test_placement_numbers_require_one_step_token(token):
+    for source in [
+        LAMP.replace("(10.)", f"({token})"),
+        LAMP.replace("(10.),$", f"(10.),{token}"),
+        LAMP.replace("100.,0.,0.", f"{token},0.,0."),
+        extra(f"#10=IFCDIRECTION(({token},1.,0.));", LAMP.replace("(#6,$,$)", "(#6,$,#10)")),
+    ]:
+        with pytest.raises(ValueError, match="malformed STEP token"):
+            prepared_linear_matrix(source)
+        entries = independent(source, source, unresolved=1, categories=["placement"])
+        assert [row["kind"] for row in entries] == ["unsupported"]
+        with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as pin:
+            for _ in range(2):
+                revisions(pin, pin, unresolved=1, indexed=True, categories=["placement"])
+
+
+@pytest.mark.parametrize("station", ["10", "+10", "1e1", "+1.0E+1", "100.E-1"])
+def test_step_station_number_spellings(station):
+    source = LAMP.replace("(10.),$", f"({station}),-2.E+0")
+    independent(source, LAMP.replace("(10.),$", "(10.),-2."))
+    assert prepared_linear_matrix(source)[:3, 3] == pytest.approx([10, -2, 0])
 
 
 @pytest.mark.parametrize(("options", "approach_changed"), [
@@ -488,6 +567,13 @@ def test_nearly_parallel_parent_preserves_projected_direction(local, axis, ref, 
 
 
 @pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize(("axis", "ref", "scaled_ref"), [
+    ("1.,3.", "0.1,0.3", "4.1,12.3"),
+    # The two cancelling products each exceed a signed 128-bit coefficient.
+    ("1.2345678901234567891,3.7037036703703703673",
+     "0.12345678901234567891,0.37037036703703703673",
+     "5.06172834950617283531,15.18518504851851850593"),
+])
 @pytest.mark.parametrize(("station", "offset", "x", "scaled_x", "limit"), [
     ("1000.", "0.035", "1.E-12", "41.E-12", "0.001"),
     ("284832.65", "10.", "1.E-12", "41.E-12", "0.001"),
@@ -501,12 +587,12 @@ def test_nearly_parallel_parent_preserves_projected_direction(local, axis, ref, 
     ("9000000.3", "1.00000001E-9", "1.0000000000000000000000000001E-12",
      "41.0000000000000000000000000041E-12", "1e-9"),
 ])
-def test_rescaled_parent_cannot_cancel_lateral_move(station, offset, x, scaled_x, limit, local):
+def test_rescaled_parent_cannot_cancel_lateral_move(station, offset, x, scaled_x, limit, local, axis, ref, scaled_ref):
     # Both references project onto X. A small error in the parent's rotation
     # can mimic or cancel a lateral offset far down the child's directrix.
-    source = extra(f"""#10=IFCDIRECTION((0.,1.,3.));
-#11=IFCDIRECTION(({x},0.1,0.3));
-#12=IFCDIRECTION(({scaled_x},4.1,12.3));
+    source = extra(f"""#10=IFCDIRECTION((0.,{axis}));
+#11=IFCDIRECTION(({x},{ref}));
+#12=IFCDIRECTION(({scaled_x},{scaled_ref}));
 #13=IFCAXIS2PLACEMENTLINEAR(#6,#10,#12);
 #14=IFCLINEARPLACEMENT($,#13,$);
 #15=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({station}),$,$,$,#4);
@@ -532,6 +618,24 @@ def test_rescaled_parent_cannot_cancel_lateral_move(station, offset, x, scaled_x
             model.commit([(9, 5, Ref(placement))])
             with model.acquire_view() as edited:
                 revisions(base, edited, changed=changed, indexed=True, **options)
+
+
+@pytest.mark.parametrize(("residual", "changed"), [("1e-28", 0), ("1e-27", 1)])
+def test_wide_direction_products_preserve_real_rotation(residual, changed):
+    # The projected reference has length 1e-12. Its perpendicular change
+    # is residual / sqrt(10), moving the child by about 0.285 or 2.85 nm.
+    z = Decimal("0.37037036703703703673") + Decimal(residual)
+    source = extra(f"""#10=IFCDIRECTION((0.,1.2345678901234567891,3.7037036703703703673));
+#11=IFCDIRECTION((1.E-12,0.12345678901234567891,0.37037036703703703673));
+#12=IFCLINEARPLACEMENT($,#7,$);
+#13=IFCAXIS2PLACEMENTLINEAR(#6,#10,#16);
+#14=IFCLINEARPLACEMENT($,#13,$);
+#15=IFCLINEARPLACEMENT(#14,#18,$);
+#16=IFCDIRECTION((1.E-12,0.12345678901234567891,{z}));
+#17=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(9000000.),$,$,$,#4);
+#18=IFCAXIS2PLACEMENTLINEAR(#17,$,$);""",
+                   LAMP.replace("(#6,$,$)", "(#6,#10,#11)").replace("($,#7,$)", "(#12,#18,$)"))
+    check_placement_threshold(source, changed)
 
 
 @pytest.mark.parametrize("exponent", [-308, 308])

@@ -64,36 +64,52 @@ const Vector = struct {
     }
 };
 
-/// Work with the four relevant operands first. A very small or very
-/// precise third coordinate need not fit the common vector scale.
-pub fn crossComponent(axis: [3][]const u8, ref: [3][]const u8, j: usize, k: usize) ?f128 {
-    const aj = Decimal.parse(axis[j]) orelse return null;
-    const ak = Decimal.parse(axis[k]) orelse return null;
-    const bj = Decimal.parse(ref[j]) orelse return null;
-    const bk = Decimal.parse(ref[k]) orelse return null;
-    const lhs = aj.mul(bk) orelse return null;
-    const rhs = ak.mul(bj) orelse return null;
-    return (lhs.sub(rhs) orelse return null).toFloat(f128);
-}
+// Keep 64 significant digits per operand, independent of the other
+// coordinates' exponents. Even at the 1e-12 cutoff, discarding further
+// digits leaves over 50 digits of absolute accuracy in the unit normal.
+const Ratio = struct {
+    coefficient: i256,
+    exponent: i32,
 
-/// Wider products use the cutoff's common vector scales. Normalization
-/// removes these positive factors. Never use truncated ratios for an axis.
-pub fn crossDirection(axis: [3][]const u8, ref: [3][]const u8) ?[3]f128 {
-    const a = Vector.parse(axis) orelse return null;
-    const b = Vector.parse(ref) orelse return null;
-    if (a.truncated or b.truncated) return null;
-    var cross: [3]f128 = undefined;
-    for (&cross, 0..) |*v, i| {
-        // WASM has no i256-to-f128 conversion. Subtract as integers first
-        // so the two limbs represent the residual, not the large products.
-        const component = a.crossComponent(b, i);
-        const magnitude = @abs(component);
-        const hi: u128 = @truncate(magnitude >> 128);
-        const lo: u128 = @truncate(magnitude);
-        const value = @as(f128, @floatFromInt(hi)) * 0x1p128 + @as(f128, @floatFromInt(lo));
-        v.* = if (component < 0) -value else value;
+    fn read(token: []const u8) ?Ratio {
+        const p = Decimal.parts(token) orelse return null;
+        var n: i256 = 0;
+        var used: usize = 0;
+        for ([_][]const u8{ p.high, p.low }) |part| {
+            for (part[0..@min(64 - used, part.len)]) |d| {
+                n = n * 10 + (d - '0');
+                used += 1;
+            }
+        }
+        return .{
+            .coefficient = if (p.negative) -n else n,
+            .exponent = p.exponent + @as(i32, @intCast(p.high.len + p.low.len - used)),
+        };
     }
-    return cross;
+};
+
+// Subtract the two products before rounding. If aligning them overflows
+// 512 bits, their magnitudes differ by more than 24 orders and the
+// ordinary binary128 subtraction has no cancellation to recover.
+pub fn crossComponent(axis: [3][]const u8, ref: [3][]const u8, j: usize, k: usize) ?f128 {
+    const aj = Ratio.read(axis[j]) orelse return null;
+    const ak = Ratio.read(axis[k]) orelse return null;
+    const bj = Ratio.read(ref[j]) orelse return null;
+    const bk = Ratio.read(ref[k]) orelse return null;
+    var lhs = @as(i512, aj.coefficient) * bk.coefficient;
+    var rhs = @as(i512, ak.coefficient) * bj.coefficient;
+    const le = aj.exponent + bk.exponent;
+    const re = ak.exponent + bj.exponent;
+    if (le != re) {
+        const factor = std.math.powi(i512, 10, @abs(le - re)) catch return null;
+        const larger_exponent = if (le > re) &lhs else &rhs;
+        larger_exponent.* = std.math.mul(i512, larger_exponent.*, factor) catch return null;
+    }
+    if (lhs == rhs) return 0;
+    const diff = std.math.sub(i512, lhs, rhs) catch return null;
+    var buf: [176]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{d}e{d}", .{ diff, @min(le, re) }) catch unreachable;
+    return std.fmt.parseFloat(f128, text) catch null;
 }
 
 // |component| < 10^38, so norm squares and cross components fit in

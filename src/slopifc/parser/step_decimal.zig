@@ -111,7 +111,8 @@ pub fn equalProducts(a: Decimal, b: Decimal, c: Decimal, d: Decimal) bool {
     return aligned_product == if (difference > 0) rhs else lhs;
 }
 
-fn aligned(self: Decimal, exponent: i32) ?i128 {
+/// Coefficient at a common exponent no greater than this number's.
+pub fn aligned(self: Decimal, exponent: i32) ?i128 {
     const power = std.math.powi(i128, 10, self.exponent - exponent) catch return null;
     return std.math.mul(i128, self.coefficient, power) catch null;
 }

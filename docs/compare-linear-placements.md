@@ -6,9 +6,11 @@ pinned view. For IFC4.3 it supports `IfcLinearPlacement` with an
 on an `IfcPolyline`. Parents and children can be linear or local placements.
 
 The distance must be a nonnegative `IfcLengthMeasure` or
-`IfcNonNegativeLengthMeasure`. The polyline must have 2 to 4,097 Cartesian
-points of one dimension, either 2D or 3D. The geometry reader and comparison
-share these station rules.
+`IfcNonNegativeLengthMeasure`. Comparison requires STEP numeric tokens for
+stations, offsets, coordinates and direction ratios. Hexadecimal floats
+and digit separators leave placement unresolved. The polyline must have
+2 to 4,097 Cartesian points of one dimension, either 2D or 3D. The geometry
+reader and comparison share these station rules.
 
 * Measure distance along the segments in 3D, using zero elevation for 2D.
   A two-point line extends beyond the second point. Longer polylines end
@@ -19,10 +21,11 @@ share these station rules.
   contains the station or the direction of an extended line.
 * At a bend use the incoming tangent. Distances within
   `1e-11 * max(1, distance)` model units of a segment end snap to that end.
-  The boundary is inclusive. For axis-aligned runs, both readers compare
-  the original STEP distance and accumulated lengths in decimal arithmetic
-  near the boundary when the values fit the bounded decimal representation.
-  Other runs use extended precision.
+  The boundary is inclusive. Near it, both readers compare the STEP distance
+  and accumulated lengths in decimal arithmetic when they fit the bounded
+  decimal representation. This includes diagonals and slopes whose squared
+  lengths are perfect squares in common decimal units. Other runs use
+  extended precision.
 * Apply longitudinal, lateral and vertical offsets along the tangent,
   horizontal left normal and local up direction, respectively. Longitudinal
   offset translates along the tangent even at a bend. Apply these offsets
@@ -48,10 +51,11 @@ and to the largest displacement of a one-metre basis vector. It has a
 in extended precision, including when a cached parent is reused. Even a
 tiny rounding error in a unit axis can move a distant child. Comparison
 keeps the composed origin and axes in extended precision until it has
-measured the Euclidean distances. It also converts declared context
-precision to metres using the project's extended-precision SI prefix or
-nested conversion factors. A declared precision of 0.09 mm therefore gives
-the same tolerance as an explicit 0.00009 m override.
+measured the Euclidean distances. It normalizes the axes after composing
+rotations to prevent scale drift along long chains. It also converts
+declared context precision to metres using the project's extended-precision
+SI prefix or nested conversion factors. A declared precision of 0.09 mm
+therefore gives the same tolerance as an explicit 0.00009 m override.
 
 For example, a northing of 9,000,000.2 m plus a 0.1 m
 northward offset compares equal to 9,000,000.3 m. The displayed coordinates
@@ -75,9 +79,9 @@ length at most 1e-12. This angular cutoff is independent of the placement
 tolerance. Even when two directions are well separated, rounding their
 ratios before taking the cross product can create a small rotation that
 moves a distant child. Comparison uses exact products for small integer
-ratios. Where two products can cancel, it subtracts the STEP decimal
-products before rounding when they fit the bounded arithmetic. Numeric
-inputs and longer ratios retain the extended-precision calculation.
+ratios. Where two products can cancel, it keeps up to 64 significant
+digits per STEP component and subtracts the products before rounding
+the difference. Numeric inputs use extended precision.
 
 Near the cutoff, comparison evaluates
 `10^24 * |Axis × RefDirection|² > |Axis|² * |RefDirection|²` with integers.

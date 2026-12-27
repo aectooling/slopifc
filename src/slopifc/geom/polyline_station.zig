@@ -3,6 +3,7 @@
 const std = @import("std");
 const vec = @import("vec.zig");
 const lazy = @import("../parser/lazy_value.zig");
+const Tokenizer = @import("../parser/step_tokenizer.zig").LazyTokenizer;
 const Decimal = @import("../parser/step_decimal.zig");
 const V3 = vec.Vec3;
 pub const Vector = [3]f128;
@@ -97,10 +98,18 @@ pub fn exactInteger(value: f64, token: []const u8) bool {
     return value == 0 or (@abs(value) < 0x1p53 and token[token.len - 1] == '.');
 }
 
+// lazy.scan parses integers strictly, but its floating-point fallback also
+// accepts Zig spellings such as 1_0. and 0x1.0p1. Require one STEP real.
+pub fn validReal(text: []const u8) bool {
+    if (text.len == 2 and std.ascii.isDigit(text[0]) and text[1] == '.') return true;
+    var tokens = Tokenizer.init(text);
+    return (tokens.next() catch return false) == .real and tokens.position() == text.len;
+}
+
 pub fn number(v: lazy.Value) ?f128 {
     return switch (v.kind) {
         .integer => @floatFromInt(v.integer),
-        .real => if (exactInteger(v.real, v.text)) v.real else std.fmt.parseFloat(f128, v.text) catch null,
+        .real => if (!validReal(v.text)) null else if (exactInteger(v.real, v.text)) v.real else std.fmt.parseFloat(f128, v.text) catch null,
         else => null,
     };
 }
@@ -146,6 +155,39 @@ pub const Point = struct {
         return end.sub(start);
     }
 
+    // Express all deltas in the same decimal units. The length is decimal
+    // exactly when the sum of squares in those units is a perfect square.
+    fn decimalLength(a: *const Point, b: *const Point) ?Decimal {
+        if (a.dimension != b.dimension or a.tokens[0].len == 0 or b.tokens[0].len == 0) return null;
+        var delta: [3]Decimal = @splat(.{});
+        var exponent: i32 = std.math.maxInt(i32);
+        var count: usize = 0;
+        var axis: usize = 0;
+        for (0..a.dimension) |i| {
+            if (std.mem.eql(u8, a.tokens[i], b.tokens[i])) continue;
+            delta[i] = a.decimalDifference(b, i) orelse return null;
+            if (delta[i].coefficient == 0) continue;
+            exponent = @min(exponent, delta[i].exponent);
+            count += 1;
+            axis = i;
+        }
+        if (count == 0) return null;
+        if (count == 1) return .{
+            .coefficient = std.math.cast(i128, @abs(delta[axis].coefficient)) orelse return null,
+            .exponent = exponent,
+        };
+        // Three squares of signed 128-bit coefficients fit in u256.
+        var sum: u256 = 0;
+        for (delta) |v| {
+            if (v.coefficient == 0) continue;
+            const n: u256 = @abs(v.aligned(exponent) orelse return null);
+            sum += n * n;
+        }
+        const root = std.math.sqrt(sum);
+        if (@as(u256, root) * root != sum) return null;
+        return .{ .coefficient = std.math.cast(i128, root) orelse return null, .exponent = exponent };
+    }
+
     // Subtract cancelling STEP coordinates before rounding the difference.
     fn difference(a: *const Point, b: *const Point, i: usize) f128 {
         const start = a.coords[i];
@@ -160,8 +202,7 @@ pub const Point = struct {
 
 pub const Station = struct {
     distance: Distance,
-    // Axis-aligned segments have decimal lengths. Keep their prefix sum
-    // for inclusive endpoint decisions, until a non-decimal span intervenes.
+    // Keep the exact prefix until a non-decimal or oversized span intervenes.
     prefix: ?Decimal = .{},
     remaining: f128,
     slack: f128,
@@ -175,11 +216,11 @@ pub const Station = struct {
         return .{ .distance = distance, .remaining = distance.value, .slack = endSlack(distance.value) };
     }
 
-    fn endpoint(self: *const Station, a: *const Point, b: *const Point, axis: usize) ?Decimal {
+    fn endpoint(self: *const Station, a: *const Point, b: *const Point) ?Decimal {
         if (self.distance.token.len == 0) return null;
         const prefix = self.prefix orelse return null;
-        var step = a.decimalDifference(b, axis) orelse return null;
-        if (step.coefficient > 0) step.coefficient = -step.coefficient;
+        var step = a.decimalLength(b) orelse return null;
+        step.coefficient = -step.coefficient;
         return prefix.sub(step);
     }
 
@@ -219,11 +260,13 @@ pub const Station = struct {
         // can change an inclusive comparison. The filter only selects the
         // arithmetic. The actual allowance remains 1e-11 * max(1, station).
         var snap = d >= span - self.slack and d <= span + self.slack;
-        if (components == 1 and @abs(d - span) <= 2 * self.slack) {
-            if (self.endpoint(&a, &b, axis)) |end| snap = self.snaps(end) orelse snap;
+        const near_end = @abs(d - span) <= 2 * self.slack;
+        const endpoint_distance = if (near_end or (!two_points and d > span)) self.endpoint(&a, &b) else null;
+        if (near_end) {
+            if (endpoint_distance) |exact| snap = self.snaps(exact) orelse snap;
         }
         if (!two_points and !snap and d > span) {
-            self.prefix = if (components == 1) self.endpoint(&a, &b, axis) else null;
+            self.prefix = endpoint_distance;
             self.remaining -= span;
             return;
         }
