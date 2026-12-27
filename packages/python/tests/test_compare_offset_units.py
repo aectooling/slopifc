@@ -443,23 +443,11 @@ def _scaled_shift(factors, offset, origin=None):
     return _kelvin_chain(*steps, (factors[-1], offset))
 
 
-@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
-@pytest.mark.parametrize(
-    "factors",
-    [
-        ("1.1111111111111112", "0.5"),
-        ("0.5", "1.1111111111111112"),
-        ("0.2777777777777778", "2."),
-        ("2.", "0.2777777777777778"),
-        ("2.2222222222222224", "0.25"),
-        ("0.25", "2.2222222222222224"),
-    ],
-)
-def test_common_suffix_preserves_si_origins(explicit, factors):
-    # The two factors make one Rankine degree in either order. No outer
-    # scale may pair up with a factor inside an already applied shift.
-    factor = "0.5555555555555556"
-    origin = ("1.", "-1.25E16")
+_RANKINE_FACTOR = "0.5555555555555556"
+_SI_ORIGIN = ("1.", "-1.25E16")
+
+
+def _si_origin_cases():
     for suffix in [
         [],
         [("2.", None)],
@@ -472,18 +460,43 @@ def test_common_suffix_preserves_si_origins(explicit, factors):
     ]:
         # The prefix leaves exactly zero or -1 K. The larger values make a
         # one-digit change in the interpretation of the factor observable.
-        split = _kelvin_chain(origin, (factors[0], None), (factors[1], "2.25E16"), *suffix)
-        direct = _kelvin_chain(origin, (factor, "2.25E16"), *suffix)
-        changed = _kelvin_chain(origin, (factor, "22500000000000001.8"), *suffix)
+        direct = _kelvin_chain(_SI_ORIGIN, (_RANKINE_FACTOR, "2.25E16"), *suffix)
+        changed = _kelvin_chain(_SI_ORIGIN, (_RANKINE_FACTOR, "22500000000000001.8"), *suffix)
+        yield suffix, direct, changed
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+def test_common_suffix_preserves_si_origins(explicit):
+    for suffix, direct, changed in _si_origin_cases():
+        shifted = _kelvin_chain(("1.", "1."), (_RANKINE_FACTOR, None), *suffix)
+        _assert_both_orders(direct, changed, explicit, "different")
+        _assert_both_orders(changed, shifted, explicit)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["project", "property"])
+@pytest.mark.parametrize(
+    "factors",
+    [
+        ("1.1111111111111112", "0.5"),
+        ("0.5", "1.1111111111111112"),
+        ("0.2777777777777778", "2."),
+        ("2.", "0.2777777777777778"),
+        ("2.2222222222222224", "0.25"),
+        ("0.25", "2.2222222222222224"),
+    ],
+)
+def test_common_suffix_preserves_si_origins_with_split_factors(explicit, factors):
+    # The two factors make one Rankine degree in either order. No outer
+    # scale may pair up with a factor inside an already applied shift.
+    for suffix, direct, changed in _si_origin_cases():
+        split = _kelvin_chain(_SI_ORIGIN, (factors[0], None), (factors[1], "2.25E16"), *suffix)
         _assert_both_orders(split, direct, explicit)
         _assert_both_orders(split, changed, explicit, "different")
-        _assert_both_orders(direct, changed, explicit, "different")
-        _assert_both_orders(split, _kelvin_chain((factor, None), *suffix), explicit)
-        _assert_both_orders(changed, _kelvin_chain(("1.", "1."), (factor, None), *suffix), explicit)
+        _assert_both_orders(split, _kelvin_chain((_RANKINE_FACTOR, None), *suffix), explicit)
 
         fahrenheit = _kelvin_chain((factors[0], None), (factors[1], "-459.67"), *suffix)
         via_celsius = _kelvin_chain((factors[0], None), (factors[1], "32."), *suffix)
-        _assert_both_orders(fahrenheit, _kelvin_chain((factor, "-459.67"), *suffix), explicit)
+        _assert_both_orders(fahrenheit, _kelvin_chain((_RANKINE_FACTOR, "-459.67"), *suffix), explicit)
         _assert_both_orders(fahrenheit, via_celsius.replace(".KELVIN.", ".DEGREE_CELSIUS."), explicit)
 
 
