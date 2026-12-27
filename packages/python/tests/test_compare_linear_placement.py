@@ -1,6 +1,7 @@
 """IFC4.3 polyline stations on independent files and pinned revisions (#158)."""
 
-from decimal import Decimal
+import math
+from decimal import Decimal, localcontext
 
 import pytest
 
@@ -901,6 +902,86 @@ def check_placement_threshold(source, changed, metres=0.0, tolerance_source="exa
                     assert report.fast_path == (right is after and not full)
                     assert report.summary["tolerance"] == {"metres": metres, "source": tolerance_source}
                     check(report, changed)
+
+
+def adjacent_moves(limit):
+    # Exercise the two neighbouring binary64 distances and the inclusive
+    # decimal boundary itself. Neither neighbour can be absorbed as slack.
+    value = float(limit)
+    return [(Decimal(str(math.nextafter(value, 0))), 0), (Decimal(limit), 0),
+            (Decimal(str(math.nextafter(value, math.inf))), 1)]
+
+
+@pytest.mark.parametrize(("origin", "sign", "offset"), [
+    ("0.", 1, 0), ("9000000.", 1, 0), ("-9000000.3", -1, 0),
+    ("6000000.125", -1, 1), ("-500000.25", 1, 2),
+])
+@pytest.mark.parametrize("precision", ["0.00000007767", "0.000000001497"])
+def test_survey_offset_at_adjacent_tolerances(origin, sign, offset, precision):
+    end = Decimal(origin) + 100
+    base = (LAMP.replace("((0.,0.,0.))", f"(({origin},{origin},{origin}))")
+            .replace("((100.,0.,0.))", f"(({end},{origin},{origin}))")
+            .replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,(#40),#30"))
+    for move, changed in adjacent_moves(precision):
+        offsets = ["$", "$", "$"]
+        offsets[offset] = str(sign * move)
+        source = extra(f"""#30=IFCUNITASSIGNMENT((#31));
+#31=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#40=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,{precision},#5,$);
+#13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.),{','.join(offsets)},#4);
+#14=IFCAXIS2PLACEMENTLINEAR(#13,$,$);
+#15=IFCLINEARPLACEMENT($,#14,$);""", base)
+        limit = float(precision)
+        check_placement_threshold(source, changed, limit, "declared")
+        check_placement_threshold(source, changed, limit, "override", geometry_tolerance_metres=limit)
+
+
+@pytest.mark.parametrize("first", ["1.,1.", "3.,4."])
+def test_nearby_stations_after_diagonal_prefix(first):
+    # Both stations consume the same first segment. Its length may be
+    # irrational (sqrt(2)) or an exact decimal (5).
+    y = first.split(",")[1]
+    base = LAMP.replace("100.,0.,0.", f"{first},0.").replace("#2,#3", "#2,#3,#10").replace("(10.)", "(9000000.)")
+    for move, changed in adjacent_moves("0.00000007767"):
+        with localcontext() as ctx:
+            ctx.prec = 50
+            station = Decimal(9000000) + move
+        source = extra(f"""#10=IFCCARTESIANPOINT((10000000.,{y},0.));
+#13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({station}),$,$,$,#4);
+#14=IFCAXIS2PLACEMENTLINEAR(#13,$,$);
+#15=IFCLINEARPLACEMENT($,#14,$);""", base)
+        check_placement_threshold(source, changed, 7.767e-8, "override", geometry_tolerance_metres=7.767e-8)
+
+
+@pytest.mark.parametrize(("north", "step", "count"), [
+    ("9000000.", "0.04", 240), ("-9000000.125", "-0.07", 255), ("6000000.3", "0.1", 1),
+    ("9000000.012345678901234567890123456789123456789", "0.04", 3),
+])
+@pytest.mark.parametrize("local", [False, True])
+def test_translation_chain_and_flat_coordinate_at_placement_floor(north, step, count, local):
+    rows = [f"#10=IFCCARTESIANPOINT((0.,{north},0.));", "#11=IFCAXIS2PLACEMENT3D(#10,$,$);",
+            "#12=IFCLOCALPLACEMENT($,#11);", f"#13=IFCCARTESIANPOINT((0.,{step},0.));",
+            "#14=IFCAXIS2PLACEMENT3D(#13,$,$);"]
+    parent = 12
+    for i in range(count):
+        rows.append(f"#{100 + i}=IFCLOCALPLACEMENT(#{parent},#14);")
+        parent = 100 + i
+    # A second product shares the chain and exercises cached ancestors.
+    rows.append(f"#19=IFCLIGHTFIXTURE('0000000000000000000000',$,'Other',$,$,#{parent},$,$,$);")
+    base = LAMP.replace("($,#7,$)", f"(#{parent},#7,$)")
+    for sign in (1, -1):
+        for move, changed in adjacent_moves("1e-9"):
+            with localcontext() as ctx:
+                ctx.prec = 70
+                end = Decimal(north) + count * Decimal(step) + sign * move
+            source = extra("\n".join(rows) + f"""
+#16=IFCCARTESIANPOINT((0.,{end},0.));
+#17=IFCAXIS2PLACEMENT3D(#16,$,$);
+#18=IFCLOCALPLACEMENT($,#17);
+#15=IFCLINEARPLACEMENT(#18,#7,$);""", base)
+            if local:
+                source = source.replace("IFCLINEARPLACEMENT(", "IFCLOCALPLACEMENT(").replace(",#7,$);", ",#5);")
+            check_placement_threshold(source, changed)
 
 
 @pytest.mark.parametrize("local", [False, True])

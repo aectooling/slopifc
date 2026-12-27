@@ -120,16 +120,16 @@ pub fn polylineFrameSpan(file: *const IfcFile, line: Entity, distance: polyline_
         const b = polylinePoint(file, ref.value.asRef() orelse return null) orelse return null;
         lookup.advance(a, b, refs.len == 2) catch return null;
         if (lookup.frame) |f| {
-            const p = polyline_station.translate(f.origin, f.axes, shift);
+            const p = polyline_station.translate(f.origin, f.axes, polyline_station.position(shift));
             var origin: V3 = undefined;
             for (&origin, p) |*v, value| {
-                v.* = @floatCast(value);
+                v.* = @floatCast(value.hi);
                 if (!std.math.isFinite(v.*)) return null;
             }
             const axes = f.axes64();
             // Use the very segment chosen by the snap rule. Recomputing
             // lengths from rounded survey coordinates can select its neighbour.
-            const start = distance.value - lookup.remaining;
+            const start = distance.value - lookup.remaining.hi;
             return .{
                 .frame = Mat4.fromBasis(.{ .origin = origin, .x = axes[0], .y = axes[1], .z = axes[2] }),
                 .seg_lo = @floatCast(start),

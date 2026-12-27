@@ -32,10 +32,10 @@ fn reference(p: *Placements, row: pin.Row, index: u32) !u64 {
     return value.ref;
 }
 
-fn offset(p: *Placements, row: pin.Row, index: u32) !f128 {
+fn offset(p: *Placements, row: pin.Row, index: u32) !polyline.Coordinate {
     const value = try attribute(p, row, index);
-    if (value.kind == .omitted) return 0;
-    return polyline.number(value) orelse error.Unsupported;
+    if (value.kind == .omitted) return .{};
+    return polyline.Coordinate.fromStep(polyline.number(value) orelse return error.Unsupported, value.text);
 }
 
 fn coordinates(p: *Placements, id: u64, name: []const u8) !placement.Coordinates {
@@ -68,9 +68,9 @@ fn stationFrame(p: *Placements, expr: pin.Row) !Frame {
     }
     const f = lookup.frame orelse return error.Unsupported;
     // Offsets are in the station frame, before the optional axes.
-    const offsets = [3]f128{ try offset(p, expr, 3), try offset(p, expr, 1), try offset(p, expr, 2) };
+    const offsets = polyline.Position{ try offset(p, expr, 3), try offset(p, expr, 1), try offset(p, expr, 2) };
     const origin = polyline.translate(f.origin, f.axes, offsets);
-    for (origin) |v| if (!std.math.isFinite(@as(f64, @floatCast(v)))) return error.Unsupported;
+    for (origin) |v| if (!std.math.isFinite(@as(f64, @floatCast(v.hi)))) return error.Unsupported;
     return .{ .origin = origin, .axes = f.axes };
 }
 
@@ -88,7 +88,7 @@ fn orientation(p: *Placements, row: pin.Row, linear: bool) !Frame {
     const ref = try direction(p, row, 2);
     if (axis == null and ref == null) return .{};
     if (!linear and (axis == null or ref == null)) return error.Unsupported;
-    return p.oriented(row, .{ 0, 0, 0 }, axis, ref) orelse error.Unsupported;
+    return p.oriented(row, @splat(.{}), axis, ref) orelse error.Unsupported;
 }
 
 pub fn evaluate(p: *Placements, row: pin.Row) !Frame {

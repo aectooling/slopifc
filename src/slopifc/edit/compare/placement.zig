@@ -13,6 +13,7 @@ const vec = @import("../../geom/vec.zig");
 const polyline = @import("../../geom/polyline_station.zig");
 const Frame = polyline.Frame;
 const Vector = polyline.Vector;
+const Position = polyline.Position;
 const ev = @import("evidence.zig");
 const linear = @import("linear_placement.zig");
 const cutoff = @import("direction_cutoff.zig");
@@ -26,12 +27,12 @@ pub const Transform = struct {
 
     fn fromFrame(f: Frame) Transform {
         var out: Transform = .{ .axes = f.axes64() };
-        for (f.origin, 0..) |v, i| out.origin[i] = @floatCast(v);
+        for (f.origin, 0..) |v, i| out.origin[i] = @floatCast(v.hi);
         return out;
     }
 
     fn toFrame(self: Transform) Frame {
-        var out: Frame = .{ .origin = widen(self.origin) };
+        var out: Frame = .{ .origin = polyline.position(widen(self.origin)) };
         for (&out.axes, self.axes) |*axis, v| axis.* = widen(v);
         return out;
     }
@@ -71,13 +72,13 @@ pub fn checkedCompose(parent: Frame, local: Frame) ?Frame {
     if (std.meta.eql(parent.axes, Frame.identity)) {
         if (std.meta.eql(parent.origin, (Frame{}).origin)) return local;
         var out = local;
-        for (&out.origin, parent.origin) |*v, shift| v.* += shift;
+        for (&out.origin, parent.origin) |*v, shift| v.* = v.add(shift);
         return out;
     }
     var out = parent;
     const rotated = !std.meta.eql(local.axes, Frame.identity);
     if (rotated) {
-        for (&out.axes, local.axes) |*axis, v| axis.* = polyline.translate(@splat(0), parent.axes, v);
+        for (&out.axes, local.axes) |*axis, v| axis.* = polyline.rotate(parent.axes, v);
     }
     if (!rigidBasis(out)) return null;
     // Products of rounded rotations accumulate a scale error. Remove it
@@ -193,7 +194,7 @@ pub const Placements = struct {
 
     fn finish(self: *Placements, row: pin.Row, transform: Frame, height: u16) !Result {
         for (transform.origin) |v| {
-            if (!std.math.isFinite(@as(f64, @floatCast(v)) * self.length_scale))
+            if (!std.math.isFinite(@as(f64, @floatCast(v.hi)) * self.length_scale))
                 return self.store(row.slot, .{ .status = .unsupported, .at = row.id, .height = height });
         }
         const result: Result = .{ .status = .ok, .transform = transform, .height = height };
@@ -236,14 +237,17 @@ pub const Placements = struct {
         const first = lazy.scan(attrs.next() orelse return null) orelse return null;
         const ref = if (three) lazy.scan(attrs.next() orelse return null) orelse return null else first;
         if (attrs.next() != null or (first.kind == .omitted) != (ref.kind == .omitted)) return null;
-        const p = origin.wide() orelse return null;
+        var p = polyline.position(widen(origin.values));
+        if (origin.text) |tokens| {
+            for (&p, tokens) |*v, token| v.* = polyline.Coordinate.fromStep(v.hi, token);
+        }
         if (ref.kind == .omitted) return .{ .origin = p };
         const x = self.localVector(ref, self.table.ids.direction, dim) orelse return null;
         const z = if (three) self.localVector(first, self.table.ids.direction, dim) orelse return null else null;
         return self.oriented(row, p, z, x);
     }
 
-    pub fn oriented(self: *Placements, row: pin.Row, origin: Vector, axis: ?Coordinates, ref: ?Coordinates) ?Frame {
+    pub fn oriented(self: *Placements, row: pin.Row, origin: Position, axis: ?Coordinates, ref: ?Coordinates) ?Frame {
         if (self.last_basis) |*last| {
             if (last.slot == row.slot) return .{ .origin = origin, .axes = last.axes };
         }
@@ -322,7 +326,7 @@ pub fn coordinateList(raw: []const u8) ?Coordinates {
 
 /// Numeric callers (merge and authoring) have no STEP text to revisit.
 pub fn axisTransform(origin: vec.Vec3, axis: vec.Vec3, direction: ?vec.Vec3) ?Transform {
-    const result = placementFrame(widen(origin), .{ .values = axis }, if (direction) |d| .{ .values = d } else null) orelse return null;
+    const result = placementFrame(polyline.position(widen(origin)), .{ .values = axis }, if (direction) |d| .{ .values = d } else null) orelse return null;
     return Transform.fromFrame(result);
 }
 
@@ -330,7 +334,7 @@ fn widen(v: vec.Vec3) Vector {
     return .{ v[0], v[1], v[2] };
 }
 
-fn placementFrame(origin: Vector, axis: ?Coordinates, direction: ?Coordinates) ?Frame {
+fn placementFrame(origin: Position, axis: ?Coordinates, direction: ?Coordinates) ?Frame {
     const a = axis orelse Coordinates{ .values = .{ 0, 0, 1 }, .text = .{ "0", "0", "1" } };
     const b = direction orelse Coordinates{ .values = .{ 1, 0, 0 }, .text = .{ "1", "0", "0" } };
     // Even a well-separated pair can have a cancelling cross component.
@@ -348,7 +352,7 @@ fn placementFrame(origin: Vector, axis: ?Coordinates, direction: ?Coordinates) ?
 // Cancellation can lose twelve decimal places even for a valid pair.
 // Widening already-rounded f64 ratios cannot recover those digits. The
 // products and their squares fit in f128 for every finite STEP f64 input.
-noinline fn preciseFrame(origin: Vector, axis: Coordinates, ref: Coordinates, omitted: bool) ?Frame {
+noinline fn preciseFrame(origin: Position, axis: Coordinates, ref: Coordinates, omitted: bool) ?Frame {
     const a = axis.wide() orelse return null;
     const b = ref.wide() orelse return null;
     var cross = polyline.cross(a, b);
@@ -380,7 +384,7 @@ noinline fn preciseFrame(origin: Vector, axis: Coordinates, ref: Coordinates, om
     return frame(origin, a, cross);
 }
 
-fn frame(origin: Vector, axis: Vector, cross: Vector) ?Frame {
+fn frame(origin: Position, axis: Vector, cross: Vector) ?Frame {
     const z = polyline.unit(axis) orelse return null;
     const y = polyline.unit(cross) orelse return null;
     const result: Frame = .{ .origin = origin, .axes = .{ polyline.cross(y, z), y, z } };
@@ -399,12 +403,13 @@ fn distance(a: Vector, b: Vector) f128 {
 }
 
 fn originDistance(left: *const Frame, left_scale: f128, right: *const Frame, right_scale: f128) f128 {
+    var displacement: Vector = undefined;
     if (left_scale == right_scale) {
         if (std.meta.eql(left.origin, right.origin)) return 0;
-        return distance(left.origin, right.origin) * left_scale;
+        for (&displacement, left.origin, right.origin) |*d, a, b| d.* = a.sub(b).hi;
+        return polyline.length(displacement) * left_scale;
     }
-    var displacement: Vector = undefined;
-    for (&displacement, left.origin, right.origin) |*d, a, b| d.* = a * left_scale - b * right_scale;
+    for (&displacement, left.origin, right.origin) |*d, a, b| d.* = a.mul(left_scale).sub(b.mul(right_scale)).hi;
     return polyline.length(displacement);
 }
 

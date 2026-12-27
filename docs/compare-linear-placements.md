@@ -47,15 +47,20 @@ can leave the placement unchanged.
 
 The existing placement tolerance applies to the origin distance in metres
 and to the largest displacement of a one-metre basis vector. It has a
-1e-9 m floor. Comparison normalizes axes and composes parent placements
-in extended precision, including when a cached parent is reused. Even a
-tiny rounding error in a unit axis can move a distant child. Comparison
-keeps the composed origin and axes in extended precision until it has
-measured the Euclidean distances. It normalizes the axes after composing
-rotations to prevent scale drift along long chains. It also converts
-declared context precision to metres using the project's extended-precision
-SI prefix or nested conversion factors. A declared precision of 0.09 mm
-therefore gives the same tolerance as an explicit 0.00009 m override.
+1e-9 m floor. Comparison keeps a rounding remainder for each origin
+coordinate through station offsets and cached parent translations.
+It subtracts the two origins before rounding the distance. This keeps
+the tolerance boundary inclusive even when the move is a few nanometres
+at a survey northing.
+STEP origin coordinates, station distances and offsets retain up to 64
+significant digits. Even a tiny rounding error in a unit axis can move a
+distant child. Comparison normalizes axes in extended precision after
+composing rotations to prevent scale drift along long chains.
+
+Comparison converts declared context precision to metres using the
+project's extended-precision SI prefix or nested conversion factors.
+A declared precision of 0.09 mm therefore gives the same tolerance as
+an explicit 0.00009 m override.
 Only positive, finite STEP reals can supply context precision. A malformed
 declaration is ignored when selecting the strictest valid precision.
 

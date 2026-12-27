@@ -7,6 +7,12 @@ const Decimal = @import("../parser/step_decimal.zig");
 const V3 = vec.Vec3;
 pub const Vector = [3]f128;
 pub const Basis = [3]Vector;
+pub const Coordinate = @import("placement_coordinate.zig");
+pub const Position = [3]Coordinate;
+
+pub fn position(v: Vector) Position {
+    return .{ .{ .hi = v[0] }, .{ .hi = v[1] }, .{ .hi = v[2] } };
+}
 
 pub const max_segments = 4096;
 
@@ -18,7 +24,7 @@ pub fn endSlack(station: anytype) @TypeOf(station) {
 /// Keep the complete basis until the last child has been located. Rounding
 /// even a unit vector to f64 can move a survey-scale child by nanometres.
 pub const Frame = struct {
-    origin: Vector = @splat(0),
+    origin: Position = @splat(.{}),
     axes: Basis = identity,
 
     pub const identity: Basis = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
@@ -79,14 +85,23 @@ fn normalized(v: Vector, squared: f128) Vector {
     return .{ v[0] * inverse, v[1] * inverse, v[2] * inverse };
 }
 
-/// Apply a translation in the moving frame before rounding the origin.
-/// The spacing between f64 northings can exceed the comparison tolerance.
-pub fn translate(origin: Vector, axes: Basis, offset: Vector) Vector {
-    var p = origin;
+pub fn rotate(axes: Basis, offset: Vector) Vector {
+    var p: Vector = @splat(0);
     for (axes, offset) |axis, distance| {
         if (distance == 0) continue;
         for (&p, axis) |*v, component| {
             if (component != 0) v.* += distance * component;
+        }
+    }
+    return p;
+}
+
+pub fn translate(origin: Position, axes: Basis, offset: Position) Position {
+    var p = origin;
+    for (axes, offset) |axis, distance| {
+        if (distance.hi == 0) continue;
+        for (&p, axis) |*v, component| {
+            if (component != 0) v.* = v.add(distance.mul(component));
         }
     }
     return p;
@@ -195,7 +210,7 @@ pub const Station = struct {
     distance: Distance,
     // Keep the exact prefix until a non-decimal or oversized span intervenes.
     prefix: ?Decimal = .{},
-    remaining: f128,
+    remaining: Coordinate,
     slack: f128,
     frame: ?Frame = null,
     /// Length of the segment that supplied the frame. The remaining
@@ -204,7 +219,11 @@ pub const Station = struct {
 
     pub fn init(distance: Distance) ?Station {
         if (!std.math.isFinite(@as(f64, @floatCast(distance.value))) or distance.value < 0) return null;
-        return .{ .distance = distance, .remaining = distance.value, .slack = endSlack(distance.value) };
+        return .{
+            .distance = distance,
+            .remaining = Coordinate.fromStep(distance.value, distance.token),
+            .slack = endSlack(distance.value),
+        };
     }
 
     fn endpoint(self: *const Station, a: *const Point, b: *const Point) ?Decimal {
@@ -213,6 +232,14 @@ pub const Station = struct {
         var step = a.decimalLength(b) orelse return null;
         step.coefficient = -step.coefficient;
         return prefix.sub(step);
+    }
+
+    // When possible subtract the exact decimal prefix in one operation.
+    // Otherwise retain the compensated differences of individual spans.
+    fn localDistance(self: *const Station) Coordinate {
+        const prefix = self.prefix orelse return self.remaining;
+        if (prefix.coefficient == 0) return self.remaining;
+        return Coordinate.fromStep(self.distance.value, self.distance.token).sub(Coordinate.fromDecimal(prefix));
     }
 
     fn snaps(self: *const Station, end: Decimal) ?bool {
@@ -246,7 +273,7 @@ pub const Station = struct {
         if (self.frame != null) return;
         // Axis-aligned segments have an exact span and need no wide divisions.
         const span = if (components == 1) @abs(delta[axis]) else refinedRoot(squared, seed);
-        const d = self.remaining;
+        const d = self.remaining.hi;
         // Near either boundary, rounding even the station itself to f128
         // can change an inclusive comparison. The filter only selects the
         // arithmetic. The actual allowance remains 1e-11 * max(1, station).
@@ -258,17 +285,20 @@ pub const Station = struct {
         }
         if (!two_points and !snap and d > span) {
             self.prefix = endpoint_distance;
-            self.remaining -= span;
+            self.remaining = self.remaining.sub(.{ .hi = span });
             return;
         }
         if (!(span > vec.normalization_tolerance)) return error.Unsupported;
         var x: Vector = undefined;
-        var p: [3]f128 = undefined;
+        var p: Position = undefined;
+        const start = if (snap) &b else &a;
+        const along = if (snap) Coordinate{} else self.localDistance();
         for (0..3) |i| {
             const tangent = if (components == 1) std.math.sign(delta[i]) else delta[i] / span;
             x[i] = tangent;
-            p[i] = if (snap) b.coords[i] else a.coords[i] + tangent * d;
-            if (!std.math.isFinite(@as(f64, @floatCast(p[i])))) return error.Unsupported;
+            p[i] = Coordinate.fromStep(start.coords[i], start.tokens[i]);
+            if (!snap and tangent != 0) p[i] = p[i].add(along.mul(tangent));
+            if (!std.math.isFinite(@as(f64, @floatCast(p[i].hi)))) return error.Unsupported;
         }
         const left: Vector = .{ -x[1], x[0], 0 };
         if (normSquared(left) <= vec.normalization_tolerance * vec.normalization_tolerance) return error.Unsupported;
