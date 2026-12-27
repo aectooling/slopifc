@@ -204,6 +204,37 @@ def test_mixed_ownership_deduplicates_claims_but_counts_parallel_joints():
         assert [loc["id"] for loc in _members(rows)["1"]["locators"]] == ["2", "2", "2", "3"]
 
 
+def test_ifc2x3_nesting_cannot_replace_a_missing_direct_port_owner():
+    common = _pipes("IFC2X3") + JOINT + _owner(1, True) + _owner(3, True)
+    nested = _owner(2).replace("#2,(#12)", "#3,(#12)")
+    with (
+        slopifc.open_for_edit_bytes(_file(common + nested, "IFC2X3")) as bad,
+        slopifc.open_for_edit_bytes(_file(common + _owner(2, True), "IFC2X3")) as good,
+        bad.acquire_view() as x,
+        good.acquire_view() as y,
+    ):
+        for a, b in ((x, y), (y, x)):
+            with slopifc.compare(a, b, categories=["relationships"]) as report:
+                coverage = report.summary["coverage"]["relationships"]
+                assert coverage["state"] == "partial" and coverage["reason"] == "port_ownership"
+                ports = [r for r in report.page()["rows"] if r.get("role") == "PortConnections"]
+                assert {r["from"]["id"] for r in ports} == {"1", "2"}
+                assert not _members(ports)
+
+
+def test_ifc2x3_port_nesting_does_not_conflict_with_direct_owners():
+    owners = "".join(_owner(n, True) for n in (1, 2, 3))
+    nested = "#24=IFCRELNESTS('0000000000000000000024',$,$,$,#13,(#12));\n"
+    with slopifc.open_for_edit_bytes(_file(_pipes("IFC2X3") + JOINT + owners + nested, "IFC2X3")) as model:
+        model.commit([(30, 5, Ref(13))])
+        for start, end in (("original", "current"), ("current", "original")):
+            summary, rows = _compare(model, from_=start, to=end, categories=["relationships"])
+            assert summary["coverage"]["relationships"]["state"] == "complete"
+            assert {k: v["role"] for k, v in _members(rows).items()} == dict.fromkeys(
+                ("1", "2", "3"), "PortConnections"
+            )
+
+
 def test_legacy_owner_move_preserves_the_joint_and_routes_all_three_elements():
     records = JOINT + _owner(2, True) + _pipes("IFC2X3") + _owner(1, True)
     with slopifc.open_for_edit_bytes(_file(records, "IFC2X3")) as model:

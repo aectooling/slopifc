@@ -81,7 +81,8 @@ pub const Side = struct {
                 const row = borrow.rowAt(root.slot).?;
                 const port = self.endpoint(row, 4) orelse continue;
                 try self.claim(&owners, port, self.ownerSlot(row, 5, related_element));
-            } else if (table.is(root.type_id, table.ids.rel_nests)) {
+            } else if (table.schema != .ifc2x3 and table.is(root.type_id, table.ids.rel_nests)) {
+                // IFC2X3 requires IfcPort.ContainedIn even when one port nests another.
                 const row = borrow.rowAt(root.slot).?;
                 const members = lazy.scan(borrow.attribute(row, 5) orelse continue) orelse continue;
                 if (members.kind != .list) continue;

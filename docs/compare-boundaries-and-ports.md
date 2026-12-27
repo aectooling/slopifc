@@ -44,12 +44,12 @@ to check both views.
 
 ## Connected ports
 
-For each view, the comparison looks up each `IfcPort` in two ownership
-relationships. `IfcRelNests` lists ports in `RelatedObjects` with an
-`IfcElement` as `RelatingObject`. `IfcRelConnectsPortToElement`, commonly
-used in IFC2X3, supplies `RelatingPort` and `RelatedElement`. Its owner can
-be any `IfcElement` in IFC2X3. IFC4 and IFC4X3 require an
-`IfcDistributionElement` for this relationship. Repeated claims
+The comparison resolves each port's owner separately in each view.
+IFC2X3 requires `IfcRelConnectsPortToElement` linking `RelatingPort` to an
+`IfcElement` in `RelatedElement`. Nesting between ports leaves this owner
+unchanged. IFC4 and IFC4X3 require an `IfcDistributionElement` for that
+direct relationship and also allow `IfcRelNests` with an `IfcElement` as
+`RelatingObject` and ports in `RelatedObjects`. Repeated claims
 for the same element agree. Direct nesting changes still appear on the nested
 product.
 
