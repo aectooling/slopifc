@@ -24,8 +24,9 @@ reader and comparison share these station rules.
   The boundary is inclusive. Near it, both readers compare the STEP distance
   and accumulated lengths in decimal arithmetic when they fit the bounded
   decimal representation. This includes diagonals and slopes whose squared
-  lengths are perfect squares in common decimal units. Other runs use
-  extended precision.
+  lengths are perfect squares in common decimal units. For other spans,
+  station lookup retains the length remainder when subtracting each span.
+  A collinear vertex on a diagonal should not move a later station.
 * Apply longitudinal, lateral and vertical offsets along the tangent,
   horizontal left normal and local up direction, respectively. Longitudinal
   offset translates along the tangent even at a bend. Apply these offsets
@@ -62,7 +63,9 @@ Comparison converts declared context precision to metres using the
 project's SI prefix and nested conversion factors. It combines length
 factors as checked decimal products before converting to binary, so
 1000 millimetres and one metre have the same scale. Factors or products
-that exceed the decimal representation use extended precision.
+that exceed the decimal representation use extended precision. When
+two compatible units have slightly different scales, comparison retains
+each scale's remainder through subtraction of the two origins in metres.
 A declared precision of 0.09 mm therefore gives the same tolerance as
 an explicit 0.00009 m override.
 Only positive, finite STEP reals can supply context precision. A malformed

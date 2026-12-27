@@ -12,6 +12,7 @@ const lazy = @import("../../parser/lazy_value.zig");
 const siPrefixScale = @import("../../units.zig").siPrefixScale;
 const ev = @import("evidence.zig");
 const Control = @import("control.zig").Control;
+const Coordinate = @import("../../geom/placement_coordinate.zig");
 const Decimal = @import("../../parser/step_decimal.zig");
 
 pub const State = enum(u8) { resolved, contextual, unresolved, absent };
@@ -43,7 +44,7 @@ pub const Units = struct {
     /// Valid declared precisions of geometric contexts, in model length units.
     precision: ?f128 = null,
     /// Retain the project length factor before rounding it for unit reports.
-    placement_scale: f128 = 1,
+    placement_scale: Coordinate = .{ .hi = 1 },
 
     pub fn deinit(self: *Units, a: std.mem.Allocator) void {
         self.entries.deinit(a);
@@ -148,7 +149,7 @@ pub fn resolveProject(a: std.mem.Allocator, evidence: *ev.Evidence, project: pin
             try evidence.work.checkNow(borrow);
             if (std.mem.eql(u8, self.entries.items[i].unit_type, self.entries.items[j].unit_type)) {
                 self.entries.items[i].unit.state = .unresolved;
-                if (std.mem.eql(u8, self.entries.items[i].unit_type, "LENGTHUNIT")) self.placement_scale = 1;
+                if (std.mem.eql(u8, self.entries.items[i].unit_type, "LENGTHUNIT")) self.placement_scale = .{ .hi = 1 };
                 _ = self.entries.orderedRemove(j);
             } else j += 1;
         }
@@ -179,12 +180,17 @@ pub fn resolveUnit(evidence: *ev.Evidence, row: pin.Row, depth: u32) anyerror!Un
     return resolveWithScale(evidence, row, depth, null);
 }
 
-fn resolveWithScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, placement_scale: ?*f128) anyerror!Unit {
+fn resolveWithScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, placement_scale: ?*Coordinate) anyerror!Unit {
     var scale: Scale = if (placement_scale != null) .{ .length = Decimal.one } else .{ .plain = 1 };
     var unit = try resolveScale(evidence, row, depth, &scale, depth != 0 or placement_scale != null);
     if (unit.state == .unresolved) unit.digest = (try evidence.nodeDigest(row.slot)).bytes;
     if (unit.state == .resolved) {
-        if (placement_scale) |out| out.* = if (scale == .length) scale.length.toFloat(f128) else scale.plain;
+        if (placement_scale) |out| out.* = switch (scale) {
+            .length => |d| Coordinate.fromDecimal(d),
+            .wide_length => |v| v,
+            .plain => |v| .{ .hi = v },
+            .exact => unreachable, // The outermost shift consumes the divisor.
+        };
     }
     return unit;
 }
@@ -198,6 +204,7 @@ const Scale = union(enum) {
     // Compose project length factors before rounding to binary. Overflow
     // falls back to the wide path, unlike a mandatory exact affine scale.
     length: Decimal,
+    wide_length: Coordinate,
     plain: f128,
     exact: Decimal,
 };
@@ -216,7 +223,7 @@ fn rankineMultiple(factor: Decimal) ?Decimal {
 }
 
 fn convert(unit: *Unit, scale: *Scale, value: []const u8, temperature: bool, local: Decimal, last_shift: bool) ?void {
-    const factor = if (temperature or scale.* != .plain) Decimal.parse(value) else null;
+    const factor = if (temperature or scale.* == .length or scale.* == .exact) Decimal.parse(value) else null;
     if (factor) |f| if (f.coefficient <= 0) return null;
     const degrees = if (temperature and factor != null) rankineMultiple(factor.?) else null;
     const divisor: Decimal = if (degrees != null) .{ .coefficient = 18, .exponent = -1 } else Decimal.one;
@@ -228,7 +235,16 @@ fn convert(unit: *Unit, scale: *Scale, value: []const u8, temperature: bool, loc
                 return;
             }
         }
-        scale.* = .{ .plain = scale.length.toFloat(f128) };
+        scale.* = .{ .wide_length = Coordinate.fromDecimal(scale.length) };
+    }
+    if (scale.* == .wide_length) {
+        const wide = std.fmt.parseFloat(f128, value) catch return null;
+        const multiplier: Coordinate = if (degrees) |d|
+            Coordinate.fromDecimal(d).div(Coordinate.fromDecimal(divisor))
+        else if (Decimal.validReal(value)) Coordinate.fromStep(wide, value) else .{ .hi = wide };
+        scale.wide_length = scale.wide_length.product(multiplier);
+        unit.scale = @floatCast(scale.wide_length.hi);
+        return;
     }
     if (scale.* == .plain) {
         const multiplier = if (degrees) |d| d.toFloat(f128) / divisor.toFloat(f128) else std.fmt.parseFloat(f128, value) catch return null;
@@ -285,6 +301,7 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale,
             const decimal: Decimal = .{ .coefficient = 1, .exponent = power * exponent - @as(i32, if (base == 1) 0 else 3) };
             switch (scale.*) {
                 .length => scale.length = decimal,
+                .wide_length => unreachable, // Only entered while unwinding nested conversions.
                 .exact => scale.exact = decimal,
                 .plain => scale.plain = decimal.toFloat(f128),
             }

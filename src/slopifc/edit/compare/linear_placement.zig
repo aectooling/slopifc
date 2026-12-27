@@ -40,7 +40,7 @@ fn offset(p: *Placements, row: pin.Row, index: u32) !polyline.Coordinate {
 
 fn coordinates(p: *Placements, id: u64, name: []const u8) !placement.Coordinates {
     const row = try resolve(p, id, name, 1);
-    return placement.coordinateList(p.borrow.attribute(row, 0) orelse return error.Unsupported) orelse error.Unsupported;
+    return placement.coordinateList(p.borrow.attribute(row, 0) orelse return error.Unsupported, row.slot) orelse error.Unsupported;
 }
 
 fn vertex(p: *Placements, id: u64) !polyline.Point {
@@ -88,7 +88,7 @@ fn orientation(p: *Placements, row: pin.Row, linear: bool) !Frame {
     const ref = try direction(p, row, 2);
     if (axis == null and ref == null) return .{};
     if (!linear and (axis == null or ref == null)) return error.Unsupported;
-    return p.oriented(row, @splat(.{}), axis, ref) orelse error.Unsupported;
+    return p.oriented(@splat(.{}), axis, ref) orelse error.Unsupported;
 }
 
 pub fn evaluate(p: *Placements, row: pin.Row) !Frame {

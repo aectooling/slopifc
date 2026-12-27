@@ -971,24 +971,106 @@ def test_survey_rotation_and_midpoint_at_adjacent_tolerances(precision, parent):
             check_placement_threshold(source, changed, limit, "override", geometry_tolerance_metres=limit)
 
 
-@pytest.mark.parametrize("precision", ["0.000000001497", "0.00000007767"])
-def test_metre_and_thousand_millimetres_at_survey_origin(precision):
+def survey_unit_models(base, precision, factor):
     direct = "#31=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);"
-    converted = """#31=IFCCONVERSIONBASEDUNIT(#32,.LENGTHUNIT.,'metre',#33);
+    converted = f"""#31=IFCCONVERSIONBASEDUNIT(#32,.LENGTHUNIT.,'custom',#33);
 #32=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);
-#33=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(1000.),#34);
+#33=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE({factor}),#34);
 #34=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);"""
     source = extra(f"""#30=IFCUNITASSIGNMENT((#31));
 {direct}
 #40=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,{precision},#5,$);""",
-                   LAMP.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,(#40),#30")
-                   .replace("((0.,0.,0.))", "((499990.,9000000.,0.))")
-                   .replace("((100.,0.,0.))", "((500090.,9000000.,0.))"))
+                   base.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,(#40),#30"))
+    return source, source.replace(direct, converted)
+
+
+@pytest.mark.parametrize("precision", ["0.000000001497", "0.00000007767"])
+def test_metre_and_thousand_millimetres_at_survey_origin(precision):
+    base = (LAMP.replace("((0.,0.,0.))", "((499990.,9000000.,0.))")
+            .replace("((100.,0.,0.))", "((500090.,9000000.,0.))"))
+    source, converted = survey_unit_models(base, precision, "1000.")
     for move, changed in adjacent_moves(precision):
-        target = source.replace(direct, converted).replace("(10.),$,$,$", f"(10.),{-move:f},$,$")
+        target = converted.replace("(10.),$,$,$", f"(10.),{-move:f},$,$")
         for options in [{}, {"geometry_tolerance_metres": float(precision)}]:
             independent(source, target, changed=changed, categories=["placement"], **options)
             independent(target, source, changed=changed, categories=["placement"], **options)
+
+
+@pytest.mark.parametrize(("child_axis", "child_ref", "flat_origin", "flat_ref"), [
+    (10, 11, "7.8,14.6", "0.28,0.96"),  # Same directions, different origins.
+    (10, 12, "15.,5.", "1.,0."),  # Inverse rotation.
+    (13, 11, "7.8,14.6", "0.28,0.96"),  # Same X, reversed Z.
+])
+def test_reused_directions_preserve_nested_placements(child_axis, child_ref, flat_origin, flat_ref):
+    source = extra(f"""#10=IFCDIRECTION((0.,0.,1.));
+#11=IFCDIRECTION((0.8,0.6,0.));
+#12=IFCDIRECTION((0.8,-0.6,0.));
+#13=IFCDIRECTION((0.,0.,-1.));
+#14=IFCCARTESIANPOINT(({flat_origin},0.));
+#15=IFCLOCALPLACEMENT($,#16);
+#16=IFCAXIS2PLACEMENT3D(#14,#{child_axis},#17);
+#17=IFCDIRECTION(({flat_ref},0.));
+#18=IFCCARTESIANPOINT((1.,2.,0.));
+#19=IFCAXIS2PLACEMENT3D(#18,#10,#11);
+#20=IFCLOCALPLACEMENT($,#19);
+#21=IFCCARTESIANPOINT((5.,0.,0.));
+#22=IFCAXIS2PLACEMENT3D(#21,#{child_axis},#{child_ref});
+#23=IFCLOCALPLACEMENT(#20,#22);""", LAMP.replace("($,#7,$)", "(#23,#7,$)"))
+    check_placement_threshold(source, 0)
+    check_placement_threshold(source.replace("((5.,0.,0.))", "((5.001,0.,0.))"), 1)
+
+
+@pytest.mark.parametrize(("north", "factor", "precision"), [
+    (7485000, "1000.0000000000002", "0.000000001497"),
+    (15534000, "1000.000000000005", "0.00000007767"),
+    # Significant digits beyond the checked decimal coefficient.
+    (7485000, "1000.00000000000020000000000000000000000001", "0.000000001497"),
+])
+def test_distinct_length_scales_at_survey_origin(north, factor, precision):
+    # Unit matching accepts both declarations, but at this northing their
+    # scale difference alone moves the origin by the declared precision.
+    base = (LAMP.replace("((0.,0.,0.))", f"((-10.,{north}.,0.))")
+            .replace("((100.,0.,0.))", f"((90.,{north}.,0.))"))
+    source, target = survey_unit_models(base, precision, factor)
+    with localcontext() as ctx:
+        ctx.prec = 70
+        metres = north * Decimal(factor) / 1000
+        for move, changed in adjacent_moves(precision):
+            left = source.replace(f",{north}.,", f",{metres - move:f},")
+            for options in [{}, {"geometry_tolerance_metres": float(precision)}]:
+                independent(left, target, changed=changed, categories=["placement"], **options)
+                independent(target, left, changed=changed, categories=["placement"], **options)
+
+
+@pytest.mark.parametrize(("split", "end", "precision", "sign"), [
+    (2000, 6000, "0.00000000218189", -1),
+    (300000, 2000000, "0.000000001497", 1),
+    (300000, 2000000, "0.00000007767", 1),
+])
+@pytest.mark.parametrize("offset", [False, True])
+def test_split_diagonal_preserves_next_station(split, end, precision, sign, offset):
+    # Both stations are on the horizontal span after the diagonal. The
+    # extra collinear vertex changes neither its start nor the distance run.
+    base = (LAMP.replace("100.,0.,0.", f"{end}.,{end}.,0.")
+            .replace("#2,#3", "#2,#3,#11").replace("(10.)", f"({2 * end}.)")
+            .replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,(#40),#30"))
+    for move, changed in adjacent_moves(precision):
+        with localcontext() as ctx:
+            ctx.prec = 50
+            station = f"{2 * end}." if offset else f"{2 * end + sign * move:f}"
+            along = f"{sign * move:f}" if offset else "$"
+        source = extra(f"""#10=IFCCARTESIANPOINT(({split}.,{split}.,0.));
+#11=IFCCARTESIANPOINT(({2 * end}.,{end}.,0.));
+#12=IFCPOLYLINE((#2,#10,#3,#11));
+#13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({station}),$,$,{along},#12);
+#14=IFCAXIS2PLACEMENTLINEAR(#13,$,$);
+#15=IFCLINEARPLACEMENT($,#14,$);
+#30=IFCUNITASSIGNMENT((#31));
+#31=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#40=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,{precision},#5,$);""", base)
+        limit = float(precision)
+        check_placement_threshold(source, changed, limit, "declared")
+        check_placement_threshold(source, changed, limit, "override", geometry_tolerance_metres=limit)
 
 
 @pytest.mark.parametrize("first", ["1.,1.", "3.,4."])

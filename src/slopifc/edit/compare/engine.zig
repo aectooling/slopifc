@@ -943,8 +943,8 @@ fn prepare(run: *Run) !void {
             const r = run.sides[1];
             if (l.units.precision != null and r.units.precision != null and l.length_scale != null and r.length_scale != null) {
                 result.tolerance = @floatCast(@min(
-                    l.units.precision.? * l.units.placement_scale,
-                    r.units.precision.? * r.units.placement_scale,
+                    l.units.placement_scale.mul(l.units.precision.?).hi,
+                    r.units.placement_scale.mul(r.units.precision.?).hi,
                     types.max_tolerance_metres,
                 ));
                 result.tolerance_source = "declared";

@@ -72,6 +72,15 @@ pub fn length(v: Vector) f128 {
     return m * refinedRoot(scaled, @sqrt(@as(f64, @floatCast(scaled))));
 }
 
+// Retain the Newton correction both when normalizing a tangent and when
+// subtracting a passed segment. Splitting a diagonal should not move a station.
+fn correctedLength(direction: Position, magnitude: f128) Coordinate {
+    var squared: Coordinate = .{};
+    for (direction) |c| squared = squared.add(c.product(c));
+    const residual = squared.sub((Coordinate{ .hi = magnitude }).mul(magnitude));
+    return .{ .hi = magnitude, .lo = residual.hi / (2 * magnitude) };
+}
+
 pub fn unit(direction: Position) ?Position {
     const v = high(direction);
     const magnitude = length(v);
@@ -79,12 +88,7 @@ pub fn unit(direction: Position) ?Position {
     if ((v[0] == 0 and v[1] == 0) or (v[2] == 0 and (v[0] == 0 or v[1] == 0)))
         return position(.{ std.math.sign(v[0]), std.math.sign(v[1]), std.math.sign(v[2]) });
 
-    // One Newton correction recovers the length remainder. Keep it and the
-    // quotient remainder until the axis acts on a station or child origin.
-    var squared: Coordinate = .{};
-    for (direction) |c| squared = squared.add(c.product(c));
-    const residual = squared.sub((Coordinate{ .hi = magnitude }).mul(magnitude));
-    const norm: Coordinate = .{ .hi = magnitude, .lo = residual.hi / (2 * magnitude) };
+    const norm = correctedLength(direction, magnitude);
     var out: Position = undefined;
     for (&out, direction) |*q, c| q.* = c.div(norm);
     return out;
@@ -188,6 +192,14 @@ pub const Point = struct {
         return .{ .coefficient = std.math.cast(i128, root) orelse return null, .exponent = exponent };
     }
 
+    fn preciseDelta(a: *const Point, b: *const Point, delta: Vector) Position {
+        var direction = position(delta);
+        for (&direction, 0..) |*c, i| {
+            if (delta[i] != 0) c.* = Coordinate.fromStep(b.coords[i], b.tokens[i]).sub(Coordinate.fromStep(a.coords[i], a.tokens[i]));
+        }
+        return direction;
+    }
+
     // Subtract cancelling STEP coordinates before rounding the difference.
     fn difference(a: *const Point, b: *const Point, i: usize) f128 {
         const start = a.coords[i];
@@ -278,17 +290,20 @@ pub const Station = struct {
             if (endpoint_distance) |exact| snap = self.snaps(exact) orelse snap;
         }
         if (!two_points and !snap and d > span) {
+            if (endpoint_distance != null) {
+                // The exact prefix is authoritative. Only a quick estimate
+                // is needed to decide whether to test the next endpoint.
+                self.remaining = self.remaining.sub(.{ .hi = span });
+            } else {
+                const direction = a.preciseDelta(&b, delta);
+                const step = if (components == 1) direction[axis].mul(std.math.sign(delta[axis])) else correctedLength(direction, span);
+                self.remaining = self.localDistance().sub(step);
+            }
             self.prefix = endpoint_distance;
-            self.remaining = self.remaining.sub(.{ .hi = span });
             return;
         }
         if (!(span > vec.normalization_tolerance)) return error.Unsupported;
-        var direction = position(delta);
-        if (components > 1) {
-            for (&direction, 0..) |*c, i| {
-                if (delta[i] != 0) c.* = Coordinate.fromStep(b.coords[i], b.tokens[i]).sub(Coordinate.fromStep(a.coords[i], a.tokens[i]));
-            }
-        }
+        const direction = if (components == 1) position(delta) else a.preciseDelta(&b, delta);
         const x = unit(direction) orelse return error.Unsupported;
         var p: Position = undefined;
         const start = if (snap) &b else &a;

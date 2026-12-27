@@ -88,6 +88,9 @@ pub fn fromStep(value: f128, token: []const u8) Coordinate {
 }
 
 pub fn fromDecimal(d: Decimal) Coordinate {
+    // Only finite binary64 scales and spans need the compensated path.
+    // Bound the number of chunks even for an extreme input exponent.
+    if (@abs(d.exponent) > 388) return .{ .hi = d.toFloat(f128) };
     const n = @abs(d.coefficient);
     const high: u64 = @truncate(n >> 64);
     const low: u64 = @truncate(n);

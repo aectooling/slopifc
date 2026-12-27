@@ -14,6 +14,7 @@ const polyline = @import("../../geom/polyline_station.zig");
 const Frame = polyline.Frame;
 const Vector = polyline.Vector;
 const Position = polyline.Position;
+const Coordinate = polyline.Coordinate;
 const ev = @import("evidence.zig");
 const linear = @import("linear_placement.zig");
 const cutoff = @import("direction_cutoff.zig");
@@ -106,6 +107,8 @@ pub const Result = struct {
 
 const Pending = struct { row: pin.Row, local: Frame };
 
+const BasisKey = struct { axis: ?u32, ref: ?u32, dimension: usize };
+
 pub const Placements = struct {
     allocator: std.mem.Allocator,
     borrow: *const pin.Borrow,
@@ -116,9 +119,9 @@ pub const Placements = struct {
     memo: std.AutoHashMapUnmanaged(u32, Result) = .empty,
     // Insertion order doubles as the path back down from the parent.
     active: std.AutoArrayHashMapUnmanaged(u32, Pending) = .empty,
-    // Repeated products can share an axis placement. Keep one basis per
+    // Different origins can share the same directions. Keep one basis per
     // pin, after resolving and charging all of the referenced records.
-    last_basis: ?struct { slot: u32, axes: polyline.Basis } = null,
+    last_basis: ?struct { key: BasisKey, axes: polyline.Basis } = null,
     /// During the base census, retain local transforms only on reuse.
     census_seen: ?*std.DynamicBitSetUnmanaged = null,
     visits: u64 = 0,
@@ -241,15 +244,20 @@ pub const Placements = struct {
         if (ref.kind == .omitted) return .{ .origin = p };
         const x = self.localVector(ref, self.table.ids.direction, dim) orelse return null;
         const z = if (three) self.localVector(first, self.table.ids.direction, dim) orelse return null else null;
-        return self.oriented(row, p, z, x);
+        return self.oriented(p, z, x);
     }
 
-    pub fn oriented(self: *Placements, row: pin.Row, origin: Position, axis: ?Coordinates, ref: ?Coordinates) ?Frame {
+    pub fn oriented(self: *Placements, origin: Position, axis: ?Coordinates, ref: ?Coordinates) ?Frame {
+        const key: BasisKey = .{
+            .axis = if (axis) |a| a.slot else null,
+            .ref = if (ref) |r| r.slot else null,
+            .dimension = if (ref) |r| r.dimension else 3,
+        };
         if (self.last_basis) |*last| {
-            if (last.slot == row.slot) return .{ .origin = origin, .axes = last.axes };
+            if (std.meta.eql(last.key, key)) return .{ .origin = origin, .axes = last.axes };
         }
         const result = placementFrame(origin, axis, ref) orelse return null;
-        self.last_basis = .{ .slot = row.slot, .axes = result.axes };
+        self.last_basis = .{ .key = key, .axes = result.axes };
         return result;
     }
 
@@ -258,19 +266,20 @@ pub const Placements = struct {
         const row = self.resolver.row(self.borrow, value.ref) orelse return null;
         if (!self.table.is(row.type_id, expected)) return null;
         var attrs = self.borrow.attributes(row);
-        const vector = coordinateList(attrs.next() orelse return null) orelse return null;
+        const vector = coordinateList(attrs.next() orelse return null, row.slot) orelse return null;
         if (vector.dimension != dim or attrs.next() != null) return null;
         return vector;
     }
 };
 
 pub fn coordinatesFromRaw(raw: []const u8) ?[3]f64 {
-    return (coordinateList(raw) orelse return null).values;
+    return (coordinateList(raw, null) orelse return null).values;
 }
 
 pub const Coordinates = struct {
     values: vec.Vec3,
     dimension: usize = 3,
+    slot: ?u32 = null,
     // Borrowed from the pin only for the duration of frame construction.
     text: ?[3][]const u8 = null,
 
@@ -300,7 +309,7 @@ pub const Coordinates = struct {
     }
 };
 
-pub fn coordinateList(raw: []const u8) ?Coordinates {
+pub fn coordinateList(raw: []const u8, slot: ?u32) ?Coordinates {
     const list = lazy.scan(raw) orelse return null;
     if (list.kind != .list) return null;
     var out: [3]f64 = .{ 0, 0, 0 };
@@ -318,7 +327,7 @@ pub fn coordinateList(raw: []const u8) ?Coordinates {
         };
     }
     if (i < 2) return null;
-    return .{ .values = out, .dimension = i, .text = tokens };
+    return .{ .values = out, .dimension = i, .slot = slot, .text = tokens };
 }
 
 /// Numeric callers (merge and authoring) have no STEP text to revisit.
@@ -390,20 +399,21 @@ fn distance(a: Position, b: Position) f128 {
     return polyline.length(.{ a[0].sub(b[0]).hi, a[1].sub(b[1]).hi, a[2].sub(b[2]).hi });
 }
 
-fn originDistance(left: *const Frame, left_scale: f128, right: *const Frame, right_scale: f128) f128 {
-    var displacement: Vector = undefined;
-    if (left_scale == right_scale) {
+fn originDistance(left: *const Frame, left_scale: Coordinate, right: *const Frame, right_scale: Coordinate) f128 {
+    if (std.meta.eql(left_scale, right_scale)) {
         if (std.meta.eql(left.origin, right.origin)) return 0;
-        for (&displacement, left.origin, right.origin) |*d, a, b| d.* = a.sub(b).hi;
-        return polyline.length(displacement) * left_scale;
+        return distance(left.origin, right.origin) * left_scale.hi;
     }
-    for (&displacement, left.origin, right.origin) |*d, a, b| d.* = a.mul(left_scale).sub(b.mul(right_scale)).hi;
+    // A tiny difference between equivalent unit declarations can move a
+    // survey origin. Retain both scale remainders until after subtraction.
+    var displacement: Vector = undefined;
+    for (&displacement, left.origin, right.origin) |*d, a, b| d.* = a.product(left_scale).sub(b.product(right_scale)).hi;
     return polyline.length(displacement);
 }
 
 /// A near-equal pair of rounded axes can lose the rotation that decides
 /// the comparison. Keep the cached precision through both distances.
-pub fn frameDelta(left: *const Frame, left_scale: f128, right: *const Frame, right_scale: f128) Delta {
+pub fn frameDelta(left: *const Frame, left_scale: Coordinate, right: *const Frame, right_scale: Coordinate) Delta {
     var basis: f128 = 0;
     for (left.axes, right.axes) |a, b| {
         if (!std.meta.eql(a, b)) basis = @max(basis, distance(a, b));
@@ -413,5 +423,5 @@ pub fn frameDelta(left: *const Frame, left_scale: f128, right: *const Frame, rig
 
 /// Numeric transforms used by merge have no cached STEP frame.
 pub fn delta(left: Transform, left_scale: f128, right: Transform, right_scale: f128) Delta {
-    return frameDelta(&left.toFrame(), left_scale, &right.toFrame(), right_scale);
+    return frameDelta(&left.toFrame(), .{ .hi = left_scale }, &right.toFrame(), .{ .hi = right_scale });
 }
