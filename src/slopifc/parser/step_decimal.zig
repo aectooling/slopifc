@@ -1,6 +1,6 @@
-//! Bounded decimal arithmetic for STEP conversion factors and offsets.
-//! Keep coefficient * 10^exponent exact, or let the caller mark the unit
-//! unresolved. No allocation or work proportional to an input exponent.
+//! Bounded decimal arithmetic for STEP units and coordinates.
+//! Keep coefficient * 10^exponent exact or return null. No allocation
+//! or work proportional to an input exponent.
 const std = @import("std");
 const Decimal = @This();
 

@@ -1297,7 +1297,7 @@ fn pairQuiet(run: *Run, pair: identity.Pair, l: pin.Row, r: pin.Row, is_product:
     }
     if (run.categories.contains(.placement) and is_product) {
         const index = ls.table.of(l.type_id).placement;
-        if (hasValue(ls.borrow, l, index) or hasValue(rs.borrow, r, index)) {
+        if (hasPlacement(ls.borrow, l, index) or hasPlacement(rs.borrow, r, index)) {
             if (!run.length_ok) return false;
             const pl = try ls.placements.ofProduct(l);
             const pr = try rs.placements.ofProduct(r);
@@ -1636,13 +1636,22 @@ fn transformText(run: *Run, t: placement.Transform, scale: f64) ![]const u8 {
 /// Composition round-off floor for exact placement comparison.
 const placement_floor: f64 = 1e-9;
 
+// An unparseable ObjectPlacement must reach ofProduct for an unsupported
+// result. Only a missing attribute or an explicit $ can skip evaluation.
+fn hasPlacement(borrow: *const pin.Borrow, row: pin.Row, index: u16) bool {
+    if (index == ev.none16) return false;
+    const raw = borrow.attribute(row, index) orelse return false;
+    const value = lazy.scan(raw) orelse return true;
+    return value.kind != .omitted;
+}
+
 fn placementPair(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.Method, fl: result_mod.Locator, tl: result_mod.Locator, product: u32) !void {
     const result = run.result;
     const ls = &run.sides[0];
     const rs = &run.sides[1];
     const li = ls.table.of(l.type_id).placement;
     const ri = rs.table.of(r.type_id).placement;
-    if (!hasValue(ls.borrow, l, li) and !hasValue(rs.borrow, r, ri)) return;
+    if (!hasPlacement(ls.borrow, l, li) and !hasPlacement(rs.borrow, r, ri)) return;
     if (!run.length_ok) return result.markUnresolved(product, .unit_mismatch, .placement, null);
     const pl = try ls.placements.ofProduct(l);
     const pr = try rs.placements.ofProduct(r);

@@ -1,7 +1,8 @@
-//! Resolve the 1e-12 direction cutoff from validated STEP number tokens.
+//! Resolve cross products and the 1e-12 cutoff from STEP direction ratios.
 //! Each vector may be multiplied by its own positive power of ten. Keep
 //! 38 decimal places from its leading digit, with bounds for longer tails.
 const std = @import("std");
+const Decimal = @import("../../parser/step_decimal.zig");
 
 const digits = 38;
 const scale: comptime_int = std.math.powi(i128, 10, digits) catch unreachable;
@@ -55,7 +56,45 @@ const Vector = struct {
         for (self.values) |v| sum += @as(i256, v) * v;
         return sum;
     }
+
+    fn crossComponent(a: Vector, b: Vector, i: usize) i256 {
+        const j = (i + 1) % 3;
+        const k = (i + 2) % 3;
+        return @as(i256, a.values[j]) * b.values[k] - @as(i256, a.values[k]) * b.values[j];
+    }
 };
+
+/// Work with the four relevant operands first. A very small or very
+/// precise third coordinate need not fit the common vector scale.
+pub fn crossComponent(axis: [3][]const u8, ref: [3][]const u8, j: usize, k: usize) ?f128 {
+    const aj = Decimal.parse(axis[j]) orelse return null;
+    const ak = Decimal.parse(axis[k]) orelse return null;
+    const bj = Decimal.parse(ref[j]) orelse return null;
+    const bk = Decimal.parse(ref[k]) orelse return null;
+    const lhs = aj.mul(bk) orelse return null;
+    const rhs = ak.mul(bj) orelse return null;
+    return (lhs.sub(rhs) orelse return null).toFloat(f128);
+}
+
+/// Wider products use the cutoff's common vector scales. Normalization
+/// removes these positive factors. Never use truncated ratios for an axis.
+pub fn crossDirection(axis: [3][]const u8, ref: [3][]const u8) ?[3]f128 {
+    const a = Vector.parse(axis) orelse return null;
+    const b = Vector.parse(ref) orelse return null;
+    if (a.truncated or b.truncated) return null;
+    var cross: [3]f128 = undefined;
+    for (&cross, 0..) |*v, i| {
+        // WASM has no i256-to-f128 conversion. Subtract as integers first
+        // so the two limbs represent the residual, not the large products.
+        const component = a.crossComponent(b, i);
+        const magnitude = @abs(component);
+        const hi: u128 = @truncate(magnitude >> 128);
+        const lo: u128 = @truncate(magnitude);
+        const value = @as(f128, @floatFromInt(hi)) * 0x1p128 + @as(f128, @floatFromInt(lo));
+        v.* = if (component < 0) -value else value;
+    }
+    return cross;
+}
 
 // |component| < 10^38, so norm squares and cross components fit in
 // i256. Even after multiplying by 10^24 the fourth powers fit in i640.
@@ -75,9 +114,7 @@ pub fn above(axis: [3][]const u8, ref: [3][]const u8) ?bool {
     var lower: i640 = 0;
     var upper: i640 = 0;
     for (0..3) |i| {
-        const j = (i + 1) % 3;
-        const k = (i + 2) % 3;
-        const c: i256 = @intCast(@abs(@as(i256, a.values[j]) * b.values[k] - @as(i256, a.values[k]) * b.values[j]));
+        const c: i256 = @intCast(@abs(a.crossComponent(b, i)));
         const lo: i256 = @max(c - dc, 0);
         const hi = c + dc;
         lower += product(lo, lo);

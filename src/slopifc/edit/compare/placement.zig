@@ -360,6 +360,20 @@ noinline fn preciseFrame(origin: Vector, axis: Coordinates, ref: Coordinates, om
     if (!usable) {
         if (!omitted) return null;
         cross = .{ -a[2], 0, a[0] };
+    } else if (axis.text != null and ref.text != null) {
+        // Even away from the cutoff, two same-sign products can cancel
+        // exactly in STEP but leave a spurious component in binary128.
+        for (0..3) |i| {
+            const j = (i + 1) % 3;
+            const k = (i + 2) % 3;
+            if ((a[j] * b[k]) * (a[k] * b[j]) <= 0) continue;
+            if (cutoff.crossComponent(axis.text.?, ref.text.?, j, k)) |value| {
+                cross[i] = value;
+            } else if (cutoff.crossDirection(axis.text.?, ref.text.?)) |direction| {
+                cross = direction;
+                break;
+            }
+        }
     }
     return frame(origin, a, cross);
 }

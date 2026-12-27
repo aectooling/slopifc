@@ -3,6 +3,7 @@
 const std = @import("std");
 const vec = @import("vec.zig");
 const lazy = @import("../parser/lazy_value.zig");
+const Decimal = @import("../parser/step_decimal.zig");
 const V3 = vec.Vec3;
 pub const Vector = [3]f128;
 pub const Basis = [3]Vector;
@@ -37,10 +38,11 @@ pub fn normSquared(v: Vector) f128 {
     return v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
 }
 
-// One Newton refinement doubles the seed's precision without requiring
-// a binary128 square root on WASM.
+// Two Newton refinements reach binary128 precision from a binary64 seed
+// without requiring a binary128 square root on WASM.
 fn refinedRoot(squared: f128, seed: f128) f128 {
-    return (seed + squared / seed) * 0.5;
+    const first = (seed + squared / seed) * 0.5;
+    return (first + squared / first) * 0.5;
 }
 
 pub fn length(v: Vector) f128 {
@@ -69,9 +71,11 @@ pub fn unit(v: Vector) ?Vector {
 }
 
 fn normalized(v: Vector, squared: f128) Vector {
-    // Refine the reciprocal length once for all three components.
+    // A residual scale error after one step can survive inverse rotations
+    // and put a survey-scale child just over the nanometre floor.
     const seed: f128 = 1 / @sqrt(@as(f64, @floatCast(squared)));
-    const inverse = seed * (1.5 - 0.5 * squared * seed * seed);
+    const first = seed * (1.5 - 0.5 * squared * seed * seed);
+    const inverse = first * (1.5 - 0.5 * squared * first * first);
     return .{ v[0] * inverse, v[1] * inverse, v[2] * inverse };
 }
 
@@ -101,11 +105,17 @@ pub fn number(v: lazy.Value) ?f128 {
     };
 }
 
-pub fn distanceMeasure(measure: lazy.Value) ?f128 {
+pub const Distance = struct {
+    value: f128,
+    token: []const u8 = "",
+};
+
+pub fn distanceMeasure(measure: lazy.Value) ?Distance {
     if (measure.kind != .typed or
         !(std.ascii.eqlIgnoreCase(measure.payload, "IFCLENGTHMEASURE") or
             std.ascii.eqlIgnoreCase(measure.payload, "IFCNONNEGATIVELENGTHMEASURE"))) return null;
-    return number(lazy.scan(measure.inner) orelse return null);
+    const v = lazy.scan(measure.inner) orelse return null;
+    return .{ .value = number(v) orelse return null, .token = v.text };
 }
 
 /// Preserve the STEP decimals until after subtraction. At a survey
@@ -114,6 +124,7 @@ pub fn distanceMeasure(measure: lazy.Value) ?f128 {
 pub const Point = struct {
     coords: [3]f128 = @splat(0),
     dimension: usize = 0,
+    tokens: [3][]const u8 = @splat(""),
 
     pub fn read(list: lazy.Value) ?Point {
         if (list.kind != .list) return null;
@@ -123,13 +134,35 @@ pub const Point = struct {
             if (result.dimension == 3) return null;
             const v = lazy.scan(raw) orelse return null;
             result.coords[result.dimension] = number(v) orelse return null;
+            result.tokens[result.dimension] = v.text;
             result.dimension += 1;
         }
         return if (result.dimension >= 2) result else null;
     }
+
+    fn decimalDifference(a: *const Point, b: *const Point, i: usize) ?Decimal {
+        const start = Decimal.parse(a.tokens[i]) orelse return null;
+        const end = Decimal.parse(b.tokens[i]) orelse return null;
+        return end.sub(start);
+    }
+
+    // Subtract cancelling STEP coordinates before rounding the difference.
+    fn difference(a: *const Point, b: *const Point, i: usize) f128 {
+        const start = a.coords[i];
+        const end = b.coords[i];
+        const delta = end - start;
+        if (start == 0 or end == 0 or (start < 0) != (end < 0)) return delta;
+        if (a.tokens[i].len == 0 or b.tokens[i].len == 0) return delta;
+        if (std.mem.endsWith(u8, a.tokens[i], ".") and std.mem.endsWith(u8, b.tokens[i], ".")) return delta;
+        return (a.decimalDifference(b, i) orelse return delta).toFloat(f128);
+    }
 };
 
 pub const Station = struct {
+    distance: Distance,
+    // Axis-aligned segments have decimal lengths. Keep their prefix sum
+    // for inclusive endpoint decisions, until a non-decimal span intervenes.
+    prefix: ?Decimal = .{},
     remaining: f128,
     slack: f128,
     frame: ?Frame = null,
@@ -137,9 +170,27 @@ pub const Station = struct {
     /// distance is still measured from this segment's start.
     segment_length: f128 = 0,
 
-    pub fn init(distance: f128) ?Station {
-        if (!std.math.isFinite(@as(f64, @floatCast(distance))) or distance < 0) return null;
-        return .{ .remaining = distance, .slack = endSlack(distance) };
+    pub fn init(distance: Distance) ?Station {
+        if (!std.math.isFinite(@as(f64, @floatCast(distance.value))) or distance.value < 0) return null;
+        return .{ .distance = distance, .remaining = distance.value, .slack = endSlack(distance.value) };
+    }
+
+    fn endpoint(self: *const Station, a: *const Point, b: *const Point, axis: usize) ?Decimal {
+        if (self.distance.token.len == 0) return null;
+        const prefix = self.prefix orelse return null;
+        var step = a.decimalDifference(b, axis) orelse return null;
+        if (step.coefficient > 0) step.coefficient = -step.coefficient;
+        return prefix.sub(step);
+    }
+
+    fn snaps(self: *const Station, end: Decimal) ?bool {
+        const station = Decimal.parse(self.distance.token) orelse return null;
+        var error_at_end = station.sub(end) orelse return null;
+        if (error_at_end.coefficient == std.math.minInt(i128)) return null;
+        if (error_at_end.coefficient < 0) error_at_end.coefficient = -error_at_end.coefficient;
+        var allowance = if (self.distance.value > 1) station else Decimal.one;
+        allowance.exponent -= 11;
+        return (error_at_end.sub(allowance) orelse return null).coefficient <= 0;
     }
 
     /// Keep the incoming tangent at a bend. A two-point directrix defines
@@ -154,7 +205,7 @@ pub const Station = struct {
             if (start == end) continue;
             components += 1;
             axis = i;
-            delta[i] = end - start;
+            delta[i] = a.difference(&b, i);
             squared += delta[i] * delta[i];
         }
         // Keep the existing finite f64 length check.
@@ -164,12 +215,19 @@ pub const Station = struct {
         // Axis-aligned segments have an exact span and need no wide divisions.
         const span = if (components == 1) @abs(delta[axis]) else refinedRoot(squared, seed);
         const d = self.remaining;
-        if (!two_points and d > span + self.slack) {
+        // Near either boundary, rounding even the station itself to f128
+        // can change an inclusive comparison. The filter only selects the
+        // arithmetic. The actual allowance remains 1e-11 * max(1, station).
+        var snap = d >= span - self.slack and d <= span + self.slack;
+        if (components == 1 and @abs(d - span) <= 2 * self.slack) {
+            if (self.endpoint(&a, &b, axis)) |end| snap = self.snaps(end) orelse snap;
+        }
+        if (!two_points and !snap and d > span) {
+            self.prefix = if (components == 1) self.endpoint(&a, &b, axis) else null;
             self.remaining -= span;
             return;
         }
         if (!(span > vec.normalization_tolerance)) return error.Unsupported;
-        const snap = d >= span - self.slack and d <= span + self.slack;
         var x: Vector = undefined;
         var p: [3]f128 = undefined;
         for (0..3) |i| {

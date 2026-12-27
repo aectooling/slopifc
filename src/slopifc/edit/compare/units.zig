@@ -12,7 +12,7 @@ const lazy = @import("../../parser/lazy_value.zig");
 const siPrefixScale = @import("../../units.zig").siPrefixScale;
 const ev = @import("evidence.zig");
 const Control = @import("control.zig").Control;
-const Decimal = @import("unit_decimal.zig");
+const Decimal = @import("../../parser/step_decimal.zig");
 
 pub const State = enum(u8) { resolved, contextual, unresolved, absent };
 

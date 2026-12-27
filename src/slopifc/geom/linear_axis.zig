@@ -89,13 +89,14 @@ fn polylinePoint(file: *const IfcFile, id: u64) ?polyline_station.Point {
     return .{ .coords = .{ v[0], v[1], v[2] }, .dimension = 3 };
 }
 
-pub fn polylineDistance(file: *const IfcFile, expr: ?*const Entity, station: f64) f128 {
+pub fn polylineDistance(file: *const IfcFile, expr: ?*const Entity, station: f64) polyline_station.Distance {
     // Even the last bit of the station can decide which tangent is used.
     // Revisit the same STEP decimals as comparison, retaining the numeric
     // arguments for direct curve queries and entities without source text.
-    const e = expr orelse return station;
-    const measure = sourceAttribute(file, e.*, 0) orelse return station;
-    return polyline_station.distanceMeasure(measure) orelse station;
+    const fallback: polyline_station.Distance = .{ .value = station };
+    const e = expr orelse return fallback;
+    const measure = sourceAttribute(file, e.*, 0) orelse return fallback;
+    return polyline_station.distanceMeasure(measure) orelse fallback;
 }
 
 pub fn polylineFrame(file: *const IfcFile, line: Entity, expr: ?Entity, station: f64, offsets: V3) ?Mat4 {
@@ -110,7 +111,7 @@ pub fn polylineFrame(file: *const IfcFile, line: Entity, expr: ?Entity, station:
     return (polylineFrameSpan(file, line, distance, shift) orelse return null).frame;
 }
 
-pub fn polylineFrameSpan(file: *const IfcFile, line: Entity, distance: f128, shift: polyline_station.Vector) ?mapping.LinearFrameSpan {
+pub fn polylineFrameSpan(file: *const IfcFile, line: Entity, distance: polyline_station.Distance, shift: polyline_station.Vector) ?mapping.LinearFrameSpan {
     const refs = line.listAt(0) orelse return null;
     if (refs.len < 2 or refs.len > max_segments + 1) return null;
     var a = polylinePoint(file, refs[0].value.asRef() orelse return null) orelse return null;
@@ -128,7 +129,7 @@ pub fn polylineFrameSpan(file: *const IfcFile, line: Entity, distance: f128, shi
             const axes = f.axes64();
             // Use the very segment chosen by the snap rule. Recomputing
             // lengths from rounded survey coordinates can select its neighbour.
-            const start = distance - lookup.remaining;
+            const start = distance.value - lookup.remaining;
             return .{
                 .frame = Mat4.fromBasis(.{ .origin = origin, .x = axes[0], .y = axes[1], .z = axes[2] }),
                 .seg_lo = @floatCast(start),

@@ -75,7 +75,7 @@ const binary = @import("../../parser/step_binary.zig");
 const types = @import("types.zig");
 const ref_scan = @import("../ref_scan.zig");
 const Resolver = @import("resolve.zig").Resolver;
-const Decimal = @import("unit_decimal.zig");
+const Decimal = @import("../../parser/step_decimal.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 

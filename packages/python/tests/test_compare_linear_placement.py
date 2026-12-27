@@ -158,7 +158,8 @@ def test_survey_offsets_preserve_position_and_tolerance(dimension, left_parent, 
 
 @pytest.mark.parametrize("linear", [False, True])
 @pytest.mark.parametrize("millimetres", [False, True])
-def test_inverse_rotations_keep_survey_children_and_cached_parents_precise(linear, millimetres):
+@pytest.mark.parametrize(("a", "b"), [(3, 4), (1, 1), (1, 2), (31, 6)])
+def test_inverse_rotations_keep_survey_children_and_cached_parents_precise(linear, millimetres, a, b):
     # The other fixture shares the first rotation, so its cached frame is
     # also used as a parent. The inverse rotation must undo it exactly enough
     # to distinguish displacements a nanometre either side of 1 mm.
@@ -174,20 +175,23 @@ def test_inverse_rotations_keep_survey_children_and_cached_parents_precise(linea
 #31=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);""", base.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,$,#30"))
     below, above = (("8999999999.000001", "9000000001.000001") if millimetres
                     else ("8999999.999000001", "9000000.001000001"))
-    for northing, changed in [(y, 0), (below, 0), (above, 1)]:
+    scale = 1000 if millimetres else 1
+    floor_cases = [(str(Decimal(y) + Decimal(move) * scale), changed)
+                   for move, changed in [("9.9999999e-10", 0), ("1e-9", 0), ("1.00000001e-9", 1), ("-1e-9", 0)]]
+    for northing, changed in [(y, 0), (below, 0), (above, 1), *floor_cases]:
         source = extra(f"""#10=IFCCARTESIANPOINT((0.,0.,0.));
 #11=IFCDIRECTION((0.,0.,1.));
-#12=IFCDIRECTION((3.,4.,0.));
+#12=IFCDIRECTION(({a}.,{b}.,0.));
 #13=IFCAXIS2PLACEMENT3D(#10,#11,#12);
 #14=IFCLOCALPLACEMENT($,#13);
-#15=IFCDIRECTION((3.,-4.,0.));
+#15=IFCDIRECTION(({a}.,-{b}.,0.));
 #16=IFCAXIS2PLACEMENT3D(#10,#11,#15);
 #17=IFCLOCALPLACEMENT(#14,#16);
 #18=IFCCARTESIANPOINT(({x},{northing},0.));
 #19=IFCAXIS2PLACEMENT3D(#18,$,$);
 #20=IFCLOCALPLACEMENT($,#19);
 #21=IFCLIGHTFIXTURE('0000000000000000000000',$,'Other',$,$,#14,$,$,$);""", base)
-        options = {} if northing == y else {"geometry_tolerance_metres": 0.001}
+        options = {"geometry_tolerance_metres": 0.001} if northing in (below, above) else {}
         independent(source, source.replace("$,#8,$", "$,#20,$"), changed=changed, **options)
         with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as before:
             revisions(before, before, indexed=True)
@@ -301,6 +305,40 @@ def test_survey_offsets_through_local_children():
         model.commit([(9, 5, Ref(17))])
         with model.acquire_view() as after:
             revisions(before, after, indexed=True)
+
+
+@pytest.mark.parametrize("north", [0, 6000000, -6000000])
+@pytest.mark.parametrize("station", ["100.", "13.12345678"])
+@pytest.mark.parametrize("correction", ["1e-20", "0", "-1e-20"])
+def test_inclusive_station_boundary_survives_translation(north, station, correction):
+    # At station 100 the incoming segment owns the full 1e-9 snap interval.
+    # A lateral offset makes choosing the wrong tangent visible in the origin.
+    span = Decimal(station) * Decimal("0.99999999999") + Decimal(correction)
+    end = Decimal(north) + span
+    turned = Decimal(correction) < 0
+    source = extra(f"""#10=IFCCARTESIANPOINT((501000.,{end},0.));
+#11=IFCCARTESIANPOINT((0.,0.,0.));
+#13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({span}),1.,$,$,#4);
+#14=IFCAXIS2PLACEMENTLINEAR(#13,$,$);
+#15=IFCLINEARPLACEMENT($,#14,$);""",
+                   LAMP.replace("((0.,0.,0.))", f"((500000.,{north}.,0.))")
+                   .replace("((100.,0.,0.))", f"((500000.,{end},0.))")
+                   .replace("#2,#3", "#2,#3,#10").replace("(10.),$,$,$", f"({station}),1.,$,$")
+                   .replace("IFCAXIS2PLACEMENT3D(#2", "IFCAXIS2PLACEMENT3D(#11"))
+    if station != "100.":
+        source = extra(f"#12=IFCCARTESIANPOINT((500000.,{north + 1}.25,0.));",
+                       source.replace("#2,#3", "#2,#12,#3"))
+    check_placement_threshold(source, int(turned))
+    rendered = extra("""#16=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-7,#5,$);
+#17=IFCBLOCK(#5,2.,1.,1.);
+#18=IFCSHAPEREPRESENTATION(#16,'Body','CSG',(#17));
+#19=IFCPRODUCTDEFINITIONSHAPE($,$,(#18));""", source.replace("$,#8,$,$,$", "$,#8,#19,$,$"))
+    with slopifc.open_bytes(rendered.encode()) as file:
+        geometry = file.prepare_geometry()
+        matrix = geometry.world_from_model @ geometry.instances.matrices[0]
+        assert matrix[:3, 0] == pytest.approx([1, 0, 0] if turned else [0, 1, 0], abs=1e-8)
+        position = [500000, float(end) + 1, 0] if turned else [499999, float(end), 0]
+        assert matrix[:3, 3] == pytest.approx(position, abs=1e-7)
 
 
 @pytest.mark.parametrize(("options", "approach_changed"), [
@@ -449,12 +487,21 @@ def test_nearly_parallel_parent_preserves_projected_direction(local, axis, ref, 
         independent(source, source.replace("(10.", "(20."), changed=1, **mm)
 
 
-@pytest.mark.parametrize(("station", "offset", "x", "scaled_x"), [
-    ("1000.", "0.035", "1.E-12", "41.E-12"),
-    ("284832.65", "10.", "1.E-12", "41.E-12"),
-    ("284832.65", "0.0010002", "0.000035", "0.001435"),
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize(("station", "offset", "x", "scaled_x", "limit"), [
+    ("1000.", "0.035", "1.E-12", "41.E-12", "0.001"),
+    ("284832.65", "10.", "1.E-12", "41.E-12", "0.001"),
+    ("284832.65", "0.0010002", "0.000035", "0.001435", "0.001"),
+    ("10.", "-1.E-9", "1.E-12", "41.E-12", "1e-9"),
+    ("100.", "-0.0003", "1.E-12", "41.E-12", "0.0003"),
+    ("284832.65", "-0.001", "1.E-12", "41.E-12", "0.001"),
+    ("9000000.3", "-9.9999999E-10", "1.E-12", "41.E-12", "1e-9"),
+    ("9000000.3", "1.00000001E-9", "1.E-12", "41.E-12", "1e-9"),
+    # The smallest component extends beyond 38 digits at the common scale.
+    ("9000000.3", "1.00000001E-9", "1.0000000000000000000000000001E-12",
+     "41.0000000000000000000000000041E-12", "1e-9"),
 ])
-def test_rescaled_parent_cannot_cancel_lateral_move(station, offset, x, scaled_x):
+def test_rescaled_parent_cannot_cancel_lateral_move(station, offset, x, scaled_x, limit, local):
     # Both references project onto X. A small error in the parent's rotation
     # can mimic or cancel a lateral offset far down the child's directrix.
     source = extra(f"""#10=IFCDIRECTION((0.,1.,3.));
@@ -472,10 +519,15 @@ def test_rescaled_parent_cannot_cancel_lateral_move(station, offset, x, scaled_x
 #23=IFCLINEARPLACEMENT(#14,#18,$);""",
                    LAMP.replace("100.,0.,0.", "300000.,0.,0.").replace("(#6,$,$)", "(#6,#10,#11)")
                    .replace("$,#8,$", "$,#20,$"))
+    if local:
+        source = (source.replace("IFCAXIS2PLACEMENTLINEAR(#6", "IFCAXIS2PLACEMENT3D(#2")
+                  .replace("IFCLINEARPLACEMENT($,#7,$)", "IFCLOCALPLACEMENT($,#7)")
+                  .replace("IFCLINEARPLACEMENT($,#13,$)", "IFCLOCALPLACEMENT($,#13)"))
+    moved = int(abs(Decimal(offset)) > Decimal(limit))
     with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as base:
         # Retarget only the product so the automatic comparison uses the census.
-        for placement, changed in [(21, 0), (22, 1), (23, 1)]:
-            options = {"geometry_tolerance_metres": 0.001} if changed else {}
+        for placement, changed in [(21, 0), (22, moved), (23, moved)]:
+            options = {} if placement == 21 or limit == "1e-9" else {"geometry_tolerance_metres": float(limit)}
             independent(source, source.replace("$,#20,$", f"$,#{placement},$"), changed=changed, **options)
             model.commit([(9, 5, Ref(placement))])
             with model.acquire_view() as edited:
@@ -788,6 +840,18 @@ def test_basis_distance_at_placement_floor(local, a, b):
             source = extra("""#14=IFCAXIS2PLACEMENTLINEAR(#6,$,#11);
 #15=IFCLINEARPLACEMENT($,#14,$);""", source.replace("(#6,$,$)", "(#6,$,#10)"))
         check_placement_threshold(source, int(abs(t) > Decimal("1e-9")))
+
+
+@pytest.mark.parametrize(("token", "unresolved"), [("#BAD", 1), ("1.E309", 1), ("$", 0)])
+def test_unparseable_object_placement_is_not_omitted(token, unresolved):
+    source = LAMP.replace("$,#8,$", f"$,{token},$")
+    options = {"categories": ["placement"]}
+    rows = independent(source, source, unresolved=unresolved, **options)
+    assert [row["kind"] for row in rows] == ["unsupported"] * unresolved
+    with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as pin:
+        for _ in range(2):
+            pinned = revisions(pin, pin, unresolved=unresolved, indexed=True, **options)
+            assert [row["kind"] for row in pinned] == ["unsupported"] * unresolved
 
 
 def test_model_units_and_tolerance():

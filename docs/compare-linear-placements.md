@@ -19,8 +19,10 @@ share these station rules.
   contains the station or the direction of an extended line.
 * At a bend use the incoming tangent. Distances within
   `1e-11 * max(1, distance)` model units of a segment end snap to that end.
-  Both readers use the original STEP distance when available so rounding
-  the station to double precision cannot select the other segment.
+  The boundary is inclusive. For axis-aligned runs, both readers compare
+  the original STEP distance and accumulated lengths in decimal arithmetic
+  near the boundary when the values fit the bounded decimal representation.
+  Other runs use extended precision.
 * Apply longitudinal, lateral and vertical offsets along the tangent,
   horizontal left normal and local up direction, respectively. Longitudinal
   offset translates along the tangent even at a bend. Apply these offsets
@@ -73,7 +75,9 @@ length at most 1e-12. This angular cutoff is independent of the placement
 tolerance. Even when two directions are well separated, rounding their
 ratios before taking the cross product can create a small rotation that
 moves a distant child. Comparison uses exact products for small integer
-ratios and otherwise reads the pinned STEP decimals at higher precision.
+ratios. Where two products can cancel, it subtracts the STEP decimal
+products before rounding when they fit the bounded arithmetic. Numeric
+inputs and longer ratios retain the extended-precision calculation.
 
 Near the cutoff, comparison evaluates
 `10^24 * |Axis × RefDirection|² > |Axis|² * |RefDirection|²` with integers.
