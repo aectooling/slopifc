@@ -193,6 +193,102 @@ test "remove products reports only direct live parts across batches and staged e
     }
 }
 
+test "cascade parts follows only owned products across levels and batches" {
+    const doc = fixture.document("IFC4", &.{
+        "#1=IFCELEMENTASSEMBLY('0000000000000000000001',$,'A',$,$,$,$,$,$,$);",
+        "#2=IFCWALL('0000000000000000000002',$,'B',$,$,$,$,$,$);",
+        "#3=IFCWALL('0000000000000000000003',$,'Shared',$,$,$,$,$,$);",
+        "#4=IFCWALL('0000000000000000000004',$,'Other owner',$,$,$,$,$,$);",
+        "#5=IFCWALL('0000000000000000000005',$,'Grandchild',$,$,$,$,$,$);",
+        "#6=IFCBUILDINGSTOREY('0000000000000000000006',$,'G',$,$,$,$,$,.ELEMENT.,0.);",
+        "#7=IFCWALL('0000000000000000000007',$,'Spatial member',$,$,$,$,$,$);",
+        "#8=IFCGROUP('0000000000000000000008',$,'Non-product',$,$);",
+        "#9=IFCWALL('0000000000000000000009',$,'Below shared part',$,$,$,$,$,$);",
+        "#10=IFCRELAGGREGATES('0000000000000000000010',$,$,$,#1,(#2,/* #7 */#6,#8));",
+        "#11=IFCRELNESTS('0000000000000000000011',$,$,$,#2,(#5,#3));",
+        "#12=IFCRELAGGREGATES('0000000000000000000012',$,$,$,#4,(#3));",
+        "#13=IFCRELAGGREGATES('0000000000000000000013',$,$,$,#6,(#7));",
+        "#14=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000014',$,$,$,(#1,#5,#4),#6);",
+        "#15=IFCRELAGGREGATES('0000000000000000000015',$,$,$,#3,(#9));",
+    });
+    var store = try fixtureStore(doc);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = schema };
+    const preview: safe.ProductOptions = .{ .cascade_parts = true, .dry_run = true };
+    for ([_]bool{ false, true }) |indexed| {
+        var o = edit.EditOverlay.init(a, @intCast(store.count()));
+        defer o.deinit();
+        if (indexed) try o.prepareReferenceIndex(base, std.math.maxInt(u64));
+        const spatial = try safe.removeProduct(&o, base, 6, preview, a);
+        defer spatial.deinit(a);
+        try t.expectEqualSlices(u64, &.{ 6, 13, 14 }, spatial.removed_ids);
+        try t.expectEqualSlices(u64, &.{7}, spatial.surviving_part_ids);
+        const plan = try safe.removeProduct(&o, base, 1, preview, a);
+        defer plan.deinit(a);
+        try t.expectEqualSlices(u64, &.{ 1, 2, 5, 10, 11 }, plan.removed_ids);
+        try t.expectEqualSlices(u64, &.{14}, plan.updated_ids);
+        try t.expectEqualSlices(u64, &.{ 3, 6 }, plan.surviving_part_ids);
+        try t.expectError(error.DuplicateProduct, safe.removeProducts(&o, base, &.{ 1, 2, 2 }, preview, a));
+        const both = try safe.removeProducts(&o, base, &.{ 4, 1 }, preview, a);
+        defer both.deinit(a);
+        try t.expectEqualSlices(u64, &.{ 1, 2, 3, 4, 5, 9, 10, 11, 12, 14, 15 }, both.removed_ids);
+        try t.expectEqualSlices(u64, &.{6}, both.surviving_part_ids);
+        try t.expect(o.pending == null and o.revision == 0);
+        const result = try safe.removeProducts(&o, base, &.{ 5, 2, 1 }, .{ .cascade_parts = true }, a);
+        defer result.deinit(a);
+        try t.expectEqualSlices(u64, plan.removed_ids, result.removed_ids);
+        try t.expectEqualSlices(u64, plan.surviving_part_ids, result.surviving_part_ids);
+        try t.expectEqualStrings("(#4)", edit.EditOverlay.attr(try props.record(&o, base, 14), 4).?);
+        try validateSave(base, &o, doc);
+        _ = try o.undo();
+        try o.begin();
+        defer o.abort();
+        try o.setAttribute(base, 12, 5, .{ .list = &.{.{ .ref = 5 }} });
+        const staged = try safe.removeProduct(&o, base, 1, .{ .cascade_parts = true, .staged = true }, a);
+        defer staged.deinit(a);
+        try t.expectEqualSlices(u64, &.{ 5, 6 }, staged.surviving_part_ids);
+    }
+}
+
+test "cascade parts bounds cycles and refuses ambiguous ownership before publication" {
+    const doc = fixture.document("IFC4", &.{
+        "#1=IFCWALL('0000000000000000000001',$,'A',$,$,$,$,$,$);",
+        "#2=IFCWALL('0000000000000000000002',$,'B',$,$,$,$,$,$);",
+        "#3=IFCWALL('0000000000000000000003',$,'C',$,$,$,$,$,$);",
+        "#4=IFCRELAGGREGATES('0000000000000000000004',$,$,$,#1,(#2));",
+        "#5=IFCRELNESTS('0000000000000000000005',$,$,$,#2,(#3));",
+        "#6=IFCRELNESTS('0000000000000000000006',$,$,$,#3,(#2));",
+    });
+    var store = try fixtureStore(doc);
+    defer store.deinit();
+    const base: edit.Base = .{ .store = &store, .schema = schema };
+    var o = edit.EditOverlay.init(a, @intCast(store.count()));
+    defer o.deinit();
+    const plan = try safe.removeProduct(&o, base, 1, .{ .cascade_parts = true, .dry_run = true }, a);
+    defer plan.deinit(a);
+    try t.expectEqualSlices(u64, &.{2}, plan.surviving_part_ids);
+    const result = try safe.removeProducts(&o, base, &.{ 2, 1 }, .{ .cascade_parts = true }, a);
+    defer result.deinit(a);
+    try t.expectEqualSlices(u64, &.{ 1, 2, 3, 4, 5, 6 }, result.removed_ids);
+    try validateSave(base, &o, doc);
+
+    const bad = fixture.document("IFC4", &.{
+        "#1=IFCWALL('0000000000000000000001',$,'A',$,$,$,$,$,$);",
+        "#2=IFCWALL('0000000000000000000002',$,'B',$,$,$,$,$,$);",
+        "#3=IFCRELAGGREGATES('0000000000000000000003',$,$,$,#1,(#2));",
+        "#4=IFCRELNESTS('0000000000000000000004',$,$,$,$,(#2));",
+    });
+    var malformed = try fixtureStore(bad);
+    defer malformed.deinit();
+    const bad_base: edit.Base = .{ .store = &malformed, .schema = schema };
+    var other = edit.EditOverlay.init(a, @intCast(malformed.count()));
+    defer other.deinit();
+    for ([_]bool{ false, true }) |dry| {
+        try t.expectError(error.AmbiguousParent, safe.removeProduct(&other, bad_base, 1, .{ .cascade_parts = true, .dry_run = dry }, a));
+        try t.expect(other.pending == null and other.revision == 0);
+    }
+}
+
 test "IFC2X3 required port inverse still cascades or refuses before reporting survivors" {
     const doc = fixture.document("IFC2X3", &.{
         "#1=IFCFLOWTERMINAL('0000000000000000000001',$,'Unit',$,$,$,$,$);",
@@ -206,6 +302,7 @@ test "IFC2X3 required port inverse still cascades or refuses before reporting su
     var o = edit.EditOverlay.init(a, @intCast(store.count()));
     defer o.deinit();
     try t.expectError(error.RequiredInverse, safe.removeProduct(&o, base, 1, .{ .cascade_dependents = false }, a));
+    try t.expectError(error.RequiredInverse, safe.removeProduct(&o, base, 1, .{ .cascade_parts = true, .cascade_dependents = false }, a));
     try t.expect(o.pending == null and o.revision == 0);
     const plan = try safe.removeProduct(&o, base, 1, .{ .dry_run = true }, a);
     defer plan.deinit(a);

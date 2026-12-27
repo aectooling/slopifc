@@ -75,6 +75,56 @@ C callers can test `SLOPIFC_EDIT_FEATURE_SURVIVING_PART_IDS` before calling
 `slopifc_native_edit_result_surviving_part_ids`. The array belongs to the
 result and stays valid until the result is released, even after model close.
 
+## Remove owned parts too
+
+Use the same options for preview and publication. For example, to remove a
+stair and its flights in Python, given an open model and a stair ID,
+
+```python
+plan = model.remove_product(stair, cascade_parts=True, dry_run=True)
+print(plan.removed_ids, plan.updated_ids, plan.surviving_part_ids)
+result = model.remove_product(stair, cascade_parts=True, expected_revision=plan.revision)
+```
+
+In .NET, combine the flag with the usual actions. The bulk example also
+removes the slabs of a generated gable roof.
+
+```csharp
+var flags = IfcRemoveProductFlags.Default | IfcRemoveProductFlags.CascadeParts;
+var plan = model.RemoveProducts([stair, roof], flags, dryRun: true);
+var result = model.RemoveProducts([stair, roof], flags, expectedRevision: plan.Revision);
+```
+
+Both single and bulk calls accept the option. It is off by default and
+requires relationship cleanup. C callers should check
+`SLOPIFC_EDIT_FEATURE_CASCADE_PARTS` and pass `31u | SLOPIFC_EDIT_REMOVE_CASCADE_PARTS`.
+The flag is 64 and zero still selects 31. Python and .NET reject requests
+for this option if the loaded native library lacks the feature.
+
+The planner follows `IfcRelAggregates` and `IfcRelNests` from a non-spatial
+product to its non-spatial product members, recursively. That includes
+curtain wall members and plates, ceiling trim and nested distribution ports.
+A surviving aggregate, nest or `IfcRelConnectsPortToElement` owner keeps
+the part and its subtree. Removing all eligible owners together can therefore
+remove more parts than removing just one. Explicitly selected products are
+always submitted for removal, even when shared. Listing a part alongside
+its owner is allowed. Repeating an explicit ID is still an error.
+
+Storey containment and port connections are cleaned up as relationships.
+They never select products for removal. A part with its own containment
+can still be removed. Spatial products neither start nor extend the cascade.
+A legacy port-to-element link alone keeps its existing behavior, including
+mandatory inverse checks in IFC2X3. Openings and fillings retain their own
+cascade flags. Parts of a removed filling are eligible too.
+
+The opt-in planner reads the staged ownership relationships once and uses
+temporary memory proportional to their endpoints. Malformed ownership
+attributes that prevent a reliable count can refuse the operation even
+outside the selection. A cycle that still has owners inside it stays in
+place unless the selection breaks the cycle. Check the direct survivor
+report before publishing. The preview and the edit run the same reference
+checks and the entire edit takes one undo step.
+
 ## Reproduce the timing
 
 Build the Python library and run the [benchmark](../bench/python/remove_products.py).

@@ -90,6 +90,14 @@ def test_generated_curtain_wall_reports_all_parts_and_filters_selected_ones(colu
         all_removed = model.remove_products([owner, *parts])
         assert all_removed.surviving_part_ids == ()
         assert all_removed.to_json()["survivingPartIDs"] == []
+        model.undo()
+        cascade = model.remove_products([owner], cascade_parts=True, dry_run=True)
+        assert cascade.removed_ids == all_removed.removed_ids and cascade.surviving_part_ids == ()
+        published = model.remove_products(reversed(mixed), cascade_parts=True, expected_revision=cascade.revision)
+        assert published.removed_ids == cascade.removed_ids and published.updated_ids == cascade.updated_ids
+        assert all(part not in model for part in parts)
+        model.undo()
+        assert all(part in model for part in parts)
 
 
 def test_gable_slabs_and_older_native_library(monkeypatch):
@@ -110,3 +118,81 @@ def test_gable_slabs_and_older_native_library(monkeypatch):
         assert model.remove_product(owner, dry_run=True).surviving_part_ids == slabs
         assert model.remove_product(owner).surviving_part_ids == slabs
         assert all(slab in model for slab in slabs)
+        model.undo()
+        with monkeypatch.context() as old:
+            features = edit.edit_features() & ~edit.abi.FEATURE_CASCADE_PARTS
+            old.setattr(edit, "edit_features", lambda: features)
+            for dry in (True, False):
+                with pytest.raises(edit.UnsupportedOperationError):
+                    model.remove_product(owner, cascade_parts=True, dry_run=dry)
+                with pytest.raises(edit.UnsupportedOperationError):
+                    model.remove_products([owner], cascade_parts=True, dry_run=dry)
+            assert model.remove_product(owner, dry_run=True).surviving_part_ids == slabs
+        with pytest.raises(edit.IfcEditError):
+            model.remove_product(owner, cascade_fillings=2)
+        with pytest.raises(edit.IfcEditError):
+            model.remove_products([owner], cascade_parts=True, relationships=False)
+        plan = model.remove_product(owner, cascade_parts=True, dry_run=True)
+        result = model.remove_product(owner, cascade_parts=True, expected_revision=plan.revision)
+        assert plan.removed_ids == result.removed_ids and result.surviving_part_ids == ()
+        assert all(slab in result.removed_ids and slab not in model for slab in slabs)
+        model.undo()
+        with pytest.raises(edit.StaleRevisionError):
+            model.remove_product(owner, cascade_parts=True, expected_revision=plan.revision)
+        assert all(slab in model for slab in slabs)
+
+
+def test_nested_ports_do_not_take_peers_or_ports_with_a_surviving_element():
+    source = b"""ISO-10303-21;
+HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+#1=IFCPIPESEGMENT('0000000000000000000001',$,'Pipe',$,$,$,$,$,.RIGIDSEGMENT.);
+#2=IFCDISTRIBUTIONPORT('0000000000000000000002',$,'Outlet',$,$,$,$,.SOURCE.,.PIPE.,.CHEMICAL.);
+#3=IFCPIPESEGMENT('0000000000000000000003',$,'Peer',$,$,$,$,$,.RIGIDSEGMENT.);
+#4=IFCDISTRIBUTIONPORT('0000000000000000000004',$,'Inlet',$,$,$,$,.SINK.,.PIPE.,.CHEMICAL.);
+#5=IFCDISTRIBUTIONPORT('0000000000000000000005',$,'Shared',$,$,$,$,.SINK.,.PIPE.,.CHEMICAL.);
+#6=IFCRELNESTS('0000000000000000000006',$,$,$,#1,(#2,#5));
+#7=IFCRELNESTS('0000000000000000000007',$,$,$,#3,(#4));
+#8=IFCRELCONNECTSPORTS('0000000000000000000008',$,$,$,#2,#4,$);
+#9=IFCRELCONNECTSPORTTOELEMENT('0000000000000000000009',$,$,$,#5,#3);
+ENDSEC;END-ISO-10303-21;"""
+    with slopifc.open_for_edit_bytes(source) as model:
+        plan = model.remove_product(1, cascade_parts=True, dry_run=True)
+        result = model.remove_product(1, cascade_parts=True, expected_revision=plan.revision)
+        assert plan.removed_ids == result.removed_ids == (1, 2, 6, 8)
+        assert plan.surviving_part_ids == result.surviving_part_ids == (5,)
+        assert all(i in model for i in (3, 4, 5, 7, 9))
+        model.undo()
+        assert model.save_buffered().bytes == source
+        assert model.remove_products([3, 1], cascade_parts=True).removed_ids == tuple(range(1, 10))
+
+
+def test_cascade_parts_respects_openings_fillings_and_rolls_back_blockers():
+    source = b"""ISO-10303-21;
+HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;
+#1=IFCCOVERING('0000000000000000000001',$,'Ceiling',$,$,$,$,$,.CEILING.);
+#2=IFCOPENINGELEMENT('0000000000000000000002',$,$,$,$,$,$,$,.OPENING.);
+#3=IFCLIGHTFIXTURE('0000000000000000000003',$,'Light',$,$,$,$,$,$);
+#4=IFCMEMBER('0000000000000000000004',$,'Angle',$,$,$,$,$,$);
+#5=IFCRELVOIDSELEMENT('0000000000000000000005',$,$,$,#1,#2);
+#6=IFCRELFILLSELEMENT('0000000000000000000006',$,$,$,#2,#3);
+#7=IFCRELAGGREGATES('0000000000000000000007',$,$,$,#1,(#4));
+#8=IFCRELNESTS('0000000000000000000008',$,$,$,#3,(#9));
+#9=IFCMEMBER('0000000000000000000009',$,'Light part',$,$,$,$,$,$);
+ENDSEC;END-ISO-10303-21;"""
+    with slopifc.open_for_edit_bytes(source) as model:
+        for dry in (True, False):
+            with pytest.raises(edit.IfcEditError) as refused:
+                model.remove_product(1, cascade_parts=True, cascade_dependents=False, dry_run=dry)
+            assert refused.value.code == "required_inverse"
+            assert model.get_state().undo_count == 0 and model.save_buffered().bytes == source
+        assert model.remove_product(1, cascade_parts=True, dry_run=True).removed_ids == (1, 2, 4, 5, 6, 7)
+        assert model.remove_product(1, cascade_parts=True, cascade_fillings=True).removed_ids == tuple(range(1, 10))
+        model.undo()
+        assert model.save_buffered().bytes == source
+
+    blocked = source.replace(b"ENDSEC;END-ISO", b"#10=IFCLOCALPLACEMENT($,#4);\nENDSEC;END-ISO")
+    with slopifc.open_for_edit_bytes(blocked) as model:
+        for dry in (True, False):
+            with pytest.raises(edit.ReferencedEntityError):
+                model.remove_products([1], cascade_parts=True, dry_run=dry)
+            assert model.get_state().undo_count == 0 and model.save_buffered().bytes == blocked

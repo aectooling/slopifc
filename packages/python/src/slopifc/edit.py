@@ -282,6 +282,7 @@ _ROW_FEATURE = {
     "named": abi.FEATURE_NAMED_EDITS, "inspection": abi.FEATURE_INSPECTION,
     "delete": abi.FEATURE_GUARDED_DELETE, "safe_delete": abi.FEATURE_SAFE_DELETE,
     "remove_products": abi.FEATURE_REMOVE_PRODUCTS,
+    "cascade_parts": abi.FEATURE_CASCADE_PARTS,
     "commands": abi.FEATURE_STAGED_COMMANDS, "create": abi.FEATURE_CREATE,
     "bootstrap": abi.FEATURE_BOOTSTRAP, "transactions": abi.FEATURE_TRANSACTIONS, "storeys": abi.FEATURE_STOREYS,
     "meshes": abi.FEATURE_TRIANGLE_MESHES, "swept": abi.FEATURE_SWEPT_SOLIDS,
@@ -410,9 +411,15 @@ def _helper_options(keep: _Keep, expected_revision=None, random_bytes=None, *, d
 
 
 def _product_flags(operation, relationships, placement, representation, property_sets,
-                   cascade_dependents, cascade_fillings) -> int:
+                   cascade_dependents, cascade_fillings, cascade_parts) -> int:
+    # A value like cascade_fillings=2 must never spill into the parts bit.
+    if any(value not in (False, True) for value in
+           (relationships, placement, representation, property_sets, cascade_dependents, cascade_fillings, cascade_parts)):
+        raise _invalid(f"{operation} flags must be boolean")
+    if cascade_parts:
+        _require("cascade_parts")
     flags = (relationships * 1 | placement * 2 | representation * 4 | property_sets * 8
-             | cascade_dependents * 16 | cascade_fillings * 32)
+             | cascade_dependents * 16 | cascade_fillings * 32 | cascade_parts * 64)
     if flags == 0:
         raise _invalid(f"{operation} needs at least one action")
     return flags
@@ -3331,11 +3338,13 @@ class EditableFile(_Builders):
     def remove_product(self, product, *, relationships: bool = True, placement: bool = True,
                        representation: bool = True, property_sets: bool = True,
                        cascade_dependents: bool = True, cascade_fillings: bool = False,
-                       dry_run: bool = False, expected_revision=None) -> MutationResult:
-        """M2-C ``removeProduct`` with its cascade options; ``dry_run`` publishes nothing."""
+                       cascade_parts: bool = False, dry_run: bool = False, expected_revision=None) -> MutationResult:
+        """Preview or remove one product. With relationships enabled, ``cascade_parts``
+        recursively includes owned non-spatial products in aggregates and nests.
+        """
         _require("safe_delete")
         flags = _product_flags("remove_product", relationships, placement, representation, property_sets,
-                               cascade_dependents, cascade_fillings)
+                               cascade_dependents, cascade_fillings, cascade_parts)
         keep = _Keep(self)
         options = _helper_options(keep, expected_revision, dry_run=dry_run)
         with self._call("slopifc_native_edit_remove_product", keep.id(product), flags, ctypes.byref(options)) as result:
@@ -3344,7 +3353,7 @@ class EditableFile(_Builders):
     def remove_products(self, products, *, relationships: bool = True, placement: bool = True,
                         representation: bool = True, property_sets: bool = True,
                         cascade_dependents: bool = True, cascade_fillings: bool = False,
-                        dry_run: bool = False, expected_revision=None) -> MutationResult:
+                        cascade_parts: bool = False, dry_run: bool = False, expected_revision=None) -> MutationResult:
         """Remove distinct products together in one undo step.
 
         Pass a nonempty iterable of product IDs or entities from this file.
@@ -3353,7 +3362,7 @@ class EditableFile(_Builders):
         """
         _require("remove_products")
         flags = _product_flags("remove_products", relationships, placement, representation, property_sets,
-                               cascade_dependents, cascade_fillings)
+                               cascade_dependents, cascade_fillings, cascade_parts)
         keep = _Keep(self)
         ids, count = keep.ids(products)
         options = _helper_options(keep, expected_revision, dry_run=dry_run)
