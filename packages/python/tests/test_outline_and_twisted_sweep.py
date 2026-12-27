@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -365,61 +366,78 @@ def test_twisted_cant_sectioned_solid_volume_accuracy_280(tmp_path, sign):
 def _count_non_adjacent_triangle_intersections(mesh) -> int:
     verts = np.asarray(mesh.vertices, dtype=float)
     tris = np.asarray(mesh.triangles, dtype=np.int64)
-    mins = verts[tris].min(axis=1)
-    maxs = verts[tris].max(axis=1)
+    corners = verts[tris]
+    mins = corners.min(axis=1)
+    maxs = corners.max(axis=1)
     eps = 1e-12
 
-    def seg_hits_tri(a, b, t0, t1, t2) -> bool:
+    def dot(a, b):
+        # Batched 1x3 by 3x1 products keep np.dot's summation order near thresholds.
+        return (a[:, None, :] @ b[:, :, None])[:, 0, 0]
+
+    def seg_hits_tri(a, b, t0, t1, t2):
         e1 = t1 - t0
         e2 = t2 - t0
         d = b - a
         h = np.cross(d, e2)
-        det = float(np.dot(e1, h))
-        if abs(det) < eps:
-            return False
-        inv = 1.0 / det
+        det = dot(e1, h)
+        valid = np.abs(det) >= eps
+        inv = np.divide(1.0, det, out=np.zeros_like(det), where=valid)
         s = a - t0
-        u = float(np.dot(s, h)) * inv
-        if u < -eps or u > 1.0 + eps:
-            return False
+        u = dot(s, h) * inv
         q = np.cross(s, e1)
-        v = float(np.dot(d, q)) * inv
-        if v < -eps or u + v > 1.0 + eps:
-            return False
-        t = float(np.dot(e2, q)) * inv
-        return eps < t < 1.0 - eps
+        v = dot(d, q) * inv
+        t = dot(e2, q) * inv
+        return (
+            valid
+            & (u >= -eps)
+            & (u <= 1.0 + eps)
+            & (v >= -eps)
+            & (u + v <= 1.0 + eps)
+            & (t > eps)
+            & (t < 1.0 - eps)
+        )
 
-    hits = 0
-    n = len(tris)
     spreads = maxs.max(axis=0) - mins.min(axis=0)
     axis = int(np.argmax(spreads))
     order = np.argsort(mins[:, axis], kind="mergesort")
-    for pos_a in range(n):
-        i = int(order[pos_a])
-        ti = tris[i]
-        ti_set = {int(ti[0]), int(ti[1]), int(ti[2])}
-        p0, p1, p2 = verts[ti[0]], verts[ti[1]], verts[ti[2]]
-        max_a = maxs[i, axis] + eps
-        for pos_b in range(pos_a + 1, n):
-            j = int(order[pos_b])
-            if mins[j, axis] > max_a:
-                break
-            tj = tris[j]
-            if int(tj[0]) in ti_set or int(tj[1]) in ti_set or int(tj[2]) in ti_set:
-                continue
-            if np.any(maxs[i] < mins[j] - eps) or np.any(maxs[j] < mins[i] - eps):
-                continue
-            q0, q1, q2 = verts[tj[0]], verts[tj[1]], verts[tj[2]]
-            if (
-                seg_hits_tri(p0, p1, q0, q1, q2)
-                or seg_hits_tri(p1, p2, q0, q1, q2)
-                or seg_hits_tri(p2, p0, q0, q1, q2)
-                or seg_hits_tri(q0, q1, p0, p1, p2)
-                or seg_hits_tri(q1, q2, p0, p1, p2)
-                or seg_hits_tri(q2, q0, p0, p1, p2)
-            ):
-                hits += 1
-    return hits
+    # Row i pairs with sorted positions [i + 1, stops[i]). Flatten these ranges
+    # in bounded batches, even when every bounding box overlaps.
+    stops = np.searchsorted(mins[order, axis], maxs[order, axis] + eps, side="right")
+    counts = stops - np.arange(1, len(tris) + 1)
+    pair_ends = np.cumsum(counts, dtype=np.int64)
+    batch_size = 16_384
+    hits = 0
+    for start in range(0, pair_ends[-1], batch_size):
+        pairs = np.arange(start, min(start + batch_size, pair_ends[-1]))
+        rows = np.searchsorted(pair_ends, pairs, side="right")
+        # Count back from each row's exclusive stop by the remaining pairs.
+        cols = stops[rows] - (pair_ends[rows] - pairs)
+        i, j = order[rows], order[cols]
+        overlap = np.all(maxs[i] >= mins[j] - eps, axis=1)
+        overlap &= np.all(maxs[j] >= mins[i] - eps, axis=1)
+        i, j = i[overlap], j[overlap]
+        adjacent = (tris[i, :, None] == tris[j, None, :]).any(axis=(1, 2))
+        p0, p1, p2 = corners[i[~adjacent]].transpose(1, 0, 2)
+        q0, q1, q2 = corners[j[~adjacent]].transpose(1, 0, 2)
+        hits += np.count_nonzero(
+            seg_hits_tri(p0, p1, q0, q1, q2)
+            | seg_hits_tri(p1, p2, q0, q1, q2)
+            | seg_hits_tri(p2, p0, q0, q1, q2)
+            | seg_hits_tri(q0, q1, p0, p1, p2)
+            | seg_hits_tri(q1, q2, p0, p1, p2)
+            | seg_hits_tri(q2, q0, p0, p1, p2)
+        )
+    return int(hits)
+
+
+def test_triangle_intersections_exclude_shared_vertex_indices():
+    # The vertical edge pierces the first triangle. Only the vertex ID changes.
+    vertices = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0.25, 0.25, -1), (0.25, 0.25, 1), (0, 0, 0)]
+    mesh = SimpleNamespace(vertices=vertices, triangles=[(0, 1, 2), (3, 4, 5)])
+    assert _count_non_adjacent_triangle_intersections(mesh) == 1
+    mesh.triangles[1] = (3, 4, 0)
+    assert _count_non_adjacent_triangle_intersections(mesh) == 0
 
 
 def _build_angle_sweep(tmp_path, name: str, angles: list[float], hollow_wall: float | None):

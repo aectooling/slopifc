@@ -16,7 +16,8 @@ def _validate_ifcopenshell(ifc_bytes: bytes) -> None:
     parsed = ifcopenshell.file.from_string(ifc_bytes.decode("utf-8"))
     logger = ifcopenshell.validate.json_logger()
     ifcopenshell.validate.validate(parsed, logger, express_rules=True)
-    assert not logger.statements, logger.statements
+    if logger.statements:
+        raise AssertionError(logger.statements)
 
 
 def _world_z(placement) -> float:

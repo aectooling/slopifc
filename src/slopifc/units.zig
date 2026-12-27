@@ -314,12 +314,7 @@ fn validScale(scale: f64) bool {
 }
 
 pub fn siPrefixScale(prefix: []const u8) ?f64 {
-    return siPrefixScaleAs(f64, prefix);
-}
-
-/// Round decimal powers directly to the precision used by the caller.
-pub fn siPrefixScaleAs(comptime Float: type, prefix: []const u8) ?Float {
-    const scales = [_]struct { []const u8, Float }{
+    const scales = [_]struct { []const u8, f64 }{
         .{ "$", 1 },
         .{ ".EXA.", 1e18 },
         .{ ".PETA.", 1e15 },

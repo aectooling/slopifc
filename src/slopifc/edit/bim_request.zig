@@ -7,35 +7,43 @@ const shell = @import("bim_shell.zig");
 const room = @import("bim_room.zig");
 const ctx = @import("authoring_context.zig");
 const values = deps.value;
+const Diagnostic = @import("bim_diagnostic.zig");
 const V = values.Value;
 const Graph = ctx.Graph;
 pub const byog = @import("byog.zig");
 
-noinline fn read(a: std.mem.Allocator, comptime T: type, v: V) error{ OutOfMemory, MalformedValue }!T {
+noinline fn read(a: std.mem.Allocator, comptime T: type, v: V, diag: *Diagnostic) error{ OutOfMemory, MalformedValue }!T {
     @branchHint(.cold);
+    errdefer diag.expected(comptime Diagnostic.describe(T));
     if (T == u32) return if (v == .integer) std.math.cast(u32, v.integer) orelse error.MalformedValue else error.MalformedValue;
     if (T == bool) return if (v == .boolean) v.boolean else error.MalformedValue;
     if (T == u64) return if (v == .ref) v.ref else error.MalformedValue;
     if (T == f64) return if (v == .real64) v.real64 else error.MalformedValue;
     if (T == []const u8) return if (v == .string) v.string else error.MalformedValue;
     switch (@typeInfo(T)) {
-        .optional => |info| return if (v == .omitted) null else try read(a, info.child, v),
+        .optional => |info| return if (v == .omitted) null else try read(a, info.child, v, diag),
         .pointer => |info| {
             if (info.size != .slice or v != .list) return error.MalformedValue;
             const slice = try a.alloc(info.child, v.list.len);
-            for (slice, v.list) |*slot, item| slot.* = try read(a, info.child, item);
+            for (slice, v.list, 0..) |*slot, item, i| {
+                errdefer diag.index(i);
+                slot.* = try read(a, info.child, item, diag);
+            }
             return slice;
         },
         .array => |info| {
             if (v != .list or v.list.len != info.len) return error.MalformedValue;
             var result: T = undefined;
-            for (&result, v.list) |*slot, item| slot.* = try read(a, info.child, item);
+            for (&result, v.list, 0..) |*slot, item, i| {
+                errdefer diag.index(i);
+                slot.* = try read(a, info.child, item, diag);
+            }
             return result;
         },
         .@"enum" => return if (v == .enumeration) std.meta.stringToEnum(T, v.enumeration) orelse error.MalformedValue else error.MalformedValue,
         .@"struct" => {
             var result: T = undefined;
-            try readFields(a, v, @ptrCast(&result), comptime fieldsFor(T));
+            try readFields(a, v, @ptrCast(&result), comptime fieldsFor(T), diag);
             return result;
         },
         else => @compileError("unsupported BIM input type"),
@@ -48,20 +56,21 @@ const DecodeError = error{ OutOfMemory, MalformedValue };
 /// Commands by their wire name, in opcode order (opcode = index + 1).
 pub const commands = .{ .create_straight_wall = b.createStraightWall, .place_hosted_window = b.placeHostedWindow, .update_wall = b.updateWall, .update_hosted_window = b.updateHostedWindow, .create_storey = site.createStorey, .update_storey = site.updateStorey, .create_grid = site.createGrid, .update_grid = site.updateGrid, .create_slab = shell.createSlab, .update_slab = shell.updateSlab, .add_slab_void = shell.addSlabVoid, .place_hosted_door = b.placeHostedDoor, .update_hosted_door = b.updateHostedDoor, .create_space = shell.createSpace, .update_space = shell.updateSpace, .create_roof = shell.createRoof, .update_roof = shell.updateRoof, .create_curtain_wall = site.createCurtainWall, .update_curtain_wall = site.updateCurtainWall, .join_walls = b.joinWalls, .unjoin_wall = b.unjoinWall, .create_gable_roof = shell.createGableRoof, .update_gable_roof = shell.updateGableRoof, .clip_wall_to_roof = b.clipWallToRoof, .unclip_wall = b.unclipWall };
 pub const command_names = @typeInfo(@TypeOf(commands)).@"struct".field_names;
-const FieldReader = struct { offset: u16, codec: u8, trailing: bool };
-const Decoder = *const fn (std.mem.Allocator, V, [*]u8) DecodeError!void;
+const FieldReader = struct { name: []const u8, offset: u16, codec: u8, trailing: bool };
+const Decoder = *const fn (std.mem.Allocator, V, [*]u8, *Diagnostic) DecodeError!void;
 fn reader(comptime T: type, comptime default: ?T, comptime binary: bool) Decoder {
     return struct {
-        fn decode(a: std.mem.Allocator, v: V, dst: [*]u8) DecodeError!void {
+        fn decode(a: std.mem.Allocator, v: V, dst: [*]u8, diag: *Diagnostic) DecodeError!void {
             const out: *T = @ptrCast(@alignCast(dst));
             if (default) |value| if (v == .omitted) {
                 out.* = value;
                 return;
             };
             if (binary) {
+                errdefer diag.expected("a pool of random bytes");
                 if (v != .binary or v.binary.bit_length % 8 != 0) return error.MalformedValue;
                 out.* = v.binary.data;
-            } else out.* = try read(a, T, v);
+            } else out.* = try read(a, T, v, diag);
         }
     }.decode;
 }
@@ -96,6 +105,7 @@ fn fieldsFor(comptime T: type) []const FieldReader {
     const info = @typeInfo(T).@"struct";
     var fields: [info.field_names.len]FieldReader = undefined;
     for (info.field_names, 0..) |name, i| fields[i] = .{
+        .name = name,
         .offset = @offsetOf(T, name),
         .codec = @intCast(std.mem.indexOfScalar(Decoder, decoders, fieldDecoder(T, i)).?),
         // Older ABI v1 callers end their tuple at random_bytes.
@@ -104,11 +114,12 @@ fn fieldsFor(comptime T: type) []const FieldReader {
     const result = fields;
     return &result;
 }
-noinline fn readFields(a: std.mem.Allocator, v: V, result: [*]u8, fields: []const FieldReader) DecodeError!void {
+noinline fn readFields(a: std.mem.Allocator, v: V, result: [*]u8, fields: []const FieldReader, diag: *Diagnostic) DecodeError!void {
     if (v != .list or v.list.len > fields.len) return error.MalformedValue;
     for (fields, 0..) |field, i| {
         const item: V = if (i < v.list.len) v.list[i] else if (field.trailing) .omitted else return error.MalformedValue;
-        try decoders[field.codec](a, item, result + field.offset);
+        errdefer diag.field(field.name);
+        try decoders[field.codec](a, item, result + field.offset, diag);
     }
 }
 
@@ -152,6 +163,29 @@ const Output = struct {
         }
     }
 };
+// Preserve the original error and any structured builder context (notably
+// required_bytes). Only attach detail once the command has actually failed.
+noinline fn commandFailure(g: *const Graph, err: anyerror, label: []const u8, diag: *Diagnostic) void {
+    const overlay = g.o.?;
+    const failure = overlay.last_builder_failure orelse deps.construct.Failure{};
+    var tmp: [80]u8 = undefined;
+    switch (err) {
+        error.MalformedValue => if (diag.text().len == 0) return,
+        error.InsufficientEntropy => diag.prepend(std.fmt.bufPrint(&tmp, ".random_bytes: need at least {d} random bytes", .{failure.required_bytes}) catch unreachable),
+        error.InvalidEntropyColumns => diag.prepend(".random_bytes: expected a multiple of 16 bytes"),
+        error.InvalidDimensions => {
+            if (failure.detail_kind == .message) {
+                diag.prepend(failure.detailText());
+                diag.prepend(".");
+            }
+            if (diag.text().len == 0) return;
+        },
+        else => return,
+    }
+    diag.prepend(label);
+    overlay.last_builder_failure = failure.withMessage(diag.text());
+}
+
 /// Input is [integer opcode, payload]. Command results are encoded before commit.
 pub fn run(g: *const Graph, bytes: []const u8, command: bool) ![]u8 {
     @branchHint(.cold);
@@ -164,32 +198,51 @@ pub fn run(g: *const Graph, bytes: []const u8, command: bool) ![]u8 {
     const op = req.list[0].integer;
     const payload = req.list[1];
     var out: Output = .{ .a = g.a };
+    var diagnostic: Diagnostic = .{};
+    const diag = &diagnostic;
     if (command) switch (op) {
         inline 1...command_names.len => |code| {
-            const handler = @field(commands, command_names[code - 1]);
+            const label = command_names[code - 1];
+            const handler = @field(commands, label);
             const T = inputType(handler);
-            var args: T = undefined;
-            if (T == u64) args = try read(g.a, u64, payload) else try readFields(g.a, payload, @ptrCast(&args), comptime fieldsFor(T));
-            try out.write(try handler(g, args));
+            const args = read(g.a, T, payload, diag) catch |err| {
+                commandFailure(g, err, label, diag);
+                return err;
+            };
+            try out.write(handler(g, args) catch |err| {
+                if (err == error.InvalidDimensions and T != u64 and g.o.?.last_builder_failure == null) {
+                    inline for (.{ "thickness", "height", "width", "frame_width", "frame_depth", "span" }) |field| {
+                        if (@hasField(T, field)) {
+                            const n: ?f64 = @field(args, field);
+                            if (n != null and n.? <= 0) {
+                                diag.prepend("." ++ field ++ ": expected a positive number");
+                                break;
+                            }
+                        }
+                    }
+                }
+                commandFailure(g, err, label, diag);
+                return err;
+            });
         },
         else => return error.UnsupportedBimOperation,
     } else switch (op) {
-        1 => try out.write(try ctx.resolve(g, try read(g.a, u64, payload))),
+        1 => try out.write(try ctx.resolve(g, try read(g.a, u64, payload, diag))),
         2 => blk: {
-            const w = try b.recognizeWall(g, try read(g.a, u64, payload));
+            const w = try b.recognizeWall(g, try read(g.a, u64, payload, diag));
             break :blk try out.write(.{ w.length, w.thickness, w.height, w.start_local, w.end_local, w.base_z, w.storey_id, w.local_origin, w.x_dir, w.opening_ids, w.shared_representation, w.shared_placement });
         },
-        3 => try out.write(try b.recognizeHostedWindow(g, try read(g.a, u64, payload))),
-        4 => try out.write(try site.recognizeStorey(g, try read(g.a, u64, payload))),
-        5 => try out.write(try site.recognizeGrid(g, try read(g.a, u64, payload))),
-        6 => try out.write(try shell.recognizeSlab(g, try read(g.a, u64, payload))),
-        7 => try out.write(try b.recognizeHostedDoor(g, try read(g.a, u64, payload))),
-        8 => try out.write(try shell.recognizeSpace(g, try read(g.a, u64, payload))),
-        9 => try out.write(try shell.recognizeRoof(g, try read(g.a, u64, payload))),
-        11 => try out.write(try b.recognizeWallDetails(g, try read(g.a, u64, payload))),
-        12 => try out.write(try shell.recognizeGableRoof(g, try read(g.a, u64, payload))),
-        13 => try out.write(try room.detectRoomBoundary(g, try read(g.a, room.RoomDetectInput, payload))),
-        10 => try out.write(try site.recognizeCurtainWall(g, try read(g.a, u64, payload))),
+        3 => try out.write(try b.recognizeHostedWindow(g, try read(g.a, u64, payload, diag))),
+        4 => try out.write(try site.recognizeStorey(g, try read(g.a, u64, payload, diag))),
+        5 => try out.write(try site.recognizeGrid(g, try read(g.a, u64, payload, diag))),
+        6 => try out.write(try shell.recognizeSlab(g, try read(g.a, u64, payload, diag))),
+        7 => try out.write(try b.recognizeHostedDoor(g, try read(g.a, u64, payload, diag))),
+        8 => try out.write(try shell.recognizeSpace(g, try read(g.a, u64, payload, diag))),
+        9 => try out.write(try shell.recognizeRoof(g, try read(g.a, u64, payload, diag))),
+        11 => try out.write(try b.recognizeWallDetails(g, try read(g.a, u64, payload, diag))),
+        12 => try out.write(try shell.recognizeGableRoof(g, try read(g.a, u64, payload, diag))),
+        13 => try out.write(try room.detectRoomBoundary(g, try read(g.a, room.RoomDetectInput, payload, diag))),
+        10 => try out.write(try site.recognizeCurtainWall(g, try read(g.a, u64, payload, diag))),
         else => return error.UnsupportedBimOperation,
     }
     return out.bytes.items;

@@ -19,6 +19,7 @@ const site = @import("edit/bim_site.zig");
 const shell = @import("edit/bim_shell.zig");
 const room = @import("edit/bim_room.zig");
 const ctx = @import("edit/authoring_context.zig");
+const Diagnostic = @import("edit/bim_diagnostic.zig");
 const V = values.Value;
 const Json = std.json.Value;
 
@@ -64,11 +65,40 @@ const queries = [_]Query{
 };
 
 /// Enough GlobalId entropy for any command: a curtain wall of 64 x 32 panels.
-const default_random_bytes = 16 * (4 + 64 * (2 * 32 + 2));
+const default_random_bytes = 16 * (4 + site.max_columns * (2 * site.max_rows + 2));
 
 const ConvertError = error{ OutOfMemory, MalformedValue, EntropyUnavailable, Canceled };
 
-fn toValue(comptime T: type, al: std.mem.Allocator, j: Json, comptime random: bool) ConvertError!V {
+// Only echo a short, printable identifier. Never include input values.
+fn identifier(diag: *Diagnostic, key: []const u8) void {
+    var tmp: [48]u8 = undefined;
+    const n = @min(key.len, tmp.len);
+    for (key[0..n], 0..) |ch, i| tmp[i] = if (std.ascii.isAlphanumeric(ch) or ch == '_') ch else '?';
+    if (key.len > n) diag.prepend("...");
+    diag.prepend(if (n == 0) "<empty>" else tmp[0..n]);
+}
+
+fn checkFields(comptime T: type, object: std.json.ObjectMap, diag: *Diagnostic) !void {
+    const fields = @typeInfo(T).@"struct".field_names;
+    var it = object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        inline for (fields) |name| {
+            if (std.mem.eql(u8, name, key)) break;
+        } else {
+            const list = comptime Diagnostic.names(fields);
+            const shown = comptime if (list.len <= 140) list else list[0..std.mem.lastIndexOfScalar(u8, list[0..137], ',').?] ++ "...";
+            diag.prepend(shown);
+            diag.prepend(": unknown field, expected one of ");
+            identifier(diag, key);
+            diag.prepend(".");
+            return error.MalformedValue;
+        }
+    }
+}
+
+fn toValue(comptime T: type, al: std.mem.Allocator, j: Json, comptime random: bool, diag: *Diagnostic) ConvertError!V {
+    errdefer diag.expected(if (random) "a base64 string of random bytes" else comptime Diagnostic.describe(T));
     if (random) {
         const text = switch (j) {
             .string => |s| s,
@@ -107,7 +137,7 @@ fn toValue(comptime T: type, al: std.mem.Allocator, j: Json, comptime random: bo
         else => error.MalformedValue,
     };
     switch (@typeInfo(T)) {
-        .optional => |info| return if (j == .null) .omitted else toValue(info.child, al, j, false),
+        .optional => |info| return if (j == .null) .omitted else toValue(info.child, al, j, false, diag),
         .@"enum" => return switch (j) {
             .string => |s| if (std.meta.stringToEnum(T, s) != null) .{ .enumeration = s } else error.MalformedValue,
             else => error.MalformedValue,
@@ -120,7 +150,10 @@ fn toValue(comptime T: type, al: std.mem.Allocator, j: Json, comptime random: bo
             };
             if (@typeInfo(T) == .array and items.len != @typeInfo(T).array.len) return error.MalformedValue;
             const out = try al.alloc(V, items.len);
-            for (items, out) |item, *slot| slot.* = try toValue(Child, al, item, false);
+            for (items, out, 0..) |item, *slot, i| {
+                errdefer diag.index(i);
+                slot.* = try toValue(Child, al, item, false, diag);
+            }
             return .{ .list = out };
         },
         .@"struct" => |info| {
@@ -128,17 +161,12 @@ fn toValue(comptime T: type, al: std.mem.Allocator, j: Json, comptime random: bo
                 .object => |o| o,
                 else => return error.MalformedValue,
             };
-            var it = object.iterator();
-            while (it.next()) |entry| {
-                const known = inline for (info.field_names) |name| {
-                    if (std.mem.eql(u8, name, entry.key_ptr.*)) break true;
-                } else false;
-                if (!known) return error.MalformedValue;
-            }
+            try checkFields(T, object, diag);
             const out = try al.alloc(V, info.field_names.len);
             inline for (info.field_names, info.field_types, 0..) |name, Field, i| {
+                errdefer diag.field(name);
                 const random_field = comptime std.mem.eql(u8, name, "random_bytes");
-                out[i] = if (object.get(name)) |field| (if (field == .null) .omitted else try toValue(Field, al, field, random_field)) else if (random_field) blk: {
+                out[i] = if (object.get(name)) |field| (if (field == .null) .omitted else try toValue(Field, al, field, random_field, diag)) else if (random_field) blk: {
                     const data = try al.alloc(u8, default_random_bytes);
                     try session.randomSecure(data);
                     break :blk .{ .binary = .{ .data = data, .bit_length = @as(u64, data.len) * 8 } };
@@ -194,7 +222,7 @@ fn writeJson(comptime T: type, w: *std.Io.Writer, v: V) (std.Io.Writer.Error || 
 
 const Prepared = struct { encoded: []u8, command: bool, index: usize };
 
-fn prepare(al: std.mem.Allocator, bytes: []const u8) ConvertError!Prepared {
+fn prepare(al: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) ConvertError!Prepared {
     const parsed = std.json.parseFromSliceLeaky(Json, al, bytes, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.MalformedValue;
     const object = switch (parsed) {
         .object => |o| o,
@@ -215,23 +243,31 @@ fn prepare(al: std.mem.Allocator, bytes: []const u8) ConvertError!Prepared {
         inline for (request.command_names, 0..) |label, i| {
             const handler = @field(request.commands, label);
             if (opcode == 0 and std.mem.eql(u8, name, label)) {
+                errdefer diag.prepend(label);
                 const In = Input(handler);
                 // Scalar-ID wall commands (`unjoin_wall`, `unclip_wall`) accept either a bare
                 // entity ID or `{"wall_id": id}` like every other wall command.
                 if (In == u64 and input == .object) {
-                    if (input.object.count() != 1) return error.MalformedValue;
-                    const wall_id = input.object.get("wall_id") orelse return error.MalformedValue;
-                    payload = try toValue(u64, al, wall_id, false);
+                    try checkFields(struct { wall_id: u64 }, input.object, diag);
+                    errdefer diag.field("wall_id");
+                    payload = try toValue(u64, al, input.object.get("wall_id") orelse .null, false, diag);
                 } else {
-                    payload = try toValue(In, al, input, false);
+                    payload = try toValue(In, al, input, false, diag);
                 }
                 opcode = i + 1;
                 index = i;
             }
         }
+        if (opcode == 0) {
+            diag.prepend(": unknown BIM command, expected a command such as create_straight_wall");
+            identifier(diag, name);
+            return error.MalformedValue;
+        }
     } else inline for (queries, 0..) |q, i| {
         if (opcode == 0 and std.mem.eql(u8, name, q.name)) {
-            payload = try toValue(q.Input, al, input, false);
+            // Keep query errors unchanged.
+            var ignored: Diagnostic = .{};
+            payload = try toValue(q.Input, al, input, false, &ignored);
             opcode = q.opcode;
             index = i;
         }
@@ -267,7 +303,10 @@ pub export fn slopifc_native_edit_bim_execute(owner: ?*session.Owner, request_js
     var arena = std.heap.ArenaAllocator.init(session.a);
     defer arena.deinit();
     const al = arena.allocator();
-    const prepared = prepare(al, ptr[0..@intCast(request_len)]) catch |err| return abi.fail(err_out, err, .{});
+    var diag: Diagnostic = .{};
+    const prepared = prepare(al, ptr[0..@intCast(request_len)], &diag) catch |err| return abi.fail(err_out, err, .{
+        .detail_message = if (err == error.MalformedValue and diag.text().len != 0) diag.text() else null,
+    });
     // Pre-allocate a fallback JSON payload before running a mutating command so
     // a committed revision is never reported as a failed call if response encoding fails (M1).
     var committed_fallback: ?[]u8 = if (prepared.command)
@@ -339,6 +378,7 @@ test "BIM JSON authors a wall with a window and a slab, and recognizes the wall"
     var failure: ?*abi.Error = null;
     const unknown = "{\"command\":\"create_straight_wall\",\"input\":{\"storey\":1}}";
     try std.testing.expectEqual(native.EditStatus.invalid_value, slopifc_native_edit_bim_execute(owner, unknown, unknown.len, null, &result, &failure));
+    try std.testing.expect(std.mem.containsAtLeast(u8, try failure.?.view.reason.slice(), 1, "create_straight_wall.storey: unknown field"));
     abi.slopifc_native_edit_error_release(failure);
     const stale: native.EditOptions = .{ .flags = 1, .expected_revision = 1 };
     const again = try std.fmt.bufPrint(&buffer, "{{\"command\":\"create_slab\",\"input\":{{\"storey_id\":{d},\"outline\":[[0,0],[1,0],[1,1]],\"base_z\":0,\"thickness\":0.2}}}}", .{storey});

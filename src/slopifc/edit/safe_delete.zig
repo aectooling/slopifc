@@ -34,6 +34,8 @@ pub const ProductOptions = struct {
     cascade_dependents: bool = true,
     /// Remove products that fill openings removed with this product.
     cascade_fillings: bool = false,
+    /// Include exclusively owned non-spatial product parts. Requires relationships.
+    cascade_parts: bool = false,
     report_retained: bool = false,
     before_commit: ?BeforeCommit = null,
     /// Stage into the caller's open transaction: no commit, no deferred checks, no abort. The
@@ -67,6 +69,8 @@ pub const Result = struct {
     updated_ids: []u64,
     created: []Created,
     retained_ids: []u64 = &.{},
+    /// Live products that lost a direct decomposition or port owner, sorted and unique.
+    surviving_part_ids: []u64 = &.{},
 
     pub const Created = struct { id: u64, global_id: [22]u8 };
 
@@ -75,6 +79,7 @@ pub const Result = struct {
         allocator.free(self.updated_ids);
         allocator.free(self.created);
         allocator.free(self.retained_ids);
+        allocator.free(self.surviving_part_ids);
     }
 };
 
@@ -225,10 +230,12 @@ pub fn removeProduct(o: *edit.EditOverlay, base: edit.Base, id: u64, options: Pr
 
 pub fn removeProducts(o: *edit.EditOverlay, base: edit.Base, ids: []const u64, options: ProductOptions, allocator: std.mem.Allocator) !Result {
     if (ids.len == 0) return error.EmptyProducts;
+    if (options.cascade_parts and !options.relationships) return error.InvalidArgument;
     var work = try Work.begin(o, base, options.dry_run, options.staged);
     work.before_commit = options.before_commit;
     defer work.deinit();
     work.report_retained = options.report_retained;
+    work.part_candidates = .empty;
     var owned: Owned = .{};
     var holders: RelationshipHolders = .empty;
     for (ids) |id| {
@@ -237,8 +244,10 @@ pub fn removeProducts(o: *edit.EditOverlay, base: edit.Base, ids: []const u64, o
         if (slot.found_existing) return error.DuplicateProduct;
         slot.value_ptr.* = .empty;
     }
+    if (options.cascade_parts) work.parts = try PartGraph.init(&work);
+    const selection = try work.includeParts(ids, &holders);
     if (options.relationships) try work.gatherRelationshipHolders(&holders);
-    try work.removeEntities(ids, options, &owned, &holders);
+    try work.removeEntities(selection, options, &owned, &holders);
     try work.resolveDependents(options, &owned);
     try work.cascade(&owned);
     try work.squareDisconnectedWallEnds();
@@ -552,6 +561,60 @@ const Removal = union(enum) {
 };
 const Dependent = struct { id: u64, relationship: u64, rule: *const RequiredRelation };
 const RelationshipHolders = Map(u64, Ids);
+
+// Count ownership edges once, before any relationship is rewritten. Each
+// removed owner consumes its outgoing edges once, even across dependent and
+// filling batches. An unselected cycle keeps its own incoming edges.
+const PartGraph = struct {
+    const Part = struct {
+        children: Ids = .empty,
+        remaining: usize = 0,
+        decomposed: bool = false,
+        selected: bool = false,
+    };
+    nodes: Map(u64, Part) = .empty,
+
+    fn node(self: *PartGraph, allocator: std.mem.Allocator, id: u64) !*Part {
+        const slot = try self.nodes.getOrPut(allocator, id);
+        if (!slot.found_existing) slot.value_ptr.* = .{};
+        return slot.value_ptr;
+    }
+
+    fn edge(self: *PartGraph, allocator: std.mem.Allocator, owner: u64, child: u64, decomposition: bool) !void {
+        try (try self.node(allocator, owner)).children.append(allocator, child);
+        const part = try self.node(allocator, child);
+        part.remaining += 1;
+        part.decomposed = part.decomposed or decomposition;
+    }
+
+    fn init(work: *Work) !PartGraph {
+        var graph: PartGraph = .{};
+        const schema = work.base.schema;
+        const aggregates = schema.entityIndex("IFCRELAGGREGATES").?;
+        const nests = schema.entityIndex("IFCRELNESTS").?;
+        const port_owner = schema.entityIndex("IFCRELCONNECTSPORTTOELEMENT");
+        for (0..edit.reference.bound(work.o)) |i| {
+            const state = work.o.stagedState(work.base, @intCast(i));
+            if (state != .record) continue;
+            const entry = state.record;
+            if (entry.type_id == aggregates or entry.type_id == nests) {
+                const owner = work.attributeRef(entry, "RelatingObject") orelse return error.AmbiguousParent;
+                const col = schema.attrIndex(entry.type_id, "RelatedObjects").?;
+                const value = attribute(work.o.bytes(work.base, entry), col) orelse return error.AmbiguousParent;
+                var members = try value.refs();
+                while (try members.next()) |child| try graph.edge(work.a(), owner, child, true);
+            } else if (entry.type_id == port_owner) {
+                // A surviving legacy owner protects a nested port. This link
+                // alone never opts a port into the parts cascade.
+                const owner = work.attributeRef(entry, "RelatedElement") orelse return error.AmbiguousParent;
+                const port = work.attributeRef(entry, "RelatingPort") orelse return error.AmbiguousParent;
+                try graph.edge(work.a(), owner, port, false);
+            }
+        }
+        return graph;
+    }
+};
+
 const Owned = struct {
     const Candidate = struct { id: u64, row: u32, kinds: std.EnumSet(Ownership) = .empty, retained: bool = false };
     const Route = struct { row: u32, kind: Ownership };
@@ -735,6 +798,8 @@ const Work = struct {
     dry_run: bool,
     report_retained: bool = false,
     retained: IdSet = .empty,
+    part_candidates: ?IdSet = null,
+    parts: ?PartGraph = null,
     before_commit: ?BeforeCommit = null,
     next_id: u64,
     first_id: ?u64,
@@ -804,6 +869,20 @@ const Work = struct {
         }
         const retained_ids = try allocator.dupe(u64, retained.items);
         errdefer allocator.free(retained_ids);
+        // A later batch (including a required inverse cascade) may have
+        // removed a part after its owner's relationship was detached.
+        var parts: Ids = .empty;
+        if (self.part_candidates) |*candidates| {
+            var keys = candidates.keyIterator();
+            while (keys.next()) |id| {
+                const row = (try checks.rowForId(self.o, self.base, id.*)) orelse continue;
+                if (self.isA(self.o.stagedState(self.base, row).record.type_id, "IFCPRODUCT"))
+                    try parts.append(self.a(), id.*);
+            }
+        }
+        const surviving_part_ids = try allocator.dupe(u64, parts.items);
+        errdefer allocator.free(surviving_part_ids);
+        wasm_sort.sortUnstable(u64, surviving_part_ids, {}, std.sort.asc(u64));
         wasm_sort.sortUnstable(u64, retained_ids, {}, std.sort.asc(u64));
         wasm_sort.sortUnstable(u64, ids, {}, std.sort.asc(u64));
         wasm_sort.sortUnstable(u64, updated_ids, {}, std.sort.asc(u64));
@@ -820,7 +899,15 @@ const Work = struct {
             if (self.before_commit) |hook| try hook.run(hook.context, ids, updated_ids, created);
             break :blk try self.o.commitWithHolderScan(self.base, scanned);
         };
-        return .{ .removed_ids = ids, .updated_ids = updated_ids, .created = created, .retained_ids = retained_ids, .revision = if (summary) |committed| committed.revision else self.o.revision, .summary = summary };
+        return .{
+            .removed_ids = ids,
+            .updated_ids = updated_ids,
+            .created = created,
+            .retained_ids = retained_ids,
+            .surviving_part_ids = surviving_part_ids,
+            .revision = if (summary) |committed| committed.revision else self.o.revision,
+            .summary = summary,
+        };
     }
 
     fn a(self: *Work) std.mem.Allocator {
@@ -883,6 +970,37 @@ const Work = struct {
         try targets.put(self.a(), id, .empty);
         try self.scanRelationshipHolders(&targets);
         return targets.get(id).?.items;
+    }
+
+    fn nonSpatialProduct(self: *Work, id: u64) !bool {
+        const row = try props.rowFor(self.o, self.base, id);
+        const actual = self.o.stagedState(self.base, row).record.type_id;
+        return self.isA(actual, "IFCPRODUCT") and
+            !self.isA(actual, if (self.base.schema == .ifc2x3) "IFCSPATIALSTRUCTUREELEMENT" else "IFCSPATIALELEMENT");
+    }
+
+    fn includeParts(self: *Work, ids: []const u64, targets: *RelationshipHolders) ![]const u64 {
+        const graph = if (self.parts) |*graph| graph else return ids;
+        var queue: Ids = .empty;
+        try queue.appendSlice(self.a(), ids);
+        for (ids) |id| {
+            if (graph.nodes.getPtr(id)) |node| node.selected = true;
+        }
+        var cursor: usize = 0;
+        while (cursor < queue.items.len) : (cursor += 1) {
+            const id = queue.items[cursor];
+            const owner = graph.nodes.getPtr(id) orelse continue;
+            if (owner.children.items.len == 0 or !try self.nonSpatialProduct(id)) continue;
+            for (owner.children.items) |child| {
+                const part = graph.nodes.getPtr(child).?;
+                part.remaining -= 1;
+                if (part.remaining != 0 or part.selected or !part.decomposed or !try self.nonSpatialProduct(child)) continue;
+                part.selected = true;
+                try queue.append(self.a(), child);
+                try targets.put(self.a(), child, .empty);
+            }
+        }
+        return queue.items;
     }
 
     fn gatherRelationshipHolders(self: *Work, targets: *RelationshipHolders) !void {
@@ -1435,6 +1553,17 @@ const Work = struct {
         }
     }
 
+    fn removeDependentBatch(self: *Work, ids: []const u64, options: ProductOptions, owned: *Owned, holders: *RelationshipHolders) !void {
+        var extra: RelationshipHolders = .empty;
+        const selection = try self.includeParts(ids, &extra);
+        if (extra.count() != 0) {
+            try self.gatherRelationshipHolders(&extra);
+            var entries = extra.iterator();
+            while (entries.next()) |entry| try holders.put(self.a(), entry.key_ptr.*, entry.value_ptr.*);
+        }
+        try self.removeEntities(selection, options, owned, holders);
+    }
+
     fn resolveDependents(self: *Work, options: ProductOptions, owned: *Owned) !void {
         var missing: std.ArrayList(checks.RequiredInverse) = .empty;
         var dependent_cursor: usize = 0;
@@ -1465,7 +1594,7 @@ const Work = struct {
                     try batch_fillings.append(self.a(), id);
             }
             if (batch_fillings.items.len != 0)
-                try self.removeEntities(batch_fillings.items, options, owned, &holders);
+                try self.removeDependentBatch(batch_fillings.items, options, owned, &holders);
             var batch_dependents: Ids = .empty;
             seen_batch.clearRetainingCapacity();
             while (dependent_cursor < dependent_end) : (dependent_cursor += 1) {
@@ -1487,7 +1616,18 @@ const Work = struct {
                 }
             }
             if (batch_dependents.items.len != 0)
-                try self.removeEntities(batch_dependents.items, options, owned, &holders);
+                try self.removeDependentBatch(batch_dependents.items, options, owned, &holders);
+        }
+        // A later filling can own a part that lost its required inverse in
+        // an earlier batch. Keep only live dependents, in discovery order.
+        if (options.cascade_parts and options.cascade_fillings) {
+            var live: usize = 0;
+            for (missing.items) |item| {
+                if (try checks.rowForId(self.o, self.base, item.entity) == null) continue;
+                missing.items[live] = item;
+                live += 1;
+            }
+            missing.items.len = live;
         }
         try self.checkMissingInverses(missing.items);
     }
@@ -1621,6 +1761,26 @@ const Work = struct {
         try self.delete(row);
     }
 
+    // Only the scalar owner endpoint triggers reporting. Read the original
+    // members before detachment, without imposing new checks on imported data.
+    fn noteParts(self: *Work, entry: edit.Entry, endpoint: []const u8) !void {
+        const candidates = if (self.part_candidates) |*ids| ids else return;
+        if (std.ascii.eqlIgnoreCase(endpoint, "RelatingObject") and
+            (self.isA(entry.type_id, "IFCRELAGGREGATES") or self.isA(entry.type_id, "IFCRELNESTS")))
+        {
+            const col = self.base.schema.attrIndex(entry.type_id, "RelatedObjects") orelse return;
+            const value = attribute(self.o.bytes(self.base, entry), col) orelse return;
+            if (value.kind != .list) return;
+            var members = lazy.ElementIterator.init(value.inner);
+            while (members.next()) |raw| {
+                const member = lazy.scan(raw) orelse continue;
+                if (member.kind == .ref) try candidates.put(self.a(), member.ref, {});
+            }
+        } else if (std.ascii.eqlIgnoreCase(endpoint, "RelatedElement") and self.isA(entry.type_id, "IFCRELCONNECTSPORTTOELEMENT")) {
+            if (self.attributeRef(entry, "RelatingPort")) |port| try candidates.put(self.a(), port, {});
+        }
+    }
+
     /// Batched version of `detach`: removes all `members` from relationship
     /// `row` in a single pass so each member list is parsed and rewritten once.
     fn detachMany(self: *Work, row: u32, members: []const RemovedMember) !DetachResult {
@@ -1664,6 +1824,7 @@ const Work = struct {
                 const name = schema.attributeNameAt(entry.type_id, col) orelse continue;
                 const endpoint = std.ascii.startsWithIgnoreCase(name, "Related") or std.ascii.startsWithIgnoreCase(name, "Relating");
                 if (endpoint or !schema.attributeOptionalAt(entry.type_id, col)) {
+                    try self.noteParts(entry, name);
                     try self.noteDependents(row, entry, null);
                     try self.deleteRelationship(row, entry);
                     return .removed;

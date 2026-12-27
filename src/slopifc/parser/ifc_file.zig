@@ -323,6 +323,7 @@ pub const IfcFile = struct {
     types: TypeInterner,
     /// Best available source position for the most recent parse failure.
     diagnostic_offset: ?u64 = null,
+    diagnostic_id: ?u64 = null,
 
     /// `source_name` is borrowed and must outlive this file. The public parser
     /// convenience functions instead copy the name into the file's arena.
@@ -702,7 +703,7 @@ pub const IfcFile = struct {
         }
         var tk = Tokenizer.init(self.source);
         parseInto(self, &tk, preserve_duplicate_ids) catch |err| {
-            self.diagnostic_offset = std.math.cast(u64, tk.position()) orelse std.math.maxInt(u64);
+            self.diagnostic_offset = std.math.cast(u64, tk.diagnostic_pos) orelse std.math.maxInt(u64);
             return err;
         };
     }
@@ -745,7 +746,7 @@ pub const IfcFile = struct {
         }
         var tk = Tokenizer.init(self.source);
         parseInto(self, &tk, preserve_duplicate_ids) catch |err| {
-            self.diagnostic_offset = std.math.cast(u64, tk.position()) orelse std.math.maxInt(u64);
+            self.diagnostic_offset = std.math.cast(u64, tk.diagnostic_pos) orelse std.math.maxInt(u64);
             return err;
         };
     }
@@ -767,6 +768,7 @@ pub const IfcFile = struct {
         }
 
         var tk = Tokenizer.init(self.source);
+        errdefer self.diagnostic_offset = tk.diagnostic_pos;
         try parseInto(self, &tk, false);
     }
 
@@ -1380,6 +1382,7 @@ pub const IfcFile = struct {
     /// their single call site and the eager parser's generated code.
     inline fn parseRecord(self: *IfcFile, tk: *Tokenizer, s: []const u8, preserve_duplicate_ids: bool, type_rows: *TypeRowCache, comptime site: Site) Error!void {
         const id = Tokenizer_.parseU64Decimal(s) orelse return Error.ValueOutOfRange;
+        errdefer self.diagnostic_id = id;
         const duplicate_id = self.containsId(id);
         if (duplicate_id and !preserve_duplicate_ids) return Error.DuplicateId;
         if (try tk.next() != .equals) return Error.MalformedToken;

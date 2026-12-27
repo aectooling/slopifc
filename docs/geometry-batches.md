@@ -33,6 +33,20 @@ Coordinates use the existing metre-based render contract; each batch has its own
 origin and bounds. Restore that origin to compare/federate batches. No final
 whole-model bounds are promised before traversal finishes.
 
+On native builds with thread support, ordinary rebased iterators in best effort
+or diagnostics-off mode also start a new batch when adding a product would make
+the combined bounding box span more than 8 km diagonally. This applies even
+with one worker. The box covers the transformed meshes in metres, including
+offsets inside solids and maps. Products stay in file order, so a file that
+alternates between distant sites can yield many small batches. Apply each
+batch's `world_from_model` in double precision to bring them together.
+
+The target keeps the ends of a long route closer to each batch's origin.
+A single wider product stays whole and can still fail the usual
+[render precision checks](geometry-diagnostics.md). The 1 mm limit is unchanged.
+Strict mode, explicit world coordinates, live projections and WebAssembly
+keep their byte-only boundaries. A full snapshot still uses one frame.
+
 `target_bytes` is a preferred stopping point checked between whole products.
 `output_limit_bytes` is a hard cap on simultaneously allocated batch buffers,
 packing tables and source/destination overlap. The temporary meshes of a product
@@ -61,6 +75,12 @@ and eight workers take little more than one. Set `workers` to 1 or lower the
 limit where the total must stay small. On Windows, a product that needs more
 than 4 MiB reserves the whole limit while it is worked on, but only uses the
 part it needs.
+
+At a spatial boundary the iterator keeps one walked product for the next
+pull, including its meshes and any borrowed masters. It occupies an existing
+worker slot or, with one worker, stays in scratch while the previous batch is
+finalized. Its report and product counts become visible when it is consumed.
+Closing the iterator releases pending work.
 
 The context limit is a hard cap for the iterator: selection membership and
 opening/color indexes. The mesh cache has its own limit, and its tables and

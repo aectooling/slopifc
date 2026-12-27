@@ -986,6 +986,7 @@ SlopIfc.Tests.Wave7BindingChecks.Run(Check);
 SlopIfc.Tests.Wave8AttributeChecks.Run(Check);
 SlopIfc.Tests.EnumeratedPropertyChecks.Run(Check);
 SlopIfc.Tests.EditGlobalIdChecks.Run(Check);
+SlopIfc.Tests.ProductShapeChecks.Run(Check);
 SlopIfc.Tests.BimAuthoringChecks.Run(Check);
 
 // #339: GeometryDiagnosticRecord exposes optional ChordErrorMetres with JSON round-trip and omitted-when-null behavior.
@@ -1026,5 +1027,6 @@ SlopIfc.Tests.BimAuthoringChecks.Run(Check);
     Check(mixedGeom.CopySnapshot().IndexChunks.Sum(chunk => chunk.Length) > 0, "mixed-size spheres produce triangles");
 }
 
+OpenDiagnosticChecks.Run(Check);
 Throws<IfcException>(() => IfcModel.Open(Encoding.UTF8.GetBytes("not IFC")).Dispose());
 Console.WriteLine($"SlopIfc managed smoke tests passed: {checks} checks.");

@@ -66,6 +66,22 @@ pub const Delta = struct {
         const a = self.a;
         const control = self.control;
 
+        // Port neighbours depend on two ownership relationships outside a
+        // joint's own record. A patch of affected relationships alone cannot
+        // rebuild them, or certify an unchanged joint with missing owners.
+        const relationships = mode == .semantic and categories.contains(.relationships);
+        var base_boundaries = false;
+        if (relationships) {
+            if (self.census.routing.boundary_gap) return error.DeltaFallback;
+            const store = self.borrows[0].snapshot.reader.file;
+            for (store.present_types, 0..) |tid, i| {
+                try control.rows(.traversal, i);
+                if (self.table.is(tid, self.table.ids.rel_ports)) return error.DeltaFallback;
+                if (self.table.is(tid, self.table.ids.rel_boundary)) base_boundaries = true;
+            }
+            if (store.present_types.len == 0 and store.count() != 0) return error.DeltaFallback;
+        }
+
         for (self.census.irregular, 0..) |rank, i| {
             try control.rows(.traversal, i);
             try self.selected.put(a, rank, {});
@@ -76,9 +92,18 @@ pub const Delta = struct {
         var i: usize = 0;
         while (slots.next()) |slot| : (i += 1) {
             try control.rows(.traversal, i);
-            if (self.census.rankOf(slot.*)) |rank| try self.selected.put(a, rank, {});
+            const original = self.census.rankOf(slot.*);
+            if (original) |rank| try self.selected.put(a, rank, {});
             for (self.borrows) |borrow| {
+                // A retyped endpoint can invalidate an unchanged boundary
+                // even when both overlays agree on the replacement type.
+                if (base_boundaries and original != null) {
+                    if (borrow.rowAt(slot.*)) |row| {
+                        if (self.census.roots[original.?].type_id != row.type_id) return error.DeltaFallback;
+                    }
+                }
                 const root = try self.rootAt(borrow, slot.*) orelse continue;
+                if (relationships and self.table.is(root.type_id, self.table.ids.rel_ports)) return error.DeltaFallback;
                 try self.select(slot.*);
                 if (!root.valid) continue;
                 guid_matches.clearRetainingCapacity();
@@ -93,6 +118,9 @@ pub const Delta = struct {
         var shape: identity.Join = .{};
         defer shape.deinit(a);
         try identity.joinInto(&shape, a, self.roots[0], self.roots[1], control);
+        // The structural census doesn't have the cross-view duplicate set.
+        if (base_boundaries and (self.census.irregular.len != 0 or shape.duplicates.count() != 0 or
+            shape.invalid_from.items.len != 0 or shape.invalid_to.items.len != 0)) return error.DeltaFallback;
         if (mode == .semantic) {
             try self.walk(&shape.duplicates, limits);
             // Select base roots reached by the upward walk in O(|affected_slots| log N).
@@ -104,7 +132,7 @@ pub const Delta = struct {
             }
             try self.selectRolePeers(&shape);
             if (categories.contains(.properties) or categories.contains(.relationships) or categories.contains(.representation)) {
-                if (self.routes_need_patch) try self.buildRoutes(&shape.duplicates);
+                if (self.routes_need_patch) try self.buildRoutes(&shape.duplicates, relationships);
                 try self.selectProducts();
             }
         }
@@ -310,6 +338,8 @@ pub const Delta = struct {
     fn selectRolePeers(self: *Delta, shape: *const identity.Join) !void {
         var guid_ranks: std.ArrayList(u32) = .empty;
         defer guid_ranks.deinit(self.a);
+        var searched: ev.GuidSet = .empty;
+        defer searched.deinit(self.a);
         for (self.borrows, self.roots, [_][]const identity.Outcome{ shape.outcome_from, shape.outcome_to }) |borrow, roots, outcomes| {
             for (roots, outcomes, 0..) |root, outcome, i| {
                 try self.control.check(.traversal, i);
@@ -327,6 +357,9 @@ pub const Delta = struct {
                 if (!self.table.flagsOf(target.type_id).root) return error.DeltaFallback;
                 const key = identity.describe(borrow, target);
                 if (!key.valid or shape.duplicates.contains(key.guid)) continue;
+                // Each search includes every relationship holder in the
+                // base and both views, regardless of the initiating role.
+                if ((try searched.getOrPut(self.a, key.guid)).found_existing) continue;
 
                 guid_ranks.clearRetainingCapacity();
                 try self.census.appendRootsWithGuid(key.guid, self.a, &guid_ranks);
@@ -351,7 +384,7 @@ pub const Delta = struct {
         }
     }
 
-    fn buildRoutes(self: *Delta, duplicates: *const ev.GuidSet) !void {
+    fn buildRoutes(self: *Delta, duplicates: *const ev.GuidSet, relationships: bool) !void {
         const a = self.a;
         var snapshot: pin.Snapshot = undefined;
         const base = baseBorrow(self.borrows[0], &snapshot);
@@ -375,6 +408,7 @@ pub const Delta = struct {
             var evidence = try ev.Evidence.init(a, borrow, self.table, &work, duplicates, 0, 0);
             defer evidence.deinit();
             route.* = try routing.build(a, &evidence, roots.items);
+            if (relationships and route.boundary_gap) return error.DeltaFallback;
         }
         for (&self.routes, routes[1..]) |*route, new| {
             route.* = try routing.Routing.patch(a, &self.census.routing, &routes[0], &new, &self.affected_slots, self.control);

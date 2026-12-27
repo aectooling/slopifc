@@ -34,6 +34,30 @@ currently has recovery-table version 1 with no entries, so it accepts exactly
 the same input and emits no recovery warnings. New compatible recoveries must
 be named, versioned, and diagnosed.
 
+## Locating failures in the bindings
+
+Python, .NET and WASM open errors identify the physical line (starting at 1)
+and byte offset (starting at 0, including a UTF-8 BOM). CRLF counts as one
+line break, as do LF and CR. A record error includes the STEP `#id` once the
+scanner has read it. For example, a literal backslash in a STEP string must
+be doubled. A single backslash before `Office` produces a message like
+`MalformedToken at line 8, byte offset 142, #1: \O is not a STEP escape (use \\ for a literal backslash)`.
+
+The location marks the failed directive, unexpected token, repeated declaration
+or end of input. Errors between records have no instance ID. The scanner
+counts lines on failure and does not print the record. Well-formed extension
+header entries and schema-neutral reads of unknown schema names remain supported.
+
+Opening builds an index. Validation may be the first operation to decode a
+malformed value. Read-only Python and .NET models return a validation report
+with a parse diagnostic containing `instance_id` and `byte_offset` when known.
+Python and .NET edit models raise an exception with the location in its
+message. WASM rejects `model.validate()` and `session.validate()` with the
+location in the error message. Live validation reports physical offsets only
+when the pinned revision is unchanged and the failed record still borrows
+the original bytes. Even a header-only edit can move a record. Save and
+reopen the edited file to get locations in the new bytes.
+
 ## Supported strict exchange profile
 
 Strict parsing requires:

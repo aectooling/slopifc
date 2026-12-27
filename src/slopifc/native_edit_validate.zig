@@ -14,6 +14,7 @@
 const std = @import("std");
 const session = @import("native_edit_session.zig");
 const live = @import("edit/live_validation.zig");
+const OpenErrorDetail = @import("parser/record_store.zig").OpenErrorDetail;
 const pins = session.pins;
 const validator = @import("validator.zig");
 const preflight = @import("validation_preflight.zig");
@@ -68,9 +69,13 @@ pub fn validate(allocator: std.mem.Allocator, owner: *session.Owner, request: Re
 
 /// The JSON report (format 1 for budget v1, 2 for v2) of a retained pin.
 pub fn jsonPin(allocator: std.mem.Allocator, handle: session.Pin, request: Request) ![:0]u8 {
+    return jsonPinWithDetail(allocator, handle, request, null);
+}
+
+fn jsonPinWithDetail(allocator: std.mem.Allocator, handle: session.Pin, request: Request, detail: ?*OpenErrorDetail) ![:0]u8 {
     var borrow = try handle.borrow();
     defer borrow.end();
-    return live.json(allocator, &borrow, request.options());
+    return live.jsonWithDetail(allocator, &borrow, request.options(), detail);
 }
 
 /// The JSON report of the owner's committed revision.
@@ -158,13 +163,13 @@ fn finish(json_bytes: [:0]u8, stamp: pins.Stamp) !*Result {
 /// The C calls refuse an already cancelled token before pinning, as other
 /// native reads do; a token cancelled during the run stops it instead, and
 /// the report says so (`stop.reason`).
-fn validateC(model: ?*Owner, view: ?*const views.View, request: Request) !*Result {
+fn validateC(model: ?*Owner, view: ?*const views.View, request: Request, detail: *OpenErrorDetail) !*Result {
     try session.Cancellation.check(request.cancellation);
     const owner = try ownerOf(model, view);
     if (view != null and request.expected != null) return error.InvalidArgument;
     const handle = if (view) |held| try held.pin.retain() else try owner.acquirePin(request.expected);
     defer handle.release();
-    return finish(try jsonPin(a, handle, request), handle.stamp());
+    return finish(try jsonPinWithDetail(a, handle, request, detail), handle.stamp());
 }
 
 fn preflightC(model: ?*Owner, baseline: ?*const views.View, candidate: ?*const views.View, request: Request) !*Result {
@@ -191,7 +196,12 @@ pub export fn slopifc_native_edit_validate(model: ?*Owner, view: ?*const views.V
     const decoded = decode(request, token) catch |err| return abi.fail(err_out, err, .{});
     if (model) |owner| owner.retain();
     defer if (model) |owner| owner.release();
-    target.* = validateC(model, view, decoded) catch |err| return abi.fail(err_out, err, expectedContext(model, decoded));
+    var detail: OpenErrorDetail = .{};
+    target.* = validateC(model, view, decoded, &detail) catch |err| {
+        var context = expectedContext(model, decoded);
+        context.detail_message = detail.slice();
+        return abi.fail(err_out, err, context);
+    };
     return .ok;
 }
 

@@ -32,8 +32,10 @@ pub const feature_inspection: u64 = 1 << 10;
 pub const feature_guarded_delete: u64 = 1 << 11;
 pub const feature_safe_delete: u64 = 1 << 12;
 pub const feature_remove_products: u64 = 1 << 40;
+pub const feature_surviving_part_ids: u64 = 1 << 42;
+pub const feature_cascade_parts: u64 = 1 << 43;
 pub const features = feature_property_helpers | feature_reference_queries | feature_named_edits |
-    feature_inspection | feature_guarded_delete | feature_safe_delete | feature_remove_products;
+    feature_inspection | feature_guarded_delete | feature_safe_delete | feature_remove_products | feature_surviving_part_ids | feature_cascade_parts;
 
 // ---------------------------------------------------------------- options
 
@@ -138,6 +140,7 @@ pub const Extra = struct {
     routes: []properties.ValueRoute = &.{},
     removed: []u64 = &.{},
     updated: []u64 = &.{},
+    surviving_part_ids: ?[]u64 = null,
     created: []Created = &.{},
 
     pub fn create() !*Extra {
@@ -149,6 +152,7 @@ pub const Extra = struct {
         a.free(self.routes);
         a.free(self.removed);
         a.free(self.updated);
+        if (self.surviving_part_ids) |parts| a.free(parts);
         a.free(self.created);
         a.destroy(self);
     }
@@ -230,6 +234,17 @@ pub export fn slopifc_native_edit_result_helper_view(handle: ?*const Result, out
     const target = out orelse return .invalid_argument;
     if (capacity < @sizeOf(HelperView) or result.view.kind != 2) return .invalid_argument;
     target.* = if (result.helper) |extra| extra.view else .{};
+    return .ok;
+}
+
+pub export fn slopifc_native_edit_result_surviving_part_ids(handle: ?*const Result, out: ?*?[*]const u64, count: ?*u64) Status {
+    const result = handle orelse return .invalid_argument;
+    const target = out orelse return .invalid_argument;
+    const len = count orelse return .invalid_argument;
+    const extra = result.helper orelse return .invalid_argument;
+    const parts = extra.surviving_part_ids orelse return .invalid_argument;
+    target.* = if (parts.len == 0) null else parts.ptr;
+    len.* = parts.len;
     return .ok;
 }
 
@@ -1357,6 +1372,7 @@ pub const product_representation: u32 = 1 << 2;
 pub const product_property_sets: u32 = 1 << 3;
 pub const product_cascade_dependents: u32 = 1 << 4;
 pub const product_cascade_fillings: u32 = 1 << 5;
+pub const product_cascade_parts: u32 = 1 << 6;
 pub const product_defaults: u32 = 0x1f;
 
 /// Result prepared by the safe-delete pre-commit hook, so nothing is
@@ -1415,7 +1431,7 @@ fn safeDelete(model: *Owner, operation: SafeOperation, settings: Settings, conte
     const hook: ?safe.BeforeCommit = if (settings.dry_run) null else .{ .context = &prepared, .run = Prepared.run };
     const saved_context = context.*;
     var attempt: u8 = 0;
-    const outcome = while (true) : (attempt += 1) {
+    var outcome = while (true) : (attempt += 1) {
         break (switch (operation) {
             .products => |p| safe.removeProducts(o, base, p.targets, .{
                 .dry_run = settings.dry_run,
@@ -1425,6 +1441,7 @@ fn safeDelete(model: *Owner, operation: SafeOperation, settings: Settings, conte
                 .property_sets = p.flags & product_property_sets != 0,
                 .cascade_dependents = p.flags & product_cascade_dependents != 0,
                 .cascade_fillings = p.flags & product_cascade_fillings != 0,
+                .cascade_parts = p.flags & product_cascade_parts != 0,
                 .before_commit = hook,
             }, a),
             .member => |m| safe.removeRelationshipMember(o, base, m.relationship, m.member, .{ .dry_run = settings.dry_run, .cascade_dependents = m.cascade, .before_commit = hook }, a),
@@ -1455,17 +1472,25 @@ fn safeDelete(model: *Owner, operation: SafeOperation, settings: Settings, conte
         };
     };
     defer outcome.deinit(a);
-    if (outcome.summary) |summary| {
+    const result = if (outcome.summary) |summary| published: {
         // A publication always ran the hook; an empty purge publishes nothing.
-        const result = prepared.result.?;
+        const committed = prepared.result.?;
         prepared.result = null;
-        model.mutation(result, summary, old);
-        return result;
+        model.mutation(committed, summary, old);
+        break :published committed;
+    } else preview: {
+        const plan = try Prepared.fill(outcome.removed_ids, outcome.updated_ids, outcome.created, 0);
+        plan.view.state = model.state();
+        plan.view.change = .{ .revision = model.overlay.revision, .entity_count = plan.view.state.entity_count, .slot_high_water = plan.view.state.slot_high_water };
+        plan.helper.?.view.applied = @intFromBool(!settings.dry_run);
+        break :preview plan;
+    };
+    if (operation == .products) {
+        // The core allocated this slice with the result allocator before
+        // commit. Transfer it without a fallible allocation after publication.
+        result.helper.?.surviving_part_ids = outcome.surviving_part_ids;
+        outcome.surviving_part_ids = &.{};
     }
-    const result = try Prepared.fill(outcome.removed_ids, outcome.updated_ids, outcome.created, 0);
-    result.view.state = model.state();
-    result.view.change = .{ .revision = model.overlay.revision, .entity_count = result.view.state.entity_count, .slot_high_water = result.view.state.slot_high_water };
-    result.helper.?.view.applied = @intFromBool(!settings.dry_run);
     return result;
 }
 
@@ -1491,7 +1516,7 @@ pub export fn slopifc_native_edit_remove_product(owner: ?*Owner, id: u64, flags:
 }
 pub export fn slopifc_native_edit_remove_products(owner: ?*Owner, targets: ?[*]const u64, count: u64, flags: u32, input: ?*const HelperOptions, out: ?*?*Result, err_out: ?*?*Error) Status {
     clearOut(out);
-    if (flags & ~@as(u32, 0x3f) != 0) return abi.fail(err_out, error.InvalidArgument, .{});
+    if (flags & ~(product_defaults | product_cascade_fillings | product_cascade_parts) != 0) return abi.fail(err_out, error.InvalidArgument, .{});
     const list = ids(targets, count) catch |err| return abi.fail(err_out, err, .{});
     return safeAbi(owner, .{ .products = .{ .targets = list, .flags = if (flags == 0) product_defaults else flags } }, input, flag_expected | flag_dry_run, out, err_out);
 }

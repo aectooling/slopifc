@@ -151,6 +151,20 @@ pub const Model = struct {
     }
 
     pub fn projection(self: *Model, full: bool) !*parser.IfcFile {
+        return self.projectionWithDetail(full, null);
+    }
+
+    fn loadFull(self: *Model, file: *parser.IfcFile, detail: ?*record_store.OpenErrorDetail) !void {
+        file.loadFullFromRecordStore(&self.file) catch |err| {
+            if (detail) |d| if (file.diagnostic_offset) |pos| {
+                d.bom_len = self.file.owned.len - self.file.source.len;
+                d.at(self.file.source, @intCast(pos), file.diagnostic_id, err, parser.Error_.describe(err));
+            };
+            return err;
+        };
+    }
+
+    fn projectionWithDetail(self: *Model, full: bool, detail: ?*record_store.OpenErrorDetail) !*parser.IfcFile {
         std.debug.assert(self.overlay == null or self.overlay.?.baseReadable());
         if (self.projection_file != null and full == self.projection_full) return self.projection_file.?;
         // An iterator borrows the projection. Never replace it underneath one.
@@ -160,7 +174,7 @@ pub const Model = struct {
         errdefer abi_allocator.destroy(file);
         file.* = parser.IfcFile.init(self.projection_allocator.allocator(), "wasm-model.ifc");
         errdefer file.deinit();
-        if (full) try file.loadFullFromRecordStore(&self.file) else try file.loadFromRecordStore(&self.file);
+        if (full) try self.loadFull(file, detail) else try file.loadFromRecordStore(&self.file);
         self.projection_file = file;
         self.projection_full = full;
         return file;
@@ -170,12 +184,16 @@ pub const Model = struct {
     /// an active iterator. Preserve that API behavior using a call-owned file;
     /// otherwise replace/reuse the one cache, never hold a redundant full copy.
     pub fn operationProjection(self: *Model, full: bool, temporary: *parser.IfcFile) !*parser.IfcFile {
+        return self.operationProjectionWithDetail(full, temporary, null);
+    }
+
+    pub fn operationProjectionWithDetail(self: *Model, full: bool, temporary: *parser.IfcFile, detail: ?*record_store.OpenErrorDetail) !*parser.IfcFile {
         std.debug.assert(self.overlay == null or self.overlay.?.baseReadable());
         if (self.batch_iterator != null and full != self.projection_full) {
-            if (full) try temporary.loadFullFromRecordStore(&self.file) else try temporary.loadFromRecordStore(&self.file);
+            if (full) try self.loadFull(temporary, detail) else try temporary.loadFromRecordStore(&self.file);
             return temporary;
         }
-        return self.projection(full);
+        return self.projectionWithDetail(full, detail);
     }
 
     // Internal only: callers must finish all allocation before sealing.
@@ -650,7 +668,7 @@ pub fn allocateTextBuffer(model: *Model) !void {
 }
 
 /// Most exporters emit ascending `#id`s; only pay for a permutation when not.
-pub fn buildIdOrder(model: *Model) error{ OutOfMemory, DuplicateId }!void {
+pub fn buildIdOrder(model: *Model, detail: *record_store.OpenErrorDetail) error{ OutOfMemory, DuplicateId }!void {
     const count = model.file.count();
     var ascending = true;
     var i: usize = 1;
@@ -673,7 +691,7 @@ pub fn buildIdOrder(model: *Model) error{ OutOfMemory, DuplicateId }!void {
     std.sort.pdq(u32, order, &model.file, lessThan);
     for (order[1..], 1..) |entity_index, idx| {
         if (model.file.express_ids.at(order[idx - 1]) == model.file.express_ids.at(entity_index)) {
-            return error.DuplicateId;
+            return model.file.duplicate(detail, @max(order[idx - 1], entity_index));
         }
     }
     model.id_order = order;

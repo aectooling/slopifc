@@ -194,6 +194,7 @@ typedef struct {
    join a transaction. Pass &options.base with descriptor_size set to the
    extended size and flags = STAGE_BUILDER. Only the created view is valid
    until publish. A failed build aborts the transaction. */
+#define SLOPIFC_EDIT_FEATURE_PRODUCT_SHAPES (UINT64_C(1) << 41)
 #define SLOPIFC_EDIT_FEATURE_PRODUCT_ATTRIBUTES (UINT64_C(1) << 39)
 #define SLOPIFC_EDIT_FEATURE_BUILDER_IDS (UINT64_C(1) << 38)
 /* Products, storeys and bootstrap. Pass 16 big-endian bytes per row in random_bytes.
@@ -741,14 +742,25 @@ SlopIfcEditStatus slopifc_native_edit_delete_index(SlopIfcEditModel *, uint32_t 
 /* Safe-delete helpers (M2-C). DRY_RUN returns the same checked change set
    (applied = 0) without publishing. remove_product flags: relationships 1,
    placement 2, representation 4, property sets 8, cascade dependents 16,
-   cascade fillings 32; zero selects 31. drop scope: 0 products, 1 types,
+   cascade fillings 32, cascade parts 64; zero selects 31. Cascade parts
+   requires relationships and includes recursively owned non-spatial product
+   parts via IfcRelAggregates and IfcRelNests. Test the feature bit before
+   requesting it. drop scope: 0 products, 1 types,
    2 shared definition; RANDOM_BYTES supplies 16 bytes per split. */
+#define SLOPIFC_EDIT_FEATURE_CASCADE_PARTS (UINT64_C(1) << 43)
+#define SLOPIFC_EDIT_REMOVE_CASCADE_PARTS UINT32_C(64)
 SlopIfcEditStatus slopifc_native_edit_remove_product(SlopIfcEditModel *, uint64_t id, uint32_t flags, const SlopIfcEditHelperOptions *, SlopIfcEditResult **, SlopIfcEditError **);
 /* Same flags as remove_product. Borrow a nonempty array of distinct product
    IDs for the call. Check the whole set together and publish one undo step
    on success, or none on refusal or DRY_RUN. */
 #define SLOPIFC_EDIT_FEATURE_REMOVE_PRODUCTS (UINT64_C(1) << 40)
 SlopIfcEditStatus slopifc_native_edit_remove_products(SlopIfcEditModel *, const uint64_t *ids, uint64_t count, uint32_t flags, const SlopIfcEditHelperOptions *, SlopIfcEditResult **, SlopIfcEditError **);
+/* For either product removal result (including DRY_RUN), borrow the sorted,
+   unique IDs of surviving products that lost a direct decomposition or port
+   owner. Valid until result release. Empty returns NULL and 0. Other result
+   kinds and missing output arguments return INVALID_ARGUMENT. */
+#define SLOPIFC_EDIT_FEATURE_SURVIVING_PART_IDS (UINT64_C(1) << 42)
+SlopIfcEditStatus slopifc_native_edit_result_surviving_part_ids(const SlopIfcEditResult *, const uint64_t **ids, uint64_t *count);
 SlopIfcEditStatus slopifc_native_edit_remove_relationship_member(SlopIfcEditModel *, uint64_t relationship, uint64_t member, uint32_t cascade_dependents, const SlopIfcEditHelperOptions *, SlopIfcEditResult **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_drop_property_set(SlopIfcEditModel *, uint64_t set, uint32_t scope, const uint64_t *owners, uint64_t owner_count, const SlopIfcEditHelperOptions *, SlopIfcEditResult **, SlopIfcEditError **);
 /* types: at most 64 entity names (subtypes included); more returns
@@ -978,6 +990,11 @@ typedef struct {
  SlopIfcEditVec2Span ring_points;
  SlopIfcEditU64Span ring_offsets, profile_ring_offsets;
 } SlopIfcEditSweptSolidColumns;
+/* Both product descriptors support PRODUCT_SHAPES in IFC4 and IFC4X3.
+   In this mode items holds one live IfcProductDefinitionShape ID per row
+   (repetitions allowed). Leave item_offsets empty and omit additional shape
+   representations. body_context may be zero. Placements remain per product. */
+#define SLOPIFC_EDIT_PRODUCT_SHAPES (1u << 7)
 /* kinds: 0 wall, 1 beam, 2 column, 3 slab, 4 proxy, 5 furniture, 6 door,
    7 window, 8 space, 9 member, 10 plate, 11 footing, 12 railing, 13 stair,
    14 stair flight, 15 covering, 16 wall standard case, 17 pipe segment,

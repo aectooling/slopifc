@@ -15,7 +15,7 @@ const a = std.heap.c_allocator;
 const Cancellation = std.atomic.Value(u32);
 pub const Validation = struct { json: [:0]u8 };
 pub const Georeferencing = struct { json: [:0]u8 };
-pub const Text = extern struct { abi_version: u32 = 1, descriptor_size: u32 = @sizeOf(Text), reserved: u64 = 0, ptr: ?[*]const u8 = null, len: u64 = 0 };
+pub const Text = c.Text;
 pub const Value = c.Value;
 pub const Entity = extern struct { abi_version: u32 = 1, descriptor_size: u32 = @sizeOf(Entity), reserved: u64 = 0, id: u64 = 0, type_id: u32 = std.math.maxInt(u32), attribute_count: u32 = 0, type_name_ptr: ?[*]const u8 = null, type_name_len: u64 = 0, guid_ptr: ?[*]const u8 = null, guid_len: u64 = 0 };
 pub const TypeCount = extern struct { abi_version: u32 = 1, descriptor_size: u32 = @sizeOf(TypeCount), reserved: u64 = 0, count: u64 = 0, type_id: u32 = std.math.maxInt(u32), reserved_type: u32 = 0, name_ptr: ?[*]const u8 = null, name_len: u64 = 0 };
@@ -450,6 +450,43 @@ pub export fn slopifc_native_geometry_memory(result: ?*const geometry.Result, da
     }
     allocated.* = total;
     return success();
+}
+
+test "Windows edit open_path fits a 1 MiB caller stack" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const w = std.os.windows;
+    const edit = @import("native_edit_abi.zig");
+    const Caller = struct {
+        path: []const u8,
+        status: edit.Status = .invalid_state,
+
+        extern "kernel32" fn CreateThread(?*anyopaque, usize, *const fn (*@This()) callconv(.winapi) u32, *@This(), u32, ?*u32) callconv(.winapi) ?w.HANDLE;
+
+        fn run(self: *@This()) callconv(.winapi) u32 {
+            var model: ?*@import("native_edit_session.zig").Owner = null;
+            self.status = edit.slopifc_native_edit_open_path(self.path.ptr, self.path.len, null, &model, null);
+            edit.slopifc_native_edit_close(model);
+            edit.slopifc_native_edit_release(model);
+            return 0;
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = "模型.ifc";
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = name,
+        .data = "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;#1=IFCCARTESIANPOINT((1.,2.));ENDSEC;END-ISO-10303-21;",
+    });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, name, std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var caller: Caller = .{ .path = path };
+    // std.Thread.spawn sets the initial commit on Windows, leaving the reserve at the executable default.
+    const stack_size_param_is_a_reservation = 0x10000;
+    const thread = Caller.CreateThread(null, 1 << 20, Caller.run, &caller, stack_size_param_is_a_reservation, null) orelse return error.ThreadCreationFailed;
+    defer w.CloseHandle(thread);
+    try std.testing.expectEqual(w.NTSTATUS.WAIT_0, w.ntdll.NtWaitForSingleObject(thread, .FALSE, null));
+    try std.testing.expectEqual(edit.Status.ok, caller.status);
 }
 
 test {

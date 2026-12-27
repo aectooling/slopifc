@@ -9,9 +9,10 @@
 const std = @import("std");
 const pin = @import("../pin.zig");
 const lazy = @import("../../parser/lazy_value.zig");
-const siPrefixScaleAs = @import("../../units.zig").siPrefixScaleAs;
+const siPrefixScale = @import("../../units.zig").siPrefixScale;
 const ev = @import("evidence.zig");
 const Control = @import("control.zig").Control;
+const Decimal = @import("unit_decimal.zig");
 
 pub const State = enum(u8) { resolved, contextual, unresolved, absent };
 
@@ -19,6 +20,10 @@ pub const Unit = struct {
     state: State = .absent,
     scale: f64 = 1,
     offset: f64 = 0,
+    // SI = (scale numerator * local + exact_offset) / divisor. Keeping
+    // a common divisor makes a rounded reciprocal compose like any factor.
+    exact_offset: Decimal = .{},
+    divisor: Decimal = Decimal.one,
     digest: [32]u8 = @splat(0),
     /// Side-local declaration row (0 when absent).
     id: u64 = 0,
@@ -37,8 +42,7 @@ pub const Units = struct {
     assignment: u64 = 0,
     /// Valid declared precisions of geometric contexts, in model length units.
     precision: ?f64 = null,
-    /// Per-project scale for measuring placement deltas. Unit equivalence,
-    /// displayed values and declared tolerances keep the usual f64 scale.
+    /// Retain the project length factor before rounding it for unit reports.
     placement_scale: f128 = 1,
 
     pub fn deinit(self: *Units, a: std.mem.Allocator) void {
@@ -68,7 +72,7 @@ pub fn compare(left: Unit, right: Unit) Comparison {
     if (left.state == .absent and right.state == .absent) return .equivalent;
     if (left.state == .resolved and right.state == .resolved) {
         const tolerance = 1e-12 * @max(@abs(left.scale), @abs(right.scale));
-        if (@abs(left.scale - right.scale) <= tolerance and left.offset == right.offset) return .equivalent;
+        if (@abs(left.scale - right.scale) <= tolerance and sameOffset(left, right)) return .equivalent;
         return .different;
     }
     if ((left.state == .contextual and right.state == .contextual) or (left.state == .unresolved and right.state == .unresolved)) {
@@ -76,6 +80,11 @@ pub fn compare(left: Unit, right: Unit) Comparison {
     }
     if ((left.state == .resolved or left.state == .absent) and (right.state == .resolved or right.state == .absent)) return .different;
     return .unresolved;
+}
+
+fn sameOffset(left: Unit, right: Unit) bool {
+    if (std.meta.eql(left.divisor, right.divisor)) return std.meta.eql(left.exact_offset, right.exact_offset);
+    return Decimal.equalProducts(left.exact_offset, right.divisor, right.exact_offset, left.divisor);
 }
 
 /// Resolve the project's unit assignment and the context precision.
@@ -93,7 +102,6 @@ pub fn resolveProject(a: std.mem.Allocator, evidence: *ev.Evidence, project: pin
     errdefer self.deinit(a);
     const borrow = evidence.borrow;
     const table = evidence.table;
-    var placement_scale: f128 = 1;
     self.project = project.id;
     // IfcContext/IfcProject: ..., RepresentationContexts (7), UnitsInContext (8).
     if (borrow.attribute(project, 8)) |raw| if (lazy.scan(raw)) |value| if (value.kind == .ref) {
@@ -108,7 +116,7 @@ pub fn resolveProject(a: std.mem.Allocator, evidence: *ev.Evidence, project: pin
                     const row = borrow.byId(member.ref) orelse continue;
                     const unit_type = unitTypeOf(evidence, row) orelse continue;
                     const length = std.mem.eql(u8, unit_type, "LENGTHUNIT");
-                    const unit = try resolveWithScale(evidence, row, 0, if (length) &placement_scale else null);
+                    const unit = try resolveWithScale(evidence, row, 0, if (length) &self.placement_scale else null);
                     try self.entries.append(a, .{ .unit_type = unit_type, .unit = unit });
                 }
             };
@@ -136,11 +144,11 @@ pub fn resolveProject(a: std.mem.Allocator, evidence: *ev.Evidence, project: pin
             try evidence.work.checkNow(borrow);
             if (std.mem.eql(u8, self.entries.items[i].unit_type, self.entries.items[j].unit_type)) {
                 self.entries.items[i].unit.state = .unresolved;
+                if (std.mem.eql(u8, self.entries.items[i].unit_type, "LENGTHUNIT")) self.placement_scale = 1;
                 _ = self.entries.orderedRemove(j);
             } else j += 1;
         }
     }
-    if (self.lengthScale() != null) self.placement_scale = placement_scale;
     return self;
 }
 
@@ -160,12 +168,6 @@ pub fn unitTypeOf(evidence: *ev.Evidence, row: pin.Row) ?[]const u8 {
     return null;
 }
 
-fn siNameScale(name: []const u8) ?struct { scale: f64, offset: f64 } {
-    if (std.mem.eql(u8, name, "GRAM")) return .{ .scale = 0.001, .offset = 0 };
-    if (std.mem.eql(u8, name, "DEGREE_CELSIUS")) return .{ .scale = 1, .offset = 273.15 };
-    return .{ .scale = 1, .offset = 0 };
-}
-
 /// Resolve one unit row (explicit property or quantity units use this too).
 /// A declaration that cannot be resolved keeps its canonical digest, so two
 /// identical unresolved declarations are still equivalent.
@@ -173,33 +175,99 @@ pub fn resolveUnit(evidence: *ev.Evidence, row: pin.Row, depth: u32) anyerror!Un
     return resolveWithScale(evidence, row, depth, null);
 }
 
-fn resolveWithScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, wide: ?*f128) anyerror!Unit {
-    var unit = try resolveScale(evidence, row, depth, wide);
+fn resolveWithScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, placement_scale: ?*f128) anyerror!Unit {
+    var scale: Scale = .{ .plain = 1 };
+    var unit = try resolveScale(evidence, row, depth, &scale, depth != 0 or placement_scale != null);
     if (unit.state == .unresolved) unit.digest = (try evidence.nodeDigest(row.slot)).bytes;
+    if (unit.state == .resolved) {
+        if (placement_scale) |out| out.* = scale.plain;
+    }
     return unit;
 }
 
-fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, wide: ?*f128) !Unit {
+const max_depth = 8;
+
+// Only a conversion with a nonzero shift needs an exact scale. For those
+// prefixes the scale and SI origin share Unit.divisor. Outside that prefix,
+// keep the wide scale through intermediate binary64 subnormals.
+const Scale = union(enum) {
+    plain: f128,
+    exact: Decimal,
+};
+
+// The STEP spelling of a Fahrenheit or Rankine degree represents 1/1.8 K.
+// Accept its exact rescalings by powers of two and ten (e.g. half a degree
+// or a millidegree). Every other factor retains all its declared digits.
+// A normalized finite decimal is such a rescaling iff its coefficient
+// has no prime factors other than 2 and 5.
+fn rankineMultiple(factor: Decimal) ?Decimal {
+    const degree: Decimal = .{ .coefficient = 5_555_555_555_555_556, .exponent = -16 };
+    const multiple = factor.divideExact(degree) orelse return null;
+    var c = multiple.coefficient;
+    while (@rem(c, 5) == 0) c = @divExact(c, 5);
+    return if (std.math.isPowerOfTwo(@as(u128, @intCast(c)))) multiple else null;
+}
+
+fn convert(unit: *Unit, scale: *Scale, value: []const u8, temperature: bool, local: Decimal, last_shift: bool) ?void {
+    const factor = if (temperature or scale.* == .exact) Decimal.parse(value) else null;
+    if (factor) |f| if (f.coefficient <= 0) return null;
+    const degrees = if (temperature and factor != null) rankineMultiple(factor.?) else null;
+    const divisor: Decimal = if (degrees != null) .{ .coefficient = 18, .exponent = -1 } else Decimal.one;
+    if (scale.* == .plain) {
+        const multiplier = if (degrees) |d| d.toFloat(f128) / divisor.toFloat(f128) else std.fmt.parseFloat(f128, value) catch return null;
+        scale.plain *= multiplier;
+        unit.scale = @floatCast(scale.plain);
+        return;
+    }
+
+    // IFC defines local = component / factor + ConversionOffset.
+    // For SI = S * component + B, compose S' = S * factor, B' = B - S' * offset.
+    // Only change the representation of B when extending the common divisor.
+    const numerator = scale.exact.mul(degrees orelse factor orelse return null) orelse return null;
+    unit.divisor = unit.divisor.mul(divisor) orelse return null;
+    unit.exact_offset = unit.exact_offset.mul(divisor) orelse return null;
+    const wide = numerator.toFloat(f128) / unit.divisor.toFloat(f128);
+    unit.scale = @floatCast(wide);
+    scale.* = if (last_shift) .{ .plain = wide } else .{ .exact = numerator };
+    if (local.coefficient == 0) return;
+
+    const delta = local.mul(numerator) orelse return null;
+    unit.exact_offset = unit.exact_offset.sub(delta) orelse return null;
+    const offset = unit.exact_offset.ratio(unit.divisor);
+    const contribution = delta.ratio(unit.divisor);
+    // Reject a lost contribution at this prefix, even if later shifts cancel.
+    if (!std.math.isFinite(offset) or (unit.exact_offset.coefficient != 0 and offset == 0) or
+        !std.math.isFinite(contribution) or offset == unit.offset or
+        (unit.offset != 0 and offset == -contribution)) return null;
+    unit.offset = offset;
+}
+
+fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale, need_wide: bool) !Unit {
     const borrow = evidence.borrow;
     try evidence.work.checkNow(borrow);
     const table = evidence.table;
     var unit: Unit = .{ .id = row.id, .state = .unresolved };
-    if (depth > 8) return unit;
+    if (depth > max_depth) return unit;
     if (table.is(row.type_id, table.ids.si_unit)) {
         const name = enumAt(borrow, row, 3) orelse return unit;
-        const base = siNameScale(name) orelse return unit;
-        var scale = base.scale;
+        const base: f64 = if (std.mem.eql(u8, name, "GRAM")) 0.001 else 1;
+        var prefix_scale: f64 = 1;
         if (borrow.attribute(row, 2)) |raw| if (lazy.scan(raw)) |prefix| if (prefix.kind == .enum_) {
-            scale *= siPrefixScaleAs(f64, prefix.text) orelse return unit;
-            if (wide) |out| out.* = siPrefixScaleAs(f128, prefix.text) orelse return unit;
+            prefix_scale = siPrefixScale(prefix.text) orelse return unit;
         };
-        const power: f64 = if (std.mem.startsWith(u8, name, "SQUARE_")) 2 else if (std.mem.startsWith(u8, name, "CUBIC_")) 3 else 1;
-        const prefixed = scale / base.scale;
-        unit.scale = base.scale * std.math.pow(f64, prefixed, power);
-        if (wide) |out| {
-            if (!std.mem.eql(u8, name, "METRE")) out.* = unit.scale;
+        const power: i32 = if (std.mem.startsWith(u8, name, "SQUARE_")) 2 else if (std.mem.startsWith(u8, name, "CUBIC_")) 3 else 1;
+        unit.scale = base * std.math.pow(f64, prefix_scale, @floatFromInt(power));
+        if (std.mem.eql(u8, name, "DEGREE_CELSIUS")) {
+            unit.exact_offset = .{ .coefficient = 27315, .exponent = -2 };
+            unit.offset = 273.15;
         }
-        unit.offset = base.offset;
+        // A direct project length needs the same precision as a nested SI factor.
+        if (scale.* == .exact or (need_wide and unit.scale != 1)) {
+            // All SI prefixes are powers of ten.
+            const exponent: i32 = @intFromFloat(@round(@log10(prefix_scale)));
+            const decimal: Decimal = .{ .coefficient = 1, .exponent = power * exponent - @as(i32, if (base == 1) 0 else 3) };
+            if (scale.* == .exact) scale.exact = decimal else scale.plain = decimal.toFloat(f128);
+        }
         unit.state = .resolved;
         return unit;
     }
@@ -209,31 +277,27 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, wide: ?*f128) 
         if (factor.kind != .ref) return unit;
         const measure = borrow.byId(factor.ref) orelse return unit;
         if (!table.is(measure.type_id, table.ids.measure_with_unit)) return unit;
-        const factor_value = numericValue(borrow, measure, 0) orelse return unit;
-        const value: f64 = if (factor_value.kind == .real) factor_value.real else @floatFromInt(factor_value.integer);
+        const value = numericValue(borrow, measure, 0) orelse return unit;
         const component_raw = borrow.attribute(measure, 1) orelse return unit;
         const component = lazy.scan(component_raw) orelse return unit;
         if (component.kind != .ref) return unit;
         const inner_row = borrow.byId(component.ref) orelse return unit;
-        const inner = try resolveWithScale(evidence, inner_row, depth + 1, wide);
-        if (inner.state != .resolved) return unit;
-        unit.scale = value * inner.scale;
-        // Keep each authored decimal through nested conversion units. Even
-        // widening the rounded product can move a distance across tolerance.
-        if (wide) |out| {
-            const factor_wide: f128 = if (factor_value.kind == .integer)
-                @floatFromInt(factor_value.integer)
-            else
-                std.fmt.parseFloat(f128, factor_value.text) catch value;
-            out.* *= factor_wide;
-        }
-        unit.offset = inner.offset;
-        if (table.is(row.type_id, table.ids.conversion_offset_unit)) {
+        const local: Decimal = if (table.is(row.type_id, table.ids.conversion_offset_unit)) blk: {
             const offset_raw = borrow.attribute(row, 4) orelse return unit;
             const offset = lazy.scan(offset_raw) orelse return unit;
             if (offset.kind != .real and offset.kind != .integer) return unit;
-            unit.offset += if (offset.kind == .real) offset.real else @floatFromInt(offset.integer);
-        }
+            break :blk Decimal.parse(offset.text) orelse return unit;
+        } else .{};
+        const last_shift = local.coefficient != 0 and scale.* == .plain;
+        if (last_shift) scale.* = .{ .exact = Decimal.one };
+        const inner = try resolveScale(evidence, inner_row, depth + 1, scale, true);
+        if (inner.state != .resolved) return unit;
+        unit.offset = inner.offset;
+        unit.exact_offset = inner.exact_offset;
+        unit.divisor = inner.divisor;
+        const temperature = std.mem.eql(u8, enumAt(borrow, row, 1) orelse "", "THERMODYNAMICTEMPERATUREUNIT");
+        convert(&unit, scale, value, temperature, local, last_shift) orelse return unit;
+        if (!std.math.isFinite(unit.scale) or unit.scale <= 0) return unit;
         unit.state = .resolved;
         return unit;
     }
@@ -241,7 +305,7 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, wide: ?*f128) 
         const raw = borrow.attribute(row, 0) orelse return unit;
         const list = lazy.scan(raw) orelse return unit;
         if (list.kind != .list) return unit;
-        var scale: f64 = 1;
+        var derived: f64 = 1;
         var elements = lazy.ElementIterator.init(list.inner);
         while (elements.next()) |element| {
             try evidence.work.checkNow(borrow);
@@ -256,10 +320,10 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, wide: ?*f128) 
             const named = borrow.byId(unit_ref.ref) orelse return unit;
             const resolved = try resolveUnit(evidence, named, depth + 1);
             if (resolved.state != .resolved or resolved.offset != 0) return unit;
-            scale *= std.math.pow(f64, resolved.scale, @floatFromInt(exponent.integer));
+            derived *= std.math.pow(f64, resolved.scale, @floatFromInt(exponent.integer));
         }
-        unit.scale = scale;
-        if (wide) |out| out.* = scale;
+        unit.scale = derived;
+        if (scale.* == .exact) scale.exact = Decimal.fromFloat(derived) orelse return unit else scale.plain = derived;
         unit.state = .resolved;
         return unit;
     }
@@ -270,11 +334,14 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, wide: ?*f128) 
     return unit;
 }
 
-fn numericValue(borrow: *const pin.Borrow, row: pin.Row, index: u32) ?lazy.Value {
+fn numericValue(borrow: *const pin.Borrow, row: pin.Row, index: u32) ?[]const u8 {
     const raw = borrow.attribute(row, index) orelse return null;
     var value = lazy.scan(raw) orelse return null;
     if (value.kind == .typed) value = value.child(0) orelse return null;
-    return if (value.kind == .real or value.kind == .integer) value else null;
+    return switch (value.kind) {
+        .real, .integer => value.text,
+        else => null,
+    };
 }
 
 /// The unit type a measure wrapper name depends on, e.g. `IFCLENGTHMEASURE`

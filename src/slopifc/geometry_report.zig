@@ -69,6 +69,9 @@ pub fn writeJson(writer: *std.Io.Writer, report: *const diagnostics.Report) !voi
         if (record.chord_error_metres > 0 and std.math.isFinite(record.chord_error_metres)) {
             try writer.print(",\"chord_error_metres\":{d}", .{record.chord_error_metres});
         }
+        if (record.max_deviation_metres > 0 and std.math.isFinite(record.max_deviation_metres)) {
+            try writer.print(",\"max_deviation_metres\":{d}", .{record.max_deviation_metres});
+        }
         try writer.writeByte('}');
     }
     try writer.writeAll("]}");

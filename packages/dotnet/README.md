@@ -344,6 +344,35 @@ of `Items`. A parent element in `Containers` groups new parts into an assembly.
 For openings, supply the host element in that column to create the void relationship.
 Each extra representation must be an unassigned IfcShapeRepresentation ID.
 
+### Share a shape between products
+
+In IFC4 or IFC4X3, pass one live `IfcProductDefinitionShape` ID per row in
+`Shapes`. Repeat an ID wherever products should share the entire definition.
+Each product keeps its own placement, attributes and GlobalId. The definition
+can come from an existing product's `Representation` or from the same transaction.
+This example uses a swept solid ID in `solid` and bootstrap IDs in `seed`.
+
+```csharp
+using var tx = model.BeginTransaction();
+var body = tx.CreateTyped("IfcShapeRepresentation", [
+    IfcEditValue.Reference(seed.BodyContext), "Body", "SweptSolid",
+    IfcEditValue.List([IfcEditValue.Reference(solid)])]);
+var shape = tx.CreateTyped("IfcProductDefinitionShape", [
+    null, null, IfcEditValue.List([IfcEditValue.Reference(body)])]);
+var panels = tx.AddProducts(new()
+{
+    TypeNames = ["IfcCovering", "IfcCovering"], PredefinedTypes = ["FLOORING", "FLOORING"],
+    Containers = [seed.Storey, seed.Storey], Placements = new([0, 0, 0, 1, 0, 0]),
+    Shapes = [shape, shape],
+});
+tx.Publish();
+```
+
+Omit `Items`, `ItemOffsets` and `ExtraRepresentations` for the entire batch.
+`BodyContext` is optional and checked when supplied. Use a separate batch for
+products that need generated representations. IFC2X3 requires a separate
+definition per product and rejects `Shapes`.
+
 Prepared geometry, copied snapshots, batches and cumulative iterator counts expose
 `Products.OpeningFallbacks` (or `GetProductCounts().OpeningFallbacks` on the
 iterator). Check this count alongside `LeftOut`. A host can appear in the mesh

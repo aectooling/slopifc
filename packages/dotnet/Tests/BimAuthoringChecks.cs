@@ -25,10 +25,51 @@ internal static class BimAuthoringChecks
 
     internal static void Run(Action<bool, string> check)
     {
+        Diagnostics(check);
         HostedOpenings(check);
         ShellAndJoins(check);
         GridAndCurtain(check);
         Compatibility(check);
+    }
+
+    private static void Diagnostics(Action<bool, string> check)
+    {
+        using var model = Create(out var ids);
+        IfcEditException Failure(string command, object input, IfcEditErrorCode code, string path, string expected)
+        {
+            var json = JsonSerializer.Serialize(new { command, input });
+            var e = Refused<IfcEditException>(model, () => model.ExecuteBimCommand(json));
+            check(e.Code == code && e.Message.Contains(path) && e.Message.Contains(expected), e.Message);
+            return e;
+        }
+
+        const string wall = "create_straight_wall";
+        var fields = new Dictionary<string, object?> {
+            ["storey_id"] = ids.Storey, ["start"] = new[] { 0, 0 }, ["end"] = new[] { 5, 0 },
+            ["base_z"] = 0, ["height"] = 3, ["name"] = "Wall",
+        };
+        Failure(wall, fields, IfcEditErrorCode.InvalidValue, "create_straight_wall.thickness", "number");
+        fields["thickness"] = 0.2;
+        Failure(wall, new Dictionary<string, object?>(fields) { ["storey_id"] = null },
+            IfcEditErrorCode.InvalidValue, "create_straight_wall.storey_id", "positive entity ID");
+        Failure(wall, new Dictionary<string, object?>(fields) { ["height"] = -1 },
+            IfcEditErrorCode.InvalidArgument, "create_straight_wall.height", "positive");
+        Failure(wall, new Dictionary<string, object?>(fields) { ["bodyRgba"] = "unused" },
+            IfcEditErrorCode.InvalidValue, "create_straight_wall.bodyRgba", "body_rgba");
+
+        const string curtain = "create_curtain_wall";
+        var front = new {
+            storey_id = ids.Storey, start = new[] { 0, 0 }, end = new[] { 6, 0 }, base_z = 0,
+            height = 3.6, columns = 4, rows = 2, mullion_width = 0.08, mullion_depth = 0.15,
+            transom_height = 0.06, panel_thickness = 0.4, name = "Front", random_bytes = "",
+        };
+        Failure(curtain, front with { columns = 65 }, IfcEditErrorCode.InvalidArgument,
+            "create_curtain_wall.columns", "1 to 64");
+        Failure(curtain, front with { mullion_width = 2 }, IfcEditErrorCode.InvalidArgument,
+            "create_curtain_wall.mullion_width", "bay widths");
+        var entropy = Failure(curtain, front, IfcEditErrorCode.InsufficientEntropy,
+            "create_curtain_wall.random_bytes", "at least 448 random bytes");
+        check(entropy.Details?.RequiredRandomBytes == 448, "retain structured entropy requirement");
     }
 
     private static void HostedOpenings(Action<bool, string> check)

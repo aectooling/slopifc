@@ -2573,13 +2573,14 @@ test "many revolved vault openings stay exact without resource_limit (#339)" {
     }
 }
 
-test "adaptive coarsening records chord_error_metres in diagnostics and JSON without struct bloat (#339)" {
+test "adaptive coarsening records chord_error_metres in diagnostics and JSON (#339)" {
     const poly = @import("poly_csg.zig");
     const reports = @import("../geometry_report.zig");
     const full = @import("geom.zig");
-    // Verify zero hot-structure size growth from adding chord_error_metres.
-    try testing.expectEqual(@as(usize, 48), @sizeOf(geom.diagnostic.Record));
-    try testing.expectEqual(@as(usize, 64), @sizeOf(geom.diagnostic.Issues));
+    // Chord error fits in padding. #278 caches the raw and guarded maxima
+    // for planarity and reports only the raw one.
+    try testing.expectEqual(@as(usize, 56), @sizeOf(geom.diagnostic.Record));
+    try testing.expectEqual(@as(usize, 80), @sizeOf(geom.diagnostic.Issues));
 
     const quality: @import("curve_quality.zig").Options = .{
         .chord_error_metres = 0.0005,

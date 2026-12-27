@@ -14,6 +14,7 @@ const vec = @import("vec.zig");
 const void_match = @import("void_match.zig");
 const bridge_holes = @import("bridge_holes.zig");
 const faceted_vertex_maps = @import("faceted_vertex_maps.zig");
+const planarity = @import("face_planarity.zig");
 const step_fixture = @import("../testing/step_fixture.zig");
 const diagnostics = @import("diagnostics.zig");
 const curve_quality = @import("curve_quality.zig");
@@ -3782,6 +3783,19 @@ const RepresentationWalker = struct {
     }
 };
 
+/// Match an explicit request first (including analytical FootPrint). On the
+/// fallback pass, keep Body-FallBack and unnamed or misnamed bodies, but never
+/// use the other IFC IfcShapeRepresentation Table A identifiers as bodies.
+/// Only the product's root representation determines the role of mapped items.
+fn selectsRepresentation(rep: EntityInstance, identifier: ?[]const u8) bool {
+    const name = rep.stringAt(1) orelse return identifier == null;
+    if (identifier) |wanted| return std.ascii.eqlIgnoreCase(name, wanted);
+    for ([_][]const u8{ "CoG", "Box", "Annotation", "Axis", "FootPrint", "Profile", "Surface", "Reference", "Clearance", "Lighting" }) |non_body| {
+        if (std.ascii.eqlIgnoreCase(name, non_body)) return false;
+    }
+    return true;
+}
+
 fn findFirstRepresentationItem(
     file: *const IfcFile,
     reps: []const entity_mod.Argument,
@@ -3793,10 +3807,7 @@ fn findFirstRepresentationItem(
             .ref_ => |id| file.byId(id) orelse continue,
             else => continue,
         };
-        if (identifier) |wanted| {
-            const got = rep.stringAt(1) orelse continue;
-            if (!std.ascii.eqlIgnoreCase(got, wanted)) continue;
-        }
+        if (!selectsRepresentation(rep, identifier)) continue;
 
         var walker = RepresentationWalker.init(file, rep);
         while (walker.next()) |walked| {
@@ -3828,7 +3839,7 @@ fn resolveProductSolidMatching(file: *const IfcFile, product: EntityInstance, id
     return .{ .solid = walked.item, .transform = walked.transform };
 }
 
-/// Product -> first mappable extrude. Prefer Body rep over Axis/symbol reps.
+/// Product -> first mappable extrusion, preferring Body.
 pub fn resolveProductSolid(file: *const IfcFile, product: EntityInstance) ?ResolvedSolid {
     return resolveProductSolidMatching(file, product, "Body", true);
 }
@@ -4054,10 +4065,7 @@ fn collectRepresentationItems(
             .ref_ => |id| file.byId(id) orelse continue,
             else => continue,
         };
-        if (identifier) |wanted| {
-            const got = rep.stringAt(1) orelse continue;
-            if (!std.ascii.eqlIgnoreCase(got, wanted)) continue;
-        }
+        if (!selectsRepresentation(rep, identifier)) continue;
         var walker = RepresentationWalker.init(file, rep);
         walker.colors = colors;
         while (walker.next()) |walked| {
@@ -4071,11 +4079,23 @@ pub fn resolveProductBodyItems(file: *const IfcFile, alloc: std.mem.Allocator, p
 }
 
 pub fn resolveStyledBodyItems(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, colors: ?*const ColorIndex) !?[]BodyItem {
+    return resolveStyledProductItems(file, alloc, product, false, colors);
+}
+
+fn preferredRepresentation(file: *const IfcFile, reps: []const entity_mod.Argument, analytical: bool) []const u8 {
+    if (analytical) for (reps) |arg| {
+        const rep = file.byId(arg.value.asRef() orelse continue) orelse continue;
+        if (selectsRepresentation(rep, "FootPrint")) return "FootPrint";
+    };
+    return "Body";
+}
+
+pub fn resolveStyledProductItems(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, analytical: bool, colors: ?*const ColorIndex) !?[]BodyItem {
     var out: std.ArrayListUnmanaged(BodyItem) = .empty;
     defer out.deinit(alloc);
     const pds = file.refAt(product, 6) orelse return null;
     const reps = pds.listAt(2) orelse return null;
-    try collectRepresentationItems(file, reps, "Body", alloc, &out, colors);
+    try collectRepresentationItems(file, reps, preferredRepresentation(file, reps, analytical), alloc, &out, colors);
     if (out.items.len == 0) try collectRepresentationItems(file, reps, null, alloc, &out, colors);
 
     if (out.items.len == 0) return null;
@@ -4083,7 +4103,7 @@ pub fn resolveStyledBodyItems(file: *const IfcFile, alloc: std.mem.Allocator, pr
 }
 
 /// Observe every selected representation leaf before the supported-type filter.
-/// Fall back only after recording the Body's coverage, without visiting it twice.
+/// Record the preferred representation's coverage before trying alternatives.
 pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, observer: *diagnostics.Product, analytical: bool, colors: ?*const ColorIndex) !?[]BodyItem {
     var out: std.ArrayListUnmanaged(BodyItem) = .empty;
     defer out.deinit(alloc);
@@ -4116,15 +4136,7 @@ pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocato
         observer.item(0, .failed, issues);
         return null;
     }
-    const preferred = preferred: {
-        if (analytical) for (reps) |arg| {
-            const id = arg.value.asRef() orelse continue;
-            const rep = file.byId(id) orelse continue;
-            const name = rep.stringAt(1) orelse continue;
-            if (std.ascii.eqlIgnoreCase(name, "FootPrint")) break :preferred "FootPrint";
-        };
-        break :preferred "Body";
-    };
+    const preferred = preferredRepresentation(file, reps, analytical);
     for (0..2) |pass| {
         for (reps) |arg| {
             const rep_id = switch (arg.value) {
@@ -4139,7 +4151,7 @@ pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocato
                 }
                 continue;
             };
-            const matches = if (rep.stringAt(1)) |name| std.ascii.eqlIgnoreCase(name, preferred) else false;
+            const matches = selectsRepresentation(rep, preferred);
             if ((pass == 0) != matches) continue;
             var walker = RepresentationWalker.init(file, rep);
             walker.observer = observer;
@@ -4149,6 +4161,7 @@ pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocato
                 continue;
             }
             if (rep.listAt(3) == null or rep.listAt(3).?.len == 0) walker.rejected(rep.id, .invalid_representation);
+            if (pass == 1 and !selectsRepresentation(rep, null)) continue;
             while (walker.next()) |walked| {
                 if (isGeometryItem(walked.item)) {
                     try out.append(alloc, walked);
@@ -4401,6 +4414,20 @@ fn earclipSmallPolygon(
     local_idx.items.len = points.len;
     local_tris.* = .initBuffer(tris_buf);
     return earclip2Budgeted(alloc, pts2_buf[0..points.len], &local_idx, local_tris, budget);
+}
+
+// The ordinary clipper remains the admission test. Only swap diagonals on a
+// strictly convex projection, with the same sliver guard as ear clipping.
+// A concave quad has only one interior diagonal, regardless of its length.
+fn foldQuad(prefer_02: bool, flat: *const [4]V2, triangles: [][3]u32) void {
+    if (triangles.len != 2) return;
+    const area = orient2(flat[0], flat[1], flat[2]) + orient2(flat[0], flat[2], flat[3]);
+    const slack = @max(face_orientation_epsilon, area * 0.5e-10);
+    for (0..4) |i| {
+        if (!(orient2(flat[i], flat[(i + 1) % 4], flat[(i + 2) % 4]) > slack)) return;
+    }
+    triangles[0] = if (prefer_02) .{ 0, 1, 2 } else .{ 3, 0, 1 };
+    triangles[1] = if (prefer_02) .{ 0, 2, 3 } else .{ 1, 2, 3 };
 }
 
 fn appendPolygonWithBudget(alloc: std.mem.Allocator, verts: *std.ArrayListUnmanaged(tax.Point3), tris: *std.ArrayListUnmanaged([3]u32), points: []const V3, issues: ?*diagnostics.Issues, budget: ?*usize, source: ?*const FailureSource) !void {
@@ -4843,6 +4870,16 @@ fn appendPolygonalIndexedRing(
     try outer_points.resize(out_alloc, outer_indices.len);
     for (outer_indices, outer_points.items) |vi, *pt| pt.* = verts[vi];
     const points = outer_points.items;
+    const deviation: planarity.Deviation = if (issues != null or points.len == 4) planarity.deviation(points, &.{}) else .{};
+    const fold = points.len == 4 and deviation.maximum > 0;
+    const prefer_02 = fold and planarity.prefer02(points[0..4]);
+    if (source) |src| if (src.transform) |matrix| if (!matrix.isIdentity()) {
+        for (points) |*p| p.* = matrix.transformPoint(p.*);
+    };
+    const start = tris.items.len;
+    defer if (tris.items.len > start) {
+        if (issues) |observed| observed.face_deviation.merge(deviation);
+    };
     if (points.len <= 32) {
         var pts2_buf: [32]V2 = undefined;
         var tris_buf: [32][3]u32 = undefined;
@@ -4851,6 +4888,7 @@ fn appendPolygonalIndexedRing(
             noteFailedRings(issues, source, points, pts2_buf[0..points.len], points.len, &.{});
             return;
         }
+        if (fold) foldQuad(prefer_02, pts2_buf[0..4], local_tris.items);
         try tris.ensureUnusedCapacity(out_alloc, local_tris.items.len);
         for (local_tris.items) |t| {
             tris.appendAssumeCapacity(.{ outer_indices[t[0]], outer_indices[t[1]], outer_indices[t[2]] });
@@ -5223,7 +5261,7 @@ const FacetedBounds = struct {
 /// Resolve a source point at most once for this faceted item. IFC identity is
 /// the cheap primary key; coincident point entities share an item-relative f32
 /// position key. Keep the mapped coordinates in f64 for triangulation.
-fn internFacetedPointWithTransformed(
+fn internFacetedPointWithSource(
     file: *const IfcFile,
     alloc: std.mem.Allocator,
     accum: Mat4,
@@ -5231,15 +5269,15 @@ fn internFacetedPointWithTransformed(
     maps: *FacetedVertexMaps,
     verts: *std.ArrayListUnmanaged(tax.Point3),
     issues: ?*diagnostics.Issues,
-    transformed_out: ?*V3,
+    source_out: ?*V3,
 ) !?u32 {
     if (maps.by_point_id.get(point_id)) |index| {
-        if (transformed_out) |out| {
+        if (source_out) |out| {
             const point = file.cartesianPointAt(point_id) orelse {
                 diagnostics.noteDetail(issues, .dropped_topology, if (file.byId(point_id) == null) .missing_reference else .invalid_point, point_id);
                 return null;
             };
-            out.* = accum.transformPoint(point.c);
+            out.* = point.c;
         }
         return index;
     }
@@ -5249,7 +5287,7 @@ fn internFacetedPointWithTransformed(
         return null;
     };
     const transformed = accum.transformPoint(point.c);
-    if (transformed_out) |out| out.* = transformed;
+    if (source_out) |out| out.* = point.c;
     const absolute = facetedPositionKey(transformed);
     const position = try maps.by_position.getOrPut(alloc, absolute);
     var slot = position.value_ptr;
@@ -5291,7 +5329,7 @@ fn internFacetedPoint(
     verts: *std.ArrayListUnmanaged(tax.Point3),
     issues: ?*diagnostics.Issues,
 ) !?u32 {
-    return internFacetedPointWithTransformed(file, alloc, accum, point_id, maps, verts, issues, null);
+    return internFacetedPointWithSource(file, alloc, accum, point_id, maps, verts, issues, null);
 }
 
 noinline fn sourceLoopFailureRefs(file: *const IfcFile, refs: anytype, transform: Mat4, welded: []const V3) diagnostics.Detail {
@@ -5337,6 +5375,7 @@ fn appendIndexedPolygon(
     report_issues: bool,
     source: *const FailureSource,
     loop_id: u64,
+    fold: ?bool,
 ) !?diagnostics.Detail {
     if (points.len < 3) return .too_few_points;
     if (points.len == 3) {
@@ -5351,6 +5390,7 @@ fn appendIndexedPolygon(
             if (report_issues) return sourceLoopFailure(source.file, loop_id, if (source.transform) |matrix| matrix.* else Mat4.identity(), points);
             return null;
         }
+        if (fold) |prefer_02| foldQuad(prefer_02, pts2_buf[0..4], local_tris.items);
         try tris.ensureUnusedCapacity(alloc, local_tris.items.len);
         for (local_tris.items) |t| {
             tris.appendAssumeCapacity(orientFacetedTriangle(.{
@@ -5471,13 +5511,17 @@ fn collectPolyLoopRefs(
 
     const indices = &maps.polygon_indices;
     indices.clearRetainingCapacity();
+    const points = &maps.polygon_points;
+    points.clearRetainingCapacity();
     var pending: ?u64 = first;
     const staged = [_]u64{ second, third, fourth.? };
     var staged_index: usize = 0;
     while (pending != null) {
         const point_id = pending.?;
-        if (try internFacetedPoint(file, alloc, accum, point_id, maps, verts, issues)) |index| {
+        var point: V3 = undefined;
+        if (try internFacetedPointWithSource(file, alloc, accum, point_id, maps, verts, issues, &point)) |index| {
             try indices.append(alloc, index);
+            try points.append(alloc, point);
         }
         if (staged_index < staged.len) {
             pending = staged[staged_index];
@@ -5486,6 +5530,11 @@ fn collectPolyLoopRefs(
             pending = refs.next();
         }
     }
+    const start = tris.items.len;
+    const deviation: planarity.Deviation = if (issues != null or points.items.len == 4) planarity.deviation(points.items, &.{}) else .{};
+    defer if (tris.items.len > start) {
+        if (issues) |observed| observed.face_deviation.merge(deviation);
+    };
     if (maps.replay) |replay| {
         if (replay.previous) |previous| {
             const cached = replay.polygons.items[replay.next_polygon];
@@ -5498,11 +5547,9 @@ fn collectPolyLoopRefs(
         }
     }
 
-    const start = tris.items.len;
-    const points = &maps.polygon_points;
-    try points.resize(alloc, indices.items.len);
+    const fold = if (points.items.len == 4 and deviation.maximum > 0) planarity.prefer02(points.items[0..4]) else null;
     for (indices.items, points.items) |index, *point| point.* = verts.items[index];
-    const failure = try appendIndexedPolygon(alloc, points.items, indices.items, tris, forward, issues != null, &.{ .file = file, .transform = &accum }, loop_id);
+    const failure = try appendIndexedPolygon(alloc, points.items, indices.items, tris, forward, issues != null, &.{ .file = file, .transform = &accum }, loop_id, fold);
     if (failure) |detail| diagnostics.noteDetail(issues, .dropped_topology, detail, loop_id);
     if (maps.replay) |replay| {
         if (replay.previous == null) try replay.polygons.append(alloc, .{ .start = start, .end = tris.items.len, .failure = failure });
@@ -5649,9 +5696,10 @@ fn collectFaceRingRefs(file: *const IfcFile, alloc: std.mem.Allocator, accum: Ma
         // Intern source identities and coincident positions just like the
         // single-bound path. Keep f64 coordinates for triangulation, even when
         // the faceted mesh's f32 welding key coalesces nearby source points.
-        var transformed: V3 = undefined;
-        _ = try internFacetedPointWithTransformed(file, alloc, accum, id, maps, verts, issues, &transformed) orelse continue;
-        try points.append(alloc, transformed);
+        var source: V3 = undefined;
+        _ = try internFacetedPointWithSource(file, alloc, accum, id, maps, verts, issues, &source) orelse continue;
+        if (issues != null) try maps.polygon_points.append(alloc, source);
+        try points.append(alloc, accum.transformPoint(source));
     }
 }
 
@@ -5856,6 +5904,7 @@ fn collectFaceRings(file: *const IfcFile, alloc: std.mem.Allocator, ids: []const
         return;
     }
     scratch.points.clearRetainingCapacity();
+    maps.polygon_points.clearRetainingCapacity();
     scratch.rings.clearRetainingCapacity();
     scratch.slices.clearRetainingCapacity();
     scratch.cut_verts.clearRetainingCapacity();
@@ -5897,6 +5946,13 @@ fn collectFaceRings(file: *const IfcFile, alloc: std.mem.Allocator, ids: []const
         return;
     }
     if (scratch.rings.items.len == 0) return;
+    const deviation: planarity.Deviation = if (issues != null) measured: {
+        const raw = maps.polygon_points.items;
+        for (scratch.rings.items) |ring| try scratch.slices.append(alloc, raw[ring.start..ring.end]);
+        std.mem.swap([]const V3, &scratch.slices.items[0], &scratch.slices.items[outer_index]);
+        defer scratch.slices.clearRetainingCapacity();
+        break :measured planarity.deviation(scratch.slices.items[0], scratch.slices.items[1..]);
+    } else .{};
     for (scratch.rings.items) |ring| try scratch.slices.append(alloc, scratch.points.items[ring.start..ring.end]);
     std.mem.swap([]const V3, &scratch.slices.items[0], &scratch.slices.items[outer_index]);
     // A discarded degenerate hole does not constitute a failed hole cut.
@@ -5918,6 +5974,7 @@ fn collectFaceRings(file: *const IfcFile, alloc: std.mem.Allocator, ids: []const
         if (cut.welded_collapse) diagnostics.noteDetail(issues, .dropped_topology, .welded_collapse, outer_loop);
         if (cut.start != cut.end or cut.welded_collapse) {
             try tris.appendSlice(alloc, triangles[cut.start..cut.end]);
+            if (cut.end > cut.start) if (issues) |observed| observed.face_deviation.merge(deviation);
             return;
         }
     } else {
@@ -5941,6 +5998,7 @@ fn collectFaceRings(file: *const IfcFile, alloc: std.mem.Allocator, ids: []const
                 try tris.append(alloc, welded);
             }
             cut.end = tris.items.len;
+            if (cut.end > cut.start) if (issues) |observed| observed.face_deviation.merge(deviation);
         }
         if (maps.replay) |replay| try replay.hole_cuts.append(alloc, cut);
         if (scratch.cut_tris.items.len != 0) return;
@@ -6424,8 +6482,7 @@ fn collectPolygonalFaceSet(
         }
         while (coordinates.next()) |raw_point| {
             if (verts.items.len - vert_base >= std.math.maxInt(u32)) return error.OutOfMemory;
-            const mapped = if (transform) |matrix| matrix.transformPoint(raw_point) else raw_point;
-            try verts.append(alloc, mapped);
+            try verts.append(alloc, raw_point);
         }
         if (coordinates.discarded) diagnostics.noteDetail(issues, .dropped_topology, .invalid_point, cpl_ref.id);
     } else {
@@ -6459,8 +6516,7 @@ fn collectPolygonalFaceSet(
                 continue;
             }
             if (verts.items.len - vert_base >= std.math.maxInt(u32)) return error.OutOfMemory;
-            const mapped = if (transform) |matrix| matrix.transformPoint(p) else p;
-            try verts.append(alloc, mapped);
+            try verts.append(alloc, p);
         }
     }
     const point_count = verts.items.len - vert_base;
@@ -6589,6 +6645,11 @@ fn collectPolygonalFaceSet(
                             try hole_point_slices.append(alloc, hole_points_flat.items[r[0]..r[1]]);
                             try hole_index_slices.append(alloc, hole_indices_flat.items[r[0]..r[1]]);
                         }
+                        const deviation: planarity.Deviation = if (issues != null) planarity.deviation(outer_points.items, hole_point_slices.items) else .{};
+                        if (transform) |matrix| {
+                            for (outer_points.items) |*p| p.* = matrix.transformPoint(p.*);
+                            for (hole_points_flat.items) |*p| p.* = matrix.transformPoint(p.*);
+                        }
                         try appendPolygonalIndexedWithHoles(
                             alloc,
                             &face_scratch,
@@ -6600,6 +6661,7 @@ fn collectPolygonalFaceSet(
                             issues,
                             &failure_source,
                         );
+                        if (tris.items.len > tri_start) if (issues) |observed| observed.face_deviation.merge(deviation);
                         break :face_body;
                     }
                 }
@@ -6621,6 +6683,10 @@ fn collectPolygonalFaceSet(
         }
     }
 
+    // The pool stayed in source coordinates for the measurements above.
+    if (transform) |matrix| for (pool) |*p| {
+        p.* = matrix.transformPoint(p.*);
+    };
     // Compact away unreferenced coordinates so unused entries in
     // IfcCartesianPointList3D never corrupt mesh bounds or inflate welding.
     const emitted = tris.items[tri_base..];
@@ -8136,6 +8202,72 @@ test "Cartesian mapped transforms follow IFC bases and per-axis scales" {
         const sparse_transform = cartesianTransform(&sparse, sparse.byId(case.id).?, &sparse_issues);
         try std.testing.expectEqual(@as(u32, 0), sparse_issues.bits);
         try std.testing.expectEqualSlices(f64, &reported.m, &sparse_transform.m);
+    }
+}
+
+test "physical selection skips non-body roots but explicit FootPrint and alternate bodies still resolve (#134)" {
+    const a = std.testing.allocator;
+    const src = step_fixture.document("IFC4", &.{
+        "#1=IFCDIRECTION((0.,0.,1.));",
+        "#2=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,3.);",
+        "#3=IFCEXTRUDEDAREASOLID(#2,$,#1,4.);",
+        "#4=IFCEXTRUDEDAREASOLID(#2,$,#1,5.);",
+        "#5=IFCEXTRUDEDAREASOLID(#2,$,#1,6.);",
+        "#10=IFCSHAPEREPRESENTATION($,'aXiS','SweptSolid',(#3));",
+        "#11=IFCSHAPEREPRESENTATION($,'CoG','SweptSolid',(#3));",
+        "#12=IFCSHAPEREPRESENTATION($,'Box','SweptSolid',(#3));",
+        "#13=IFCSHAPEREPRESENTATION($,'Annotation','SweptSolid',(#3));",
+        "#14=IFCSHAPEREPRESENTATION($,'FOOTPRINT','SweptSolid',(#4));",
+        "#15=IFCSHAPEREPRESENTATION($,'Profile','SweptSolid',(#3));",
+        "#16=IFCSHAPEREPRESENTATION($,'Surface','SweptSolid',(#3));",
+        "#17=IFCSHAPEREPRESENTATION($,'Reference','SweptSolid',(#3));",
+        "#18=IFCSHAPEREPRESENTATION($,'clearance','SweptSolid',(#3));",
+        "#19=IFCSHAPEREPRESENTATION($,'Lighting','SweptSolid',(#3));",
+        "#20=IFCSHAPEREPRESENTATION($,'Body-FallBack','SweptSolid',(#5));",
+        "#21=IFCSHAPEREPRESENTATION($,'Bdy','SweptSolid',(#5));",
+        "#22=IFCSHAPEREPRESENTATION($,$,'SweptSolid',(#5));",
+        "#23=IFCSHAPEREPRESENTATION($,'bOdY','SweptSolid',(#5));",
+        "#30=IFCPRODUCTDEFINITIONSHAPE($,$,(#10,#11,#12,#13,#14,#15,#16,#17,#18,#19));",
+        "#31=IFCPRODUCTDEFINITIONSHAPE($,$,(#10,#20,#18));",
+        "#32=IFCPRODUCTDEFINITIONSHAPE($,$,(#18,#21,#14));",
+        "#33=IFCPRODUCTDEFINITIONSHAPE($,$,(#22,#18));",
+        "#34=IFCPRODUCTDEFINITIONSHAPE($,$,(#14,#21,#23,#18));",
+        "#40=IFCSPACE('s',$,$,$,$,$,#30,$,$,$,$);",
+        "#41=IFCWALL('a',$,$,$,$,$,#31,$,$);",
+        "#42=IFCWALL('b',$,$,$,$,$,#32,$,$);",
+        "#43=IFCWALL('c',$,$,$,$,$,#33,$,$);",
+        "#44=IFCSPACE('d',$,$,$,$,$,#34,$,$,$,$);",
+    });
+    var file = try parser.parseBytes(a, src, "identifier.ifc");
+    defer file.deinit();
+    for (40..45) |id| {
+        const product = file.byId(id).?;
+        const solid = resolveProductSolid(&file, product);
+        const items = try resolveProductBodyItems(&file, a, product);
+        defer if (items) |owned| a.free(owned);
+        var report: diagnostics.Report = .{ .capture_details = false };
+        var observer = diagnostics.Product{ .report = &report, .id = id };
+        const reported = try resolveProductItemsReported(&file, a, product, &observer, false, null);
+        defer if (reported) |owned| a.free(owned);
+        try std.testing.expectEqual(0, observer.counts.attempted_items);
+        try std.testing.expectEqual(id >= 41 and id <= 43, observer.issues.has(.representation_fallback));
+        if (id == 40) {
+            try std.testing.expect(solid == null and items == null and reported == null);
+        } else {
+            try std.testing.expectEqual(5, solid.?.solid.id);
+            for ([_][]const BodyItem{ items.?, reported.? }) |resolved| {
+                try std.testing.expectEqual(1, resolved.len);
+                try std.testing.expectEqual(5, resolved[0].item.id);
+            }
+        }
+        if (product.isType("IFCSPACE")) {
+            try std.testing.expect(hasAnalyticalFootprint(&file, product));
+            const analytical = (try resolveProductItemsReported(&file, a, product, &observer, true, null)).?;
+            defer a.free(analytical);
+            try std.testing.expectEqual(1, analytical.len);
+            try std.testing.expectEqual(4, analytical[0].item.id);
+            try std.testing.expectEqual(0, observer.issues.bits);
+        }
     }
 }
 

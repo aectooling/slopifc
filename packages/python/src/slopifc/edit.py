@@ -34,6 +34,7 @@ from typing import Any, Iterable, Iterator, List, Mapping, Optional, Literal, Pr
 from . import (_lib, Entity, File, TypedValue, BinaryValue, _NUMPY, _LOGICAL, _encode_guid, _encode_type_name, _id, _id_array,
                _require_entity_type)
 from . import _edit_abi as abi
+from .clash import ClashReport, detect_clashes as _detect_clashes
 from .edit_values import encode_value, encode_attributes, DERIVED, Enumeration, Ref, _utf8
 
 __all__ = [
@@ -204,8 +205,8 @@ def _last_error() -> str:
     return raw.decode("utf-8", "replace") if raw else ""
 
 
-def _error(status: int, handle) -> IfcEditError:
-    """Snapshot an owned error handle (releasing it) into a typed exception."""
+def _error(status: int, handle, *, release: bool = True) -> IfcEditError:
+    """Snapshot an error into a typed exception, consuming the handle by default."""
     code = abi.STATUS_NAMES.get(status, f"status_{status}")
     details: dict = {}
     reason = ""
@@ -247,7 +248,8 @@ def _error(status: int, handle) -> IfcEditError:
                         attribute_index=None if row.attribute_index == 2**32 - 1 else int(row.attribute_index)))
                 details["referrers"] = tuple(items)
         finally:
-            _lib.slopifc_native_edit_error_release(handle)
+            if release:
+                _lib.slopifc_native_edit_error_release(handle)
     else:
         reason = _last_error()
     kind = _ERROR_TYPES.get(code, IfcEditError)
@@ -275,10 +277,12 @@ _ROW_FEATURE = {
     "staged builders": abi.FEATURE_STAGED_BUILDERS,
     "builder IDs": abi.FEATURE_BUILDER_IDS,
     "product attributes": abi.FEATURE_PRODUCT_ATTRIBUTES,
+    "product shapes": abi.FEATURE_PRODUCT_SHAPES,
     "helpers": abi.FEATURE_PROPERTY_HELPERS, "references": abi.FEATURE_REFERENCE_QUERIES,
     "named": abi.FEATURE_NAMED_EDITS, "inspection": abi.FEATURE_INSPECTION,
     "delete": abi.FEATURE_GUARDED_DELETE, "safe_delete": abi.FEATURE_SAFE_DELETE,
     "remove_products": abi.FEATURE_REMOVE_PRODUCTS,
+    "cascade_parts": abi.FEATURE_CASCADE_PARTS,
     "commands": abi.FEATURE_STAGED_COMMANDS, "create": abi.FEATURE_CREATE,
     "bootstrap": abi.FEATURE_BOOTSTRAP, "transactions": abi.FEATURE_TRANSACTIONS, "storeys": abi.FEATURE_STOREYS,
     "meshes": abi.FEATURE_TRIANGLE_MESHES, "swept": abi.FEATURE_SWEPT_SOLIDS,
@@ -407,9 +411,15 @@ def _helper_options(keep: _Keep, expected_revision=None, random_bytes=None, *, d
 
 
 def _product_flags(operation, relationships, placement, representation, property_sets,
-                   cascade_dependents, cascade_fillings) -> int:
+                   cascade_dependents, cascade_fillings, cascade_parts) -> int:
+    # A value like cascade_fillings=2 must never spill into the parts bit.
+    if any(value not in (False, True) for value in
+           (relationships, placement, representation, property_sets, cascade_dependents, cascade_fillings, cascade_parts)):
+        raise _invalid(f"{operation} flags must be boolean")
+    if cascade_parts:
+        _require("cascade_parts")
     flags = (relationships * 1 | placement * 2 | representation * 4 | property_sets * 8
-             | cascade_dependents * 16 | cascade_fillings * 32)
+             | cascade_dependents * 16 | cascade_fillings * 32 | cascade_parts * 64)
     if flags == 0:
         raise _invalid(f"{operation} needs at least one action")
     return flags
@@ -638,10 +648,14 @@ class MutationResult(_Dto):
     ``property_set_id`` (the resulting, last set); safe-delete helpers report
     sorted ``removed_ids``/``updated_ids`` and split ``created`` rows, with
     ``applied`` False for a dry run; builders and bootstrap set ``created_ids``.
+    Product removals report sorted ``surviving_part_ids`` for live products
+    that lost a direct decomposition or port owner. This is None for older
+    native libraries and other operations, or () for a supported empty report.
     """
 
     _json_names = {"property_set_id": "propertySetID", "removed_ids": "removedIDs",
-                   "updated_ids": "updatedIDs", "created_ids": "createdIDs"}
+                   "updated_ids": "updatedIDs", "created_ids": "createdIDs",
+                   "surviving_part_ids": "survivingPartIDs"}
     _json_omit_empty = ("routes", "removed_ids", "updated_ids", "created")
 
     content_revision: int
@@ -654,6 +668,7 @@ class MutationResult(_Dto):
     updated_ids: tuple = ()
     created: tuple = ()
     created_ids: Optional[CreatedIds] = None
+    surviving_part_ids: Optional[tuple[int, ...]] = None
 
     @property
     def revision(self) -> int:
@@ -662,10 +677,36 @@ class MutationResult(_Dto):
 
 @dataclass(frozen=True)
 class BimResult:
-    """Owned native BIM output and the revision published by the command."""
+    """Command output (native keys plus descriptive ID aliases) and its mutation."""
 
     output: dict
     mutation: MutationResult
+
+
+def _bim_command_output(name: str, output: dict) -> dict:
+    # A committed edit can return the native fallback without any IDs.
+    if output.get("encoding_error"):
+        return output
+    # ABI v1 reuses the hosted-window tuple for doors, gables and joins.
+    # Interpret it by command only, keeping every native field (including zeros).
+    match name:
+        case "place_hosted_door" | "update_hosted_door":
+            output["door_id"] = output["window_id"]
+        case "create_gable_roof" | "update_gable_roof":
+            output.update(roof_id=output["wall_id"], slab1_id=output["opening_id"], slab2_id=output["window_id"])
+        case "join_walls":
+            output.update(wall_a_id=output["wall_id"], wall_b_id=output["opening_id"], connection_id=output["window_id"])
+        case "create_storey" | "update_storey":
+            output["storey_id"] = output["id"]
+        case "create_slab" | "update_slab" | "add_slab_void":
+            output["slab_id"] = output["id"]
+        case "create_roof" | "update_roof":
+            output["roof_id"] = output["id"]
+        case "create_space" | "update_space":
+            output["space_id"] = output["id"]
+        case "unjoin_wall" | "clip_wall_to_roof" | "unclip_wall":
+            output["wall_id"] = output["id"]
+    return output
 
 
 @dataclass(frozen=True)
@@ -1346,7 +1387,8 @@ def _created_ids(result: _Result) -> CreatedIds:
                                       int(created_view.upper_bound), int(created_view.body_bytes), placements)
 
 
-def _mutation(result: _Result, *, helper: bool = False, created: bool = False) -> MutationResult:
+def _mutation(result: _Result, *, helper: bool = False, created: bool = False,
+              product_removal: bool = False) -> MutationResult:
     view = result.view()
     state = EditState._from(view.state)
     change = RevisionChange._from(view.change)
@@ -1368,6 +1410,13 @@ def _mutation(result: _Result, *, helper: bool = False, created: bool = False) -
 
         extra["removed_ids"] = ids(helper_view.removed_ids, helper_view.removed_count)
         extra["updated_ids"] = ids(helper_view.updated_ids, helper_view.updated_count)
+        if product_removal and edit_features() & abi.FEATURE_SURVIVING_PART_IDS:
+            pointer, count = ctypes.c_void_p(), ctypes.c_uint64()
+            status = _lib.slopifc_native_edit_result_surviving_part_ids(
+                result.pointer, ctypes.byref(pointer), ctypes.byref(count))
+            if status:
+                raise _error(status, None)
+            extra["surviving_part_ids"] = ids(pointer, count.value)
         if helper_view.created and helper_view.created_count:
             rows = ctypes.cast(helper_view.created, ctypes.POINTER(abi.Created))
             extra["created"] = tuple(CreatedEntity(int(r.id), bytes(r.global_id).decode("ascii"))
@@ -1460,6 +1509,7 @@ class IfcReader(Protocol):
     def table(self, type_or_ids, columns) -> dict: ...
     def query_analytic(self, express_ids, *, kinds=None) -> dict: ...
     def get_georeferencing(self) -> dict: ...
+    def detect_clashes(self, set_a=None, set_b=None, **options) -> ClashReport: ...
     def prepare_geometry(self, options=None, *, copy: bool = True, workers: int | None = None): ...
     def iter_geometry(self, options=None, *, batches=None, copy: bool = True, workers: int | None = None): ...
     def validate(self, *, max_diagnostics: int = 1000, work_budget: Optional[int] = None) -> dict: ...
@@ -1730,9 +1780,13 @@ class _Builders:
     @_staging_operation
     def add_products(self, columns: ProductColumns | Mapping[str, Any], *, expected_revision=None,
                      cancellation: Optional[CancellationToken] = None) -> MutationResult | CreatedIds:
-        """Append placed products with Body representations (TS ``addProducts`` columns).
+        """Append placed products with generated or existing representations.
 
-        Accepted columns (snake_case or TS camelCase): ``items``, ``item_offsets``,
+        In IFC4 and IFC4X3, ``shapes`` can replace ``items`` and ``item_offsets``.
+        Supply one live IfcProductDefinitionShape ID per row. IDs may repeat.
+        Omit ``extra_representations`` in this mode. ``body_context`` is optional.
+
+        Accepted columns (snake_case or camelCase): ``shapes``, ``items``, ``item_offsets``,
         ``placements``, ``containers``, ``body_context``, ``kinds`` and/or
         ``type_names``, and optional ``owner_history``, ``names``, ``random_bytes``,
         ``global_ids``, ``tags``, ``object_types``, ``predefined_types``,
@@ -1753,9 +1807,20 @@ class _Builders:
         _check_columns(columns, _PRODUCT_COLUMNS, "add_products", _PRODUCT_ALIASES)
         keep = _Keep(self._builder_model)
         c = abi.init(abi.ProductColumns())
-        c.items = _id_span(keep, columns["items"], "items")
+        reuse_shapes = "shapes" in columns
+        if reuse_shapes:
+            _require("product shapes")
+            if any(key in columns for key in ("items", "item_offsets", "itemOffsets",
+                                              "extra_representations", "extraRepresentations")):
+                raise _invalid("shapes cannot be combined with items, item_offsets or extra_representations")
+            if columns["shapes"] is None:
+                raise _invalid("shapes must contain one IfcProductDefinitionShape ID per product")
+            c.flags |= abi.PRODUCT_SHAPES
+            c.items = _id_span(keep, columns["shapes"], "shapes")
+        else:
+            c.items = _id_span(keep, columns["items"], "items")
         body_context = _field(columns, "body_context", "bodyContext")
-        if c.items.count == 0 and body_context in (None, 0):
+        if (reuse_shapes or c.items.count == 0) and body_context in (None, 0):
             c.body_context = 0
         else:
             c.body_context = keep.id(body_context)
@@ -1773,7 +1838,8 @@ class _Builders:
         c.kinds = _span(keep, kinds, "u1", 1, "kinds")
         c.placements = _frames(keep, columns["placements"], "placements")
         c.containers = _id_span(keep, columns["containers"], "containers")
-        c.item_offsets = _span(keep, _field(columns, "item_offsets", "itemOffsets"), "u8", 1, "itemOffsets")
+        if not reuse_shapes:
+            c.item_offsets = _span(keep, _field(columns, "item_offsets", "itemOffsets"), "u8", 1, "itemOffsets")
         names = columns.get("names")
         if names is not None:
             encoded = [None if n is None else _utf8(n) for n in names]
@@ -2187,6 +2253,7 @@ class SweptSolidColumns(TypedDict, total=False):
 class ProductColumns(TypedDict, total=False):
     """Column dictionary accepted by :meth:`EditableFile.add_products`."""
 
+    shapes: Sequence[Any]
     items: Sequence[Any]
     item_offsets: Sequence[int]
     placements: PlacementFrameColumns | Sequence[float] | Sequence[Sequence[float]]
@@ -2381,7 +2448,7 @@ _SWEPT_SOLID_ALIASES = (
     ("profile_ring_offsets", "profileRingOffsets"),
 )
 _PRODUCT_COLUMNS = frozenset({
-    "items",
+    "items", "shapes",
     "body_context", "bodyContext",
     "owner_history", "ownerHistory",
     "kinds",
@@ -3032,15 +3099,19 @@ class EditableFile(_Builders):
             "slopifc_native_edit_bim_execute", request, len(request), ctypes.byref(options),
         ) as result:
             output = result.json()
-            return BimResult(output, _mutation(result)) if verb == "command" else output
+            if verb == "query":
+                return output
+            return BimResult(_bim_command_output(name, output), _mutation(result))
 
     def execute_bim_command(self, name: str, inputs: Mapping | int | Entity | Ref, *, expected_revision=None,
                             cancellation: Optional[CancellationToken] = None) -> BimResult:
         """Run a native BIM v1 command in one undoable revision.
 
-        Supply snake_case input fields, e.g. ``create_straight_wall`` takes
-        ``storey_id``, ``start``, ``end``, ``base_z``, ``thickness``, ``height`` and
-        ``name``. Commands that take a single wall ID (``unjoin_wall``,
+        Supply snake_case fields as a mapping. See ``slopifc.bim`` for the
+        corresponding TypedDicts (e.g. ``PlaceHostedDoor`` for ``place_hosted_door``)
+        and ``docs/python-bim.md`` for all inputs, units and output IDs.
+        ``result.output`` includes descriptive IDs such as ``door_id`` alongside
+        the original native keys. Commands that take a single wall ID (``unjoin_wall``,
         ``unclip_wall``) accept either ``{"wall_id": id}`` or the wall ID
         directly. Omit ``random_bytes`` for OS entropy or supply deterministic bytes.
         """
@@ -3267,34 +3338,36 @@ class EditableFile(_Builders):
     def remove_product(self, product, *, relationships: bool = True, placement: bool = True,
                        representation: bool = True, property_sets: bool = True,
                        cascade_dependents: bool = True, cascade_fillings: bool = False,
-                       dry_run: bool = False, expected_revision=None) -> MutationResult:
-        """M2-C ``removeProduct`` with its cascade options; ``dry_run`` publishes nothing."""
+                       cascade_parts: bool = False, dry_run: bool = False, expected_revision=None) -> MutationResult:
+        """Preview or remove one product. With relationships enabled, ``cascade_parts``
+        recursively includes owned non-spatial products in aggregates and nests.
+        """
         _require("safe_delete")
         flags = _product_flags("remove_product", relationships, placement, representation, property_sets,
-                               cascade_dependents, cascade_fillings)
+                               cascade_dependents, cascade_fillings, cascade_parts)
         keep = _Keep(self)
         options = _helper_options(keep, expected_revision, dry_run=dry_run)
         with self._call("slopifc_native_edit_remove_product", keep.id(product), flags, ctypes.byref(options)) as result:
-            return _mutation(result, helper=True)
+            return _mutation(result, helper=True, product_removal=True)
 
     def remove_products(self, products, *, relationships: bool = True, placement: bool = True,
                         representation: bool = True, property_sets: bool = True,
                         cascade_dependents: bool = True, cascade_fillings: bool = False,
-                        dry_run: bool = False, expected_revision=None) -> MutationResult:
+                        cascade_parts: bool = False, dry_run: bool = False, expected_revision=None) -> MutationResult:
         """Remove distinct products together in one undo step.
 
         Pass a nonempty iterable of product IDs or entities from this file.
         Uses the same cascade options as ``remove_product``. A dry run reports
-        removed and updated IDs without changing the file or history.
+        removed, updated and surviving part IDs without changing the file or history.
         """
         _require("remove_products")
         flags = _product_flags("remove_products", relationships, placement, representation, property_sets,
-                               cascade_dependents, cascade_fillings)
+                               cascade_dependents, cascade_fillings, cascade_parts)
         keep = _Keep(self)
         ids, count = keep.ids(products)
         options = _helper_options(keep, expected_revision, dry_run=dry_run)
         with self._call("slopifc_native_edit_remove_products", ids, count, flags, ctypes.byref(options)) as result:
-            return _mutation(result, helper=True)
+            return _mutation(result, helper=True, product_removal=True)
 
     def drop_property_set(self, property_set, scope: str = "products", owners=(), *, random_bytes=None,
                           dry_run: bool = False, expected_revision=None) -> MutationResult:
@@ -3590,35 +3663,43 @@ class EditableFile(_Builders):
         by the native save, so ``content_revision`` names the saved bytes; a
         racing commit retries once with the new revision.
         """
+        return self._buffered_snapshot(expected_revision, None)
+
+    def _buffered_snapshot(self, expected_revision, token) -> BufferedSave:
+        """The caller holds any cancellation token borrowed through the save."""
         for attempt in range(3):
             revision = self._pinned_revision(expected_revision)
             try:
-                return self._save_buffered(revision)
+                return self._save_buffered(revision, token)
             except StaleRevisionError:
                 if expected_revision is not None or attempt == 2:
                     raise
         raise AssertionError("unreachable")
 
-    def _save_buffered(self, revision: int) -> BufferedSave:
+    def _save_buffered(self, revision: int, token) -> BufferedSave:
         options = _options(revision)
+        options.cancellation = token
         out, save, err = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
-        pointer = self._acquire()
+        # Own the output slots before ctypes can populate them and then raise.
+        receipt = SaveReceipt(save, revision)
         try:
-            status = _lib.slopifc_native_edit_save_buffered(pointer, ctypes.byref(options), ctypes.byref(out),
-                                                            ctypes.byref(save), ctypes.byref(err))
-        finally:
-            self._gate.release()
-        result = _Result(out)
-        try:
-            if status:
-                if save:
-                    _lib.slopifc_native_edit_release_save(save)
-                raise _error(status, err)
-            view = result.view()
-            data = ctypes.string_at(view.bytes.ptr, view.bytes.len) if view.bytes.len else b""
-            return BufferedSave(data, SaveReceipt(save, revision), revision)
-        finally:
-            result.close()
+            with _Result(out) as result:
+                try:
+                    pointer = self._acquire()
+                    try:
+                        status = _lib.slopifc_native_edit_save_buffered(
+                            pointer, ctypes.byref(options), ctypes.byref(out), ctypes.byref(save), ctypes.byref(err))
+                    finally:
+                        self._gate.release()
+                    if status:
+                        raise _error(status, err, release=False)
+                finally:
+                    if err:
+                        _lib.slopifc_native_edit_error_release(err)
+                return BufferedSave(result.data(), receipt, revision)
+        except BaseException:
+            receipt.release()
+            raise
 
     def mark_saved(self, receipt: Union[SaveReceipt, BufferedSave], *, expected_revision=None) -> None:
         """Acknowledge persistence of a delivered buffered or streamed save."""
@@ -3952,6 +4033,8 @@ class EditableFile(_Builders):
 
     def get_georeferencing(self) -> dict:
         return self._base_projection("get_georeferencing").get_georeferencing()
+
+    detect_clashes = _detect_clashes
 
     def _geometry_options(self, options):
         # The projection is another file, so it would refuse this model's entities.

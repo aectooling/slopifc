@@ -686,6 +686,21 @@ def test_equivalent_unit_declarations_keep_distinct_placement_factors():
     independent(before, model(longer, "10000.0001"), changed=1, **options)
 
 
+@pytest.mark.parametrize("units", [
+    "",  # No assignment.
+    """#30=IFCUNITASSIGNMENT((#31,#32));
+#31=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#32=IFCSIUNIT(*,.LENGTHUNIT.,.CENTI.,.METRE.);""",
+    "#30=IFCUNITASSIGNMENT((#31));\n" + FOOT.replace("0.3048", "-0.3048"),
+])
+def test_placement_scale_falls_back_for_identical_unresolved_or_absent_units(units):
+    source = extra(units, LAMP.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,$,#30")) if units else LAMP
+    # Neither the last duplicate nor a partially evaluated factor may leak
+    # into placement when the common unit assignment has no resolved scale.
+    for end, changed in [("10.0003", 0), ("10.0004", 1)]:
+        independent(source, source.replace("(10.)", f"({end})"), changed=changed, geometry_tolerance_metres=0.0003)
+
+
 def test_model_units_and_tolerance():
     mm = extra("""#10=IFCUNITASSIGNMENT((#11));
 #11=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);""", LAMP.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,$,#10"))

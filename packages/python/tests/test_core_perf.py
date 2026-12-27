@@ -3,7 +3,7 @@
 import hashlib
 from pathlib import Path
 import platform
-import time
+from unittest.mock import patch
 
 import pytest
 import slopifc
@@ -56,24 +56,25 @@ def test_remove_product_from_group():
         assert remaining == list(plates[1:])
 
 
-def test_len_model_is_constant_time_and_exact(tmp_path):
-    """#254: len(model) reads O(1) counters instead of walking live entries for history_bytes."""
+def test_len_uses_entity_count_without_scanning_before_and_after_save(tmp_path):
+    """#254: len(model) should read the count without walking entities or computing history_bytes."""
+    def assert_length(model, state):
+        with (
+            patch.object(type(model), "get_state", side_effect=AssertionError("len requested full state")),
+            patch.object(type(model), "__iter__", side_effect=AssertionError("len iterated entities")),
+        ):
+            assert len(model) == state.entity_count
+
     with slopifc.create("IFC4", timestamp="2026-01-01T00:00:00Z") as model:
         model.bootstrap("P")
         with model.transaction() as tx:
             tx.create_typed_many([("IfcCartesianPoint", ([float(i), 0.0, 0.0],)) for i in range(4000)])
-        assert len(model) == model.get_state().entity_count
+        assert_length(model, model.get_state())
         out = tmp_path / "len.ifc"
         model.save(str(out))
         state = model.get_state()
         assert not state.dirty
-        assert len(model) == state.entity_count
-        # 2000 len() calls after Save must stay well under a fraction of a second.
-        t0 = time.perf_counter()
-        total = sum(len(model) for _ in range(2000))
-        elapsed = time.perf_counter() - t0
-        assert total == 2000 * state.entity_count
-        assert elapsed < 0.5
+        assert_length(model, state)
 
 
 def test_replace_product_geometry_indexed_written_and_opened():
@@ -127,8 +128,8 @@ def test_replace_product_geometry_indexed_written_and_opened():
             model.close()
 
 
-def test_psets_single_product_cached_and_invalidated():
-    """#137: psets([id]) reuses cached assignment index and invalidates on edit."""
+def test_psets_single_and_bulk_match_authored_values_and_reflect_edits():
+    """#137: single-product and bulk queries must see edits and survive reopening."""
     with slopifc.create("IFC4") as model:
         model.bootstrap("P")
         guid = slopifc.generate_global_id
@@ -152,20 +153,24 @@ def test_psets_single_product_cached_and_invalidated():
             ])
         pump_ids = [p.express_id for p in pumps]
 
-        # Edit model: single-product queries match bulk and observe edits.
-        full = model.psets(pump_ids)
-        for pid in pump_ids[:20]:
-            assert model.psets([pid]) == {pid: full[pid]}
-        model.set_property(pump_ids[0], "Set", "P0", TypedValue("IfcLabel", "updated"))
-        assert model.psets([pump_ids[0]])[pump_ids[0]]["Set"]["P0"] == "updated"
-
-        # Read-only File: cached single-product queries match bulk and respect include_type.
-        raw = model.save_buffered().bytes
-        with slopifc.open_bytes(raw) as f:
-            full_ro = f.psets(pump_ids)
+        def assert_psets(file, expected):
+            full = file.psets(pump_ids)
+            assert [full[pid]["Set"]["P0"] for pid in pump_ids] == expected
             for pid in pump_ids[:20]:
-                assert f.psets([pid]) == {pid: full_ro[pid]}
-            assert f.psets([pump_ids[0]])[pump_ids[0]]["Set"]["P0"] == "updated"
+                assert file.psets([pid]) == {pid: full[pid]}
+
+        expected = [f"v{i}" for i in range(n)]
+        with slopifc.open_bytes(model.save_buffered().bytes) as reopened:
+            assert_psets(reopened, expected)
+
+        assert_psets(model, expected)
+        model.set_property(pump_ids[0], "Set", "P0", TypedValue("IfcLabel", "updated"))
+        # Query the edited pump before any bulk read can refresh stale results.
+        assert model.psets([pump_ids[0]])[pump_ids[0]]["Set"]["P0"] == "updated"
+        expected[0] = "updated"
+        assert_psets(model, expected)
+        with slopifc.open_bytes(model.save_buffered().bytes) as reopened:
+            assert_psets(reopened, expected)
 
 
 def test_add_property_and_quantity_set_indexed_scaling():

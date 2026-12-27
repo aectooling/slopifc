@@ -95,8 +95,12 @@ FEATURE_TYPE_ATTRIBUTES = 1 << 36
 FEATURE_BUILDER_IDS = 1 << 38
 FEATURE_PRODUCT_ATTRIBUTES = 1 << 39
 FEATURE_REMOVE_PRODUCTS = 1 << 40
+FEATURE_PRODUCT_SHAPES = 1 << 41
+FEATURE_SURVIVING_PART_IDS = 1 << 42
+FEATURE_CASCADE_PARTS = 1 << 43
 FEATURE_STAGED_BUILDERS = 1 << 37
 STAGE_BUILDER = 1 << 2
+PRODUCT_SHAPES = 1 << 7
 
 EXPECTED_REVISION = 1 << 0
 NO_REPLACE = 1 << 1
@@ -726,6 +730,7 @@ def configure(lib):
                                     (FEATURE_BUILDER_IDS, (("slopifc_native_edit_result_placement_ids", P(_u64), [_ptr]),)),
                                     (FEATURE_PRODUCT_ATTRIBUTES, (("slopifc_native_edit_products_v2", _S, [_ptr, P(ProductColumnsV2), P(Options), PP, PP]),)),
                                     (FEATURE_REMOVE_PRODUCTS, (("slopifc_native_edit_remove_products", _S, [_ptr, _ptr, _u64, _u32, P(HelperOptions), PP, PP]),)),
+                                    (FEATURE_SURVIVING_PART_IDS, (("slopifc_native_edit_result_surviving_part_ids", _S, [_ptr, PP, P(_u64)]),)),
                                     (FEATURE_STOREYS, STOREY_SIGNATURES)):
             if features & feature:
                 if all(hasattr(lib, name) for name, _, _ in signatures):

@@ -100,7 +100,11 @@ pub export fn slopifc_wasm_edit_view_validate(handle: u32, view_id: u32, request
     defer views_api.releaseSnapshot(target.views, snapshot);
     var borrow = pin.Borrow.begin(snapshot) catch |err| return failure(err);
     defer borrow.end();
-    const text = live.json(allocator, &borrow, target.request.options) catch |err| return failure(err);
+    var detail: @import("../parser/record_store.zig").OpenErrorDetail = .{};
+    const text = live.jsonWithDetail(allocator, &borrow, target.request.options, &detail) catch |err| {
+        if (detail.slice()) |msg| return mem.fail(.invalid_state, "view: {s}", .{msg});
+        return failure(err);
+    };
     publish(target.views, text[0 .. text.len + 1], text.len, out);
     return ok;
 }

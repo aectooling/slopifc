@@ -1360,7 +1360,7 @@ const Cutting = struct {
                 },
                 .with_issues => {
                     if (i < met.len) met[i] = true;
-                    if (self.issues) |dst| dst.merge(skip_issues);
+                    if (self.issues) |dst| dst.mergeCauses(skip_issues);
                     self.incomplete = true;
                     continue;
                 },
@@ -1391,7 +1391,7 @@ const Cutting = struct {
             if (!reaches) {
                 if ((i < direct or rep_incomplete) and observed.incomplete()) {
                     if (i < met.len) met[i] = true;
-                    if (self.issues) |dst| dst.merge(observed);
+                    if (self.issues) |dst| dst.mergeCauses(observed);
                     self.incomplete = true;
                 }
                 continue;
@@ -1736,7 +1736,7 @@ const Cutting = struct {
                 },
                 .with_issues => {
                     if (i < met.len) met[i] = true;
-                    if (self.issues) |dst| dst.merge(skip_issues);
+                    if (self.issues) |dst| dst.mergeCauses(skip_issues);
                     self.incomplete = true;
                     continue;
                 },
@@ -1834,7 +1834,7 @@ const Cutting = struct {
                 turned.addDetail(.invalid_geometry, .invalid_direction, 0);
                 const cut = observed.bits == turned.bits and observed.detailsMask(.invalid_geometry) == turned.detailsMask(.invalid_geometry);
                 if (!cut and !observed.has(.opening_fallback)) observed.addDetail(.opening_fallback, .unsupported_opening, opening.id);
-                if (self.issues) |issues| issues.merge(observed);
+                if (self.issues) |issues| issues.mergeCauses(observed);
                 self.incomplete = true;
             }
             if (observed.has(.invalid_placement)) cutters.items.len = first;

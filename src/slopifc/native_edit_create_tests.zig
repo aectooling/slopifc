@@ -933,6 +933,92 @@ test "bootstrap CreatedView reports accurate first_id and record_count (#317)" {
     }
 }
 
+test "native product shapes reuse live definitions without weakening descriptor or entropy checks" {
+    try expect(native.slopifc_native_edit_features() & create.feature_product_shapes != 0);
+    const source = @import("testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCLOCALPLACEMENT($,#2);",
+        "#4=IFCBUILDINGSTOREY('000000000000000000000A',$,$,$,$,#3,$,$,.ELEMENT.,0.);",
+        "#5=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+        "#6=IFCSHAPEREPRESENTATION(#5,'Body','Point',(#1));",
+        "#7=IFCPRODUCTDEFINITIONSHAPE($,$,(#6));",
+    });
+    const model = try reopen(source);
+    defer close(model);
+    const entropy = fixedEntropy(48, 30);
+    const positions = [_][3]f64{ .{ 0, 0, 0 }, .{ 2, 0, 0 } };
+    const req: create.ProductColumns = .{
+        .flags = create.product_shapes | create.product_random_bytes,
+        .kinds = .of(&.{ 0, 0 }),
+        .placements = .{ .positions = .of(&positions) },
+        .containers = .of(&.{ 4, 4 }),
+        .items = .of(&.{ 7, 7 }),
+        .random_bytes = .of(&entropy),
+    };
+    var result: ?*Result = null;
+    const add = create.slopifc_native_edit_products;
+    for ([_]u32{ 1 << 5, 1 << 8 }) |flag| {
+        var bad = req;
+        bad.flags |= flag;
+        try eq(Status.invalid_argument, add(model, &bad, null, &result, null));
+    }
+    var bad = req;
+    bad.items.count = 1;
+    try eq(Status.invalid_columns, add(model, &bad, null, &result, null));
+    bad = req;
+    bad.item_offsets = .of(&.{ 0, 1, 2 });
+    try eq(Status.invalid_columns, add(model, &bad, null, &result, null));
+    bad = req;
+    bad.body_context = 4;
+    try eq(Status.invalid_body_context, add(model, &bad, null, &result, null));
+
+    const Value = @import("edit/value.zig").Value;
+    var attrs: [8]Value = @splat(.omitted);
+    const empty: [8]Value = @splat(.omitted);
+    attrs[7] = .{ .list = &.{.{ .ref = 6 }} };
+    const wire = try @import("edit/value.zig").encode(t.allocator, .{ .list = &.{ .{ .list = &empty }, .{ .list = &attrs } } });
+    defer t.allocator.free(wire);
+    var extended: create.ProductColumnsV2 = .{ .base = req, .attributes = .of(wire) };
+    extended.base.descriptor_size = @sizeOf(create.ProductColumnsV2);
+    var err: ?*native.Error = null;
+    try eq(Status.invalid_columns, create.slopifc_native_edit_products_v2(model, &extended, null, &result, &err));
+    defer native.slopifc_native_edit_error_release(err);
+    var view: native.ErrorView = undefined;
+    try eq(Status.ok, native.slopifc_native_edit_error_view(err, &view, @sizeOf(native.ErrorView)));
+    try eq(1, view.request_index);
+    try t.expectEqualStrings("extraRepresentations", try view.column.slice());
+    try eq(0, (try state(model)).revision);
+
+    // A staged deletion must hide a definition even though the base still has it.
+    const o = &model.overlay;
+    const base = model.base();
+    try o.begin();
+    try o.delete(base, base.baseRowForId(7).?);
+    var ids: [2]u64 = undefined;
+    var metrics: authoring.BulkMetrics = .{};
+    try t.expectError(error.InvalidProductColumns, authoring.addProducts(o, base, .{
+        .kinds = &.{ .wall, .wall },
+        .placements = .{ .positions = &positions },
+        .containers = &.{ 4, 4 },
+        .shapes = &.{ 7, 7 },
+        .random_bytes = &entropy,
+    }, &ids, &metrics, null));
+    try expect(o.pending == null);
+    try t.expectEqualStrings("shapes", o.last_builder_failure.?.column);
+    try eq(Status.ok, add(model, &req, null, &result, null));
+    const made = try created(result.?);
+    result.?.release();
+    try eq(9, made.view.record_count);
+    for (made.ids[0..2]) |id| try expectValue(model, id, &.{6}, "{\"kind\":\"reference\",\"value\":\"7\"}");
+    try eq(Status.duplicate_global_id, add(model, &req, null, &result, null));
+    try eq(1, (try state(model)).revision);
+
+    const legacy = try newModel(1);
+    defer close(legacy);
+    try eq(Status.invalid_columns, add(legacy, &req, null, &result, null));
+}
+
 fn appendRawValue(out: *std.ArrayList(u8), a: std.mem.Allocator, v: @import("edit/value.zig").Value) !void {
     try out.append(a, @backingInt(v));
     switch (v) {

@@ -67,6 +67,9 @@ public readonly ref struct IfcProductColumns
     public IReadOnlyList<double?>? OverallWidths { get; init; }
     /// <summary>Additional IfcShapeRepresentation IDs per row, after the generated Body.</summary>
     public IReadOnlyList<IReadOnlyList<ulong>?>? ExtraRepresentations { get; init; }
+    /// <summary>One live IfcProductDefinitionShape ID per row (IFC4 and IFC4X3).
+    /// IDs may repeat. Omit Items, ItemOffsets and ExtraRepresentations.</summary>
+    public ReadOnlySpan<ulong> Shapes { get; init; }
     public ReadOnlySpan<ulong> Items { get; init; }
     public ReadOnlySpan<ulong> ItemOffsets { get; init; }
     public IReadOnlyList<string?>? Names { get; init; }
@@ -253,6 +256,14 @@ public sealed partial class IfcEditModel
         var frames = columns.Placements;
         var typeNames = columns.TypeNames;
         var count = columns.Kinds.IsEmpty ? typeNames?.Count ?? 0 : columns.Kinds.Length;
+        var reuseShapes = !columns.Shapes.IsEmpty;
+        if (reuseShapes)
+        {
+            Require(1UL << 41);
+            if (!columns.Items.IsEmpty || !columns.ItemOffsets.IsEmpty || columns.ExtraRepresentations is not null)
+                throw new ArgumentException("Shapes cannot be combined with Items, ItemOffsets or ExtraRepresentations.");
+        }
+        var source = reuseShapes ? columns.Shapes : columns.Items;
         var attributes = EncodeProductAttributes(columns, count);
         var codes = columns.Kinds;
         if (typeNames is not null)
@@ -272,14 +283,14 @@ public sealed partial class IfcEditModel
         var (names, nameOffsets, namePresent) = EncodeNames(columns.Names);
         fixed (byte* kinds = codes)
         fixed (double* positions = frames.Positions, axes = frames.Axes, refs = frames.RefDirections)
-        fixed (ulong* containers = columns.Containers, items = columns.Items, offsets = columns.ItemOffsets)
+        fixed (ulong* containers = columns.Containers, items = source, offsets = columns.ItemOffsets)
         {
             var native = new EditProductColumns
             {
-                Header = EditHeader.For<EditProductColumns>(), Flags = ids.Flags,
+                Header = EditHeader.For<EditProductColumns>(), Flags = ids.Flags | (reuseShapes ? 1u << 7 : 0),
                 BodyContext = columns.BodyContext, OwnerHistory = columns.OwnerHistory, Kinds = Span(kinds, codes.Length),
                 Placements = Frames(frames, positions, axes, refs), Containers = Span(containers, columns.Containers.Length),
-                Items = Span(items, columns.Items.Length), ItemOffsets = Span(offsets, columns.ItemOffsets.Length),
+                Items = Span(items, source.Length), ItemOffsets = Span(offsets, columns.ItemOffsets.Length),
                 Names = inputs.Pin(names), NameOffsets = inputs.Pin(nameOffsets), NamePresent = inputs.Pin(namePresent),
                 Random = inputs.Pin(ids.Bytes),
             };

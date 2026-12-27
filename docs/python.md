@@ -181,7 +181,7 @@ attributes and does not guess them from a similar release.
 | `by_guid(guid)` | returns `None` |
 | `entity.Name` and other named attributes | known only for some common types; the rest raise `AttributeError` and list positional names such as `_0` |
 | `validate()` | reports the unsupported schema in the `bind` phase |
-| `prepare_geometry()`, `iter_geometry()` (require NumPy), `query_analytic()` | raise `ValueError` |
+| `prepare_geometry()`, `iter_geometry()` (require NumPy), `query_analytic()`, `detect_clashes()` | raise `ValueError` |
 | `query_semantics()`, `psets()`, `table()` | raise `RuntimeError` |
 | `open_for_edit()`, `open_for_edit_bytes()` | raise `IfcEditError` |
 
@@ -201,6 +201,12 @@ session over the [edit ABI v3](plans/ifc-write-edit-m5/bindings.md) in
 publishes at most once and mirrors its `@slopifc/wasm` counterpart in
 snake_case (`set_attribute`, `set_property`, `add_property_set`, `undo`,
 `diff`, `get_edit_ledger`, `inspect_edits` ...).
+
+For walls, hosted doors and windows, roofs and other building elements, see
+the [Python BIM command reference](python-bim.md). It covers all 25
+`execute_bim_command` inputs, optional `slopifc.bim` types and output IDs.
+For example, read a placed door with `result.output["door_id"]` and its
+revision with `result.mutation.revision`. The native keys remain available.
 
 ```python
 import slopifc
@@ -276,6 +282,34 @@ with slopifc.open_for_edit("input.ifc") as model:
 - The native owner has its own mutex, so methods may be called from several
   threads. `close()` returns immediately and cancels operations in flight.
   `CancellationToken` cancels long reference-index, semantic and builder work.
+
+### Share a shape between products
+
+In IFC4 and IFC4X3, `add_products` accepts one live `IfcProductDefinitionShape`
+ID per row in `shapes`. Repeat the ID to share the entire definition. Each
+product still gets its own placement and GlobalId. The same column works
+on a model and inside a transaction, including definitions staged earlier
+in that transaction. NumPy arrays must be C-contiguous with dtype `uint64`.
+
+For example, reuse the representation of an existing panel in the editable
+model, with `panel_id` and `storey_id` taken from that model.
+
+```python
+shape = model.by_id(panel_id).Representation.id
+with model.transaction() as tx:
+    panels = tx.add_products({
+        "type_names": ["IfcCovering", "IfcCovering"],
+        "predefined_types": ["FLOORING", "FLOORING"],
+        "containers": [storey_id, storey_id],
+        "placements": [(1, 0, 0), (2, 0, 0)],
+        "shapes": [shape, shape],
+    })
+```
+
+Omit `items`, `item_offsets` and `extra_representations` throughout the batch.
+`body_context` is optional and checked if supplied. IFC2X3 requires a separate
+definition per product and rejects `shapes`. See the
+[file-size comparison](shared-product-shapes.md#file-size-with-repeated-floor-panels).
 
 ## Private native ABI
 
@@ -358,6 +392,71 @@ See [`examples/python/README.md`](../examples/python/README.md) and
 
 The Hatch build hook runs `zig build python-release` and includes the matching
 `.so`, `.dylib`, or `.dll` in the wheel.
+
+## Clash detection
+
+`File.detect_clashes()` and `EditableFile.detect_clashes()` check pairs in one
+model using native meshes. NumPy is optional. This example builds three walls
+and checks the middle one for overlap and for gaps under 100 mm.
+
+```python
+import slopifc
+
+with slopifc.create("IFC4") as model:
+    seed = model.bootstrap("Example", spatial=dict(site="S", building="B", storey="Ground"))
+    for name, y in [("A", 0), ("B", 0.1), ("C", 0.35)]:
+        model.execute_bim_command("create_straight_wall", {
+            "storey_id": seed.created_ids.bootstrap.storey,
+            "start": (0, y), "end": (5, y), "base_z": 0,
+            "thickness": 0.2, "height": 3, "name": name,
+        })
+    wall = next(w for w in model.by_type("IfcWall") if w.Name == "B")
+    report = model.detect_clashes(set_a=[wall], tolerance=0.005, clearance=0.1)
+
+if report.partial:
+    raise RuntimeError("Finding limit reached")
+for clash in report:
+    print(clash.a.name, clash.b.name, clash.kind, round(clash.distance, 3), clash.point)
+```
+
+For an existing file, use `with slopifc.open("building.ifc") as model:` and
+call `model.detect_clashes(model.by_type("IfcWall"), model.by_type("IfcBeam"))`.
+Each side accepts Express IDs, `Ref` values or entities from that model.
+`None` includes all eligible products, while `[]` selects none. Overlapping
+sets are allowed. Each unordered pair appears at most once, in Express ID
+order, so `clash.a` may come from either selection.
+
+- Distances and world coordinates are in **metres**, including for a file
+  authored in millimetres. A hard clash has a positive `depth` at least
+  `tolerance` (default 0.001). A positive `clearance` adds gap checks, and
+  `detect_hard=False` requests only those checks. `distance` is the penetration
+  depth or clearance gap. The inapplicable `depth` or `clearance` is `None`.
+- Containment checks are on. Set `check_containment=False` to disable them.
+  Hosted pairs, path connections, members of one assembly and non-physical
+  products are excluded by default. Adjust `ignore_hosted`,
+  `ignore_path_connected`, `ignore_same_assembly`, `ignore_non_physical` and
+  `ignore_connected` (default `False`) to change these filters.
+- `ClashReport` is an indexable sequence of `Clash` objects, hard clashes first.
+  Its `clashes` tuple, element metadata (`express_id`, `global_id`, `ifc_class`,
+  `name`, `storey`, `storey_global_id`, optional `elevation`), `point`, `bounds_min`,
+  `bounds_max`, `witness_a`, `witness_b` and `raw_json` survive model close.
+  Editable models serialize the committed revision in memory for each check.
+  This includes unsaved changes and leaves the saved baseline untouched.
+- Check `report.partial` even for an empty result. The default `max_clashes`
+  is 10,000. `fail_when_limited=True` raises `GeometryError` instead of returning
+  a truncated list. Exceeding `work_budget` (default 50 million engine steps)
+  or `memory_limit_bytes` (default unlimited) also raises `GeometryError` with
+  status 10. The report includes `work`, `peak_bytes` and `excluded_pairs`.
+- Geometry coverage is separate from the finding limit. Only tessellated
+  products participate. Use `geometry=slopifc.GeometryOptions(diagnostics="best_effort")`
+  to inspect `report.geometry_report["counts"]`, or `diagnostics="strict"`
+  to reject incomplete geometry. With both sets supplied, geometry preparation
+  defaults to their union unless you specify `geometry.express_ids`.
+  `workers` controls geometry preparation.
+- Pass `cancellation=token` with a `slopifc.CancellationToken()`. Calling
+  `token.cancel()` from another thread requests cancellation during editable
+  snapshot serialization, geometry preparation and detection. Cancellation
+  raises `IfcEditCancelledError`. Release the token with `token.release()` when done.
 
 ## Geometry
 

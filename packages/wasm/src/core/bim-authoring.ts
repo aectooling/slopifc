@@ -1,5 +1,5 @@
 import { IfcError, namedEditError } from '../errors.js'
-import { editEntityId, type EditValue } from '../abi/edit-values.js'
+import { copyArray, editEntityId, type EditValue } from '../abi/edit-values.js'
 import { copyMutationOptions, type IfcMutationOptions } from './named-editor.js'
 import type { IfcPlacementFrame, IfcPoint3 } from './coordinates.js'
 
@@ -235,6 +235,8 @@ export interface IfcRoofUpdate {
   slopeDirection?: XY
   name?: string
 }
+/** Use 1 to 64 columns and 1 to 32 rows. Leave positive bay widths and heights
+ * after subtracting (columns + 1) mullions and (rows + 1) transoms. */
 export interface IfcCurtainWallInput {
   storeyId: ID
   start: XY
@@ -253,6 +255,7 @@ export interface IfcCurtainWallInput {
   ownerHistory?: ID
   randomBytes?: Uint8Array
 }
+/** The combined input and existing wall must have 1 to 64 columns and 1 to 32 rows. */
 export interface IfcCurtainWallUpdate {
   curtainWallId: ID
   start?: XY
@@ -463,10 +466,31 @@ export interface IfcBimEditor {
 }
 
 const omitted: EditValue = { kind: 'omitted' }
-const id = (v: ID | undefined): EditValue => (v === undefined ? omitted : { kind: 'ref', expressID: editEntityId(v) })
-const num = (v: number | undefined): EditValue => (v === undefined ? omitted : { kind: 'real64', value: v })
+// No BIM field accepts a derived value. Use this wire tag for malformed
+// inputs so the schema reports the field and expected type. Only undefined
+// may select an optional field's default.
+const invalid: EditValue = { kind: 'derived' }
+function id(v: ID | undefined, path?: string): EditValue {
+  if (v === undefined) return omitted
+  if (path && typeof v !== 'number' && typeof v !== 'bigint')
+    namedEditError('invalid_entity_id', `${path}: expected a positive entity ID`, {}, 'Use a safe integer or bigint.')
+  return { kind: 'ref', expressID: editEntityId(v) }
+}
+function num(v: number | undefined): EditValue {
+  if (v === undefined) return omitted
+  return Number.isFinite(v) ? { kind: 'real64', value: v } : invalid
+}
+function enumeration(value?: string): EditValue {
+  if (value === undefined) return omitted
+  // The generic Value codec rejects invalid identifiers before BIM decoding.
+  return typeof value === 'string' && /^[a-z][a-z0-9_]*$/i.test(value) ? { kind: 'enumeration', value } : invalid
+}
 const tuple = (values: readonly EditValue[]): EditValue => ({ kind: 'list', values })
-const vec = (v: readonly number[] | undefined) => (v === undefined ? omitted : tuple(Array.from(v, num)))
+function list<T>(values: readonly T[] | undefined, encode: (item: T) => EditValue): EditValue {
+  if (values === undefined) return omitted
+  return Array.isArray(values) ? tuple(copyArray(values, encode)) : invalid
+}
+const vec = (v?: readonly number[]) => list(v, num)
 const name = (value: string | undefined): EditValue => (value === undefined ? omitted : { kind: 'string', value })
 const request = (op: number, payload: EditValue) => tuple([{ kind: 'integer', value: BigInt(op) }, payload])
 
@@ -478,26 +502,24 @@ type Call = (
 type Reply = ReturnType<Call>
 type AxisTuple = [bigint, string | undefined, XY, XY]
 const gridAxis = ([axisId, tag, start, end]: AxisTuple): IfcRecognizedGridAxis => ({ axisId, tag, start, end })
-function integer(n?: number): EditValue {
+function integer(command: string, field: 'columns' | 'rows', n?: number): EditValue {
   if (n === undefined) return omitted
   if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) {
     namedEditError(
       'invalid_dimensions',
-      'Invalid curtain wall subdivision count',
+      `${command}.${field}: expected an integer from 1 to ${field === 'columns' ? 64 : 32}`,
       {},
       'Supply positive integer columns and rows.',
     )
   }
   return { kind: 'integer', value: BigInt(n) }
 }
-const slabType = (value?: IfcSlabInput['predefinedType']): EditValue =>
-  value === undefined ? omitted : { kind: 'enumeration', value }
-const ring = (points?: readonly XY[]) => (points === undefined ? omitted : tuple(points.map(vec)))
-const holes = (rings?: readonly (readonly XY[])[]) => (rings === undefined ? omitted : tuple(rings.map(ring)))
+const ring = (points?: readonly XY[]) => list(points, vec)
+const holes = (rings?: readonly (readonly XY[])[]) => list(rings, ring)
 const axisInputs = (axes: readonly IfcGridAxisInput[]) =>
-  tuple(axes.map((a) => tuple([name(a.tag), vec(a.start), vec(a.end)])))
+  list(axes, (a) => a == null ? invalid : tuple([name(a.tag), vec(a.start), vec(a.end)]))
 const axisUpdates = (axes?: readonly IfcGridAxisUpdate[]) =>
-  axes === undefined ? omitted : tuple(axes.map((a) => tuple([id(a.axisId), name(a.tag), vec(a.start), vec(a.end)])))
+  list(axes, (a) => a == null ? invalid : tuple([id(a.axisId), name(a.tag), vec(a.start), vec(a.end)]))
 function singleId({ revision, fields }: Reply): IfcSingleId {
   return { revision, id: fields[0] as bigint }
 }
@@ -542,7 +564,7 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
             tuple([
               id(i.wallAId),
               id(i.wallBId),
-              i.mode === undefined ? omitted : { kind: 'enumeration', value: i.mode },
+              enumeration(i.mode),
               num(i.maxExtension),
               num(i.minAngleRadians),
               id(i.ownerHistory),
@@ -729,7 +751,7 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
                 holes(i.voids),
                 num(i.baseZ),
                 num(i.thickness),
-                slabType(i.predefinedType),
+                enumeration(i.predefinedType),
                 name(i.name),
                 vec(i.bodyRgba),
                 id(i.ownerHistory),
@@ -892,13 +914,13 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
             request(
               18,
               tuple([
-                id(i.storeyId),
+                id(i.storeyId, 'createCurtainWall.storeyId'),
                 vec(i.start),
                 vec(i.end),
                 num(i.baseZ),
                 num(i.height),
-                integer(i.columns),
-                integer(i.rows),
+                integer('createCurtainWall', 'columns', i.columns),
+                integer('createCurtainWall', 'rows', i.rows),
                 num(i.mullionWidth),
                 num(i.mullionDepth),
                 num(i.transomHeight),
@@ -906,7 +928,7 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
                 name(i.name),
                 vec(i.frameRgba),
                 vec(i.glassRgba),
-                id(i.ownerHistory),
+                id(i.ownerHistory, 'createCurtainWall.ownerHistory'),
                 random(curtainEntropy(i.columns, i.rows), i.randomBytes),
               ]),
             ),
@@ -925,13 +947,13 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
             () => {
               if (!fields) {
                 fields = [
-                  id(i.curtainWallId),
+                  id(i.curtainWallId, 'updateCurtainWall.curtainWallId'),
                   vec(i.start),
                   vec(i.end),
                   num(i.baseZ),
                   num(i.height),
-                  integer(i.columns),
-                  integer(i.rows),
+                  integer('updateCurtainWall', 'columns', i.columns),
+                  integer('updateCurtainWall', 'rows', i.rows),
                   num(i.mullionWidth),
                   num(i.mullionDepth),
                   num(i.transomHeight),
@@ -1240,16 +1262,16 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
       return command(
         1,
         () => [
-          id(i.storeyId),
+          id(i.storeyId, 'createWall.storeyId'),
           vec(i.start),
           vec(i.end),
           num(i.baseZ),
           num(i.thickness),
           num(i.height),
-          { kind: 'enumeration', value: i.justification ?? 'center' },
+          enumeration(i.justification),
           name(i.name),
           vec(i.bodyRgba),
-          id(i.ownerHistory),
+          id(i.ownerHistory, 'createWall.ownerHistory'),
           random(32, i.randomBytes),
           ...(i.bodyStyleName === undefined ? [] : [name(i.bodyStyleName)]),
         ],
@@ -1280,7 +1302,7 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
       const o = copyMutationOptions(options)
       return command(
         3,
-        () => [id(i.wallId), vec(i.start), vec(i.end), num(i.baseZ), num(i.thickness), num(i.height)],
+        () => [id(i.wallId, 'updateWall.wallId'), vec(i.start), vec(i.end), num(i.baseZ), num(i.thickness), num(i.height)],
         o,
       )
     },

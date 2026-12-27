@@ -5,7 +5,7 @@ using System.Text.Json.Serialization;
 namespace SlopIfc;
 
 public enum GeometryDiagnosticMode { Off, BestEffort, Strict }
-/// <summary>One cause per product. IFC IDs are decimal strings; occurrences count affected items in this product.</summary>
+/// <summary>One cause per product, or per solid for non_planar_face. IFC IDs are decimal strings.</summary>
 public sealed record GeometryDiagnosticRecord(string ProductId, string ItemId, string SourceId, string SubId,
     string Reason, string Detail, string Origin, ulong Occurrences)
 {
@@ -13,6 +13,11 @@ public sealed record GeometryDiagnosticRecord(string ProductId, string ItemId, s
     [JsonPropertyName("chord_error_metres")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public double? ChordErrorMetres { get; init; }
+
+    /// <summary>Largest face deviation on the source solid named by SubId, in metres.</summary>
+    [JsonPropertyName("max_deviation_metres")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MaxDeviationMetres { get; init; }
 }
 /// <summary>Version 2 coverage. Counts.reasons counts products; Counts.occurrences retains item/event counts. Counts.origins excludes absent_representation (no fault).</summary>
 public sealed record GeometryDiagnosticReport(int Version, string Mode, string? Failure,

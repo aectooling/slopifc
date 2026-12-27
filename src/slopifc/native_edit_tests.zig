@@ -356,6 +356,124 @@ test "a path that does not answer holds up no other save or look" {
     }
 }
 
+const WindowsSave = struct {
+    status: Status = .invalid_argument,
+    outcome: ?*publication.Outcome = null,
+    err: ?*native.testing.EditError = null,
+
+    fn deinit(self: WindowsSave) void {
+        if (self.outcome) |outcome| outcome.release();
+        native.slopifc_native_edit_error_release(self.err);
+    }
+
+    fn success(self: WindowsSave) !*publication.Outcome {
+        try eq(Status.ok, self.status);
+        try expect(self.err == null);
+        return self.outcome orelse error.MissingOutcome;
+    }
+};
+
+// Reserve the MSVC default stack explicitly. Zig's test executable can give
+// ordinary worker threads a much larger reserve, masking debug DLL overflows.
+fn windowsSave(owner: *session.Owner, name: []const u8) !WindowsSave {
+    const w = std.os.windows;
+    const Caller = struct {
+        owner: *session.Owner,
+        name: []const u8,
+        result: WindowsSave = .{},
+
+        extern "kernel32" fn CreateThread(?*anyopaque, usize, *const fn (*@This()) callconv(.winapi) u32, *@This(), u32, ?*u32) callconv(.winapi) ?w.HANDLE;
+
+        fn run(self: *@This()) callconv(.winapi) u32 {
+            self.result.status = native.slopifc_native_edit_save_publish_path_ex(self.owner, self.name.ptr, self.name.len, null, null, null, 0, &self.result.outcome, &self.result.err);
+            return 0;
+        }
+    };
+    var caller: Caller = .{ .owner = owner, .name = name };
+    const stack_size_param_is_a_reservation = 0x10000;
+    const thread = Caller.CreateThread(null, 1024 * 1024, Caller.run, &caller, stack_size_param_is_a_reservation, null) orelse return error.ThreadCreationFailed;
+    defer w.CloseHandle(thread);
+    try eq(w.NTSTATUS.WAIT_0, w.ntdll.NtWaitForSingleObject(thread, .FALSE, null));
+    return caller.result;
+}
+
+fn windowsReadOnlySave(box: Harness, owner: *session.Owner, name: []const u8, previous: *publication.Outcome) !void {
+    const Win = struct {
+        extern "kernel32" fn SetFileAttributesW([*:0]const u16, u32) callconv(.winapi) std.os.windows.BOOL;
+    };
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, previous.name);
+    defer a.free(wide);
+    try expect(Win.SetFileAttributesW(wide.ptr, 1).toBool()); // FILE_ATTRIBUTE_READONLY
+    defer _ = Win.SetFileAttributesW(wide.ptr, 0x80); // FILE_ATTRIBUTE_NORMAL
+
+    const saved_revision = owner.overlay.saved_revision;
+    try editLabel(owner);
+    const refused = try windowsSave(owner, name);
+    defer refused.deinit();
+    try eq(Status.replacement_failed, refused.status);
+    try expect(refused.outcome == null and refused.err != null);
+    try expect(std.mem.startsWith(u8, try refused.err.?.view.reason.slice(), "DestinationReadOnly:"));
+    try expect(owner.overlay.dirty());
+    try eq(saved_revision, owner.overlay.saved_revision);
+    try box.holds("target.ifc", previous.view.sha256);
+}
+
+test "Windows saves new and existing files on a 1 MiB caller stack" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var box = try Harness.init();
+    defer box.deinit();
+    const owner = try model();
+    defer close(owner);
+    const name = try box.name("target.ifc");
+    defer a.free(name);
+    for (0..2) |i| {
+        if (i == 1) try editName(owner);
+        const saved = try windowsSave(owner, name);
+        defer saved.deinit();
+        const outcome = try saved.success();
+        try box.holds("target.ifc", outcome.view.sha256);
+        if (i == 1) try windowsReadOnlySave(box, owner, name, outcome);
+    }
+    const missing = try box.name("missing/target.ifc");
+    defer a.free(missing);
+    try std.testing.expectError(error.FileNotFound, publication.publish(owner, missing, .{}));
+    try box.only(&.{"target.ifc"});
+}
+
+test "Windows saves through a dangling link on a 1 MiB caller stack" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var box = try Harness.init();
+    defer box.deinit();
+    const owner = try model();
+    defer close(owner);
+    const name = try box.name("target.ifc");
+    defer a.free(name);
+    const link = try box.name("sub/link.ifc");
+    defer a.free(link);
+    try box.sandbox.dir.createDir(io, "sub", .default_dir);
+    box.sandbox.dir.symLink(io, "..\\target.ifc", "sub/link.ifc", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.FileSystem => return error.SkipZigTest,
+        else => return err,
+    };
+    try box.sandbox.dir.symLink(io, link, "alias.ifc", .{});
+    const alias = try box.name("alias.ifc");
+    defer a.free(alias);
+    const direct = try publication.PathIdentity.capture(name);
+    defer direct.release();
+    const seen = try publication.PathIdentity.capture(link);
+    defer seen.release();
+    try expect(direct.destination.sameKey(seen.destination));
+    const saved = try windowsSave(owner, alias);
+    defer saved.deinit();
+    const outcome = try saved.success();
+    try box.holds("target.ifc", outcome.view.sha256);
+    try windowsReadOnlySave(box, owner, alias, outcome);
+    try box.only(&.{ "target.ifc", "sub", "alias.ifc" });
+    const after = try publication.PathIdentity.capture(alias);
+    defer after.release();
+    try expect(direct.destination.sameKey(after.destination));
+}
+
 test "another spelling and a link name the same destination" {
     var box = try Harness.init();
     defer box.deinit();
@@ -557,7 +675,82 @@ test "remove_products checks one selection and owns the batch result after close
         try eq(i, view.applied);
         try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, view.removed_ids.?[0..view.removed_count]);
         try std.testing.expectEqualSlices(u64, &.{5}, view.updated_ids.?[0..view.updated_count]);
+        var parts: ?[*]const u64 = undefined;
+        var count: u64 = undefined;
+        try eq(Status.ok, helpers.slopifc_native_edit_result_surviving_part_ids(handle, &parts, &count));
+        try expect(parts == null and count == 0);
     }
+}
+
+const stair_records =
+    \\#24=IFCSTAIR('0000000000000000000024',$,'Stair',$,$,$,$,$,$);
+    \\#26=IFCSTAIRFLIGHT('0000000000000000000026',$,'Flight',$,$,$,$,$,$,$,$,$,$);
+    \\#27=IFCRELAGGREGATES('0000000000000000000027',$,$,$,#24,(#26));
+    \\
+;
+
+test "surviving part IDs belong to the removal result after undo and owner release" {
+    try expect(native.slopifc_native_edit_features() & helpers.feature_surviving_part_ids != 0);
+    const read = helpers.slopifc_native_edit_result_surviving_part_ids;
+    const owner = try openRecords(stair_records);
+    var result: ?*Result = null;
+    var parts: ?[*]const u64 = undefined;
+    var count: u64 = undefined;
+    try eq(Status.invalid_argument, read(null, &parts, &count));
+    try eq(Status.stale_revision, helpers.slopifc_native_edit_remove_product(owner, 24, 0, &.{ .flags = helpers.flag_expected, .expected_revision = 1 }, &result, null));
+    try expect(result == null);
+    try eq(Status.referrers_blocked, helpers.slopifc_native_edit_remove_product(owner, 24, helpers.product_placement, null, &result, null));
+    try expect(result == null);
+    try eq(Status.ok, helpers.slopifc_native_edit_remove_product(owner, 24, 0, &.{ .flags = helpers.flag_dry_run }, &result, null));
+    const preview = result.?;
+    defer preview.release();
+    try eq(Status.ok, helpers.slopifc_native_edit_remove_products(owner, &.{24}, 1, 0, null, &result, null));
+    const applied = result.?;
+    defer applied.release();
+    try eq(2, applied.view.change.touched_count);
+    try eq(Status.ok, native.slopifc_native_edit_undo(owner, null, &result, null));
+    try eq(Status.invalid_argument, read(result, &parts, &count));
+    result.?.release();
+    close(owner);
+    for ([_]*Result{ preview, applied }) |handle| {
+        try eq(Status.invalid_argument, read(handle, null, &count));
+        try eq(Status.invalid_argument, read(handle, &parts, null));
+        try eq(Status.ok, read(handle, &parts, &count));
+        try std.testing.expectEqualSlices(u64, &.{26}, parts.?[0..count]);
+    }
+}
+
+test "survivor result allocation failure cannot publish a partial removal" {
+    const heap = &session.test_heap;
+    defer heap.fail_index = std.math.maxInt(usize);
+    var refused: usize = 0;
+    for (0..1000) |n| {
+        const owner = try openRecords(stair_records);
+        defer close(owner);
+        var result: ?*Result = null;
+        heap.has_induced_failure = false;
+        heap.fail_index = heap.alloc_index + n;
+        const status = helpers.slopifc_native_edit_remove_product(owner, 24, 0, null, &result, null);
+        heap.fail_index = std.math.maxInt(usize);
+        if (status == .ok) {
+            defer result.?.release();
+            var parts: ?[*]const u64 = undefined;
+            var count: u64 = undefined;
+            try eq(Status.ok, helpers.slopifc_native_edit_result_surviving_part_ids(result, &parts, &count));
+            try std.testing.expectEqualSlices(u64, &.{26}, parts.?[0..count]);
+            try eq(1, result.?.view.state.undo_count);
+            if (heap.has_induced_failure) continue;
+            try expect(refused > 0);
+            return;
+        }
+        refused += 1;
+        try eq(Status.out_of_memory, status);
+        try expect(result == null and owner.overlay.pending == null);
+        try eq(0, owner.overlay.revision);
+        try eq(0, owner.state().undo_count);
+        try eq(3, owner.state().entity_count);
+    }
+    return error.TestUnexpectedResult;
 }
 
 test "edits refuse records with missing attributes instead of reading past them" {

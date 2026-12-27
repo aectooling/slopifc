@@ -267,6 +267,9 @@ pub fn relRole(table: *const ev.TypeTable, t: u16) ?RelRole {
         .{ .id = ids.rel_group, .role = .{ .relating = 6, .related = 4 } },
         .{ .id = ids.rel_voids, .role = .{ .relating = 4, .related = 5 } },
         .{ .id = ids.rel_fills, .role = .{ .relating = 4, .related = 5 } },
+        .{ .id = ids.rel_boundary, .role = .{ .relating = 4, .related = 5 } },
+        .{ .id = ids.rel_ports, .role = .{ .relating = 4, .related = 5 } },
+        .{ .id = ids.rel_port_element, .role = .{ .relating = 4, .related = 5 } },
     };
     for (entries) |entry| if (entry.id) |id| if (table.schema.isA(t, id)) return entry.role;
     return null;
@@ -279,6 +282,12 @@ pub fn roleKey(evidence: *ev.Evidence, row: pin.Row, with_members: bool) !?[32]u
     const table = evidence.table;
     const role = relRole(table, row.type_id) orelse return null;
     const borrow = evidence.borrow;
+    if (table.is(row.type_id, table.ids.rel_boundary)) {
+        var resolver: @import("resolve.zig").Resolver = .{};
+        const boundary = @import("boundary.zig");
+        const ends = boundary.read(borrow, table, &resolver, row, evidence.duplicates);
+        if (ends.space == boundary.missing or (with_members and ends.incomplete())) return null;
+    }
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     const name = table.typeName(row.type_id);
     h.update(name);
