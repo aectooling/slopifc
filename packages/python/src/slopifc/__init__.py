@@ -72,6 +72,11 @@ __all__ = [
     "open_for_edit_bytes",
     "create",
     "ifc_enumeration_values",
+    "ifc_entity_info",
+    "ifc_attributes",
+    "IfcAggregateInfo",
+    "IfcAttributeInfo",
+    "IfcEntityInfo",
     "generate_global_id",
     "edit_features",
     "Ref",
@@ -1224,3 +1229,4 @@ from .edit import (
     open_for_edit, open_for_edit_bytes,
 )
 from .compare import Comparison, compare
+from .schema import IfcAggregateInfo, IfcAttributeInfo, IfcEntityInfo, ifc_attributes, ifc_entity_info

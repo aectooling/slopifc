@@ -12,28 +12,60 @@ from codegen.express_parser import parse_file
 from codegen.mapping import resolve
 from codegen.validation import ValidationTypes
 
+
+def aggregate_shape(validation, expression):
+    node = validation.nodes[validation.expression(expression)]
+    dimensions = []
+    while node[0] in ("list", "set", "array", "bag"):
+        kind, target, flags, lower, upper = node
+        dimensions.append((kind, None if lower == -1 else lower, None if upper == -1 else upper,
+                           bool(flags & validation.UNIQUE)))
+        node = validation.nodes[target]
+    return node[0], tuple(dimensions)
+
+
 schemas = {}
+inspection = {}
+rows = {}
+shapes = {}
 names = {}
 release_names = {}
 for key in ('IFC2X3', 'IFC4', 'IFC4X3_ADD2'):
     schema = parse_file(str(ROOT / 'codegen/schemas' / (key + '.exp')))
     validation = ValidationTypes(schema)
     entities = {}
+    inspection[key] = []
     editable = {}
     for name in schema.all_entity_names():
         attrs = {}
+        optional = []
+        aggregates = {}
         names.setdefault(name, set())
         inherited = schema.cumulative_attribute_count(schema.entities[name].supertype) if schema.entities[name].supertype else 0
         for index, attr in schema.attributes_with_offset(name):
             category = 'aggregate' if attr.aggregate else resolve(schema, attr.base_type).category
             if index >= inherited:
                 attrs[attr.name] = [index, category, attr.base_type]
+                if attr.optional:
+                    optional.append(index)
+                if category == 'aggregate':
+                    shape = aggregate_shape(validation, attr.type_expression)
+                    aggregates[index] = shapes.setdefault(shape, len(shapes))
             if attr.name not in ('GlobalId', 'OwnerHistory') and category in ('string', 'real', 'integer', 'boolean', 'logical', 'enum', 'binary'):
                 names.setdefault(name, set()).add(attr.name)
                 editable.setdefault(name, set()).add(attr.name)
         entities[name.upper()] = [schema.entities[name].supertype.upper() if schema.entities[name].supertype else '', attrs]
         if mask := validation.derived_mask(name):
             entities[name.upper()].append([i for i in range(mask.bit_length()) if mask & (1 << i)])
+        # Only facts absent from the shared edit descriptors. Store each
+        # aggregate shape once, even when used by several schema releases.
+        # Reuse the entity order of EDIT_SCHEMAS instead of repeating the
+        # entity names. Non-numeric IFC identifiers retain insertion order in JS.
+        row = [schema.entities[name].abstract, optional]
+        if aggregates:
+            row.append(aggregates)
+        encoded = json.dumps(row, separators=(',', ':'))
+        inspection[key].append(rows.setdefault(encoded, len(rows)))
     wrappers = {name.upper(): resolve(schema, name).category for name in schema.types}
     release_names[key] = editable
     enums = {name.upper(): schema.types[resolved.ref_name].enum_values for name in schema.types if (resolved := resolve(schema, name)).category == 'enum' and resolved.ref_name in schema.types}
@@ -62,5 +94,16 @@ CORE.joinpath('edit-schema.ts').write_text(
 CORE.joinpath('schema-tables.ts').write_text(
     HEADER + "import type { EditSchema } from './edit-schema.js'\n"
     'export const EDIT_SCHEMAS: Record<string, EditSchema> = ' + json.dumps(schemas, separators=(',', ':')) + '\n',
+    encoding='utf-8', newline='\n',
+)
+CORE.parent.joinpath('schema/inspection-tables.ts').write_text(
+    HEADER
+    + 'export type InspectionRow = readonly [abstract: boolean, optional: readonly number[], aggregates?: Record<number, number>]\n'
+    + 'type Dimension = readonly [kind: string, lower: number | null, upper: number | null, unique: boolean]\n'
+    + 'export const AGGREGATES: readonly [string, readonly Dimension[]][] = '
+    + json.dumps(list(shapes), separators=(',', ':')) + '\n'
+    + 'export const ROWS: readonly InspectionRow[] = [' + ','.join(rows) + ']\n'
+    + 'export const ROW_IDS: Record<string, readonly number[]> = '
+    + json.dumps(inspection, separators=(',', ':')) + '\n',
     encoding='utf-8', newline='\n',
 )

@@ -32,6 +32,7 @@ import {
   toExpressID,
   toSafeNumber,
 } from '@aectooling/slopifc-wasm'
+import { ifcAttributes, ifcEntityInfo, type IfcAttributeInfo, type IfcEntityInfo } from '@aectooling/slopifc-wasm/schema'
 
 import type {
   CreateSlopIfcOptions,
@@ -91,6 +92,9 @@ import type {
   ResolvedPrepareOptions,
   SlopIfcRuntime,
 } from '@aectooling/slopifc-wasm'
+
+export const schemaEntity: IfcEntityInfo | undefined = ifcEntityInfo('IfcMaterial')
+export const schemaAttributes: readonly IfcAttributeInfo[] | undefined = ifcAttributes('IfcMaterial', 'IFC4')
 
 export const publicValues = [
   DEFAULT_RENDER_OPTIONS,

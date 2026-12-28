@@ -6,6 +6,7 @@ pub const ifc4 = @import("ifc4.zig");
 pub const ifc4x3_add2 = @import("ifc4x3_add2.zig");
 pub const ifc2x3 = @import("ifc2x3.zig");
 pub const metadata = @import("metadata.zig");
+pub const inspection = @import("inspection.zig");
 pub const registry = @import("registry.zig");
 
 /// Summary view (name + entity list). Use the generated modules for full metadata.

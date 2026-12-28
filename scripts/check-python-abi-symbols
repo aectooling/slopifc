@@ -166,6 +166,7 @@ ALLOWLIST = {
     "slopifc_native_edit_get_ledger_elements",
     "slopifc_native_edit_enumeration_values",
     "slopifc_native_edit_type_attributes",
+    "slopifc_native_edit_entity_info",
     "slopifc_native_edit_get_element_data",
     "slopifc_native_edit_get_element_identity",
     "slopifc_native_edit_get_edit_context",

@@ -687,6 +687,16 @@ SlopIfcEditStatus slopifc_native_edit_enumeration_values(uint32_t schema, const 
 #define SLOPIFC_EDIT_FEATURE_TYPE_ATTRIBUTES (UINT64_C(1) << 36)
 SlopIfcEditStatus slopifc_native_edit_type_attributes(uint32_t schema, const uint8_t *type_name, uint64_t len, SlopIfcEditResult **, SlopIfcEditError **);
 
+/* Same schema numbering and lifetime as enumeration_values. An unknown entity
+   returns JSON null. Otherwise {name,abstract,supertype,attributes} uses
+   uppercase entity names and a null supertype for roots. STEP-ordered slots
+   contain {name,optional,derived,typeName,kind,aggregates}. The declared
+   typeName retains IFC aliases. kind describes the resolved element type.
+   Aggregate dimensions {kind,lower,upper,unique} run outermost first, with
+   null for an unbounded limit. See docs/schema-inspection.md. */
+#define SLOPIFC_EDIT_FEATURE_SCHEMA_INSPECTION (UINT64_C(1) << 45)
+SlopIfcEditStatus slopifc_native_edit_entity_info(uint32_t schema, const uint8_t *type_name, uint64_t len, SlopIfcEditResult **, SlopIfcEditError **);
+
 /* Element-data resolver (M5 PR 5; TS session getElementData,
    getElementIdentity, getEditContext and clearCache). READ results (kind 7)
    hold UTF-8 JSON from one revision with IDs and revisions as decimal
