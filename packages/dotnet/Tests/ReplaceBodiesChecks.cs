@@ -75,6 +75,7 @@ internal static class ReplaceBodiesChecks
                     m.QueryType("IfcTriangulatedFaceSet").Count == 2, "bad last row aborts earlier stages and meshes");
             }
         }
+        AspectsAndColours(check);
         Shared(check);
         BooleanBody(check);
         Batch(check, 128);
@@ -106,6 +107,65 @@ internal static class ReplaceBodiesChecks
         if (count > 128) Console.WriteLine($"ReplaceBodies {count} rows in {timer.Elapsed.TotalMilliseconds:F1} ms");
     }
 
+    private static IfcEditValue CurveStyle(IfcEditTransaction tx)
+    {
+        var font = tx.CreateTyped("IfcDraughtingPreDefinedCurveFont", "continuous");
+        return V.Reference(tx.CreateTyped("IfcCurveStyle", null, V.Reference(font), null, null, null));
+    }
+
+    private static void AspectsAndColours(Action<bool, string> check)
+    {
+        foreach (var wrapped in new[] { false, true })
+        {
+            using var m = IfcEditModel.Create(IfcEditSchema.Ifc4,
+                new IfcBootstrapOptions("Aspects") { Spatial = new("S", "B", "G") }, out var ids);
+            var desk = m.PlaceGeometry(new IfcGeometryAsset(Points, Faces) { Rgba = [.2, .3, .4, 1] },
+                ids.Storey, "Desk", ifcClass: "IfcFurniture").CreatedIds!.RowIds[0];
+            var shape = Link(m, desk, 6);
+            var old = Item(m, desk);
+            var surface = Style(m, old);
+            var styled = m.QueryType("IfcStyledItem").Single().ExpressId;
+            ulong aspect, part, expected;
+            using (var tx = m.BeginTransaction())
+            {
+                var styles = V.List([CurveStyle(tx), V.Reference(surface)]);
+                expected = wrapped ? tx.CreateTyped("IfcPresentationStyleAssignment", styles) : surface;
+                tx.StageAttributes([new(styled, 1, wrapped ? V.List([V.Reference(expected)]) : styles)]);
+                part = tx.AddTriangleMeshes(Points, Faces, [0, 4], [0, 4], [1]).RowIds.Single();
+                var rep = tx.CreateTyped("IfcShapeRepresentation", V.Reference(ids.BodyContext), "Body",
+                    "Tessellation", V.List([V.Reference(part)]));
+                aspect = tx.CreateTyped("IfcShapeAspect", V.List([V.Reference(rep)]), "Part", null,
+                    V.Logical(true), V.Reference(shape));
+                tx.Publish();
+            }
+            var result = m.ReplaceBodies([desk], Points, Faces, [0, 4], [0, 4], [1]);
+            using var saved = m.SaveBuffered();
+            using var copy = IfcEditModel.Open(saved.Bytes);
+            check(Link(copy, desk, 6) == shape && Link(copy, aspect, 4) == shape &&
+                Link(copy, Link(copy, aspect, 0, 0), 3, 0) == part && copy.Find(part) != null &&
+                result.RemovedIds.Contains(old) && copy.Find(old) == null, "independent aspect keeps its definition");
+            check(Style(copy, Item(copy, desk)) == expected && copy.Find(surface) != null,
+                "inherit surface colour after a curve style, including inside an assignment");
+
+            var other = copy.AddProducts(new()
+            {
+                Kinds = [IfcProductKind.Furniture], Containers = [ids.Storey], Placements = new([1, 0, 0]),
+                Shapes = [shape],
+            }).CreatedIds!.RowIds.Single();
+            var revision = copy.GetRevision();
+            using var tx2 = copy.BeginTransaction();
+            var extra = tx2.CreateTyped("IfcMaterial", "Unused", null, null);
+            try
+            {
+                tx2.ReplaceBodies([other], Points, Faces, [0, 4], [0, 4], [1]);
+                throw new Exception("Expected rejection of shared definition with aspects.");
+            }
+            catch (IfcEditException) { }
+            check(copy.GetRevision() == revision && copy.Find(extra) == null && Link(copy, other, 6) == shape &&
+                Link(copy, desk, 6) == shape && Link(copy, aspect, 4) == shape, "ambiguous aspect split aborts the transaction");
+        }
+    }
+
     private static void BooleanBody(Action<bool, string> check)
     {
         using var m = IfcEditModel.Create(IfcEditSchema.Ifc4X3,
@@ -125,6 +185,7 @@ internal static class ReplaceBodiesChecks
         {
             tx.CreateTyped("IfcStyledItem", V.Reference(solids[1]), V.List([V.Reference(style)]), null);
             boolean = tx.CreateTyped("IfcBooleanResult", V.Enumeration("DIFFERENCE"), V.Reference(solids[0]), V.Reference(solids[1]));
+            tx.CreateTyped("IfcStyledItem", V.Reference(boolean), V.List([CurveStyle(tx)]), null);
             var body = tx.CreateTyped("IfcShapeRepresentation", V.Reference(ids.BodyContext), "Body", "CSG", V.List([V.Reference(boolean)]));
             ulong Definition() => tx.CreateTyped("IfcProductDefinitionShape", null, null, V.List([V.Reference(body)]));
             products = tx.AddProducts(new()
@@ -155,6 +216,7 @@ internal static class ReplaceBodiesChecks
         ulong axis;
         using (var tx = m.BeginTransaction())
         {
+            tx.CreateTyped("IfcStyledItem", V.Reference(map.RowIds[0]), V.List([CurveStyle(tx)]), null);
             var start = tx.CreateTyped("IfcCartesianPoint", [new double[] { 0, 0 }]);
             var end = tx.CreateTyped("IfcCartesianPoint", [new double[] { 1, 0 }]);
             var line = tx.CreateTyped("IfcPolyline", [V.List([V.Reference(start), V.Reference(end)])]);

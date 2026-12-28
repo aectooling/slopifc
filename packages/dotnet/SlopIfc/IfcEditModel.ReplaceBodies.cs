@@ -10,7 +10,8 @@ public sealed partial class IfcEditModel
 {
     /// <summary>Replace one existing Body per product in a single revision. XYZ coordinates are
     /// product-local in project length units, with mesh-local indices as in AddTriangleMeshes.
-    /// Omit styles or use zero to inherit the first style. Other values are presentation style IDs.
+    /// Omit styles or use zero to inherit the first surface colour. IFC2X3 overrides require
+    /// an IfcPresentationStyleAssignment. A shared definition with shape aspects cannot be split.
     /// CreatedIds.RowIds gives mesh IDs in product order. RemovedIds includes reclaimed geometry.</summary>
     public IfcMutationResult ReplaceBodies(ReadOnlySpan<ulong> products, ReadOnlySpan<double> positions,
         ReadOnlySpan<uint> indices, ReadOnlySpan<ulong> vertexOffsets, ReadOnlySpan<ulong> triangleOffsets,

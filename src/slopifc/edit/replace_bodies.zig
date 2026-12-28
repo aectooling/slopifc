@@ -39,10 +39,20 @@ fn targetFor(g: *const Graph, product: u64, item: u64, style: u64) !Target {
     else
         return error.InvalidColumns;
     if (style != 0 and !g.isA(style, "IFCPRESENTATIONSTYLE") and !g.is(style, "IFCPRESENTATIONSTYLEASSIGNMENT")) return error.InvalidColumns;
+    if (style != 0 and g.base.schema == .ifc2x3 and !g.is(style, "IFCPRESENTATIONSTYLEASSIGNMENT")) return error.InvalidColumns;
     return .{ .product = product, .definition = definition, .reps = reps, .body = body orelse return error.UnsupportedBody, .item = item, .kind = kind, .style = style };
 }
 
-// Search in item order, preferring an occurrence's own style over its source.
+fn hasSurfaceColour(g: *const Graph, style: u64) !bool {
+    if (!g.is(style, "IFCSURFACESTYLE")) return false;
+    for (try g.refs(style, 2)) |component| {
+        if (g.isA(component, "IFCSURFACESTYLESHADING") and
+            g.is(try g.link(component, 0), "IFCCOLOURRGB")) return true;
+    }
+    return false;
+}
+
+// Search in item order, preferring an occurrence's own colour over its source.
 // A visited set keeps malformed cycles and shared operand DAGs bounded.
 fn firstStyle(g: *const Graph, body: u64, styles: *const Map) !u64 {
     var stack: std.ArrayList(u64) = .empty;
@@ -51,8 +61,14 @@ fn firstStyle(g: *const Graph, body: u64, styles: *const Map) !u64 {
     while (stack.pop()) |id| {
         if ((try seen.getOrPut(g.a, id)).found_existing) continue;
         if (styles.get(id)) |styled| {
-            const ids = try g.refs(styled, 1);
-            if (ids.len != 0) return ids[0];
+            for (try g.refs(styled, 1)) |style| {
+                if (g.is(style, "IFCPRESENTATIONSTYLEASSIGNMENT")) {
+                    // Preserve the wrapper, which IFC2X3 requires.
+                    for (try g.refs(style, 0)) |member| {
+                        if (try hasSurfaceColour(g, member)) return style;
+                    }
+                } else if (try hasSurfaceColour(g, style)) return style;
+            }
         }
         if (g.isA(id, "IFCREPRESENTATION")) {
             const children = try g.refs(id, 3);
@@ -115,10 +131,22 @@ pub fn stage(g: *const Graph, products: []const u64, items: []const u64, overrid
     row.* = null;
     // One pass for the whole batch, including overlays without an inverse index.
     var styles: Map = .empty;
+    var aspects: std.AutoHashMapUnmanaged(u64, void) = .empty;
     for (try g.scanRows(0, 0, &.{ "IFCPRODUCT", "IFCPRODUCTREPRESENTATION", "IFCSHAPEASPECT", "IFCREPRESENTATIONMAP", "IFCSTYLEDITEM" })) |id| {
         if (g.is(id, "IFCSTYLEDITEM")) {
             const item = g.link(id, 0) catch continue;
             if (item != 0 and !styles.contains(item)) try styles.put(g.a, item, id);
+        } else if (g.isA(id, "IFCPRODUCT")) {
+            const definition = g.link(id, 6) catch continue;
+            if (owners.getPtr(definition)) |count| count.* += 1;
+        } else if (g.is(id, "IFCSHAPEASPECT")) {
+            // PartOfProductDefinitionShape is not a product owner. Only the
+            // aspect's ShapeRepresentations participate in Body ownership.
+            const definition = g.link(id, 4) catch continue;
+            if (owners.contains(definition)) try aspects.put(g.a, definition, {});
+            for (try g.refs(id, 0)) |rep| {
+                if (owners.getPtr(rep)) |count| count.* += 1;
+            }
         } else {
             var scan = common.deps.ref_scan.Scanner.init(g.bytes(g.lookup(id).?));
             while (scan.next()) |target| {
@@ -130,6 +158,8 @@ pub fn stage(g: *const Graph, products: []const u64, items: []const u64, overrid
     const start = o.pending.?.changes.items.len;
     for (targets, 0..) |t, i| {
         row.* = i;
+        // Splitting a definition cannot decide which product owns its aspects.
+        if (owners.get(t.definition).? > 1 and aspects.contains(t.definition)) return error.UnsupportedBody;
         try apply(g, t, &owners, &styles);
     }
     row.* = null;
