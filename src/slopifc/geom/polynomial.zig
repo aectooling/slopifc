@@ -47,6 +47,13 @@ pub fn read(file: *const File, alloc: std.mem.Allocator, solid: Entity, rail: En
     const position = file.byId(id) orelse return invalid(issues, rail.id, .missing_reference);
     if (!position.isType("IFCAXIS2PLACEMENT3D") or position.args.len != 3) return invalid(issues, id, .invalid_placement);
     const frame = mapping.strictAxisPlacementTransform(file, id) orelse return invalid(issues, id, .invalid_placement);
+    // Normalizing nearly parallel ratios in f64 before crossing can rotate
+    // the rail. Keep the validated origin but derive the basis from STEP.
+    const explicit_axes = position.args[1].value != .omitted;
+    const rotation = if (explicit_axes)
+        @import("linear_axis.zig").placementOrientation(file, position) orelse return invalid(issues, rail.id, .precision_loss)
+    else
+        frame;
 
     var coefficients: [nurbs.max_degree + 1]Wide = @splat(.{ 0, 0, 0 });
     var degree: usize = 0;
@@ -116,17 +123,17 @@ pub fn read(file: *const File, alloc: std.mem.Allocator, solid: Entity, rail: En
         // one epsilon for the origin and 16 for normalization and cross
         // products, using the local control *after* polynomial cancellation.
         // Omitted directions give the exact identity basis.
-        const rotation_error = if (position.args[1].value == .omitted) 0 else blk: {
+        const rotation_error = if (!explicit_axes) 0 else blk: {
             var size: f128 = 0;
             for (controls[i]) |c| size += @abs(c);
             break :blk 16 * std.math.floatEps(f64) * size;
         };
         for (0..3) |axis| {
-            const row = frame.m[4 * axis ..][0..4];
-            var value: f128 = row[3];
-            for (controls[i], row[0..3]) |c, factor| value += c * factor;
+            const origin = frame.m[4 * axis + 3];
+            var value: f128 = origin;
+            for (controls[i], rotation.m[4 * axis ..][0..3]) |c, factor| value += c * factor;
             h[axis] = @floatCast(value);
-            const placement_error = @abs(row[3]) * std.math.floatEps(f64) + rotation_error;
+            const placement_error = @abs(origin) * std.math.floatEps(f64) + rotation_error;
             if (!std.math.isFinite(h[axis]) or placement_error + @abs(value - h[axis]) > tolerance) return invalid(issues, rail.id, .precision_loss);
         }
         h[3] = 1;

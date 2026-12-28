@@ -238,3 +238,36 @@ def test_ordinary_rotated_placement_after_polynomial_cancellation():
     sides = np.count_nonzero(abs(points[:, 1] - 3) < 1e-6)
     centers = points.reshape(-1, sides, 3).mean(axis=1)
     np.testing.assert_allclose(centers[[0, -1]], [[2, 3, 4], [2, 4, 5]], atol=1e-6)
+
+
+def oriented_wire(axis, reference, bounds="0.,10."):
+    data = wire("(0.,1.),(0.),$", bounds, position="#15")
+    data = data.replace(b"#1=IFCDIRECTION((0.,0.,1.))", f"#1=IFCDIRECTION(({axis}))".encode())
+    return data.replace(b"#2=IFCDIRECTION((0.,1.,0.))", f"#2=IFCDIRECTION(({reference}))".encode())
+
+
+@pytest.mark.parametrize("axis,reference,bounds", [
+    ("1.,1.,1.", "1.0000000000001,1.0000000000002,1.", "0.,10."),
+    ("1.,1.,0.", "1.,1.0000000000000001,1.E-16", "0.,1."),
+])
+def test_unreliable_placement_direction_reports_precision_loss(axis, reference, bounds):
+    # Both pairs are below the shared placement reader's angular cutoff.
+    data = oriented_wire(axis, reference, bounds)
+    with pytest.raises(slopifc.GeometryError, match="IncompleteGeometry"):
+        mesh_for(data)
+    with slopifc.open_bytes(data) as model:
+        result = model.prepare_geometry(slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=8))
+        assert not len(result.instances)
+        assert any(r["detail"] == "precision_loss" and r["sub_id"] == "10" for r in result.report["records"])
+
+
+@pytest.mark.parametrize("reference", ["5.,4.,6.", "3.00000000002,4.,5.00000000001"])
+def test_projected_wire_direction_uses_step_ratios(reference):
+    np = pytest.importorskip("numpy")
+    # Projecting either reference perpendicular to (3,4,5) gives (67,-44,-5)
+    # up to scale, even when the two directions are nearly parallel.
+    points = mesh_for(oriented_wire("3.,4.,5.", reference)).vertices
+    start = np.array([2., 3., 4.])
+    end = points[np.linalg.norm(points - start, axis=1) > 5].mean(axis=0)
+    direction = np.array([67, -44, -5])
+    np.testing.assert_allclose(end, start + 10 * direction / np.linalg.norm(direction), atol=1e-6)
