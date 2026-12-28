@@ -57,7 +57,16 @@ Things that work today, and things that don't, listed by feature area.
   two equally good pairings are refused, as are loops that would meet between
   two sections. `wall_check.zig` refuses twisted sections and tapers whose flat
   side triangles would run into another wall.
-  Explicit section axes and section offsets are outside this subset.
+  Lateral and vertical offsets translate the entire profile in the local
+  section frame. Offsets interpolate by station, including at intermediate
+  samples and clipped ends. Straight sectioned surfaces use the same offsets.
+  Explicit section axes and longitudinal offsets remain unsupported.
+  Horizontal polylines and indexed line strings use mitred corners. A single
+  indexed circular arc uses its arc length. Smooth non-rational
+  `IfcBSplineCurveWithKnots` rails of degree 1 to 3 use 3D arc length.
+  The sampler divides at knots and by chord and angle limits, integrates
+  speed on each interval and inverts distance for intermediate sections.
+  A vertical tangent has no horizontal lateral axis and is unsupported.
 - **Swept area solids**. `IfcFixedReferenceSweptAreaSolid` and
   `IfcSurfaceCurveSweptAreaSolid` share one loft. The directrix may be a
   polyline, indexed curve, conic, B-spline, trimmed line or conic, or a
@@ -80,7 +89,13 @@ Things that work today, and things that don't, listed by feature area.
   The derived-reference sweep accepts a planar path with its plane normal
   as reference. Horizontal sections also follow single trimmed circles or
   single-segment composites of circular arcs and straight lines.
-  Sectioned spines support a straight rail with matching, untwisted frames.
+  Sectioned spines accept connected straight pieces, including multiple
+  composite segments and polylines. A single line permits intermediate
+  placements. On a chain, supply one placement at each vertex in order.
+  The loft joins corresponding points in the supplied section planes
+  with straight edges. An edge that folds behind either plane is rejected.
+  The profile axes may turn with the bend. Additional roll relative to
+  parallel transport between consecutive section normals is unsupported.
   Tapered revolutions interpolate compatible profiles on the same side of
   the axis for partial turns. These use the sectioned-solid loft checks.
   Support for a surface in a solid does not imply that the same surface can
