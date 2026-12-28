@@ -357,8 +357,6 @@ pub const Memberships = struct {
     arena: std.heap.ArenaAllocator,
     relationships: IdMap(*Relationship) = .empty,
     changed: std.ArrayList(*Relationship) = .empty,
-    /// Relationships that gained members the reference index cannot see yet.
-    extended: std.ArrayList(u64) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Memberships {
         return .{ .arena = .init(allocator) };
@@ -391,6 +389,7 @@ pub const Memberships = struct {
         const start = o.pending.?.changes.items.len;
         var check_dependents = false;
         var guard: MembershipGuard = .{};
+        var owners: IdMap(void) = .empty;
         for (self.changed.items) |item| {
             // Property-set membership alone cannot remove a mandatory inverse.
             const general = item.definitions.len == 0 and item.secondary == null;
@@ -399,7 +398,22 @@ pub const Memberships = struct {
                 try o.delete(base, try rowFor(o, base, item.id));
                 continue;
             }
-            if (general) try guard.collect(o, base, item, a);
+            if (general) {
+                try guard.collect(o, base, item, a);
+            } else {
+                if (base.schema == .ifc2x3 and item.live.count() > 1) {
+                    const entry = o.stagedState(base, try rowFor(o, base, item.id)).record;
+                    if (reference.isA(base, entry.type_id, "IFCRELOVERRIDESPROPERTIES")) return error.InvalidPropertyRequest;
+                }
+                // Changing the definition side affects every surviving owner.
+                // Otherwise only newly attached owners can gain a name.
+                const changed_sets = item.secondary != null and item.secondary.?.column == 5;
+                if (changed_sets or item.added.count() != 0) {
+                    for (item.definitions) |set_id| _ = try rowFor(o, base, set_id);
+                }
+                var ids = if (changed_sets) item.live.keyIterator() else item.added.keyIterator();
+                while (ids.next()) |id| if (item.has(id.*)) try owners.put(a, id.*, {});
+            }
             var values: std.ArrayList(Value) = .empty;
             for (item.members) |member| if (item.has(member)) try values.append(a, .{ .ref = member });
             try o.setAttribute(base, item.id, item.column, .{ .list = values.items });
@@ -414,11 +428,20 @@ pub const Memberships = struct {
                 try o.setAttribute(base, item.id, extra.column, value);
             }
         }
+        // All moves are now visible together, including to the reference index.
+        if (owners.count() != 0) {
+            var batch = try Batch.initWithoutPreparingIndex(o, base, &.{});
+            defer batch.deinit();
+            batch.shared = self;
+            var products: IDs = .empty;
+            var ids = owners.keyIterator();
+            while (ids.next()) |id| try products.append(a, id.*);
+            try batch.checkOccurrenceNames(products.items, null);
+        }
         try guard.check(o, base, a);
         if (check_dependents) try cold_host.safe_delete.checkMembershipDependents(o, base, start);
         self.relationships = .empty;
         self.changed = .empty;
-        self.extended = .empty;
         _ = self.arena.reset(.free_all);
     }
 };
@@ -1431,7 +1454,7 @@ pub const Batch = struct {
         errdefer self.o.abort();
         try self.products(ids);
         try self.sync();
-        try self.checkOccurrenceNames(ids, &.{}, &.{}, set_name);
+        try self.checkOccurrenceNames(ids, set_name);
         if (properties.len == 0) return error.EmptyProperties;
         const owner = self.history(requested_history) catch |err| return if (err == error.OwnerHistoryRequired) self.problem(ids[0], err, "IFCOWNERHISTORY") else err;
         const properties_ids = try self.a().alloc(u64, properties.len);
@@ -1941,7 +1964,7 @@ pub const Batch = struct {
         };
         try self.o.setAttribute(self.base, set, 4, try self.refsValue(ids));
     }
-    fn checkOccurrenceNames(self: *Batch, products_ids: []const u64, definitions: []const u64, ignored_relationships: []const u64, new_name: ?[]const u8) !void {
+    fn checkOccurrenceNames(self: *Batch, products_ids: []const u64, new_name: ?[]const u8) !void {
         try self.sync();
         const pset_type = self.base.schema.entityIndex("IFCPROPERTYSET").?;
         // Collect every target's occurrence sets, reading each candidate
@@ -1956,11 +1979,9 @@ pub const Batch = struct {
             batch: *Batch,
             targets: *const Targets,
             existing: []IDs,
-            ignored: []const u64,
             fn visit(c: *@This(), row: u32, entry: edit.Entry) !void {
                 const batch = c.batch;
                 const id = batch.o.idAt(batch.base, row);
-                if (contains(c.ignored, id)) return;
                 const text = batch.o.bytes(batch.base, entry);
                 var sets: Definitions = .{ .text = text };
                 if (batch.memberships().relationships.get(id)) |item| {
@@ -1992,9 +2013,9 @@ pub const Batch = struct {
             /// Records the relationship's definitions for a target member.
             fn add(c: *@This(), sets: *Definitions, product: u64) !void {
                 const index = c.targets.get(product) orelse return;
-                for (try sets.get(c.batch.a())) |set| if (!contains(c.existing[index].items, set)) try c.existing[index].append(c.batch.a(), set);
+                for (try sets.get(c.batch.a())) |set| try c.existing[index].append(c.batch.a(), set);
             }
-        } = .{ .batch = self, .targets = &targets, .existing = existing, .ignored = ignored_relationships };
+        } = .{ .batch = self, .targets = &targets, .existing = existing };
         const relationship_types = reference.holderTypes(self.base, &.{"IFCRELDEFINESBYPROPERTIES"});
         var indexed_done = false;
         if (self.o.reference_index) |*index| {
@@ -2013,10 +2034,6 @@ pub const Batch = struct {
                         return err;
                     };
                 }
-                for (self.memberships().extended.items) |id| self.visitRelationship(&visited, id, relationship_types, &collect) catch |err| {
-                    if (err == error.OutOfMemory and cold_host.memory.is_wasm) break :blk false;
-                    return err;
-                };
                 break :blk true;
             };
             if (indexed_ok) {
@@ -2045,8 +2062,8 @@ pub const Batch = struct {
         var names: std.StringHashMapUnmanaged(u64) = .empty;
         for (products_ids) |product| {
             const existing_sets = existing[targets.map.get(product).?].items;
-            if (existing_sets.len == 0 and definitions.len == 0) continue;
-            if (existing_sets.len <= 16 and definitions.len == 0) {
+            if (existing_sets.len == 0) continue;
+            if (existing_sets.len <= 16) {
                 var seen_names: [16][]const u8 = undefined;
                 var seen_sets: [16]u64 = undefined;
                 var count: usize = 0;
@@ -2077,13 +2094,6 @@ pub const Batch = struct {
             if (new_name) |value| if (names.contains(value)) {
                 return self.problem(product, error.DuplicateOccurrenceSetName, null);
             };
-            for (definitions) |set_id| {
-                _ = try rowFor(self.o, self.base, set_id);
-                const value = (try self.propertySetName(&set_names, set_id, pset_type)) orelse continue;
-                const slot = try names.getOrPut(self.a(), value);
-                if (slot.found_existing and slot.value_ptr.* != set_id) return self.problem(product, error.DuplicateOccurrenceSetName, null);
-                slot.value_ptr.* = set_id;
-            }
         }
     }
     /// The name of a live IfcPropertySet; null for an unnamed, dead or other record.
@@ -2296,7 +2306,6 @@ pub const Batch = struct {
             if (ids.items.len != 0 and item.members.len != 0) {
                 try self.products(item.members);
                 for (item.members) |id| if (try self.isType(id)) return self.problem(id, error.NotProduct, "IFCOBJECT");
-                try self.checkOccurrenceNames(item.members, ids.items, &.{item.id}, null);
             }
             item.definitions = ids.items;
         }
@@ -2332,18 +2341,16 @@ pub const Batch = struct {
         if (additions.len != 0) try self.products(additions);
         for (additions) |id| if (try self.isType(id)) return self.problem(id, error.NotProduct, "IFCOBJECT");
         try self.requireType(relationship_id, "IFCRELDEFINESBYPROPERTIES", error.NotPropertyRelationship);
-        if (additions.len != 0) try self.checkOccurrenceNames(additions, item.definitions, &.{relationship_id}, null);
         const arena = self.memberships().arena.allocator();
         for (removals) |id| _ = item.live.remove(id);
         var members: IDs = .empty;
         var live: IdMap(void) = .empty;
         for (item.members) |id| if (item.has(id) and !(try live.getOrPut(arena, id)).found_existing) try members.append(arena, id);
         for (additions) |id| if (!(try live.getOrPut(arena, id)).found_existing) try members.append(arena, id);
-        if (override and members.items.len > 1) return self.problem(relationship_id, error.InvalidPropertyRequest, null);
+        for (additions) |id| try item.added.put(arena, id, {});
         item.members = members.items;
         item.live = live;
         try self.memberships().change(item);
-        if (additions.len != 0) try self.memberships().extended.append(arena, relationship_id);
     }
     pub fn flush(self: *Batch) !void {
         errdefer self.o.abort();

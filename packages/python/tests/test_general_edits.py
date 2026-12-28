@@ -153,6 +153,42 @@ def test_definition_set_moves_and_conflicts():
         assert model.referrers(sets[2]) == [rel]
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("definitions", [False, True])
+def test_final_occurrence_name_swaps(indexed, definitions):
+    with s.create("IFC4") as model:
+        with model.transaction() as tx:
+            walls = [tx.create_typed("IfcWall", GlobalId=guid(i)) for i in range(2)]
+            prop = tx.create_typed("IfcPropertySingleValue", Name="A")
+            names = "PQQP" if definitions else "PP"
+            sets = [tx.create_typed("IfcPropertySet", GlobalId=guid(10 + i), Name=name,
+                                    HasProperties=[s.Ref(prop)]) for i, name in enumerate(names)]
+            rels = [tx.create_typed("IfcRelDefinesByProperties", GlobalId=guid(20 + i),
+                                    RelatedObjects=[s.Ref(walls[0 if definitions else i])],
+                                    RelatingPropertyDefinition=s.Ref(sets[i])) for i in range(2)]
+        data = model.save_buffered().bytes
+
+    with s.open_for_edit_bytes(data) as model:
+        if indexed:
+            model.prepare_reference_index()
+        else:
+            model.release_reference_index()
+        old, new = (sets[:2], sets[2:]) if definitions else (walls, walls[::-1])
+        moves = [dict(relationship=rel, remove=[a], add=[b]) for rel, a, b in zip(rels, old, new)]
+        before = model.save_buffered().bytes
+        for order in (moves, moves[::-1]):
+            revision = model.get_revision()
+            with pytest.raises(s.IfcEditError) as exc:
+                model.update_relationship_members(order[:1])
+            assert exc.value.code == "duplicate_set_name"
+            assert model.get_revision() == revision
+            assert model.save_buffered().bytes == before
+            model.update_relationship_members(order)
+            assert [model.referrers(i) for i in new] == [[rels[0]], [rels[1]]]
+            model.undo()
+            assert model.save_buffered().bytes == before
+
+
 def test_ifc2x3_overrides_independent_columns():
     data = b"""ISO-10303-21;
 HEADER;
@@ -170,9 +206,20 @@ DATA;
 ENDSEC;
 END-ISO-10303-21;"""
     with s.open_for_edit_bytes(data) as model:
+        add = dict(relationship=6, add=[2])
+        remove = dict(relationship=6, remove=[1])
+        before = model.save_buffered().bytes
+        for order in ([add, remove], [remove, add]):
+            model.update_relationship_members(order)
+            assert model.referrers(2) == [6]
+            assert model.referrers(1) == []
+            model.undo()
+        revision = model.get_revision()
         for additions in ([2], [2, 4], [5]):
             with pytest.raises(s.IfcEditError):
                 model.update_relationship_members([dict(relationship=6, add=additions)])
+            assert model.get_revision() == revision
+            assert model.save_buffered().bytes == before
         assert model.referrers(4) == []
         model.update_relationship_members([dict(relationship=6, add=[4]), dict(relationship=6, remove=[1], add=[2])])
         assert model.referrers(4) == [6]
