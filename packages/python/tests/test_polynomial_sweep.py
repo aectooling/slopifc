@@ -210,3 +210,31 @@ def test_step_decimals_survive_parameter_cancellation(coefficients, bounds, star
     sides = np.count_nonzero(abs(points[:, 0] - start[0]) < 1e-6)
     centers = points.reshape(-1, sides, 3).mean(axis=1)
     np.testing.assert_allclose(centers[[0, -1]], [start, end], atol=1e-6)
+
+
+@pytest.mark.parametrize("offset,origin,direction", [
+    (10000000000000001, "0.,10000000000000001.,0.", "0.,1.,0."),
+    (10000000000000000, "6000000000000000.,8000000000000000.,0.", "3.,4.,0."),
+])
+def test_placement_cancellation_reports_precision_loss(offset, origin, direction):
+    # The exact wire starts at zero. Rounding the placement to binary64
+    # before cancellation can displace the entire metre-long wire.
+    data = wire(f"({-offset}.,1.),(0.),$", "0.,1.", position="#15")
+    data = data.replace(b"2.,3.,4.", origin.encode())
+    data = data.replace(b"#2=IFCDIRECTION((0.,1.,0.))", f"#2=IFCDIRECTION(({direction}))".encode())
+    with pytest.raises(slopifc.GeometryError, match="IncompleteGeometry"):
+        mesh_for(data)
+    with slopifc.open_bytes(data) as model:
+        result = model.prepare_geometry(slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=8))
+        assert not len(result.instances)
+        assert any(r["detail"] == "precision_loss" and r["sub_id"] == "10" for r in result.report["records"])
+
+
+def test_ordinary_rotated_placement_after_polynomial_cancellation():
+    np = pytest.importorskip("numpy")
+    data = wire("(-100000001.,1.),$,(10000000200000001.,-200000002.,1.)",
+                "100000001.,100000002.", position="#15")
+    points = mesh_for(data).vertices
+    sides = np.count_nonzero(abs(points[:, 1] - 3) < 1e-6)
+    centers = points.reshape(-1, sides, 3).mean(axis=1)
+    np.testing.assert_allclose(centers[[0, -1]], [[2, 3, 4], [2, 4, 5]], atol=1e-6)

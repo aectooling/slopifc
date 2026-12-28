@@ -111,13 +111,23 @@ pub fn read(file: *const File, alloc: std.mem.Allocator, solid: Entity, rail: En
     }
     const net = try alloc.alloc([4]f64, degree + 1);
     for (net, 0..) |*h, i| {
-        // Apply the placement before narrowing, including its translation.
+        // The placement was decoded in f64. A small transformed coordinate
+        // can hide a large error in either the origin or the basis. Budget
+        // one epsilon for the origin and 16 for normalization and cross
+        // products, using the local control *after* polynomial cancellation.
+        // Omitted directions give the exact identity basis.
+        const rotation_error = if (position.args[1].value == .omitted) 0 else blk: {
+            var size: f128 = 0;
+            for (controls[i]) |c| size += @abs(c);
+            break :blk 16 * std.math.floatEps(f64) * size;
+        };
         for (0..3) |axis| {
             const row = frame.m[4 * axis ..][0..4];
             var value: f128 = row[3];
             for (controls[i], row[0..3]) |c, factor| value += c * factor;
             h[axis] = @floatCast(value);
-            if (!std.math.isFinite(h[axis]) or @abs(value - h[axis]) > tolerance) return invalid(issues, rail.id, .precision_loss);
+            const placement_error = @abs(row[3]) * std.math.floatEps(f64) + rotation_error;
+            if (!std.math.isFinite(h[axis]) or placement_error + @abs(value - h[axis]) > tolerance) return invalid(issues, rail.id, .precision_loss);
         }
         h[3] = 1;
     }
