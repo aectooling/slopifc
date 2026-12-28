@@ -441,6 +441,54 @@ def test_bend_snap_after_subdivision(station, rise, fraction, east, north, z, sh
     assert split[:3, 3] == pytest.approx(position, abs=1e-7)
 
 
+@pytest.mark.parametrize(("ratio", "use_x"), [
+    ("0.999999E-12", False), ("1.E-12", False),
+    ("1.00000000000000001E-12", True), ("1.000001E-12", True),
+])
+def test_linear_default_reference_uses_step_angular_cutoff(ratio, use_x):
+    # Projecting local X points towards -Y. Falling back to local Y
+    # reverses that direction, even though the axis itself barely moves.
+    source = extra(f"""#10=IFCDIRECTION((1.,{ratio},0.));
+#11=IFCDIRECTION((0.,-1.,0.));
+#14=IFCAXIS2PLACEMENTLINEAR(#6,#10,#11);
+#15=IFCLINEARPLACEMENT($,#14,$);""", LAMP.replace("(#6,$,$)", "(#6,#10,$)"))
+    check_placement_threshold(source, int(not use_x))
+    default = prepared_linear_matrix(source)
+    explicit = prepared_linear_matrix(source.replace("$,#8,$", "$,#15,$"))
+    assert explicit[1, 0] == pytest.approx(-1)
+    assert default[1, 0] == pytest.approx(-1 if use_x else 1)
+
+
+@pytest.mark.parametrize("power", [82, 83, 93, 94, 140])
+def test_large_station_crosses_bend_in_last_significant_digit(power):
+    # The allowance and station grid scales become negative at 83 and 94.
+    run = f"9.9999999999E+{power - 1}"
+    station = f"1.E+{power}"
+    beyond = f"1.{'0' * 62}1E+{power}"
+    source = extra(f"""#10=IFCCARTESIANPOINT(({run},{station},0.));
+#13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({beyond}),$,$,$,#4);
+#14=IFCAXIS2PLACEMENTLINEAR(#13,$,$);
+#15=IFCLINEARPLACEMENT($,#14,$);""",
+                   LAMP.replace("100.,0.,0.", f"{run},0.,0.")
+                   .replace("(10.)", f"({station})").replace("#2,#3", "#2,#3,#10"))
+    check_placement_threshold(source, 1)
+    assert prepared_linear_matrix(source)[:3, 0] == pytest.approx([1, 0, 0])
+    assert prepared_linear_matrix(source.replace("$,#8,$", "$,#15,$"))[:3, 0] == pytest.approx([0, 1, 0])
+
+
+@pytest.mark.parametrize(("start", "end", "expected"), [
+    ("0.,0.", "1.00000000001E100,8.E53", 1e100),
+    ("1.E100,8.E53", "2.00000000001E100,1.6E54", 2e100),
+])
+def test_zero_origin_does_not_widen_snap_interval(start, end, expected):
+    # The rise adds about 3.2 grid units beyond the early snap edge.
+    source = extra("#10=IFCCARTESIANPOINT((0.,0.,0.));",
+                   LAMP.replace("((0.,0.,0.))", f"(({start},0.))")
+                   .replace("((100.,0.,0.))", f"(({end},0.))")
+                   .replace("(10.)", "(1.E100)").replace("IFCAXIS2PLACEMENT3D(#2", "IFCAXIS2PLACEMENT3D(#10"))
+    assert prepared_linear_matrix(source)[0, 3] == pytest.approx(expected, rel=1e-14)
+
+
 @pytest.mark.parametrize("rise", ["0.", "1.E-34"])
 def test_snap_before_bend_distinguishes_exact_and_irrational_spans(rise):
     # Both tangents point east. At the early edge only the origin reveals
@@ -644,13 +692,16 @@ def test_nearly_parallel_parent_preserves_projected_direction(local, axis, ref, 
     # projection. The 100 m local child makes small angular errors observable.
     source = extra(f"""#10=IFCDIRECTION(({axis}));
 #11=IFCDIRECTION(({ref}));
-#12=IFCLOCALPLACEMENT(#8,#5);
+#15=IFCLOCALPLACEMENT(#8,#5);
 #13=IFCCARTESIANPOINT((10.,0.,0.));
 #14=IFCAXIS2PLACEMENT3D(#13,#10,#11);""",
                    LAMP.replace("(#2,$,$)", "(#3,$,$)").replace("(#6,$,$)", "(#6,#10,#11)")
-                   .replace("$,#8,$", "$,#12,$"))
+                   .replace("$,#8,$", "$,#15,$"))
     if local:
         source = source.replace("IFCLINEARPLACEMENT($,#7,$)", "IFCLOCALPLACEMENT($,#14)")
+    else:
+        expected = prepared_linear_matrix(source.replace(ref, projected))
+        assert prepared_linear_matrix(source) == pytest.approx(expected, abs=1e-7)
     mm = {"geometry_tolerance_metres": 0.001}
     with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as base:
         revisions(base, base, indexed=True, **mm)

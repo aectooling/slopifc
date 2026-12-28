@@ -14,6 +14,7 @@ const V3 = vec.Vec3;
 
 // Bounds the work of a single station lookup even on pathological inputs.
 const polyline_station = @import("polyline_station.zig");
+const directions = @import("placement_direction.zig");
 const max_segments = polyline_station.max_segments;
 const endSlack = polyline_station.endSlack;
 
@@ -75,6 +76,38 @@ fn sourceAttribute(file: *const IfcFile, entity: Entity, index: u16) ?lazy.Value
     // A projection retains the whole record, an eager file the argument tuple.
     if (file.cursorById(entity.id)) |cursor| return cursor.attribute(index);
     return (lazy.scan(entity.source) orelse return null).child(index);
+}
+
+fn placementDirection(file: *const IfcFile, position: Entity, index: usize) ?directions.Direction {
+    const value = position.valueAt(index) orelse return null;
+    if (value == .omitted) return if (index == 1)
+        .{ .values = polyline_station.Frame.identity[2], .text = .{ "0", "0", "1" } }
+    else
+        .{ .values = polyline_station.Frame.identity[0], .text = .{ "1", "0", "0" } };
+    const direction = file.byId(value.asRef() orelse return null) orelse return null;
+    if (!direction.isType("IFCDIRECTION")) return null;
+    if (sourceAttribute(file, direction, 0)) |list| {
+        const ratios = polyline_station.Point.read(list) orelse return null;
+        if (ratios.dimension != 3) return null;
+        var values: polyline_station.Position = undefined;
+        for (&values, ratios.coords, ratios.tokens) |*v, n, token| {
+            if (!std.math.isFinite(@as(f64, @floatCast(n)))) return null;
+            v.* = polyline_station.Coordinate.fromStep(n, token);
+        }
+        return .{ .values = values, .text = ratios.tokens };
+    }
+    // Programmatically constructed entities may have no STEP source.
+    const v = mapping.strictPlacementDirection(file, position, index, 3, .{ 0, 0, 0 }) orelse return null;
+    return .{ .values = polyline_station.position(.{ v[0], v[1], v[2] }) };
+}
+
+pub fn placementOrientation(file: *const IfcFile, position: Entity) ?Mat4 {
+    const axis = placementDirection(file, position, 1) orelse return null;
+    const ref = placementDirection(file, position, 2) orelse return null;
+    const omitted = (position.valueAt(2) orelse return null) == .omitted;
+    const frame: polyline_station.Frame = .{ .axes = directions.basis(axis, ref, omitted) orelse return null };
+    const axes = frame.axes64();
+    return Mat4.fromBasis(.{ .origin = .{ 0, 0, 0 }, .x = axes[0], .y = axes[1], .z = axes[2] });
 }
 
 fn polylinePoint(file: *const IfcFile, id: u64) ?polyline_station.Point {

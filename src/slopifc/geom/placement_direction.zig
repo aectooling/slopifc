@@ -2,6 +2,43 @@
 //! Each vector may be multiplied by its own positive power of ten. Keep
 //! 38 decimal places from its leading digit, with bounds for longer tails.
 const std = @import("std");
+const polyline = @import("polyline_station.zig");
+const Position = polyline.Position;
+
+pub const Direction = struct {
+    values: Position,
+    text: ?[3][]const u8 = null,
+};
+
+// Cancellation can lose twelve decimal places even for a valid pair.
+// Widening rounded f64 ratios cannot recover those digits. The products
+// and their squares fit in f128 for every finite STEP f64 input.
+pub noinline fn basis(axis: Direction, ref: Direction, omitted: bool) ?polyline.Basis {
+    const a = axis.values;
+    const b = ref.values;
+    var cross = polyline.cross(a, b);
+    // |a x b| / (|a| |b|) is the sine of the angle. Only an omitted
+    // linear reference permits a fallback to local Y.
+    const squared = polyline.normSquared(polyline.high(cross));
+    const limit = 1e-24 * polyline.normSquared(polyline.high(a)) * polyline.normSquared(polyline.high(b));
+    // The filter selects the arithmetic without changing the tolerance.
+    const usable = if (axis.text != null and ref.text != null and limit > 0 and
+        squared >= limit / 2 and squared <= limit * 2)
+        above(axis.text.?, ref.text.?) orelse return null
+    else
+        squared > limit;
+    if (!usable) {
+        if (!omitted) return null;
+        cross = .{ a[2].mul(-1), .{}, a[0] };
+    }
+    return fromCross(a, cross);
+}
+
+pub fn fromCross(axis: Position, cross: Position) ?polyline.Basis {
+    const z = polyline.unit(axis) orelse return null;
+    const y = polyline.unit(cross) orelse return null;
+    return .{ polyline.cross(y, z), y, z };
+}
 
 const digits = 38;
 const scale: comptime_int = std.math.powi(i128, 10, digits) catch unreachable;

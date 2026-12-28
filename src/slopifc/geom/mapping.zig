@@ -3249,16 +3249,8 @@ noinline fn linearRelative(file: *const IfcFile, placement: EntityInstance, cach
     const frame = if (linearPointFrame(file, point)) |station| oriented: {
         // Axis and RefDirection are relative to the moving curve frame.
         if (axis == .omitted and reference == .omitted) break :oriented station;
-        var basis = defaultBasis3();
-        basis.z = strictPlacementDirection(file, position, 1, 3, basis.z) orelse return null;
-        const x = strictPlacementDirection(file, position, 2, 3, basis.x) orelse return null;
-        var cross = vec.cross(basis.z, x);
-        if (reference == .omitted and vec.length(cross) <= 1e-12) {
-            cross = vec.cross(basis.z, .{ 0, 1, 0 });
-        }
-        basis.y = strictNormalize(cross) orelse return null;
-        basis.x = vec.cross(basis.y, basis.z);
-        break :oriented Mat4.mul(station, Mat4.fromBasis(basis));
+        const rotation = @import("linear_axis.zig").placementOrientation(file, position) orelse return null;
+        break :oriented Mat4.mul(station, rotation);
     } else fallback: {
         // IFC4.3 permits an explicit CartesianPosition when the application
         // cannot evaluate the referenced alignment.

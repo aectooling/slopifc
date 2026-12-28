@@ -104,9 +104,11 @@ ratios. Where two products can cancel, it retains each multiplication
 remainder through subtraction. Leading and trailing zero padding does
 not consume this precision. Numeric inputs use extended precision.
 
-Near the cutoff, comparison evaluates
+Near the cutoff, comparison and the linear placement geometry reader evaluate
 `10^24 * |Axis × RefDirection|² > |Axis|² * |RefDirection|²` with integers.
-It aligns each vector's components to a common decimal scale and keeps 38
+Both use the original STEP ratios when deciding whether an omitted
+RefDirection requires the local Y fallback. They align each vector's
+components to a common decimal scale and keep 38
 digits starting at the largest component's first significant digit. When
 further digits could change the result, the placement is `unsupported`.
 A non-rigid basis or an origin that overflows in model units or metres

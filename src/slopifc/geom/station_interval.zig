@@ -35,6 +35,7 @@ fn scaled(n: Int, power: i32) Int {
 
 fn read(p: anytype, scale: i32, lost: *bool) Int {
     const digits: i32 = @intCast(p.high.len + p.low.len);
+    if (digits == 0) return 0; // Zero is exact even on a grid coarser than one.
     const count = @min(64, digits);
     const exponent = p.exponent + digits - count + scale;
     if (exponent < 0) lost.* = true;
@@ -52,7 +53,8 @@ fn read(p: anytype, scale: i32, lost: *bool) Int {
 pub fn init(token: []const u8) ?Interval {
     const p = Decimal.parts(token) orelse return null;
     const leading = p.exponent + @as(i32, @intCast(p.high.len + p.low.len)) - 1;
-    const scale = places - @max(0, leading);
+    // Both the grid scale and the allowance's scale can be negative.
+    const scale: i32 = places - @as(i32, @max(0, leading));
     var lost = false;
     const station = read(p, scale, &lost);
     const allowance = if (leading < 0) powers[places - 11] else read(p, scale - 11, &lost);

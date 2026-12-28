@@ -17,7 +17,7 @@ const Position = polyline.Position;
 const Coordinate = polyline.Coordinate;
 const ev = @import("evidence.zig");
 const linear = @import("linear_placement.zig");
-const cutoff = @import("direction_cutoff.zig");
+const directions = @import("../../geom/placement_direction.zig");
 
 pub const Status = enum(u8) { ok, absent, unsupported, cycle, dangling };
 
@@ -349,42 +349,16 @@ fn placementFrame(origin: Position, axis: ?Coordinates, direction: ?Coordinates)
         if (vec.dot(cross, cross) != 0) {
             if (a.values[0] == 0 and a.values[1] == 0 and a.values[2] > 0 and cross[0] == 0 and cross[1] > 0)
                 return .{ .origin = origin };
-            return frame(origin, polyline.position(widen(a.values)), polyline.position(widen(cross)));
+            const axes = directions.fromCross(polyline.position(widen(a.values)), polyline.position(widen(cross))) orelse return null;
+            return frame(origin, axes);
         }
     }
-    return preciseFrame(origin, a, b, direction == null);
+    const axes = directions.basis(.{ .values = a.precise(), .text = a.text }, .{ .values = b.precise(), .text = b.text }, direction == null) orelse return null;
+    return frame(origin, axes);
 }
 
-// Cancellation can lose twelve decimal places even for a valid pair.
-// Widening already-rounded f64 ratios cannot recover those digits. The
-// products and their squares fit in f128 for every finite STEP f64 input.
-noinline fn preciseFrame(origin: Position, axis: Coordinates, ref: Coordinates, omitted: bool) ?Frame {
-    const a = axis.precise();
-    const b = ref.precise();
-    var cross = polyline.cross(a, b);
-    // |a x b| / (|a| |b|) is the sine of the angle. Only an omitted
-    // linear reference permits a fallback to local Y.
-    const squared = polyline.normSquared(polyline.high(cross));
-    const limit = 1e-24 * polyline.normSquared(polyline.high(a)) * polyline.normSquared(polyline.high(b));
-    // In f128 a cross component can lose ~12 decimal places at the
-    // cutoff. Use the original decimals to decide close calls on either
-    // side. The filter only selects the arithmetic, never the tolerance.
-    const usable = if (axis.text != null and ref.text != null and limit > 0 and
-        squared >= limit / 2 and squared <= limit * 2)
-        cutoff.above(axis.text.?, ref.text.?) orelse return null
-    else
-        squared > limit;
-    if (!usable) {
-        if (!omitted) return null;
-        cross = .{ a[2].mul(-1), .{}, a[0] };
-    }
-    return frame(origin, a, cross);
-}
-
-fn frame(origin: Position, axis: Position, cross: Position) ?Frame {
-    const z = polyline.unit(axis) orelse return null;
-    const y = polyline.unit(cross) orelse return null;
-    const result: Frame = .{ .origin = origin, .axes = .{ polyline.cross(y, z), y, z } };
+fn frame(origin: Position, axes: polyline.Basis) ?Frame {
+    const result: Frame = .{ .origin = origin, .axes = axes };
     return if (rigidBasis(result)) result else null;
 }
 
