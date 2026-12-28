@@ -566,6 +566,35 @@ pub export fn slopifc_native_edit_stage_replace_bodies(owner: ?*Owner, token: u6
     return .ok;
 }
 
+/// Python map replacement stages mandatory removals first, then dependencies
+/// in owner-before-child order. Check sharing against the staged view. The
+/// ordinary commit guard still rejects any surviving reference to a deletion.
+pub export fn slopifc_python_edit_stage_removal(owner: ?*Owner, token: u64, id: u64, only_unused: u32, err_out: ?*?*Error) Status {
+    abi.reset(err_out);
+    const model = retain(owner, err_out) orelse return .invalid_argument;
+    defer model.release();
+    model.lock();
+    defer model.unlock();
+    staged(model, token) catch |err| return abi.fail(err_out, err, .{});
+    stageRemoval(model, id, only_unused != 0) catch |err| {
+        abortActive(model);
+        return abi.fail(err_out, err, .{ .entity = id });
+    };
+    return .ok;
+}
+
+fn stageRemoval(model: *Owner, id: u64, only_unused: bool) !void {
+    const o = &model.overlay;
+    const base = model.base();
+    const row = try @import("edit/properties.zig").rowFor(o, base, id);
+    if (only_unused) {
+        const holders = try o.referenceHolders(base, id, o.allocator);
+        defer o.allocator.free(holders);
+        if (holders.len != 0) return;
+    }
+    try o.delete(base, row);
+}
+
 fn publishTransaction(model: *Owner, token: u64, options: Options, context: *Context) !*Result {
     try staged(model, token);
     // A stale expected revision is a caller error, like a wrong token: it
