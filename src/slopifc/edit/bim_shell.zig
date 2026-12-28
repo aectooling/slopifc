@@ -3,6 +3,7 @@ const std = @import("std");
 const ctx = @import("authoring_context.zig");
 const c = @import("bim_common.zig");
 const Graph = ctx.Graph;
+const openings = @import("roof_openings.zig");
 const XY = c.XY;
 const Ring = c.Ring;
 const Color = c.Color;
@@ -42,7 +43,7 @@ fn inspect(g: *const Graph, id: u64, k: Kind) !Product {
         .space => error.NotASpace,
         .roof => error.NotARoof,
     };
-    if ((try g.related(id, "IFCRELVOIDSELEMENT")).len != 0) return error.UnsupportedBody;
+    if (k == .roof) try openings.checkHosts(g, id) else if ((try g.related(id, "IFCRELVOIDSELEMENT")).len != 0) return error.UnsupportedBody;
     const storey = c.parentOf(g, id, k == .space) catch |err| {
         if (k == .slab and err == error.MissingParent and g.eq(id, 8, .enum_, "ROOF")) {
             const parent = c.parentOf(g, id, true) catch |agg_err| return if (agg_err == error.MissingParent) err else agg_err;
@@ -200,6 +201,9 @@ fn writeGeometry(g: *const Graph, context: ctx.Context, p: ?Product, s: Geometry
     const private = if (p) |old| (if (old.shared_rep) @as(u64, 0) else old.id) else 0;
     const rep = try c.definition(g, private, &.{try c.body(g, private, context.body_context, &.{ref(solid)})});
     const at = if (p) |old| try c.changePlacement(g, old.id, context.placement, axis, old.shared_at) else try g.create("IFCLOCALPLACEMENT", &.{ ref(context.placement), ref(axis) });
+    if (p) |old| {
+        if (g.isA(old.id, "IFCROOF")) try openings.checkCuts(g, old.id, at, .{ .outline = loops[0], .depth = s.depth }, context.metres_per_unit);
+    }
     return .{ .rep = rep, .at = at, .solid = solid };
 }
 fn create(g: *const Graph, k: Kind, storey: u64, name: []const u8, owner: ?u64, bytes: []const u8, s: Geometry, rgba: ?Color, style_name: ?[]const u8, tail: []const V) !SingleId {
@@ -333,7 +337,7 @@ pub noinline fn recognizeGableRoof(g: *const Graph, target: u64) !Gable {
     var dims: [4]f64 = undefined;
     for (children, 0..) |id, index| {
         if (!g.isA(id, "IFCSLAB") or !g.eq(id, 8, .enum_, "ROOF")) return error.NotAGableRoof;
-        if ((try g.related(id, "IFCRELVOIDSELEMENT")).len != 0) return error.UnsupportedBody;
+        try openings.checkHosts(g, id);
         if (try c.parentOf(g, id, true) != roof) return error.NotAGableRoof;
         const s = try c.readExtrudedPolygon(g, id);
         const f = (try g.relativePlacement(try g.link(id, 5), at)).compose(s.frame);
@@ -407,6 +411,14 @@ noinline fn writeGable(g: *const Graph, i: GableRoofInput, old: ?Gable) !Ids {
         if (prev != 0) {
             _ = try c.changePlacement(g, prev, at, slab_axis, try c.shared(g, prev, 5, &.{}));
             try c.assignShape(g, prev, rep);
+            const y = if (k == 0) -half else half;
+            const bounds = [_]XY{ .{ 0, 0 }, .{ f.length, 0 }, .{ f.length, y }, .{ 0, y } };
+            try openings.checkCuts(g, prev, at, .{
+                .outline = &bounds,
+                .gradient = if (k == 0) @tan(i.pitch_radians) else -@tan(i.pitch_radians),
+                .intercept = half * @tan(i.pitch_radians),
+                .depth = i.thickness / @cos(i.pitch_radians),
+            }, context.metres_per_unit);
             const new_body = try bodyShapeId(g, prev);
             if (old_body != 0 and old_body != new_body) {
                 pairs[pair_count] = .{ .old = old_body, .new = new_body };
