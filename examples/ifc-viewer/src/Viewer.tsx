@@ -60,7 +60,7 @@ import {
 import { applyCameraClipping, cameraClippingBounds } from './lib/camera-clipping'
 import { displayModeUsesEffects, displayModeUsesToon, type ViewerDisplayMode } from './lib/display-modes'
 import { createFrameBudget } from './lib/frame-budget'
-import { outlineBatches } from './lib/outline-batches'
+import { instanceEdges, outlineBatches } from './lib/outline-batches'
 import { extendIssueMarkerBounds, issueAppearance, issueFailures, hasIssueMesh, issueMarkerInstance, ORIGIN_COLORS } from './lib/geometry-issues'
 import { createIssueSnapshotCapture } from './lib/issue-snapshot'
 import {
@@ -598,25 +598,21 @@ function CompareEdges({ model, statuses, outlined, visibleIds, clipping, clippin
   const instances = model.instances
   const lines = useMemo(() => {
     const positions = new Map<IfcCompareProductStatus, number[]>()
-    const matrix = new Matrix4(), point = new Vector3()
+    const point = new Vector3()
     for (const item of instances) {
       const status = statuses.get(item.expressID)
       // A Removed product's one outline is its Before geometry, under the Removed checkbox.
       if (status === undefined || status === 'removed' || !outlined.has(item.expressID) || !visibleIds.has(item.expressID)) continue
-      const geometry = model.renderResources.createOverlayGeometry(item.geometryIndex)
-      if (geometry === undefined) continue
-      const edges = new EdgesGeometry(geometry, 20)
-      const source = edges.getAttribute('position')
-      matrix.fromArray(model.renderResources.worldMatrices, item.instanceIndex * 16)
+      const part = instanceEdges(model.renderResources, item)
+      if (!part) continue
+      const { edges, matrix } = part
       matrix.elements[13] += verticalOffsets.get(item.expressID) ?? 0
       let target = positions.get(status)
       if (target === undefined) positions.set(status, target = [])
-      for (let index = 0; index < source.count; index++) {
-        point.fromBufferAttribute(source, index).applyMatrix4(matrix)
+      for (let index = 0; index < edges.length; index += 3) {
+        point.fromArray(edges, index).applyMatrix4(matrix)
         target.push(point.x, point.y, point.z)
       }
-      edges.dispose()
-      geometry.dispose()
     }
     return [...positions].map(([status, values]) => {
       const dashed = status === 'unresolved'

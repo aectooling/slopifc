@@ -12,6 +12,7 @@ import { applyCameraClipping, cameraClippingBounds } from './camera-clipping'
 import { federatedModel } from './clash-viewer'
 import { viewerMaterial } from './material-colors'
 import { hitFeatureEdges, snapHitFeatureEdge, toWorldFeatureEdges } from './measurement'
+import { outlineBatches } from './outline-batches'
 import { levelNameForExpressID } from './model-lookup'
 import { isPlanExportSupported, planScene } from './plan-export'
 import { BVH_INSTANCE_THRESHOLD, pickStaticChunksWithBvh, pickStreamingModel } from './raycast-bvh'
@@ -161,6 +162,62 @@ function makeBoxRenderData(options: {
 }
 
 describe('StreamedRenderBuilder and color-batched Uint16 BatchedMesh', () => {
+  it.each([false, true])('classifies shared outlines after scale in both orders (streamed %s)', (streamed) => {
+    const data = makeBoxRenderData({
+      origin: [0, 0, 0],
+      items: [
+        { expressID: 100n, tx: 0, ty: 0, tz: 0, rgba: [1, 0, 0, 1] },
+        { expressID: 200n, tx: 6, ty: 0, tz: 0, rgba: [0, 1, 0, 1] },
+      ],
+    })
+    const fold = {
+      ...data,
+      vertexChunks: [Float32Array.of(0, 0, 0, 2, 0, 0, 0, 1, 0, 2, -1, 0.1)],
+      indexChunks: [Uint32Array.of(0, 1, 2, 1, 0, 3)],
+      geometries: {
+        count: 1, vertexOffsets: Uint32Array.of(0), vertexCounts: Uint32Array.of(4), vertexChunkIndices: Uint32Array.of(0),
+        indexOffsets: Uint32Array.of(0), indexCounts: Uint32Array.of(6), indexChunkIndices: Uint32Array.of(0),
+        representationItemIDs: BigUint64Array.of(21n), bounds: Float32Array.of(0, -1, 0, 2, 1, 0.1),
+      },
+    }
+    fold.instances.geometryIndices.fill(0)
+    fold.batches.geometryIndices.fill(0)
+    fold.instances.flags.fill(INSTANCE_FLAG_NO_INSTANCING)
+    fold.batches.flags.fill(INSTANCE_FLAG_NO_INSTANCING)
+    fold.instances.matrices[10] = 1.5
+    fold.instances.matrices[26] = 5
+    const builder = new StreamedRenderBuilder()
+    if (streamed) builder.addBatch(fold)
+    const resources = streamed ? builder.attachToNewResources(new Matrix4()) : createViewerRenderResources(fold, new Matrix4())
+    try {
+      const instances = [0, 1].map(instanceIndex => ({
+        instanceIndex, geometryIndex: 0, expressID: 100 * (instanceIndex + 1), levelExpressID: null,
+      }) as ViewerInstance)
+      const model = { instances, levels: [], snapshot: { productStructure: [] }, renderResources: resources } as unknown as LoadedIfc
+      const matrices = resources.worldMatrices.slice()
+      for (const order of [instances, [...instances].reverse()]) {
+        for (const item of order) {
+          const positions = outlineBatches(model, [item])[0]!.positions
+          const x = item.instanceIndex * 6
+          const height = x === 0 ? Math.fround(0.15) : 0.5
+          const a = [x, 0, 0], b = [x + 2, 0, 0], c = [x, 1, 0], d = [x + 2, -1, height]
+          const segment = (u: number[], v: number[]) => [u.join(','), v.join(',')].sort().join('|')
+          const expected = [segment(a, c), segment(b, c), segment(a, d), segment(b, d)]
+          // Only the 5x occurrence crosses the 20 degree threshold.
+          if (x === 6) expected.push(segment(a, b))
+          const actual = []
+          for (let i = 0; i < positions.length; i += 6) {
+            actual.push(segment([...positions.slice(i, i + 3)], [...positions.slice(i + 3, i + 6)]))
+          }
+          expect(actual.sort()).toEqual(expected.sort())
+        }
+      }
+      expect(resources.worldMatrices).toEqual(matrices)
+    } finally {
+      resources.dispose()
+    }
+  })
+
   it('rebases distinct batch origins, deduplicates materials, releases raw chunks, and supports overlay extraction and appearance updates', () => {
     const batchA = makeBoxRenderData({
       origin: [100, 200, 0],
