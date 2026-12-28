@@ -34,6 +34,7 @@ from typing import Any, Iterable, Iterator, List, Mapping, Optional, Literal, Pr
 from . import (_lib, Entity, File, TypedValue, BinaryValue, _NUMPY, _LOGICAL, _encode_guid, _encode_type_name, _id, _id_array,
                _require_entity_type)
 from . import _edit_abi as abi
+from ._ports import PortColumns, PortIds, stage_ports
 from .clash import ClashReport, detect_clashes as _detect_clashes
 from .edit_values import encode_value, encode_attributes, DERIVED, Enumeration, Ref, _utf8
 
@@ -58,6 +59,7 @@ __all__ = [
     "AnalyticBrepColumns",
     "PlacementFrameColumns",
     "SweptSolidColumns",
+    "PortColumns", "PortIds",
     "ProductColumns",
     "MappedItemColumns",
     "InvalidTopologyError",
@@ -1987,6 +1989,19 @@ class Transaction(_Builders):
                     self._state = "aborted"
                     self._failure = error
                 raise
+
+    @_staging_operation
+    def add_ports(self, columns: PortColumns | Mapping[str, Any]) -> PortIds:
+        """Stage distribution ports and optional directed connections.
+
+        Pass owners, owner_placements and positions in matching row order.
+        Directions specify local Z. Connections are zero-based pairs of row
+        indices. IFC2X3 requires owner_history and uses one attachment per
+        port. Returned IDs are provisional until this transaction publishes.
+        """
+        if not self.active:
+            raise TransactionAbortedError("invalid_state", f"transaction is {self._state}", status=6)
+        return stage_ports(self, columns)
 
     @_staging_operation
     def reserve_ids(self, count: int) -> int:

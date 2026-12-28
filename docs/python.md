@@ -311,6 +311,55 @@ Omit `items`, `item_offsets` and `extra_representations` throughout the batch.
 definition per product and rejects `shapes`. See the
 [file-size comparison](shared-product-shapes.md#file-size-with-repeated-floor-panels).
 
+### Connect distribution ports
+
+Use the product and placement IDs returned by `add_products` in the same
+transaction. For two pipes in IFC4 or IFC4X3, connect the outlet of the
+first to the inlet of the second.
+
+```python
+with model.transaction() as tx:
+    pipes = tx.add_products(pipe_columns)  # two rows
+    ports = tx.add_ports({
+        "owners": pipes.row_ids,
+        "owner_placements": pipes.placement_ids,
+        "positions": [(0, 0, 1000), (0, 0, 0)],
+        "directions": [(0, 0, 1), (0, 0, -1)],
+        "names": ["Outlet", "Inlet"],
+        "flow_directions": ["SOURCE", "SINK"],
+        "predefined_types": ["PIPE", "PIPE"],
+        "system_types": ["CHILLEDWATER", "CHILLEDWATER"],
+        "connections": [(0, 1)],
+    })
+```
+
+Supply one owner ID, its matching object placement ID and a local XYZ
+position in model units per port. Repeat both IDs for multiple ports on
+one element. The caller supplies the placement because staged products are
+private until publication. The builder checks consistency across repeated
+owners. It does not look up the element to verify that placement.
+Optional directions are nonzero local Z vectors. Omit the column for
+default axes. Equal frames share geometry within a call. Each port has
+its own local placement. Lists and NumPy arrays work as columns.
+
+Names and enumeration columns are optional and accept `None` entries.
+For IFC2X3, supply the scalar `owner_history` ID and omit `predefined_types`
+and `system_types`. Each port then gets an `IfcRelConnectsPortToElement`.
+Modern schemas get one `IfcRelNests` per distinct owner in the call, in
+first-seen order, with members in input order.
+
+Optional `connections` are zero-based pairs of port rows in this call,
+ordered from RelatingPort to RelatedPort. A port may appear once in each
+role and cannot connect to itself. Each pair creates an `IfcRelConnectsPorts`.
+The returned `PortIds` contains `row_ids`, `placement_ids`, `attachment_ids`
+and `connection_ids` in those orders. All IDs are provisional. A staging
+error aborts the transaction, including earlier work. Native typed creation
+checks forward references at publication.
+
+Run [the pipe benchmark](../bench/python/ports.py) with the source package
+on `PYTHONPATH` to compare against `create_typed_many`. It includes column
+or row preparation and excludes publication from both timings.
+
 ## Private native ABI
 
 The parser C ABI belongs to the Python wheel. It has no third-party
