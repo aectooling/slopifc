@@ -98,11 +98,16 @@ def _replace_operations(model, tx, context):
     targets = {}
     for op in model.by_type("IfcCoordinateOperation"):
         if op.SourceCRS and op.SourceCRS.id == context.id:
-            if op.TargetCRS and op.TargetCRS.type == "IFCPROJECTEDCRS":
-                targets[op.TargetCRS.id] = op.TargetCRS
+            target = op.TargetCRS
+            if target and target.type in ("IFCPROJECTEDCRS", "IFCGEOGRAPHICCRS"):
+                targets[target.id] = target
             _remove(tx, op)
-    units = [target.MapUnit for target in targets.values()]
+    units = []
     for target in targets.values():
+        if target.type == "IFCGEOGRAPHICCRS":
+            units.extend((target.AngleUnit, target.HeightUnit))
+        else:
+            units.append(target.MapUnit)
         _remove(tx, target, only_unused=True)
     _clean_units(tx, units)
 

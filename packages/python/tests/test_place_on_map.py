@@ -122,6 +122,64 @@ def test_preserves_other_context_and_shared_data(shared_crs):
         assert model.by_id(other).MapUnit.id == unit.id
 
 
+@pytest.mark.parametrize("case", ["private", "project_height", "omitted", "shared_crs", "shared_units", "duplicate"])
+def test_replace_geographic_target(tmp_path, case):
+    path = tmp_path / "geographic.ifc"
+    with _model("IFC4X3_ADD2") as model:
+        project = model.by_type("IfcProject")[0]
+        context = project.RepresentationContexts[0]
+        original_units = {u.id for u in model.by_type("IfcSIUnit")}
+        with model.transaction() as tx:
+            def unit(kind, name):
+                return Ref(tx.create_typed("IfcSIUnit", [
+                    slopifc.DERIVED, Enumeration(kind), None, Enumeration(name)]))
+
+            def geographic():
+                return Ref(tx.create_typed("IfcGeographicCRS", ["EPSG:4326", None, "WGS84", None, angle, height]))
+
+            def rigid(source, target):
+                tx.create_typed("IfcRigidOperation", [
+                    Ref(source), target, TypedValue("IFCPLANEANGLEMEASURE", (.1,)),
+                    TypedValue("IFCPLANEANGLEMEASURE", (.2,)), 0.])
+
+            angle = height = None
+            if case != "omitted":
+                angle = unit("PLANEANGLEUNIT", "RADIAN")
+                height = (Ref(project.UnitsInContext.Units[0].id) if case == "project_height"
+                          else unit("LENGTHUNIT", "METRE"))
+            target = geographic()
+            rigid(context.id, target)
+            if case == "duplicate":
+                rigid(context.id, geographic())
+            if case in ("shared_crs", "shared_units"):
+                other = tx.create_typed("IfcGeometricRepresentationContext", [
+                    None, "Plan", 3, None, Ref(context.WorldCoordinateSystem.id), None])
+                survivor = target if case == "shared_crs" else geographic()
+                rigid(other, survivor)
+        model.save(path)
+
+    placed = tmp_path / "placed.ifc"
+    with slopifc.open_for_edit(path) as model:
+        model.place_on_map(crs="EPSG:25832", origin=(1, 2, 3))
+        model.undo()
+        assert not model.diff("original").records
+        model.redo()
+        model.save(placed)
+    with slopifc.open(placed) as file:
+        conversion, = file.by_type("IfcMapConversion")
+        expected = original_units | {conversion.TargetCRS.MapUnit.id}
+        if case in ("shared_crs", "shared_units"):
+            remaining, = file.by_type("IfcGeographicCRS")
+            operation, = file.by_type("IfcRigidOperation")
+            assert operation.TargetCRS.id == remaining.id == survivor.express_id
+            assert (remaining.AngleUnit.id, remaining.HeightUnit.id) == (angle.express_id, height.express_id)
+            expected.update((angle.express_id, height.express_id))
+        else:
+            assert not file.by_type("IfcGeographicCRS")
+            assert not file.by_type("IfcRigidOperation")
+        assert {u.id for u in file.by_type("IfcSIUnit")} == expected
+
+
 def test_preserves_shared_legacy_set():
     with _model("IFC2X3") as model:
         model.place_on_map(**MAP)
