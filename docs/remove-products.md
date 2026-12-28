@@ -45,6 +45,36 @@ dependencies removed or updated by the cascade.
 C callers can check `SLOPIFC_EDIT_FEATURE_REMOVE_PRODUCTS` before calling
 `slopifc_native_edit_remove_products` in [the native header](../include/slopifc_native.h).
 
+## TypeScript and WASM
+
+With an editable model and a generated curtain wall, preview the removal
+before publishing it. Pass the same cascade option to both calls.
+
+```ts
+const ids = [curtainWallId]
+const options = { cascadeParts: false }
+const plan = model.edit.previewProductDelete(ids, options)
+console.log(plan.survivingPartIds)
+const result = model.edit.removeProductsWithResult(ids, {
+  ...options, expectedRevision: plan.revision,
+})
+console.log(result.revision, result.survivingPartIds)
+model.edit.undo()
+```
+
+A four-column, two-row curtain wall leaves 17 members and 8 plates by
+default. Set `cascadeParts: true` to remove exclusively owned parts
+recursively, including nested distribution ports. Shared parts with
+another surviving owner stay in the model. Both reports contain every
+surviving direct part ID in ascending order, even when the preview
+samples only 64 rows per group. An empty array means none survived.
+
+`removeProducts(ids, options)` still returns a revision as a `bigint`.
+Local and worker sessions expose the same methods asynchronously.
+With older WASM binaries, default removal still works and preview omits
+`survivingPartIds`. Detailed removal and requests to cascade parts fail
+before publication when the binary lacks support.
+
 ## Which parts stay in the model?
 
 Single and bulk product removals report `surviving_part_ids` in Python and

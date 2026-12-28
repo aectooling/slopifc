@@ -325,3 +325,41 @@ test "live curve quality override works across states without mutating prepare q
         try t.expectEqual(@as(f64, 0.0005), live.curveQuality(model, state).?.chord_error_metres);
     }
 }
+
+test "product removal v2 reports nested ports and cascades only on request" {
+    const author = @import("authoring_exports.zig");
+    const mem = @import("memory.zig");
+    const values = @import("../edit/value.zig");
+    const h = try helpers.openTestModel(fixture.document("IFC4", &.{
+        "#1=IFCPIPESEGMENT('0Yj$4Ad$L9QuMOSyGoOAgE',$,'Pipe',$,$,$,$,$,.RIGIDSEGMENT.);",
+        "#2=IFCDISTRIBUTIONPORT('2Ab$4Ad$L9QuMOSyGoOAgE',$,'Inlet',$,$,$,$,.SINK.,.PIPE.,.CHEMICAL.);",
+        "#3=IFCRELNESTS('1Ab$4Ad$L9QuMOSyGoOAgE',$,$,$,#1,(#2));",
+    }));
+    defer _ = s.slopifc_wasm_close(h);
+    const input = try values.encode(t.allocator, .{ .list = &.{.{ .ref = 1 }} });
+    defer t.allocator.free(input);
+    const len: u32 = @intCast(input.len);
+    var out: [518]u32 align(8) = @splat(123);
+    try t.expectEqual(0, author.slopifc_wasm_edit_remove_products(h, input.ptr, len, 1, @ptrCast(&out)));
+    try t.expectEqual(2, out[0]);
+    try t.expectEqual(123, out[516]); // Original preview ends at byte 2064.
+    const remove = author.slopifc_wasm_edit_remove_products_v2;
+    try t.expect(remove(h, input.ptr, len, 0, 1, null) != 0);
+    try t.expect(remove(h, input.ptr, len, 0, 2, @ptrCast(&out)) != 0);
+    var revision: u64 = undefined;
+    for (0..2) |cascade| {
+        for ([_]u32{ 1, 0 }) |preview| {
+            try t.expectEqual(0, remove(h, input.ptr, len, preview, @intCast(cascade), @ptrCast(&out)));
+            if (preview == 1) try t.expectEqual(2 + cascade, out[0]);
+            if (cascade == 0) {
+                try t.expectEqual(1, out[517]);
+                const ids: [*]u64 = @ptrFromInt(mem.addressOf(out[516]));
+                defer mem.abi_allocator.free(ids[0..out[517]]);
+                try t.expectEqual(2, ids[0]);
+            } else try t.expectEqualSlices(u32, &.{ 0, 0 }, out[516..]);
+            try t.expectEqual(0, e.slopifc_wasm_edit_revision(h, &revision));
+            try t.expectEqual(2 * cascade + 1 - preview, revision);
+        }
+        try t.expectEqual(0, e.slopifc_wasm_edit_undo(h, &revision));
+    }
+}

@@ -1,6 +1,6 @@
 import { editEntityId, validateEditString, type EditValue } from '../abi/edit-values.js'
 import { IfcInvalidArgumentError, namedEditError } from '../errors.js'
-import type { IfcMutationOptions } from './named-editor.js'
+import { copyMutationOptions, type IfcMutationOptions } from './named-editor.js'
 import { IfcProductKind } from './builders.js'
 
 export type IfcAuthoringSchema = 'IFC4' | 'IFC2X3' | 'IFC4X3_ADD2'
@@ -93,7 +93,26 @@ export interface IfcPlacedProduct {
 }
 
 export interface IfcDeletePlanRow { id: bigint; type: string; name?: string; relationship: boolean }
+export interface IfcProductDeleteOptions extends IfcMutationOptions {
+  /** Recursively remove exclusively owned non-spatial parts, including nested ports. Off by default. */
+  cascadeParts?: boolean
+}
+export function copyProductDeleteOptions(options?: IfcProductDeleteOptions) {
+  // Capture the revision before caller-controlled cascade and ID getters run.
+  const mutation = copyMutationOptions(options)
+  const cascadeParts = options?.cascadeParts
+  if (cascadeParts !== undefined && typeof cascadeParts !== 'boolean')
+    throw new IfcInvalidArgumentError('cascadeParts must be a boolean.')
+  return { ...mutation, cascadeParts: cascadeParts === true }
+}
+export interface IfcProductDeleteResult {
+  revision: bigint
+  /** All surviving products that lost a direct owner, sorted by ID. */
+  survivingPartIds: bigint[]
+}
 export interface IfcProductDeletePlan {
+  /** Complete list, independent of row sampling. Absent with older WASM binaries. */
+  survivingPartIds?: bigint[]
   revision: bigint
   products: IfcDeletePlanRow[]
   removed: { count: number; rows: IfcDeletePlanRow[] }

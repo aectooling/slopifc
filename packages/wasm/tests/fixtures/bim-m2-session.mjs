@@ -153,6 +153,40 @@ try {
   const resized = await session.updateCurtainWall({ curtainWallId: large.curtainWallId, height: 3100 })
   assert.equal(resized.revision, large.revision + 1n)
   assert.deepEqual(resized.memberIds, large.memberIds)
+  const original = await session.save()
+  const ids = [large.curtainWallId]
+  const parts = [...large.memberIds, ...large.plateIds].sort((a, b) => Number(a - b))
+  assert.equal(parts.length, 141)
+  const preview = await session.previewProductDelete(ids)
+  assert.deepEqual(preview.survivingPartIds, parts)
+  assert.equal(preview.revision, resized.revision)
+  const removed = await session.removeProductsWithResult(ids, { expectedRevision: preview.revision })
+  assert.deepEqual(removed, { revision: preview.revision + 1n, survivingPartIds: parts })
+  await session.undo()
+  assert.deepEqual(await session.save(), original)
+  await rejects(session.removeProductsWithResult(ids, { expectedRevision: preview.revision }), 'stale_revision')
+    const current = await session.getRevision()
+    const stale = { expectedRevision: preview.revision, cascadeParts: true }
+    const targets = [...ids]
+    Object.defineProperty(targets, 0, { get() { stale.expectedRevision = current; return ids[0] } })
+    await rejects(session.removeProducts(targets, stale), 'stale_revision')
+    await rejects(session.removeProductsWithResult(ids, {
+      expectedRevision: preview.revision,
+      get cascadeParts() { this.expectedRevision = current; return true },
+    }), 'stale_revision')
+    assert.equal(await session.getRevision(), current)
+    assert.deepEqual(await session.save(), original)
+  await assert.rejects(session.removeProducts(ids, { cascadeParts: 'true' }), /cascadeParts/)
+  let reads = 0
+  const cascade = await session.previewProductDelete(ids, { get cascadeParts() { reads++; return true } })
+  assert.equal(reads, 1)
+  assert.deepEqual(cascade.survivingPartIds, [])
+  assert.equal(cascade.removed.rows.length, 64)
+  assert.ok(cascade.removed.count > parts.length)
+  const deletion = await session.removeProductsWithResult(ids, { cascadeParts: true, expectedRevision: cascade.revision })
+  assert.deepEqual(deletion, { revision: cascade.revision + 1n, survivingPartIds: [] })
+  await session.undo()
+  assert.deepEqual(await session.save(), original)
   const curtain = await session.createCurtainWall(bay)
   const { curtainWallId } = curtain
   const saved = await session.save()

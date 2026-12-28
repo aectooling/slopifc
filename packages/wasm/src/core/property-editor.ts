@@ -9,7 +9,7 @@ import { builderAbortReason, copyMappedItemColumns, copyProductColumns, copySwep
 import { attributeBatchFailure, editErrorContext, IfcAbiError, IfcClosedModelError, IfcError, IfcInvalidArgumentError, IfcInvalidStateError, IfcOutOfMemoryError, IfcStaleRevisionError, type IfcEditErrorDetails } from '../errors.js'
 import { entropyBytes, randomPoolBytes } from './entropy.js'
 import { abortReason, copyPrepareDeleteIndexOptions, DELETE_INDEX_CHUNK_ROWS, isPromiseLike, notifyObserver, type IfcDeleteIndexBudget, type IfcDeleteIndexInfo, type IfcPrepareDeleteIndexOptions } from './delete-index.js'
-import { copyPlacedProduct, encodeBootstrap, encodeHeaderStamp, encodePlacedProduct, encodeStoreys, type IfcAddStoreysOptions, type IfcBootstrapOptions, type IfcBootstrapResult, type IfcDeletePlanRow, type IfcHeaderStamp, type IfcPlacedProduct, type IfcProductDeletePlan, type IfcStorey } from './authoring.js'
+import { copyProductDeleteOptions, type IfcProductDeleteOptions, type IfcProductDeleteResult, copyPlacedProduct, encodeBootstrap, encodeHeaderStamp, encodePlacedProduct, encodeStoreys, type IfcAddStoreysOptions, type IfcBootstrapOptions, type IfcBootstrapResult, type IfcDeletePlanRow, type IfcHeaderStamp, type IfcPlacedProduct, type IfcProductDeletePlan, type IfcStorey } from './authoring.js'
 import type { IfcTriangleMeshColumns, IfcTriangleMeshOptions, IfcTriangleMeshResult } from './triangle-meshes.js'
 export type { EditValue, EditValueInput } from '../abi/edit-values.js'
 /** @deprecated Use only-this or shared. Retained for existing viewer clients. */
@@ -87,9 +87,11 @@ export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcB
   /** Stage geometry, occurrence and containment in a single transaction. */
   createPlacedProduct(product: IfcPlacedProduct, options?: IfcMutationOptions): bigint
   /** Preview an atomic, schema-aware deletion without publishing it. */
-  previewProductDelete(ids: readonly (number | bigint)[], options?: IfcMutationOptions): IfcProductDeletePlan
+  previewProductDelete(ids: readonly (number | bigint)[], options?: IfcProductDeleteOptions): IfcProductDeletePlan
   /** Remove the selected products and safely unlink their dependencies. */
-  removeProducts(ids: readonly (number | bigint)[], options?: IfcMutationOptions): bigint
+  removeProducts(ids: readonly (number | bigint)[], options?: IfcProductDeleteOptions): bigint
+  /** Publish once and return the complete list of surviving direct parts. */
+  removeProductsWithResult(ids: readonly (number | bigint)[], options?: IfcProductDeleteOptions): IfcProductDeleteResult
   /** Update FILE_NAME and optional FILE_DESCRIPTION fields in one transaction. */
   stampHeader(stamp: IfcHeaderStamp, options?: IfcMutationOptions): void
   /** Resolve an existing OwnerHistory ID or create/reuse one for the given user and application. */
@@ -683,6 +685,15 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
         propertyName: property?.name, expectedType: propertyValue?.kind === 'typed' ? propertyValue.name : undefined })
     }
   }
+  function removeProducts(ids: readonly (number | bigint)[], options: IfcProductDeleteOptions | undefined, detailed: boolean) {
+    const settings = copyProductDeleteOptions(options)
+    const targets = copyArray(ids, editEntityId)
+    return publish(settings, () => {
+      const { survivingPartIds } = raw().editRemoveProducts(handle, targets, false, settings.cascadeParts, detailed)
+      changed()
+      return { revision: raw().editRevision(handle), survivingPartIds }
+    })
+  }
   const editor: Omit<IfcPropertyEditor, keyof IfcNamedEditor> = {
     ...byogEditor((asset,meta,rows,mode,flags,options) => publish(copyMutationOptions(options), () => {
       const result = raw().editByog(handle,asset,meta,rows,mode,flags,options?.signal)
@@ -695,10 +706,11 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
       return { fields, revision: raw().editRevision(handle) }
     }), randomPoolBytes),
     previewProductDelete(ids, options) {
+      const settings = copyProductDeleteOptions(options)
       const targets = copyArray(ids, editEntityId)
-      return publish(copyMutationOptions(options), () => {
+      return publish(settings, () => {
         const active = raw()
-        const [removed, updated, retained, relationships] = active.editRemoveProducts(handle, targets, true)
+        const { groups: [removed, updated, retained, relationships], survivingPartIds } = active.editRemoveProducts(handle, targets, true, settings.cascadeParts)
         const binding = context?.(), schema = binding?.table
         const row = (id: bigint): IfcDeletePlanRow => {
           const entity = binding?.entities.get(id)
@@ -714,16 +726,15 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
           return { id, type, relationship, ...(name ? { name } : {}) }
         }
         const describe = (group: NonNullable<typeof removed>) => ({ count: group.count, rows: group.ids.map(row) })
-        return { revision: active.editRevision(handle), products: targets.map(row), removed: describe(removed!), removedRelationships: describe(relationships!), updated: describe(updated!), retained: describe(retained!) }
+        return { revision: active.editRevision(handle), products: targets.map(row), ...(survivingPartIds && { survivingPartIds }), removed: describe(removed!), removedRelationships: describe(relationships!), updated: describe(updated!), retained: describe(retained!) }
       })
     },
     removeProducts(ids, options) {
-      const targets = copyArray(ids, editEntityId)
-      return publish(copyMutationOptions(options), () => {
-        raw().editRemoveProducts(handle, targets, false)
-        changed()
-        return raw().editRevision(handle)
-      })
+      return removeProducts(ids, options, false).revision
+    },
+    removeProductsWithResult(ids, options) {
+      const { revision, survivingPartIds } = removeProducts(ids, options, true)
+      return { revision, survivingPartIds: survivingPartIds! }
     },
     transaction,
     createTyped(type, attributes, options) {

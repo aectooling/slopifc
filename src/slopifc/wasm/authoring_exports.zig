@@ -262,6 +262,26 @@ fn preflightDelete(context: *anyopaque, _: []const u64, _: []const u64, _: []con
 }
 
 pub export fn slopifc_wasm_edit_remove_products(handle: u32, ptr: [*]const u8, len: u32, preview: u32, out: *align(1) DeletePreview) i32 {
+    return removeProducts(handle, ptr, len, preview, out, null, false);
+}
+
+const DeleteResultV2 = extern struct {
+    preview: DeletePreview,
+    surviving_ptr: u32,
+    surviving_count: u32,
+};
+
+/// Both modes require 2072 writable bytes. Only previews fill the first 2064.
+/// On success the caller owns the complete surviving IDs and releases them
+/// with slopifc_wasm_ids_free(ptr, count). An empty list returns (0, 0).
+pub export fn slopifc_wasm_edit_remove_products_v2(handle: u32, ptr: [*]const u8, len: u32, preview: u32, cascade_parts: u32, output: ?*align(1) DeleteResultV2) i32 {
+    const out = output orelse return editing.failure(error.MalformedValue);
+    if (cascade_parts > 1) return editing.failure(error.MalformedValue);
+    if (mem.validateOutput(DeleteResultV2, out, "invalid product removal output")) |status| return status;
+    return removeProducts(handle, ptr, len, preview, &out.preview, out, cascade_parts == 1);
+}
+
+fn removeProducts(handle: u32, ptr: [*]const u8, len: u32, preview: u32, out: *align(1) DeletePreview, details: ?*align(1) DeleteResultV2, cascade_parts: bool) i32 {
     @import("../edit/memory.zig").last_request = 0;
     const model = switch (models.requireModel(handle, &.{ .open, .editing })) {
         .status => |status| return status,
@@ -295,9 +315,10 @@ pub export fn slopifc_wasm_edit_remove_products(handle: u32, ptr: [*]const u8, l
     }
     const id_mark = model.overlay.?.idCursor();
     var attempt: u8 = 0;
-    const result = while (true) : (attempt += 1) {
+    var result = while (true) : (attempt += 1) {
         break safe.removeProducts(model.overlay.?, model.editBase(), ids, .{
             .dry_run = preview == 1,
+            .cascade_parts = cascade_parts,
             .report_retained = preview == 1,
             .before_commit = .{ .context = model, .run = preflightDelete },
         }, mem.abi_allocator) catch |err| {
@@ -310,6 +331,12 @@ pub export fn slopifc_wasm_edit_remove_products(handle: u32, ptr: [*]const u8, l
     };
     defer result.deinit(mem.abi_allocator);
     if (result.summary) |summary| model.recordPublication(summary);
+    if (details) |output| {
+        const parts = result.surviving_part_ids;
+        output.surviving_ptr = if (parts.len == 0) 0 else mem.offsetOf(parts.ptr);
+        output.surviving_count = @intCast(parts.len);
+        result.surviving_part_ids = &.{};
+    }
     if (preview == 1) {
         for ([_][]const u64{ result.removed_ids, result.updated_ids, result.retained_ids }, 0..) |rows, i| {
             out.counts[i] = @intCast(rows.len);
