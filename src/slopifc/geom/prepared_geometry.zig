@@ -398,7 +398,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             walked: WalkedProduct,
             location: geom.diagnostics.Location,
             deferred_render: bool = false,
-            scaled_ordinal: ?usize = null,
             // Source (or completed mesh for unmeasured paths) -> shared SI upload.
             // Scaling can amplify the same local error differently for every copy.
             // Shared geometry must never supply another occurrence's bound.
@@ -2635,18 +2634,14 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         }
 
         pub fn buildWithContext(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), caller_report: ?*geom.diagnostics.Report, context: BuildContext, batch: ?*BatchControl) RenderBuildError!Result {
-            // Only the completed frame knows the translation left after rebasing.
-            // A failed scale must be baked from source, never from the rounded
-            // master. Recompute bounds and validate every occurrence again, as
-            // the new extrema can move the origin. Each retry removes at least
-            // one retained scale without changing the shared master.
-            var baked: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
-            defer baked.deinit(abi_allocator);
+            // Even a passing scale can move the frame enough to invalidate a
+            // neighbour. Retry the entire frame once from source, restoring the
+            // report and accepted row range before rebuilding bounds and uploads.
             const before = if (caller_report) |r| r.* else null;
             const first = if (batch) |b| b.next_row else 0;
             var end: ?usize = null;
-            while (true) {
-                return buildEntities(abi_allocator, geom_file, .of(&model), flags, cancellation, caller_report, context, batch, &baked, end) catch |err| switch (err) {
+            for ([_]bool{ false, true }) |bake_scaled| {
+                return buildEntities(abi_allocator, geom_file, .of(&model), flags, cancellation, caller_report, context, batch, bake_scaled, end) catch |err| switch (err) {
                     error.RetryScaled => {
                         if (caller_report) |r| r.* = before.?;
                         if (batch) |b| {
@@ -2658,6 +2653,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     else => |failure| return failure,
                 };
             }
+            unreachable;
         }
 
         const Loss = @import("render_matrix.zig").RenderLoss;
@@ -3049,7 +3045,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             return proofs;
         }
 
-        fn buildEntities(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: EntityIndex, flags: u32, cancellation: ?*const std.atomic.Value(u32), caller_report: ?*geom.diagnostics.Report, context: BuildContext, batch: ?*BatchControl, baked: *std.AutoHashMapUnmanaged([2]u64, void), replay_end: ?usize) (RenderBuildError || error{RetryScaled})!Result {
+        fn buildEntities(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: EntityIndex, flags: u32, cancellation: ?*const std.atomic.Value(u32), caller_report: ?*geom.diagnostics.Report, context: BuildContext, batch: ?*BatchControl, bake_scaled: bool, replay_end: ?usize) (RenderBuildError || error{RetryScaled})!Result {
             if (context.auto_glb_frame and batch != null) return error.InvalidOptions;
             // Diagnostics off prepares exactly as best effort, without returning
             // the report: it is never stricter, and failed products are excluded.
@@ -3133,7 +3129,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const unit_scale = units.resolveLength(geom_file).scale_to_metres;
             const opts: geom_scope.ConvertGeomOptions = .{
                 .internal_colors = colors,
-                .internal_bake_scaled = if (baked.count() == 0) null else baked,
+                .internal_bake_scaled = bake_scaled,
                 .scopes = .{
                     .building = flags & prepare_flag_scope_building != 0,
                     .analytical = flags & prepare_flag_scope_analytical != 0,
@@ -3245,6 +3241,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const backing_limit = context.scratch_backing_limit;
             const spatial_batches = replay_end == null and threaded and batch != null and context.stream != null and context.stream.?.spatial_batches and
                 context.frame == null and coordinate_to_origin and exclude_failed_products;
+            var retained_scale = false;
             var product_filter = geom_scope.ProductFilter.init(geom_file, opts);
             for ((if (batch) |b| b.next_row else 0)..(replay_end orelse geom_file.instanceCount())) |entity_index| {
                 if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
@@ -3339,6 +3336,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 // safety check: its instances, source obligations and new shared
                 // uploads are discarded, and orphaned uploads are compacted away.
                 const product_instance_start = temp_instances.items.len;
+                var product_scaled = false;
                 const vertex_checkpoint = vertex_data.checkpoint();
                 const index_checkpoint = indices.checkpoint();
                 // Interning only appends: entries added for this product are
@@ -3382,6 +3380,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     );
                     const rigid = combined.isRigid();
                     const map_rigid = group.map_transform.isRigid();
+                    if (!map_rigid and group.map_sampling_level != null) product_scaled = true;
                     const placement_rigid = group.placement_transform.isRigid();
                     const localize_map = group.map_transform_baked and rigid and map_rigid;
                     const retained_map = !group.map_transform_baked;
@@ -3755,7 +3754,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         .walked = walked,
                         .location = group.diagnosticLocation(),
                         .deferred_render = group.deferred_render,
-                        .scaled_ordinal = if (!map_rigid and group.map_sampling_level != null) group.source_ordinal else null,
                         .double_sided_surface = group.double_sided_surface,
                         .render_upload_error = render_upload_error,
                     });
@@ -3798,6 +3796,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     report.?.excludeProductAt(product.id, failing_location, failureReason(err), walked.outcome, walked.exported, walked.summary);
                     continue;
                 };
+                retained_scale = retained_scale or product_scaled;
                 if (product_bounds[0] <= product_bounds[3]) {
                     const primary_frame = !geom_scope.isFeatureSubtraction(geom_file, product.type_name);
                     for (0..3) |axis| {
@@ -3916,6 +3915,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             var fewest: usize = std.math.maxInt(usize);
             const fixed_frame = if (context.frame) |frame| frame.fixed else false;
             var widths: []const f64 = if (coordinate_to_origin and exclude_failed_products and !fixed_frame) &.{ 65536, 32768, 16384, 8192, 4096 } else &.{};
+            const can_retry_scaled = retained_scale and !bake_scaled;
             matrix_frame: while (true) {
                 for (temp_instances.items) |instance| {
                     var failure_detail: geom.diagnostics.Detail = .precision_loss;
@@ -4034,12 +4034,14 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             break :placement_check;
                         };
                         checked catch |err| {
-                            if (!exclude_failed_products or (err != error.IncompleteGeometry and err != error.GeometryTooLarge)) return sourceFailure(report, err);
+                            if (err != error.IncompleteGeometry and err != error.GeometryTooLarge) return sourceFailure(report, err);
                             const g = instance.geometry_index;
                             const fields = vertex_data.chunks.items[geometry_vertex_chunk_indices.items[g]][@as(usize, geometry_vertex_offsets.items[g]) * vertex_stride ..];
                             const corners = indices.chunks.items[geometry_index_chunk_indices.items[g]][geometry_index_offsets.items[g]..][0..geometry_index_counts.items[g]];
-                            if (err == error.IncompleteGeometry and placement_rounding and
+                            if (exclude_failed_products and err == error.IncompleteGeometry and placement_rounding and
                                 acceptableRender(fields, corners, vertex_stride, geometry_vertex_offsets.items[g], geometry_vertex_counts.items[g], instance.render_upload_error, instance.matrix, serialized, unit_scale, if (frame_rebased) bounds_reference else .{ 0, 0, 0 }, if (frame_rebased) origin_offset else .{ 0, 0, 0 }, true, geometry_bounds.items[6 * @as(usize, g) ..][0..6].*)) continue;
+                            if (can_retry_scaled and err == error.IncompleteGeometry) return error.RetryScaled;
+                            if (!exclude_failed_products) return sourceFailure(report, err);
                             try noteExclusion(abi_allocator, &excluded, instance, failureReason(err), if (err == error.IncompleteGeometry) failure_detail else geom.diagnostics.defaultDetail(failureReason(err)));
                         };
                     }
@@ -4084,7 +4086,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 else
                     null;
                 defer if (proofs) |results| check_allocator.free(results);
-                const previous_baked = baked.count();
                 var final_bounds: FinalBounds = .{};
                 for (temp_instances.items, 0..) |instance, index| {
                     var failure_detail: geom.diagnostics.Detail = if (instance.deferred_render) .render_precision else .precision_loss;
@@ -4113,15 +4114,12 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     };
                     if (try checkFinal(&validation, &final_bounds, instance, index, marker, &render_losses, &failure_detail)) |failure| {
                         const err = failure.reason;
-                        if (err == error.IncompleteGeometry) if (instance.scaled_ordinal) |ordinal| {
-                            try baked.put(abi_allocator, .{ model.expressIdAt(instance.entity_index), ordinal }, {});
-                            continue;
-                        };
+                        if (can_retry_scaled and err == error.IncompleteGeometry) return error.RetryScaled;
                         if (!exclude_failed_products or (err != error.IncompleteGeometry and err != error.GeometryTooLarge)) return sourceFailure(report, err);
                         try noteExclusion(abi_allocator, &excluded, instance, failureReason(err), if (err == error.IncompleteGeometry) failure_detail else geom.diagnostics.defaultDetail(failureReason(err)));
                     }
                 }
-                if (baked.count() != previous_baked) return error.RetryScaled;
+                if (can_retry_scaled and render_losses.count() != 0) return error.RetryScaled;
                 var rejected: usize = 0;
                 if (excluded.count() != 0) for (product_world_bounds.items) |product| {
                     rejected += @intFromBool(product.primary == has_frame_bounds and excluded.contains(product.entity_index));

@@ -498,3 +498,56 @@ test "scaled maps still share when large offsets cancel at the final origin" {
     try testing.expectEqualSlices(u32, &.{ 0, 0 }, result.render_storage.instance_geometry_indices);
     try testing.expectEqual(10, result.render_storage.instance_matrices[0]);
 }
+
+test "scaled maps rebuild the frame when a direct neighbour fails final precision" {
+    // The scaled rightmost vertex moves the midpoint by half a micrometre.
+    // The first case also fails the scale itself. In the other two cases
+    // only the direct neighbour fails, so retrying that item cannot help.
+    inline for (.{
+        .{ "991756.9998002", "1000000.", diagnostics.Mode.strict, 995903.9999001 },
+        .{ "991693.", "999999.0000999", diagnostics.Mode.strict, 995872.0 },
+        .{ "934349.", "999999.00490615", diagnostics.Mode.best_effort, 967200.0 },
+    }) |case| {
+        const bytes = comptime @import("../testing/step_fixture.zig").document("IFC4", &.{
+            context,
+            "#10=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(5.1,0.,0.),(0.,1.,0.)));",
+            "#11=IFCTRIANGULATEDFACESET(#10,$,.F.,((1,2,3)),$);",
+            "#12=IFCSHAPEREPRESENTATION(#3,'Body','Tessellation',(#11));",
+            "#13=IFCREPRESENTATIONMAP(#2,#12);",
+            "#14=IFCCARTESIANPOINT((1000000.,0.,0.));",
+            "#100=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#14,10.,$);",
+            "#101=IFCMAPPEDITEM(#13,#100);",
+            "#103=IFCSHAPEREPRESENTATION(#3,'Body','MappedRepresentation',(#101));",
+            "#104=IFCPRODUCTDEFINITIONSHAPE($,$,(#103));",
+            "#105=IFCMEMBER('a',$,$,$,$,$,#104,$,$);",
+            "#15=IFCCARTESIANPOINT((" ++ case[0] ++ ",0.,0.));",
+            "#110=IFCAXIS2PLACEMENT3D(#15,$,$);",
+            "#111=IFCLOCALPLACEMENT($,#110);",
+            "#116=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(51.,0.,0.),(0.,10.,0.)));",
+            "#117=IFCTRIANGULATEDFACESET(#116,$,.F.,((1,2,3)),$);",
+            "#118=IFCSHAPEREPRESENTATION(#3,'Body','Tessellation',(#117));",
+            "#114=IFCPRODUCTDEFINITIONSHAPE($,$,(#118));",
+            "#115=IFCMEMBER('b',$,$,$,$,#111,#114,$,$);",
+            "#16=IFCCARTESIANPOINT((" ++ case[1] ++ ",0.,0.));",
+            "#120=IFCAXIS2PLACEMENT3D(#16,$,$);",
+            "#121=IFCLOCALPLACEMENT($,#120);",
+            "#126=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,10.,0.)));",
+            "#127=IFCTRIANGULATEDFACESET(#126,$,.F.,((1,2,3)),$);",
+            "#128=IFCSHAPEREPRESENTATION(#3,'Body','Tessellation',(#127));",
+            "#124=IFCPRODUCTDEFINITIONSHAPE($,$,(#128));",
+            "#125=IFCMEMBER('c',$,$,$,$,#121,#124,$,$);",
+        });
+        var file = try parser.parseBytes(a, bytes, "neighbour.ifc");
+        defer file.deinit();
+        var report = diagnostics.Report{ .mode = case[2] };
+        var result = try native.prepare(a, &file, flags | prepared.prepare_flag_coordinate_to_origin, .{ .report = &report });
+        defer result.render_storage.deinit(a);
+        try testing.expectEqual(3, result.render.instance_count);
+        try testing.expectApproxEqAbs(@as(f64, case[3]), result.render_storage.model_origin[0], 1e-9);
+        try testing.expectEqual(3, report.counts.attempted_products);
+        try testing.expectEqual(3, report.counts.exported_products);
+        try testing.expectEqual(3, report.counts.emitted_items);
+        try testing.expectEqual(0, report.observed_count);
+        try testing.expectEqual(null, report.failure);
+    }
+}
