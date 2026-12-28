@@ -279,6 +279,9 @@ const Loft = struct {
     vertices: std.ArrayListUnmanaged(V) = .empty,
     segments: usize = 0,
     steps_per_unit: f64 = 0,
+    following: []const u32,
+    fans: *std.ArrayListUnmanaged(u16),
+    profile_edges: []const u16 = &.{},
 
     fn frame(self: *const Loft, station: f64) !Frame {
         try self.work.spend(self.frame_cost);
@@ -410,17 +413,45 @@ const Loft = struct {
         const limit: usize = if (self.quality) |q| q.max_segments else 4096;
         if (self.segments == limit) return error.GeometryTooLarge;
         try self.addSection(right.points, rf);
-        if (self.steps_per_unit == 0) {
-            self.segments += 1;
-            return;
-        }
         const n = right.points.len;
         const start = self.vertices.items.len - 2 * n;
+        var edges = self.profile_edges;
+        var placed_edges: std.ArrayListUnmanaged(u16) = .empty;
+        defer placed_edges.deinit(self.a);
+        var steps = self.steps_per_unit * (right.station - left.station);
+        if (self.path == .joints) {
+            // A mitre changes the profile edge in space, even when the
+            // profile itself is constant. Test each actual span, including
+            // those introduced by interval() at unauthored bends.
+            const strip = self.vertices.items[start..];
+            var warp: f64 = 0;
+            for (self.following, 0..) |k, j| {
+                const mixed = placedWarp(strip[j], strip[k], strip[n + k], strip[n + j]);
+                if (mixed == 0) continue;
+                try placed_edges.append(self.a, @intCast(j));
+                warp = @max(warp, mixed);
+            }
+            edges = placed_edges.items;
+            if (warp > 0) {
+                const chord = if (self.quality) |q| q.chord_error orelse return error.MalformedGeometry else 0.0005 / self.unit_scale;
+                // A centre fan bounds bilinear interpolation error by
+                // |mixed| / 16. Each longitudinal split scales it by 1/count.
+                steps = warp / (16 * chord);
+            }
+        }
         // Refine the entire strip together to avoid T-junctions.
-        const steps = @max(1, @ceil(self.steps_per_unit * (right.station - left.station)));
+        steps = @max(1, @ceil(steps));
         const available = @min(limit - self.segments, (max_vertices - self.vertices.items.len) / n + 1);
         if (!(steps <= @as(f64, @floatFromInt(available)))) return error.GeometryTooLarge;
         const count: usize = @intFromFloat(steps);
+        const extra = count * edges.len;
+        if (self.vertices.items.len + (count - 1) * n + self.fans.items.len + extra > max_vertices) return error.GeometryTooLarge;
+        if (extra != 0) {
+            try self.fans.ensureUnusedCapacity(self.a, extra);
+            for (0..count) |i| {
+                for (edges) |j| self.fans.appendAssumeCapacity(@intCast(start + i * n + j));
+            }
+        }
         self.segments += count;
         if (count == 1) return;
         _ = try self.vertices.addManyAsSlice(self.a, (count - 1) * n);
@@ -615,8 +646,8 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
     }
     const n = following.items.len;
     const unit_scale = units.resolveLength(file).scale_to_metres;
-    var loft = Loft{ .work = work, .a = a, .file = file, .path = path, .quality = quality, .chord = chord, .unit_scale = unit_scale };
     var fans: std.ArrayListUnmanaged(u16) = .empty;
+    var loft = Loft{ .work = work, .a = a, .file = file, .path = path, .quality = quality, .chord = chord, .unit_scale = unit_scale, .following = following.items, .fans = &fans };
     var pending: []const f64 = switch (path) {
         .alignment => |curve| try breakpoints(file, a, curve),
         .joints => |joints| if (joints.explicit) &.{} else joints.stations,
@@ -666,7 +697,7 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
                 const dot = (p1[0] - u[0]) * (p2[0] - v[0]) + (p1[1] - u[1]) * (p2[1] - v[1]);
                 if (dot <= 0) return error.UnsupportedEntity;
                 const turn = (p1[0] - u[0]) * (p2[1] - v[1]) - (p1[1] - u[1]) * (p2[0] - v[0]);
-                if (@abs(turn) > 1e-10 * dot) {
+                if (path != .joints and @abs(turn) > 1e-10 * dot) {
                     try edges.append(a, @intCast(j));
                     // Component of the edge change normal to the mean edge.
                     const mean = P{ (p1[0] - u[0]) + (p2[0] - v[0]), (p1[1] - u[1]) + (p2[1] - v[1]) };
@@ -680,17 +711,8 @@ fn buildLoft(file: *const parser.IfcFile, a: A, original: Path, areas: []const E
             if (count > 0 and chord == 0)
                 chord = if (quality) |q| q.chord_error orelse return error.MalformedGeometry else 0.0005 / units.resolveLength(file).scale_to_metres;
             loft.steps_per_unit = if (count > 0) warp / (16 * chord * (current.station - prev.station)) else 0;
-            const start = loft.vertices.items.len - n;
+            loft.profile_edges = edges.items;
             try loft.interval(prev, current, previous_frame, frame, &pending);
-            if (count > 0) {
-                const end = loft.vertices.items.len - n;
-                const extra = count * ((end - start) / n);
-                if (loft.vertices.items.len + fans.items.len + extra > max_vertices) return error.GeometryTooLarge;
-                try fans.ensureUnusedCapacity(a, extra);
-                var base = start;
-                while (base < end) : (base += n)
-                    for (edges.items) |j| fans.appendAssumeCapacity(@intCast(base + j));
-            }
         }
         prev = current;
         previous_frame = frame;
@@ -1087,6 +1109,20 @@ const SectionSpanEmitter = struct {
 /// Positive when diagonal a-d encloses more signed volume than diagonal b-e.
 fn quadVolumeDiff(a: V, b: V, d: V, e: V) f64 {
     return vec.dot(vec.cross(vec.sub(d, a), vec.sub(b, a)), vec.sub(e, a));
+}
+
+/// Mixed coefficient of a nonplanar bilinear side. A planar trapezoid
+/// can have unequal diagonals but needs no centre or extra rings. Compare
+/// the scalar triple product to coordinate roundoff times an area scale.
+fn placedWarp(a: V, b: V, d: V, e: V) f64 {
+    const volume = @abs(quadVolumeDiff(a, b, d, e));
+    if (volume == 0) return 0;
+    var magnitude: f64 = 0;
+    for (a ++ b ++ d ++ e) |x| magnitude = @max(magnitude, @abs(x));
+    const across = @max(vec.distance(a, b), vec.distance(e, d));
+    const along = @max(vec.distance(a, e), vec.distance(b, d));
+    if (volume <= 64 * std.math.floatEps(f64) * magnitude * across * along) return 0;
+    return vec.length(vec.sub(vec.sub(d, e), vec.sub(b, a)));
 }
 
 /// Exact maximum Euclidean deviation between a triangulated quad and its bilinear ruled surface.

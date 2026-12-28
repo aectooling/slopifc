@@ -94,6 +94,61 @@ def test_mitre_at_rounded_station(tmp_path, origin, side):
         assert np.linalg.norm(local - corner, axis=1).min() < 3e-7
 
 
+@pytest.mark.parametrize("turn", [-1, 1])
+@pytest.mark.parametrize("rise", [-0.5, 0., 0.5])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_mitre_vertical_offset_volume(tmp_path, turn, rise, explicit):
+    def build(new, point, direction):
+        line = new("IfcPolyline", [point(0.1, 0, 0), point(1.4, 0, 0), point(1.4, 2 * turn, 0)])
+        stations = [(0,), (3.3, None, rise)]
+        if explicit:
+            stations.insert(1, (1.3, None, 0.))
+        return _solid(new, line, stations)
+
+    v, t = _mesh(tmp_path, build)
+    # The mitre transfers equal wedges between legs. Translating each
+    # vertical fibre leaves its height and the plan footprint unchanged.
+    assert _volume(v, t) == pytest.approx(0.2 * 0.1 * 3.3, rel=2e-6)
+    if rise == 0:
+        assert len(v) == 12
+        assert len(t) == 20
+    else:
+        # Every oriented edge has exactly one opposite, including fan spokes.
+        edges = np.concatenate([t[:, [i, (i + 1) % 3]] for i in range(3)])
+        directed = set(map(tuple, edges))
+        assert len(directed) == len(edges)
+        assert all((b, a) in directed for a, b in directed)
+
+
+@pytest.mark.parametrize("side", [-0.2, 0.2])
+def test_mitre_lateral_offset_on_sloping_profile_edge(tmp_path, side):
+    def build(new, point, direction):
+        rail = new("IfcPolyline", [point(0, 0, 0), point(1.3, 0, 0), point(1.3, 2, 0)])
+        corners = [point(-0.1, -0.05), point(0.1, -0.05), point(-0.1, 0.05)]
+        outline = new("IfcPolyline", corners + corners[:1])
+        profile = new("IfcArbitraryClosedProfileDef", E("AREA"), None, outline)
+        places = [_at(new, rail, 0), _at(new, rail, 1.3), _at(new, rail, 3.3, side)]
+        return new("IfcSectionedSolidHorizontal", rail, [profile] * 3, places)
+
+    v, t = _mesh(tmp_path, build)
+    # The 45-degree mitre shortens each leg by the mean lateral
+    # coordinate of its centroid. Only the second leg shifts sideways.
+    centroid = -0.1 / 3
+    assert _volume(v, t) == pytest.approx(0.01 * (3.3 - 2 * centroid - side / 2), rel=2e-6)
+
+
+def test_implicit_mitres_with_changing_height_and_quality(tmp_path):
+    def build(new, point, direction):
+        line = new("IfcPolyline", [point(0, 0, 0), point(2, 0, 0), point(2, 2, 0), point(4, 2, 0)])
+        return _solid(new, line, [(0,), (6, None, 0.9)])
+
+    coarse, fine = [_mesh(tmp_path, build, quality=slopifc.CurveQuality(chord_error_metres=chord))
+                    for chord in (0.002, 0.0005)]
+    for v, t in (coarse, fine):
+        assert _volume(v, t) == pytest.approx(0.12, rel=2e-6)
+    assert len(fine[1]) > len(coarse[1])
+
+
 @pytest.mark.parametrize("start", [1.3, 1.30002])
 def test_survey_mitre_and_distinct_start_cap(tmp_path, start):
     def build(new, point, direction):
