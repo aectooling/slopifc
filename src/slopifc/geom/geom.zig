@@ -4174,7 +4174,7 @@ fn mapBodyItemMeshWithBooleans(
         };
         const legacy_deflection = 0.1 / stretch;
         if (!std.math.isFinite(legacy_deflection) or legacy_deflection <= 0) return error.GeometryTooLarge;
-        var mesh = pure_mesh_mod.tessellateRevolutionWithQuality(
+        var mesh = pure_mesh_mod.tessellateRebasedRevolution(
             mesh_alloc,
             alloc,
             local_loops[0],
@@ -4185,6 +4185,7 @@ fn mapBodyItemMeshWithBooleans(
             legacy_deflection,
             0.5,
             local_quality,
+            .{ .anchor = anchor, .origin = r.axis_pt },
         ) catch |err| fallback: {
             try errors.propagateResource(err);
             break :fallback null;

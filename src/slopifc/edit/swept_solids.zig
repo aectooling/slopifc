@@ -18,24 +18,6 @@ pub const SweepKind = enum(u8) { extrusion, revolution };
 // refuse once placed. Lower it only with new strict preparation evidence.
 const min_revolution_angle: f64 = 0.001;
 
-// Revolution axes must clear the profile by the larger of these two values.
-// The reader samples revolutions with a chord of 0.1 project length units, so
-// triangles beside the axis narrow with the clearance, with finer units and
-// with the profile's distance from the axis. Tangent and near-tangent profiles
-// make them arbitrarily thin, and strict preparation without rebasing then
-// refuses their binary32 placement. Measured with rectangles, circles and
-// I-shapes up to 5 m, quarter and full turns, metre and millimetre projects,
-// direct and mapped products, and placements up to 30 m from the origin, the
-// largest failing clearance was 5 mm in metres and 0.2 m in millimetres for a
-// 5 m profile. Both values cover every measured case with room to spare.
-// The margin covers only these near-axis failures. Small profiles far from
-// their axis or from the origin can still fail strict preparation, a reader
-// limit tracked in the M3 follow-ups of docs/plans/ifc-write-edit.md. The
-// 50 mm floor refuses small-bore elbows (about DN15 to DN50 at 1.5D); revisit
-// it after that reader fix.
-const min_axis_clearance_metres: f64 = 0.05;
-const min_axis_clearance_ratio: f64 = 0.1;
-
 pub const Columns = struct {
     profile_kinds: []const ProfileKind,
     /// Rectangle: width, height. Circle: radius. I-shape: width, depth,
@@ -46,13 +28,8 @@ pub const Columns = struct {
     kinds: []const SweepKind,
     directions: []const c.Vec3,
     /// Per-row revolution axis origins. Must be in the local XY plane.
-    /// May be absent when every row is an extrusion. The axis must clear the
-    /// profile by at least 50 mm, converted to project length units, or a
-    /// tenth of the profile's half-width toward the axis, whichever is larger.
-    /// A polyline's clearance and half-width come from its outline vertices.
-    /// The clearance must also cover the rounding of the axis origin's
-    /// distance from the profile, about 16 machine epsilons of that distance,
-    /// so a far origin cannot round a crossing axis clear.
+    /// May be absent when every row is an extrusion. The entire profile
+    /// must lie in one closed half-plane. Boundary contact is allowed.
     axis_origins: []const c.Vec3 = &.{},
     /// Extrusion depth in project length units or positive revolution angle
     /// in project plane-angle units (radians with the bootstrap units).
@@ -106,48 +83,53 @@ fn profileKey(kind: ProfileKind, parameters: [4]f64, position: u64) !c.Key {
 
 const Row = struct { profile: u64, placement: u64, direction_or_axis: u64 };
 
-/// The profile's centre lies `distance` from the axis, give or take
-/// `uncertainty`, and its support across the axis is `extent` either side.
-const AxisSpan = struct { distance: f64, extent: f64, uncertainty: f64 };
-
-fn axisSpan(kind: ProfileKind, parameters: [4]f64, origin: c.Vec3, direction: c.Vec3) AxisSpan {
-    const normal = .{ -direction[1], direction[0] };
-    const offset = rings.lineOffset(.{ 0, 0 }, .{ origin[0], origin[1] }, normal);
-    // The profile's support along the axis normal. The I-shape has the
-    // rectangle's convex hull, which its flange tips reach.
-    return .{
-        .distance = @abs(offset.value),
-        .uncertainty = offset.uncertainty,
-        .extent = switch (kind) {
-            .circle, .circle_hollow => parameters[0],
-            .rectangle, .i_shape, .rectangle_hollow => @abs(normal[0]) * (parameters[0] / 2) + @abs(normal[1]) * (parameters[1] / 2),
-            .polyline => unreachable,
-        },
+/// A line cuts a connected profile's interior iff the outline reaches
+/// both open half-planes. Segments attain their extrema at vertices. For
+/// centred parametric profiles the outer support suffices, including the
+/// I-shape whose flange tips reach all four corners of its bounding box.
+fn checkRevolutionAxis(kind: ProfileKind, parameters: [4]f64, profile: []const []const rings.Point, origin: c.Vec3, direction: c.Vec3) !void {
+    const nx = -direction[1];
+    const ny = direction[0];
+    const extent = switch (kind) {
+        .circle, .circle_hollow => parameters[0],
+        .rectangle, .i_shape, .rectangle_hollow => @abs(nx) * (parameters[0] / 2) + @abs(ny) * (parameters[1] / 2),
+        .polyline => 0,
     };
+    const centre = [_]rings.Point{.{ 0, 0 }};
+    const points: []const rings.Point = if (kind == .polyline) profile[0] else &centre;
+    var negative = false;
+    var positive = false;
+    var reach: f64 = extent;
+    var ambiguous: f64 = 0;
+    for (points) |point| {
+        // Bound cancellation in the dot product, not distance along the
+        // axis. An axis-aligned edge at x=0 needs no allowance for its y.
+        const x = nx * (point[0] - origin[0]);
+        const y = ny * (point[1] - origin[1]);
+        const offset = x + y;
+        const uncertainty = if (nx == 0 or ny == 0) 0 else revolution_limits.roundoff(@abs(x) + @abs(y) + extent);
+        if (!std.math.isFinite(offset) or !std.math.isFinite(uncertainty)) return error.NonFiniteReal;
+        reach = @max(reach, @abs(offset));
+        negative = negative or offset - extent < -uncertainty;
+        positive = positive or offset + extent > uncertainty;
+        if (negative and positive) return error.RevolutionAxisIntersectsProfile;
+        if (@abs(@abs(offset) - extent) <= uncertainty) ambiguous = @max(ambiguous, uncertainty);
+    }
+    // A remote oblique origin can lose the entire section in subtraction.
+    // Only treat roundoff as contact when it is below mesh resolution.
+    if ((!negative and !positive) or ambiguous > std.math.floatEps(f32) * reach)
+        return error.RevolutionAxisTooCloseToProfile;
 }
-
-/// A polyline outline's span across the axis, centred like `axisSpan`: the
-/// nearest outline vertex lies `distance - extent` from the axis. Segments
-/// reach their nearest point to a line they do not cross at a vertex, so the
-/// vertices decide the clearance, including in concave notches.
-fn polylineSpan(outer: []const rings.Point, origin: c.Vec3, direction: c.Vec3) AxisSpan {
-    const across = rings.span(outer, .{ origin[0], origin[1] }, .{ -direction[1], direction[0] });
-    // A crossing line leaves vertices on both sides: the centre is then
-    // nearer than the extent.
-    return .{ .distance = @abs(across.low + across.high) / 2, .extent = (across.high - across.low) / 2, .uncertainty = across.uncertainty };
-}
-
-const UnitFactors = struct { radians: f64, metres: f64 };
 
 /// The project's unit factors. `graph` is false when the unit assignment
 /// cannot be read; either factor is null when that unit is invalid.
 const Units = struct { graph: bool = true, radians: ?f64 = 1, metres: ?f64 = 1 };
 const bad_graph: Units = .{ .graph = false, .radians = null, .metres = null };
 
-fn revolutionFactors(u: Units) !UnitFactors {
+fn revolutionAngleFactor(u: Units) !f64 {
     if (!u.graph) return error.InvalidRevolutionAngleUnit;
-    const metres = u.metres orelse return error.InvalidRevolutionLengthUnit;
-    return .{ .radians = u.radians orelse return error.InvalidRevolutionAngleUnit, .metres = metres };
+    if (u.metres == null) return error.InvalidRevolutionLengthUnit;
+    return u.radians orelse error.InvalidRevolutionAngleUnit;
 }
 
 fn unitFactors(o: *edit.EditOverlay, base: edit.Base) !Units {
@@ -332,25 +314,14 @@ pub fn addSweptSolids(o: *edit.EditOverlay, base: edit.Base, input: Columns, ids
                 if (input.axis_origins[i][2] != 0) return c.fail(o, error.InvalidRevolutionAxis, .{ .row = row, .column = "axisOrigins" });
                 // Revolutions are authored from a single ring.
                 if (profile.len > 1) return c.fail(o, error.RevolvedProfileVoidsUnsupported, .{ .row = row, .column = "profileRingOffsets", .ring = first_ring + 1 });
-                // A line crosses the connected interior exactly when its
-                // distance is inside the open support interval.
-                const span = if (profile.len == 1)
-                    polylineSpan(profile[0], input.axis_origins[i], direction)
-                else
-                    axisSpan(input.profile_kinds[i], input.profile_parameters[i], input.axis_origins[i], direction);
-                if (!std.math.isFinite(span.distance + span.uncertainty)) return c.fail(o, error.NonFiniteReal, .{ .row = row, .column = "axisOrigins" });
-                // Rounding counts against the profile: an axis crosses only
-                // when it does so beyond the uncertainty, and must clear the
-                // profile by the margin beyond it.
-                if (span.distance + span.uncertainty < span.extent) return c.fail(o, error.RevolutionAxisIntersectsProfile, .{ .row = row, .column = "axisOrigins" });
+                checkRevolutionAxis(input.profile_kinds[i], input.profile_parameters[i], profile, input.axis_origins[i], direction) catch |err|
+                    return c.fail(o, err, .{ .row = row, .column = "axisOrigins" });
                 if (resolved == null) resolved = unitFactors(o, base) catch |err| return c.fail(o, err, .{ .row = row });
-                const factors = revolutionFactors(resolved.?) catch |err| return c.fail(o, err, .{ .row = row });
-                const clearance = @max(min_axis_clearance_metres / factors.metres, min_axis_clearance_ratio * span.extent);
-                if (!(span.distance - span.extent - span.uncertainty >= clearance)) return c.fail(o, error.RevolutionAxisTooCloseToProfile, .{ .row = row, .column = "axisOrigins" });
+                const factor = revolutionAngleFactor(resolved.?) catch |err| return c.fail(o, err, .{ .row = row });
                 // The reader treats angles within the shared tolerance of a
                 // full turn as a full turn. Accept the same range, which also
                 // absorbs round-off in conversion-based degree factors.
-                const radians = amount * factors.radians;
+                const radians = amount * factor;
                 if (radians < min_revolution_angle or radians > revolution_limits.max_angle) return c.fail(o, error.InvalidRevolutionAngle, .{ .row = row, .column = "depthsOrAngles" });
             },
         }

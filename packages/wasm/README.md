@@ -282,10 +282,10 @@ created IDs in row order with the contiguous `firstID` and `recordCount`, the
 Sessions expose the same three methods; they copy the columns when called.
 
 - `edit.addSweptSolids(columns)` returns `solidIDs`: one extruded or revolved
-  profile per row. Rectangle, circle and I-shape profiles are centered on the
-  solid's placement; polyline profiles take an outline and optional voids from
-  the ring columns, in the placement's XY plane. Use `IfcProfileKind` and
-  `IfcSweepKind` for the kind columns.
+  profile per row. Rectangles, circles, their hollow variants and I-shapes
+  are centered on the solid's placement. Polyline profiles take an outline
+  in the placement's XY plane and, for extrusions only, optional voids.
+  Use `IfcProfileKind` and `IfcSweepKind` for the kind columns.
 - `edit.addMappedItems(columns)` returns `representationMap` and
   `mappedItemIDs`: one representation map of the source `items` with an
   identity origin, and one mapped item per `transforms` row. To reuse a map,
@@ -337,9 +337,12 @@ project each reference direction onto the plane perpendicular to Z to define
 local X. Zero and nearly parallel directions are rejected. Typed arrays from other realms and
 subclasses are read through their internal slots.
 
-- **Profiles.** Rectangle parameters are width and height; a circle's is its
-  radius; an I-shape's are width, depth, web thickness and flange thickness.
-  Unused lanes are zero.
+- **Profiles.** A rectangle takes width and height, a circle takes radius,
+  and an I-shape takes width, depth, web thickness and flange thickness.
+  For `rectangleHollow`, give outer width, outer height and wall thickness.
+  For `circleHollow`, give outer radius and wall thickness. The wall must
+  leave a positive opening.
+  Both hollow profiles support extrusion and revolution. Zero unused lanes.
 - **Polyline profiles** have zero parameters and take their rings from three
   columns: `ringPoints` (X, Y pairs), `ringOffsets` (rings + 1 vertex offsets)
   and `profileRingOffsets` (rows + 1 ring offsets). A polyline row's first ring
@@ -360,7 +363,8 @@ subclasses are read through their internal slots.
   geometry preparation, the same as `createTyped`. A
   profile has at most 100,000 corners (points), or 16,384 with voids/holes
   (bounded by 4,000,000 edge comparisons and 16,000,000 sweep steps),
-  and coordinates within the binary32 range. Only extrusions take voids. A voided slab:
+  and coordinates within the binary32 range. Only polyline extrusions
+  accept additional rings. This example makes a slab with an opening.
 
   ```ts
   const { solidIDs: [slab] } = model.edit.addSweptSolids({
@@ -379,12 +383,30 @@ subclasses are read through their internal slots.
   project length units.
 - **Revolutions** take an axis direction with zero Z and an `axisOrigins` row
   in the profile plane. The angle, in project plane-angle units, must lie
-  between 0.001 rad and one full turn after unit conversion. The axis must
-  clear the profile by at least 50 mm, converted to project length units, or a
-  tenth of the profile half-width toward the axis, whichever is larger; a
-  polyline's half-width and clearance come from its outline vertices. Some
-  small profiles far from their axis or the origin can still fail strict
-  preparation; best effort renders them.
+  between 0.001 rad and one full turn after unit conversion. Keep the entire
+  profile on one side of the axis. An edge or a point may touch it, and
+  there is no minimum gap. For an oblique axis, choose a point on the line
+  near the profile to reduce rounding error. Very small features can still
+  lose precision in float32 meshes.
+
+  In metres and radians, this batch makes a disc of radius and height
+  20 mm and a 90° DN40 elbow with a 48.3 mm outside diameter, a 2 mm
+  wall and a bend radius of 1.5 times the outside diameter.
+
+  ```ts
+  const { solidIDs: [disc, elbow] } = model.edit.addSweptSolids({
+    profileKinds: Uint8Array.of(IfcProfileKind.polyline, IfcProfileKind.circleHollow),
+    profileParameters: Float64Array.of(0, 0, 0, 0, 0.02415, 0.002, 0, 0),
+    placements: { positions: new Float64Array(6) },
+    kinds: Uint8Array.of(IfcSweepKind.revolution, IfcSweepKind.revolution),
+    directions: Float64Array.of(0, 1, 0, 0, 1, 0),
+    axisOrigins: Float64Array.of(0, 0, 0, -0.07245, 0, 0),
+    depthsOrAngles: Float64Array.of(2 * Math.PI, Math.PI / 2),
+    ringPoints: Float64Array.of(0, 0, 0.02, 0, 0.02, 0.02, 0, 0.02),
+    ringOffsets: BigUint64Array.of(0n, 4n),
+    profileRingOffsets: BigUint64Array.of(0n, 1n, 1n),
+  })
+  ```
 - **Mapped items** take source items of one representation type, optional
   positive uniform `scales` and optional `mirrored` flags (which reverse the
   frame's Y axis and require explicit axes).
@@ -1042,9 +1064,9 @@ including `property_type_change` errors. `IfcOutOfMemoryError` also exposes `req
 | `invalid_columns` | Builder column type, length, alignment or enum value does not fit the batch; see `column` and `requestIndex`. |
 | `invalid_direction` | Builder direction or axis vector is zero. |
 | `invalid_placement` | Builder frame axes are parallel or nearly parallel. |
-| `invalid_profile` | Profile parameters are non-positive, unused lanes are nonzero, or the I-shape web or flanges do not fit. A polyline ring is degenerate or self-intersecting, a void touches, crosses or lies outside the outline or another void, a coordinate is outside the binary32 range, or the profile has too many points; see `ringIndex`. |
-| `invalid_sweep` | Extrusion direction lies in the profile plane or depth is not positive; revolution axis leaves the plane, angle is outside 0.001 rad to one full turn, or the revolved profile has voids. |
-| `revolution_axis_clearance` | Revolution axis crosses, touches or comes within the required clearance of the profile. |
+| `invalid_profile` | Required dimensions are non-positive, unused lanes are nonzero, a hollow wall leaves no opening, or the I-shape web or flanges do not fit. Polyline errors include degenerate or self-intersecting rings, invalid voids, coordinates outside the binary32 range and excessive point counts. See `ringIndex`. |
+| `invalid_sweep` | Extrusion direction lies in the profile plane or depth is not positive. The revolution axis leaves the plane, the angle is outside 0.001 rad to one full turn, or a revolved polyline has extra rings. |
+| `revolution_axis_clearance` | The axis crosses the profile interior or rounding prevents the builder from determining which side the profile lies on. Boundary contact is allowed. |
 | `invalid_units` | The project length or plane-angle unit cannot be resolved for a revolution, or the length unit for a polyline profile. |
 | `invalid_body_context` | `entityId` is not a 3D Body subcontext. |
 | `invalid_representation` | Builder items are empty, repeated, unsupported geometry, or mix representation types. |
