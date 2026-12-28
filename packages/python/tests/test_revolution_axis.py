@@ -206,3 +206,103 @@ def test_tangent_circle(tmp_path, angle):
     volume = pi * radius**3 * angle
     check_part(path, volume, 2)
     check_oracle(path, volume)
+
+
+@pytest.mark.parametrize("angle", [pi / 2, tau])
+@pytest.mark.parametrize("direction,origin", [((1, 0, 0), (0, 0.01, 0)), ((3, 4, 0), (-0.008, 0.006, 0))])
+@pytest.mark.parametrize("hollow", [False, True])
+def test_tangent_between_circle_samples(tmp_path, angle, direction, origin, hollow):
+    path = tmp_path / "tangent.ifc"
+    write_part(path, 1000, kind=Profile.CIRCLE_HOLLOW if hollow else Profile.CIRCLE,
+               parameters=(0.01, 0.002) if hollow else (0.01,), origin=origin, direction=direction, angle=angle)
+    # A polygon missing the pole may have almost the right volume and still have a bore.
+    expected = pi * (0.01**2 - (0.008**2 if hollow else 0)) * 0.01 * angle
+    with slopifc.open(path) as model:
+        for quality, rel in [(None, 0.065), (slopifc.CurveQuality(0.00005, 0.08), 0.003)]:
+            mesh = model.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict", curve_quality=quality)).instance_mesh(0)
+            assert check_mesh(mesh, 0 if hollow and angle < tau else 2) == pytest.approx(expected, rel=rel)
+            assert np.count_nonzero(np.linalg.norm(mesh.vertices - origin, axis=1) < 1e-8) == (2 if angle == tau else 1)
+
+
+def write_conic(path, shape, gap, angle=tau):
+    # Exercise the reader independently of add_swept_solids, including
+    # crossings that would be rejected by the builder.
+    rx, ry = (0.01, 0.01) if shape in ("circle", "void") else (0.02, 0.01)
+    area_factor = 1.0
+    support = np.hypot(0.8 * rx, 0.6 * ry)
+    with slopifc.create("IFC4") as model:
+        boot = model.bootstrap("Conic", spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
+        with model.transaction() as tx:
+            def new(kind, *args):
+                return slopifc.Ref(tx.create_typed(kind, args))
+
+            area = slopifc.Enumeration("AREA")
+            centre = new("IfcCartesianPoint", [0.003, -0.004])
+            frame = new("IfcAxis2Placement2D", centre, new("IfcDirection", [3., 4.]))
+            if shape == "circle":
+                profile = new("IfcCircleProfileDef", area, None, frame, rx)
+            elif shape == "void":
+                # A phase shift of the outer curve alone would cut this thin wall.
+                inner = rx - 1e-5
+                profile = new("IfcArbitraryProfileDefWithVoids", area, None,
+                              new("IfcCircle", frame, rx), [new("IfcCircle", frame, inner)])
+                area_factor = 1 - (inner / rx)**2
+            elif shape == "derived":
+                transform = new("IfcCartesianTransformationOperator2DnonUniform",
+                                new("IfcDirection", [3., 4.]), None, centre, 2., 1.)
+                profile = new("IfcDerivedProfileDef", area, None, new("IfcCircleProfileDef", area, None, None, ry),
+                              transform, None)
+            elif shape == "curve":
+                profile = new("IfcArbitraryClosedProfileDef", area, None, new("IfcEllipse", frame, rx, ry))
+            else:
+                profile = new("IfcEllipseProfileDef", area, None, frame, rx, ry)
+            origin = new("IfcCartesianPoint", [0., float(-0.004 + support + gap), 0.])
+            axis = new("IfcAxis1Placement", origin, new("IfcDirection", [1., 0., 0.]))
+            position = new("IfcAxis2Placement3D", new("IfcCartesianPoint", [0., 0., 0.]), None, None)
+            solid = tx.create_typed("IfcRevolvedAreaSolid", [profile, position, axis, angle])
+            tx.add_products({
+                "type_names": ["IfcMember"], "containers": [boot.storey], "body_context": boot.body_context,
+                "placements": [(0, 0, 0)], "items": [solid], "item_offsets": [0, 1],
+            })
+        model.save(path)
+    return pi * rx * ry * area_factor * (support + gap) * angle
+
+
+@pytest.mark.parametrize("angle", [pi / 2, tau])
+def test_tangent_thin_circular_void(tmp_path, angle):
+    path = tmp_path / "thin.ifc"
+    volume = write_conic(path, "void", 0, angle)
+    # This chord error requires 18 outer segments but only 17 inner ones.
+    # Even with a shared start point, mismatched polygons cross the 10 µm wall.
+    quality = slopifc.CurveQuality(0.00017018, 0.4, 25)
+    with slopifc.open(path) as model:
+        mesh = model.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict", curve_quality=quality)).instance_mesh(0)
+        assert check_mesh(mesh, 2 if angle == tau else 0) == pytest.approx(volume, rel=0.045)
+
+
+@pytest.mark.parametrize("shape", ["circle", "ellipse", "curve", "void", "derived"])
+def test_conic_support_between_samples(tmp_path, shape):
+    path = tmp_path / "conic.ifc"
+    for gap, chi in [(0, 2), (1e-6, 0)]:
+        volume = write_conic(path, shape, gap)
+        check_part(path, volume, chi)
+    write_conic(path, shape, -1e-6)
+    with slopifc.open(path) as model:
+        with pytest.raises(slopifc.GeometryError):
+            model.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))
+        g = model.prepare_geometry(slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=4))
+        assert len(g.instances) == 0
+        assert g.report["records"][0]["detail"] == "invalid_dimension"
+
+
+def test_tangent_sampling_respects_segment_limit(tmp_path):
+    path = tmp_path / "budget.ifc"
+    write_part(path, 1, kind=Profile.CIRCLE, parameters=(0.01,), direction=(1, 0, 0), origin=(0, 0.01, 0))
+    with slopifc.open(path) as model:
+        # ceil(tau / 0.35) = 18 for both the profile and the sweep.
+        quality = slopifc.CurveQuality(0.0005, 0.35, 18)
+        mesh = model.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict", curve_quality=quality)).instance_mesh(0)
+        assert len(mesh.vertices) == 17 * 18 + 2
+        g = model.prepare_geometry(slopifc.GeometryOptions(
+            diagnostics="best_effort", diagnostic_capacity=4, curve_quality=slopifc.CurveQuality(0.0005, 0.35, 17)))
+        assert g.report["records"][0]["reason"] == "resource_limit"

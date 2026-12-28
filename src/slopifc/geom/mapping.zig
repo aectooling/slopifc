@@ -1940,6 +1940,11 @@ pub fn mapRevolvedAreaSolidWithQuality(file: *const IfcFile, alloc: std.mem.Allo
         return error.MalformedGeometry;
     }
 
+    if (!try @import("revolution_conic.zig").alignContact(alloc, file, prof, profile.outer, profile.inner, axis_loc, axis_dir, profileBasis2, Conic.read)) {
+        diagnostics.noteDetail(issues, .invalid_geometry, .invalid_dimension, solid.id);
+        return error.MalformedGeometry;
+    }
+
     const axis_pt_world = vec.add(basis.origin, mapVec3(basis, axis_loc));
     const axis_dir_world = mapVec3(basis, axis_dir);
 
