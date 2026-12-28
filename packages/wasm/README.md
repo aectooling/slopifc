@@ -1652,6 +1652,14 @@ limit applies to each live preparation and to the clash scene separately.
 
 ## Clash detection
 
+Source sessions keep instance translations in double precision for clash checks,
+including edited models and separately selected representations. This costs
+24 bytes per instance in clash preparation and in sealed renders with a semantic
+index. Render matrices and mesh vertices remain float32. `runtime.detectClashes`
+uses the supplied render buffers as provided. Older WASM binaries without the
+translation exports use float32 matrices. Geometry limits and clash tolerances
+are unchanged.
+
 `await session.detectClashes(options)` checks prepared geometry for hard
 interpenetration and clearance clashes. By default it excludes related pairs
 with `ignoreHosted: true` (bit `1`), `ignorePathConnected: true` (bit `2`),

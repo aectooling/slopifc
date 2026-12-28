@@ -42,12 +42,16 @@ export function prepareEditedGeometry(
   origin?: ArrayLike<number>,
   source?: number | RawLivePin,
   selector?: ResolvedRepresentation,
+  onClashTranslations?: (offsets: Float64Array) => void,
 ): IfcEditedGeometry {
   const pin = source === undefined ? pinCurrent(raw, handle, expected) : undefined
   const revision = source ?? pin!
   return withCleanup(() => {
     const batch = raw.livePrepare(handle, typeof revision === 'number' ? revision : revision.id, flags, ids, cap, typeof revision === 'number' ? undefined : revision.owner, origin, selector)
-    const renderData = withCleanup(() => createOwnedBatchRenderData(liveBatchReader(raw), memory, batch), () => raw.liveCloseBatch(batch))
+    const renderData = withCleanup(() => {
+      onClashTranslations?.(raw.liveClashTranslations(handle, batch))
+      return createOwnedBatchRenderData(liveBatchReader(raw), memory, batch)
+    }, () => raw.liveCloseBatch(batch))
     const stats = raw.liveStats(handle)
     return Object.freeze({
       renderData,

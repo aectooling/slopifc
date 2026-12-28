@@ -920,6 +920,7 @@ pub const Scope = union(enum) {
 };
 
 pub const Options = struct {
+    clash_translations: bool = false,
     flags: u32,
     scope: Scope,
     quality: ?curve_quality.Options = null,
@@ -1184,7 +1185,7 @@ fn withOutcome(preflight: Admission, outcome: anytype) Admission {
 }
 
 fn build(comptime Impl: type, allocator: std.mem.Allocator, file: *IfcFile, borrow: *const pin.Borrow, options: Options, selection: ?[]const u64, counts: Impl.MappedCounts, outcome: *Impl.CacheOutcome) !Impl.Result {
-    return Impl.buildScoped(allocator, file, Lookup{ .borrow = borrow }, options.flags, options.cancellation, selection, options.report, options.quality, counts, outcome, options.frame) catch |err| {
+    return Impl.buildScoped(allocator, file, Lookup{ .borrow = borrow }, options.flags, options.cancellation, selection, options.report, options.quality, counts, outcome, options.frame, .{ .clash_translations = options.clash_translations }) catch |err| {
         if (options.report) |r| switch (err) {
             error.OutOfMemory => r.fatal(.out_of_memory),
             error.GeometryTooLarge => r.fatal(.resource_limit),

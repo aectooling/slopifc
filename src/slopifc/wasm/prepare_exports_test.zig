@@ -68,6 +68,22 @@ test "prepare seals the model and publishes identity columns" {
     try testing.expectEqual(@as(u32, 0), ids_ptr);
 }
 
+test "sealed render with a semantic index retains clash translations" {
+    const handle = try openTestModel(@embedFile("../testing/geometry.ifc.txt"));
+    defer _ = slopifc_wasm_close(handle);
+    const flags = prepare_flag_render | prepare_flag_scope_building | prepare_flag_coordinate_to_origin |
+        @import("prepare_exports.zig").prepare_flag_semantic_index;
+    try testing.expectEqual(ok, slopifc_wasm_prepare(handle, flags));
+    const model = resolve(handle).?;
+    try testing.expect(model.semantic_index != null);
+    try testing.expect(model.render.instance_count > 0);
+    const storage = &model.render_storage;
+    try testing.expectEqual(3 * model.render.instance_count, storage.clash_translations.len);
+    for (storage.clash_translations, 0..) |value, i| {
+        try testing.expectEqual(storage.instance_matrices[16 * (i / 3) + 12 + i % 3], @as(f32, @floatCast(value)));
+    }
+}
+
 test "native and WASM geometry produce identical owned columns" {
     const native = @import("../native_geometry.zig");
     const source = @embedFile("../testing/geometry.ifc.txt");
@@ -115,6 +131,7 @@ test "native and WASM geometry produce identical owned columns" {
                 try testing.expectEqualSlices(std.meta.Elem(@TypeOf(ac)), bc[0..bs.len], ac[0..@intCast(as.len)]);
             }
         }
+        try testing.expectEqual(0, expected.clash_translations.len);
         inline for (@typeInfo(RenderStorage).@"struct".field_names) |field_name| {
             if (comptime !std.mem.eql(u8, field_name, "vertex_chunks") and
                 !std.mem.eql(u8, field_name, "index_chunks"))

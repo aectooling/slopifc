@@ -2526,7 +2526,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         /// `buildSelectedReportedQuality` except that cache admission uses the
         /// revision's whole-model mapped counts, as a save/reopen would see
         /// them, rather than the rows present in the scoped projection.
-        pub fn buildScoped(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options, counts: MappedCounts, outcome: ?*CacheOutcome, frame: ?*RenderFrame) RenderBuildError!Result {
+        pub fn buildScoped(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options, counts: MappedCounts, outcome: ?*CacheOutcome, frame: ?*RenderFrame, execution: Execution) RenderBuildError!Result {
             if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
             var selected: std.AutoHashMapUnmanaged(u64, void) = .empty;
             defer selected.deinit(abi_allocator);
@@ -2567,6 +2567,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .colors = &colors,
                 .selection = if (express_ids == null) null else &selected,
                 .frame = frame,
+                .execution = execution,
             }, null);
         }
 

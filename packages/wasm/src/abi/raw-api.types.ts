@@ -95,6 +95,8 @@ export interface WasmAbiExports {
   slopifc_wasm_edit_clash_scene_alloc?: (scene: number, bytes: number, out: number) => number
   slopifc_wasm_edit_clash_scene_free?: (scene: number, ptr: number) => number
   slopifc_wasm_edit_clash_scene_add_buffers?: (scene: number, desc: number, view: number) => number
+  slopifc_wasm_edit_clash_translations?: (handle: number, batch: number, out: number) => number
+  slopifc_wasm_edit_clash_scene_add_prepared?: (scene: number, desc: number, view: number, spans: number) => number
   slopifc_wasm_edit_clash_run?: (scene: number, request: number, out: number) => number
   slopifc_wasm_edit_clash_job_info?: (job: number, out: number) => number
   slopifc_wasm_edit_clash_summary?: (job: number, out: number) => number
