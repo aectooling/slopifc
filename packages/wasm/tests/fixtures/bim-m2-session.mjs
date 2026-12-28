@@ -165,6 +165,17 @@ try {
   await session.undo()
   assert.deepEqual(await session.save(), original)
   await rejects(session.removeProductsWithResult(ids, { expectedRevision: preview.revision }), 'stale_revision')
+    const current = await session.getRevision()
+    const stale = { expectedRevision: preview.revision, cascadeParts: true }
+    const targets = [...ids]
+    Object.defineProperty(targets, 0, { get() { stale.expectedRevision = current; return ids[0] } })
+    await rejects(session.removeProducts(targets, stale), 'stale_revision')
+    await rejects(session.removeProductsWithResult(ids, {
+      expectedRevision: preview.revision,
+      get cascadeParts() { this.expectedRevision = current; return true },
+    }), 'stale_revision')
+    assert.equal(await session.getRevision(), current)
+    assert.deepEqual(await session.save(), original)
   await assert.rejects(session.removeProducts(ids, { cascadeParts: 'true' }), /cascadeParts/)
   let reads = 0
   const cascade = await session.previewProductDelete(ids, { get cascadeParts() { reads++; return true } })

@@ -107,8 +107,10 @@ function copySessionEdit(call: SessionEditCall): SessionEditCall {
   switch (call.method) {
     case 'previewProductDelete':
     case 'removeProducts':
-    case 'removeProductsWithResult':
-      return { method: call.method, args: [structuredClone(call.args[0]), copyProductDeleteOptions(call.args[1])] }
+    case 'removeProductsWithResult': {
+      const options = copyProductDeleteOptions(call.args[1])
+      return { method: call.method, args: [structuredClone(call.args[0]), options] }
+    }
     case 'placeGeometry':
     case 'replaceProductGeometry': {
       const options = call.args[1]

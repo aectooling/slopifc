@@ -686,8 +686,8 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
     }
   }
   function removeProducts(ids: readonly (number | bigint)[], options: IfcProductDeleteOptions | undefined, detailed: boolean) {
-    const targets = copyArray(ids, editEntityId)
     const settings = copyProductDeleteOptions(options)
+    const targets = copyArray(ids, editEntityId)
     return publish(settings, () => {
       const { survivingPartIds } = raw().editRemoveProducts(handle, targets, false, settings.cascadeParts, detailed)
       changed()
@@ -706,8 +706,8 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
       return { fields, revision: raw().editRevision(handle) }
     }), randomPoolBytes),
     previewProductDelete(ids, options) {
-      const targets = copyArray(ids, editEntityId)
       const settings = copyProductDeleteOptions(options)
+      const targets = copyArray(ids, editEntityId)
       return publish(settings, () => {
         const active = raw()
         const { groups: [removed, updated, retained, relationships], survivingPartIds } = active.editRemoveProducts(handle, targets, true, settings.cascadeParts)

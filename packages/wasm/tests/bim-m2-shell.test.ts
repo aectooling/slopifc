@@ -632,6 +632,15 @@ it('reports nested ports and protects shared parts across the whole selection', 
     expect(e.save()).toEqual(before)
     expect(() => e.removeProductsWithResult([21], { expectedRevision: revision, cascadeParts: true }))
       .toThrowError(expect.objectContaining({ code: 'stale_revision' }))
+    const stale = { expectedRevision: revision, cascadeParts: true }
+    const targets = [21]
+    Object.defineProperty(targets, 0, { get() { stale.expectedRevision = e.getRevision(); return 21 } })
+    expect(() => e.removeProducts(targets, stale)).toThrowError(expect.objectContaining({ code: 'stale_revision' }))
+    expect(() => e.removeProductsWithResult([21], {
+      expectedRevision: revision,
+      get cascadeParts() { this.expectedRevision = e.getRevision(); return true },
+    })).toThrowError(expect.objectContaining({ code: 'stale_revision' }))
+    expect(e.save()).toEqual(before)
     for (const cascadeParts of [1, 'false', null] as unknown as boolean[]) {
       expect(() => e.removeProducts([21], { cascadeParts })).toThrow(/cascadeParts/)
     }

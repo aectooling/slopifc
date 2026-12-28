@@ -98,10 +98,12 @@ export interface IfcProductDeleteOptions extends IfcMutationOptions {
   cascadeParts?: boolean
 }
 export function copyProductDeleteOptions(options?: IfcProductDeleteOptions) {
+  // Capture the revision before caller-controlled cascade and ID getters run.
+  const mutation = copyMutationOptions(options)
   const cascadeParts = options?.cascadeParts
   if (cascadeParts !== undefined && typeof cascadeParts !== 'boolean')
     throw new IfcInvalidArgumentError('cascadeParts must be a boolean.')
-  return { ...copyMutationOptions(options), cascadeParts: cascadeParts === true }
+  return { ...mutation, cascadeParts: cascadeParts === true }
 }
 export interface IfcProductDeleteResult {
   revision: bigint
