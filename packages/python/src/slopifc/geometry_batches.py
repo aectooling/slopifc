@@ -6,12 +6,45 @@ from ._cleanup import finalize
 import ctypes
 import functools
 import threading
-from dataclasses import dataclass
+from bisect import bisect_right
+from dataclasses import dataclass, field
+from itertools import accumulate
 from numbers import Integral
 
 from . import _lib, _OWNED_GEOMETRY_ITERATOR
-from .geometry import (GeometryOptions, GeometryReport, ProductCounts, _Descriptor, _Options, _RetainedOwner,
-                       _check_workers, _configure, _copy_geometry, _native_options, _raise_status, _report_dict)
+from .geometry import (Geometry, GeometryOptions, GeometryReport, Mesh, ProductCounts, _Descriptor, _Options,
+                       _RetainedOwner, _check_workers, _configure, _copy_geometry, _index, _native_options,
+                       _raise_status, _report_dict)
+
+
+@dataclass(frozen=True)
+class GeometryFrames:
+    """Owned snapshots in pull order, with final totals and diagnostics."""
+
+    frames: tuple[Geometry, ...]
+    products: ProductCounts
+    report: GeometryReport
+    _offsets: tuple[int, ...] = field(init=False, repr=False)
+
+    def __post_init__(self):
+        sizes = (len(frame.instances) for frame in self.frames)
+        object.__setattr__(self, "_offsets", tuple(accumulate(sizes, initial=0)))
+
+    @property
+    def instance_count(self) -> int:
+        """Number of instances across frames. A product may have several."""
+        return self._offsets[-1]
+
+    def locate_instance(self, index: int) -> tuple[int, int]:
+        """Map a zero-based global instance index to (frame index, local index)."""
+        index = _index(index, self.instance_count)
+        frame = bisect_right(self._offsets, index) - 1
+        return frame, index - self._offsets[frame]
+
+    def instance_mesh(self, index: int, *, world_coordinates: bool = True) -> Mesh:
+        """Materialize an instance in world metres or its frame's local coordinates."""
+        frame, local = self.locate_instance(index)
+        return self.frames[frame].instance_mesh(local, world_coordinates=world_coordinates)
 
 
 @dataclass(frozen=True)
