@@ -1817,7 +1817,9 @@ void slopifc_native_clash_report_close(SlopIfcClashReport *report);
 #ifdef __cplusplus
 }
 #endif
-#if defined(__cplusplus)
+#if defined(__wasm32__)
+/* A static WebAssembly build has 32-bit pointers, so these sizes do not hold. */
+#elif defined(__cplusplus)
 #define SLOPIFC_LAYOUT_ASSERT static_assert
 #define SLOPIFC_LAYOUT_ALIGNOF alignof
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L

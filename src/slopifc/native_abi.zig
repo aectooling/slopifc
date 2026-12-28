@@ -343,12 +343,14 @@ pub export fn slopifc_native_validation_close(result: ?*Validation) void {
     }
 }
 comptime {
-    std.debug.assert(@sizeOf(Text) == 32);
-    std.debug.assert(@sizeOf(Value) == 96);
-    std.debug.assert(@sizeOf(Entity) == 64);
-    std.debug.assert(@sizeOf(TypeCount) == 48);
-    std.debug.assert(@offsetOf(Value, "value") == 16);
-    std.debug.assert(@offsetOf(Entity, "type_name_ptr") == 32);
+    if (@sizeOf(usize) == 8) {
+        std.debug.assert(@sizeOf(Text) == 32);
+        std.debug.assert(@sizeOf(Value) == 96);
+        std.debug.assert(@sizeOf(Entity) == 64);
+        std.debug.assert(@sizeOf(TypeCount) == 48);
+        std.debug.assert(@offsetOf(Value, "value") == 16);
+        std.debug.assert(@offsetOf(Entity, "type_name_ptr") == 32);
+    }
 }
 
 test "native ABI statuses, borrowed descriptors, bulk metadata and owned bytes" {

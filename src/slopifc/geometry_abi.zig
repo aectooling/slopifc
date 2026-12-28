@@ -53,7 +53,7 @@ pub const OptionsV2 = extern struct {
             (bits & 2 != 0) != (self.context_id != 0) or (bits & 4 != 0) != (self.target_scale != 0))
             return error.InvalidOptions;
         const result: Selector = .{
-            .identifier = if (self.identifier) |ptr| ptr[0..self.identifier_len] else null,
+            .identifier = if (self.identifier) |ptr| ptr[0..@intCast(self.identifier_len)] else null,
             .context_id = if (bits & 2 != 0) self.context_id else null,
             .target_scale = if (bits & 4 != 0) self.target_scale else null,
         };
@@ -252,12 +252,13 @@ pub export fn slopifc_native_geometry_bodies(descriptor: ?*const geometry.Render
     if (d.abi_version != 2 or d.descriptor_size != @sizeOf(geometry.RenderDescriptor) or count != d.instance_count)
         return fail(error.InvalidOptions);
     if (count != 0 and (closed == null or area == null or volume == null)) return fail(error.InvalidOptions);
+    const n: usize = @intCast(count);
     geometry.bodies(
         allocator,
         d,
-        if (count == 0) &.{} else closed.?[0..count],
-        if (count == 0) &.{} else area.?[0..count],
-        if (count == 0) &.{} else volume.?[0..count],
+        if (n == 0) &.{} else closed.?[0..n],
+        if (n == 0) &.{} else area.?[0..n],
+        if (n == 0) &.{} else volume.?[0..n],
     ) catch |err| {
         c.setLastError("body measurement failed: {s}", .{@errorName(err)});
         return if (err == error.OutOfMemory) 5 else if (err == error.InvalidGeometry) 1 else 8;
@@ -314,11 +315,13 @@ pub export fn slopifc_native_geometry_report_close(report: ?*reports.Owned) void
     if (report) |r| r.destroy();
 }
 
+// The published layouts are those of 64-bit targets. A 32-bit build is for WebAssembly.
 comptime {
-    std.debug.assert(@sizeOf(usize) == 8);
-    std.debug.assert(@sizeOf(Options) == 64);
-    std.debug.assert(@sizeOf(OptionsV2) == 104 and @offsetOf(OptionsV2, "identifier") == 72);
-    std.debug.assert(@offsetOf(Options, "express_ids") == 40);
+    if (@sizeOf(usize) == 8) {
+        std.debug.assert(@sizeOf(Options) == 64);
+        std.debug.assert(@sizeOf(OptionsV2) == 104 and @offsetOf(OptionsV2, "identifier") == 72);
+        std.debug.assert(@offsetOf(Options, "express_ids") == 40);
+    }
 }
 
 test "errors clear both outputs and owned buffers survive file close" {

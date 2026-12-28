@@ -1,4 +1,4 @@
-/* Native geometry ABI v2, exported by the native and the Python library. 64-bit targets. See docs/native-geometry.md. */
+/* Native geometry ABI v2, exported by the native and the Python library. 64-bit targets and, linked statically, wasm32. See docs/native-geometry.md. */
 #ifndef SLOPIFC_GEOMETRY_H
 #define SLOPIFC_GEOMETRY_H
 #include <stdint.h>
@@ -58,7 +58,9 @@ typedef struct {
 } SlopIfcRenderDescriptor;
 
 /* Layout assertions also run in native consumer builds. */
-#if defined(__cplusplus)
+#if defined(__wasm32__)
+/* A static WebAssembly build has 32-bit pointers, so these sizes do not hold. */
+#elif defined(__cplusplus)
 static_assert(sizeof(void *) == 8, "geometry ABI requires a 64-bit target");
 static_assert(sizeof(SlopIfcSpan) == 16, "SlopIfcSpan layout mismatch");
 static_assert(sizeof(SlopIfcRenderDescriptor) == 512, "geometry descriptor layout mismatch");
@@ -199,7 +201,9 @@ const SlopIfcRenderDescriptor *slopifc_native_geometry_batch_descriptor(const Sl
 /* Products with one or more opening fallbacks, even with diagnostics off. */
 uint64_t slopifc_native_geometry_batch_opening_fallbacks(const SlopIfcGeometryBatch *handle);
 void slopifc_native_geometry_batch_close(SlopIfcGeometryBatch *batch);
-#if defined(__cplusplus)
+#if defined(__wasm32__)
+/* A static WebAssembly build has 32-bit pointers, so these sizes do not hold. */
+#elif defined(__cplusplus)
 static_assert(sizeof(SlopIfcGeometryOptions)==64 && sizeof(SlopIfcGeometryBatchLimits)==48 && sizeof(SlopIfcGeometryBatchMemory)==80, "batch ABI sizes");
 static_assert(sizeof(SlopIfcGeometryOptionsV2)==104 && offsetof(SlopIfcGeometryOptionsV2, identifier)==72, "geometry selector layout");
 static_assert(sizeof(SlopIfcCurveQuality)==32 && offsetof(SlopIfcCurveQuality, chord_error_metres)==8, "quality ABI layout");

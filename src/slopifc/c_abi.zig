@@ -123,10 +123,10 @@ pub const ValueDescriptor = extern struct {
     integer: i64,
     real: f64,
     text_ptr: ?[*]const u8,
-    text_len: usize,
+    text_len: u64,
     ref_id: u64,
     binary_ptr: ?[*]const u8,
-    binary_len: usize,
+    binary_len: u64,
     bit_length: u64,
 };
 /// SlopIfcValue. It is here because native_abi.zig would add its exports to the Python library.
@@ -461,7 +461,7 @@ pub export fn slopifc_python_text(file: ?*NativeFile, id: u64, name: ?[*:0]const
         if (slopifc_python_query_named_value(file, id, wanted, &value) < 0) return null;
     } else if (slopifc_entity_query_value(file, id, &.{index}, 1, &value) != VALUE_STATUS.ok) return null;
     if (value.kind != KIND.string or value.text_len >= text_buffer.len) return null;
-    const text = if (value.text_ptr) |pointer| pointer[0..value.text_len] else "";
+    const text = if (value.text_ptr) |pointer| pointer[0..@intCast(value.text_len)] else "";
     if (std.mem.indexOfScalar(u8, text, 0) != null) return null;
     @memcpy(text_buffer[0..text.len], text);
     text_buffer[text.len] = 0;

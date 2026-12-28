@@ -144,6 +144,23 @@ pub fn build(b: *std.Build) void {
     });
     b.step("native-test", "Test the public native ABI").dependOn(&b.addRunArtifact(native_tests).step);
 
+    // The same C interface as a static library for a program that is itself
+    // compiled to WebAssembly, such as slopifc-authoring in a browser.
+    const native_wasm_lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "slopifc_native",
+        .root_module = b.createModule(.{
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
+            .optimize = .fast,
+            .root_source_file = b.path("src/slopifc/native_abi.zig"),
+            .link_libc = true,
+            .single_threaded = true,
+            .strip = true,
+        }),
+    });
+    const native_wasm_install = b.addInstallFile(native_wasm_lib.getEmittedBin(), "wasm/slopifc_native.wasm.a");
+    b.step("native-wasm", "Build the public native interface as a static wasm32-wasi library").dependOn(&native_wasm_install.step);
+
     // Python ctypes shared library (parser and native geometry)
     const py_mod = b.createModule(.{
         .target = target,

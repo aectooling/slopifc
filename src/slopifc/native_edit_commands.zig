@@ -60,7 +60,7 @@ pub const Command = extern struct {
 
 comptime {
     // Mirrored by the SLOPIFC_LAYOUT_ASSERT block in slopifc_native.h.
-    std.debug.assert(@sizeOf(Command) == 152 and @offsetOf(Command, "express_id") == 56 and
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Command) == 152 and @offsetOf(Command, "express_id") == 56 and
         @offsetOf(Command, "property_options") == 120 and @offsetOf(Command, "attribute_options") == 144);
 }
 

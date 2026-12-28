@@ -55,7 +55,13 @@ pub const Exact = struct {
     }
 
     pub fn magnitude(self: Exact) f64 {
-        return @as(f64, @floatFromInt(@abs(self.sum))) * 0x1p-447;
+        // WebAssembly cannot convert this width. The top 64 bits round the same
+        // when their last bit says that something was cut off.
+        const n = @abs(self.sum);
+        const cut = @bitSizeOf(Wide) - @as(u32, @clz(n)) -| 64;
+        const top: u64 = @truncate(n >> @intCast(cut));
+        const rest = @intFromBool(@ctz(n) < cut);
+        return std.math.ldexp(@as(f64, @floatFromInt(top | rest)), @as(i32, @intCast(cut)) - 447);
     }
 };
 
@@ -69,4 +75,19 @@ test "exact body determinant preserves the smallest product across large cancell
     exact.add(.{ -tiny, 0, 0 }, .{ 0, tiny, 0 }, .{ 0, 0, tiny });
     exact.add(.{ 0, large, 0 }, .{ large, 0, 0 }, .{ 0, 0, large });
     try std.testing.expectEqual(@as(f64, 0x1p-447), exact.magnitude());
+}
+
+test "a magnitude rounds like the whole integer" {
+    if (@import("builtin").target.cpu.arch.isWasm()) return error.SkipZigTest;
+    var random = std.Random.DefaultPrng.init(7);
+    for (0..20000) |i| {
+        var words: [14]u64 = undefined;
+        for (&words) |*w| w.* = random.random().int(u64);
+        const whole: Wide = @bitCast(words);
+        var n = whole >> @intCast(34 + i % 862);
+        // Close to halfway between two numbers.
+        if (i % 3 == 0) n &= ~(@as(Wide, 0x3ff) << 20);
+        const exact: Exact = .{ .sum = n };
+        try std.testing.expectEqual(@as(f64, @floatFromInt(@abs(n))) * 0x1p-447, exact.magnitude());
+    }
 }

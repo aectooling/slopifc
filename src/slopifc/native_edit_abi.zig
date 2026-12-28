@@ -697,7 +697,7 @@ fn helperContext(owned: *Error, context: Context) void {
         const bytes = @field(v, field);
         if (bytes.ptr) |ptr| {
             const start = @intFromPtr(ptr) - @intFromPtr(&owned.strings);
-            if (start < owned.strings.len) used = @max(used, start + bytes.len);
+            if (start < owned.strings.len) used = @max(used, start + @as(usize, @intCast(bytes.len)));
         }
     }
     var spare: []u8 = owned.strings[used..];
