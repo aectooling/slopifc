@@ -64,6 +64,7 @@ export function engineFromModule(
   module: WebAssembly.Module,
   options: CreateSlopIfcOptions,
   stackBytes = WASM_STACK_BYTES,
+  roofQuery?: typeof import('./roof-at.js').roofAt,
 ): SlopIfcEngine {
   const layout = planMemoryLayout(
     readModuleMemoryInfo(module),
@@ -93,7 +94,7 @@ export function engineFromModule(
       return createIfcModel(raw, memory, opened.handle, {
         ...opened.info,
         sourceName,
-      })
+      }, roofQuery)
     },
     async createModel(options = {}) {
       checkOptionKeys(options, createModelKeys, 'createModel()')
@@ -103,7 +104,7 @@ export function engineFromModule(
       if (typeof timestamp !== 'string') namedEditError('invalid_value', 'createModel timestamp must be an ISO 8601 string.', {}, 'Pass an ISO 8601 date-time string, or omit timestamp to use the current time.')
       const raw = await instantiateSlopIfc(module, layout)
       const { handle, info } = raw.createModel(schemaID, timestamp)
-      return createIfcModel(raw, raw.memory, handle, { ...info, sourceName: 'model.ifc' })
+      return createIfcModel(raw, raw.memory, handle, { ...info, sourceName: 'model.ifc' }, roofQuery)
     },
     async convert(input, options) {
       const model = await engine.open(input)
