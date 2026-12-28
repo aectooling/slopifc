@@ -57,6 +57,7 @@ class UpdateWall(_Wall, total=False):
     base_z: float
     thickness: float
     height: float
+    joints: Literal["keep", "part"]
 
 
 class _JoinOptions(_Creation, total=False):
@@ -148,6 +149,17 @@ class MoveToStorey(_Storey, _MoveOptions):
     """
 
     ids: Sequence[EntityId]
+
+
+class MoveElements(TypedDict):
+    """Translate roots and owned dependents in world axes and project units.
+
+    Output ids echo the roots. Each parted joint has relation_id, moved_id
+    and outside_id. Both ends retain their cuts.
+    """
+
+    ids: Sequence[EntityId]
+    by: tuple[float, float, float] | list[float]
 
 
 class GridAxis(TypedDict):

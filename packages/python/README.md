@@ -128,6 +128,34 @@ The same interface accepts `create_slab`, `create_roof`, `create_space`,
 `create_grid`, `place_hosted_door`, `join_walls` and the other native commands.
 Use metres for lengths. Omit `random_bytes` for OS entropy.
 
+When moving a corridor wall, use `joints="keep"` to extend or shorten joined
+partitions along their axes. Use `"part"` to disconnect all neighbours. Omit
+`joints` to retain the existing rejoin distance limit.
+
+```python
+from slopifc import bim
+
+move = bim.UpdateWall(wall_id=corridor, start=(0, 0.525), end=(9, 0.525), joints="keep")
+out = model.execute_bim_command("update_wall", move).output
+```
+
+`out["changed"]` lists neighbours whose geometry changed. `out["parted_from"]`
+lists disconnected neighbours. With `"keep"`, `out["left_behind"]` identifies
+walls that could not follow, for example because a door would no longer fit.
+All three lists contain wall IDs. One undo restores the whole edit.
+
+For a rigid group move, use world axes and project length units.
+
+```python
+move = bim.MoveElements(ids=[wall_a, wall_b], by=(1, 0, 0))
+out = model.execute_bim_command("move_elements", move).output
+```
+
+`out["ids"]` echoes the selected roots in order. Owned elements follow.
+Internal joints and both end cuts survive. Every nonzero move removes
+all boundary joints, even if the walls still touch. Each entry in
+`out["parted"]` gives the deleted `relation_id`, `moved_id` and `outside_id`.
+
 The bulk builders can participate in the same `with model.transaction() as tx`
 as typed creation. For example, pass `tx.add_swept_solids(columns).row_ids` to
 `tx.add_products` and publish once on context exit. Staged calls return provisional

@@ -8,14 +8,22 @@ public readonly record struct IfcGridAxisUpdate(string Tag, IfcPlanPoint Start, 
 
 public sealed partial class IfcEditModel
 {
-    /// <summary>Reshape an authored wall. Omitted dimensions and endpoints are preserved.</summary>
+    // Preserve the original CLR signature for compiled callers and method groups.
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public IfcBimResult UpdateWall(ulong wallId, IfcPlanPoint? start, IfcPlanPoint? end,
+        double? baseZ, double? thickness, double? height, ulong? expectedRevision, CancellationToken cancellationToken) =>
+        UpdateWall(wallId, start, end, baseZ, thickness, height, expectedRevision, cancellationToken, joints: null);
+
+    /// <summary>Reshape an authored wall. Omit <paramref name="joints"/> for bounded rejoining,
+    /// pass <c>keep</c> to extend or shorten joined neighbours where possible, or <c>part</c> to
+    /// disconnect them. Read neighbour IDs with <see cref="IfcBimResult.Ids"/>.</summary>
     public IfcBimResult UpdateWall(ulong wallId, IfcPlanPoint? start = null, IfcPlanPoint? end = null,
         double? baseZ = null, double? thickness = null, double? height = null, ulong? expectedRevision = null,
-        CancellationToken cancellationToken = default) =>
+        CancellationToken cancellationToken = default, string? joints = null) =>
         Command("update_wall", new()
         {
             ["wall_id"] = wallId, ["start"] = start?.Wire(), ["end"] = end?.Wire(),
-            ["base_z"] = baseZ, ["thickness"] = thickness, ["height"] = height,
+            ["base_z"] = baseZ, ["thickness"] = thickness, ["height"] = height, ["joints"] = joints,
         }, null, expectedRevision, cancellationToken);
 
     /// <summary>Move or resize a door and its opening. The result includes <c>door_id</c>.</summary>

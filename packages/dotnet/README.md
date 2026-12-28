@@ -430,6 +430,22 @@ to reject a stale edit with `IfcStaleRevisionException`. Pass a
 recognition methods expose typed properties and the original JSON in `Output`.
 For example, `RecognizeWallDetails(wall).ConnectedWallIds` lists joined walls.
 
+Use `model.UpdateWall(corridor, (0, 0.525), (9, 0.525), joints: "keep")` to
+extend or shorten joined partitions along their axes. Pass `joints: "part"`
+to disconnect all neighbours. Omitting `joints` retains the existing rejoin
+distance limit. One undo restores the whole edit.
+
+On the result, `Ids("changed")` lists neighbours whose geometry changed and
+`Ids("parted_from")` lists disconnected neighbours. With `"keep"`,
+`Ids("left_behind")` identifies walls that could not follow, for example
+because a door would no longer fit.
+
+For a rigid group move, use `var moved = model.MoveElements([wallA, wallB], (1, 0, 0));`
+in world axes and project length units. Owned elements follow. `moved.Ids()`
+returns the selected roots in order. Internal joints and both end cuts survive.
+Every nonzero move removes all boundary joints, even if the walls still touch.
+`moved.Parted()` returns each deleted `RelationId` with its `MovedId` and `OutsideId`.
+
 ### Holes, axes and assemblies
 
 Continue the console example with these edits to `model`. `AddSlabVoid`

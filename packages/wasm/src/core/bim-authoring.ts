@@ -34,9 +34,11 @@ export interface IfcHostedWindowInput {
   glassRgba?: RGBA
   randomBytes?: Uint8Array
 }
-export type IfcWallUpdate = { wallId: ID } & Partial<
-  Pick<IfcWallInput, 'start' | 'end' | 'baseZ' | 'thickness' | 'height'>
->
+export type IfcWallUpdate = {
+  wallId: ID
+  /** Keep direct joins where possible, or disconnect them. Omit for the existing bounded rejoin behaviour. */
+  joints?: 'keep' | 'part'
+} & Partial<Pick<IfcWallInput, 'start' | 'end' | 'baseZ' | 'thickness' | 'height'>>
 export type IfcHostedWindowUpdate = { windowId: ID } & Partial<
   Pick<IfcHostedWindowInput, 'offsetAlongWall' | 'sillHeight' | 'width' | 'height'>
 >
@@ -45,6 +47,14 @@ export interface IfcBimResult {
   wallId: bigint
   openingId?: bigint
   windowId?: bigint
+}
+export interface IfcWallUpdateResult extends IfcBimResult {
+  /** Other walls whose geometry changed. */
+  changed: bigint[]
+  /** Neighbours that could not follow a 'keep' request. */
+  leftBehind: bigint[]
+  /** All neighbours disconnected from the edited wall, including those left behind. */
+  partedFrom: bigint[]
 }
 export interface IfcAuthoringContext {
   revision: bigint
@@ -145,6 +155,25 @@ export interface IfcMoveToStoreyResult {
   revision: bigint
   /** Requested roots in input order, excluding implicit dependents. */
   ids: bigint[]
+}
+export interface IfcMoveElementsInput {
+  /** Distinct element roots. Their owned dependents follow automatically. */
+  ids: readonly ID[]
+  /** World displacement [dx, dy, dz] in project length units. */
+  by: IfcPoint3
+}
+export interface IfcPartedJoint {
+  /** Express ID of the deleted IfcRelConnectsPathElements. */
+  relationId: bigint
+  movedId: bigint
+  outsideId: bigint
+}
+export interface IfcMoveElementsResult {
+  revision: bigint
+  /** Requested roots in input order, excluding implicit dependents. */
+  ids: bigint[]
+  /** One entry per removed boundary joint, ordered by relationId. */
+  parted: IfcPartedJoint[]
 }
 export interface IfcGridInput {
   containerId: ID
@@ -451,6 +480,8 @@ export interface IfcBimEditor {
   createStorey(input: IfcStoreyInput, options?: IfcMutationOptions): IfcSingleId
   updateStorey(input: IfcStoreyUpdate, options?: IfcMutationOptions): IfcSingleId
   moveToStorey(input: IfcMoveToStoreyInput, options?: IfcMutationOptions): IfcMoveToStoreyResult
+  /** Translate rigidly, preserving internal joints and both cuts at each parted boundary. */
+  moveElements(input: IfcMoveElementsInput, options?: IfcMutationOptions): IfcMoveElementsResult
   createGrid(input: IfcGridInput, options?: IfcMutationOptions): IfcGridIds
   updateGrid(input: IfcGridUpdate, options?: IfcMutationOptions): IfcGridIds
   createSlab(input: IfcSlabInput, options?: IfcMutationOptions): IfcSingleId
@@ -476,7 +507,7 @@ export interface IfcBimEditor {
   recognizeHostedWindow(windowId: ID, options?: IfcMutationOptions): IfcRecognizedWindow
   createWall(input: IfcWallInput, options?: IfcMutationOptions): IfcBimResult
   placeHostedWindow(input: IfcHostedWindowInput, options?: IfcMutationOptions): IfcBimResult
-  updateWall(input: IfcWallUpdate, options?: IfcMutationOptions): IfcBimResult
+  updateWall(input: IfcWallUpdate, options?: IfcMutationOptions): IfcWallUpdateResult
   updateHostedWindow(input: IfcHostedWindowUpdate, options?: IfcMutationOptions): IfcBimResult
 }
 
@@ -730,6 +761,16 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
         copyMutationOptions(options),
       )
       return { revision, ids: fields[0] as bigint[] }
+    },
+    moveElements(i, options) {
+      const { revision, fields } = call(
+        true,
+        () => request(27, tuple([list(i?.ids, value => id(value, 'moveElements.ids')), vec(i?.by)])),
+        copyMutationOptions(options),
+      )
+      const [ids, joints] = fields as [bigint[], [bigint, bigint, bigint][]]
+      const parted = joints.map(([relationId, movedId, outsideId]) => ({ relationId, movedId, outsideId }))
+      return { revision, ids, parted }
     },
     createGrid(i, options) {
       const settings = copyMutationOptions(options)
@@ -1329,12 +1370,28 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
       )
     },
     updateWall(i, options) {
-      const o = copyMutationOptions(options)
-      return command(
-        3,
-        () => [id(i.wallId, 'updateWall.wallId'), vec(i.start), vec(i.end), num(i.baseZ), num(i.thickness), num(i.height)],
-        o,
+      const { revision, fields } = call(
+        true,
+        () =>
+          request(
+            3,
+            tuple([
+              id(i.wallId, 'updateWall.wallId'),
+              vec(i.start),
+              vec(i.end),
+              num(i.baseZ),
+              num(i.thickness),
+              num(i.height),
+              // The seventh slot requests diagnostics even when the policy is omitted.
+              enumeration(i.joints),
+            ]),
+          ),
+        copyMutationOptions(options),
       )
+      const [wallId, , , changed, leftBehind, partedFrom] = fields as [
+        bigint, undefined, undefined, bigint[], bigint[], bigint[],
+      ]
+      return { revision, wallId, changed, leftBehind, partedFrom }
     },
     updateHostedWindow(i, options) {
       const o = copyMutationOptions(options)

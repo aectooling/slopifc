@@ -30,7 +30,72 @@ internal static partial class BimAuthoringChecks
         ShellAndJoins(check);
         GridAndCurtain(check);
         MoveToStorey(check);
+        MoveElements(check);
         Compatibility(check);
+        CorridorJoints(check);
+    }
+
+    private static void CorridorJoints(Action<bool, string> check)
+    {
+        using var source = Create(out var ids);
+        var facade = source.CreateStraightWall(ids.Storey, (0, 5.15), (9, 5.15), 0.3, 3, "Facade").Id("wall_id");
+        var corridor = source.CreateStraightWall(ids.Storey, (0, -0.075), (9, -0.075), 0.15, 3, "Corridor").Id("wall_id");
+        var partitions = new List<ulong>();
+        foreach (var x in new[] { 2, 4, 6, 8 })
+        {
+            var p = source.CreateStraightWall(ids.Storey, (x, -0.075), (x, 5.15), 0.15, 3, $"Room {x}").Id("wall_id");
+            source.JoinWalls(corridor, p, "t_butt");
+            source.JoinWalls(facade, p, "t_butt");
+            partitions.Add(p);
+        }
+
+        using var model = Reopen(source);
+        void Partition(ulong id, double startY, bool joined = true)
+        {
+            var wall = model.RecognizeWall(id);
+            check(Near(wall.GetProperty("start_local")[1].GetDouble(), startY) &&
+                Near(wall.GetProperty("end_local")[1].GetDouble(), 5), "only the corridor end moves");
+            check(model.RecognizeWallDetails(id).ConnectedWallIds.SequenceEqual(joined ? [facade, corridor] : [facade]),
+                "the facade joint survives a corridor edit");
+        }
+
+        var revision = model.GetRevision();
+        var moved = model.UpdateWall(corridor, (0, 0.525), (9, 0.525), joints: "keep", expectedRevision: revision);
+        check(moved.Mutation?.Revision == revision + 1 && moved.Id("wall_id") == corridor &&
+            moved.Id("opening_id") == 0 && moved.Id("window_id") == 0 && moved.Ids("changed").SequenceEqual(partitions) &&
+            moved.Ids("parted_from").Count == 0 && moved.Ids("left_behind").Count == 0, "shorten four partitions in one edit");
+        foreach (var p in partitions) Partition(p, 0.6);
+
+        // The original CLR signature still uses the bounded extension distance.
+        Func<ulong, IfcPlanPoint?, IfcPlanPoint?, double?, double?, double?, ulong?, CancellationToken, IfcBimResult>
+            update = model.UpdateWall;
+        var bounded = update(corridor, (0, -0.075), (9, -0.075), null, null, null, null, default);
+        check(bounded.Ids("parted_from").SequenceEqual(partitions) && bounded.Ids("left_behind").Count == 0 &&
+            bounded.Ids("changed").Count == 0, "the default cannot extend these partitions by 600 mm");
+        foreach (var p in partitions) Partition(p, 0.6, false);
+        model.Undo();
+        foreach (var p in partitions) Partition(p, 0.6);
+        var back = model.UpdateWall(corridor, (0, -0.075), (9, -0.075), joints: "keep");
+        check(back.Ids("changed").SequenceEqual(partitions), "keep extends all four partitions");
+        foreach (var p in partitions) Partition(p, 0);
+
+        var parted = model.UpdateWall(corridor, joints: "part");
+        check(parted.Ids("parted_from").SequenceEqual(partitions) && parted.Ids("left_behind").Count == 0 &&
+            parted.Ids("changed").Count == 0, "part disconnects without moving the corridor");
+        model.Undo();
+        var invalid = Refused<IfcEditException>(model, () => model.UpdateWall(corridor, joints: "auto"));
+        check(invalid.Code == IfcEditErrorCode.InvalidValue && invalid.Message.Contains("update_wall.joints") &&
+            invalid.Message.Contains("keep, part"), "invalid joint policy reports the field and choices");
+
+        var blocked = partitions[^1];
+        model.PlaceHostedDoor(blocked, 0.1, 0.8, 2, "Door");
+        var partial = model.UpdateWall(corridor, (0, 0.525), (9, 0.525), joints: "keep");
+        check(partial.Ids("changed").SequenceEqual(partitions.SkipLast(1)) &&
+            partial.Ids("left_behind").Single() == blocked && partial.Ids("parted_from").Single() == blocked,
+            "a door prevents just its partition from following");
+        Partition(blocked, 0, false);
+        model.Undo();
+        foreach (var p in partitions) Partition(p, 0);
     }
 
     private static void Diagnostics(Action<bool, string> check)

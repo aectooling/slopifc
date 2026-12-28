@@ -2,6 +2,8 @@
 //! Omit keep with the omitted value for place, or pass place/height as an enum.
 //! Supply 16 bytes for a new containment GlobalId when splitting a set.
 //! The result [refs] echoes the requested roots in order, excluding dependents.
+//! move_elements (27) takes [refs, [dx, dy, dz]] and returns
+//! [refs, [[removed relation, moved element, outside element], ...]].
 const std = @import("std");
 const c = @import("bim_common.zig");
 const ctx = @import("authoring_context.zig");
@@ -23,6 +25,7 @@ const Member = struct {
     owner: ?usize = null,
     via: u64 = 0,
     storey: u64 = 0,
+    root_parent: u64 = 0,
     at: u64 = 0,
     frame: ctx.Transform = .{},
     reuse_axis: bool = false,
@@ -34,11 +37,11 @@ const Selection = struct {
     relations: std.AutoArrayHashMapUnmanaged(u64, void) = .empty,
     joins: std.AutoArrayHashMapUnmanaged(u64, void) = .empty,
 
-    fn add(self: *Selection, g: *const Graph, m: Member) !void {
+    fn add(self: *Selection, g: *const Graph, m: Member, comptime command: []const u8) !void {
         const entry = try self.index.getOrPut(g.a, m.id);
         if (entry.found_existing) {
             if (m.owner != null) return error.AmbiguousParent;
-            return refuse(g, m.id, error.InvalidColumns, "move_to_storey.ids must be distinct");
+            return refuse(g, m.id, error.InvalidColumns, command ++ ".ids must be distinct");
         }
         entry.value_ptr.* = self.members.items.len;
         try self.members.append(g.a, m);
@@ -55,12 +58,18 @@ fn holders(g: *const Graph, id: u64) ![]u64 {
 
 // Follow ownership, never placement ancestry. An unrelated occurrence may
 // share the placement of a host or any of its descendants.
-fn collect(g: *const Graph, ids: []const u64) !Selection {
+fn collect(g: *const Graph, ids: []const u64, comptime command: []const u8) !Selection {
     var selection: Selection = .{};
     for (ids) |id| {
         if (g.lookup(id) == null) return error.MissingEntity;
-        if (!g.isA(id, "IFCELEMENT")) return refuse(g, id, error.UnsupportedAuthoringType, "move_to_storey requires directly contained elements, excluding spaces");
-        try selection.add(g, .{ .id = id });
+        if (!g.isA(id, "IFCELEMENT")) {
+            const message = if (comptime std.mem.eql(u8, command, "move_to_storey"))
+                "move_to_storey requires directly contained elements, excluding spaces"
+            else
+                "move_elements requires elements, excluding spaces";
+            return refuse(g, id, error.UnsupportedAuthoringType, message);
+        }
+        try selection.add(g, .{ .id = id }, command);
     }
     var n: usize = 0;
     while (n < selection.members.items.len) : (n += 1) {
@@ -79,15 +88,15 @@ fn collect(g: *const Graph, ids: []const u64) !Selection {
             const port = g.is(rel, "IFCRELCONNECTSPORTTOELEMENT");
             if (!group and !port and !g.is(rel, "IFCRELVOIDSELEMENT") and !g.is(rel, "IFCRELFILLSELEMENT") and !g.is(rel, "IFCRELPROJECTSELEMENT")) {
                 if (g.isA(rel, "IFCRELCONNECTS") or g.isA(rel, "IFCRELDECOMPOSES"))
-                    return refuse(g, rel, error.UnsupportedBimOperation, "move_to_storey cannot preserve this connection or decomposition");
+                    return refuse(g, rel, error.UnsupportedBimOperation, command ++ " cannot preserve this connection or decomposition");
                 continue;
             }
             if (try g.link(rel, if (port) 5 else 4) != m.id)
-                return refuse(g, m.id, error.AmbiguousParent, "move_to_storey requires the whole assembly or host, not an owned part");
+                return refuse(g, m.id, error.AmbiguousParent, command ++ " requires the whole assembly or host, not an owned part");
             const children = if (group) try g.refs(rel, 5) else &[_]u64{try g.link(rel, if (port) 4 else 5)};
             for (children) |child| {
                 if (!g.isA(child, "IFCELEMENT") and !g.isA(child, "IFCPORT")) return error.UnsupportedAuthoringType;
-                try selection.add(g, .{ .id = child, .owner = n, .via = rel });
+                try selection.add(g, .{ .id = child, .owner = n, .via = rel }, command);
             }
         }
     }
@@ -155,22 +164,22 @@ fn reassign(g: *const Graph, input: Input, selection: *const Selection) !void {
 }
 
 // axisFull writes 3D placements. A 3D child under a 2D parent violates WR21.
-fn axis3D(g: *const Graph, at: u64) !u64 {
+fn axis3D(g: *const Graph, at: u64, comptime command: []const u8) !u64 {
     if (!g.is(at, "IFCLOCALPLACEMENT")) return error.UnsupportedPlacement;
     const axis = try g.link(at, 1);
     if (!g.is(axis, "IFCAXIS2PLACEMENT3D"))
-        return refuse(g, at, error.UnsupportedPlacement, "move_to_storey requires 3D local placements");
+        return refuse(g, at, error.UnsupportedPlacement, command ++ " requires 3D local placements");
     return axis;
 }
 
 // Compose from the root so both branches use the same rounded world frame
 // for their common ancestors, even with a large translated site origin.
-fn worldFrame(g: *const Graph, at: u64) !ctx.Transform {
+fn worldFrame(g: *const Graph, at: u64, comptime command: []const u8) !ctx.Transform {
     var buf: [64]u64 = undefined;
     var axes = std.ArrayList(u64).initBuffer(&buf);
     var id = at;
     while (id != 0) : (id = try g.link(id, 0)) {
-        axes.appendBounded(try axis3D(g, id)) catch return error.UnsupportedPlacement;
+        axes.appendBounded(try axis3D(g, id, command)) catch return error.UnsupportedPlacement;
     }
     var frame: ctx.Transform = .{};
     while (axes.pop()) |axis| frame = frame.compose(try g.axis(axis));
@@ -197,27 +206,20 @@ pub fn moveToStorey(g: *const Graph, input: Input) !Result {
     if (!g.isA(input.storey_id, "IFCBUILDINGSTOREY")) return error.NotAStorey;
     const dest = try g.link(input.storey_id, 5);
     if (dest == 0) return error.UnsupportedPlacement;
-    const world = try worldFrame(g, dest);
+    const world = try worldFrame(g, dest, "move_to_storey");
     try o.ensureReferenceIndexForHelper(g.base);
-    const selection = try collect(g, input.ids);
+    const selection = try collect(g, input.ids, "move_to_storey");
     try reassign(g, input, &selection);
     const members = selection.members.items;
 
     // Snapshot every frame before moving a single host. For height, retain
     // world XY and orientation and translate along world Z in project units.
     for (members) |*m| {
-        m.at = try g.link(m.id, 5);
-        const parent = if (m.owner) |n| members[n].at else dest;
-        _ = try axis3D(g, m.at);
-        m.reuse_axis = try g.link(m.at, 0) == parent;
-        m.frame = if (m.reuse_axis)
-            try g.relativePlacement(m.at, parent)
-        else
-            relativeTo(try worldFrame(g, m.at), if (m.owner == null) world else try worldFrame(g, parent));
+        try snapshot(g, members, m, .{ .at = dest, .world = world }, "move_to_storey");
         if (m.owner == null and input.keep == .height and m.storey != input.storey_id) {
             const old = try g.link(m.storey, 5);
             if (old == 0) return error.UnsupportedPlacement;
-            const source = try worldFrame(g, old);
+            const source = try worldFrame(g, old, "move_to_storey");
             for ([_]ctx.Vec3{ source.axes[2], world.axes[2] }) |up| {
                 if (!c.near(up[0], 0) or !c.near(up[1], 0) or !c.near(up[2], 1)) return error.UnsupportedPlacement;
             }
@@ -226,15 +228,41 @@ pub fn moveToStorey(g: *const Graph, input: Input) !Result {
             for (0..3) |k| m.frame.origin[k] += dz * world.axes[k][2];
         }
     }
+    try applyPlacements(g, &selection, .empty, "move_to_storey");
+    return .{ .ids = input.ids };
+}
+
+const Destination = struct { at: u64, world: ctx.Transform };
+
+// Snapshot the entire selection before writing any placements. A translation
+// keeps a root's existing parent. Owned elements follow their owner even when
+// originally placed independently.
+fn snapshot(g: *const Graph, members: []Member, m: *Member, dest: ?Destination, comptime command: []const u8) !void {
+    m.at = try g.link(m.id, 5);
+    _ = try axis3D(g, m.at, command);
+    const original = try g.link(m.at, 0);
+    const parent = if (m.owner) |n| members[n].at else if (dest) |d| d.at else original;
+    if (m.owner == null) m.root_parent = parent;
+    m.reuse_axis = original == parent;
+    m.frame = if (m.reuse_axis)
+        try g.relativePlacement(m.at, parent)
+    else
+        relativeTo(try worldFrame(g, m.at, command), if (m.owner == null) dest.?.world else try worldFrame(g, parent, command));
+}
+
+const Set = std.AutoHashMapUnmanaged(u64, void);
+fn applyPlacements(g: *const Graph, selection: *const Selection, fixed_parents: Set, comptime command: []const u8) !void {
+    const o = g.o.?;
+    const members = selection.members.items;
     // A private child placement can safely follow its parent. Any other
     // consumer pins the original branch, so fork back up to the root.
-    var private: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    var private: Set = .empty;
     var i = members.len;
     while (i > 0) {
         i -= 1;
         const m = &members[i];
         if (private.contains(m.at)) continue;
-        var pinned = false;
+        var pinned = fixed_parents.contains(m.at);
         var stationary_products: usize = 0;
         for (try holders(g, m.at)) |holder| {
             if (selection.index.contains(holder) or private.contains(holder)) continue;
@@ -248,16 +276,75 @@ pub fn moveToStorey(g: *const Graph, input: Input) !Result {
         } else if (g.base.schema == .ifc2x3 and stationary_products != 1) {
             // IFC2X3 PlacesObject is SET [1:1]. A stationary child placement
             // alone cannot keep its parent valid after the product leaves.
-            return refuse(g, m.at, error.UnsupportedPlacement, "move_to_storey cannot leave an IFC2X3 placement without exactly one product");
+            return refuse(g, m.at, error.UnsupportedPlacement, command ++ " cannot leave an IFC2X3 placement without exactly one product");
         }
     }
     const start = o.pending.?.changes.items.len;
     for (members) |*m| {
-        const parent = if (m.owner) |n| members[n].at else dest;
+        const parent = if (m.owner) |n| members[n].at else m.root_parent;
         if (!m.fork and m.reuse_axis and try g.link(m.at, 0) == parent) continue;
         const axis = if (m.reuse_axis) try g.link(m.at, 1) else try c.axisFull(g, m.frame);
         m.at = try c.changePlacement(g, m.id, parent, axis, m.fork);
     }
     try deps.safe_delete.reclaimReplacedGeometry(o, g.base, start, &.{});
-    return .{ .ids = input.ids };
+}
+
+pub const Translation = struct { ids: []const u64, by: ctx.Vec3 };
+pub const Boundary = struct {
+    relation_id: u64,
+    moved_id: u64,
+    outside_id: u64,
+
+    fn less(_: void, a: Boundary, b: Boundary) bool {
+        return a.relation_id < b.relation_id;
+    }
+};
+pub const Translated = struct { ids: []const u64, parted: []const Boundary };
+
+/// BIM v1 move_elements (27). World displacement in project units. Only
+/// boundary path relationships are removed. Preserve both sides' exact cuts.
+pub fn moveElements(g: *const Graph, input: Translation) !Translated {
+    const o = g.o.?;
+    errdefer o.abort();
+    try g.requireSchema();
+    if (input.ids.len == 0) return error.InvalidColumns;
+    for (input.by) |d| if (!std.math.isFinite(d)) return error.NonFiniteReal;
+    try o.ensureReferenceIndexForHelper(g.base);
+    const selection = try collect(g, input.ids, "move_elements");
+    if (std.meta.eql(input.by, ctx.Vec3{ 0, 0, 0 })) return .{ .ids = input.ids, .parted = &.{} };
+
+    var parted: std.ArrayList(Boundary) = .empty;
+    for (selection.joins.keys()) |join| {
+        const a = try g.link(join, 5);
+        const b = try g.link(join, 6);
+        const a_moves = selection.index.contains(a);
+        const b_moves = selection.index.contains(b);
+        if (a_moves and b_moves) continue;
+        const outside = if (a_moves) b else a;
+        if ((!a_moves and !b_moves) or !g.isA(outside, "IFCELEMENT") or (try holders(g, join)).len != 0)
+            return refuse(g, join, error.UnsupportedBimOperation, "move_elements cannot safely part this connection");
+        try parted.append(g.a, .{ .relation_id = join, .moved_id = if (a_moves) a else b, .outside_id = outside });
+        try o.delete(g.base, try deps.properties.rowFor(o, g.base, join));
+    }
+    std.sort.heap(Boundary, parted.items, {}, Boundary.less);
+
+    const members = selection.members.items;
+    var pinned: Set = .empty;
+    for (members) |*m| {
+        try snapshot(g, members, m, null, "move_elements");
+        if (m.owner != null) continue;
+        // Preserve each root's original coordinate system. Another selected
+        // root may itself use this parent, so keep its old branch stationary.
+        try pinned.put(g.a, m.root_parent, {});
+        const parent = try worldFrame(g, m.root_parent, "move_elements");
+        for (parent.axes, 0..) |axis, i| {
+            var delta: f64 = 0;
+            for (axis, input.by) |v, d| delta += v * d;
+            m.frame.origin[i] += delta;
+            if (!std.math.isFinite(m.frame.origin[i])) return error.NonFiniteReal;
+        }
+        m.reuse_axis = false;
+    }
+    try applyPlacements(g, &selection, pinned, "move_elements");
+    return .{ .ids = input.ids, .parted = parted.items };
 }

@@ -54,7 +54,7 @@ noinline fn read(a: std.mem.Allocator, comptime T: type, v: V, diag: *Diagnostic
 // native layout. Reusing scalar decoders keeps large BIM tuples inexpensive.
 const DecodeError = error{ OutOfMemory, MalformedValue };
 /// Commands by their wire name, in opcode order (opcode = index + 1).
-pub const commands = .{ .create_straight_wall = b.createStraightWall, .place_hosted_window = b.placeHostedWindow, .update_wall = b.updateWall, .update_hosted_window = b.updateHostedWindow, .create_storey = site.createStorey, .update_storey = site.updateStorey, .create_grid = site.createGrid, .update_grid = site.updateGrid, .create_slab = shell.createSlab, .update_slab = shell.updateSlab, .add_slab_void = shell.addSlabVoid, .place_hosted_door = b.placeHostedDoor, .update_hosted_door = b.updateHostedDoor, .create_space = shell.createSpace, .update_space = shell.updateSpace, .create_roof = shell.createRoof, .update_roof = shell.updateRoof, .create_curtain_wall = site.createCurtainWall, .update_curtain_wall = site.updateCurtainWall, .join_walls = b.joinWalls, .unjoin_wall = b.unjoinWall, .create_gable_roof = shell.createGableRoof, .update_gable_roof = shell.updateGableRoof, .clip_wall_to_roof = b.clipWallToRoof, .unclip_wall = b.unclipWall, .move_to_storey = @import("bim_move_to_storey.zig").moveToStorey };
+pub const commands = .{ .create_straight_wall = b.createStraightWall, .place_hosted_window = b.placeHostedWindow, .update_wall = b.updateWall, .update_hosted_window = b.updateHostedWindow, .create_storey = site.createStorey, .update_storey = site.updateStorey, .create_grid = site.createGrid, .update_grid = site.updateGrid, .create_slab = shell.createSlab, .update_slab = shell.updateSlab, .add_slab_void = shell.addSlabVoid, .place_hosted_door = b.placeHostedDoor, .update_hosted_door = b.updateHostedDoor, .create_space = shell.createSpace, .update_space = shell.updateSpace, .create_roof = shell.createRoof, .update_roof = shell.updateRoof, .create_curtain_wall = site.createCurtainWall, .update_curtain_wall = site.updateCurtainWall, .join_walls = b.joinWalls, .unjoin_wall = b.unjoinWall, .create_gable_roof = shell.createGableRoof, .update_gable_roof = shell.updateGableRoof, .clip_wall_to_roof = b.clipWallToRoof, .unclip_wall = b.unclipWall, .move_to_storey = @import("bim_move_to_storey.zig").moveToStorey, .move_elements = @import("bim_move_to_storey.zig").moveElements };
 pub const command_names = @typeInfo(@TypeOf(commands)).@"struct".field_names;
 const FieldReader = struct { name: []const u8, offset: u16, codec: u8, trailing: bool };
 const Decoder = *const fn (std.mem.Allocator, V, [*]u8, *Diagnostic) DecodeError!void;
@@ -108,8 +108,8 @@ fn fieldsFor(comptime T: type) []const FieldReader {
         .name = name,
         .offset = @offsetOf(T, name),
         .codec = @intCast(std.mem.indexOfScalar(Decoder, decoders, fieldDecoder(T, i)).?),
-        // Older ABI v1 callers end their tuple at random_bytes.
-        .trailing = std.mem.eql(u8, name, "body_style_name"),
+        // Older ABI v1 callers omit these trailing fields.
+        .trailing = std.mem.eql(u8, name, "body_style_name") or (T == b.WallUpdate and std.mem.eql(u8, name, "joints")),
     };
     const result = fields;
     return &result;
@@ -209,7 +209,7 @@ pub fn run(g: *const Graph, bytes: []const u8, command: bool) ![]u8 {
                 commandFailure(g, err, label, diag);
                 return err;
             };
-            try out.write(handler(g, args) catch |err| {
+            const result = handler(g, args) catch |err| {
                 if (err == error.InvalidDimensions and T != u64 and g.o.?.last_builder_failure == null) {
                     inline for (.{ "thickness", "height", "width", "frame_width", "frame_depth", "span" }) |field| {
                         if (@hasField(T, field)) {
@@ -223,7 +223,12 @@ pub fn run(g: *const Graph, bytes: []const u8, command: bool) ![]u8 {
                 }
                 commandFailure(g, err, label, diag);
                 return err;
-            });
+            };
+            // Six-field update_wall requests expect the original Ids tuple.
+            // Sending the seventh field (even omitted) opts into diagnostics.
+            if (T == b.WallUpdate and payload.list.len == 6) {
+                try out.write(b.Ids{ .wall_id = result.wall_id });
+            } else try out.write(result);
         },
         else => return error.UnsupportedBimOperation,
     } else switch (op) {
