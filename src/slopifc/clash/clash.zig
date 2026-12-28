@@ -74,6 +74,7 @@ pub noinline fn run(result: std.mem.Allocator, scratch: std.mem.Allocator, s: Sc
     };
     const limit = if (c.req.flags & 2 != 0) c.req.clearance_m * c.req.clearance_m else 0;
     const cross_set = c.req.flags & 4 != 0;
+    const between = c.req.flags & 64 != 0;
     const masks = try alloc.alloc(u32, if (cross_set) tree.nodes.len else 0);
     for (0..masks.len) |k| {
         const i = masks.len - 1 - k;
@@ -107,10 +108,11 @@ pub noinline fn run(result: std.mem.Allocator, scratch: std.mem.Allocator, s: Sc
                 continue;
             }
             for (tree.ids[node.first..][0..node.count]) |j| {
-                if (i >= j or boxes[i].distance(boxes[j]) > limit) continue;
+                if (i >= j) continue;
                 const other = s.products[j];
+                if (prod.model == other.model and (between or prod.id == other.id)) continue;
                 if (cross_set and desired & other.set == 0) continue;
-                if (prod.model == other.model and prod.id == other.id) continue;
+                if (boxes[i].distance(boxes[j]) > limit) continue;
                 if (s.excluded.excludes(prod, other, c.req.exclusion_flags)) {
                     excluded_pairs += 1;
                     continue;

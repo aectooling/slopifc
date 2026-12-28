@@ -1,4 +1,4 @@
-//! Native BVH clash detection over one or two preparations of one model. The optional file
+//! Native BVH clash detection over prepared geometry or a federation of readers. The optional file
 //! adds element metadata (GlobalId, class, name, storey) and the relationship
 //! exclusions the WASM scene derives (voids, fills, connections, assemblies).
 const std = @import("std");
@@ -202,7 +202,7 @@ fn refs(inst: Instance, index: usize) []const Argument {
 }
 
 /// The relationship pass of `wasm/clash_exports.zig` over the parsed entities.
-fn metadata(f: *const IfcFile, al: std.mem.Allocator, products: []t.Product, x: *engine.exclusions.Index, control: *t.Control) !void {
+fn metadata(model: u32, f: *const IfcFile, al: std.mem.Allocator, products: []t.Product, x: *engine.exclusions.Index, control: *t.Control) !void {
     const IdMap = std.AutoHashMapUnmanaged(u64, u64);
     var hosts: IdMap = .{};
     var parents: IdMap = .{};
@@ -239,7 +239,7 @@ fn metadata(f: *const IfcFile, al: std.mem.Allocator, products: []t.Product, x: 
         }
         const l = inst.refIdAt(left) orelse continue;
         const r = inst.refIdAt(left + 1) orelse continue;
-        try x.add(al, 0, l, r, if (path) 2 else if (general) 8 else 1);
+        try x.add(al, model, l, r, if (path) 2 else if (general) 8 else 1);
         if (voids) try hosts.put(al, r, l);
         if (fill) try fills.append(al, .{ l, r });
     }
@@ -251,11 +251,11 @@ fn metadata(f: *const IfcFile, al: std.mem.Allocator, products: []t.Product, x: 
     }.less);
     var first: usize = 0;
     for (fills.items, 0..) |item, i| {
-        if (hosts.get(item[0])) |host| try x.add(al, 0, host, item[1], 1);
+        if (hosts.get(item[0])) |host| try x.add(al, model, host, item[1], 1);
         if (fills.items[first][0] != item[0]) first = i;
         for (fills.items[first..i]) |other| {
             try control.tick();
-            try x.add(al, 0, other[1], item[1], 1);
+            try x.add(al, model, other[1], item[1], 1);
         }
     }
     for (products) |*p| {
@@ -292,8 +292,22 @@ fn validateOptions(o: Options) Error!void {
     if (!std.math.isFinite(o.clearance_m) or !std.math.isFinite(o.hard_tolerance_m) or o.clearance_m < 0 or o.hard_tolerance_m < 0) return error.InvalidArgument;
 }
 
-fn detectPrepared(file: ?*File, validated_source: bool, r: *const geometry.Result, second: ?*const geometry.Result, plan: engine.representations.Plan, o: Options, token: ?*const Cancellation) anyerror![:0]u8 {
+const Source = struct {
+    file: ?*File,
+    first: *const geometry.Result,
+    second: ?*const geometry.Result = null,
+    validated: bool = true,
+};
+
+fn detectPrepared(sources: []const Source, align_maps: bool, plan: engine.representations.Plan, o: Options, token: ?*const Cancellation) anyerror![:0]u8 {
     var counter: Counter = .{ .child = a, .limit = o.memory_limit_bytes };
+    return runScene(sources, align_maps, plan, o, token, &counter) catch |err| {
+        if (err == error.OutOfMemory and counter.refused) return error.MemoryLimit;
+        return err;
+    };
+}
+
+fn runScene(sources: []const Source, align_maps: bool, plan: engine.representations.Plan, o: Options, token: ?*const Cancellation, counter: *Counter) ![:0]u8 {
     var arena = std.heap.ArenaAllocator.init(counter.interface());
     defer arena.deinit();
     const al = arena.allocator();
@@ -314,9 +328,20 @@ fn detectPrepared(file: ?*File, validated_source: bool, r: *const geometry.Resul
     var meshes: std.ArrayList(t.Mesh) = .empty;
     var products: std.ArrayList(t.Product) = .empty;
     var excluded = engine.exclusions.Index{};
-    load(r, plan.first(), o, al, &meshes, &products, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
-    if (second) |other| load(other, plan.second().?, o, al, &meshes, &products, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
-    if (file) |f| metadata(try c.geometryOf(f, validated_source), al, products.items, &excluded, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
+    var alignment = @import("native_clash_alignment.zig").Alignment{};
+    for (sources, 0..) |source, index| {
+        const start = products.items.len;
+        try load(source.first, plan.first(), o, al, &meshes, &products, &control);
+        if (source.second) |other| try load(other, plan.second().?, o, al, &meshes, &products, &control);
+        const batch = products.items[start..];
+        const model: u32 = @intCast(index);
+        for (batch) |*product| product.model = model;
+        if (source.file) |file| {
+            const parsed = try c.geometryOf(file, source.validated);
+            if (align_maps) try alignment.apply(al, counter.interface(), file, parsed, batch, &control);
+            try metadata(model, parsed, al, batch, &excluded, &control);
+        }
+    }
     if (o.exclusion_flags & 16 != 0) {
         var write: usize = 0;
         for (products.items) |p| if (p.physical) {
@@ -328,7 +353,7 @@ fn detectPrepared(file: ?*File, validated_source: bool, r: *const geometry.Resul
     const result = if (products.items.len < 2)
         engine.Result{ .rows = &.{}, .partial = false, .work = control.work }
     else
-        engine.run(al, counter.interface(), .{ .meshes = meshes.items, .products = products.items, .excluded = excluded }, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
+        try engine.run(al, counter.interface(), .{ .meshes = meshes.items, .products = products.items, .excluded = excluded }, &control);
 
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
@@ -348,7 +373,15 @@ pub export fn slopifc_native_clash_detect(file: ?*File, prepared: ?*const geomet
     const r = prepared orelse return fail(1, "null geometry");
     const opts = if (options) |value| value.* else Options{};
     validateOptions(opts) catch return fail(1, "InvalidArgument");
-    return finish(file, false, r, null, .{ .a = .{}, .b = .{} }, opts, token, o);
+    return finish(&.{.{ .file = file, .first = r, .validated = false }}, false, .{ .a = .{}, .b = .{} }, opts, token, o);
+}
+
+// These preparations never escape to a renderer. Unrebased f32 render
+// validation can discard distant products before their f64 translations
+// reach the detector. load keeps the origin and run restores world points.
+fn useClashFrame(request: *geom_abi.Decoded) void {
+    request.flags |= @import("geom/prepared_geometry.zig").prepare_flag_coordinate_to_origin;
+    request.execution.clash_translations = true;
 }
 
 /// Prepare both sides from the same open file. This also works for immutable
@@ -374,7 +407,7 @@ pub export fn slopifc_native_clash_detect_selected(
     const opts = if (options) |value| value.* else Options{};
     validateOptions(opts) catch return fail(1, "InvalidArgument");
     var left = geom_abi.decode(geometry_a) catch return fail(1, "Invalid geometry A options");
-    left.execution.clash_translations = true;
+    useClashFrame(&left);
     var right = if (geometry_b) |value| geom_abi.decode(value) catch return fail(1, "Invalid geometry B options") else left;
     if ((report_a != null and report_a == report_b) or (left.mode != null and report_a == null) or
         (geometry_b != null and right.mode != null and report_b == null)) return fail(1, "Invalid geometry report outputs");
@@ -386,17 +419,64 @@ pub export fn slopifc_native_clash_detect_selected(
     const status_a = geom_abi.prepareDecoded(source, left, token, &first, report_a);
     if (status_a != 0) return status_a;
     if (geometry_b != null) {
-        right.execution.clash_translations = true;
+        useClashFrame(&right);
         const status_b = geom_abi.prepareDecoded(source, right, token, &second, report_b);
         if (status_b != 0) return status_b;
     }
     if (opening_fallbacks) |count| count.* = geom_abi.slopifc_geometry_opening_fallbacks(first) + geom_abi.slopifc_geometry_opening_fallbacks(second);
-    return finish(source, true, first.?, second, plan, opts, token, output);
+    return finish(&.{.{ .file = source, .first = first.?, .second = second }}, false, plan, opts, token, output);
 }
 
-fn finish(file: ?*File, validated_source: bool, r: *const geometry.Result, second: ?*const geometry.Result, plan: engine.representations.Plan, opts: Options, token: ?*Cancellation, o: *?*Report) u32 {
-    const json = detectPrepared(file, validated_source, r, second, plan, opts, token) catch |err| {
+pub const Reader = extern struct {
+    file: ?*File,
+    options: ?*const geom_abi.Options,
+};
+
+/// Each reader owns one model ID (its index). Geometry is borrowed by the
+/// scene until the report has been serialized, including on early exits.
+pub export fn slopifc_native_clash_detect_readers(
+    readers: ?[*]const Reader,
+    count: u32,
+    flags: u32,
+    options: ?*const Options,
+    token: ?*Cancellation,
+    out: ?*?*Report,
+    reports: ?[*]?*GeometryReport,
+    opening_fallbacks: ?*u64,
+) u32 {
+    if (opening_fallbacks) |value| value.* = 0;
+    const output = out orelse return fail(1, "null output");
+    output.* = null;
+    if (reports) |items| @memset(items[0..count], null);
+    if (count == 0 or readers == null or flags & ~@as(u32, 3) != 0) return fail(1, "Invalid reader list or flags");
+    var opts = if (options) |value| value.* else Options{};
+    validateOptions(opts) catch return fail(1, "InvalidArgument");
+    if (flags & 2 != 0) opts.flags |= 64;
+    const sources = a.alloc(Source, count) catch return fail(5, "allocation failed");
+    defer a.free(sources);
+    var initialized: usize = 0;
+    defer {
+        for (sources[0..initialized]) |source| geom_abi.slopifc_geometry_close(@constCast(source.first));
+    }
+    for (readers.?[0..count], 0..) |reader, i| {
+        const file = reader.file orelse return fail(1, "null reader");
+        var request = geom_abi.decode(reader.options) catch return fail(1, "Invalid geometry options");
+        if (request.mode != null and reports == null) return fail(1, "Missing geometry report outputs");
+        useClashFrame(&request);
+        var prepared: ?*geometry.Result = null;
+        const status = geom_abi.prepareDecoded(file, request, token, &prepared, if (reports) |items| &items[i] else null);
+        if (status != 0) return status;
+        sources[i] = .{ .file = file, .first = prepared.? };
+        initialized += 1;
+        if (opening_fallbacks) |value| value.* += geom_abi.slopifc_geometry_opening_fallbacks(prepared);
+    }
+    return finish(sources, flags & 1 == 0, .{ .a = .{}, .b = .{} }, opts, token, output);
+}
+
+fn finish(sources: []const Source, align_maps: bool, plan: engine.representations.Plan, opts: Options, token: ?*Cancellation, o: *?*Report) u32 {
+    const json = detectPrepared(sources, align_maps, plan, opts, token) catch |err| {
         switch (err) {
+            error.IncompatibleGeoreferencing => return fail(1, "Incompatible or incomplete georeferencing. Use local alignment only for a shared engineering frame."),
             error.UnreadableRecord => return 3,
             error.InvalidArgument, error.InvalidGeometry => return fail(1, @errorName(err)),
             error.OutOfMemory => return fail(5, @errorName(err)),
@@ -678,4 +758,28 @@ test "parallel preparation keeps the selected shared map at its own scale (#267)
         const b = result.render_storage.model_bounds;
         try std.testing.expectApproxEqAbs(@as(f64, 2), result.render_storage.model_origin[0] + (b[0] + b[3]) * 0.5, 1e-6);
     }
+}
+
+test "native clash federation keeps duplicate IDs distinct and filters before the findings limit" {
+    const native = @import("native_abi.zig");
+    const bytes = @embedFile("testing/clash-placement.ifc.txt");
+    var file: ?*File = null;
+    try std.testing.expectEqual(0, native.slopifc_native_open_bytes(bytes.ptr, bytes.len, &file));
+    defer native.slopifc_native_close(file);
+    const options = testOptions(0x08 | 0x20 | 0x80, .{});
+    const reader = Reader{ .file = file, .options = &options.base };
+    const readers = [_]Reader{ reader, reader };
+    // Three coincident pairs (including #27 at 20000.001 m) and both
+    // directions of the 1.1 mm overlap. Render rebasing was not requested.
+    const limits = Options{ .flags = 49, .max_findings = 5 };
+    var report: ?*Report = null;
+    try std.testing.expectEqual(1, slopifc_native_clash_detect_readers(null, 0, 0, null, null, &report, null, null));
+    try std.testing.expectEqual(0, slopifc_native_clash_detect_readers(&readers, 2, 2, &limits, null, &report, null, null));
+    defer slopifc_native_clash_report_close(report);
+    const json = report.?.json;
+    try std.testing.expectEqual(5, std.mem.count(u8, json, "\"model_id\":0"));
+    try std.testing.expectEqual(5, std.mem.count(u8, json, "\"model_id\":1"));
+    var failed: ?*Report = null;
+    try std.testing.expectEqual(10, slopifc_native_clash_detect_readers(&readers, 2, 0, &limits, null, &failed, null, null));
+    try std.testing.expect(failed == null);
 }

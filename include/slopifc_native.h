@@ -1784,6 +1784,23 @@ uint32_t slopifc_native_clash_detect_selected(SlopIfcFile *file,
     const SlopIfcClashOptions *options, SlopIfcCancellation *token,
     SlopIfcClashReport **out, SlopIfcGeometryReport **report_a,
     SlopIfcGeometryReport **report_b, uint64_t *opening_fallbacks);
+/* One preparation per reader. model_id is the zero-based input index. count
+   must be positive. flags: 1 force local metres, 2 between models only.
+   Reader checks (including detect_selected) allow internal rebasing
+   regardless of render flags and restore world positions in findings.
+   Default alignment uses compatible map operations in metres, or local
+   metres if all files lack operations. Mixed/ambiguous frames fail.
+   Options sets apply by EXPRESS ID to every reader. reports, if non-null,
+   receives count owned handles (close each non-null entry even on error).
+   Required for enabled diagnostics. Inputs remain caller-owned. */
+typedef struct {
+    SlopIfcFile *file;
+    const SlopIfcGeometryOptions *geometry;
+} SlopIfcClashReader;
+uint32_t slopifc_native_clash_detect_readers(const SlopIfcClashReader *readers,
+    uint32_t count, uint32_t flags, const SlopIfcClashOptions *options,
+    SlopIfcCancellation *token, SlopIfcClashReport **out,
+    SlopIfcGeometryReport **reports, uint64_t *opening_fallbacks);
 uint32_t slopifc_native_clash_report_json(const SlopIfcClashReport *report, SlopIfcText *out);
 void slopifc_native_clash_report_close(SlopIfcClashReport *report);
 #ifdef __cplusplus

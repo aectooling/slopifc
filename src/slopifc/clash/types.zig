@@ -41,7 +41,7 @@ pub const Box = struct {
 pub const Transform = struct {
     cols: [3]V,
     offset: V,
-    fn linear(m: Transform, v: V) V {
+    pub fn linear(m: Transform, v: V) V {
         return scale(m.cols[0], v[0]) + scale(m.cols[1], v[1]) + scale(m.cols[2], v[2]);
     }
     pub fn determinant(m: Transform) f64 {
@@ -79,6 +79,7 @@ pub fn workBudget(requested: u64) u64 {
 pub const Request = extern struct {
     version: u32 = 2,
     size: u32 = @sizeOf(Request),
+    /// Bit 64 rejects same-model pairs during broad phase.
     flags: u32 = 33,
     exclusion_flags: u32 = 0x17,
     // Set members (flag 4): a span of Wire.Member, ptr then len.
