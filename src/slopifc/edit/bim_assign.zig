@@ -15,22 +15,6 @@ pub fn setMaterial(g: *const Graph, input: Material) !Result {
     return assign(g, input.ids, input.material_id, input.random_bytes, .material);
 }
 
-// Match the nearest concrete product type, so WallStandardCase inherits
-// WallType but Pump cannot fall back to DistributionElementType.
-fn acceptsType(g: *const Graph, occurrence: u16, target: u16) bool {
-    const schema = g.base.schema;
-    var current: ?u16 = occurrence;
-    while (current) |index| : (current = schema.supertypeIndex(index)) {
-        const name = schema.entityName(index);
-        const style = schema == .ifc2x3 and (std.ascii.eqlIgnoreCase(name, "IFCDOOR") or std.ascii.eqlIgnoreCase(name, "IFCWINDOW"));
-        var buf: [128]u8 = undefined;
-        const candidate = std.fmt.bufPrint(&buf, "{s}{s}", .{ name, if (style) "STYLE" else "TYPE" }) catch return false;
-        const family = schema.entityIndex(candidate) orelse continue;
-        if (!schema.isAbstract(family)) return family == target;
-    }
-    return false;
-}
-
 fn acceptsMaterial(g: *const Graph, id: u64) bool {
     if (g.isA(id, "IFCVIRTUALELEMENT") or g.isA(id, "IFCFEATUREELEMENTSUBTRACTION")) return false;
     return g.isA(id, "IFCELEMENT") or g.isA(id, "IFCELEMENTTYPE");
@@ -60,7 +44,7 @@ fn assign(g: *const Graph, ids: []const u64, target: u64, entropy: []const u8, k
     for (ids) |id| {
         const member = g.lookup(id) orelse return error.MissingEntity;
         if (typing) {
-            if (!g.isA(id, "IFCPRODUCT") or !acceptsType(g, member.type_id, destination_type)) return error.UnsupportedAuthoringType;
+            if (!g.isA(id, "IFCPRODUCT") or !c.deps.properties.acceptsType(g.base.schema, member.type_id, destination_type)) return error.UnsupportedAuthoringType;
         } else if (!acceptsMaterial(g, id)) return error.UnsupportedAuthoringType;
         const slot = try previous.getOrPut(g.a, id);
         if (slot.found_existing) return error.InvalidColumns;

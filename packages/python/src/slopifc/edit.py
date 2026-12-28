@@ -2633,7 +2633,7 @@ def _schema_number(schema: str) -> int:
     return abi.SCHEMAS[name]
 
 
-_REFERENCE_ROLES = ("property", "set", "type", "product", "assigned-type")
+_REFERENCE_ROLES = ("property", "set", "type", "product", "assigned-type", "all")
 _DROP_SCOPES = {"products": 0, "types": 1, "shared_definition": 2, "shared-definition": 2}
 _COMMAND_KINDS = {"set_property_values": 1, "setPropertyValues": 1, "add_property_set": 2,
                   "addPropertySet": 2, "set_property": 3, "setProperty": 3,
@@ -2875,7 +2875,7 @@ class EditableFile(_Builders):
 
     def set_attribute(self, target, name: str, value, *, expected_revision=None, products=None,
                       cancellation: Optional[CancellationToken] = None) -> NamedEditResult:
-        """Set a scalar attribute of an IfcObjectDefinition by name (TS ``setAttribute``)."""
+        """Set a scalar attribute of a schema entity by name (TS ``setAttribute``)."""
         _require("named")
         keep = _Keep(self)
         express_id, options = self._named_options(keep, target, expected_revision, products)
@@ -3082,7 +3082,7 @@ class EditableFile(_Builders):
             return _mutation(result, helper=True)
 
     def update_relationship_members(self, requests: Iterable[Mapping], *, expected_revision=None) -> MutationResult:
-        """Add/remove occurrence membership in one transaction (TS ``updateRelationshipMembers``)."""
+        """Add/remove relationship members in one transaction (TS ``updateRelationshipMembers``)."""
         _require("helpers")
         keep = _Keep(self)
         requests = list(requests)
@@ -3242,8 +3242,12 @@ class EditableFile(_Builders):
 
     # --------------------------------------------------- reference queries
 
+    def referrers(self, express_id, *, cancellation: Optional[CancellationToken] = None) -> List[int]:
+        """Return every live entity referring to this ID, once in ascending ID order."""
+        return self.reference_owners(express_id, "all", cancellation=cancellation)
+
     def reference_owners(self, express_id, kind: str, *, cancellation: Optional[CancellationToken] = None) -> List[int]:
-        """Reverse references by TS role (``property``, ``set``, ``type``, ``product``, ``assigned-type``)."""
+        """Reverse references by TS role (``property``, ``set``, ``type``, ``product``, ``assigned-type``, ``all``)."""
         _require("references")
         if kind not in _REFERENCE_ROLES:
             raise _invalid(f"unknown reference role {kind!r}")

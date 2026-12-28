@@ -51,7 +51,10 @@ for key in ('IFC2X3', 'IFC4', 'IFC4X3_ADD2'):
                 if category == 'aggregate':
                     shape = aggregate_shape(validation, attr.type_expression)
                     aggregates[index] = shapes.setdefault(shape, len(shapes))
-            if attr.name not in ('GlobalId', 'OwnerHistory') and category in ('string', 'real', 'integer', 'boolean', 'logical', 'enum', 'binary'):
+            scalar_select = category == 'select' and any(
+                validation.nodes[validation.named(leaf, ())][0] in ('number', 'integer', 'string', 'boolean', 'logical', 'enumeration', 'binary')
+                for leaf in validation.select_leaves(attr.base_type.upper(), ()))
+            if attr.name not in ('GlobalId', 'OwnerHistory') and (scalar_select or category in ('string', 'real', 'integer', 'boolean', 'logical', 'enum', 'binary')):
                 names.setdefault(name, set()).add(attr.name)
                 editable.setdefault(name, set()).add(attr.name)
         entities[name.upper()] = [schema.entities[name].supertype.upper() if schema.entities[name].supertype else '', attrs]

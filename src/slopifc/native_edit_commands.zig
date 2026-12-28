@@ -156,8 +156,10 @@ fn runAttempt(model: *Owner, commands: []const Command, settings: helpers.Settin
     defer memberships.deinit();
     model.memberships = &memberships;
     defer model.memberships = null;
+    var renames: named.Renames = .{};
     for (commands, 0..) |command, i| {
         index.* = i;
+        renames.command = i;
         try Cancellation.check(settings.cancellation);
         switch (@as(Kind, @fromBackingInt(@intCast(command.kind)))) {
             .set_property, .set_property_values => {},
@@ -165,7 +167,7 @@ fn runAttempt(model: *Owner, commands: []const Command, settings: helpers.Settin
             .add_property_set, .set_attributes => try memberships.write(o, model.base()),
         }
         var inner: Context = .{ .expected = settings.expected, .current = o.revision };
-        const staged = stage(model, command, scratch, &inner) catch |err| {
+        const staged = stage(model, command, scratch, &inner, &renames) catch |err| {
             context.* = inner;
             return err;
         };
@@ -179,6 +181,11 @@ fn runAttempt(model: *Owner, commands: []const Command, settings: helpers.Settin
     }
     index.* = null;
     try memberships.write(o, model.base());
+    renames.command = null;
+    renames.validate(model, context, settings.cancellation) catch |err| {
+        index.* = renames.command;
+        return err;
+    };
     extra.routes = try a.dupe(properties.ValueRoute, routes.items);
     extra.view.property_set_id = set_id;
     extra.finish();
@@ -187,7 +194,7 @@ fn runAttempt(model: *Owner, commands: []const Command, settings: helpers.Settin
     try helpers.publish(model, result, old, settings.cancellation);
 }
 
-fn stage(model: *Owner, command: Command, scratch: std.mem.Allocator, context: *Context) !*Result {
+fn stage(model: *Owner, command: Command, scratch: std.mem.Allocator, context: *Context, renames: *named.Renames) !*Result {
     return switch (@as(Kind, @fromBackingInt(@intCast(command.kind)))) {
         .set_property_values => blk: {
             const settings = try helpers.readSettings(command.helper_options, helpers.flag_expected | helpers.flag_random_bytes);
@@ -199,7 +206,7 @@ fn stage(model: *Owner, command: Command, scratch: std.mem.Allocator, context: *
         .set_property => named.setPropertyLocked(model, command.express_id, command.set_name, command.property_name, command.value_wire_version, command.value, command.property_options, scratch, context),
         .set_attributes => blk: {
             const rows = try abi.readSlice(named.NamedAttributeEdit, command.attribute_edits, command.attribute_edit_count);
-            break :blk named.setAttributesLocked(model, rows, command.attribute_options, scratch, context);
+            break :blk named.setAttributesLocked(model, rows, command.attribute_options, scratch, context, renames);
         },
     };
 }

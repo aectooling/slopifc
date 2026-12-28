@@ -257,6 +257,23 @@ pub fn removeProducts(o: *edit.EditOverlay, base: edit.Base, ids: []const u64, o
     return work.finish(allocator);
 }
 
+/// Validate lost mandatory inverses after all membership moves are staged.
+/// A replacement holder in the same batch must be visible to the check.
+pub fn checkMembershipDependents(o: *edit.EditOverlay, base: edit.Base, start: usize) !void {
+    const previous = o.complete_delete_refusal;
+    defer o.complete_delete_refusal = previous;
+    var work = try Work.begin(o, base, false, true);
+    defer work.deinit();
+    for (o.pending.?.changes.items[start..]) |change| {
+        if (change.previous != .record) continue;
+        const entry = change.previous.record;
+        if (change.operation == .delete or work.isA(entry.type_id, "IFCRELADHERESTOELEMENT"))
+            try work.noteDependents(change.row, entry, null);
+    }
+    var owned: Owned = .{};
+    try work.resolveDependents(.{ .cascade_dependents = false }, &owned);
+}
+
 pub fn removeRelationshipMember(o: *edit.EditOverlay, base: edit.Base, relationship: u64, member: u64, options: Options, allocator: std.mem.Allocator) !Result {
     var work = try Work.begin(o, base, options.dry_run, false);
     work.before_commit = options.before_commit;

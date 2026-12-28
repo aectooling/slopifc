@@ -164,10 +164,131 @@ const EditIdContext = struct {
 fn IdMap(comptime V: type) type {
     return std.HashMapUnmanaged(u64, V, EditIdContext, std.hash_map.default_max_load_percentage);
 }
-/// One IfcRelDefinesBy* record as parsed once per transaction.
+// Match the nearest concrete product type, so WallStandardCase inherits
+// WallType but Pump cannot fall back to DistributionElementType.
+pub fn acceptsType(schema: cold_host.schema_metadata.Schema, occurrence: u16, target: u16) bool {
+    var current: ?u16 = occurrence;
+    while (current) |index| : (current = schema.supertypeIndex(index)) {
+        const class_name = schema.entityName(index);
+        const style = schema == .ifc2x3 and (std.ascii.eqlIgnoreCase(class_name, "IFCDOOR") or std.ascii.eqlIgnoreCase(class_name, "IFCWINDOW"));
+        var buf: [128]u8 = undefined;
+        const candidate = std.fmt.bufPrint(&buf, "{s}{s}", .{ class_name, if (style) "STYLE" else "TYPE" }) catch return false;
+        const family = schema.entityIndex(candidate) orelse continue;
+        if (!schema.isAbstract(family)) return family == target;
+    }
+    return false;
+}
+
+/// Track only new memberships that survive the batch. The generated inverse
+/// masks distinguish slots and owner subtypes (including IFC2X3's common
+/// Decomposes inverse for aggregates and nests).
+const MembershipGuard = struct {
+    const Key = struct { member: u64, rule: usize };
+    const typing_2x3 = 64; // IfcObject.WR1, expressed as WHERE rather than INVERSE.
+    expected: std.AutoHashMapUnmanaged(Key, u64) = .empty,
+    targets: IdMap(void) = .empty,
+
+    fn expect(self: *MembershipGuard, a: std.mem.Allocator, key: Key, relation: u64) !void {
+        const slot = try self.expected.getOrPut(a, key);
+        if (slot.found_existing and slot.value_ptr.* != relation) return error.InvalidPropertyRequest;
+        slot.value_ptr.* = relation;
+        try self.targets.put(a, key.member, {});
+    }
+
+    fn collect(self: *MembershipGuard, o: *edit.EditOverlay, base: edit.Base, item: *Relationship, a: std.mem.Allocator) !void {
+        const entry = o.stagedState(base, try rowFor(o, base, item.id)).record;
+        const t = entry.type_id;
+        const table = base.schema.validationTable();
+        const typing = reference.isA(base, t, "IFCRELDEFINESBYTYPE");
+        const material = reference.isA(base, t, "IFCRELASSOCIATESMATERIAL");
+        const containment = reference.isA(base, t, "IFCRELCONTAINEDINSPATIALSTRUCTURE");
+        const parent_col: ?u16 = if (typing or containment) 5 else if (reference.isA(base, t, "IFCRELAGGREGATES") or
+            reference.isA(base, t, "IFCRELNESTS") or reference.isA(base, t, "IFCRELDECLARES")) 4 else if (reference.isA(base, t, "IFCRELASSIGNS")) 6 else null;
+        const parent = if (parent_col) |col| blk: {
+            const raw = edit.EditOverlay.attr(o.bytes(base, entry), col) orelse return error.InvalidPropertyGraph;
+            const value = lazy.scan(raw) orelse return error.InvalidPropertyGraph;
+            if (value.kind != .ref) return error.InvalidPropertyGraph;
+            break :blk value.ref;
+        } else 0;
+        const type_id = if (typing) o.stagedState(base, try rowFor(o, base, parent)).record.type_id else 0;
+        var ids = item.added.keyIterator();
+        while (ids.next()) |id| {
+            if (!item.has(id.*)) continue;
+            if (id.* == parent) return error.InvalidPropertyRequest;
+            const actual = o.stagedState(base, try rowFor(o, base, id.*)).record.type_id;
+            if (containment and reference.isA(base, actual, "IFCSPATIALSTRUCTUREELEMENT")) return error.WrongEntityType;
+            if (material and !acceptsMaterialMember(base, actual)) return error.WrongEntityType;
+            if (typing) {
+                if (!acceptsType(base.schema, actual, type_id)) return error.WrongEntityType;
+                if (base.schema == .ifc2x3) try self.expect(a, .{ .member = id.*, .rule = typing_2x3 }, item.id);
+            }
+            var mask = table.inverse_sources[t];
+            while (mask != 0) : (mask &= mask - 1) {
+                const ordinal = @ctz(mask);
+                const rule = table.inverse_rules[ordinal];
+                if (rule.slot == item.column and rule.upper == 1 and base.schema.isA(actual, rule.owner))
+                    try self.expect(a, .{ .member = id.*, .rule = ordinal }, item.id);
+            }
+        }
+    }
+
+    fn inspect(self: *MembershipGuard, o: *edit.EditOverlay, base: edit.Base, row: u32) !void {
+        const state = o.stagedState(base, row);
+        if (state != .record) return;
+        const t = state.record.type_id;
+        const table = base.schema.validationTable();
+        if (t >= table.inverse_sources.len) return;
+        var mask = table.inverse_sources[t];
+        var special = base.schema == .ifc2x3 and reference.isA(base, t, "IFCRELDEFINESBYTYPE");
+        while (special or mask != 0) {
+            const ordinal: usize = if (special) typing_2x3 else @ctz(mask);
+            if (special) special = false else mask &= mask - 1;
+            const col = if (ordinal == typing_2x3) 4 else table.inverse_rules[ordinal].slot;
+            const raw = edit.EditOverlay.attr(o.bytes(base, state.record), col) orelse continue;
+            var refs = cold_host.ref_scan.Scanner.initFragment(raw);
+            while (refs.next()) |member| {
+                const expected = self.expected.get(.{ .member = member, .rule = ordinal }) orelse continue;
+                // Repeated entries in one non-unique LIST have one inverse holder.
+                if (expected != o.idAt(base, row)) return error.InvalidPropertyRequest;
+            }
+        }
+    }
+
+    fn check(self: *MembershipGuard, o: *edit.EditOverlay, base: edit.Base, a: std.mem.Allocator) !void {
+        if (self.targets.count() == 0) return;
+        var visited: IdMap(void) = .empty;
+        var ids = self.targets.keyIterator();
+        while (ids.next()) |id| {
+            if (!o.hasIndexedReferenceHolders(base, id.*)) {
+                // One exact pass for the entire batch if the index lacks coverage.
+                for (0..reference.bound(o)) |row| try self.inspect(o, base, @intCast(row));
+                return;
+            }
+            for (try o.referenceHolders(base, id.*, a)) |holder| {
+                if (!(try visited.getOrPut(a, holder)).found_existing)
+                    try self.inspect(o, base, try rowFor(o, base, holder));
+            }
+        }
+    }
+};
+
+fn acceptsMaterialMember(base: edit.Base, t: u16) bool {
+    if (reference.isA(base, t, "IFCVIRTUALELEMENT") or reference.isA(base, t, "IFCFEATUREELEMENTSUBTRACTION")) return false;
+    if (base.schema == .ifc2x3) return reference.isA(base, t, "IFCPRODUCT") or reference.isA(base, t, "IFCTYPEPRODUCT");
+    return reference.isA(base, t, "IFCELEMENT") or reference.isA(base, t, "IFCELEMENTTYPE") or
+        reference.isA(base, t, "IFCSTRUCTURALMEMBER") or reference.isA(base, t, "IFCPORT") or
+        reference.isA(base, t, "IFCWINDOWSTYLE") or reference.isA(base, t, "IFCDOORSTYLE");
+}
+
+/// One relationship parsed once per transaction.
 pub const Relationship = struct {
     id: u64,
     definitions: []const u64,
+    column: u16 = 4,
+    buffer: IDs = .empty,
+    added: IdMap(void) = .empty,
+    // Property relationships may have a second independent aggregate.
+    secondary: ?struct { column: u16, ids: []const u64 } = null,
     /// Written order. A product that moved to a split stays listed here and
     /// leaves `live`, so a move costs the same however many members there are.
     members: []const u64,
@@ -218,15 +339,33 @@ pub const Memberships = struct {
     pub fn write(self: *Memberships, o: *edit.EditOverlay, base: edit.Base) !void {
         errdefer o.abort();
         const a = self.arena.allocator();
+        const start = o.pending.?.changes.items.len;
+        var check_dependents = false;
+        var guard: MembershipGuard = .{};
         for (self.changed.items) |item| {
-            if (item.live.count() == 0) {
+            // Property-set membership alone cannot remove a mandatory inverse.
+            if (item.definitions.len == 0 and item.secondary == null) check_dependents = true;
+            if (item.live.count() == 0 or (item.secondary != null and item.secondary.?.ids.len == 0)) {
                 try o.delete(base, try rowFor(o, base, item.id));
                 continue;
             }
+            if (item.added.count() != 0) try guard.collect(o, base, item, a);
             var values: std.ArrayList(Value) = .empty;
             for (item.members) |member| if (item.has(member)) try values.append(a, .{ .ref = member });
-            try o.setAttribute(base, item.id, 4, .{ .list = values.items });
+            try o.setAttribute(base, item.id, item.column, .{ .list = values.items });
+            if (item.secondary) |extra| {
+                values.clearRetainingCapacity();
+                for (extra.ids) |id| try values.append(a, .{ .ref = id });
+                const list: Value = .{ .list = values.items };
+                const value: Value = if (extra.column != 5) list else if (extra.ids.len == 1)
+                    values.items[0]
+                else
+                    .{ .typed = .{ .name = "IFCPROPERTYSETDEFINITIONSET", .value = &list } };
+                try o.setAttribute(base, item.id, extra.column, value);
+            }
         }
+        try guard.check(o, base, a);
+        if (check_dependents) try cold_host.safe_delete.checkMembershipDependents(o, base, start);
         self.relationships = .empty;
         self.changed = .empty;
         self.extended = .empty;
@@ -545,6 +684,7 @@ pub fn referenceOwners(o: *edit.EditOverlay, base: edit.Base, id: u64, kind: u32
     try o.ensureReferenceIndexForHelper(base);
     var result: IDs = .empty;
     if (id == 0) return result.items;
+    if (kind == 5) return o.referenceHolders(base, id, a);
     const permitted = switch (kind) {
         0 => reference.holderTypes(base, &.{"IFCPROPERTYSET"}),
         1 => reference.holderTypes(base, &.{ "IFCTYPEOBJECT", "IFCRELDEFINESBYPROPERTIES" }),
@@ -1076,7 +1216,7 @@ pub const Batch = struct {
             .entity_type = if (type_id != edit.unknown_type) self.base.store.opaqueTypeName(type_id) orelse self.base.schema.entityName(type_id) else null,
             .reason = switch (err) {
                 error.OpaqueEntityNotEditable => .entity_not_editable,
-                error.NotProduct, error.NotPropertySet, error.NotSingleValue, error.NotPropertyRelationship => .wrong_entity_type,
+                error.NotRelationship, error.WrongEntityType, error.NotProduct, error.NotPropertySet, error.NotSingleValue, error.NotPropertyRelationship => .wrong_entity_type,
                 error.ProductDoesNotOwnSet => .product_not_owner,
                 error.OwnerHistoryRequired => .owner_history_required,
                 error.DuplicateProperty => .duplicate_property,
@@ -1774,6 +1914,10 @@ pub const Batch = struct {
                 const text = batch.o.bytes(batch.base, entry);
                 var sets: Definitions = .{ .text = text };
                 if (batch.memberships().relationships.get(id)) |item| {
+                    if (item.secondary) |extra| {
+                        if (extra.ids.len == 0) return;
+                        if (extra.column == 5) sets.ids = extra.ids;
+                    }
                     var members = item.live.keyIterator();
                     while (members.next()) |product| try c.add(&sets, product.*);
                     return;
@@ -1992,20 +2136,160 @@ pub const Batch = struct {
         const values = try self.refsValue(definitions);
         try self.o.setAttribute(self.base, other, 5, .{ .typed = .{ .name = "IFCPROPERTYSETDEFINITIONSET", .value = &values } });
     }
+    /// Infer the member column from the relationship schema and all requested
+    /// endpoint types. Never flatten SELECT wrappers or guess between columns.
+    fn updateAggregate(self: *Batch, id: u64, t: u16, additions: []const u64, removals: []const u64) !void {
+        const schema = self.base.schema;
+        const table = schema.validationTable();
+        const state = self.memberships();
+        const arena = state.arena.allocator();
+        try checks.requireEditableType(self.base, t);
+        if (!reference.isA(self.base, t, "IFCRELATIONSHIP") and
+            !reference.isA(self.base, t, "IFCRESOURCELEVELRELATIONSHIP") and
+            !reference.isA(self.base, t, "IFCDOCUMENTINFORMATIONRELATIONSHIP"))
+            return self.problem(id, error.NotRelationship, "IFCRELATIONSHIP");
+        var column: ?u16 = null;
+        columns: for (0..schema.totalAttributeCount(t)) |index| {
+            const col: u16 = @intCast(index);
+            const node = table.node(schema.validationTypeAt(t, col));
+            if (node.kind != .set and node.kind != .list and node.kind != .bag) continue;
+            const element = table.node(node.target);
+            if (element.kind != .entity and element.kind != .select) continue;
+            for ([_][]const u64{ additions, removals }) |group| {
+                for (group) |member| {
+                    const row = try rowFor(self.o, self.base, member);
+                    const actual = self.o.stagedState(self.base, row).record.type_id;
+                    if (!cold_host.safe_delete.admits(schema, element, actual)) continue :columns;
+                }
+            }
+            if (column != null) return self.problem(id, error.InvalidPropertyRequest, null);
+            column = col;
+        }
+        const col = column orelse return self.problem(id, error.WrongEntityType, null);
+        const desc = table.node(schema.validationTypeAt(t, col));
+        const unique = desc.kind == .set or desc.flags & cold_host.schema_validation_types.unique != 0;
+        const item = state.relationships.get(id) orelse blk: {
+            const text = try record(self.o, self.base, id);
+            if (edit.EditOverlay.attrCount(text) != schema.totalAttributeCount(t)) return error.InvalidPropertyGraph;
+            const raw = edit.EditOverlay.attr(text, col) orelse return error.InvalidPropertyGraph;
+            const value = lazy.scan(raw) orelse return error.InvalidPropertyGraph;
+            const rel = try arena.create(Relationship);
+            rel.* = .{ .id = id, .definitions = &.{}, .members = &.{}, .column = col };
+            if (value.kind == .list) {
+                var refs = try value.refs();
+                while (try refs.next()) |member| {
+                    if ((try rel.live.getOrPut(arena, member)).found_existing and unique) return error.InvalidPropertyGraph;
+                    try rel.buffer.append(arena, member);
+                }
+            } else if (value.kind != .omitted or !schema.attributeOptionalAt(t, col)) return error.InvalidPropertyGraph;
+            rel.members = rel.buffer.items;
+            try state.relationships.put(arena, id, rel);
+            break :blk rel;
+        };
+        if (item.column != col) return self.problem(id, error.InvalidPropertyRequest, null);
+        // Reuse storage across requests. In particular, appending a sequence
+        // of tasks must not copy every preceding prefix into the batch arena.
+        const before = item.live.count();
+        for (removals) |member| _ = item.live.remove(member);
+        if (item.live.count() != before) {
+            var kept: usize = 0;
+            for (item.buffer.items) |member| {
+                if (!item.has(member)) continue;
+                item.buffer.items[kept] = member;
+                kept += 1;
+            }
+            item.buffer.shrinkRetainingCapacity(kept);
+        } else if (additions.len == 0) return;
+        for (additions) |member| {
+            try item.added.put(arena, member, {});
+            if (!(try item.live.getOrPut(arena, member)).found_existing or !unique) try item.buffer.append(arena, member);
+        }
+        item.members = item.buffer.items;
+        if (item.members.len != 0 and !cold_host.safe_delete.withinAggregateBounds(desc, item.members.len))
+            return self.problem(id, error.InvalidPropertyRequest, null);
+        try state.change(item);
+    }
+
+    /// IFC4 property definition SELECTs and IFC2X3 overriding properties
+    /// are independent of RelatedObjects. A single request targets one slot.
+    fn updateSecondary(self: *Batch, item: *Relationship, col: u16, additions: []const u64, removals: []const u64) !void {
+        const arena = self.memberships().arena.allocator();
+        const expected = if (col == 5) "IFCPROPERTYSETDEFINITION" else "IFCPROPERTY";
+        const old = if (item.secondary) |extra| extra.ids else blk: {
+            const text = try record(self.o, self.base, item.id);
+            const raw = edit.EditOverlay.attr(text, col) orelse return error.InvalidPropertyGraph;
+            var value = lazy.scan(raw) orelse return error.InvalidPropertyGraph;
+            if (col == 5) {
+                if (value.kind == .ref) break :blk item.definitions;
+                if (value.kind != .typed or !std.ascii.eqlIgnoreCase(value.payload, "IFCPROPERTYSETDEFINITIONSET") or value.childCount() != 1)
+                    return error.InvalidPropertyGraph;
+                value = value.child(0) orelse return error.InvalidPropertyGraph;
+            }
+            var refs = try value.refs();
+            var ids: IDs = .empty;
+            while (try refs.next()) |id| try ids.append(arena, id);
+            if (ids.items.len == 0) return error.InvalidPropertyGraph;
+            break :blk ids.items;
+        };
+        var removed: IdMap(void) = .empty;
+        for (removals) |id| try removed.put(arena, id, {});
+        var live: IdMap(void) = .empty;
+        var ids: IDs = .empty;
+        for (old) |id| {
+            try self.requireType(id, expected, error.WrongEntityType);
+            if ((try live.getOrPut(arena, id)).found_existing) return error.InvalidPropertyGraph;
+            if (!removed.contains(id)) try ids.append(arena, id);
+        }
+        for (removals) |id| _ = live.remove(id);
+        for (additions) |id| if (!(try live.getOrPut(arena, id)).found_existing) try ids.append(arena, id);
+        if (col == 5) {
+            if (ids.items.len != 0 and item.members.len != 0) {
+                try self.products(item.members);
+                for (item.members) |id| if (try self.isType(id)) return self.problem(id, error.NotProduct, "IFCOBJECT");
+                try self.checkOccurrenceNames(item.members, ids.items, &.{item.id}, null);
+            }
+            item.definitions = ids.items;
+        }
+        item.secondary = .{ .column = col, .ids = ids.items };
+        try self.memberships().change(item);
+    }
+
     pub fn updateMembership(self: *Batch, relationship_id: u64, additions: []const u64, removals: []const u64) !void {
         errdefer self.o.abort();
+        const row = try rowFor(self.o, self.base, relationship_id);
+        const t = self.o.stagedState(self.base, row).record.type_id;
+        if (!reference.isA(self.base, t, "IFCRELDEFINESBYPROPERTIES"))
+            return self.updateAggregate(relationship_id, t, additions, removals);
+        const override = reference.isA(self.base, t, "IFCRELOVERRIDESPROPERTIES");
+        const schema = self.base.schema;
+        const table = schema.validationTable();
+        const element = table.node(table.node(schema.validationTypeAt(t, 4)).target);
+        var endpoint: ?u16 = null;
+        for ([_][]const u64{ additions, removals }) |group| {
+            for (group) |id| {
+                const member = try rowFor(self.o, self.base, id);
+                const actual = self.o.stagedState(self.base, member).record.type_id;
+                const object = cold_host.safe_delete.admits(schema, element, actual);
+                const secondary = if (override) reference.isA(self.base, actual, "IFCPROPERTY") else self.base.schema != .ifc2x3 and reference.isA(self.base, actual, "IFCPROPERTYSETDEFINITION");
+                if (object == secondary) return self.problem(id, error.WrongEntityType, null);
+                const col: u16 = if (object) 4 else if (override) 6 else 5;
+                if (endpoint != null and endpoint.? != col) return self.problem(relationship_id, error.InvalidPropertyRequest, null);
+                endpoint = col;
+            }
+        }
+        const item = try self.relationshipOf(relationship_id);
+        if (endpoint) |col| if (col != 4) return self.updateSecondary(item, col, additions, removals);
         if (additions.len != 0) try self.products(additions);
         for (additions) |id| if (try self.isType(id)) return self.problem(id, error.NotProduct, "IFCOBJECT");
         try self.requireType(relationship_id, "IFCRELDEFINESBYPROPERTIES", error.NotPropertyRelationship);
-        const definitions = try references(self.a(), edit.EditOverlay.attr(try record(self.o, self.base, relationship_id), 5) orelse return error.InvalidPropertyGraph);
-        if (additions.len != 0) try self.checkOccurrenceNames(additions, definitions, &.{relationship_id}, null);
-        const item = try self.relationshipOf(relationship_id);
+        if (additions.len != 0) try self.checkOccurrenceNames(additions, item.definitions, &.{relationship_id}, null);
         const arena = self.memberships().arena.allocator();
         for (removals) |id| _ = item.live.remove(id);
         var members: IDs = .empty;
         var live: IdMap(void) = .empty;
         for (item.members) |id| if (item.has(id) and !(try live.getOrPut(arena, id)).found_existing) try members.append(arena, id);
         for (additions) |id| if (!(try live.getOrPut(arena, id)).found_existing) try members.append(arena, id);
+        if (override and members.items.len > 1) return self.problem(relationship_id, error.InvalidPropertyRequest, null);
         item.members = members.items;
         item.live = live;
         try self.memberships().change(item);

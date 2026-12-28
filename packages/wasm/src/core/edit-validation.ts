@@ -25,15 +25,15 @@ export function requireEditableType(table: EditSchemaTable, actual: string, id: 
 }
 
 /** Validate schema target ancestry without building a model-wide selection. */
-export function requireEditTarget(context: EditValidationContext | undefined, value: number | bigint, expectedType = 'IFCOBJECTDEFINITION', usage: 'target' | 'reference' = 'target'): bigint {
+export function requireEditTarget(context: EditValidationContext | undefined, value: number | bigint, expectedType: string | null = 'IFCOBJECTDEFINITION', usage: 'target' | 'reference' = 'target'): bigint {
   const id = editEntityId(value)
   if (!context) return id
   const entity = context.entities.get(id)
   if (!entity) namedEditError('unknown_entity', `Cannot edit entity #${id}: entity does not exist.`, { entityId: id }, 'Look up a live element ID and retry.')
   const actual = entity.getTypeName(), { table } = context
   if (usage === 'target') requireEditableType(table, actual, id)
-  if (isSchemaSubtype(table, actual.toUpperCase(), expectedType)) return id
-  namedEditError('wrong_entity_type', `Expected ${expectedType} target, received ${actual} #${id}.`, { entityId: id, entityType: actual, expectedType }, expectedType === 'IFCOBJECTDEFINITION' ? 'Select an IfcObjectDefinition ID: an occurrence, type or context; property definitions and relationships are not attribute targets.' : expectedType === 'IFCPRODUCT' ? 'Select an IfcProduct occurrence ID. These property helpers operate on occurrences, including their inherited type property sets.' : `Look up a live ${expectedType} ID for this argument and retry.`)
+  if (expectedType === null || isSchemaSubtype(table, actual.toUpperCase(), expectedType)) return id
+  namedEditError('wrong_entity_type', `Expected ${expectedType} target, received ${actual} #${id}.`, { entityId: id, entityType: actual, expectedType }, expectedType === 'IFCOBJECTDEFINITION' ? 'Select an IfcObjectDefinition ID: an occurrence, type or context; this operation requires an object definition.' : expectedType === 'IFCPRODUCT' ? 'Select an IfcProduct occurrence ID. These property helpers operate on occurrences, including their inherited type property sets.' : `Look up a live ${expectedType} ID for this argument and retry.`)
 }
 
 function lookupAttributeDescriptor(table: EditSchemaTable, typeUpper: string, index: number): AttributeSlotDescriptor | undefined {
