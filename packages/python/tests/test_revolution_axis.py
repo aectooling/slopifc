@@ -128,6 +128,67 @@ def replace_axis(path, data, x, y):
     path.write_text(data)
 
 
+def test_cancelled_revolution_offset(tmp_path):
+    path = tmp_path / "offset.ifc"
+    # The solid placement cancels the 10 m XY offset of this 20 x 30 mm
+    # rectangle. Set the final axis in STEP to bypass writer validation.
+    write_part(path, 1, position=-10, kind=Profile.POLYLINE, direction=(3, 4, 0),
+               points=[(10, 10), (10.016, 9.988), (10.034, 10.012), (10.018, 10.024)])
+    data = path.read_text()
+    strict = slopifc.GeometryOptions(diagnostics="strict")
+    for gap in (0.001, -1e-9, 0):
+        replace_axis(path, data, 10.006 - 0.8 * gap, 10.008 + 0.6 * gap)
+        with slopifc.open(path) as model:
+            if gap < 0:
+                with pytest.raises(slopifc.GeometryError):
+                    model.prepare_geometry(strict)
+            else:
+                mesh = model.prepare_geometry(strict).instance_mesh(0)
+                check_mesh(mesh, 0 if gap else 2)
+
+
+@pytest.mark.parametrize("scale", [1, 1000])
+@pytest.mark.parametrize("shift", [0, -20000])
+def test_distant_revolution_bore(tmp_path, scale, shift):
+    path = tmp_path / "bore.ifc"
+    points = [(shift + x, shift + y) for x, y in [(0.001, 0), (100, 0), (100, 1), (0.001, 1)]]
+    write_part(path, scale, position=20000, z=20000, kind=Profile.POLYLINE, points=points,
+               origin=(shift, shift, 0))
+    data = path.read_text()
+    ring = re.search(r"IFCPOLYLINE\(\(([^)]+)\)\)", data)[1]
+    ids = ring.split(",")[:-1]
+    assert len(ids) == 4
+    for start in range(4):
+        order = ids[start:] + ids[:start] + [ids[start]]
+        path.write_text(data.replace(ring, ",".join(order)))
+        with slopifc.open(path) as model:
+            mesh = model.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict")).instance_mesh(0)
+            assert check_mesh(mesh, 0) == pytest.approx(pi * (100**2 - 0.001**2), rel=0.01)
+            x, y, z = (mesh.vertices - [20000 + shift, 20000 + shift, 20000]).T
+            radius = np.hypot(x, z)
+            assert radius.min() == pytest.approx(0.001, abs=1e-8)
+            assert radius.max() == pytest.approx(100, abs=1e-5)
+            np.testing.assert_allclose([y.min(), y.max()], [0, 1], atol=1e-8)
+
+
+@pytest.mark.parametrize("scale", [1, 1000])
+def test_distant_oblique_revolution_partial_cancellation(tmp_path, scale):
+    # X cancels the placement, Y does not. The bore needs one common axis
+    # point for storage, even though only X signals the loss of precision.
+    path = tmp_path / "partial.ifc"
+    x, y = -20000, 1000
+    points = [(x + 0.8*r + 0.6*h, y - 0.6*r + 0.8*h)
+              for r, h in [(0.001, 0), (0.021, 0), (0.021, 0.03), (0.001, 0.03)]]
+    write_part(path, scale, position=20000, z=0, kind=Profile.POLYLINE, points=points,
+               direction=(3, 4, 0), origin=(x, y, 0))
+    with slopifc.open(path) as model:
+        mesh = model.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict")).instance_mesh(0)
+        assert check_mesh(mesh, 0) > 0
+        dx, dy, dz = (mesh.vertices - [0, 21000, 0]).T
+        radius = np.hypot(0.8 * dx - 0.6 * dy, dz)
+        np.testing.assert_allclose([radius.min(), radius.max()], [0.001, 0.021], rtol=0, atol=1e-8)
+
+
 def test_unresolved_oblique_anchor(tmp_path):
     path = tmp_path / "remote.ifc"
     write_part(path, 1, kind=Profile.POLYLINE, direction=(3, 4, 0),

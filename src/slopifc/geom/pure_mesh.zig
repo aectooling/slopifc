@@ -527,7 +527,7 @@ pub fn tessellateRebasedRevolution(
     linear_deflection: f64,
     angular_deflection: f64,
     quality: ?@import("curve_quality.zig").Resolved,
-    rebase: ?struct { anchor: Point3, origin: Point3 },
+    rebase: ?struct { anchor: Point3, origin: Point3, input: Vec3 },
 ) !Mesh {
     if (base_loop.len < 3 or !std.math.isFinite(angle) or @abs(angle) <= epsilon)
         return error.InvalidRevolution;
@@ -580,8 +580,10 @@ pub fn tessellateRebasedRevolution(
     // and subtracting the anchor, projected onto the radial direction.
     // An axial shift cannot perturb a coordinate perpendicular to the axis.
     var anchor_magnitude: f64 = 0;
+    var placement_magnitude: f64 = 0;
     if (rebase) |source| {
-        for (axis, across, source.anchor, source.origin) |a, n, anchor, origin| {
+        for (axis, across, source.anchor, source.origin, source.input) |a, n, anchor, origin, input| {
+            placement_magnitude += @abs(n) * input;
             if (a != 0) anchor_magnitude += @abs(n) * (@abs(anchor) + @abs(origin));
         }
     }
@@ -595,7 +597,10 @@ pub fn tessellateRebasedRevolution(
         // Only this point's dot product can contribute further roundoff.
         var magnitude = anchor_magnitude;
         for (rel, across) |x, n| magnitude += @abs(x * n);
-        const tolerance = limits.roundoff(magnitude);
+        // Near contact the point and axis share the large local offset.
+        // Budget one epsilon per input for conversion and placement, without
+        // charging the full anchor construction cost again for that offset.
+        const tolerance = @max(limits.roundoff(magnitude), 2 * std.math.floatEps(f64) * placement_magnitude);
         radius.* = if (@abs(signed) <= tolerance) 0 else @abs(signed);
         if (radius.* == 0) {
             ambiguous = @max(ambiguous, tolerance);
