@@ -33,6 +33,8 @@ export interface IfcClashOptions {
   contextIdB?: number | bigint
   targetScaleA?: number
   targetScaleB?: number
+  /** Skip pairs from the same model before narrow-phase testing. */
+  betweenModelsOnly?: boolean
   mode?: 'hard' | 'clearance' | 'both'
   hardToleranceM?: number
   clearanceM?: number

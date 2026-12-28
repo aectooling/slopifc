@@ -1,3 +1,4 @@
+import { clashSources } from '../core/clash-federation.js'
 /** The session that runs the engine on this thread; loaded only when one opens. */
 import { editEntityId } from '../abi/edit-values.js'
 import type { IfcBootstrapOptions } from '../core/authoring.js'
@@ -158,6 +159,17 @@ export async function openLocalSession(
     const copied = copyValidateCall(call)
     return serialized(() => { checkAborted(signal); return dispatchValidate(model, copied) })
   }
+  const runClash = <T>(run: () => T) => serialized(() => {
+    try { return run() } finally {
+      const rebound = modelEditingControl(model).rebindSessionPrepared()
+      if (rebound) {
+        prepared = rebound
+        resolver?.dispose()
+        const sem = rebound.getSemanticIndex()
+        resolver = sem ? createElementDataResolver(model, sem, limit === Infinity ? undefined : limit) : undefined
+      }
+    }
+  })
   const session: IfcModelSession = {
     ...transformMethods(call => serialized(() => dispatchTransform(model, call)), view => sessionReadViewID(view, localReadView)),
     ...sessionEditMethods(call => serialized(() => {
@@ -411,17 +423,7 @@ export async function openLocalSession(
     ...sessionPointMethods(localReadView),
     getReadViewStats() { return sessionReadViewStats(localReadView) },
     detectClashes(options = {}) {
-      return withClashCancellation(options, settings => serialized(() => {
-        try { return sessionClash(model, settings) } finally {
-          const rebound = modelEditingControl(model).rebindSessionPrepared()
-          if (rebound) {
-            prepared = rebound
-            resolver?.dispose()
-            const sem = rebound.getSemanticIndex()
-            resolver = sem ? createElementDataResolver(model, sem, limit === Infinity ? undefined : limit) : undefined
-          }
-        }
-      }))
+      return withClashCancellation(options, settings => runClash(() => sessionClash(model, settings)))
     },
     compare(request) {
       // M7 C1b: Compare calls share the session queue; the engine runs in
@@ -564,6 +566,7 @@ export async function openLocalSession(
       session.dispose()
     },
   }
+  clashSources.set(session, (options, alignment) => runClash(() => sessionClash(model, options, alignment)))
   registerSessionRefresh(session, async rebuild => {
     assertUsable()
     elements.clear()

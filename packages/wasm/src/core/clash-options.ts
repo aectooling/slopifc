@@ -5,7 +5,7 @@ import { IfcInvalidArgumentError } from '../errors.js'
 import { resolveRepresentation } from './prepare-options.js'
 import { checkClashOptions } from './option-keys.js'
 
-export type ClashCallOptions = Omit<IfcClashOptions, 'signal'> & { cancel?: Int32Array }
+export type ClashCallOptions = Omit<IfcClashOptions, 'signal'> & { cancel?: Int32Array; priorWork?: number }
 
 export function selectors(options: IfcClashOptions) {
   const a = resolveRepresentation(options.representationA, options.contextIdA, options.targetScaleA)

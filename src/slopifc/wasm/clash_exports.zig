@@ -172,6 +172,7 @@ fn addBuffers(key: u32, d: *align(1) const Model, view: u32, offsets: ?u32) i32 
             if (d.model != 0 or d.meta.len != 0 or d.edges.len != 0) return fail(error.InvalidDescriptor);
             if (view == 0 and !hasSealedSource()) return fail(error.UnpreparedModel);
         },
+        3 => if (view != 0 or offsets == null) return fail(error.InvalidDescriptor),
         else => return fail(error.InvalidDescriptor),
     }
     const second = if (d.reserved == 0) null else (slice(Render, .{ .ptr = d.reserved, .len = 1 }, b.data) catch |e| return fail(e))[0];
@@ -304,7 +305,7 @@ fn loadRender(r: Render, translations: Span, pass: representations.Pass, d: Mode
     const org = try col(f64, r.model_origin, b, 3);
     const origin: t.V = org[0..3].*;
     if (!finite(origin)) return error.InvalidOrigin;
-    const meta = try slice(Meta, d.meta, b);
+    const meta = if (d.version == 3) &.{} else try slice(Meta, d.meta, b);
     if (meta.len != 0 and meta.len != ne) return error.InvalidMetadata;
     for (0..ni) |i| {
         try c.tick();
@@ -341,7 +342,9 @@ fn loadRender(r: Render, translations: Span, pass: representations.Pass, d: Mode
 }
 fn finishLoad(src: Source, b: ?[]const u8, digest: []const u8, first_product: usize, products: *std.ArrayList(t.Product), excluded: *engine.exclusions.Index, a: std.mem.Allocator, c: *t.Control) ![]const u8 {
     const d = src.desc;
-    for (try slice(engine.exclusions.Edge, d.edges, b)) |edge| {
+    if (d.version == 3) {
+        try loadFederation(d, b.?, products.items[first_product..], excluded, a, c);
+    } else for (try slice(engine.exclusions.Edge, d.edges, b)) |edge| {
         try c.tick();
         try excluded.add(a, d.model, edge.a, edge.b, edge.flags);
     }
@@ -380,7 +383,7 @@ fn poll() bool {
 fn execute(s: *Scene, req: t.Request) !u32 {
     if (s.job != null) return error.ActiveJob;
     if (!s.readable()) return error.ClosedModel;
-    if (req.version != 2 or req.size != 96 or !std.math.isFinite(req.clearance_m) or !std.math.isFinite(req.hard_tolerance_m) or req.hard_tolerance_m < 0 or req.clearance_m < 0 or req.flags & 3 == 0 or req.flags & ~@as(u32, 63) != 0 or req.max_tri_bvh_leaf != 4 or !std.mem.allEqual(u32, &req.reserved, 0)) return error.InvalidRequest;
+    if (req.version != 2 or req.size != 96 or !std.math.isFinite(req.clearance_m) or !std.math.isFinite(req.hard_tolerance_m) or req.hard_tolerance_m < 0 or req.clearance_m < 0 or req.flags & 3 == 0 or req.flags & ~@as(u32, 127) != 0 or req.max_tri_bvh_leaf != 4 or !std.mem.allEqual(u32, &req.reserved, 0)) return error.InvalidRequest;
     if (req.flags & 4 == 0 and (req.members_ptr != 0 or req.members_len != 0)) return error.InvalidRequest;
     const j = try s.counter.interface().create(Job);
     errdefer s.counter.interface().destroy(j);
@@ -394,6 +397,17 @@ fn execute(s: *Scene, req: t.Request) !u32 {
     var products: std.ArrayList(t.Product) = .empty;
     var excluded = engine.exclusions.Index{};
     var control = t.Control{ .req = req, .poll = if (req.flags & 8 != 0) poll else null };
+    // Metadata was read in the session owners before the scene was uploaded.
+    // Charge it before any further ticks, including set construction.
+    for (s.models.items) |m| {
+        if (m.desc.version != 3) continue;
+        const block = s.block(m.desc.block) orelse return error.UnknownBuffer;
+        const bytes = try slice(u8, m.desc.meta, block.data);
+        if (bytes.len < @sizeOf(Packet)) return error.InvalidMetadata;
+        const packet = std.mem.bytesAsValue(Packet, bytes[0..@sizeOf(Packet)]);
+        if (packet.work > t.workBudget(req.work_budget) - control.work) return error.WorkBudget;
+        control.work += packet.work;
+    }
     const started = nanos();
     var sets: ?Sets = null;
     if (req.flags & 4 != 0) sets = try Sets.init(a, try slice(Member, .{ .ptr = req.members_ptr, .len = req.members_len }, null), &control);
@@ -697,4 +711,133 @@ noinline fn nonPhysical(cls: []const u8) bool {
 
 fn decoded(a: std.mem.Allocator, text: []const u8) ![]const u8 {
     return if (try @import("../parser/step_string.zig").decodeOwnedIfNeeded(a, text)) |owned| owned.text else text;
+}
+
+// A v3 upload carries a relocatable metadata packet in meta, and optionally a
+// column-major map transform (metres to metres) in edges. No source pointers
+// or borrowed strings may cross the boundary between session instances.
+const Packet = extern struct { rows: u32, edges: u32, work: u64 };
+const RowMeta = extern struct { id: u64, family: u64, fields: Meta };
+const Edge = engine.exclusions.Edge;
+
+pub export fn slopifc_wasm_edit_clash_pack(key: u32, view: u32, ids: u32, budget: u64, prior: u64, cancel_at: u64, out: *align(1) Span) i32 {
+    if (badPtr(Span, out)) return fail(error.InvalidPointer);
+    const s = scene(key) orelse return fail(error.UnknownScene);
+    const source: []const u64 = if (ids == 0) &.{} else blk: {
+        const block = s.block(ids) orelse return fail(error.UnknownBuffer);
+        if (block.data.len % 8 != 0) return fail(error.InvalidColumn);
+        break :blk std.mem.bytesAsSlice(u64, block.data);
+    };
+    if (prior > t.workBudget(budget)) return fail(error.WorkBudget);
+    var control = t.Control{ .req = .{ .work_budget = budget, .cancel_at_work = cancel_at }, .work = prior, .poll = poll };
+    out.* = pack(s, view, source, &control) catch |err| return fail(err);
+    return 0;
+}
+
+fn pack(s: *Scene, view: u32, ids: []const u64, c: *t.Control) !Span {
+    const alloc = s.counter.interface();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prior = c.work;
+    var x = engine.exclusions.Index{};
+    const products = try a.alloc(t.Product, ids.len);
+    for (ids, products) |eid, *p| p.* = .{ .id = eid, .model = 0, .set = 3, .geometry = 0, .matrix = undefined, .origin = @splat(0) };
+    const hold: compare.Hold = if (view == 0) .none else try compare.bind(abi.model_handle, .{ .kind = compare.endpoint_view, .id = view });
+    defer hold.release();
+    if (hold == .none and !hasSealedSource()) return error.UnpreparedModel;
+    var borrow = if (hold == .view) try pin.Borrow.begin(hold.view.snapshot) else null;
+    defer if (borrow) |*v| v.end();
+    var sem: u32 = 0;
+    if (view == 0) {
+        var ptr: u32 = 0;
+        if (host.slopifc_wasm_render_descriptor(abi.model_handle, &ptr) == 0 and
+            host.slopifc_wasm_semantic_index_descriptor(abi.model_handle, &sem) == 0)
+        {
+            const render: *const Render = @ptrFromInt(ptr);
+            const origin = try col(f64, render.model_origin, null, 3);
+            for (products) |*p| p.origin = origin[0..3].*;
+        }
+    }
+    try metadata(abi.model_handle, if (borrow) |*v| v else null, if (sem == 0) null else @ptrFromInt(sem), 0, products, &x, a, c);
+
+    const edge_start = @sizeOf(Packet) + ids.len * @sizeOf(RowMeta);
+    var cursor = edge_start + x.pairs.count() * @sizeOf(Edge);
+    var size = cursor;
+    for (products) |p| {
+        inline for (.{ "guid", "ifc_class", "name", "storey", "storey_guid" }) |field|
+            size = try std.math.add(usize, size, @field(p, field).len);
+    }
+    const bytes = try alloc.alignedAlloc(u8, .@"8", size);
+    errdefer alloc.free(bytes);
+    @memset(bytes, 0);
+    std.mem.bytesAsValue(Packet, bytes[0..@sizeOf(Packet)]).* = .{ .rows = ids.len, .edges = x.pairs.count(), .work = c.work - prior };
+    const rows = std.mem.bytesAsSlice(RowMeta, bytes[@sizeOf(Packet)..edge_start]);
+    for (products, rows) |p, *row| {
+        row.* = .{ .id = p.id, .family = p.family, .fields = .{
+            .physical = @intFromBool(p.physical),
+            .has_elevation = @intFromBool(p.elevation_m != null),
+            .elevation_m = p.elevation_m orelse 0,
+        } };
+        inline for (.{ "guid", "ifc_class", "name", "storey", "storey_guid" }) |field| {
+            const text = @field(p, field);
+            @field(row.fields, field) = .{ .ptr = cursor, .len = text.len };
+            @memcpy(bytes[cursor..][0..text.len], text);
+            cursor += text.len;
+        }
+    }
+    var it = x.pairs.iterator();
+    for (std.mem.bytesAsSlice(Edge, bytes[edge_start..][0 .. x.pairs.count() * @sizeOf(Edge)])) |*edge| {
+        const e = it.next().?;
+        edge.* = .{ .a = e.key_ptr.a, .b = e.key_ptr.b, .flags = e.value_ptr.* };
+    }
+    try s.blocks.append(alloc, .{ .data = bytes });
+    return Span.of(bytes);
+}
+
+fn loadFederation(d: Model, b: []const u8, products: []t.Product, excluded: *engine.exclusions.Index, a: std.mem.Allocator, c: *t.Control) !void {
+    const packet = try slice(u8, d.meta, b);
+    if (packet.len < @sizeOf(Packet) or d.meta.ptr % 8 != 0) return error.InvalidMetadata;
+    const header = std.mem.bytesAsValue(Packet, packet[0..@sizeOf(Packet)]).*;
+    const rows = try slice(RowMeta, .{ .ptr = d.meta.ptr + @sizeOf(Packet), .len = header.rows }, packet);
+    const edges = try slice(Edge, .{ .ptr = d.meta.ptr + @sizeOf(Packet) + rows.len * @sizeOf(RowMeta), .len = header.edges }, packet);
+    var by_id: std.AutoHashMapUnmanaged(u64, *const RowMeta) = .{};
+    for (rows) |*row| {
+        try c.tick();
+        try by_id.put(a, row.id, row);
+    }
+    for (edges) |edge| {
+        try c.tick();
+        try excluded.add(a, d.model, edge.a, edge.b, edge.flags);
+    }
+    var map: ?t.Transform = null;
+    if (d.edges.len != 0) {
+        const m = try col(f64, d.edges, b, 16);
+        for (m) |v| if (!std.math.isFinite(v)) return error.InvalidMatrix;
+        map = .{ .cols = .{ m[0..3].*, m[4..7].*, m[8..11].* }, .offset = m[12..15].* };
+    }
+    for (products) |*p| {
+        try c.tick();
+        const row = by_id.get(p.id) orelse return error.InvalidMetadata;
+        p.family = row.family;
+        p.physical = row.fields.physical != 0;
+        if (row.fields.has_elevation != 0) {
+            const z = row.fields.elevation_m;
+            const elevation = if (map) |m| m.apply(.{ 0, 0, z })[2] else z;
+            if (!std.math.isFinite(elevation)) return error.InvalidMetadata;
+            p.elevation_m = elevation;
+        }
+        inline for (.{ "guid", "ifc_class", "name", "storey", "storey_guid" }) |field| {
+            const sp = @field(row.fields, field);
+            if (@as(u64, sp.ptr) + sp.len > packet.len) return error.InvalidMetadata;
+            @field(p, field) = packet[sp.ptr..][0..sp.len];
+        }
+        if (map) |transform| {
+            p.origin = transform.apply(p.origin);
+            p.matrix.offset = transform.linear(p.matrix.offset);
+            for (&p.matrix.cols) |*v| v.* = transform.linear(v.*);
+            if (!finite(p.origin) or !finite(p.matrix.offset)) return error.InvalidMatrix;
+            for (p.matrix.cols) |v| if (!finite(v)) return error.InvalidMatrix;
+        }
+    }
 }

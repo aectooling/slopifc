@@ -343,15 +343,18 @@ pub fn georeferencingRow(context: *const anyopaque, id: u64) ?u32 {
 /// Opt-in map metadata. The projection includes semantic rows and source-backed
 /// Cartesian points; no geometry is prepared or changed.
 pub export fn slopifc_wasm_georeferencing(handle: u32) i32 {
-    const model = switch (requireModel(handle, &.{.open})) {
+    const model = switch (requireModel(handle, @import("types.zig").readable)) {
         .status => |s| return s,
         .model => |m| m,
     };
     if (readsLive(model)) return georeferencingLive(model);
     var subset = parser.IfcFile.init(abi_allocator, "wasm-model.ifc");
     defer subset.deinit();
-    const file = model.projection_file orelse blk: {
-        const store = model.recordStore();
+    // Compact geometry omits the property sets carrying IFC2X3 map operations.
+    // Keep the borrowed projection intact and load just the report dependencies.
+    const store = model.recordStore();
+    const cached = if (!model.projection_full and @import("../georeferencing.zig").isLegacy(store.schema())) null else model.projection_file;
+    const file = cached orelse blk: {
         subset.loadDependencyProjection(store, model, georeferencingRow, live_outputs.georeferencingSeeds(store.schema())) catch |err| return switch (err) {
             error.OutOfMemory => outOfMemory(),
             else => fail(.parse, "georeferencing source could not be decoded: {s}", .{@errorName(err)}),

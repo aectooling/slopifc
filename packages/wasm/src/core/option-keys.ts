@@ -53,7 +53,7 @@ const convertGeometryKeys: Keys<IfcConversionGeometryOptions> = { ...selection, 
 
 const clashKeys: Keys<IfcClashOptions> = {
   representationA: true, representationB: true, contextIdA: true, contextIdB: true, targetScaleA: true, targetScaleB: true,
-  mode: true, hardToleranceM: true, clearanceM: true, checkContainment: true, setA: true, setB: true, exclusionFlags: true,
+  betweenModelsOnly: true, mode: true, hardToleranceM: true, clearanceM: true, checkContainment: true, setA: true, setB: true, exclusionFlags: true,
   ignoreHosted: true, ignorePathConnected: true, ignoreSameAssembly: true, ignoreConnected: true, ignoreNonPhysical: true,
   workBudget: true, memoryLimitBytes: true, maxFindings: true, strictComplete: true, signal: true, cancelAtWork: true,
 }

@@ -1,3 +1,4 @@
+import { clashSources } from '../core/clash-federation.js'
 import { withClashCancellation } from '../core/clash-options.js'
 import { transformMethods, type TransformCall } from '../core/transform.js'
 import { sessionEditTransferables, sessionEditMethods, isSessionEditRead } from './session-edit.js'
@@ -953,6 +954,13 @@ async function openWorkerSession(
     },
   }
 
+  clashSources.set(session, async (options, alignment) => {
+    assertUsable()
+    const reply = await request({ type: 'clashSource', requestID: nextRequestID++, options, alignment })
+    if (reply.type !== 'clashSource') throw new IfcInvalidStateError('Unexpected clash source response')
+    const { renderData, second } = reply.source
+    return { ...reply.source, renderData: fromRenderDataWire(renderData), second: second && fromRenderDataWire(second) }
+  })
   registerSessionRefresh(session, async rebuild => {
     assertUsable()
     elements.clear()

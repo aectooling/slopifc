@@ -1,6 +1,8 @@
 import { compileSlopIfcModule, planMemoryLayout, readModuleMemoryInfo, validateCreateOptions } from './wasm-module.js'
 import { prepareSnapshot } from '../snapshot/snapshot.js'
 import { createModelSession, openModelSession } from '../snapshot/session.js'
+import type { IfcClashModel } from './clash.types.js'
+import type { IfcModelSession } from '../snapshot/session.types.js'
 import { withClashCancellation } from './clash-options.js'
 import { compareFiles } from './compare.js'
 import { generateGlobalId } from './global-id.js'
@@ -13,6 +15,12 @@ export type {
   IfcSource,
   SlopIfcRuntime,
 } from './runtime.types.js'
+
+function isSessionList(models: readonly IfcClashModel[] | readonly IfcModelSession[]): models is readonly IfcModelSession[] {
+  const sessions = models.length > 0 && !('renderData' in models[0]!)
+  if (models.some(model => ('renderData' in model) === sessions)) throw new TypeError('clash: cannot mix sessions and render uploads')
+  return sessions
+}
 
 /** Create a runtime by compiling the module exactly once. */
 export async function createSlopIfc(
@@ -43,11 +51,19 @@ export async function createSlopIfc(
     abiVersion: SLOPIFC_WASM_ABI_VERSION,
     generateGlobalId,
     ...engine,
-    detectClashes(models, options = {}) {
+    async detectClashes(models, { alignment = 'auto', ...options } = {}) {
+      const sessions = isSessionList(models)
+      if (alignment !== 'auto' && (alignment !== 'local' || !sessions)) throw new RangeError('clash: invalid alignment')
+
       return withClashCancellation(options, async settings => {
         const { instantiateSlopIfc, runClash } = await import('./engine.js')
-        return runClash(await instantiateSlopIfc(module, layout), models, settings)
-      }, false)
+        const raw = await instantiateSlopIfc(module, layout)
+        if (sessions) {
+          const { federatedClash } = await import('./clash.js')
+          return federatedClash(raw, models, settings, alignment)
+        }
+        return runClash(raw, models, settings)
+      }, sessions)
     },
     prepareSnapshot(input, options = {}) {
       return prepareSnapshot(engine, input, options, createOptions)

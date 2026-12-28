@@ -112,3 +112,27 @@ for (const worker of [false, true]) {
     }
   }
 }
+
+// Worker geometry, including a second representation pass, must arrive owned
+// and keep the f64 placement offsets after the worker releases the read view.
+const left = await runtime.openSession(new TextEncoder().encode(placement), { worker: true })
+const right = await runtime.openSession(new TextEncoder().encode(placement), { worker: false })
+try {
+  await left.prepareSnapshot()
+  for (const edited of [false, true]) {
+    if (edited) {
+      await left.enterEditing()
+      await left.setAttribute(18, 'Name', 'Edited cupboard')
+    }
+    const { rows } = await runtime.detectClashes([left, right], {
+      betweenModelsOnly: true, representationA: 'Body',
+      setA: [{ modelId: 0, expressIDs: [18] }], setB: [{ modelId: 1, expressIDs: [37] }],
+    })
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].a.name, edited ? 'Edited cupboard' : 'Cupboard')
+    assert.ok(Math.abs(rows[0].penetration_depth_m - 0.0011) < 1e-7)
+  }
+} finally {
+  left.dispose()
+  right.dispose()
+}
