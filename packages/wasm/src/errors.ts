@@ -243,7 +243,7 @@ export const EDIT_REASONS: Readonly<Record<string, IfcEditErrorCode>> = {
   RequiredInverse: 'required_inverse', required_inverse: 'required_inverse',
   NotRelationshipMember: 'invalid_value',
   NotPropertySet: 'wrong_entity_type', NotSingleValue: 'wrong_entity_type', NotProduct: 'wrong_entity_type', NotTypeObject: 'wrong_entity_type',
-  NotPropertyRelationship: 'wrong_entity_type', NotRelationship: 'wrong_entity_type', wrong_entity_type: 'wrong_entity_type', unknown_type: 'wrong_entity_type', UnknownType: 'wrong_entity_type',
+  NotPropertyRelationship: 'wrong_entity_type', NotRelationship: 'wrong_entity_type', WrongEntityType: 'wrong_entity_type', wrong_entity_type: 'wrong_entity_type', unknown_type: 'wrong_entity_type', UnknownType: 'wrong_entity_type',
   OwnerHistoryRequired: 'owner_history_required', owner_history_required: 'owner_history_required',
   DuplicateProperty: 'duplicate_property', duplicate_property: 'duplicate_property',
   AmbiguousOccurrenceSet: 'ambiguous_occurrence_set', ambiguous_occurrence_set: 'ambiguous_occurrence_set',

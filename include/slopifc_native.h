@@ -583,6 +583,7 @@ SlopIfcEditStatus slopifc_native_edit_generate_global_id(const uint8_t *random_b
    when the occurrence set has the same name and property name. The count is
    the single integer of its result. A nullable token is polled during lazy
    index preparation. */
+/* Role 5 returns every current referrer ID once, in ascending order. */
 SlopIfcEditStatus slopifc_native_edit_reference_owners(SlopIfcEditModel *, uint64_t id, uint32_t role, SlopIfcEditCancellation *, SlopIfcEditResult **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_visible_property_users(SlopIfcEditModel *, uint64_t set, uint64_t property, SlopIfcEditCancellation *, SlopIfcEditResult **, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_visible_property_user_count(SlopIfcEditModel *, uint64_t set, uint64_t property, SlopIfcEditCancellation *, SlopIfcEditResult **, SlopIfcEditError **);

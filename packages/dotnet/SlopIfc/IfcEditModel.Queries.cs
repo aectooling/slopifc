@@ -58,6 +58,10 @@ public sealed partial class IfcEditModel
         }
     }
 
+    /// <summary>Every live entity referring to this ID, once in ascending ID order.</summary>
+    public ulong[] Referrers(ulong id, CancellationToken cancellationToken = default) =>
+        ReferenceOwners(id, IfcReferenceRole.All, cancellationToken);
+
     public ulong[] ReferenceOwners(ulong id, IfcReferenceRole role, CancellationToken cancellationToken = default)
     {
         Require(1UL << 8);

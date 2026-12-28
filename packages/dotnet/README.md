@@ -265,6 +265,9 @@ model.SetAttribute(9, "Name", IfcEditValue.String("Exterior"),
 IfcExportOutcome saved = model.Save("reviewed.ifc");
 ```
 
+See [named edits, membership moves and referrers](../../docs/general-edits.md)
+for a containment move using `Referrers` and `UpdateRelationshipMembers`.
+
 `IfcEditModel` implements `IIfcReader` and supports explicit transactions,
 history, property and relationship edits, safe deletion, authoring,
 live validation, and buffered, streamed and atomic path saves.
