@@ -185,7 +185,7 @@ def test_inflection_chord_extrema(scale):
                 assert error <= 0.0001
 
 
-@pytest.mark.parametrize("shift", [10**8, -(10**8), 2**32])
+@pytest.mark.parametrize("shift", [10**8, -(10**8), 2**32, 100000001, -100000003, 100000005])
 def test_shifted_parabola_preserves_metres(shift):
     np = pytest.importorskip("numpy")
     coefficients = f"({-shift}.,1.),$,({shift**2}.,{-2 * shift}.,1.)"
@@ -194,3 +194,19 @@ def test_shifted_parabola_preserves_metres(shift):
     centers = points.reshape(-1, sides, 3).mean(axis=1)
     np.testing.assert_allclose(centers[[0, -1]], [[0, 0, 0], [1, 0, 1]], atol=1e-6)
     np.testing.assert_allclose(centers[:, 2], centers[:, 0]**2, atol=1e-6)
+
+
+@pytest.mark.parametrize("coefficients,bounds,start,end", [
+    ("(-100000000.,1.),$,(1000000000000000.,-20000000.,0.1)",
+     "100000000.,100000001.", [0, 0, 0], [1, 0, 0.1]),
+    ("(-100000000000000.,1000000.),(0.),$",
+     "100000000.,100000000.000001", [0, 0, 0], [1, 0, 0]),
+    ("(-10000000000000000.,1.),(0.),$",
+     "10000000000000000.25,10000000000000001.25", [0.25, 0, 0], [1.25, 0, 0]),
+])
+def test_step_decimals_survive_parameter_cancellation(coefficients, bounds, start, end):
+    np = pytest.importorskip("numpy")
+    points = mesh_for(wire(coefficients, bounds)).vertices
+    sides = np.count_nonzero(abs(points[:, 0] - start[0]) < 1e-6)
+    centers = points.reshape(-1, sides, 3).mean(axis=1)
+    np.testing.assert_allclose(centers[[0, -1]], [start, end], atol=1e-6)

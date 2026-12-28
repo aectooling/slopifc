@@ -6,6 +6,9 @@ const nurbs = @import("nurbs.zig");
 const diag = @import("diagnostics.zig");
 const Entity = @import("../parser/entity_instance.zig").EntityInstance;
 const File = @import("../parser/ifc_file.zig").IfcFile;
+const lazy = @import("../parser/lazy_value.zig");
+const number = @import("polyline_station.zig").number;
+const ArgumentValue = @import("../parser/entity_instance.zig").ArgumentValue;
 const Wide = [3]f128;
 
 fn invalid(issues: ?*diag.Issues, id: u64, detail: diag.Detail) mapping.Error {
@@ -13,9 +16,31 @@ fn invalid(issues: ?*diag.Issues, id: u64, detail: diag.Detail) mapping.Error {
     return error.MalformedGeometry;
 }
 
+// Projections retain a record cursor, eager files the argument tuple.
+fn sourceAttribute(file: *const File, entity: Entity, index: u16) error{InvalidSource}!?lazy.Value {
+    if (file.cursorById(entity.id)) |cursor| return cursor.attribute(index) orelse error.InvalidSource;
+    if (entity.source.len == 0) return null;
+    const tuple = lazy.scan(entity.source) orelse return error.InvalidSource;
+    return tuple.child(index) orelse error.InvalidSource;
+}
+
+// Only source-less constructed entities need the materialized numbers.
+fn wideNumber(source: ?lazy.Value, fallback: ArgumentValue) ?f128 {
+    if (source) |token| return number(token);
+    return switch (fallback) {
+        .integer => |i| @floatFromInt(i),
+        .real => |r| r,
+        else => null,
+    };
+}
+
 pub fn read(file: *const File, alloc: std.mem.Allocator, solid: Entity, rail: Entity, tolerance: f64, issues: ?*diag.Issues) mapping.Error!nurbs.Curve {
-    const lo = solid.args[3].value.asReal() orelse return invalid(issues, solid.id, .invalid_attribute);
-    const hi = solid.args[4].value.asReal() orelse return invalid(issues, solid.id, .invalid_attribute);
+    var bounds: [2]f128 = undefined;
+    for (&bounds, 3..) |*bound, index| {
+        const token = sourceAttribute(file, solid, @intCast(index)) catch return invalid(issues, solid.id, .invalid_attribute);
+        bound.* = wideNumber(token, solid.args[index].value) orelse return invalid(issues, solid.id, .invalid_attribute);
+    }
+    const lo, const hi = bounds;
     if (!std.math.isFinite(lo) or !std.math.isFinite(hi) or lo >= hi) return invalid(issues, solid.id, .invalid_attribute);
     if (rail.args.len != 4) return invalid(issues, rail.id, .invalid_attribute);
     const id = rail.refIdAt(0) orelse return invalid(issues, rail.id, .missing_reference);
@@ -32,8 +57,14 @@ pub fn read(file: *const File, alloc: std.mem.Allocator, solid: Entity, rail: En
         // Accept singleton constants as authored in the #246 wire.
         if (list.len == 0) return invalid(issues, rail.id, .invalid_attribute);
         axes += 1;
+        const source = sourceAttribute(file, rail, @intCast(axis + 1)) catch return invalid(issues, rail.id, .invalid_attribute);
+        var tokens = if (source) |v| lazy.ElementIterator.init(v.inner) else null;
         for (list, 0..) |arg, i| {
-            const c = arg.value.asReal() orelse return invalid(issues, rail.id, .invalid_attribute);
+            const token = if (tokens) |*it| blk: {
+                const raw = it.next() orelse return invalid(issues, rail.id, .invalid_attribute);
+                break :blk lazy.scan(raw) orelse return invalid(issues, rail.id, .invalid_attribute);
+            } else null;
+            const c = wideNumber(token, arg.value) orelse return invalid(issues, rail.id, .invalid_attribute);
             if (!std.math.isFinite(c)) return invalid(issues, rail.id, .invalid_attribute);
             if (c == 0) continue;
             if (i > nurbs.max_degree) {
