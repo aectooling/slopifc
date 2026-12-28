@@ -55,9 +55,35 @@ pub const Exact = struct {
     }
 
     pub fn magnitude(self: Exact) f64 {
-        return @as(f64, @floatFromInt(@abs(self.sum))) * 0x1p-447;
+        // LLVM cannot lower a direct u896-to-f64 conversion on AArch64.
+        // Keep 64 leading bits and fold any discarded ones into the low
+        // bit. This preserves the guard and sticky bits for the single
+        // ties-to-even rounding to 53 bits, including a carry into bit 64.
+        const n = @abs(self.sum);
+        const shift = (@bitSizeOf(Wide) - 64) -| @clz(n);
+        const top: u64 = @truncate(n >> shift);
+        const sticky: u64 = @intFromBool((@as(u896, top) << shift) != n);
+        const rounded: f64 = @floatFromInt(top | sticky);
+        return std.math.ldexp(rounded, @as(i32, shift) - 447);
     }
 };
+
+test "exact body magnitude rounds once across discarded bits and exponent carries" {
+    const unit = @as(Wide, 1) << 447;
+    const half = unit >> 53;
+    for ([_]struct { sum: Wide, expected: f64 }{
+        .{ .sum = 0, .expected = 0 },
+        .{ .sum = -1, .expected = 0x1p-447 },
+        .{ .sum = unit + half - 1, .expected = 1 },
+        .{ .sum = unit + half, .expected = 1 },
+        .{ .sum = -(unit + half + 1), .expected = 0x1.0000000000001p0 },
+        .{ .sum = unit + 3 * half, .expected = 0x1.0000000000002p0 },
+        .{ .sum = 2 * unit - half, .expected = 2 },
+        .{ .sum = (@as(Wide, 1) << 860) - 1, .expected = 0x1p413 },
+    }) |case| {
+        try std.testing.expectEqual(case.expected, (Exact{ .sum = case.sum }).magnitude());
+    }
+}
 
 test "exact body determinant preserves the smallest product across large cancellation" {
     const large = std.math.floatMax(f32);
