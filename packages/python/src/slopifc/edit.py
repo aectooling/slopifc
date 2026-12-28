@@ -2604,7 +2604,9 @@ _SCHEMA_ALIASES = {"IFC2X3TC1": "IFC2X3", "IFC4ADD2": "IFC4", "IFC4ADD2TC1": "IF
 
 
 def _schema_number(schema: str) -> int:
-    name = str(schema).upper()
+    name = str(schema)
+    if name.isascii():
+        name = name.upper()
     name = _SCHEMA_ALIASES.get(name, name)
     if name not in abi.SCHEMAS:
         raise IfcEditError(

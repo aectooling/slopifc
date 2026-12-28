@@ -52,6 +52,12 @@ def test_schema_entity_names_use_ascii_case_matching(lookalike):
     assert ifc_attributes(lookalike) is None
 
 
+@pytest.mark.parametrize("schema", ["ıfc4", "ıfc2x3tc1", "ıfc4x3_add2"])
+def test_schema_names_use_ascii_case_matching(schema):
+    with pytest.raises(slopifc.IfcEditError, match="unknown schema"):
+        ifc_attributes("IfcMaterial", schema)
+
+
 def test_schema_aliases_and_errors():
     assert ifc_entity_info("IFCROOT", "ifc2x3tc1") == ifc_entity_info("IfcRoot", "IFC2X3")
     for alias in ("ifc4add2", "IFC4ADD2TC1"):
