@@ -77,7 +77,8 @@ internal static class ReplaceBodiesChecks
         }
         AspectsAndColours(check);
         Shared(check);
-        BooleanBody(check);
+        BooleanBody(check, wrapped: false);
+        BooleanBody(check, wrapped: true);
         Batch(check, 128);
     }
 
@@ -166,7 +167,7 @@ internal static class ReplaceBodiesChecks
         }
     }
 
-    private static void BooleanBody(Action<bool, string> check)
+    private static void BooleanBody(Action<bool, string> check, bool wrapped)
     {
         using var m = IfcEditModel.Create(IfcEditSchema.Ifc4X3,
             new IfcBootstrapOptions("Operand") { Spatial = new("S", "B", "G") }, out var ids);
@@ -181,12 +182,14 @@ internal static class ReplaceBodiesChecks
         }).CreatedIds!.RowIds;
         ulong[] products;
         ulong boolean;
+        ulong root;
         using (var tx = m.BeginTransaction())
         {
             tx.CreateTyped("IfcStyledItem", V.Reference(solids[1]), V.List([V.Reference(style)]), null);
             boolean = tx.CreateTyped("IfcBooleanResult", V.Enumeration("DIFFERENCE"), V.Reference(solids[0]), V.Reference(solids[1]));
             tx.CreateTyped("IfcStyledItem", V.Reference(boolean), V.List([CurveStyle(tx)]), null);
-            var body = tx.CreateTyped("IfcShapeRepresentation", V.Reference(ids.BodyContext), "Body", "CSG", V.List([V.Reference(boolean)]));
+            root = wrapped ? tx.CreateTyped("IfcCsgSolid", V.Reference(boolean)) : boolean;
+            var body = tx.CreateTyped("IfcShapeRepresentation", V.Reference(ids.BodyContext), "Body", "CSG", V.List([V.Reference(root)]));
             ulong Definition() => tx.CreateTyped("IfcProductDefinitionShape", null, null, V.List([V.Reference(body)]));
             products = tx.AddProducts(new()
             {
@@ -197,8 +200,9 @@ internal static class ReplaceBodiesChecks
         }
         var result = m.ReplaceBodies(products, Points.Concat(Points).ToArray(), [.. Faces, .. Faces], [0, 4, 8], [0, 4, 8], [1, 1]);
         check(Body(m, products[0]) != Body(m, products[1]) && result.RemovedIds.Contains(boolean) &&
-            solids.All(result.RemovedIds.Contains) && products.All(p => Style(m, Item(m, p)) == style),
-            "all owners split a shared Body, inherit Boolean operand style and reclaim the original");
+            result.RemovedIds.Contains(root) && solids.All(result.RemovedIds.Contains) &&
+            products.All(p => Style(m, Item(m, p)) == style),
+            $"all owners split a shared Body, inherit Boolean operand style and reclaim the original (wrapped={wrapped})");
     }
 
     private static void Shared(Action<bool, string> check)

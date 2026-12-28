@@ -76,6 +76,8 @@ fn firstStyle(g: *const Graph, body: u64, styles: *const Map) !u64 {
             try stack.appendSlice(g.a, children);
         } else if (g.is(id, "IFCMAPPEDITEM")) {
             try stack.append(g.a, try g.link(try g.link(id, 0), 1));
+        } else if (g.is(id, "IFCCSGSOLID")) {
+            try stack.append(g.a, try g.link(id, 0));
         } else if (g.isA(id, "IFCBOOLEANRESULT")) {
             try stack.append(g.a, try g.link(id, 2));
             try stack.append(g.a, try g.link(id, 1));
