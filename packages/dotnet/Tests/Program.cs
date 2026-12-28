@@ -532,6 +532,8 @@ checks += 4;
 LoaderChecks.PlugInFolder(path);
 checks++;
 
+SlopIfc.Tests.FederationChecks.Run(Check);
+
 // Workstream 3: live geometry on created and edited models, IDS, clash detection and BIM authoring.
 static long Triangles(GeometrySnapshot s, ulong id)
 {
@@ -607,8 +609,13 @@ using (var live = IfcEditModel.Create(IfcEditSchema.Ifc4,
     using var cancelledClash = new CancellationTokenSource();
     cancelledClash.Cancel();
     Throws<OperationCanceledException>(() => live.DetectClashes(cancellationToken: cancelledClash.Token));
+    Throws<OperationCanceledException>(() => IfcClashDetector.Detect([live, live], cancellationToken: cancelledClash.Token));
     using var savedLive = live.SaveBuffered();
     using var reopenedLive = IfcModel.Open(savedLive.Bytes);
+    var committed = IfcClashDetector.Detect([live, reopenedLive],
+        new() { Geometry = new() { ExpressIds = [a, b] } }, betweenModelsOnly: true);
+    Check(committed.Clashes.Any(hit => hit.ElementA.ExpressId == a && hit.ElementB.ExpressId == b),
+        "federation reads the live model's committed geometry");
     Check(IfcClashDetector.Detect(reopenedLive, [a, b, c]).Clashes.Count == 1, "clash detection through IIfcReader");
 }
 
@@ -625,6 +632,8 @@ using (var original = IfcModel.Open(path))
     Check(cut > whole && whole == 12, $"the edited wall mesh heals ({cut} -> {whole} triangles)");
     Check(healed.GeometryRevision != editBase.Apply(IfcEditList.Empty).GeometryRevision, "edited geometry has its own revision");
     Check(healed.DetectClashes().Clashes.Count == 0, "edited model clash detection");
+    Check(IfcClashDetector.Detect([original, healed], betweenModelsOnly: true).Clashes.Any(hit =>
+        hit.ElementA.ExpressId == 20 && hit.ElementB.ExpressId == 20), "federation reads edited geometry");
 }
 
 // IDS 1.0 through the managed compiler and the native evaluator.

@@ -34,7 +34,8 @@ public sealed record IfcClashOptions
     public ulong? WorkBudget { get; init; }
     /// <summary>Peak engine memory; null is unlimited.</summary>
     public ulong? MemoryLimitBytes { get; init; }
-    /// <summary>Common settings for automatic geometry preparation. Selected representations are
+    /// <summary>Common settings for automatic geometry preparation. Reader checks always allow
+    /// internal rebasing and restore world points regardless of CoordinateToOrigin. Selected representations are
     /// prepared for each side's eligible IDs, or their union when both sides share a selector.</summary>
     public GeometryOptions? Geometry { get; init; }
     /// <summary>Override the corresponding common geometry selector for side A or B. Omitted fields inherit independently.</summary>
@@ -73,7 +74,11 @@ public sealed record IfcClashOptions
 
 /// <summary>One side of a clash. Names and storeys are empty when the run had no model metadata.</summary>
 public sealed record IfcClashElement(ulong ExpressId, string GlobalId, string IfcClass, string Name, string Storey,
-    string StoreyGlobalId, double? Elevation);
+    string StoreyGlobalId, double? Elevation)
+{
+    /// <summary>Zero-based input reader index. Zero for a single model.</summary>
+    public uint ModelId { get; init; }
+}
 
 /// <summary>A clash between two elements. <see cref="Distance"/> is the penetration depth of a hard
 /// clash or the gap of a clearance clash. Points and bounds are world coordinates in metres.</summary>
@@ -92,7 +97,9 @@ public sealed record IfcClashReport(IReadOnlyList<IfcClash> Clashes, bool Partia
     /// <see cref="IfcClashOptions.IgnoreSameAssembly"/>, <see cref="IfcClashOptions.IgnoreConnected"/>).
     /// Non-physical products filtered by <see cref="IfcClashOptions.IgnoreNonPhysical"/> are excluded before broad-phase.</summary>
     public ulong ExcludedPairs { get; init; }
-    /// <summary>Preparation diagnostics when enabled. Equal selectors share one report.</summary>
+    /// <summary>Federation diagnostics indexed by ModelId, with null entries when disabled.</summary>
+    public IReadOnlyList<GeometryDiagnosticReport?> ReaderReports { get; init; } = [];
+    /// <summary>Single-reader side A diagnostics.</summary>
     public GeometryDiagnosticReport? GeometryReportA { get; init; }
     public GeometryDiagnosticReport? GeometryReportB { get; init; }
     public GeometryDiagnosticReport? GeometryReport => GeometryReportA;
@@ -135,12 +142,12 @@ public sealed record IfcClashReport(IReadOnlyList<IfcClash> Clashes, bool Partia
         return new(id.ValueKind == JsonValueKind.String ? ulong.Parse(id.GetString()!, CultureInfo.InvariantCulture) : id.GetUInt64(),
             e.GetProperty("guid").GetString()!, e.GetProperty("ifc_class").GetString()!, e.GetProperty("name").GetString()!,
             e.GetProperty("storey").GetString()!, e.GetProperty("storey_guid").GetString()!,
-            elevation.ValueKind == JsonValueKind.Null ? null : elevation.GetDouble());
+            elevation.ValueKind == JsonValueKind.Null ? null : elevation.GetDouble()) { ModelId = e.GetProperty("model_id").GetUInt32() };
     }
 }
 
 /// <summary>Native clash detection over prepared triangle meshes.</summary>
-public static class IfcClashDetector
+public static partial class IfcClashDetector
 {
     /// <summary>Detects clashes in any reader. Edited and live models are checked at their committed
     /// revision. Set A and set B restrict the pairs to A×B (or A×everything, everything×B when one is
