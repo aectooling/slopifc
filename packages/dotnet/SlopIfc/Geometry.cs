@@ -202,6 +202,9 @@ public sealed record GeometrySnapshot
     public required double[] WorldFromModel { get; init; }
     public required float[] ModelBounds { get; init; }
     public string Units => "metres";
+
+    /// <summary>Index the drawn triangles in world metres. Keep the vertex and index chunks unchanged while in use.</summary>
+    public IfcRayIndex CreateRayIndex() => IfcRayIndex.Create([this]);
 }
 
 /// <summary>Native payload and retained requested allocation bytes, excluding allocator bookkeeping.</summary>
@@ -209,7 +212,7 @@ public readonly record struct GeometryMemoryStats(ulong DataBytes, ulong Allocat
 
 /// <summary>Owns geometry independently of the source model. Dispose to release native arrays.
 /// The geometry does not change, so any number of threads may read it.</summary>
-public sealed class IfcPreparedGeometry : IDisposable
+public sealed partial class IfcPreparedGeometry : IDisposable
 {
     private readonly GeometryHandle handle;
     private readonly GeometryOptions? options;
@@ -223,7 +226,15 @@ public sealed class IfcPreparedGeometry : IDisposable
         Products = Native.ReadDescriptor<RenderDescriptor>(Native.GeometryDescriptor(handle), RenderDescriptor.Version).Products
             .Copy(Native.GeometryOpeningFallbacks(handle));
     }
-    public void Dispose() => handle.Dispose();
+    public void Dispose()
+    {
+        lock (rayGate)
+        {
+            disposed = true;
+            rayIndex = null;
+            handle.Dispose();
+        }
+    }
     /// <summary>For native readers (clash detection); SafeHandle marshalling keeps it alive per call.</summary>
     internal GeometryHandle Handle => handle;
     public GeometryMemoryStats GetMemoryStats()

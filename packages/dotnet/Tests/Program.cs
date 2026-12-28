@@ -13,6 +13,11 @@ void Throws<T>(Action action) where T : Exception
     throw new Exception($"Expected {typeof(T).Name}");
 }
 var path = Path.Combine(AppContext.BaseDirectory, "fixture.ifc");
+if (args is ["--bench-rays"])
+{
+    SlopIfc.Tests.RayChecks.Benchmark(path);
+    return;
+}
 
 // Managed structs must match include/slopifc_native.h on 64-bit targets.
 Check(Marshal.SizeOf<NativeText>() == 32 && Marshal.SizeOf<NativeEntity>() == 64 && Marshal.SizeOf<NativeValue>() == 96 &&
@@ -988,6 +993,7 @@ SlopIfc.Tests.EnumeratedPropertyChecks.Run(Check);
 SlopIfc.Tests.EditGlobalIdChecks.Run(Check);
 SlopIfc.Tests.ProductShapeChecks.Run(Check);
 SlopIfc.Tests.BimAuthoringChecks.Run(Check);
+SlopIfc.Tests.RayChecks.Run(path, Check);
 
 // #339: GeometryDiagnosticRecord exposes optional ChordErrorMetres with JSON round-trip and omitted-when-null behavior.
 {

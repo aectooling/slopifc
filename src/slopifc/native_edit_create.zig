@@ -193,7 +193,8 @@ pub const Bootstrap = extern struct {
 };
 
 // Both entry points accept the same optional tail after their original
-// descriptor. The embedded HeaderStamp in Bootstrap never moves.
+// descriptor. The embedded HeaderStamp in Bootstrap never moves. Keep the
+// original v2 tail readable even when the caller predates the name field.
 const HeaderFields = extern struct {
     flags: u64,
     description: Span(Bytes),
@@ -206,6 +207,13 @@ const HeaderFields = extern struct {
         const extended: *const Extended = @ptrCast(request);
         return &extended.fields;
     }
+
+    fn readName(request: anytype) ![]const u8 {
+        const Named = extern struct { prefix: @TypeOf(request.*), fields: HeaderFields, name: Bytes };
+        if (request.descriptor_size < @sizeOf(Named)) return error.InvalidArgument;
+        const named: *const Named = @ptrCast(request);
+        return named.name.slice();
+    }
 };
 
 fn headerList(allocator: std.mem.Allocator, column: Span(Bytes)) ![]const []const u8 {
@@ -217,23 +225,26 @@ fn headerList(allocator: std.mem.Allocator, column: Span(Bytes)) ![]const []cons
     return items;
 }
 
-fn stamp(allocator: std.mem.Allocator, input: *const HeaderStamp, fields: ?*const HeaderFields) !header.Stamp {
+fn stamp(allocator: std.mem.Allocator, request: anytype) !header.Stamp {
+    const input = if (@TypeOf(request.*) == Bootstrap) &request.header_stamp else request;
     // A v1 reader must reject an extended request instead of silently
     // accepting the larger descriptor and dropping the new fields.
+    var fields: ?*const HeaderFields = null;
     if (input.abi_version == 2) {
-        if (fields == null or input.reserved != 0 or input.descriptor_size < @sizeOf(HeaderStamp)) return error.InvalidArgument;
+        if (input.reserved != 0 or input.descriptor_size < @sizeOf(HeaderStamp)) return error.InvalidArgument;
+        fields = HeaderFields.read(request) orelse return error.InvalidArgument;
     } else try checkHeader(HeaderStamp, input);
     var result = header.Stamp{
         .timestamp = try input.timestamp.slice(),
         .authors = try headerList(allocator, .{ .ptr = input.authors, .count = input.author_count }),
         .originating_system = try input.originating_system.slice(),
     };
-    if (input.abi_version == 2) {
-        const extra = fields.?;
-        if (extra.flags & ~@as(u64, 7) != 0) return error.InvalidHeaderStamp;
+    if (fields) |extra| {
+        if (extra.flags & ~@as(u64, 15) != 0) return error.InvalidHeaderStamp;
         if (extra.flags & 1 != 0) result.description = try headerList(allocator, extra.description);
         if (extra.flags & 2 != 0) result.organizations = try headerList(allocator, extra.organizations);
         if (extra.flags & 4 != 0) result.preprocessor_version = try extra.preprocessor_version.slice();
+        if (extra.flags & 8 != 0) result.name = try HeaderFields.readName(request);
     }
     return result;
 }
@@ -260,7 +271,7 @@ fn bootstrapOptions(allocator: std.mem.Allocator, request: *const Bootstrap) !au
             .application_version = try request.application_version.slice(),
             .timestamp = request.owner_timestamp,
         } else null,
-        .header_stamp = if (flags & bootstrap_header_stamp != 0) try stamp(allocator, &request.header_stamp, HeaderFields.read(request)) else null,
+        .header_stamp = if (flags & bootstrap_header_stamp != 0) try stamp(allocator, request) else null,
     };
 }
 
@@ -341,7 +352,7 @@ fn stampHeader(model: *Owner, request: *const HeaderStamp, options: Options) !*R
 fn stampHeaderAttempt(model: *Owner, request: *const HeaderStamp, options: Options) !*Result {
     var scratch = std.heap.ArenaAllocator.init(model.budget.allocator());
     defer scratch.deinit();
-    const parsed = try stamp(scratch.allocator(), request, HeaderFields.read(request));
+    const parsed = try stamp(scratch.allocator(), request);
     const result = try Result.create(2, 0);
     errdefer result.release();
     const old = model.cursor();
@@ -352,8 +363,8 @@ fn stampHeaderAttempt(model: *Owner, request: *const HeaderStamp, options: Optio
     return result;
 }
 
-/// Replace FILE_NAME's time stamp, author and originating system, keeping the
-/// statement's other fields and spelling. An unchanged stamp is a no-op.
+/// Update explicit header fields, keeping unstamped fields and spelling.
+/// An unchanged stamp is a no-op.
 pub export fn slopifc_native_edit_stamp_header(owner: ?*Owner, request: ?*const HeaderStamp, input: ?*const Options, out: ?*?*Result, err_out: ?*?*Error) Status {
     abi.reset(err_out);
     const target = out orelse return abi.fail(err_out, error.InvalidArgument, .{});

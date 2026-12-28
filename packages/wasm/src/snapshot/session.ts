@@ -1,7 +1,7 @@
 import { withClashCancellation } from '../core/clash.js'
 import { transformMethods, type TransformCall } from '../core/transform.js'
 import { sessionEditTransferables, sessionEditMethods, isSessionEditRead } from './session-edit.js'
-import type { IfcBootstrapOptions } from '../core/authoring.js'
+import { copyHeaderStamp, type IfcBootstrapOptions } from '../core/authoring.js'
 import { acquireSessionReadView, copyViewSelection, copyReadViewCall, readViewError, sessionPointMethods, sessionReadViewStats, sessionReadViewID, type ReadViewCall } from '../core/read-view.js'
 import { compareInSession, copyCompareCall, createSharedFlag, openSessionCompareStore, raiseSharedFlag, type CompareCall } from '../core/compare.js'
 import { runIds } from '../ids/ids-runner.js'
@@ -1020,7 +1020,9 @@ export async function openModelSession(
 
 export async function createModelSession(runtime: SlopIfcEngine, bootstrap: IfcBootstrapOptions, options: OpenSessionOptions, createOptions: CreateSlopIfcOptions): Promise<{ session: IfcModelSession; source: Blob }> {
   checkOptionKeys(options, sessionKeys, 'createSession()')
-  const request = structuredClone(bootstrap)
+  const { headerStamp, ...rest } = bootstrap
+  const request: IfcBootstrapOptions = structuredClone(rest)
+  if (headerStamp !== undefined) request.headerStamp = copyHeaderStamp(headerStamp)
   options = { ...options }
   if (shouldUseWorker(options)) {
     const result = await openWorkerSession({ bootstrap: request }, options, createOptions)

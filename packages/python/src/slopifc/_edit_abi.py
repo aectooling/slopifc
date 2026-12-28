@@ -388,7 +388,7 @@ class Span(ctypes.Structure):
 
 class HeaderFields(ctypes.Structure):
     _fields_ = [("flags", _u64), ("description", Span), ("organizations", Span),
-                ("preprocessor_version", Bytes)]
+                ("preprocessor_version", Bytes), ("name", Bytes)]
 
 
 class ExtendedStamp(HeaderStamp):

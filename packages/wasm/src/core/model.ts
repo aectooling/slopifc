@@ -398,8 +398,8 @@ export function createIfcModel(
       else refreshEditedInfo(operation)
     }, () => editContext), {
       roofAt(input: IfcRoofAtInput): (IfcRoofHit | null)[] {
-        if (!roofQuery) throw new IfcInvalidStateError('roofAt requires a direct model')
-        return roofQuery(model, input)
+        // Only direct models expose edit.roofAt. The runtime supplies it on both open and create.
+        return roofQuery!(model, input)
       },
     }),
     getSchema() {
