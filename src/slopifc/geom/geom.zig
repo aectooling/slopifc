@@ -266,10 +266,12 @@ const ProfileEdgeInterval = struct {
     }
 };
 
+const max_ring_pairs = 1_000_000;
+
 // Count candidates before the distance tests. Long teeth can all overlap
 // on the widest axis of a comb, yet separate easily on another projection.
 fn fitsRingBudget(segments: []const ProfileEdgeInterval, tolerance: f64) bool {
-    var remaining: usize = 1_000_000;
+    var remaining: usize = max_ring_pairs;
     if (@as(u64, segments.len) * (segments.len - 1) / 2 <= remaining) return true;
     for (segments, 0..) |segment, i| {
         var lo = i + 1;
@@ -326,27 +328,100 @@ fn sourceRingResolvesRounding(alloc: std.mem.Allocator, points: []const taxonomy
         }
         ProfileEdgeInterval.sort(segments);
         if (fitsRingBudget(segments, tolerance)) break;
-    } else return error.GeometryTooLarge;
+    } else return checkRingBlocks(segments, points, axis, sweep, normal, tolerance);
     for (segments, 0..) |segment, i| {
         for (segments[i + 1 ..]) |other| {
             if (other.low - segment.high > tolerance) break;
-            const a = segment.index;
-            const b = other.index;
-            if ((a + 1) % points.len == b or (b + 1) % points.len == a) continue;
-            const a0 = points[a];
-            const a1 = points[(a + 1) % points.len];
-            const b0 = points[b];
-            const b1 = points[(b + 1) % points.len];
-            var separated = false;
-            for (0..3) |dimension| {
-                if (@min(a0[dimension], a1[dimension]) - @max(b0[dimension], b1[dimension]) > tolerance or
-                    @min(b0[dimension], b1[dimension]) - @max(a0[dimension], a1[dimension]) > tolerance) separated = true;
-            }
-            if (!separated and sourceSegmentDistance(vec.sub(a0, points[0]), vec.sub(a1, points[0]), vec.sub(b0, points[0]), vec.sub(b1, points[0])) <= tolerance and
-                !roundedExtrudeSeparationPreserved(a0, a1, b0, b1, sweep, normal)) return false;
+            if (!ringPairPreserved(points, segment.index, other.index, sweep, normal, tolerance)) return false;
         }
     }
     return true;
+}
+
+// When every single-axis sweep is too dense, reject whole runs of
+// neighbouring edges on any of the three axes. Charge both the box tests
+// and the surviving edge pairs against the same limit.
+fn checkRingBlocks(scratch: []ProfileEdgeInterval, points: []const taxonomy_mod.Point3, axis: usize, sweep: taxonomy_mod.Vec3, normal: taxonomy_mod.Vec3, tolerance: f64) error{GeometryTooLarge}!bool {
+    const Box = @import("planar_boolean.zig").Box;
+    const width = 4;
+    const groups = scratch[0 .. (points.len + width - 1) / width];
+    // A failed sweep has at least 1,415 intervals. Each run needs one
+    // sort key and a box (two more interval slots on native and wasm32).
+    const storage = std.mem.sliceAsBytes(scratch[groups.len..]);
+    if (groups.len > storage.len / @sizeOf(Box)) return error.GeometryTooLarge;
+    const boxes = std.mem.bytesAsSlice(Box, storage[0 .. groups.len * @sizeOf(Box)]);
+    for (groups, boxes, 0..) |*group, *box, i| {
+        const first = i * width;
+        const end = @min(first + width, points.len);
+        box.* = .of(points[first..end]);
+        box.add(points[end % points.len]);
+        group.* = .{ .index = i, .low = box.lo[axis], .high = box.hi[axis] };
+    }
+    ProfileEdgeInterval.sort(groups);
+    var remaining: usize = max_ring_pairs;
+    for (groups, 0..) |left, i| {
+        for (groups[i..]) |right| {
+            if (remaining == 0) return error.GeometryTooLarge;
+            remaining -= 1;
+            if (right.low - left.high > tolerance) break;
+            if (boxes[left.index].apart(boxes[right.index], tolerance)) continue;
+            const lhs = left.index * width;
+            const rhs = right.index * width;
+            for (lhs..@min(lhs + width, points.len)) |a| {
+                const start = if (lhs == rhs) a + 1 else rhs;
+                for (start..@min(rhs + width, points.len)) |b| {
+                    if (remaining == 0) return error.GeometryTooLarge;
+                    remaining -= 1;
+                    if (!ringPairPreserved(points, a, b, sweep, normal, tolerance)) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn ringPairPreserved(points: []const taxonomy_mod.Point3, a: usize, b: usize, sweep: taxonomy_mod.Vec3, normal: taxonomy_mod.Vec3, tolerance: f64) bool {
+    if ((a + 1) % points.len == b or (b + 1) % points.len == a) return true;
+    const a0 = points[a];
+    const a1 = points[(a + 1) % points.len];
+    const b0 = points[b];
+    const b1 = points[(b + 1) % points.len];
+    var separated = false;
+    for (0..3) |dimension| {
+        if (@min(a0[dimension], a1[dimension]) - @max(b0[dimension], b1[dimension]) > tolerance or
+            @min(b0[dimension], b1[dimension]) - @max(a0[dimension], a1[dimension]) > tolerance) separated = true;
+    }
+    if (!separated and sourceSegmentDistance(vec.sub(a0, points[0]), vec.sub(a1, points[0]), vec.sub(b0, points[0]), vec.sub(b1, points[0])) <= tolerance and
+        !roundedExtrudeSeparationPreserved(a0, a1, b0, b1, sweep, normal)) return false;
+    return true;
+}
+
+test "rounding proof keeps a 60000-corner star within the pair budget" {
+    const a = std.testing.allocator;
+    const points = try a.alloc(taxonomy_mod.Point3, 60_000);
+    defer a.free(points);
+    for (points, 0..) |*p, i| {
+        const angle = 2 * std.math.pi * @as(f64, @floatFromInt(i)) / 60_000;
+        const radius: f64 = if (i % 2 == 0) 100 else 99.95;
+        p.* = .{ @round(radius * @cos(angle) * 1e6) / 1e6, @round(radius * @sin(angle) * 1e6) / 1e6, 0 };
+    }
+    // The failed interval sweep is the only scratch allocation.
+    var limited = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+    try checkExtrudeCoordinates(limited.allocator(), points, .{ 0, 0, 1 }, 0.25);
+}
+
+test "rounding proof checks the closing edge of a partial block on both caps" {
+    // A notch ends just below the closing edge. The last block starts at
+    // x=6 and reaches x=0. Only the translated cap loses the gap.
+    const points = [_]taxonomy_mod.Point3{
+        .{ 0, 0.000001, 0 }, .{ 0, -4, 0 }, .{ 1, -4, 0 }, .{ 2, 0, 0 },
+        .{ 3, -4, 0 },       .{ 4, -4, 0 }, .{ 5, -4, 0 }, .{ 6, -4, 0 },
+        .{ 6, 0.000001, 0 },
+    };
+    var scratch: [points.len]ProfileEdgeInterval = undefined;
+    const normal = taxonomy_mod.Vec3{ 0, 0, 1 };
+    try std.testing.expect(try checkRingBlocks(&scratch, &points, 0, normal, normal, 0.001));
+    try std.testing.expect(!try checkRingBlocks(&scratch, &points, 0, .{ 0, 100, 1 }, normal, 0.001));
 }
 
 test "rounding proof sweeps across the teeth of a long comb" {

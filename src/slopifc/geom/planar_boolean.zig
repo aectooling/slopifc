@@ -218,7 +218,7 @@ pub const Box = struct {
     }
 
     /// Whether there is more than a gap of this width between the boxes.
-    fn apart(b: Box, c: Box, gap: f64) bool {
+    pub fn apart(b: Box, c: Box, gap: f64) bool {
         for (0..3) |i| if (greater(b.lo[i], c.lo[i]) - lesser(b.hi[i], c.hi[i]) > gap) return true;
         return false;
     }
