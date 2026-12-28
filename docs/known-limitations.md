@@ -39,7 +39,8 @@ their original evidence rather than tracking every subsequent change.
   [geometry diagnostics](geometry-diagnostics.md), and
   [swept-disk coverage](swept-disk-geometry.md). Swept disks now support open and
   closed line/circular-arc rails with mitres and hollow sections, and standalone
-  3D B-spline rails with explicit knots. Contradictory
+  3D B-spline rails with explicit knots, straight constant-grade rails and
+  polynomial rails with explicit parameter bounds. Contradictory
   composite closure remains a partial-output model diagnostic. Reparameterized
   segments, other conics and nested splines remain unsupported. Malformed gaps
   and circular bends at or below the disk radius fail.

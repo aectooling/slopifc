@@ -9,6 +9,19 @@ and keeps both tangents at an interior knot. The chord budget covers all
 spans together. Without a physical tolerance the sampler uses one percent
 of the disk radius for spline chord error.
 
+A standalone `IfcPolynomialCurve` needs a 3D axis placement and finite
+`StartParam` and `EndParam` with the start strictly below the end. For
+example, the wire `(t, 0, 0.01 t^2)` over `[0, 10]` rises one metre in a
+metre model. Its midpoint lies 0.25 m below the endpoint chord. Coefficients
+run from constant to highest power. At least two coordinate lists must be
+present. An omitted coordinate is zero and a singleton list is accepted as
+a constant. The bounded interval becomes one Bezier span, sampled with the
+spline chord and angle limits above. The maximum degree is 15 after
+discarding trailing zeros. A bound on the second derivative limits chord
+error even across inflections. The conversion uses binary128 arithmetic
+and reports `precision_loss` when cancellation or rounding could erase
+significant features of the wire.
+
 A standalone `IfcGradientCurve` with one straight plan segment and one
 constant grade uses horizontal station for both trims. Each curve can end
 with a zero-length station marker. For example, stations 20 to 60 on a

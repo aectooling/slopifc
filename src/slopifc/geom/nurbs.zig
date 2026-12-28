@@ -235,7 +235,7 @@ pub const Curve = struct {
 
     /// How far a chord may turn and bow. An offset of the curve by `offset`
     /// has to meet the same sagitta. `count` limits the whole list.
-    pub const Limit = struct { turn: f64, sagitta: f64, offset: f64 = 0, count: usize };
+    pub const Limit = struct { turn: f64, sagitta: f64, offset: f64 = 0, count: usize, second_derivative_bound: ?f64 = null };
 
     /// True when every control point active on `span` coincides within
     /// normalization tolerance, so the span has zero length.
@@ -354,7 +354,12 @@ pub const Curve = struct {
             2 * std.math.asin(@min(1, vec.distance(end_dir, middle) / 2));
         const chord = vec.sub(b.delta, a.delta);
         const width = vec.length(chord);
-        const sagitta = if (width > 0) vec.length(vec.cross(vec.sub(m.delta, a.delta), chord)) / width else vec.distance(m.delta, a.delta);
+        var sagitta = if (width > 0) vec.length(vec.cross(vec.sub(m.delta, a.delta), chord)) / width else vec.distance(m.delta, a.delta);
+        // The midpoint alone can coincide with a chord across an inflection.
+        // A bound M on |C''| limits linear interpolation error to M h² / 8.
+        if (limit.second_derivative_bound) |bound| {
+            sagitta = @max(sagitta, bound * (high - low) * (high - low) / 8);
+        }
         if (turn <= limit.turn and sagitta + limit.offset * turn * turn / 8 <= limit.sagitta) return;
         if (depth == 16) return error.GeometryTooLarge;
         try self.bisect(alloc, work, out, span, lo, mid, limit, depth + 1);
