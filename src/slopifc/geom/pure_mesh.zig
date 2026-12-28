@@ -513,6 +513,22 @@ pub fn tessellateRevolutionWithQuality(
     angular_deflection: f64,
     quality: ?@import("curve_quality.zig").Resolved,
 ) !Mesh {
+    return tessellateRebasedRevolution(allocator, scratch, base_loop, inner_loops, axis_point, axis_direction, angle, linear_deflection, angular_deflection, quality, null);
+}
+
+pub fn tessellateRebasedRevolution(
+    allocator: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    base_loop: []const Point3,
+    inner_loops: []const []const Point3,
+    axis_point: Point3,
+    axis_direction: Vec3,
+    angle: f64,
+    linear_deflection: f64,
+    angular_deflection: f64,
+    quality: ?@import("curve_quality.zig").Resolved,
+    rebase: ?struct { anchor: Point3, origin: Point3 },
+) !Mesh {
     if (base_loop.len < 3 or !std.math.isFinite(angle) or @abs(angle) <= epsilon)
         return error.InvalidRevolution;
     const axis = vec.normalize(axis_direction) orelse return error.InvalidRevolution;
@@ -560,27 +576,38 @@ pub fn tessellateRevolutionWithQuality(
     defer scratch.free(radii);
     var reach: f64 = 0;
     for (loop) |p| reach = @max(reach, vec.length(vec.sub(p, axis_point)));
-    // Subtracting a translated axis anchor can leave either sign of
-    // roundoff at a pole. Bound the radial component of one f32 rounding
-    // of an axial displacement over the section. Use a common bound for
-    // both ends of an axis edge, even when one is the anchor itself.
-    // Perpendicular coordinate axes have zero leakage into the radius.
-    var leakage: f64 = 0;
-    for (axis, across) |a, n| leakage += @abs(a * n);
-    const tolerance = 0.5 * std.math.floatEps(f32) * leakage * reach;
+    // Points are still f64. Account for cancellation when constructing
+    // and subtracting the anchor, projected onto the radial direction.
+    // An axial shift cannot perturb a coordinate perpendicular to the axis.
+    var anchor_magnitude: f64 = 0;
+    if (rebase) |source| {
+        for (axis, across, source.anchor, source.origin) |a, n, anchor, origin| {
+            if (a != 0) anchor_magnitude += @abs(n) * (@abs(anchor) + @abs(origin));
+        }
+    }
     var side: f64 = 0;
     var max_radius: f64 = 0;
+    var ambiguous: f64 = 0;
     for (loop, radii) |p, *radius| {
         const rel = vec.sub(p, axis_point);
         if (@abs(vec.dot(rel, profile_normal)) > plane_tolerance * reach) return error.InvalidRevolution;
         const signed = vec.dot(rel, across);
+        // Only this point's dot product can contribute further roundoff.
+        var magnitude = anchor_magnitude;
+        for (rel, across) |x, n| magnitude += @abs(x * n);
+        const tolerance = limits.roundoff(magnitude);
         radius.* = if (@abs(signed) <= tolerance) 0 else @abs(signed);
-        if (radius.* == 0) continue;
+        if (radius.* == 0) {
+            ambiguous = @max(ambiguous, tolerance);
+            continue;
+        }
         if (side * signed < 0) return error.InvalidRevolution;
         side = std.math.sign(signed);
         max_radius = @max(max_radius, radius.*);
     }
-    if (side == 0) return error.InvalidRevolution;
+    // As in authoring, reject a distant anchor if its uncertainty at a
+    // possible pole exceeds the radial resolution of the output mesh.
+    if (side == 0 or ambiguous > std.math.floatEps(f32) * max_radius) return error.InvalidRevolution;
     const radial_x = vec.scale(across, side);
     // across x axis points along the outer loop normal.
     const reverse_sides = side * angle > 0;

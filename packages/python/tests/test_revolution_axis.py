@@ -1,5 +1,6 @@
 """Revolved area solids at and near the axis (#229)."""
 
+import re
 from math import pi, tau
 
 import numpy as np
@@ -88,6 +89,53 @@ def test_disc_or_annulus(tmp_path, scale, side, gap):
     check_part(path, volume, 0 if gap else 2)
     if side == 0.02 and gap == 0:
         check_oracle(path, volume)
+
+
+@pytest.mark.parametrize("scale", [1, 1000])
+@pytest.mark.parametrize("anchor", [0, 100])
+@pytest.mark.parametrize("angle", [pi / 2, tau])
+def test_oblique_micron_clearance(tmp_path, scale, anchor, angle):
+    path = tmp_path / "clearance.ifc"
+    origin = (0.6 * anchor, 0.8 * anchor, 0)
+    # Keep partial turns small enough for the final float32 render rebase.
+    radius = 20 if angle == tau else 0.2
+    for gap in (0, 1e-6):
+        points = [(0.8*r + 0.6*h, -0.6*r + 0.8*h)
+                  for r, h in [(gap, 0), (radius, 0), (radius, 0.02), (gap, 0.02)]]
+        write_part(path, scale, kind=Profile.POLYLINE, points=points,
+                   direction=(3, 4, 0), origin=origin, angle=angle)
+        with slopifc.open(path) as model:
+            mesh = model.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict")).instance_mesh(0)
+            volume = check_mesh(mesh, 0 if gap and angle == tau else 2)
+            assert volume == pytest.approx(angle / 2 * (radius**2 - gap**2) * 0.02, rel=0.005)
+            # Each stationary pole is shared by the entire fan. Ordinary
+            # ring vertices belong to at most six triangles.
+            incidence = np.bincount(mesh.triangles.ravel())
+            assert np.count_nonzero(incidence > 6) == (0 if gap else 2)
+
+    # Move the saved axis 2 µm into the section, bypassing writer validation.
+    data = path.read_text()
+    x, y = (origin[0] + 1.6e-6) * scale, (origin[1] - 1.2e-6) * scale
+    replace_axis(path, data, x, y)
+    with slopifc.open(path) as model, pytest.raises(slopifc.GeometryError):
+        model.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))
+
+
+def replace_axis(path, data, x, y):
+    data, count = re.subn(r"(#\d+=IFCAXIS1PLACEMENT\()#\d+,",
+                          rf"#100=IFCCARTESIANPOINT(({x:.12f},{y:.12f},0.));\n\1#100,", data)
+    assert count == 1
+    path.write_text(data)
+
+
+def test_unresolved_oblique_anchor(tmp_path):
+    path = tmp_path / "remote.ifc"
+    write_part(path, 1, kind=Profile.POLYLINE, direction=(3, 4, 0),
+               points=[(0, 0), (16, -12), (16.012, -11.984), (0.012, 0.016)])
+    # Projecting this anchor can move the axis by more than a mesh ULP.
+    replace_axis(path, path.read_text(), 3e10, 4e10)
+    with slopifc.open(path) as model, pytest.raises(slopifc.GeometryError):
+        model.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict"))
 
 
 @pytest.mark.parametrize("scale", [1, 1000])
