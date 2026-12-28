@@ -1694,6 +1694,20 @@ The CLI supports `--curve-chord-error-metres`, `--curve-max-angle-radians` and
 `--curve-max-segments` for OBJ, GLB, STEP and DXF. The last two require an explicit
 chord error; the default CLI output is unchanged.
 
+### Assign containers, types and materials
+
+Use Express IDs from the same model. Each call returns `{ revision, ids }` and is independently undoable.
+
+```ts
+model.edit.setContainer({ ids: wallIds, containerId: upperStoreyId })
+model.edit.setType({ ids: wallIds, typeId: wallTypeId })
+model.edit.setMaterial({ ids: wallIds, materialId: steelId })
+```
+
+On a session, await the same methods directly, for example
+`await session.setType({ ids: wallIds, typeId: wallTypeId })`.
+Containment preserves world placement. A mapped type refreshes occurrence geometry and requires an existing placement. Material assignments replace direct associations.
+
 ## Additional queries and ownership
 
 `await model.querySemantics([42, 18446744073709551615n])` returns owned authored

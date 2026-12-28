@@ -156,6 +156,22 @@ export interface IfcMoveToStoreyResult {
   /** Requested roots in input order, excluding implicit dependents. */
   ids: bigint[]
 }
+export type IfcAssignmentResult = IfcMoveToStoreyResult
+export interface IfcSetContainerInput {
+  ids: readonly ID[]
+  containerId: ID
+  randomBytes?: Uint8Array
+}
+export interface IfcSetTypeInput {
+  ids: readonly ID[]
+  typeId: ID
+  randomBytes?: Uint8Array
+}
+export interface IfcSetMaterialInput {
+  ids: readonly ID[]
+  materialId: ID
+  randomBytes?: Uint8Array
+}
 export interface IfcMoveElementsInput {
   /** Distinct element roots. Their owned dependents follow automatically. */
   ids: readonly ID[]
@@ -481,6 +497,12 @@ export interface IfcBimEditor {
   detectRoomBoundary(input: IfcRoomDetectInput, options?: IfcMutationOptions): IfcDetectedRoomBoundary
   createStorey(input: IfcStoreyInput, options?: IfcMutationOptions): IfcSingleId
   updateStorey(input: IfcStoreyUpdate, options?: IfcMutationOptions): IfcSingleId
+  /** Assign elements to a spatial container, preserving world placement. */
+  setContainer(input: IfcSetContainerInput, options?: IfcMutationOptions): IfcAssignmentResult
+  /** Assign a matching type and refresh mapped shapes in the same revision. */
+  setType(input: IfcSetTypeInput, options?: IfcMutationOptions): IfcAssignmentResult
+  /** Replace direct material associations without editing inherited materials. */
+  setMaterial(input: IfcSetMaterialInput, options?: IfcMutationOptions): IfcAssignmentResult
   moveToStorey(input: IfcMoveToStoreyInput, options?: IfcMutationOptions): IfcMoveToStoreyResult
   /** Translate rigidly, preserving internal joints and both cuts at each parted boundary. */
   moveElements(input: IfcMoveElementsInput, options?: IfcMutationOptions): IfcMoveElementsResult
@@ -600,6 +622,14 @@ function curtainEntropy(cols: number, rows: number) {
 export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) => Uint8Array): IfcBimEditor {
   const binary = (bytes: Uint8Array): EditValue => ({ kind: 'binary', bytes, bitLength: BigInt(bytes.length * 8) })
   const random = (n: number, bytes?: Uint8Array) => binary(entropy(n, bytes))
+  function assign(op: number, ids: readonly ID[], target: ID, bytes?: Uint8Array, options?: IfcMutationOptions) {
+    const { revision, fields } = call(
+      true,
+      () => request(op, tuple([list(ids, value => id(value)), id(target), binary(entropyBytes(16, bytes))])),
+      copyMutationOptions(options),
+    )
+    return { revision, ids: fields[0] as bigint[] }
+  }
   function command(op: number, args: () => EditValue[], options?: IfcMutationOptions): IfcBimResult {
     const { revision, fields } = call(true, () => request(op, tuple(args())), options)
     const [wallId, openingId, windowId] = fields as [bigint, bigint | undefined, bigint | undefined]
@@ -789,6 +819,15 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
         copyMutationOptions(options),
       )
       return { revision, ids: fields[0] as bigint[] }
+    },
+    setContainer(i, options) {
+      return assign(28, i.ids, i.containerId, i.randomBytes, options)
+    },
+    setType(i, options) {
+      return assign(29, i.ids, i.typeId, i.randomBytes, options)
+    },
+    setMaterial(i, options) {
+      return assign(30, i.ids, i.materialId, i.randomBytes, options)
     },
     moveElements(i, options) {
       const { revision, fields } = call(

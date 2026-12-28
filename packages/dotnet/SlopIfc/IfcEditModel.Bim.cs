@@ -408,6 +408,30 @@ public sealed partial class IfcEditModel
             ["ids"] = ids.ToArray(), ["storey_id"] = storeyId, ["keep"] = keep,
         }, randomBytes, expectedRevision, cancellationToken);
 
+    /// <summary>Assign elements to a spatial container while preserving world placement.</summary>
+    public IfcBimResult SetContainer(IReadOnlyList<ulong> ids, ulong containerId, byte[]? randomBytes = null,
+        ulong? expectedRevision = null, CancellationToken cancellationToken = default) =>
+        Command("set_container", new()
+        {
+            ["ids"] = ids.ToArray(), ["container_id"] = containerId,
+        }, randomBytes, expectedRevision, cancellationToken);
+
+    /// <summary>Assign a matching product type and refresh mapped occurrence shapes.</summary>
+    public IfcBimResult SetType(IReadOnlyList<ulong> ids, ulong typeId, byte[]? randomBytes = null,
+        ulong? expectedRevision = null, CancellationToken cancellationToken = default) =>
+        Command("set_type", new()
+        {
+            ["ids"] = ids.ToArray(), ["type_id"] = typeId,
+        }, randomBytes, expectedRevision, cancellationToken);
+
+    /// <summary>Replace direct material associations of elements or element types.</summary>
+    public IfcBimResult SetMaterial(IReadOnlyList<ulong> ids, ulong materialId, byte[]? randomBytes = null,
+        ulong? expectedRevision = null, CancellationToken cancellationToken = default) =>
+        Command("set_material", new()
+        {
+            ["ids"] = ids.ToArray(), ["material_id"] = materialId,
+        }, randomBytes, expectedRevision, cancellationToken);
+
     /// <summary>Translate roots and owned dependents in world axes and project units.
     /// Internal joints and both end cuts survive. See <see cref="IfcBimResult.Parted"/> for removed joints.</summary>
     public IfcBimResult MoveElements(IReadOnlyList<ulong> ids, (double X, double Y, double Z) by,

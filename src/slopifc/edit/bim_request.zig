@@ -4,6 +4,7 @@ const std = @import("std");
 const b = @import("bim_wall.zig");
 const site = @import("bim_site.zig");
 const shell = @import("bim_shell.zig");
+const assign = @import("bim_assign.zig");
 const room = @import("bim_room.zig");
 const ctx = @import("authoring_context.zig");
 const values = deps.value;
@@ -54,7 +55,7 @@ noinline fn read(a: std.mem.Allocator, comptime T: type, v: V, diag: *Diagnostic
 // native layout. Reusing scalar decoders keeps large BIM tuples inexpensive.
 const DecodeError = error{ OutOfMemory, MalformedValue };
 /// Commands by their wire name, in opcode order (opcode = index + 1).
-pub const commands = .{ .create_straight_wall = b.createStraightWall, .place_hosted_window = b.placeHostedWindow, .update_wall = b.updateWall, .update_hosted_window = b.updateHostedWindow, .create_storey = site.createStorey, .update_storey = site.updateStorey, .create_grid = site.createGrid, .update_grid = site.updateGrid, .create_slab = shell.createSlab, .update_slab = shell.updateSlab, .add_slab_void = shell.addSlabVoid, .place_hosted_door = b.placeHostedDoor, .update_hosted_door = b.updateHostedDoor, .create_space = shell.createSpace, .update_space = shell.updateSpace, .create_roof = shell.createRoof, .update_roof = shell.updateRoof, .create_curtain_wall = site.createCurtainWall, .update_curtain_wall = site.updateCurtainWall, .join_walls = b.joinWalls, .unjoin_wall = b.unjoinWall, .create_gable_roof = shell.createGableRoof, .update_gable_roof = shell.updateGableRoof, .clip_wall_to_roof = b.clipWallToRoof, .unclip_wall = b.unclipWall, .move_to_storey = @import("bim_move_to_storey.zig").moveToStorey, .move_elements = @import("bim_move_to_storey.zig").moveElements };
+pub const commands = .{ .create_straight_wall = b.createStraightWall, .place_hosted_window = b.placeHostedWindow, .update_wall = b.updateWall, .update_hosted_window = b.updateHostedWindow, .create_storey = site.createStorey, .update_storey = site.updateStorey, .create_grid = site.createGrid, .update_grid = site.updateGrid, .create_slab = shell.createSlab, .update_slab = shell.updateSlab, .add_slab_void = shell.addSlabVoid, .place_hosted_door = b.placeHostedDoor, .update_hosted_door = b.updateHostedDoor, .create_space = shell.createSpace, .update_space = shell.updateSpace, .create_roof = shell.createRoof, .update_roof = shell.updateRoof, .create_curtain_wall = site.createCurtainWall, .update_curtain_wall = site.updateCurtainWall, .join_walls = b.joinWalls, .unjoin_wall = b.unjoinWall, .create_gable_roof = shell.createGableRoof, .update_gable_roof = shell.updateGableRoof, .clip_wall_to_roof = b.clipWallToRoof, .unclip_wall = b.unclipWall, .move_to_storey = @import("bim_move_to_storey.zig").moveToStorey, .move_elements = @import("bim_move_to_storey.zig").moveElements, .set_container = @import("bim_move_to_storey.zig").setContainer, .set_type = assign.setType, .set_material = assign.setMaterial };
 pub const command_names = @typeInfo(@TypeOf(commands)).@"struct".field_names;
 const FieldReader = struct { name: []const u8, offset: u16, codec: u8, trailing: bool };
 const Decoder = *const fn (std.mem.Allocator, V, [*]u8, *Diagnostic) DecodeError!void;

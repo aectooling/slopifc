@@ -3145,6 +3145,36 @@ class EditableFile(_Builders):
             raise TypeError("BIM command inputs must be a mapping or an entity ID")
         return self._bim("command", name, data, expected_revision, cancellation)
 
+    def set_container(
+        self, ids: Sequence[int | Entity | Ref], container_id: int | Entity | Ref, *,
+        random_bytes=None, expected_revision=None, cancellation: Optional[CancellationToken] = None,
+    ) -> BimResult:
+        """Assign elements to a spatial container while preserving world placement."""
+        data = {"ids": list(ids), "container_id": container_id}
+        if random_bytes is not None:
+            data["random_bytes"] = random_bytes
+        return self.execute_bim_command("set_container", data, expected_revision=expected_revision, cancellation=cancellation)
+
+    def set_type(
+        self, ids: Sequence[int | Entity | Ref], type_id: int | Entity | Ref, *,
+        random_bytes=None, expected_revision=None, cancellation: Optional[CancellationToken] = None,
+    ) -> BimResult:
+        """Assign a matching product type and refresh mapped occurrence shapes."""
+        data = {"ids": list(ids), "type_id": type_id}
+        if random_bytes is not None:
+            data["random_bytes"] = random_bytes
+        return self.execute_bim_command("set_type", data, expected_revision=expected_revision, cancellation=cancellation)
+
+    def set_material(
+        self, ids: Sequence[int | Entity | Ref], material_id: int | Entity | Ref, *,
+        random_bytes=None, expected_revision=None, cancellation: Optional[CancellationToken] = None,
+    ) -> BimResult:
+        """Replace direct material associations of elements or element types."""
+        data = {"ids": list(ids), "material_id": material_id}
+        if random_bytes is not None:
+            data["random_bytes"] = random_bytes
+        return self.execute_bim_command("set_material", data, expected_revision=expected_revision, cancellation=cancellation)
+
     def execute_bim_query(self, name: str, inputs, *, expected_revision=None,
                           cancellation: Optional[CancellationToken] = None):
         """Return a native BIM v1 query result without publishing a revision."""

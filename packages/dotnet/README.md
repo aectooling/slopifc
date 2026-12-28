@@ -388,6 +388,18 @@ even when some opening cuts failed.
 
 ## BIM authoring, IDS and clash checks
 
+### Assign containers, types and materials
+
+Pass a list of distinct Express IDs and one destination from the same model.
+Each call is one undoable revision. Containment preserves world placement.
+Mapped types refresh occurrence geometry and require an existing placement.
+
+```csharp
+model.SetContainer(wallIds, upperStoreyId);
+model.SetType(wallIds, wallTypeId);
+model.SetMaterial(wallIds, steelId);
+```
+
 ### Edit an existing element
 
 This .NET 8 console example creates a small IFC4 model, reopens it, then

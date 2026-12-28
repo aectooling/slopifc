@@ -151,6 +151,27 @@ class MoveToStorey(_Storey, _MoveOptions):
     ids: Sequence[EntityId]
 
 
+class SetContainer(_Entropy):
+    """Assign elements to a spatial container while preserving world placement."""
+
+    ids: Sequence[EntityId]
+    container_id: EntityId
+
+
+class SetType(_Entropy):
+    """Assign a matching product type and refresh mapped occurrence shapes."""
+
+    ids: Sequence[EntityId]
+    type_id: EntityId
+
+
+class SetMaterial(_Entropy):
+    """Replace direct material associations of elements or element types."""
+
+    ids: Sequence[EntityId]
+    material_id: EntityId
+
+
 class MoveElements(TypedDict):
     """Translate roots and owned dependents in world axes and project units.
 
