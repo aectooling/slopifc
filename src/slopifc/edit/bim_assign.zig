@@ -15,16 +15,25 @@ pub fn setMaterial(g: *const Graph, input: Material) !Result {
     return assign(g, input.ids, input.material_id, input.random_bytes, .material);
 }
 
-// Restrict typing to known product pairs. Subclasses such as WallStandardCase
-// inherit the occurrence family. IFC2X3 doors and windows use Style.
-fn occurrenceFamily(g: *const Graph, target: u64) ![]const u8 {
-    const t = g.lookup(target) orelse return error.MissingEntity;
-    if (!g.isA(target, "IFCTYPEPRODUCT")) return error.UnsupportedAuthoringType;
-    const name = g.base.schema.entityName(t.type_id);
-    if (g.is(target, "IFCDOORSTYLE")) return "IFCDOOR";
-    if (g.is(target, "IFCWINDOWSTYLE")) return "IFCWINDOW";
-    if (!std.ascii.endsWithIgnoreCase(name, "TYPE")) return error.UnsupportedAuthoringType;
-    return name[0 .. name.len - 4];
+// Match the nearest concrete product type, so WallStandardCase inherits
+// WallType but Pump cannot fall back to DistributionElementType.
+fn acceptsType(g: *const Graph, occurrence: u16, target: u16) bool {
+    const schema = g.base.schema;
+    var current: ?u16 = occurrence;
+    while (current) |index| : (current = schema.supertypeIndex(index)) {
+        const name = schema.entityName(index);
+        const style = schema == .ifc2x3 and (std.ascii.eqlIgnoreCase(name, "IFCDOOR") or std.ascii.eqlIgnoreCase(name, "IFCWINDOW"));
+        var buf: [128]u8 = undefined;
+        const candidate = std.fmt.bufPrint(&buf, "{s}{s}", .{ name, if (style) "STYLE" else "TYPE" }) catch return false;
+        const family = schema.entityIndex(candidate) orelse continue;
+        if (!schema.isAbstract(family)) return family == target;
+    }
+    return false;
+}
+
+fn acceptsMaterial(g: *const Graph, id: u64) bool {
+    if (g.isA(id, "IFCVIRTUALELEMENT") or g.isA(id, "IFCFEATUREELEMENTSUBTRACTION")) return false;
+    return g.isA(id, "IFCELEMENT") or g.isA(id, "IFCELEMENTTYPE");
 }
 
 fn material(g: *const Graph, id: u64) bool {
@@ -39,18 +48,20 @@ fn assign(g: *const Graph, ids: []const u64, target: u64, entropy: []const u8, k
     errdefer o.abort();
     try g.requireSchema();
     if (ids.len == 0) return error.InvalidColumns;
-    if (g.lookup(target) == null) return error.MissingEntity;
+    const destination_type = (g.lookup(target) orelse return error.MissingEntity).type_id;
     const typing = kind == .typing;
     const name = if (typing) "IFCRELDEFINESBYTYPE" else "IFCRELASSOCIATESMATERIAL";
-    const family = if (typing) try occurrenceFamily(g, target) else "IFCELEMENT";
+    if (typing and !g.isA(target, "IFCTYPEPRODUCT")) return error.UnsupportedAuthoringType;
     if (!typing and !material(g, target)) return error.UnsupportedAuthoringType;
     try o.ensureReferenceIndexForHelper(g.base);
 
     var previous: std.AutoHashMapUnmanaged(u64, ?u64) = .empty;
     var relations: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
     for (ids) |id| {
-        if (g.lookup(id) == null) return error.MissingEntity;
-        if (!g.isA(id, family) and (typing or !g.isA(id, "IFCELEMENTTYPE"))) return error.UnsupportedAuthoringType;
+        const member = g.lookup(id) orelse return error.MissingEntity;
+        if (typing) {
+            if (!g.isA(id, "IFCPRODUCT") or !acceptsType(g, member.type_id, destination_type)) return error.UnsupportedAuthoringType;
+        } else if (!acceptsMaterial(g, id)) return error.UnsupportedAuthoringType;
         const slot = try previous.getOrPut(g.a, id);
         if (slot.found_existing) return error.InvalidColumns;
         slot.value_ptr.* = null;

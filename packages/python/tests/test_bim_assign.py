@@ -98,3 +98,75 @@ END-ISO-10303-21;"""
         assert [item.id for item in model.by_id(4).RelatedObjects] == [ids[-1], *batch]
         model.undo()
         assert [item.id for item in model.by_id(4).RelatedObjects] == ids[-1:]
+
+
+def assert_refused(model, assign, ids, target):
+    before = model.save_buffered().bytes
+    revision = model.get_revision()
+    with pytest.raises(slopifc.IfcEditError):
+        assign(ids, target)
+    assert model.get_revision() == revision
+    assert model.save_buffered().bytes == before
+
+
+@pytest.mark.parametrize("schema", ["IFC2X3", "IFC4", "IFC4X3_ADD2"])
+def test_assignment_schema_rules(schema):
+    with slopifc.create(schema) as model:
+        boot = model.bootstrap("P", owner=dict(person="P", organization="O", application="A",
+                               application_identifier="I", application_version="1", timestamp=0)).created_ids.bootstrap
+        with model.transaction() as tx:
+            def root(name, **fields):
+                return tx.create_typed(name, GlobalId=slopifc.generate_global_id(),
+                                       OwnerHistory=Ref(boot.owner_history), Name=name, **fields)
+
+            wall = root("IfcWall")
+            virtual = root("IfcVirtualElement")
+            opening = root("IfcOpeningElement")
+            root("IfcRelVoidsElement", RelatingBuildingElement=Ref(wall), RelatedOpeningElement=Ref(opening))
+            steel = tx.create_typed("IfcMaterial", Name="Steel")
+            wood = tx.create_typed("IfcMaterial", Name="Wood")
+            if schema != "IFC2X3":
+                generic = root("IfcDistributionElement")
+                generic_type = root("IfcDistributionElementType")
+                pump = root("IfcPump")
+                pump_type = root("IfcPumpType", PredefinedType=Enumeration("NOTDEFINED"))
+            pairs = []
+            for kind in ("IfcDoor", "IfcWindow"):
+                style = None
+                if schema != "IFC4X3_ADD2":
+                    style = root(kind + "Style", ConstructionType=Enumeration("NOTDEFINED"),
+                                 OperationType=Enumeration("NOTDEFINED"), ParameterTakesPrecedence=False, Sizeable=False)
+                target = style
+                if schema != "IFC2X3":
+                    field = "OperationType" if kind == "IfcDoor" else "PartitioningType"
+                    target = root(kind + "Type", PredefinedType=Enumeration("NOTDEFINED"),
+                                  **{field: Enumeration("NOTDEFINED")})
+                pairs.append((root(kind), style, target))
+
+        model.set_material([wall], wood)
+        for invalid in (virtual, opening):
+            assert_refused(model, model.set_material, [wall, invalid], steel)
+        model.set_material([wall], steel)
+        assert memberships(model, "IfcRelAssociatesMaterial", "RelatingMaterial") == {steel: [wall]}
+
+        if schema != "IFC2X3":
+            model.set_type([pump], pump_type)
+            assert_refused(model, model.set_type, [generic, pump], generic_type)
+            model.set_type([generic], generic_type)
+            assert memberships(model, "IfcRelDefinesByType", "RelatingType") == {
+                pump_type: [pump], generic_type: [generic],
+            }
+        for element, style, target in pairs:
+            if schema == "IFC4":
+                assert_refused(model, model.set_type, [element], style)
+            model.set_type([element], target)
+            assert memberships(model, "IfcRelDefinesByType", "RelatingType")[target] == [element]
+
+
+def test_inherited_type_family():
+    with slopifc.create("IFC4") as model:
+        with model.transaction() as tx:
+            standard = tx.create_typed("IfcWallStandardCase", GlobalId=slopifc.generate_global_id())
+            wall_type = tx.create_typed("IfcWallType", GlobalId=slopifc.generate_global_id(),
+                                        Name="Wall", PredefinedType=Enumeration("NOTDEFINED"))
+        assert model.set_type([standard], wall_type).output["ids"] == [standard]
