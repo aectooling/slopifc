@@ -83,6 +83,13 @@ fn profileKey(kind: ProfileKind, parameters: [4]f64, position: u64) !c.Key {
 
 const Row = struct { profile: u64, placement: u64, direction_or_axis: u64 };
 
+// Each input may already have rounded by eps/2 times its magnitude.
+// The projection bound covers the difference. For same-sign coordinates
+// |a| + |b| = |a-b| + 2 min(|a|, |b|), leaving this common part.
+fn sharedMagnitude(a: f64, b: f64) f64 {
+    return if ((a < 0) == (b < 0)) @min(@abs(a), @abs(b)) else 0;
+}
+
 /// A line cuts a connected profile's interior iff the outline reaches
 /// both open half-planes. Segments attain their extrema at vertices. For
 /// centred parametric profiles the outer support suffices, including the
@@ -107,7 +114,11 @@ fn checkRevolutionAxis(kind: ProfileKind, parameters: [4]f64, profile: []const [
         const x = nx * (point[0] - origin[0]);
         const y = ny * (point[1] - origin[1]);
         const offset = x + y;
-        const uncertainty = if (nx == 0 or ny == 0) 0 else revolution_limits.roundoff(@abs(x) + @abs(y) + extent);
+        const uncertainty = if (nx == 0 or ny == 0) 0 else blk: {
+            const shared = @abs(nx) * sharedMagnitude(point[0], origin[0]) +
+                @abs(ny) * sharedMagnitude(point[1], origin[1]);
+            break :blk revolution_limits.roundoff(@abs(x) + @abs(y) + extent) + std.math.floatEps(f64) * shared;
+        };
         if (!std.math.isFinite(offset) or !std.math.isFinite(uncertainty)) return error.NonFiniteReal;
         reach = @max(reach, @abs(offset));
         negative = negative or offset - extent < -uncertainty;
