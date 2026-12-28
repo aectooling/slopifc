@@ -2,7 +2,7 @@ import { IfcError, namedEditError } from '../errors.js'
 import { copyArray, editEntityId, type EditValue } from '../abi/edit-values.js'
 import { entropyBytes } from './entropy.js'
 import { copyMutationOptions, type IfcMutationOptions } from './named-editor.js'
-import type { IfcPlacementFrame, IfcPoint3 } from './coordinates.js'
+import { parentLocalToProject, type IfcPlacementFrame, type IfcPoint3 } from './coordinates.js'
 
 type ID = bigint | number
 type XY = readonly [number, number]
@@ -448,6 +448,8 @@ export interface IfcRecognizedGableRoof
   revision: bigint
   roofId: bigint
   storeyId: bigint
+  /** Highest nominal upper ridge Z in engineering coordinates (project units). Omitted if the storey context cannot be resolved. */
+  ridgeZ?: number
   slabIds: [bigint, bigint]
   sharedPlacement: boolean
 }
@@ -511,6 +513,11 @@ export interface IfcBimEditor {
   updateHostedWindow(input: IfcHostedWindowUpdate, options?: IfcMutationOptions): IfcBimResult
 }
 
+const contextErrors = new Set<IfcError['code']>([
+  'invalid_container', 'missing_parent', 'ambiguous_parent', 'cyclic_aggregation', 'unsupported_placement',
+  'missing_model_context', 'ambiguous_model_context', 'missing_body_context', 'ambiguous_body_context',
+  'ambiguous_axis_context', 'unresolved_length_unit', 'ambiguous_length_unit', 'owner_history_required', 'invalid_owner_history',
+])
 const omitted: EditValue = { kind: 'omitted' }
 // No BIM field accepts a derived value. Use this wire tag for malformed
 // inputs so the schema reports the field and expected type. Only undefined
@@ -597,6 +604,26 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
     const { revision, fields } = call(true, () => request(op, tuple(args())), options)
     const [wallId, openingId, windowId] = fields as [bigint, bigint | undefined, bigint | undefined]
     return { revision, wallId, ...(openingId && { openingId }), ...(windowId && { windowId }) }
+  }
+  function resolveAuthoringContext(container: ID, options?: IfcMutationOptions): IfcAuthoringContext {
+    const { revision, fields } = call(false, () => request(1, id(container)), options)
+    const [containerId, project, modelContext, bodyContext, axisContext, placement, [axes, origin], metresPerUnit, ownerHistory] =
+      fields as [
+        bigint, bigint, bigint, bigint, bigint | undefined, bigint | undefined,
+        [IfcPlacementFrame['axes'], IfcPoint3], number, bigint | undefined,
+      ]
+    return {
+      revision,
+      containerId,
+      project,
+      modelContext,
+      bodyContext,
+      ...(axisContext && { axisContext }),
+      ...(placement && { placement }),
+      world: { axes, origin },
+      metresPerUnit,
+      ...(ownerHistory && { ownerHistory }),
+    }
   }
   return {
     joinWalls(i, options) {
@@ -694,19 +721,20 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
       const { revision, fields } = call(false, () => request(12, id(target)), options)
       const [roofId, storeyId, ridgeStart, ridgeEnd, span, eaveZ, thickness, pitchRadians, slabIds, sharedPlacement] =
         fields as [bigint, bigint, XY, XY, number, number, number, number, [bigint, bigint], boolean]
-      return {
-        revision,
-        roofId,
-        storeyId,
-        ridgeStart,
-        ridgeEnd,
-        span,
-        eaveZ,
-        thickness,
-        pitchRadians,
-        slabIds,
-        sharedPlacement,
+      const roof: IfcRecognizedGableRoof = {
+        revision, roofId, storeyId, ridgeStart, ridgeEnd, span, eaveZ, thickness, pitchRadians, slabIds, sharedPlacement,
       }
+      let world: IfcPlacementFrame
+      try {
+        world = resolveAuthoringContext(storeyId, { expectedRevision: revision }).world
+      } catch (error) {
+        if (!(error instanceof IfcError) || !contextErrors.has(error.code)) throw error
+        return roof
+      }
+      const z = eaveZ + (span / 2) * Math.tan(pitchRadians) + thickness / Math.cos(pitchRadians)
+      const height = (point: XY) => parentLocalToProject([...point, z], world)[2]
+      roof.ridgeZ = Math.max(height(ridgeStart), height(ridgeEnd))
+      return roof
     },
     detectRoomBoundary(i, options) {
       const { revision, fields } = call(
@@ -1234,42 +1262,7 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
         sharedPlacement,
       }
     },
-    resolveAuthoringContext(container, options) {
-      const { revision, fields } = call(false, () => request(1, id(container)), options)
-      const [
-        containerId,
-        project,
-        modelContext,
-        bodyContext,
-        axisContext,
-        placement,
-        [axes, origin],
-        metresPerUnit,
-        ownerHistory,
-      ] = fields as [
-        bigint,
-        bigint,
-        bigint,
-        bigint,
-        bigint | undefined,
-        bigint | undefined,
-        [IfcPlacementFrame['axes'], IfcPoint3],
-        number,
-        bigint | undefined,
-      ]
-      return {
-        revision,
-        containerId,
-        project,
-        modelContext,
-        bodyContext,
-        ...(axisContext && { axisContext }),
-        ...(placement && { placement }),
-        world: { axes, origin },
-        metresPerUnit,
-        ...(ownerHistory && { ownerHistory }),
-      }
-    },
+    resolveAuthoringContext,
     recognizeWall(wall, options) {
       const { revision, fields } = call(false, () => request(2, id(wall)), options)
       const [
