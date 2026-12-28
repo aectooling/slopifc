@@ -60,6 +60,7 @@ export type ParserWorkerSessionRequest =
     }
   | { type: 'sessionEdit'; requestID: number; call: import('./session-edit.js').SessionEditCall }
   | { type: 'readView'; requestID: number; call: import('../core/read-view.js').ReadViewCall }
+  | { type: 'clashSource'; requestID: number; options: import('../core/clash.js').ClashCallOptions; alignment: 'auto' | 'local' }
   | { type: 'clash'; requestID: number; options: import('../core/clash.js').ClashCallOptions }
   | { type: 'compare'; requestID: number; call: import('../core/compare.js').CompareCall }
   | { type: 'transform'; requestID: number; call: import('../core/transform.js').TransformCall }
@@ -129,6 +130,7 @@ export type ParserWorkerRequest =
 export type ParserWorkerResponse = { revision?: number } & (
   | { type: 'sessionEdit'; requestID: number; result: import('./session-edit.js').SessionEditResult }
   | { type: 'readView'; requestID: number; result: import('../core/read-view.js').ReadViewCallResult }
+  | { type: 'clashSource'; requestID: number; source: import('../core/clash-federation.js').ClashWire }
   | { type: 'clash'; requestID: number; clashReport: import('../core/clash.types.js').IfcClashReportSummaryAndRows }
   | { type: 'compare'; requestID: number; result: import('../core/compare.js').CompareCallResult }
   | { type: 'transform'; requestID: number; result: import('../core/transform.js').TransformReply }

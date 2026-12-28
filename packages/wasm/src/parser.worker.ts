@@ -726,10 +726,20 @@ async function handleSession(
       postResponse({ type: 'readView', requestID, result }, { transfer: readViewTransferables(result) })
       return
     }
+    case 'clashSource':
     case 'clash': {
       assertSessionModel(model)
       let clashReport
       try {
+        if (message.type === 'clashSource') {
+          const source = sessionClash(model, message.options, message.alignment)
+          const { renderData, second, translations, packet } = source
+          const transfer = [...geometryTransferables(renderData), ...geometryTransferables(second), packet.buffer, ...translations.map(t => t.buffer)]
+          postResponse({ type: 'clashSource', requestID, source: {
+            ...source, renderData: toRenderDataWire(renderData), second: second && toRenderDataWire(second),
+          } }, { transfer })
+          return
+        }
         clashReport = sessionClash(model, message.options)
       } finally {
         const rebound = modelEditingControl(model).rebindSessionPrepared()

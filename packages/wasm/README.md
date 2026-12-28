@@ -1652,11 +1652,29 @@ limit applies to each live preparation and to the clash scene separately.
 
 ## Clash detection
 
+Pass sessions in model ID order (starting at zero) to check files together.
+The runtime reads each file's metadata and exclusions. It uses local coordinates
+when no file has a map operation and otherwise requires compatible map operations
+in every file. Use `alignment: 'local'` to ignore map operations when the files
+already share engineering coordinates.
+
+```ts
+const report = await runtime.detectClashes([architecture, services], {
+  betweenModelsOnly: true,
+  hardToleranceM: 0.001,
+})
+```
+
+By default the engine also tests pairs within each file. With
+`betweenModelsOnly`, it skips those pairs before detailed tests and finding
+limits. See [clash detection across sessions](docs/clash-federation.md) for
+coordinate rules and examples using `setA` and `setB`.
+
 Source sessions keep instance translations in double precision for clash checks,
 including edited models and separately selected representations. This costs
 24 bytes per instance in clash preparation and in sealed renders with a semantic
-index. Render matrices and mesh vertices remain float32. `runtime.detectClashes`
-uses the supplied render buffers as provided. Older WASM binaries without the
+index. Render matrices and mesh vertices remain float32. When passed render uploads,
+`runtime.detectClashes` uses the supplied buffers as provided. Older WASM binaries without the
 translation exports use float32 matrices. Geometry limits and clash tolerances
 are unchanged.
 

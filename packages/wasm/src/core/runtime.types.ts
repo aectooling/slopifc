@@ -81,7 +81,9 @@ export interface SlopIfcRuntime {
   ): Promise<IfcModelSession>
   /** Bootstrap a clean IFC4 session and return the baseline bytes it opened. */
   createSession(bootstrap: IfcBootstrapOptions, options?: OpenSessionOptions): Promise<{ session: IfcModelSession; source: Blob }>
-  detectClashes(models: readonly import('./clash.types.js').IfcClashModel[], options?: import('../core/clash.types.js').IfcClashOptions): Promise<import('../core/clash.types.js').IfcClashReportSummaryAndRows>
+  /** Sessions use zero-based model IDs and align to a shared projected CRS when present.
+   * Render uploads are already positioned by the caller. Do not mix the two forms. */
+  detectClashes(models: readonly import('./clash.types.js').IfcClashModel[] | readonly IfcModelSession[], options?: import('./clash.types.js').IfcClashOptions & { alignment?: 'auto' | 'local' }): Promise<import('../core/clash.types.js').IfcClashReportSummaryAndRows>
   /**
    * M7 C1b: compare two independent IFC files with the v1 contract. Opens a
    * dedicated session on `from` (a parser worker by default in a window),

@@ -1,4 +1,6 @@
-import type { WasmRawApi } from '../abi/raw-api.js'
+import { clashSources, alignSources, type ClashSource } from './clash-federation.js'
+import type { IfcModelSession } from '../snapshot/session.types.js'
+import { VALUE_KIND_INTEGER, VALUE_KIND_REAL, type WasmRawApi } from '../abi/raw-api.js'
 import type { IfcClashFinding, IfcClashModel, IfcClashReportSummaryAndRows, IfcClashSetEntry } from './clash.types.js'
 import type { IfcModel } from './model.types.js'
 import { modelReadViewAccess } from './model-access.js'
@@ -45,7 +47,7 @@ function setMembers(options: ClashCallOptions, models: readonly number[]) {
 }
 
 /** One relocatable block per input. Every column uses the existing RenderDescriptor layout. */
-function upload(raw: WasmRawApi, scene: number, model: IfcClashModel, call: Call, live: number, selected: boolean, second?: IfcClashModel['renderData'], translations?: Float64Array[]) {
+function upload(raw: WasmRawApi, scene: number, model: IfcClashModel, call: Call, live: number, selected: boolean, second?: IfcClashModel['renderData'], translations?: Float64Array[], source?: ClashSource) {
   const renders = second ? [model.renderData, second] : [model.renderData]
   const meta = model.metadata,
     edges = model.exclusions ?? []
@@ -93,19 +95,23 @@ function upload(raw: WasmRawApi, scene: number, model: IfcClashModel, call: Call
     column(r + 224, data.modelOrigin)
   })
   column(40, encoder.encode(model.digest ?? ''))
-  const metadata = span(24, meta?.length ?? 0, (meta?.length ?? 0) * 56)
+  if (source) {
+    column(24, source.packet)
+    if (source.transform) column(32, source.transform)
+  }
+  const metadata = source ? 0 : span(24, meta?.length ?? 0, (meta?.length ?? 0) * 56)
   meta?.forEach((m, i) => {
     for (const [field, text] of [m.guid, m.ifc_class, m.name, m.storey, m.storey_guid].entries())
       column(metadata + 56 * i + 8 * field, encoder.encode(text ?? ''))
   })
-  const exclusions = span(32, edges.length, edges.length * 24)
+  const exclusions = source ? 0 : span(32, edges.length, edges.length * 24)
   call('scene_alloc', scene, length, raw.scratchPtr)
   const view = new DataView(raw.memory.buffer)
   const base = view.getUint32(raw.scratchPtr, true)
   const u32 = (at: number, n: number) => view.setUint32(base + at, unsigned(n), true)
   try {
     new Uint8Array(raw.memory.buffer, base, length).fill(0)
-    u32(0, selected ? 2 : 1)
+    u32(0, source ? 3 : selected ? 2 : 1)
     u32(4, 48)
     u32(8, model.modelId)
     if (second) u32(12, base + 328)
@@ -148,16 +154,7 @@ function upload(raw: WasmRawApi, scene: number, model: IfcClashModel, call: Call
   }
 }
 
-export function runClash(
-  raw: WasmRawApi,
-  models: readonly IfcClashModel[],
-  options: ClashCallOptions,
-  handle?: number,
-  poll?: () => boolean,
-  live = 0,
-  prepared?: { second: IfcClashModel['renderData'] | undefined },
-  translations?: Float64Array[],
-): IfcClashReportSummaryAndRows {
+function clashApi(raw: WasmRawApi, options: ClashCallOptions) {
   const s = raw.scratchPtr
   const view = () => new DataView(raw.memory.buffer)
   const read = () => view().getUint32(s, true)
@@ -184,14 +181,32 @@ export function runClash(
   }
   if (invoke('abi_version') !== 2) throw new Error('clash: unsupported ABI')
   const memory = unsigned(options.memoryLimitBytes ?? defaultMemoryLimit, Number.MAX_SAFE_INTEGER)
-  call('scene_create', BigInt(memory), s)
-  const scene = read()
-  try {
+  return { call, read, bytes, view, s, memory, workBudget, maxFindings }
+}
+
+export function runClash(
+  raw: WasmRawApi,
+  models: readonly IfcClashModel[],
+  options: ClashCallOptions,
+  input: {
+    handle?: number
+    live?: number
+    selected?: boolean
+    second?: IfcClashModel['renderData'] | undefined
+    translations?: Float64Array[] | undefined
+    sources?: ClashSource[]
+  } = {},
+): IfcClashReportSummaryAndRows {
+  const { handle, live = 0, selected = false, second, translations, sources } = input
+  return withScene(raw, options, (scene, { call, read, bytes, view, s, memory, workBudget, maxFindings }) => {
     if (handle !== undefined) {
       new Uint32Array(raw.memory.buffer, s + 64, 4).set([1, 16, 0, 0])
       call('scene_add_sealed', scene, handle, s + 64)
     }
-    for (const model of models) upload(raw, scene, model, call, live, !!prepared, prepared?.second, translations)
+    for (const [i, model] of models.entries()) {
+      const source = sources?.[i]
+      upload(raw, scene, model, call, live, selected, source?.second ?? second, source?.translations ?? translations, source)
+    }
     const members = setMembers(options, [...(handle !== undefined ? [0] : []), ...models.map(model => model.modelId)])
     let membersPtr = 0
     if (members?.length) {
@@ -206,9 +221,10 @@ export function runClash(
     const flags =
       (mode === 'clearance' ? 2 : mode === 'hard' ? 1 : 3) |
       (members ? 4 : 0) |
-      (poll || options.cancel ? 8 : 0) |
+      (options.cancel ? 8 : 0) |
       (options.strictComplete ? 16 : 0) |
-      (options.checkContainment !== false ? 32 : 0)
+      (options.checkContainment !== false ? 32 : 0) |
+      (options.betweenModelsOnly ? 64 : 0)
     const exclusionFlags =
       options.exclusionFlags ??
       ((options.ignoreHosted !== false ? 1 : 0) |
@@ -232,7 +248,7 @@ export function runClash(
     v.setUint32(req + 64, maxFindings, true)
     v.setUint32(req + 68, 4, true)
     raw.clashPolling(
-      () => Boolean(poll?.() || (options.cancel && Atomics.load(options.cancel, 0))),
+      () => Boolean(options.cancel && Atomics.load(options.cancel, 0)),
       () => call('run', scene, req, s),
     )
     const job = read()
@@ -250,6 +266,16 @@ export function runClash(
     summary.peak_bytes = Number(view().getBigUint64(s + 24, true))
     summary.linear_memory_bytes = raw.memory.buffer.byteLength
     return { summary, rows }
+  })
+}
+
+function withScene<T>(raw: WasmRawApi, options: ClashCallOptions, run: (scene: number, api: ReturnType<typeof clashApi>) => T): T {
+  const api = clashApi(raw, options)
+  const { call, read, s, memory } = api
+  call('scene_create', BigInt(memory), s)
+  const scene = read()
+  try {
+    return run(scene, api)
   } finally {
     try {
       call('scene_close', scene)
@@ -274,17 +300,43 @@ function scope(...sides: (readonly IfcClashSetEntry[] | undefined)[]) {
   return all ? {} : { expressIDs: [...ids] }
 }
 
-export function sessionClash(model: IfcModel, options: ClashCallOptions) {
+// A single scene transform must cover every 3D root. The public report
+// resolves subcontexts, but dimensions live on the committed root records.
+function sessionOperations(raw: WasmRawApi, handle: number) {
+  const { operations, contexts } = raw.getGeoreferencing(handle)
+  const op = operations[0]
+  if (operations.length !== 1 || op?.status !== 'supported') return operations
+  const roots = new Set(contexts.filter(c => c.id === c.root_context_id).map(c => c.id))
+  if (!op.source_context_id || !roots.has(op.source_context_id) ||
+      contexts.some(c => !c.root_context_id || !roots.has(c.root_context_id))) {
+    throw new RangeError('clash: unresolved map context root')
+  }
+  for (const id of roots) {
+    const index = raw.entityIndexForExpressID(handle, BigInt(id))
+    if (index === undefined) throw new RangeError('clash: missing map context #' + id)
+    const value = raw.entityValue(handle, index, [2])
+    const dimension = value.kind === VALUE_KIND_INTEGER ? Number(value.integer) : value.kind === VALUE_KIND_REAL ? value.real : undefined
+    if (dimension !== (id === op.source_context_id ? 3 : 2)) {
+      throw new RangeError('clash: map operation must cover the sole 3D context. Check context #' + id)
+    }
+  }
+  return operations
+}
+
+export function sessionClash(model: IfcModel, options: ClashCallOptions): IfcClashReportSummaryAndRows
+export function sessionClash(model: IfcModel, options: ClashCallOptions, alignment: 'auto' | 'local'): ClashSource
+export function sessionClash(model: IfcModel, options: ClashCallOptions, alignment?: 'auto' | 'local') {
   const { raw, handle, prepareClashGeometry } = modelReadViewAccess(model)
   const plan = selectors(options)
   const sealed = model.getState() === 'sealed'
-  if (sealed && !plan) return runClash(raw, [], options, handle)
+  if (!alignment && sealed && !plan) return runClash(raw, [], options, { handle })
   const limit = options.memoryLimitBytes ?? defaultMemoryLimit
   const separate = plan && !plan.shared
   const a = separate ? scope(options.setA) : scope(options.setA, options.setB)
   const b = separate ? scope(options.setB) : undefined
   // Keep geometry and relationship reads on one committed revision. A sealed
   // session retains its immutable source but has no editable read views.
+  const operations = alignment === 'auto' ? sessionOperations(raw, handle) : []
   const source = sealed ? raw.livePin(handle) : raw.viewAcquire(handle)
   try {
     // Older ABI v2 binaries expose only the render matrices.
@@ -293,8 +345,32 @@ export function sessionClash(model: IfcModel, options: ClashCallOptions) {
     const capture = translations && ((values: Float64Array) => translations.push(values))
     const renderData = prepareClashGeometry(source, { maxRequestBytes: limit, ...a, ...plan?.a }, capture)
     const second = b && prepareClashGeometry(source, { maxRequestBytes: limit, ...b, ...plan?.b }, capture)
-    return runClash(raw, [{ modelId: 0, renderData, digest: model.getSourceDigest() }], options,
-      undefined, undefined, typeof source === 'number' ? source : 0, plan && { second }, translations)
+    if (alignment) {
+      if (!translations) throw new Error('clash: federation requires precise geometry support')
+      const packet = withScene(raw, options, (scene, { call, read, s, view, workBudget }) => {
+        const ids = renderData.entities.expressIDs
+        const other = second?.entities.expressIDs
+        const count = ids.length + (other?.length ?? 0)
+        let ptr = 0
+        if (count) {
+          call('scene_alloc', scene, unsigned(count * 8), s)
+          ptr = read()
+          const input = new BigUint64Array(raw.memory.buffer, ptr, count)
+          input.set(ids)
+          if (other) input.set(other, ids.length)
+        }
+        raw.clashPolling(
+          () => Boolean(options.cancel && Atomics.load(options.cancel, 0)),
+          () => call('pack', scene, typeof source === 'number' ? source : 0, ptr, BigInt(workBudget),
+            BigInt(options.priorWork ?? 0), BigInt(unsigned(options.cancelAtWork ?? 0, Number.MAX_SAFE_INTEGER)), s),
+        )
+        return new Uint8Array(raw.memory.buffer, read(), view().getUint32(s + 4, true)).slice()
+      })
+      return { renderData, second, digest: model.getSourceDigest(), translations, operations, packet }
+    }
+    return runClash(raw, [{ modelId: 0, renderData, digest: model.getSourceDigest() }], options, {
+      live: typeof source === 'number' ? source : 0, selected: !!plan, second, translations,
+    })
   } catch (error) {
     if (error instanceof IfcError && error.code === 'resource_limit') {
       error.message = `Clash geometry exceeded its preparation budget. Raise memoryLimitBytes (currently ${limit}) or restrict both setA and setB.`
@@ -304,4 +380,26 @@ export function sessionClash(model: IfcModel, options: ClashCallOptions) {
     if (typeof source === 'number') raw.viewRelease(handle, source)
     else raw.livePinRelease(handle, source.id, source.owner)
   }
+}
+
+export async function federatedClash(raw: WasmRawApi, sessions: readonly IfcModelSession[], options: ClashCallOptions, alignment: 'auto' | 'local') {
+  setMembers(options, sessions.map((_, id) => id))
+  const sources: ClashSource[] = []
+  let priorWork = 0
+  for (const [id, session] of sessions.entries()) {
+    const prepare = clashSources.get(session)
+    if (!prepare) throw new TypeError('clash: unknown session')
+    const local = { ...options, priorWork }
+    for (const key of ['setA', 'setB'] as const) {
+      const side = options[key]
+      if (side) local[key] = side.filter(entry => (entry.modelId ?? 0) === id).map(entry => ({ ...entry, modelId: 0 }))
+    }
+    const source = await prepare(local, alignment)
+    // The v3 packet records only this session's metadata work after the two counts.
+    priorWork += Number(new DataView(source.packet.buffer, source.packet.byteOffset).getBigUint64(8, true))
+    sources.push(source)
+  }
+  alignSources(sources)
+  const models = sources.map(({ renderData, digest }, modelId) => ({ renderData, digest, modelId }))
+  return runClash(raw, models, options, { sources })
 }
