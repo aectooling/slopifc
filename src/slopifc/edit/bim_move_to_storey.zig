@@ -105,7 +105,7 @@ fn collect(g: *const Graph, ids: []const u64, comptime command: []const u8) !Sel
 
 // Rewrite each affected set once. Only occurrences with their own direct
 // containment (including doors/windows) get a membership on the new storey.
-fn reassign(g: *const Graph, input: Input, selection: *const Selection) !void {
+fn reassign(g: *const Graph, input: Input, selection: *const Selection, assigning: bool) !void {
     const members = selection.members.items;
     const index = &selection.index;
     var added: std.ArrayList(ctx.Value) = .empty;
@@ -118,7 +118,7 @@ fn reassign(g: *const Graph, input: Input, selection: *const Selection) !void {
         for (ids) |id| {
             if (index.get(id)) |n| {
                 if (members[n].storey != 0) return error.AmbiguousParent;
-                if (!g.isA(storey, "IFCBUILDINGSTOREY")) return error.InvalidContainer;
+                if (!validContainer(g, storey, assigning)) return error.InvalidContainer;
                 members[n].storey = storey;
                 if (!dest) {
                     try added.append(g.a, ref(id));
@@ -134,7 +134,10 @@ fn reassign(g: *const Graph, input: Input, selection: *const Selection) !void {
         if (m.owner) |parent| {
             if (m.storey != 0 and m.storey != members[parent].storey) return error.AmbiguousParent;
             m.storey = members[parent].storey;
-        } else if (m.storey == 0) return error.MissingParent;
+        } else if (m.storey == 0) {
+            if (!assigning) return error.MissingParent;
+            try added.append(g.a, ref(m.id));
+        }
     }
     for (selection.joins.keys()) |join| {
         const a = index.get(try g.link(join, 5));
@@ -155,7 +158,10 @@ fn reassign(g: *const Graph, input: Input, selection: *const Selection) !void {
         try g.set(rel, 4, ctx.list(added.items));
     } else {
         try deps.products.checkGuids(g.o.?, g.base, input.random_bytes, 1, 1);
-        try c.relation(g, containment, c.gid(input.random_bytes, 0), try g.link(input.storey_id, 1), ctx.list(added.items), ref(input.storey_id));
+        const owner = try g.link(input.storey_id, 1);
+        if (owner == 0 and g.base.schema == .ifc2x3) return error.OwnerHistoryRequired;
+        if (owner != 0 and !g.is(owner, "IFCOWNERHISTORY")) return error.InvalidOwnerHistory;
+        try c.relation(g, containment, c.gid(input.random_bytes, 0), owner, ctx.list(added.items), ref(input.storey_id));
     }
     for (emptied.items) |rel| {
         if ((try holders(g, rel)).len != 0) return error.UnsupportedBimOperation;
@@ -199,22 +205,39 @@ fn relativeTo(child: ctx.Transform, parent: ctx.Transform) ctx.Transform {
 }
 
 pub fn moveToStorey(g: *const Graph, input: Input) !Result {
+    return move(g, input, false);
+}
+
+pub const Container = struct { ids: []const u64, container_id: u64, random_bytes: []const u8 };
+
+pub fn setContainer(g: *const Graph, input: Container) !Result {
+    return move(g, .{ .ids = input.ids, .storey_id = input.container_id, .random_bytes = input.random_bytes }, true);
+}
+
+fn validContainer(g: *const Graph, id: u64, assigning: bool) bool {
+    if (!assigning) return g.isA(id, "IFCBUILDINGSTOREY");
+    return g.isA(id, if (g.base.schema == .ifc2x3) "IFCSPATIALSTRUCTUREELEMENT" else "IFCSPATIALELEMENT");
+}
+
+fn move(g: *const Graph, input: Input, assigning: bool) !Result {
     const o = g.o.?;
     errdefer o.abort();
     try g.requireSchema();
     if (input.ids.len == 0) return error.InvalidColumns;
-    if (!g.isA(input.storey_id, "IFCBUILDINGSTOREY")) return error.NotAStorey;
+    if (!validContainer(g, input.storey_id, assigning)) return if (assigning) error.InvalidContainer else error.NotAStorey;
     const dest = try g.link(input.storey_id, 5);
-    if (dest == 0) return error.UnsupportedPlacement;
+    if (dest == 0 and !assigning) return error.UnsupportedPlacement;
     const world = try worldFrame(g, dest, "move_to_storey");
     try o.ensureReferenceIndexForHelper(g.base);
     const selection = try collect(g, input.ids, "move_to_storey");
-    try reassign(g, input, &selection);
+    try reassign(g, input, &selection, assigning);
     const members = selection.members.items;
 
     // Snapshot every frame before moving a single host. For height, retain
     // world XY and orientation and translate along world Z in project units.
     for (members) |*m| {
+        if (assigning and try g.link(m.id, 5) == 0 and try g.link(m.id, 6) == 0) continue;
+        if (dest == 0) return error.UnsupportedPlacement;
         try snapshot(g, members, m, .{ .at = dest, .world = world }, "move_to_storey");
         if (m.owner == null and input.keep == .height and m.storey != input.storey_id) {
             const old = try g.link(m.storey, 5);
@@ -261,6 +284,7 @@ fn applyPlacements(g: *const Graph, selection: *const Selection, fixed_parents: 
     while (i > 0) {
         i -= 1;
         const m = &members[i];
+        if (m.at == 0) continue;
         if (private.contains(m.at)) continue;
         var pinned = fixed_parents.contains(m.at);
         var stationary_products: usize = 0;
@@ -281,6 +305,7 @@ fn applyPlacements(g: *const Graph, selection: *const Selection, fixed_parents: 
     }
     const start = o.pending.?.changes.items.len;
     for (members) |*m| {
+        if (m.at == 0) continue;
         const parent = if (m.owner) |n| members[n].at else m.root_parent;
         if (!m.fork and m.reuse_axis and try g.link(m.at, 0) == parent) continue;
         const axis = if (m.reuse_axis) try g.link(m.at, 1) else try c.axisFull(g, m.frame);

@@ -29,6 +29,7 @@ internal static partial class BimAuthoringChecks
         HostedOpenings(check);
         ShellAndJoins(check);
         GridAndCurtain(check);
+        Assignments(check);
         MoveToStorey(check);
         MoveElements(check);
         Compatibility(check);

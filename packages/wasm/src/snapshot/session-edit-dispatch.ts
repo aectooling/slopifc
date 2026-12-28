@@ -71,6 +71,9 @@ export function dispatchSessionEdit(model: IfcModel, call: SessionEditCall): Ses
     case 'createStorey':
     case 'updateStorey':
     case 'moveToStorey':
+    case 'setContainer':
+    case 'setType':
+    case 'setMaterial':
     case 'moveElements':
     case 'createGrid':
     case 'updateGrid':

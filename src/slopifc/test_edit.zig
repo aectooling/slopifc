@@ -2,6 +2,7 @@
 test {
     _ = @import("edit/authoring_test.zig");
     _ = @import("edit/bim_move_to_storey_test.zig");
+    _ = @import("edit/bim_type_shape_test.zig");
     _ = @import("edit/checks_test.zig");
     _ = @import("edit/compare_soundness_test.zig");
     _ = @import("edit/compare_test.zig");

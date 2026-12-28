@@ -11,6 +11,20 @@ is `{"committed": True, "encoding_error": True}`. The mutation still reports
 the published revision. Inspect the updated model before making another
 edit. Retrying the same command could duplicate it.
 
+## Assign containers, types and materials
+
+Pass distinct element IDs and a destination from the same editable model.
+Each call is one undoable revision. Containment preserves world placement.
+Mapped types refresh occurrence geometry and require an existing placement.
+
+```python
+model.set_container(wall_ids, upper_storey_id)
+model.set_type(wall_ids, wall_type_id)
+model.set_material(wall_ids, steel_id)
+```
+
+See [batch assignments](bim-assignments.md) for supported combinations and restrictions.
+
 ## Place a door, join two walls and save
 
 ```python
