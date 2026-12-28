@@ -208,6 +208,31 @@ it('keeps the one micrometre tie inclusive on horizontal faces and snapped edges
   }
 })
 
+it.each([0, 1])('compares sloped tops at the micrometre cutoff before rounding (offset %i)', async offset => {
+  const mesh = await meshFactory([0, 0, 0], 1, 0, 1)
+  const slab = (id: bigint, z: number, rise: number, depth: number) => {
+    const vertices = [0, 0, 0, 10, 0, 0, 10, 4, rise, 0, 4, rise]
+    return [
+      mesh(id, z, vertices, [1, 2, 3, 1, 3, 4]),
+      mesh(id, z - depth, vertices, [3, 2, 1, 4, 3, 1]),
+    ]
+  }
+  const data = [...slab(105n, 0, 0, 0.5), ...slab(115n, -offset, 2, 0.125)]
+  // y/2 - offset is exactly at or just inside the cutoff. The next
+  // representable y is outside it. Include points snapped to the side edges.
+  const y = 2 * offset + 2e-6, next = y + (offset ? 2 ** -51 : 2 ** -71)
+  const xs = [-5e-7, 0.04, 1.66, 5, 9.99, 10 + 5e-7]
+  for (const renderData of [data, data.slice().reverse()]) {
+    const points = xs.flatMap(x => [[x, y], [x, next]] as const)
+    const hits = roofAtGeometry({ renderData, productIds: [105, 115], points })
+    for (let i = 0; i < hits.length; i += 2) {
+      expect(hits[i]).toEqual({ slabId: 105n, top: 0, underside: -0.5 })
+      expect(hits[i + 1]?.slabId).toBe(115n)
+      expect(hits[i + 1]?.underside).toBeCloseTo(next / 2 - offset - 0.125, 14)
+    }
+  }
+})
+
 it.each([[2, 0], [0.5, 3 * 2 ** -22]])('prefers actual intersections across internal seams at slope %s', async (slope, lift) => {
   const mesh = await meshFactory([0, 0, 0], 1, 0, 1)
   const slab = (id: bigint, width: number, top: number, depth: number) => {

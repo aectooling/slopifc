@@ -76,7 +76,22 @@ export function roofAtGeometry({
 interface Sample {
   x: number
   y: number
-  hits: Map<bigint, IfcRoofHit & { exact: boolean }>
+  hits: Map<bigint, ProductHit>
+}
+
+interface ProductHit {
+  slabId: bigint
+  top: Height
+  underside: number
+  exact: boolean
+}
+
+interface Height {
+  z: number
+  error: number
+  p: IfcPoint3
+  q: IfcPoint3
+  r?: IfcPoint3
 }
 
 function copyPoints(points: IfcRoofAtInput['points']): Sample[] {
@@ -125,22 +140,56 @@ function sample(batches: Iterable<IfcRenderData>, products: Set<bigint>, points:
       for (let j = start; j < end; j += 3) triangle(sorted, id, vertex(j), vertex(j + 1), vertex(j + 2))
     }
   }
-  return points.map(({ hits }) => {
-    let highest = -Infinity
-    for (const hit of hits.values()) highest = Math.max(highest, hit.top)
-    let winner: IfcRoofHit | undefined
-    for (const hit of hits.values()) {
-      if (hit.top >= highest - tolerance && (!winner || hit.slabId < winner.slabId)) winner = hit
+  return points.map(point => {
+    let highest: Height | undefined
+    for (const { top } of point.hits.values()) {
+      if (!highest || above(point, top, highest, 0)) highest = top
     }
-    return winner ? { slabId: winner.slabId, top: winner.top / scale, underside: winner.underside / scale } : null
+    if (!highest) return null
+    let winner: ProductHit | undefined
+    for (const hit of point.hits.values()) {
+      if ((!winner || hit.slabId < winner.slabId) && !above(point, highest, hit.top, tolerance)) winner = hit
+    }
+    return winner ? { slabId: winner.slabId, top: winner.top.z / scale, underside: winner.underside / scale } : null
   })
+}
+
+// The error estimate selects the arithmetic only. It never expands the tie.
+function above(point: Sample, a: Height, b: Height, gap: number) {
+  if (a === b) return false
+  const delta = a.z - b.z
+  if (Math.abs(delta - gap) > a.error + b.error + 4 * Number.EPSILON * gap) return delta > gap
+  const [az, ad] = exactHeight(point, a), [bz, bd] = exactHeight(point, b)
+  return az * bd - bz * ad > binary64Units(gap) * ad * bd
+}
+
+// Keep the height in binary64 units as a fraction with positive denominator.
+// Use the original triangle or the finite edge chosen by the snap.
+function exactHeight({ x, y }: Sample, { p, q, r }: Height): [bigint, bigint] {
+  const z = binary64Units(p[2])
+  if (p[2] === q[2] && (!r || p[2] === r[2])) return [z, 1n]
+  const ax = binary64Units(p[0]), ay = binary64Units(p[1])
+  const dx = binary64Units(q[0]) - ax, dy = binary64Units(q[1]) - ay
+  const px = binary64Units(x) - ax, py = binary64Units(y) - ay
+  const dz = binary64Units(q[2]) - z
+  if (!r) {
+    const length = dx * dx + dy * dy
+    const dot = px * dx + py * dy
+    if (dot <= 0n) return [z, 1n]
+    if (dot >= length) return [z + dz, 1n]
+    return [z * length + dz * dot, length]
+  }
+  const vx = binary64Units(r[0]) - ax, vy = binary64Units(r[1]) - ay
+  const det = dx * vy - dy * vx
+  const numerator = z * det + dz * (px * vy - py * vx) + (binary64Units(r[2]) - z) * (dx * py - dy * px)
+  return det < 0n ? [-numerator, -det] : [numerator, det]
 }
 
 // Outside a triangle, clamping barycentric weights can move the sample far
 // along a narrow face. Measure XY distance to the finite edges instead.
 function nearestEdgeHeight(x: number, y: number, p: IfcPoint3, q: IfcPoint3, r: IfcPoint3, a: number, b: number, c: number) {
   let best = Infinity
-  let height: number | undefined
+  let height: Height | undefined
   function edge(start: IfcPoint3, end: IfcPoint3) {
     const dx = end[0] - start[0], dy = end[1] - start[1]
     const px = x - start[0], py = y - start[1]
@@ -153,7 +202,10 @@ function nearestEdgeHeight(x: number, y: number, p: IfcPoint3, q: IfcPoint3, r: 
     if (distanceSquared > (tolerance + error) ** 2) return
     if (distanceSquared >= Math.max(0, tolerance - error) ** 2 && !withinEdgeTolerance(x, y, start, end)) return
     best = distanceSquared
-    height = t <= 0.5 ? start[2] + t * (end[2] - start[2]) : end[2] + (1 - t) * (start[2] - end[2])
+    const z = t <= 0.5 ? start[2] + t * (end[2] - start[2]) : end[2] + (1 - t) * (start[2] - end[2])
+    const zError = 32 * Number.EPSILON * Math.max(Math.abs(start[2]), Math.abs(end[2]))
+      * (1 + Math.max(Math.abs(px), Math.abs(py)) / Math.max(Math.abs(dx), Math.abs(dy)))
+    height = { z, error: zError, p: start, q: end }
   }
   // The closest point lies on at least one edge facing the outside sample.
   if (a < 0) edge(q, r)
@@ -223,6 +275,10 @@ function triangle(points: Sample[], slabId: bigint, p: IfcPoint3, q: IfcPoint3, 
   const magnitude = Math.max(Math.abs(ax), Math.abs(ay), Math.abs(bx), Math.abs(by), Math.abs(cx), Math.abs(cy))
   const extent = Math.max(Math.abs(ux), Math.abs(uy), Math.abs(vx), Math.abs(vy))
   if (Math.abs(det) <= 16 * Number.EPSILON * magnitude * extent) return
+  // The area products are bounded by four times extent�. Allow for
+  // cancellation in the weights and determinant, then the weighted sum.
+  const error = 128 * Number.EPSILON * Math.max(Math.abs(az), Math.abs(bz), Math.abs(cz))
+    * (1 + extent * extent / Math.abs(det))
   const minX = Math.min(ax, bx, cx) - tolerance, maxX = Math.max(ax, bx, cx) + tolerance
   const minY = Math.min(ay, by, cy) - tolerance, maxY = Math.max(ay, by, cy) + tolerance
   let lo = 0, hi = points.length
@@ -246,17 +302,22 @@ function triangle(points: Sample[], slabId: bigint, p: IfcPoint3, q: IfcPoint3, 
     const hit = hits.get(slabId)
     if (!exact && hit?.exact) continue
     // Anchor at the largest weight so constant heights stay exact.
-    let z: number | undefined
+    let height: Height
     if (!exact) {
-      z = nearestEdgeHeight(x, y, p, q, r, a, b, c)
-      if (z === undefined) continue
-    } else if (a >= b && a >= c) z = az + (b * (bz - az) + c * (cz - az))
-    else if (b >= c) z = bz + (a * (az - bz) + c * (cz - bz))
-    else z = cz + (a * (az - cz) + b * (bz - cz))
-    if (!hit || exact !== hit.exact) hits.set(slabId, { slabId, top: z, underside: z, exact })
+      const edge = nearestEdgeHeight(x, y, p, q, r, a, b, c)
+      if (!edge) continue
+      height = edge
+    } else {
+      let z: number
+      if (a >= b && a >= c) z = az + (b * (bz - az) + c * (cz - az))
+      else if (b >= c) z = bz + (a * (az - bz) + c * (cz - bz))
+      else z = cz + (a * (az - cz) + b * (bz - cz))
+      height = { z, error, p, q, r }
+    }
+    if (!hit || exact !== hit.exact) hits.set(slabId, { slabId, top: height, underside: height.z, exact })
     else {
-      hit.top = Math.max(hit.top, z)
-      hit.underside = Math.min(hit.underside, z)
+      if (above(points[i]!, height, hit.top, 0)) hit.top = height
+      hit.underside = Math.min(hit.underside, height.z)
     }
   }
 }
