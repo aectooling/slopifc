@@ -56,6 +56,21 @@ internal static class RepresentationChecks
                 "side selectors inherit common constraints");
         }
 
+        using (var model = IfcModel.Open(Fixture("clash-placement.ifc.txt")))
+        {
+            var geometry = new GeometryOptions { Diagnostics = GeometryDiagnosticMode.BestEffort };
+            var options = new IfcClashOptions { Geometry = geometry };
+            foreach (var request in new[] { options, options with { RepresentationA = "Body" } })
+            {
+                var hit = model.DetectClashes([18], [27, 37], request).Clashes.Single();
+                check(hit.ElementB.ExpressId == 37 && Math.Abs(hit.Distance - 0.0011) < 1e-7,
+                    "distant bin preserves source-backed overlap");
+            }
+            using var prepared = model.PrepareGeometry(geometry);
+            check(IfcClashDetector.Detect(prepared, model).Clashes.Count == 0,
+                "caller-prepared geometry still uses its rounded matrices");
+        }
+
         var source = File.ReadAllText(Fixture("clearance.ifc.txt"));
         var area = new IfcClashOptions { RepresentationA = "cLeArAnCe", Geometry = strict };
         IfcClashReport result;

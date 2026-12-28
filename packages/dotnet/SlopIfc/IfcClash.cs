@@ -159,6 +159,7 @@ public static class IfcClashDetector
     /// <summary>Detects clashes in geometry already prepared from <paramref name="source"/>. Pass the
     /// model it was prepared from for names, storeys and relationship exclusions, or null to test
     /// bare meshes (the <c>Ignore*</c> relationship switches then have nothing to act on).
+    /// This overload uses the supplied float render matrices. Reader checks retain double-precision translations.
     /// This overload rejects representation selectors. Use the reader overload to select other roots.</summary>
     public static IfcClashReport Detect(IfcPreparedGeometry geometry, IfcModel? source,
         IReadOnlyCollection<ulong>? setA = null, IReadOnlyCollection<ulong>? setB = null,
@@ -203,13 +204,8 @@ public sealed partial class IfcModel
         IfcClashOptions? options = null, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var settings = options?.Geometry ?? new GeometryOptions();
-        if (options?.HasSelector == true)
-            return DetectSelected(settings, options, setA?.ToArray(), setB?.ToArray(), cancellationToken);
-        if (setA is not null && setB is not null && settings.ExpressIds is null)
-            settings = settings with { ExpressIds = setA.Union(setB).ToArray() };
-        using var geometry = PrepareGeometry(settings, cancellationToken);
-        return IfcClashDetector.Detect(geometry, this, setA, setB, options, cancellationToken);
+        options ??= new();
+        return DetectSelected(options.Geometry ?? new(), options, setA?.ToArray(), setB?.ToArray(), cancellationToken);
     }
 
     private unsafe IfcClashReport DetectSelected(GeometryOptions common, IfcClashOptions options,
@@ -229,7 +225,10 @@ public sealed partial class IfcModel
         // Filter before tessellation so strict diagnostics only cover products requested on this side.
         ulong[]? Filter(IEnumerable<ulong>? members) => members is null ? allowed?.ToArray()
             : (allowed is null ? members.Distinct() : members.Intersect(allowed)).ToArray();
-        var idsA = shared ? Filter(a is null || b is null ? null : a.Concat(b)) : Filter(a);
+        // With default representations, explicit geometry IDs define diagnostic coverage.
+        var union = a is not null && b is not null && (options.HasSelector || common.ExpressIds is null)
+            ? a.Concat(b) : null;
+        var idsA = shared ? Filter(union) : Filter(a);
         var idsB = shared ? null : Filter(b);
         var quality = common.CurveQuality?.ToNative() ?? default;
         using var cancellation = new NativeCancellationScope(token);

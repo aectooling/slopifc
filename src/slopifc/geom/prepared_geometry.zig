@@ -59,7 +59,7 @@ pub const RenderFrame = struct {
     captured: bool = false,
 };
 
-/// How to run a preparation. Neither choice changes the prepared triangles.
+/// Execution settings leave the prepared triangles unchanged.
 pub const Execution = struct {
     /// Threads that walk products; 1 uses the calling thread only, and 0
     /// chooses from the CPU count and the number of products. With more than
@@ -67,6 +67,8 @@ pub const Execution = struct {
     workers: u32 = 1,
     /// Store equal meshes once, however the model expresses them.
     instancing: bool = false,
+    /// Keep placement precision for source-backed clashes only.
+    clash_translations: bool = false,
 };
 
 /// The prepared model's entity rows, behind one concrete interface so each
@@ -119,7 +121,8 @@ pub const EntityIndex = struct {
 
 pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type {
     return struct {
-        // This limits retained vertex/index capacity, not total Wasm memory. The old
+        // This limits retained vertex/index capacity and optional clash translations,
+        // not total Wasm memory. The old
         // 160 MiB ceiling rejected otherwise valid campus-scale models even when the
         // browser had ample memory. Per-product intermediates have their own tighter
         // guard below, so the retained renderer payload can use a larger allowance.
@@ -318,6 +321,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             entity_express_ids: []u64 = &.{},
             entity_type_ids: []u16 = &.{},
             instance_matrices: []f32 = &.{},
+            /// Optional XYZ triples in the instance matrix frame, outside the render ABI.
+            clash_translations: []f64 = &.{},
             instance_flags: []u8 = &.{},
             batch_geometry_indices: []u32 = &.{},
             batch_material_indices: []u32 = &.{},
@@ -4215,8 +4220,29 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     return err;
                 };
             }
+            var storage: RenderStorage = .{};
+            errdefer storage.deinit(abi_allocator);
+            // Only final rows survive filtering and face-color splitting. Use the
+            // same frame as appendMatrix, before its binary32 conversion.
+            if (context.execution.clash_translations) {
+                const count = std.math.mul(usize, 3, temp_instances.items.len) catch return error.GeometryTooLarge;
+                if (!render_budget.reserve(count *| @sizeOf(f64))) return error.GeometryTooLarge;
+                storage.clash_translations = try abi_allocator.alloc(f64, count);
+            }
             for (temp_instances.items, 0..) |instance, index| {
                 const serialized = instance_matrices.items[16 * index ..][0..16];
+                if (context.execution.clash_translations) {
+                    for (0..3) |row| {
+                        storage.clash_translations[3 * index + row] = @import("render_matrix.zig").component(
+                            instance.matrix,
+                            row,
+                            3,
+                            unit_scale,
+                            bounds_reference,
+                            if (frame_rebased) origin_offset else null,
+                        );
+                    }
+                }
                 const entity_gop = render_entity_indices.getOrPut(
                     abi_allocator,
                     instance.entity_index,
@@ -4286,8 +4312,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             }
             try appendChecked(u32, abi_allocator, &material_name_offsets, @intCast(material_name_data.items.len));
 
-            var storage: RenderStorage = .{};
-            errdefer storage.deinit(abi_allocator);
             storage.vertex_chunks = try vertex_data.intoStorage();
             storage.index_chunks = try indices.intoStorage();
             storage.geometry_vertex_chunk_indices = try ownList(u32, abi_allocator, &geometry_vertex_chunk_indices);

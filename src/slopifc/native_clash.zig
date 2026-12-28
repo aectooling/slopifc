@@ -85,7 +85,9 @@ fn idSet(al: std.mem.Allocator, values: []const u64) !IdSet {
     return set;
 }
 
-fn load(r: *const geometry.RenderDescriptor, pass: engine.representations.Pass, o: Options, al: std.mem.Allocator, meshes: *std.ArrayList(t.Mesh), products: *std.ArrayList(t.Product), control: *t.Control) !void {
+fn load(result: *const geometry.Result, pass: engine.representations.Pass, o: Options, al: std.mem.Allocator, meshes: *std.ArrayList(t.Mesh), products: *std.ArrayList(t.Product), control: *t.Control) !void {
+    const r = &result.render;
+    const translations = result.render_storage.clash_translations;
     const base = meshes.items.len;
     const ng = r.geometry_count;
     const stride = r.vertex_stride;
@@ -122,6 +124,7 @@ fn load(r: *const geometry.RenderDescriptor, pass: engine.representations.Pass, 
     const gi = try column(u32, r.instance_geometry_indices, ni);
     const ei = try column(u32, r.instance_entity_indices, ni);
     const matrices = try column(f32, r.instance_matrices, try std.math.mul(usize, ni, 16));
+    if (translations.len != 0 and translations.len != 3 * @as(usize, ni)) return error.InvalidGeometry;
     const flags = try column(u8, r.instance_flags, ni);
     try engine.joinFacePartitions(al, meshes.items[base..], gi, flags, ei, matrices, control);
     const express = try column(u64, r.entity_express_ids, ne);
@@ -143,7 +146,10 @@ fn load(r: *const geometry.RenderDescriptor, pass: engine.representations.Pass, 
         const m = matrices[i * 16 ..];
         var matrix: t.Transform = undefined;
         for (0..4) |k| {
-            const p: t.V = .{ m[k * 4], m[k * 4 + 1], m[k * 4 + 2] };
+            const p: t.V = if (k == 3 and translations.len != 0)
+                translations[3 * i ..][0..3].*
+            else
+                .{ m[k * 4], m[k * 4 + 1], m[k * 4 + 2] };
             if (!finite(p)) return error.InvalidGeometry;
             if (k == 3) matrix.offset = p else matrix.cols[k] = p;
         }
@@ -308,8 +314,8 @@ fn detectPrepared(file: ?*File, validated_source: bool, r: *const geometry.Resul
     var meshes: std.ArrayList(t.Mesh) = .empty;
     var products: std.ArrayList(t.Product) = .empty;
     var excluded = engine.exclusions.Index{};
-    load(&r.render, plan.first(), o, al, &meshes, &products, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
-    if (second) |other| load(&other.render, plan.second().?, o, al, &meshes, &products, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
+    load(r, plan.first(), o, al, &meshes, &products, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
+    if (second) |other| load(other, plan.second().?, o, al, &meshes, &products, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
     if (file) |f| metadata(try c.geometryOf(f, validated_source), al, products.items, &excluded, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
     if (o.exclusion_flags & 16 != 0) {
         var write: usize = 0;
@@ -367,8 +373,9 @@ pub export fn slopifc_native_clash_detect_selected(
     const source = file orelse return fail(1, "null source");
     const opts = if (options) |value| value.* else Options{};
     validateOptions(opts) catch return fail(1, "InvalidArgument");
-    const left = geom_abi.decode(geometry_a) catch return fail(1, "Invalid geometry A options");
-    const right = if (geometry_b) |value| geom_abi.decode(value) catch return fail(1, "Invalid geometry B options") else left;
+    var left = geom_abi.decode(geometry_a) catch return fail(1, "Invalid geometry A options");
+    left.execution.clash_translations = true;
+    var right = if (geometry_b) |value| geom_abi.decode(value) catch return fail(1, "Invalid geometry B options") else left;
     if ((report_a != null and report_a == report_b) or (left.mode != null and report_a == null) or
         (geometry_b != null and right.mode != null and report_b == null)) return fail(1, "Invalid geometry report outputs");
     const plan = engine.representations.Plan{ .a = left.representation, .b = right.representation, .separate = geometry_b != null };
@@ -376,10 +383,11 @@ pub export fn slopifc_native_clash_detect_selected(
     var second: ?*geometry.Result = null;
     defer geom_abi.slopifc_geometry_close(first);
     defer geom_abi.slopifc_geometry_close(second);
-    const status_a = geom_abi.slopifc_native_geometry_prepare(source, geometry_a, token, &first, report_a);
+    const status_a = geom_abi.prepareDecoded(source, left, token, &first, report_a);
     if (status_a != 0) return status_a;
-    if (geometry_b) |value| {
-        const status_b = geom_abi.slopifc_native_geometry_prepare(source, value, token, &second, report_b);
+    if (geometry_b != null) {
+        right.execution.clash_translations = true;
+        const status_b = geom_abi.prepareDecoded(source, right, token, &second, report_b);
         if (status_b != 0) return status_b;
     }
     if (opening_fallbacks) |count| count.* = geom_abi.slopifc_geometry_opening_fallbacks(first) + geom_abi.slopifc_geometry_opening_fallbacks(second);
@@ -479,6 +487,25 @@ test "native clash finds overlapping walls, honours sets and clearance" {
     try std.testing.expect(report == null);
     options.flags = 0;
     try std.testing.expectEqual(@as(u32, 1), slopifc_native_clash_detect(null, prepared, &options, null, &report));
+}
+
+test "clash translations charge only source-backed preparations and preserve render matrices" {
+    const prep = @import("geom/prepared_geometry.zig");
+    const flags = prep.prepare_flag_scope_building | prep.prepare_flag_coordinate_to_origin;
+    const alloc = std.testing.allocator;
+    var file = try @import("parser/parser.zig").parseBytes(alloc, @embedFile("testing/clash-placement.ifc.txt"), "placement.ifc");
+    defer file.deinit();
+    var plain = try geometry.prepare(alloc, &file, flags, .{});
+    defer plain.render_storage.deinit(alloc);
+    var precise = try geometry.prepare(alloc, &file, flags, .{ .execution = .{ .clash_translations = true } });
+    defer precise.render_storage.deinit(alloc);
+
+    try std.testing.expectEqual(0, plain.render_storage.clash_translations.len);
+    try std.testing.expectEqual(9, precise.render_storage.clash_translations.len);
+    try std.testing.expectEqualSlices(f32, plain.render_storage.instance_matrices, precise.render_storage.instance_matrices);
+    const bytes = 9 * @sizeOf(f64);
+    try std.testing.expectEqual(plain.render_data_bytes + bytes, precise.render_data_bytes);
+    try std.testing.expectEqual(plain.render_capacity_bytes + bytes, precise.render_capacity_bytes);
 }
 
 test "selected native preparation uses only the chosen mapped root and counts no absent products (#267)" {

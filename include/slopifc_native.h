@@ -1767,6 +1767,9 @@ uint32_t slopifc_native_clash_detect(SlopIfcFile *file, const SlopIfcGeometry *g
    this same file. Both accept v1 or v2 geometry options, including per-side
    filters. Set membership is intersected with those filters. Metadata,
    exclusions and canonical finding order are the same as clash_detect.
+   Source-backed checks retain double-precision instance translations.
+   clash_detect uses the supplied geometry's float render matrices. Both
+   use the same mesh precision and geometry preparation checks.
    Non-null outputs are cleared on entry. Provide a distinct report output
    for each requested diagnostic mode. Close all returned geometry reports
    even after errors. opening_fallbacks is optional and sums preparations.

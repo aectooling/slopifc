@@ -9,10 +9,10 @@ from dataclasses import dataclass, field, replace
 from numbers import Integral, Real
 from typing import TYPE_CHECKING, Literal
 
-from . import _id_array, _last_error, _lib, _NativeOwner, _OWNED_GEOMETRY_REPORT, _OWNED_GEOMETRY_SNAPSHOT
+from . import _id_array, _last_error, _lib, _NativeOwner, _OWNED_GEOMETRY_REPORT
 from .geometry import (
     GeometryError, GeometryOptions, GeometryReport, _Options as _GeometryOptions,
-    _check_workers, _configure, _native_options, _prepare_native, _raise_status, _report_dict, _selected_ids,
+    _check_workers, _configure, _native_options, _raise_status, _report_dict, _selected_ids,
 )
 
 if TYPE_CHECKING:
@@ -124,8 +124,6 @@ class _Text(ctypes.Structure):
 
 _lib.slopifc_python_cancellation_flag.argtypes = [_ptr]
 _lib.slopifc_python_cancellation_flag.restype = _ptr
-_lib.slopifc_native_clash_detect.argtypes = [_ptr, _ptr, ctypes.POINTER(_Options), _ptr, ctypes.POINTER(_ptr)]
-_lib.slopifc_native_clash_detect.restype = _u32
 _lib.slopifc_native_clash_detect_selected.argtypes = [
     _ptr, ctypes.POINTER(_GeometryOptions), ctypes.POINTER(_GeometryOptions),
     ctypes.POINTER(_Options), _ptr, ctypes.POINTER(_ptr), ctypes.POINTER(_ptr),
@@ -153,7 +151,9 @@ def _selected(model, file, geometry, other, workers, options, flag, report):
         return _native_options(model, filtered, workers)
 
     if other is None:
-        union = None if a_ids is None or b_ids is None else set(a_ids).union(b_ids)
+        # With default representations, explicit geometry IDs define diagnostic coverage.
+        explicit = geometry.express_ids is not None and geometry._selector() == (None, None, None)
+        union = None if explicit or a_ids is None or b_ids is None else set(a_ids).union(b_ids)
         left, right = build(geometry, union), None
     else:
         left, right = build(geometry, a_ids), build(other, b_ids)
@@ -177,23 +177,11 @@ def _selected(model, file, geometry, other, workers, options, flag, report):
 
 
 def _run(model, geometry, other, workers, options, flag) -> ClashReport:
-    snapshot = _NativeOwner(_OWNED_GEOMETRY_SNAPSHOT)
     report = _NativeOwner(_OWNED_CLASH_REPORT)
     try:
         with model._lock:
-            # Keep exactly this file alive through both calls even if closed concurrently.
-            file = model._open()
-            if other is not None or geometry._selector() != (None, None, None):
-                diagnostics, diagnostics_b, fallbacks = _selected(
-                    model, file, geometry, other, workers, options, flag, report)
-            else:
-                diagnostics = _prepare_native(model, file, geometry, workers, snapshot, cancellation=flag)
-                diagnostics_b = diagnostics
-                fallbacks = _lib.slopifc_geometry_opening_fallbacks(snapshot.pointer)
-                status = _lib.slopifc_native_clash_detect(
-                    file, snapshot.pointer, ctypes.byref(options), flag, ctypes.byref(report.pointer))
-                if status:
-                    _raise_status(status, _last_error(), diagnostics)
+            diagnostics, diagnostics_b, fallbacks = _selected(
+                model, model._open(), geometry, other, workers, options, flag, report)
         text = _Text()
         status = _lib.slopifc_native_clash_report_json(report.pointer, ctypes.byref(text))
         if status:
@@ -202,7 +190,6 @@ def _run(model, geometry, other, workers, options, flag) -> ClashReport:
     finally:
         # The owned-holder operation calls clash_report_close and clears the pointer atomically.
         report.close()
-        snapshot.close()
     data = json.loads(raw)
     if data["version"] != 1 or data["count"] != len(data["findings"]):
         raise RuntimeError("incompatible native clash report")
@@ -304,8 +291,6 @@ def detect_clashes(
     left, key_a = _side(geometry, representation_a, context_id_a, target_scale_a)
     right, key_b = _side(geometry, representation_b, context_id_b, target_scale_b)
     geometry, other = left, None if key_a == key_b else right
-    if key_a == key_b == (None, None, None) and a is not None and b is not None and geometry.express_ids is None:
-        geometry = replace(geometry, express_ids=list(set(a).union(b)))
 
     with _borrow_token(cancellation) as token:
         flag = _lib.slopifc_python_cancellation_flag(token) if token else None
