@@ -68,6 +68,7 @@ const expectedRootExports = [
   'projectToEngineering',
   'projectToParentLocal',
   'resolvePrepareOptions',
+  'roofAtGeometry',
   'toEditValue',
   'toExpressID',
   'toSafeNumber',
