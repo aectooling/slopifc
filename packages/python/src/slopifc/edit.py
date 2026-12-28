@@ -1401,9 +1401,9 @@ def _mutation(result: _Result, *, helper: bool = False, created: bool = False,
         extra["property_set_id"] = int(helper_view.property_set_id) or None
         extra["applied"] = bool(helper_view.applied)
         if helper_view.routes and helper_view.route_count:
-            routes = ctypes.cast(helper_view.routes, ctypes.POINTER(abi.Route))
-            extra["routes"] = tuple(ProductRoute(int(r.product), int(r.property_set) or None, int(r.property) or None)
-                                    for r in (routes[i] for i in range(int(helper_view.route_count))))
+            routes = (abi.Route * helper_view.route_count).from_address(helper_view.routes)
+            extra["routes"] = tuple(ProductRoute(r.product, r.property_set or None, r.property or None)
+                                    for r in routes)
 
         def ids(pointer, count):
             if not pointer or not count:
@@ -2903,12 +2903,26 @@ class EditableFile(_Builders):
     def _named_attribute_rows(keep: _Keep, edits):
         edits = list(edits)
         array = (abi.NamedAttributeEdit * len(edits))()
+        names = {}
         for slot, edit in zip(array, edits):
             abi.init(slot)
             slot.express_id = keep.id(_field(edit, "express_id", "expressID"))
-            slot.name = keep.bytes(edit["name"])
+            name = edit["name"]
+            if type(name) is str:
+                if name not in names:
+                    names[name] = keep.bytes(name)
+                cached = names[name]
+            else:
+                cached = keep.bytes(name)
+            slot.name.ptr = cached.ptr
+            slot.name.len = cached.len
             slot.value_wire_version = abi.VALUE_WIRE_VERSION
-            slot.value = keep.value(edit["value"])
+            # Keep the borrowing pointer alive without building a ctypes cast
+            # ownership graph for every value. The wire can contain NULs.
+            blob = encode_value(edit["value"], keep.model)
+            pointer = keep.keep(ctypes.c_char_p(blob))
+            slot.value.ptr = ctypes.c_void_p.from_buffer(pointer).value
+            slot.value.len = len(blob)
             _expected(slot, _field(edit, "expected_revision", "expectedRevision"))
             products = _field(edit, "products")
             if products is not None:
