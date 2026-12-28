@@ -653,7 +653,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 opts.diagnostics = &item.report;
                 opts.internal_product_limit_flags = .{ &arena.last_failure_was_limit, &item.mesh.last_failure_was_limit, backing_limit, &scratch.masters.arena.last_failure_was_limit };
                 opts.internal_masters = &scratch.masters;
-                var precisions: geom.item_precision.Scope = .{ .allocator = self.shared, .file = self.file };
+                var precisions: geom.item_precision.Scope = .{ .allocator = self.shared, .file = self.file, .selector = opts.internal_representation };
                 precisions.enter();
                 defer precisions.leave();
                 item.result = geom.walkElementGroupedForRenderMeasured(self.prep, self.file, arena.allocator(), item.mesh.allocator(), self.file.instanceAt(row), opts, &item.markers, &item.measurements) catch |err| limited: {
@@ -2444,15 +2444,16 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         }
 
         pub fn buildSelectedReportedQuality(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options, execution: Execution) RenderBuildError!Result {
-            return buildSelectedWithFrame(abi_allocator, geom_file, model, flags, cancellation, express_ids, report, quality, execution, false);
+            return buildSelectedWithFrame(abi_allocator, geom_file, model, flags, cancellation, express_ids, report, quality, execution, false, .{});
         }
 
         /// GLB chooses its frame automatically; explicit prepare APIs do not.
         pub fn buildSelectedForGlb(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options, execution: Execution) RenderBuildError!Result {
-            return buildSelectedWithFrame(abi_allocator, geom_file, model, flags, cancellation, express_ids, report, quality, execution, true);
+            return buildSelectedWithFrame(abi_allocator, geom_file, model, flags, cancellation, express_ids, report, quality, execution, true, .{});
         }
 
-        fn buildSelectedWithFrame(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options, execution: Execution, auto_glb_frame: bool) RenderBuildError!Result {
+        pub fn buildSelectedWithFrame(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*geom.diagnostics.Report, quality: ?curve_quality.Options, execution: Execution, auto_glb_frame: bool, selector: @import("representation.zig").Selector) RenderBuildError!Result {
+            try selector.validate();
             if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
             var selected: std.AutoHashMapUnmanaged(u64, void) = .empty;
             defer selected.deinit(abi_allocator);
@@ -2486,6 +2487,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .colors = &colors,
                 .selection = if (express_ids == null) null else &selected,
                 .auto_glb_frame = auto_glb_frame,
+                .selector = selector,
                 .execution = execution,
             }, null);
         }
@@ -2576,6 +2578,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             scratch_backing_limit: ?*bool = null,
             /// Live scoped preparations only (M6 B1): fixed and captured frame.
             frame: ?*RenderFrame = null,
+            selector: @import("representation.zig").Selector = .{},
             execution: Execution = .{},
             /// Batches of one iterator only.
             stream: ?*Stream = null,
@@ -3010,7 +3013,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 fn run(self: *@This()) void {
                     var losses: LossMap = .empty;
                     defer losses.deinit(self.input.abi_allocator);
-                    var precisions: geom.item_precision.Scope = .{ .allocator = self.input.abi_allocator, .file = self.input.geom_file };
+                    var precisions: geom.item_precision.Scope = .{ .allocator = self.input.abi_allocator, .file = self.input.geom_file, .selector = self.input.opts.internal_representation };
                     precisions.enter();
                     defer precisions.leave();
                     var cache: FinalBounds = .{};
@@ -3128,6 +3131,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const subtract_openings = flags & prepare_flag_subtract_openings != 0;
             const unit_scale = units.resolveLength(geom_file).scale_to_metres;
             const opts: geom_scope.ConvertGeomOptions = .{
+                .internal_representation = context.selector,
                 .internal_colors = colors,
                 .internal_bake_scaled = bake_scaled,
                 .scopes = .{
@@ -3235,7 +3239,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             };
             // Beside the limits of a product and of the output: what is kept for
             // the checks must not decide what fits.
-            var precisions: geom.item_precision.Scope = .{ .allocator = if (threaded) walker.shared else preparation.allocator, .file = geom_file };
+            var precisions: geom.item_precision.Scope = .{ .allocator = if (threaded) walker.shared else preparation.allocator, .file = geom_file, .selector = context.selector };
             precisions.enter();
             defer precisions.leave();
             const backing_limit = context.scratch_backing_limit;

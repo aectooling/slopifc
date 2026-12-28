@@ -72,6 +72,7 @@ export interface IfcEditedGeometry {
   readonly renderData: IfcRenderData
   /** Content revision the geometry was prepared from. */
   readonly revision: bigint
+  /** 'selected' when either product IDs or representation constraints were supplied. */
   readonly scope: 'full' | 'selected'
   readonly admission: IfcGeometryAdmission
   readonly stats: IfcEditedGeometryStats

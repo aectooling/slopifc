@@ -33,6 +33,7 @@ const std = @import("std");
 const pin = @import("../edit/pin.zig");
 const roles = @import("../edit/role_index.zig");
 const scoped = @import("../edit/scoped_geometry.zig");
+const representation = @import("representation.zig");
 const live = @import("../live_geometry.zig");
 const batches = @import("../geometry_batches.zig");
 const curve_quality = @import("../geom/curve_quality.zig");
@@ -441,9 +442,14 @@ fn preparePinned(handle: u32, id: u32, live_owner: ?u64, flags: u32, ids: ?[*]al
     const options = options_ptr orelse return mem.fail(.invalid_argument, "invalid live options pointer", .{});
     if (@intFromPtr(options) % @alignOf(LiveOptionsV1) != 0 or !mem.validSlice(LiveOptionsV1, @as([*]align(1) const LiveOptionsV1, @ptrCast(options)), 1)) return mem.fail(.invalid_argument, "invalid live options pointer", .{});
     const o = options.*;
-    if ((o.version != 1 and o.version != 2) or o.scope > scope_selected) return mem.fail(.invalid_argument, "invalid live options", .{});
+    if (o.version < 1 or o.version > 4 or o.scope > scope_selected) return mem.fail(.invalid_argument, "invalid live options", .{});
     var frame: scoped.RenderFrame = .{};
-    if (o.version == 2) {
+    // Versions 3 and 4 append a selector after the origin slots. Only 4 fixes the origin.
+    const selector: representation.Selector = if (o.version >= 3)
+        representation.appended(OriginOptions, options) catch |err| return failure(err)
+    else
+        .{};
+    if (o.version == 2 or o.version == 4) {
         if ((flags & prepare_flag_coordinate_to_origin) == 0) return failure(error.InvalidOptions);
         const extended: *align(1) const OriginOptions = @ptrCast(options);
         if (!mem.validSlice(OriginOptions, extended, 1)) return failure(error.InvalidOptions);
@@ -466,14 +472,21 @@ fn preparePinned(handle: u32, id: u32, live_owner: ?u64, flags: u32, ids: ?[*]al
     const selected = selection(ids, count) catch |err| return failure(err);
     if ((o.scope == scope_selected) != (selected != null)) return mem.fail(.invalid_argument, "selected scope requires IDs, full scope none", .{});
     var stats: scoped.Stats = .{};
-    const status = prepareInto(model, state, snapshot, flags, selected, o, if (frame.fixed) &frame else null, &stats, out_batch);
+    const status = prepareInto(model, state, snapshot, flags, selected, selector, o, if (frame.fixed) &frame else null, &stats, out_batch);
     record(state, stats, status);
     return status;
 }
 
-fn prepareInto(model: *Model, state: *LiveState, snapshot: *pin.Snapshot, flags: u32, selected: ?[]const u64, o: LiveOptionsV1, frame: ?*scoped.RenderFrame, stats: *scoped.Stats, out_batch: *align(1) u32) i32 {
+fn prepareInto(model: *Model, state: *LiveState, snapshot: *pin.Snapshot, flags: u32, selected: ?[]const u64, selector: representation.Selector, o: LiveOptionsV1, frame: ?*scoped.RenderFrame, stats: *scoped.Stats, out_batch: *align(1) u32) i32 {
     live.validateFlags(flags) catch |err| return failure(err);
     reserveBatch() catch |err| return failure(err);
+    if (!selector.isDefault()) {
+        const batch = prepareRepresentation(model, state, snapshot, flags, selected, selector, frame, limitOf(o.limit_bytes), stats) catch |err| return failureIn(snapshot, err);
+        state.stats.retained_bytes = batch.output.active_bytes;
+        state.stats.instance_count = batch.result.render.instance_count;
+        out_batch.* = registerBatch(batch);
+        return ok;
+    }
     var borrow = pin.Borrow.begin(snapshot) catch |err| return failure(err);
     defer borrow.end();
     var delta: roles.Delta = .{};
@@ -499,6 +512,46 @@ fn prepareInto(model: *Model, state: *LiveState, snapshot: *pin.Snapshot, flags:
     return ok;
 }
 
+/// Reuse the live iterator's pinned projection, cache admission, selection and
+/// capped allocator. Build once without a batch boundary, even for zero matches.
+fn prepareRepresentation(model: *Model, state: *LiveState, snapshot: *pin.Snapshot, flags: u32, ids: ?[]const u64, selector: representation.Selector, frame: ?*scoped.RenderFrame, limit: usize, stats: *scoped.Stats) !*batches.Batch {
+    const context = try live.Batches.create(abi_allocator, snapshot, .{
+        .flags = flags,
+        .ids = ids,
+        .index = if (ids != null) try ensureIndex(model, state) else null,
+        .index_allocator = owner_allocator,
+        .batch = .{ .representation = selector, .context_limit_bytes = std.math.maxInt(usize), .cache_limit_bytes = @import("../geom/mesh_cache.zig").defaultBudgetBytes },
+        .quality = curveQuality(model, state),
+        .limit_bytes = limit,
+    }, stats);
+    defer context.destroy();
+    defer stats.peak_bytes = context.requested().peak;
+    const it = context.iterator;
+    const batch = batches.createStandalone(it.backing, limit) catch |err| return if (context.budget.refused) error.ResourceLimit else err;
+    errdefer batches.discardStandalone(batch);
+    const previous = context.projection.bind();
+    defer context.projection.unbind(previous);
+    batch.result = models.render_impl.buildWithContext(batch.output.allocator(), it.file, scoped.Lookup{ .borrow = &context.borrow }, flags, null, &it.report, .{
+        .preparation = &it.preparation,
+        .product_scratch = &it.scratch,
+        .scratch_backing_limit = &it.scratch_limit.last_failure_was_limit,
+        .colors = &it.colors,
+        .selection = if (ids != null) &it.selected else null,
+        .selector = it.options.representation,
+        .frame = frame,
+    }, null) catch |err| return if (err == error.OutOfMemory and (context.budget.refused or batch.output.last_failure_was_limit)) error.ResourceLimit else err;
+    context.projection.finish() catch |err| return if (context.budget.refused) error.ResourceLimit else err;
+    stats.* = context.projection.stats;
+    const cache = &it.preparation.map_meshes;
+    stats.admission.enabled = !cache.disabled.load(.acquire) and !cache.bailed_out;
+    stats.admission.bailed_out = cache.bailed_out;
+    stats.admission.hits = cache.hits;
+    stats.admission.misses = cache.misses;
+    stats.admission.evictions = cache.evictions;
+    batches.sealStandalone(batch);
+    return batch;
+}
+
 pub fn limitOf(bytes: u64) usize {
     return if (bytes == 0) std.math.maxInt(usize) else std.math.cast(usize, bytes) orelse std.math.maxInt(usize);
 }
@@ -512,7 +565,12 @@ pub export fn slopifc_wasm_edit_live_begin_batches(handle: u32, pin_id: u32, own
     const options = options_ptr orelse return mem.fail(.invalid_argument, "invalid live batch options pointer", .{});
     if (@intFromPtr(options) % @alignOf(LiveBatchOptionsV1) != 0 or !mem.validSlice(LiveBatchOptionsV1, @as([*]align(1) const LiveBatchOptionsV1, @ptrCast(options)), 1)) return mem.fail(.invalid_argument, "invalid live batch options pointer", .{});
     const o = options.*;
-    if (o.version != 1 or o.scope > scope_selected or o.mode > 1) return mem.fail(.invalid_argument, "invalid live batch options", .{});
+    const selector: representation.Selector = switch (o.version) {
+        1 => .{},
+        2 => representation.appended(LiveBatchOptionsV1, options) catch |err| return failure(err),
+        else => return failure(error.InvalidOptions),
+    };
+    if (o.scope > scope_selected or o.mode > 1) return mem.fail(.invalid_argument, "invalid live batch options", .{});
     const state = stateOf(model) catch |err| return failure(err);
     if (state.iterator != null or state.stream != null) return failure(error.IteratorActive);
     const snapshot = switch (ownedPin(state, pin_id, owner)) {
@@ -530,6 +588,7 @@ pub export fn slopifc_wasm_edit_live_begin_batches(handle: u32, pin_id: u32, own
         .index = base,
         .index_allocator = owner_allocator,
         .batch = .{
+            .representation = selector,
             .target_bytes = o.target_bytes,
             .output_limit_bytes = o.output_limit_bytes,
             .scratch_limit_bytes = o.scratch_limit_bytes,

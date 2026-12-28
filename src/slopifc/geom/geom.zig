@@ -862,7 +862,7 @@ fn tessellateCompatibleHostVoidsMeasured(
             },
             .with_issues => return null,
         }
-        const sweep = (mapping_mod.mapOpeningExtrude(file, alloc, opening, &observed, quality) catch |err| {
+        const sweep = (mapping_mod.mapOpeningExtrude(file, alloc, opening, &observed, quality, if (progress) |p| p.selector else .{}) catch |err| {
             try errors.propagateResource(err);
             return null;
         }) orelse return null;
@@ -3582,13 +3582,14 @@ fn localSweep(mesh_alloc: std.mem.Allocator, scratch: std.mem.Allocator, file: *
         // expression and in IfcRelVoidsElement. Require matching rings.
         var related: std.ArrayListUnmanaged(EntityInstance) = .empty;
         _ = try void_graph_mod.openingsForHostIndexed(a, openings, h.id, &related);
+        const progress = void_graph_mod.progressOf(openings, h.id);
         for (related.items) |opening| {
             switch (classifyNonCuttingOpening(file, opening, null)) {
                 .none => {},
                 .silent => continue,
                 .with_issues => return null,
             }
-            const world = (try mapping_mod.mapOpeningExtrude(file, a, opening, &observed, quality)) orelse return null;
+            const world = (try mapping_mod.mapOpeningExtrude(file, a, opening, &observed, quality, if (progress) |p| p.selector else .{})) orelse return null;
             if (observed.incomplete()) return null;
             const ex = try transformExtrude(a, world, placement.invertOrthonormal());
             if (@abs(ex.dir[0]) > 1e-12 or @abs(ex.dir[1]) > 1e-12) return null;
@@ -4931,7 +4932,7 @@ fn checkedUnreportedPlacement(file: *const IfcFile, product: EntityInstance) err
     return placement;
 }
 
-fn mappedTransformIssues(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, analytical: bool) !diagnostics.Issues {
+fn mappedTransformIssues(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, analytical: bool, selector: @import("representation.zig").Selector) !diagnostics.Issues {
     const Preflight = struct {
         file: *const IfcFile,
         records: usize = 0,
@@ -4961,7 +4962,7 @@ fn mappedTransformIssues(file: *const IfcFile, alloc: std.mem.Allocator, product
     var report: diagnostics.Report = .{ .capture_details = false };
     var observed = diagnostics.Product{ .report = &report, .id = product.id };
     observed.issue_observer = .{ .context = &preflight, .notify = Preflight.observe };
-    const items = try mapping_mod.resolveProductItemsReported(file, alloc, product, &observed, analytical, null);
+    const items = try mapping_mod.resolveProductItemsReportedSelected(file, alloc, product, &observed, analytical, null, selector);
     defer if (items) |owned| alloc.free(owned);
     var result: diagnostics.Issues = .{};
     if (observed.issues.has(.invalid_placement)) result.add(.invalid_placement);
@@ -4979,7 +4980,7 @@ fn mappedTransformIssues(file: *const IfcFile, alloc: std.mem.Allocator, product
 }
 
 fn hasInvalidMappedTransform(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, analytical: bool) !bool {
-    return (try mappedTransformIssues(file, alloc, product, analytical)).bits != 0;
+    return (try mappedTransformIssues(file, alloc, product, analytical, .{})).bits != 0;
 }
 
 pub const OpeningDisposition = enum {
@@ -5079,6 +5080,12 @@ fn validatedOpeningIndex(
     {
         const direct = direct_count;
         for (openings.items, 0..) |opening, i| {
+            // A feature with no root in this selection neither cuts the host
+            // nor creates a missing-cut obligation or a placement diagnostic.
+            if (!progress.selector.includesProduct(file, opening)) {
+                if (i < direct) direct_count -= 1;
+                continue;
+            }
             var issues: diagnostics.Issues = .{};
             switch (classifyNonCuttingOpening(file, opening, &issues)) {
                 .none => {
@@ -5120,7 +5127,7 @@ fn validatedOpeningIndex(
     }
     const direct_after_damage = direct_count;
     for (openings.items, 0..) |opening, i| {
-        var issues = try mappedTransformIssues(file, alloc, opening, false);
+        var issues = try mappedTransformIssues(file, alloc, opening, false, progress.selector);
         _ = mapping_mod.productPlacementReported(file, opening, &issues);
         if (issues.has(.invalid_placement) or issues.has(.unsupported_placement) or issues.has(.placement_cycle)) {
             issues.addDetail(.opening_fallback, .invalid_placement, opening.id);
@@ -5159,7 +5166,7 @@ fn walkElementGroupedImpl(
     alloc: std.mem.Allocator,
     mesh_alloc: std.mem.Allocator,
     inst: EntityInstance,
-    opts: ConvertGeomOptions,
+    options: ConvertGeomOptions,
     want_analytic: bool,
     bake_product_placement: bool,
     unrebased_unit_scale: ?f64,
@@ -5167,7 +5174,17 @@ fn walkElementGroupedImpl(
     measurements: ?*absolute.Groups,
 ) Error!?[]ItemMesh {
     const checkpoint = if (markers) |sink| sink.committed else 0;
-    if (context.projections.features.contains(inst.id)) return null;
+    var opts = options;
+    if (context.projections.features.get(inst.id)) |owner| {
+        const selector = opts.internal_representation;
+        if (selector.isDefault()) return null;
+        if (file.byId(owner)) |host| {
+            if (selector.includesProduct(file, host) and selector.usesBodyFeatures(file, host)) {
+                opts.internal_representation.omit_body = true;
+                if (!opts.internal_representation.includesProduct(file, inst)) return null;
+            }
+        }
+    }
     errdefer if (markers) |sink| sink.rollback(checkpoint);
     if (opts.diagnostics) |report| {
         var observer = diagnostics.Product{ .report = report, .id = inst.id, .unit_scale = context.strict_unit_scale, .diagnostic_allocator = if (markers) |sink| sink.allocator else context.allocator };
@@ -5246,10 +5263,14 @@ fn walkElementGroupedCore(
     markers: ?*preparation_context_mod.SourceMarkers,
     measurements: ?*absolute.Groups,
 ) Error!?[]ItemMesh {
-    const subtract_voids = opts.subtractHostVoids();
+    const selector = opts.internal_representation;
+    // Physical host features are not part of a service volume or alternate state.
+    const physical = selector.usesBodyFeatures(file, inst);
+    const subtract_voids = physical and opts.subtractHostVoids();
     var filtered: void_graph_mod.OpeningsIndex = .empty;
     defer void_graph_mod.deinitOpeningsIndex(&filtered, alloc);
-    var progress: void_graph_mod.Progress = .{};
+    const feature_selector = selector.bodyFeatures();
+    var progress: void_graph_mod.Progress = .{ .selector = feature_selector };
     defer alloc.free(progress.met);
     const openings_index = if (subtract_voids)
         (try validatedOpeningIndex(file, alloc, &context.openings, inst, observer, &filtered, &progress)) orelse return null
@@ -5260,13 +5281,13 @@ fn walkElementGroupedCore(
     // and mapped FootPrint items, regardless of diagnostic reporting.
     const analytical = opts.scopes.analytical and scope_mod.isSpace(file, inst.type_name);
     const items = if (observer) |observed|
-        try mapping_mod.resolveProductItemsReported(file, alloc, inst, observed, analytical, opts.internal_colors)
+        try mapping_mod.resolveProductItemsReportedSelected(file, alloc, inst, observed, analytical, opts.internal_colors, selector)
     else
-        try mapping_mod.resolveStyledProductItems(file, alloc, inst, analytical, opts.internal_colors);
+        try mapping_mod.resolveStyledProductItemsSelected(file, alloc, inst, analytical, opts.internal_colors, selector);
     defer if (items) |owned| alloc.free(owned);
     // A broken map can leave an explicitly selected FootPrint with no leaves.
     if (observer == null and (items != null or analytical) and try item_precision.hasMappedItems(file, inst, analytical) and
-        try hasInvalidMappedTransform(file, alloc, inst, analytical)) return error.IncompleteGeometry;
+        (try mappedTransformIssues(file, alloc, inst, analytical, selector)).bits != 0) return error.IncompleteGeometry;
     const body_items = items orelse return null;
 
     var placement_issues: diagnostics.Issues = .{};
@@ -5306,7 +5327,15 @@ fn walkElementGroupedCore(
         }
         groups.deinit(alloc);
     }
-    const projections = context.projections.hosts.get(inst.id);
+    const projections = selected: {
+        if (!physical) break :selected null;
+        const features = context.projections.hosts.get(inst.id) orelse break :selected null;
+        // Keep the ordinary host path when there is nothing to unite.
+        for (features.items) |feature| {
+            if (feature_selector.includesProduct(file, feature)) break :selected features;
+        }
+        break :selected null;
+    };
     if (projections) |features| {
         if (body_items.len == 0) return error.IncompleteGeometry;
         const first = body_items[0];
@@ -5321,14 +5350,15 @@ fn walkElementGroupedCore(
             .transform = if (bake_product_placement) mapping_mod.Mat4.mul(placement, body.transform) else body.transform,
         });
         for (features.items) |feature| {
+            if (!feature_selector.includesProduct(file, feature)) continue;
             const position = mapping_mod.productPlacementReported(file, feature, &issues);
             if (issues.incomplete()) return error.IncompleteGeometry;
-            // The feature is suppressed as a standalone product. Account for
-            // every rejected leaf here, even if a sibling can still be united.
+            // Account for every rejected leaf of the incorporated roots,
+            // even if a sibling can still be united.
             const resolved = if (observer) |observed|
-                try mapping_mod.resolveProductItemsReported(file, alloc, feature, observed, false, null)
+                try mapping_mod.resolveProductItemsReportedSelected(file, alloc, feature, observed, false, null, feature_selector)
             else
-                try mapping_mod.resolveStyledBodyItems(file, alloc, feature, null);
+                try mapping_mod.resolveStyledProductItemsSelected(file, alloc, feature, false, null, feature_selector);
             const addition = resolved orelse return error.UnsupportedBooleanOperand;
             defer alloc.free(addition);
             if (addition.len == 0) return error.UnsupportedBooleanOperand;

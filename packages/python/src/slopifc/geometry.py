@@ -140,6 +140,10 @@ class GeometryOptions:
     densest part when elements are too far apart. ``world_from_model`` restores
     that translation, in metres. ``coordinate_to_origin=False`` keeps placements
     in world coordinates.
+
+    Set representation, context_id and/or target_scale to select matching
+    root representations only. Missing matches skip the product. A scale
+    of 0.05 denotes 1:20. Omit all three for normal physical selection.
     """
 
     building: bool = True
@@ -156,6 +160,34 @@ class GeometryOptions:
     diagnostic_capacity: int = 0
     curve_quality: CurveQuality | None = CurveQuality.adaptive()
     crease_normals: bool = False
+    representation: str | None = None
+    context_id: int | None = None
+    target_scale: float | None = None
+
+    def _selector(self):
+        name, context, scale = self.representation, self.context_id, self.target_scale
+        if name is not None:
+            if not isinstance(name, str):
+                raise TypeError("representation must be a string")
+            if not name.strip() or "\0" in name:
+                raise ValueError("representation must be non-empty and contain no NUL")
+            name = name.encode("utf-8")
+        if context is not None:
+            if isinstance(context, bool) or not isinstance(context, Integral):
+                raise TypeError("context_id must be an integer")
+            context = int(context)
+            if not 0 < context < 2**64:
+                raise ValueError("context_id must be a positive unsigned 64-bit integer")
+        if scale is not None:
+            if isinstance(scale, bool) or not isinstance(scale, Real):
+                raise TypeError("target_scale must be a number")
+            try:
+                scale = float(scale)
+            except OverflowError as exc:
+                raise ValueError("target_scale must be finite and positive") from exc
+            if not math.isfinite(scale) or scale <= 0:
+                raise ValueError("target_scale must be finite and positive")
+        return name, context, scale
 
     def _flags(self) -> int:
         if self.curve_quality is not None and not isinstance(self.curve_quality, CurveQuality):
@@ -468,12 +500,27 @@ class _Options(ctypes.Structure):
     ]
 
 
+class _OptionsV2(_Options):
+    _fields_ = [
+        ("selector_flags", ctypes.c_uint32), ("selector_reserved", ctypes.c_uint32),
+        ("identifier", ctypes.c_char_p), ("identifier_len", ctypes.c_uint64),
+        ("context_id", ctypes.c_uint64), ("target_scale", ctypes.c_double),
+    ]
+
+
 def _native_options(model: File, options: GeometryOptions, workers: int | None, instancing=False) -> _Options:
     """Caller holds the model lock; ctypes keeps the arrays the result points at."""
     flags = options._flags()
     selected = _selected_ids(model, options)
-    result = _Options(1, ctypes.sizeof(_Options), flags, int(workers or 0), instancing,
-                      _MODES.index(options.diagnostics), options.diagnostic_capacity)
+    name, context, scale = options._selector()
+    bits = int(name is not None) | (2 if context is not None else 0) | (4 if scale is not None else 0)
+    layout = _OptionsV2 if bits else _Options
+    result = layout(2 if bits else 1, ctypes.sizeof(layout), flags, int(workers or 0), instancing,
+                    _MODES.index(options.diagnostics), options.diagnostic_capacity)
+    if bits:
+        result.selector_flags = bits
+        result.identifier, result.identifier_len = name, len(name) if name is not None else 0
+        result.context_id, result.target_scale = context or 0, scale or 0
     if selected is not None:
         result.selected = 1
         result.express_ids = (ctypes.c_uint64 * len(selected))(*selected)

@@ -18,7 +18,7 @@ import type { CurveQualityOptions } from './prepare-options.types.js'
 import { createGeometryBatchIterator } from './geometry-batches.js'
 import type { IfcGeometryBatchIterator, IfcGeometryBatchOptions } from './geometry-batches.types.js'
 import { createEditedGeometryIterator, editedGeometryAdmission, lastEditedGeometryStats, prepareEditedGeometry, pinCurrent } from './edited-geometry.js'
-import { copyEditedOptions, resolveBatchLimits, validateEditedOptions, assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed, copyStreamFrame, copyStreamOptions, resolveWindowBytes, refreshSource, refreshSources, rememberBatch } from './geometry-options.js'
+import { checkGeometryOptions, copyEditedOptions, resolveBatchLimits, validateEditedOptions, assertPatchScene, copyRefreshOptions, copySceneOptions, nativePublishConsumed, copyStreamFrame, copyStreamOptions, resolveWindowBytes, refreshSource, refreshSources, rememberBatch } from './geometry-options.js'
 import type { IfcGeometryPrepareOptions, IfcViewGeometryOptions, IfcEditedGeometryBatchOptions, IfcEditedGeometryIterator, IfcEditedGeometryOptions } from './edited-geometry.types.js'
 import { captureRefreshInstances, openGeometryRefreshScene, refreshEditedGeometry, sceneOf } from './geometry-refresh.js'
 import { createEditedGeometryStream } from './geometry-stream.js'
@@ -318,11 +318,11 @@ export function createIfcModel(
     if (!activeRaw.liveGeometrySupported()) throw new IfcAbiError('WASM module does not support edited geometry')
     if (activeBatchIterator) throw new IfcInvalidStateError('close the geometry batch iterator before edited geometry')
     // `options` is the copy: caller arrays were copied once, by index.
-    const { resolved, cap } = validateEditedOptions(options as IfcEditedGeometryOptions)
+    const { resolved, selector, cap } = validateEditedOptions(options as IfcEditedGeometryOptions)
     const explicitQuality = options.curveQuality !== undefined
     const curveQuality = effectiveLiveCurveQuality(resolved.render!.curveQuality, explicitQuality)
     const ids = selectGeometryIDs(resolved.render)
-    return { options, flags: prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, ids, cap, expected: options.expectedRevision, curveQuality, explicitQuality }
+    return { options, selector, flags: prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, ids, cap, expected: options.expectedRevision, curveQuality, explicitQuality }
   }
 
   let hasEdited = false
@@ -571,11 +571,7 @@ export function createIfcModel(
       const activeRaw = requireRaw()
       if (!activeRaw.supportsBatches()) throw new IfcAbiError('WASM module does not support geometry batches')
       if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new IfcInvalidArgumentError('geometry batch options must be an object')
-      if (options.expressIDs !== undefined && !Array.isArray(options.expressIDs)) throw new IfcInvalidArgumentError('expressIDs must be an array')
-      if (options.scopes !== undefined && !Array.isArray(options.scopes)) throw new IfcInvalidArgumentError('scopes must be an array')
-      for (const key of ['subtractOpenings', 'coordinateToOrigin', 'includeBounds', 'includeNormals', 'creaseNormals', 'includeSubtypes'] as const) {
-        if (options[key] !== undefined && typeof options[key] !== 'boolean') throw new IfcInvalidArgumentError(`${key} must be boolean`)
-      }
+      checkGeometryOptions(options)
       const diagnostics = options.diagnostics ?? 'best_effort'
       if (!['best_effort', 'strict'].includes(diagnostics) || 'diagnosticCapacity' in options) throw new IfcInvalidArgumentError('geometry batches support best_effort/strict counters only')
       checkBatchOptions(options)
@@ -585,7 +581,7 @@ export function createIfcModel(
       checkCurveQuality(resolved.render?.curveQuality, explicitQuality)
       const selected = selectGeometryIDs(resolved.render)
       configureCurveQuality(resolved.render?.curveQuality, explicitQuality)
-      activeRaw.beginBatches(handle, prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, selected, limits)
+      activeRaw.beginBatches(handle, prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, selected, limits, resolved.render?.selector)
       try {
         activeBatchIterator = createGeometryBatchIterator(activeRaw, requireMemory(), handle, () => { activeBatchIterator = undefined })
         return activeBatchIterator
@@ -599,7 +595,7 @@ export function createIfcModel(
       const request = resolveEditedGeometry('prepareEditedGeometry()', options)
       const activeRaw = requireRaw()
       applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
-      const result = prepareEditedGeometry(activeRaw, requireMemory(), handle, request.flags, request.ids, request.cap, request.expected, request.options.modelOrigin)
+      const result = prepareEditedGeometry(activeRaw, requireMemory(), handle, request.flags, request.ids, request.cap, request.expected, request.options.modelOrigin, undefined, request.selector)
       if (result.scope === 'selected' && request.options.modelOrigin) rememberBatch(result.renderData.modelOrigin)
       if (result.scope === 'full') editedLayout = captureRefreshInstances(activeRaw, result.renderData, result.revision, refreshKey(request.flags, request.curveQuality), state === 'sealed', request.options.modelOrigin !== undefined)
       return result
@@ -617,7 +613,7 @@ export function createIfcModel(
       const created = createEditedGeometryIterator(activeRaw, requireMemory(), handle, request.flags, request.ids, limits, request.cap, request.expected, () => {
         activeEditedIterator = undefined
         detachEditedIterator = undefined
-      })
+      }, request.selector)
       activeEditedIterator = created.iterator
       detachEditedIterator = created.detach
       return created.iterator
@@ -776,7 +772,8 @@ export function createIfcModel(
           activeRaw.configureGeometryDiagnostics(handle, render.diagnostics === 'strict' ? 2 : 1, render.diagnosticCapacity)
           diagnosticsConfigured = true
         }
-        if (selected === undefined) activeRaw.prepare(handle, prepareFlags(resolved))
+        if (render?.selector) activeRaw.prepareRepresentation(handle, prepareFlags(resolved), selected, render.selector)
+        else if (selected === undefined) activeRaw.prepare(handle, prepareFlags(resolved))
         else activeRaw.prepareSelected(handle, prepareFlags(resolved), selected)
         const report = diagnosticsConfigured ? activeRaw.geometryReport(handle) : undefined
         state = 'sealed'
@@ -788,7 +785,7 @@ export function createIfcModel(
         sealedMemory = sealed
         const descriptor = render && activeRaw.renderDescriptor(handle)
         const renderData = descriptor === undefined ? undefined : createRenderData(sealed, descriptor)
-        if (render && renderData && selected === undefined) {
+        if (render && renderData && selected === undefined && !render.selector) {
           const flags = prepareFlags({ render, metadata: undefined, semanticIndex: false }) & ~PREPARE_FLAG_RENDER
           snapshotKey = refreshKey(flags, configuredQuality ?? null)
           refreshSource(renderData.modelOrigin, BigInt(nativeRevision), snapshotKey)
@@ -1074,6 +1071,12 @@ export function createIfcModel(
     handle,
     memory: requireMemory(),
     hasActiveBatch: () => activeBatchIterator !== undefined,
+    prepareClashGeometry(source, options) {
+      const request = resolveEditedGeometry('detectClashes()', options)
+      const activeRaw = requireRaw()
+      applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
+      return prepareEditedGeometry(activeRaw, requireMemory(), handle, request.flags, request.ids, request.cap, undefined, undefined, source, request.selector).renderData
+    },
     applyLiveCurveQuality: (quality, explicit) => applyLiveCurveQuality(requireRaw(), quality, explicit),
   }))
   editingControls.set(model, {
@@ -1327,7 +1330,7 @@ export function prepareSelectedViewGeometry(model: IfcModel, selection: ViewSele
     applyLiveCurveQuality(resolved.render!.curveQuality, options.curveQuality !== undefined)
     const view = acquired ? acquireSelectedView(raw, handle, selection) : selection
     const result = withCleanup(
-      () => prepareEditedGeometry(raw, memory, handle, prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, ids, cap, undefined, options.modelOrigin, view),
+      () => prepareEditedGeometry(raw, memory, handle, prepareFlags(resolved) & ~PREPARE_FLAG_RENDER, ids, cap, undefined, options.modelOrigin, view, resolved.render?.selector),
       () => { if (acquired) raw.viewRelease(handle, view) },
     )
     if (options.modelOrigin) rememberBatch(result.renderData.modelOrigin)

@@ -4,7 +4,7 @@ import {
   IfcParseError,
   IfcUnsupportedSchemaError,
 } from '../errors.js'
-import { runClash, withClashCancellation } from './clash.js'
+export { runClash } from './clash.js'
 import { createIfcModel } from './model.js'
 import { checkOptionKeys, createModelKeys, openKeys } from './option-keys.js'
 import {
@@ -113,10 +113,6 @@ export function engineFromModule(
       } finally {
         model.close()
       }
-    },
-    async detectClashes(models, options = {}) {
-      const raw = await instantiateSlopIfc(module, layout)
-      return withClashCancellation(options, async settings => runClash(raw, models, settings))
     },
   }
   return engine

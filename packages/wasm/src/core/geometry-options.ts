@@ -239,6 +239,14 @@ export function createAsyncEditedGeometry(
   }
   return iterator
 }
+export function checkGeometryOptions(options: IfcEditedGeometryOptions | IfcGeometryBatchOptions) {
+  if (options.expressIDs !== undefined && !Array.isArray(options.expressIDs)) throw new IfcInvalidArgumentError('expressIDs must be an array')
+  if (options.scopes !== undefined && !Array.isArray(options.scopes)) throw new IfcInvalidArgumentError('scopes must be an array')
+  for (const key of ['subtractOpenings', 'coordinateToOrigin', 'includeBounds', 'includeNormals', 'creaseNormals', 'includeSubtypes'] as const) {
+    if (options[key] !== undefined && typeof options[key] !== 'boolean') throw new IfcInvalidArgumentError(`${key} must be boolean`)
+  }
+}
+
 /**
  * Every check on copied edited-geometry options that needs no model: the
  * model runs it, and a session runs it before posting options to a worker,
@@ -251,16 +259,12 @@ export function validateEditedOptions(options: IfcEditedGeometryOptions) {
     }
     checkCurveQualityKeys(options.curveQuality)
   }
-  if (options.expressIDs !== undefined && !Array.isArray(options.expressIDs)) throw new IfcInvalidArgumentError('expressIDs must be an array')
-  if (options.scopes !== undefined && !Array.isArray(options.scopes)) throw new IfcInvalidArgumentError('scopes must be an array')
-  for (const key of ['subtractOpenings', 'coordinateToOrigin', 'includeBounds', 'includeNormals', 'creaseNormals', 'includeSubtypes'] as const) {
-    if (options[key] !== undefined && typeof options[key] !== 'boolean') throw new IfcInvalidArgumentError(`${key} must be boolean`)
-  }
+  checkGeometryOptions(options)
   if (options.expectedRevision !== undefined && (typeof options.expectedRevision !== 'bigint' || options.expectedRevision < 0n)) throw new IfcInvalidArgumentError('expectedRevision must be a non-negative bigint')
   const { expectedRevision: _expected, maxRequestBytes: _cap, ...rest } = options
   const render: import('./prepare-options.types.js').RenderOptions = { ...rest, diagnostics: 'best_effort' }
   const resolved = resolvePrepareOptions({ render, metadata: false })
-  return { resolved, cap: resolveRequestCap(options.maxRequestBytes) }
+  return { resolved, selector: resolved.render!.selector, cap: resolveRequestCap(options.maxRequestBytes) }
 }
 
 export function resolveRequestCap(value: number | bigint | undefined): bigint {

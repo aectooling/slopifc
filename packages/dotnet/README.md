@@ -143,6 +143,14 @@ IDs/types match nothing, and repeated IDs do not duplicate output. Unselected
 openings, materials and placement parents remain available as dependencies.
 Bounds/rebasing describe selected geometry; final tables retain batch ordering.
 
+For snapshots and batches, set `GeometryOptions.Representation` to a whole root
+identifier such as `"Clearance"` or `"Stage 14"` (ASCII case insensitive).
+`ContextId` selects a direct representation context by EXPRESS ID and
+`TargetScale` selects an exact positive subcontext scale. All supplied fields
+must match the same root. A missing match skips that product, even in strict
+mode. For example, `new GeometryOptions { Representation = "Body", TargetScale = 0.05 }`
+selects only 1:20 bodies. Omitting all three fields preserves the default policy.
+
 Native threads tessellate products, and the result does not depend on their
 number. `GeometryOptions.Workers` is 0 by default, which chooses it from the model
 size and the logical CPUs, at most eight; small models use no threads. Set 1 for no
@@ -524,6 +532,15 @@ automatic geometry preparation selects their union unless you provide your own
 products. Each clash reports both
 elements, its depth or gap, a contact point and its bounds in metres. Edited
 and live models are checked at their committed revision.
+
+To test a cupboard's service space against the other products' default geometry,
+use `model.DetectClashes([cupboardId], options: new() { RepresentationA = "Clearance" })`.
+`RepresentationA`, `ContextIdA` and `TargetScaleA` override the corresponding
+`Geometry` fields independently. Use the B suffix for the other side.
+Findings keep canonical product order. When diagnostics are enabled,
+`GeometryReportA` and `GeometryReportB` share one report for equal selectors.
+Distinct selections can retain two meshes during detection. The overload for
+already prepared geometry rejects selectors.
 
 ## Compare revisions
 

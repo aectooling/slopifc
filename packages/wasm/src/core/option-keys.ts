@@ -18,6 +18,7 @@ import type { IfcLiveValidationOptions, IfcPreflightOptions } from './validation
 /** Every key of `T`, so the compiler refuses a table that misses or invents one. */
 type Keys<T> = { readonly [K in keyof Required<T>]: true }
 
+const representation = { representation: true, contextId: true, targetScale: true } as const
 const selection = { expressIDs: true, entityTypes: true, includeSubtypes: true } as const
 const output = { scopes: true, subtractOpenings: true, coordinateToOrigin: true, includeBounds: true, includeNormals: true, creaseNormals: true } as const
 const batchLimits = { diagnostics: true, targetBytes: true, outputLimitBytes: true, scratchLimitBytes: true, contextLimitBytes: true, cacheLimitBytes: true } as const
@@ -30,7 +31,7 @@ export const createModelKeys: Keys<IfcCreateModelOptions> = { schema: true, time
 export const sessionKeys: Keys<OpenSessionOptions> = { transferInput: true, maxCacheEntries: true, sourceName: true, worker: true, workerUrl: true, signal: true, onDeleteIndexProgress: true }
 
 const prepareKeys: Keys<PrepareOptions> = { render: true, metadata: true, semanticIndex: true }
-const renderKeys: Keys<RenderOptions> = { ...output, ...selection, diagnostics: true, diagnosticCapacity: true, curveQuality: true }
+const renderKeys: Keys<RenderOptions> = { ...output, ...selection, ...representation, diagnostics: true, diagnosticCapacity: true, curveQuality: true }
 const curveKeys: Keys<CurveQualityOptions> = { chordErrorMetres: true, maxAngleRadians: true, maxSegments: true }
 const metadataKeys: Keys<MetadataProjection> = { entityTypes: true, includeSubtypes: true, attributes: true }
 const sessionSnapshotKeys: Keys<Omit<PrepareSnapshotOptions, 'transferInput'>> = {
@@ -39,11 +40,11 @@ const sessionSnapshotKeys: Keys<Omit<PrepareSnapshotOptions, 'transferInput'>> =
 }
 const snapshotKeys: Keys<PrepareSnapshotOptions & Omit<CreateSlopIfcOptions, 'fetch'>> = { ...sessionSnapshotKeys, ...wasmSource, transferInput: true }
 
-const batchKeys: Keys<IfcGeometryBatchOptions> = { ...output, ...selection, ...batchLimits, curveQuality: true }
-export const editedPrepareKeys: Keys<IfcGeometryPrepareOptions> = { ...edited, ...selection, modelOrigin: true }
-export const editedBatchKeys: Keys<IfcEditedGeometryBatchOptions> = { ...edited, ...selection, ...batchLimits }
+const batchKeys: Keys<IfcGeometryBatchOptions> = { ...output, ...selection, ...representation, ...batchLimits, curveQuality: true }
+export const editedPrepareKeys: Keys<IfcGeometryPrepareOptions> = { ...edited, ...selection, ...representation, modelOrigin: true }
+export const editedBatchKeys: Keys<IfcEditedGeometryBatchOptions> = { ...edited, ...selection, ...representation, ...batchLimits }
 export const editedStreamKeys: Keys<IfcEditedGeometryStreamOptions> = { ...edited, ...batchLimits, windowBytes: true, frame: true }
-export const viewGeometryKeys: Keys<IfcViewGeometryOptions> = { ...output, curveQuality: true, expressIDs: true, includeSubtypes: true, maxRequestBytes: true, modelOrigin: true }
+export const viewGeometryKeys: Keys<IfcViewGeometryOptions> = { ...output, ...representation, curveQuality: true, expressIDs: true, includeSubtypes: true, maxRequestBytes: true, modelOrigin: true }
 export const refreshSceneKeys: Keys<IfcGeometryRefreshSceneOptions> = { ...edited, modelOrigin: true, sceneProducts: true, cacheState: true, cacheBailedOut: true }
 export const refreshKeys: Keys<IfcGeometryRefreshOptions> = { maxRequestBytes: true, maxVisits: true, maxProducts: true, scenePercent: true, buildIndex: true, fullRefresh: true, fullMaxRequestBytes: true, windowBytes: true }
 
@@ -51,6 +52,7 @@ const convertKeys: Keys<IfcConvertOptions> = { format: true, outputName: true, g
 const convertGeometryKeys: Keys<IfcConversionGeometryOptions> = { ...selection, scopes: true, subtractOpenings: true, diagnostics: true, diagnosticCapacity: true }
 
 const clashKeys: Keys<IfcClashOptions> = {
+  representationA: true, representationB: true, contextIdA: true, contextIdB: true, targetScaleA: true, targetScaleB: true,
   mode: true, hardToleranceM: true, clearanceM: true, checkContainment: true, setA: true, setB: true, exclusionFlags: true,
   ignoreHosted: true, ignorePathConnected: true, ignoreSameAssembly: true, ignoreConnected: true, ignoreNonPhysical: true,
   workBudget: true, memoryLimitBytes: true, maxFindings: true, strictComplete: true, signal: true, cancelAtWork: true,

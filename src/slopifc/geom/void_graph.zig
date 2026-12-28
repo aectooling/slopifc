@@ -12,7 +12,8 @@ const IfcFile = ifc_file_mod.IfcFile;
 /// inherited by its decomposed parts or disabled by the opening options.
 pub const Projections = struct {
     hosts: std.AutoHashMapUnmanaged(u64, std.ArrayList(EntityInstance)) = .empty,
-    features: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// The owning host determines whether a projection's Body was selected.
+    features: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
     pub fn init(file: *const IfcFile, a: std.mem.Allocator) !Projections {
         var result: Projections = .{};
@@ -22,7 +23,9 @@ pub const Projections = struct {
             const host = file.refAt(rel, 4) orelse continue;
             const feature = file.refAt(rel, 5) orelse continue;
             if (!feature.isType("IFCPROJECTIONELEMENT") or host.isType("IFCPROJECTIONELEMENT")) continue;
-            if ((try result.features.getOrPut(a, feature.id)).found_existing) continue;
+            const owner = try result.features.getOrPut(a, feature.id);
+            if (owner.found_existing) continue;
+            owner.value_ptr.* = host.id;
             const slot = try result.hosts.getOrPut(a, host.id);
             if (!slot.found_existing) slot.value_ptr.* = .empty;
             try slot.value_ptr.append(a, feature);
@@ -49,6 +52,8 @@ const Host = struct {
 
 /// What the openings of a product did to it so far.
 pub const Progress = struct {
+    /// The same root constraints apply in preflight, sweep and CSG paths.
+    selector: @import("representation.zig").Selector = .{},
     /// For each direct opening, whether it reaches an item of the product or
     /// was reported for one. One that never does misses the whole product.
     met: []bool = &.{},

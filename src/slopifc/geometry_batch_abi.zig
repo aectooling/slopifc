@@ -70,6 +70,7 @@ fn create(file: ?*File, options: ?*const abi.Options, limits: ?*const Limits) !*
     errdefer allocator.free(details);
     handle.* = .{ .iterator = undefined, .details = details };
     handle.iterator = try batches.Iterator.createWithQuality(allocator, try c.geometryOf(source, request.mode != .strict), request.flags, request.express_ids, .{
+        .representation = request.representation,
         .target_bytes = @intCast(bounds.target_bytes),
         .output_limit_bytes = @intCast(bounds.output_limit_bytes),
         .scratch_limit_bytes = @intCast(bounds.scratch_limit_bytes),
@@ -450,4 +451,26 @@ fn expectNamed(report: *const reports.diagnostics.Report, record: u64, lost: []c
         named += 1;
     }
     try std.testing.expectEqual(if (uncut) 1 else lost.len, named);
+}
+
+test "batch creation copies the borrowed representation name (#267)" {
+    const src = @embedFile("testing/clearance.ifc.txt");
+    const file = c.slopifc_open_bytes(src.ptr, src.len).?;
+    defer c.slopifc_close(file);
+    var name = "Clearance".*;
+    const options = abi.OptionsV2{
+        .base = .{ .abi_version = 2, .descriptor_size = @sizeOf(abi.OptionsV2), .flags = 8 },
+        .selector_flags = 1,
+        .identifier = &name,
+        .identifier_len = name.len,
+    };
+    var stream: ?*Handle = null;
+    try std.testing.expectEqual(0, slopifc_native_geometry_iterator_create(file, &options.base, null, &stream));
+    defer slopifc_native_geometry_iterator_close(stream);
+    @memset(&name, 'x');
+    var batch: ?*batches.Batch = null;
+    try std.testing.expectEqual(0, slopifc_native_geometry_iterator_next(stream, &batch));
+    defer slopifc_native_geometry_batch_close(batch);
+    try std.testing.expectEqualSlices(u64, &.{18}, batch.?.result.render_storage.entity_express_ids);
+    try std.testing.expectEqualSlices(u64, &.{15}, batch.?.result.render_storage.geometry_representation_item_ids);
 }

@@ -1622,6 +1622,34 @@ boundaries, not estimated per-entity completion percentages.
 
 Compile-checked usage examples live in [`examples/`](examples/).
 
+## Choosing product representations
+
+Use `representation`, `contextId` and `targetScale` together or separately in
+`render` for preparation and snapshots. Pass them directly to `iterGeometry`,
+`prepareEditedGeometry`, `iterEditedGeometry` and `prepareViewGeometry`.
+The identifier matches a whole root name with ASCII case ignored. Context
+IDs match the direct context, and scale matches its exact positive subcontext
+TargetScale. All supplied fields must match the same root. Products without a
+match are skipped. Omitting selectors keeps the usual geometry policy.
+
+```ts
+const stage = await session.prepareSnapshot({ render: { representation: 'Stage 14' } })
+const report = await session.detectClashes({
+  representationA: 'Clearance',
+  setA: [{ expressIDs: [18] }],
+  representationB: 'Body',
+})
+```
+
+On a source session, the `A` and `B` suffixes select each side independently
+(e.g. `contextIdA` and `targetScaleB`). When a selector is given, the session
+prepares both sides from the same committed revision, even after a snapshot.
+An unspecified side uses the default policy. Equal selections share one
+preparation. Distinct selections can retain two sets of geometry. The memory
+limit applies to each live preparation and to the clash scene separately.
+`clearanceM` still controls gap detection in metres. Calls to
+`runtime.detectClashes` with only render arrays cannot select other roots.
+
 ## Clash detection
 
 `await session.detectClashes(options)` checks prepared geometry for hard

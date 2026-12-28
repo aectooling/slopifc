@@ -40,6 +40,8 @@ Check(Marshal.SizeOf<EditByogRequest>() == 320 && Marshal.OffsetOf<EditByogReque
 Check(Marshal.SizeOf<EditListOptions>() == 48 && Marshal.SizeOf<EditListView>() == 128 &&
     Marshal.OffsetOf<EditListView>(nameof(EditListView.Report)).ToInt32() == 112, "edit list layouts");
 
+SlopIfc.Tests.RepresentationChecks.Run(Check);
+
 // A non-intersecting opening leaves the host uncut even with diagnostics disabled.
 using (var uncut = IfcModel.Open(Encoding.UTF8.GetBytes(File.ReadAllText(path).Replace("1.5,0.,0.5", "10.,0.,0.5"))))
 {

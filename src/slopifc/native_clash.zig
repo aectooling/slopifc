@@ -1,9 +1,11 @@
-//! Native BVH clash detection over one prepared geometry. The optional file
+//! Native BVH clash detection over one or two preparations of one model. The optional file
 //! adds element metadata (GlobalId, class, name, storey) and the relationship
 //! exclusions the WASM scene derives (voids, fills, connections, assemblies).
 const std = @import("std");
 const c = @import("c_abi.zig");
 const geometry = @import("native_geometry.zig");
+const geom_abi = @import("geometry_abi.zig");
+const GeometryReport = @import("geometry_report.zig").Owned;
 const engine = @import("clash/clash.zig");
 const Counter = @import("edit/compare/counter.zig").Counter;
 const File = @import("native_file.zig").NativeFile;
@@ -83,7 +85,8 @@ fn idSet(al: std.mem.Allocator, values: []const u64) !IdSet {
     return set;
 }
 
-fn load(r: *const geometry.RenderDescriptor, o: Options, al: std.mem.Allocator, meshes: *std.ArrayList(t.Mesh), products: *std.ArrayList(t.Product), control: *t.Control) !void {
+fn load(r: *const geometry.RenderDescriptor, pass: engine.representations.Pass, o: Options, al: std.mem.Allocator, meshes: *std.ArrayList(t.Mesh), products: *std.ArrayList(t.Product), control: *t.Control) !void {
+    const base = meshes.items.len;
     const ng = r.geometry_count;
     const stride = r.vertex_stride;
     if (stride != 3 and stride != 6) return error.InvalidGeometry;
@@ -120,7 +123,7 @@ fn load(r: *const geometry.RenderDescriptor, o: Options, al: std.mem.Allocator, 
     const ei = try column(u32, r.instance_entity_indices, ni);
     const matrices = try column(f32, r.instance_matrices, try std.math.mul(usize, ni, 16));
     const flags = try column(u8, r.instance_flags, ni);
-    try engine.joinFacePartitions(al, meshes.items, gi, flags, ei, matrices, control);
+    try engine.joinFacePartitions(al, meshes.items[base..], gi, flags, ei, matrices, control);
     const express = try column(u64, r.entity_express_ids, ne);
     const origin_column = try column(f64, r.model_origin, 3);
     const origin: t.V = origin_column[0..3].*;
@@ -133,7 +136,7 @@ fn load(r: *const geometry.RenderDescriptor, o: Options, al: std.mem.Allocator, 
     for (0..ni) |i| {
         try control.tick();
         if (gi[i] >= ng or ei[i] >= ne) return error.InvalidGeometry;
-        if (meshes.items[gi[i]].indices.len == 0) continue;
+        if (meshes.items[base + gi[i]].indices.len == 0) continue;
         const id = express[ei[i]];
         const set = @as(u32, @intFromBool(!has_a or set_a.contains(id))) | (@as(u32, @intFromBool(!has_b or set_b.contains(id))) << 1);
         if (set == 0) continue;
@@ -144,7 +147,8 @@ fn load(r: *const geometry.RenderDescriptor, o: Options, al: std.mem.Allocator, 
             if (!finite(p)) return error.InvalidGeometry;
             if (k == 3) matrix.offset = p else matrix.cols[k] = p;
         }
-        try products.append(al, .{ .id = id, .model = 0, .set = set, .origin = origin, .geometry = gi[i], .matrix = matrix });
+        const local = t.Product{ .id = id, .model = 0, .set = set, .origin = origin, .geometry = gi[i], .matrix = matrix };
+        try products.append(al, try pass.instance(local, base) orelse continue);
     }
 }
 
@@ -276,16 +280,19 @@ fn metadata(f: *const IfcFile, al: std.mem.Allocator, products: []t.Product, x: 
     }
 }
 
-fn detect(file: ?*File, r: *const geometry.Result, o: Options, token: ?*const Cancellation) anyerror![:0]u8 {
+fn validateOptions(o: Options) Error!void {
     if (o.abi_version != 1 or o.descriptor_size != @sizeOf(Options)) return error.InvalidArgument;
     if (o.flags & 3 == 0 or o.flags & ~@as(u32, 51) != 0 or o.exclusion_flags & ~@as(u32, 31) != 0 or o.set_flags > 3) return error.InvalidArgument;
     if (!std.math.isFinite(o.clearance_m) or !std.math.isFinite(o.hard_tolerance_m) or o.clearance_m < 0 or o.hard_tolerance_m < 0) return error.InvalidArgument;
+}
+
+fn detectPrepared(file: ?*File, validated_source: bool, r: *const geometry.Result, second: ?*const geometry.Result, plan: engine.representations.Plan, o: Options, token: ?*const Cancellation) anyerror![:0]u8 {
     var counter: Counter = .{ .child = a, .limit = o.memory_limit_bytes };
     var arena = std.heap.ArenaAllocator.init(counter.interface());
     defer arena.deinit();
     const al = arena.allocator();
     const request = t.Request{
-        .flags = o.flags | (if (o.set_flags != 0) @as(u32, 4) else 0),
+        .flags = plan.flags(o.flags) | (if (o.set_flags != 0) @as(u32, 4) else 0),
         .exclusion_flags = o.exclusion_flags,
         .hard_tolerance_m = o.hard_tolerance_m,
         .clearance_m = o.clearance_m,
@@ -301,8 +308,9 @@ fn detect(file: ?*File, r: *const geometry.Result, o: Options, token: ?*const Ca
     var meshes: std.ArrayList(t.Mesh) = .empty;
     var products: std.ArrayList(t.Product) = .empty;
     var excluded = engine.exclusions.Index{};
-    load(&r.render, o, al, &meshes, &products, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
-    if (file) |f| metadata(try c.geometryOf(f, false), al, products.items, &excluded, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
+    load(&r.render, plan.first(), o, al, &meshes, &products, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
+    if (second) |other| load(&other.render, plan.second().?, o, al, &meshes, &products, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
+    if (file) |f| metadata(try c.geometryOf(f, validated_source), al, products.items, &excluded, &control) catch |err| return if (err == error.OutOfMemory and counter.refused) error.MemoryLimit else err;
     if (o.exclusion_flags & 16 != 0) {
         var write: usize = 0;
         for (products.items) |p| if (p.physical) {
@@ -333,7 +341,53 @@ pub export fn slopifc_native_clash_detect(file: ?*File, prepared: ?*const geomet
     o.* = null;
     const r = prepared orelse return fail(1, "null geometry");
     const opts = if (options) |value| value.* else Options{};
-    const json = detect(file, r, opts, token) catch |err| {
+    validateOptions(opts) catch return fail(1, "InvalidArgument");
+    return finish(file, false, r, null, .{ .a = .{}, .b = .{} }, opts, token, o);
+}
+
+/// Prepare both sides from the same open file. This also works for immutable
+/// projections of an edited revision. Neither geometry escapes this call.
+/// Null geometry_b shares A, otherwise each descriptor has its own filters.
+pub export fn slopifc_native_clash_detect_selected(
+    file: ?*File,
+    geometry_a: ?*const geom_abi.Options,
+    geometry_b: ?*const geom_abi.Options,
+    options: ?*const Options,
+    token: ?*Cancellation,
+    out: ?*?*Report,
+    report_a: ?*?*GeometryReport,
+    report_b: ?*?*GeometryReport,
+    opening_fallbacks: ?*u64,
+) u32 {
+    if (out) |output| output.* = null;
+    if (report_a) |output| output.* = null;
+    if (report_b) |output| output.* = null;
+    if (opening_fallbacks) |output| output.* = 0;
+    const output = out orelse return fail(1, "null output");
+    const source = file orelse return fail(1, "null source");
+    const opts = if (options) |value| value.* else Options{};
+    validateOptions(opts) catch return fail(1, "InvalidArgument");
+    const left = geom_abi.decode(geometry_a) catch return fail(1, "Invalid geometry A options");
+    const right = if (geometry_b) |value| geom_abi.decode(value) catch return fail(1, "Invalid geometry B options") else left;
+    if ((report_a != null and report_a == report_b) or (left.mode != null and report_a == null) or
+        (geometry_b != null and right.mode != null and report_b == null)) return fail(1, "Invalid geometry report outputs");
+    const plan = engine.representations.Plan{ .a = left.representation, .b = right.representation, .separate = geometry_b != null };
+    var first: ?*geometry.Result = null;
+    var second: ?*geometry.Result = null;
+    defer geom_abi.slopifc_geometry_close(first);
+    defer geom_abi.slopifc_geometry_close(second);
+    const status_a = geom_abi.slopifc_native_geometry_prepare(source, geometry_a, token, &first, report_a);
+    if (status_a != 0) return status_a;
+    if (geometry_b) |value| {
+        const status_b = geom_abi.slopifc_native_geometry_prepare(source, value, token, &second, report_b);
+        if (status_b != 0) return status_b;
+    }
+    if (opening_fallbacks) |count| count.* = geom_abi.slopifc_geometry_opening_fallbacks(first) + geom_abi.slopifc_geometry_opening_fallbacks(second);
+    return finish(source, true, first.?, second, plan, opts, token, output);
+}
+
+fn finish(file: ?*File, validated_source: bool, r: *const geometry.Result, second: ?*const geometry.Result, plan: engine.representations.Plan, opts: Options, token: ?*Cancellation, o: *?*Report) u32 {
+    const json = detectPrepared(file, validated_source, r, second, plan, opts, token) catch |err| {
         switch (err) {
             error.UnreadableRecord => return 3,
             error.InvalidArgument, error.InvalidGeometry => return fail(1, @errorName(err)),
@@ -425,4 +479,176 @@ test "native clash finds overlapping walls, honours sets and clearance" {
     try std.testing.expect(report == null);
     options.flags = 0;
     try std.testing.expectEqual(@as(u32, 1), slopifc_native_clash_detect(null, prepared, &options, null, &report));
+}
+
+test "selected native preparation uses only the chosen mapped root and counts no absent products (#267)" {
+    const prep = @import("geom/prepared_geometry.zig");
+    const flags = prep.prepare_flag_scope_building | prep.prepare_flag_coordinate_to_origin | prep.prepare_flag_include_bounds;
+    const alloc = std.testing.allocator;
+    var file = try @import("parser/parser.zig").parseBytes(alloc, @embedFile("testing/representation-contexts.ifc.txt"), "contexts.ifc");
+    defer file.deinit();
+    const Case = struct { selector: engine.representations.Selector, x: ?f64 };
+    for ([_]Case{
+        .{ .selector = .{ .identifier = "Stage 14" }, .x = 6 },
+        .{ .selector = .{ .identifier = "Closed" }, .x = 0 },
+        .{ .selector = .{ .identifier = "Body", .target_scale = 0.05 }, .x = 2 },
+        .{ .selector = .{ .context_id = 22 }, .x = 4 },
+        .{ .selector = .{ .identifier = "Stage 15" }, .x = null },
+        .{ .selector = .{ .identifier = "Body", .target_scale = 0.02 }, .x = null },
+        .{ .selector = .{ .identifier = "Body", .context_id = 23 }, .x = null },
+    }) |case| {
+        var strict: @import("geom/diagnostics.zig").Report = .{ .mode = .strict };
+        var result = try geometry.prepare(alloc, &file, flags, .{ .representation = case.selector, .report = &strict, .execution = .{ .workers = 2 } });
+        defer result.render_storage.deinit(alloc);
+        const n: u32 = @intFromBool(case.x != null);
+        try std.testing.expectEqual(n, strict.counts.attempted_products);
+        try std.testing.expectEqual(n, result.render.instance_count);
+        try std.testing.expectEqual(0, result.render.products_left_out);
+        if (case.x) |x| {
+            try std.testing.expectEqualSlices(u64, &.{51}, result.render_storage.entity_express_ids);
+            const b = result.render_storage.model_bounds;
+            try std.testing.expectApproxEqAbs(x, result.render_storage.model_origin[0] + (b[0] + b[3]) * 0.5, 1e-6);
+        }
+    }
+    try std.testing.expectError(error.InvalidOptions, geometry.prepare(alloc, &file, flags, .{ .representation = .{ .target_scale = 0 } }));
+}
+
+fn testOptions(flags: u32, selection: engine.representations.Selector) geom_abi.OptionsV2 {
+    var result = geom_abi.OptionsV2{ .base = .{ .flags = flags }, .selector_flags = 0 };
+    if (!selection.isDefault()) {
+        result.base.abi_version = 2;
+        result.base.descriptor_size = @sizeOf(geom_abi.OptionsV2);
+    }
+    if (selection.identifier) |name| {
+        result.selector_flags |= 1;
+        result.identifier = name.ptr;
+        result.identifier_len = name.len;
+    }
+    if (selection.context_id) |id| {
+        result.selector_flags |= 2;
+        result.context_id = id;
+    }
+    if (selection.target_scale) |scale| {
+        result.selector_flags |= 4;
+        result.target_scale = scale;
+    }
+    return result;
+}
+
+fn testSelected(file: *File, flags: u32, selection_a: engine.representations.Selector, selection_b: engine.representations.Selector, o: Options) !*Report {
+    const left = testOptions(flags, selection_a);
+    const right = testOptions(flags, selection_b);
+    var report: ?*Report = null;
+    try std.testing.expectEqual(0, slopifc_native_clash_detect_selected(file, &left.base, if (selection_a.eql(selection_b)) null else &right.base, &o, null, &report, null, null, null));
+    return report.?;
+}
+
+test "real prepared Clearance versus Body reports the issue's 400 mm and leaves model unchanged (#267)" {
+    const native = @import("native_abi.zig");
+    const src = @embedFile("testing/clearance.ifc.txt");
+    var file: ?*File = null;
+    try std.testing.expectEqual(@as(u32, 0), native.slopifc_native_open_bytes(src.ptr, src.len, &file));
+    defer native.slopifc_native_close(file);
+    const prep = @import("geom/prepared_geometry.zig");
+    const flags = prep.prepare_flag_scope_building | prep.prepare_flag_coordinate_to_origin;
+    const area = engine.representations.Selector{ .identifier = "Clearance" };
+    const body = engine.representations.Selector{ .identifier = "Body" };
+    const cupboard = [_]u64{18};
+    const bin = [_]u64{27};
+    const Case = struct { left: engine.representations.Selector = .{}, right: engine.representations.Selector = .{}, options: Options = .{}, hit: bool = false };
+    for ([_]Case{
+        .{},
+        .{ .left = area, .hit = true },
+        .{ .right = area, .hit = true },
+        .{ .left = area, .right = body, .options = .{ .set_flags = 1, .set_a = &cupboard, .set_a_count = 1 }, .hit = true },
+        .{ .left = area, .right = body, .options = .{ .set_flags = 1, .set_a = &bin, .set_a_count = 1 } },
+        .{ .left = area, .right = body, .options = .{ .set_flags = 2 } },
+        .{ .left = area, .right = area },
+        .{ .left = .{ .identifier = "Missing" } },
+        .{},
+    }) |case| {
+        const finding = try testSelected(file.?, flags, case.left, case.right, case.options);
+        defer slopifc_native_clash_report_close(finding);
+        const json = finding.json;
+        try std.testing.expect(std.mem.indexOf(u8, json, if (case.hit) "\"count\":1," else "\"count\":0,") != null);
+        if (case.hit) {
+            try std.testing.expect(std.mem.indexOf(u8, json, "\"name\":\"Cupboard\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, json, "\"name\":\"Bin\"") != null);
+            const field = "\"penetration_depth_m\":";
+            const value = json[(std.mem.indexOf(u8, json, field) orelse return error.MissingDepth) + field.len ..];
+            const distance = try std.fmt.parseFloat(f64, value[0..std.mem.indexOfScalar(u8, value, ',').?]);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.4), distance, 1e-6);
+        }
+    }
+}
+
+test "stage against one Body scale respects shared maps, separate origins and self exclusion (#267)" {
+    const native = @import("native_abi.zig");
+    const src = @embedFile("testing/representation-contexts.ifc.txt");
+    var file: ?*File = null;
+    try std.testing.expectEqual(@as(u32, 0), native.slopifc_native_open_bytes(src.ptr, src.len, &file));
+    defer native.slopifc_native_close(file);
+    const prep = @import("geom/prepared_geometry.zig");
+    const flags = prep.prepare_flag_scope_building | prep.prepare_flag_coordinate_to_origin;
+    const Case = struct { name: []const u8, scale: f64, hit: bool };
+    for ([_]Case{
+        .{ .name = "Stage 14", .scale = 1, .hit = true },
+        .{ .name = "Stage 14", .scale = 0.05, .hit = false },
+        .{ .name = "Closed", .scale = 1, .hit = false },
+    }) |case| {
+        const finding = try testSelected(file.?, flags, .{ .identifier = case.name }, .{ .identifier = "Body", .target_scale = case.scale }, .{ .exclusion_flags = 0 });
+        defer slopifc_native_clash_report_close(finding);
+        const json = finding.json;
+        try std.testing.expect(std.mem.indexOf(u8, json, if (case.hit) "\"count\":1," else "\"count\":0,") != null);
+    }
+}
+
+test "unusable explicit root never borrows a working Body with or without diagnostics (#267)" {
+    const mapping = @import("geom/mapping.zig");
+    const diagnostics = @import("geom/diagnostics.zig");
+    const src = @import("testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCDIRECTION((0.,0.,1.));",
+        "#2=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,3.);",
+        "#3=IFCEXTRUDEDAREASOLID(#2,$,#1,4.);",
+        "#4=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#3));",
+        "#5=IFCSHAPEREPRESENTATION($,'Clearance','SweptSolid',(#999));",
+        "#6=IFCPRODUCTDEFINITIONSHAPE($,$,(#4,#5));",
+        "#7=IFCWALL('w',$,$,$,$,$,#6,$,$);",
+    });
+    const alloc = std.testing.allocator;
+    var file = try @import("parser/parser.zig").parseBytes(alloc, src, "unusable.ifc");
+    defer file.deinit();
+    const product = file.byId(7).?;
+    const selector: engine.representations.Selector = .{ .identifier = "Clearance" };
+    const plain = try mapping.resolveStyledProductItemsSelected(&file, alloc, product, false, null, selector);
+    defer if (plain) |items| alloc.free(items);
+    var report: diagnostics.Report = .{ .capture_details = false };
+    var observer = diagnostics.Product{ .report = &report, .id = 7 };
+    const observed = try mapping.resolveProductItemsReportedSelected(&file, alloc, product, &observer, false, null, selector);
+    defer if (observed) |items| alloc.free(items);
+    try std.testing.expect(plain == null and observed == null);
+    try std.testing.expect(observer.issues.has(.missing_reference));
+    try std.testing.expect(!observer.issues.has(.representation_fallback));
+}
+
+test "parallel preparation keeps the selected shared map at its own scale (#267)" {
+    const prep = @import("geom/prepared_geometry.zig");
+    const flags = prep.prepare_flag_scope_building | prep.prepare_flag_coordinate_to_origin | prep.prepare_flag_include_bounds;
+    const alloc = std.testing.allocator;
+    const fixture = @embedFile("testing/representation-contexts.ifc.txt");
+    var source: std.Io.Writer.Allocating = .init(alloc);
+    defer source.deinit();
+    try source.writer.writeAll(fixture[0..std.mem.lastIndexOf(u8, fixture, "ENDSEC;").?]);
+    for (100..124) |id| try source.writer.print("#{d}=IFCBEAM('beam{d}',$,$,$,$,#7,#50,$,$);\n", .{ id, id });
+    try source.writer.writeAll("ENDSEC;END-ISO-10303-21;");
+    var file = try @import("parser/parser.zig").parseBytes(alloc, source.written(), "parallel.ifc");
+    defer file.deinit();
+    for ([_]u32{ 1, 2 }) |workers| {
+        var result = try geometry.prepare(alloc, &file, flags, .{ .representation = .{ .identifier = "Body", .target_scale = 0.05 }, .execution = .{ .workers = workers, .instancing = true } });
+        defer result.render_storage.deinit(alloc);
+        try std.testing.expectEqual(25, result.render.instance_count);
+        try std.testing.expectEqual(1, result.render.geometry_count);
+        const b = result.render_storage.model_bounds;
+        try std.testing.expectApproxEqAbs(@as(f64, 2), result.render_storage.model_origin[0] + (b[0] + b[3]) * 0.5, 1e-6);
+    }
 }

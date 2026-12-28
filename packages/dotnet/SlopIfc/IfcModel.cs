@@ -445,6 +445,7 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
         using var lease = Lease();
         cancellationToken.ThrowIfCancellationRequested();
         options = (options ?? new()).OwnedCopy();
+        var identifier = options.EncodeIdentifier();
         var ids = SelectGeometry(lease.Pointer, options, cancellationToken)?.ToArray();
         using var cancellation = new NativeCancellationScope(cancellationToken);
         nint geometry = 0, nativeReport = 0;
@@ -453,8 +454,9 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
             var quality = options.CurveQuality?.ToNative() ?? default;
             uint status;
             fixed (ulong* input = ids)
-                status = Native.PrepareGeometry(lease.Pointer, options.ToNative(input, (ulong)(ids?.Length ?? 0),
-                    ids is not null, options.CurveQuality is null ? null : &quality), cancellation.Pointer, out geometry, out nativeReport);
+            fixed (byte* name = identifier)
+                status = Native.PrepareGeometry(lease.Pointer, options.ToNative(input, ids?.Length, &quality,
+                    name, identifier?.Length ?? 0), cancellation.Pointer, out geometry, out nativeReport);
             var message = status == 0 ? "" : System.Runtime.InteropServices.Marshal.PtrToStringUTF8(Native.LastError()) ?? "Geometry preparation failed.";
             var report = nativeReport == 0 ? null : GeometryDiagnosticReport.Read(nativeReport);
             if (status != 0) throw IfcGeometryException.From(status, message, report, cancellationToken);
@@ -476,13 +478,15 @@ public sealed partial class IfcModel : IIfcReader, IEntityBackend
         using var lease = Lease();
         cancellationToken.ThrowIfCancellationRequested();
         options = (options ?? new()).OwnedCopy();
+        var identifier = options.EncodeIdentifier();
         var ids = SelectGeometry(lease.Pointer, options, cancellationToken)?.ToArray();
         var limits = (batches ?? new()).ToNative();
         var quality = options.CurveQuality?.ToNative() ?? default;
         nint pointer;
         fixed (ulong* input = ids)
-            Native.Check(Native.GeometryIteratorCreate(lease.Pointer, options.ToNative(input, (ulong)(ids?.Length ?? 0),
-                ids is not null, options.CurveQuality is null ? null : &quality), in limits, out pointer));
+        fixed (byte* name = identifier)
+            Native.Check(Native.GeometryIteratorCreate(lease.Pointer, options.ToNative(input, ids?.Length, &quality,
+                name, identifier?.Length ?? 0), in limits, out pointer));
         var iterator = new GeometryIteratorHandle(pointer, handle);
         try { return new(iterator, cancellationToken, options) { Provenance = new(GeometryRevision) }; }
         catch { iterator.Dispose(); throw; }

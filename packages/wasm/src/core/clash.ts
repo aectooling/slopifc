@@ -1,10 +1,11 @@
 import type { WasmRawApi } from '../abi/raw-api.js'
-import type { IfcClashFinding, IfcClashModel, IfcClashOptions, IfcClashReportSummaryAndRows, IfcClashSetEntry } from './clash.types.js'
+import type { IfcClashFinding, IfcClashModel, IfcClashReportSummaryAndRows, IfcClashSetEntry } from './clash.types.js'
 import type { IfcModel } from './model.types.js'
 import { modelReadViewAccess } from './model-access.js'
-import { checkClashOptions } from './option-keys.js'
+import { selectors, type ClashCallOptions } from './clash-options.js'
+export type { ClashCallOptions } from './clash-options.js'
 
-import { IfcError, IfcInvalidArgumentError } from '../errors.js'
+import { IfcError } from '../errors.js'
 
 const defaultMemoryLimit = 128 * 1024 * 1024
 const defaultWorkBudget = 50_000_000
@@ -44,14 +45,12 @@ function setMembers(options: ClashCallOptions, models: readonly number[]) {
 }
 
 /** One relocatable block per input. Every column uses the existing RenderDescriptor layout. */
-function upload(raw: WasmRawApi, scene: number, model: IfcClashModel, call: Call, live = 0) {
-  const data = model.renderData,
-    g = data.geometries,
-    inst = data.instances
+function upload(raw: WasmRawApi, scene: number, model: IfcClashModel, call: Call, live: number, selected: boolean, second?: IfcClashModel['renderData']) {
+  const renders = second ? [model.renderData, second] : [model.renderData]
   const meta = model.metadata,
     edges = model.exclusions ?? []
-  if (meta && meta.length !== data.entities.expressIDs.length) throw new RangeError('clash: metadata length')
-  let length = 328
+  if (meta && meta.length !== model.renderData.entities.expressIDs.length) throw new RangeError('clash: metadata length')
+  let length = 48 + renders.length * 280
   const spans: { at: number; start: number; count: number }[] = []
   const copies: { start: number; bytes: Uint8Array }[] = []
   function reserve(bytes: number) {
@@ -72,22 +71,25 @@ function upload(raw: WasmRawApi, scene: number, model: IfcClashModel, call: Call
     const table = span(at, arrays.length, arrays.length * 8)
     arrays.forEach((array, i) => column(table + i * 8, array))
   }
-  const r = 48
-  chunks(r + 248, data.vertexChunks)
-  chunks(r + 256, data.indexChunks)
-  column(r + 56, g.vertexOffsets)
-  column(r + 64, g.vertexCounts)
-  column(r + 72, g.indexOffsets)
-  column(r + 80, g.indexCounts)
-  if (g.bounds) column(r + 88, g.bounds)
-  column(r + 264, g.vertexChunkIndices)
-  column(r + 272, g.indexChunkIndices)
-  column(r + 104, inst.geometryIndices)
-  column(r + 120, inst.entityIndices)
-  column(r + 128, inst.matrices)
-  column(r + 136, inst.flags)
-  column(r + 208, data.entities.expressIDs)
-  column(r + 224, data.modelOrigin)
+  renders.forEach((data, i) => {
+    const r = 48 + i * 280
+    const g = data.geometries, inst = data.instances
+    chunks(r + 248, data.vertexChunks)
+    chunks(r + 256, data.indexChunks)
+    column(r + 56, g.vertexOffsets)
+    column(r + 64, g.vertexCounts)
+    column(r + 72, g.indexOffsets)
+    column(r + 80, g.indexCounts)
+    if (g.bounds) column(r + 88, g.bounds)
+    column(r + 264, g.vertexChunkIndices)
+    column(r + 272, g.indexChunkIndices)
+    column(r + 104, inst.geometryIndices)
+    column(r + 120, inst.entityIndices)
+    column(r + 128, inst.matrices)
+    column(r + 136, inst.flags)
+    column(r + 208, data.entities.expressIDs)
+    column(r + 224, data.modelOrigin)
+  })
   column(40, encoder.encode(model.digest ?? ''))
   const metadata = span(24, meta?.length ?? 0, (meta?.length ?? 0) * 56)
   meta?.forEach((m, i) => {
@@ -101,17 +103,21 @@ function upload(raw: WasmRawApi, scene: number, model: IfcClashModel, call: Call
   const u32 = (at: number, n: number) => view.setUint32(base + at, unsigned(n), true)
   try {
     new Uint8Array(raw.memory.buffer, base, length).fill(0)
-    u32(0, 1)
+    u32(0, selected ? 2 : 1)
     u32(4, 48)
     u32(8, model.modelId)
-    u32(16, base + r)
+    if (second) u32(12, base + 328)
+    u32(16, base + 48)
     u32(20, base)
-    u32(r, 10)
-    u32(r + 4, 280)
-    u32(r + 12, data.vertexStride)
-    u32(r + 32, g.count)
-    u32(r + 36, inst.count)
-    u32(r + 48, data.entities.expressIDs.length)
+    renders.forEach((data, i) => {
+      const r = 48 + i * 280
+      u32(r, 10)
+      u32(r + 4, 280)
+      u32(r + 12, data.vertexStride)
+      u32(r + 32, data.geometries.count)
+      u32(r + 36, data.instances.count)
+      u32(r + 48, data.entities.expressIDs.length)
+    })
     for (const { at, start, count } of spans) {
       u32(at, count ? base + start : 0)
       u32(at + 4, count)
@@ -139,7 +145,6 @@ function upload(raw: WasmRawApi, scene: number, model: IfcClashModel, call: Call
   }
 }
 
-export type ClashCallOptions = Omit<IfcClashOptions, 'signal'> & { cancel?: Int32Array }
 export function runClash(
   raw: WasmRawApi,
   models: readonly IfcClashModel[],
@@ -147,6 +152,7 @@ export function runClash(
   handle?: number,
   poll?: () => boolean,
   live = 0,
+  prepared?: { second: IfcClashModel['renderData'] | undefined },
 ): IfcClashReportSummaryAndRows {
   const s = raw.scratchPtr
   const view = () => new DataView(raw.memory.buffer)
@@ -181,7 +187,7 @@ export function runClash(
       new Uint32Array(raw.memory.buffer, s + 64, 4).set([1, 16, 0, 0])
       call('scene_add_sealed', scene, handle, s + 64)
     }
-    for (const model of models) upload(raw, scene, model, call, live)
+    for (const model of models) upload(raw, scene, model, call, live, !!prepared, prepared?.second)
     const members = setMembers(options, [...(handle !== undefined ? [0] : []), ...models.map(model => model.modelId)])
     let membersPtr = 0
     if (members?.length) {
@@ -199,15 +205,6 @@ export function runClash(
       (poll || options.cancel ? 8 : 0) |
       (options.strictComplete ? 16 : 0) |
       (options.checkContainment !== false ? 32 : 0)
-    const hasNamedExclusions =
-      options.ignoreHosted !== undefined ||
-      options.ignorePathConnected !== undefined ||
-      options.ignoreSameAssembly !== undefined ||
-      options.ignoreConnected !== undefined ||
-      options.ignoreNonPhysical !== undefined
-    if (options.exclusionFlags !== undefined && hasNamedExclusions) {
-      throw new IfcInvalidArgumentError('Cannot combine exclusionFlags with ignoreHosted, ignorePathConnected, ignoreSameAssembly, ignoreConnected, or ignoreNonPhysical.')
-    }
     const exclusionFlags =
       options.exclusionFlags ??
       ((options.ignoreHosted !== false ? 1 : 0) |
@@ -258,69 +255,45 @@ export function runClash(
   }
 }
 
-/** With both sides as explicit id lists, only A∪B needs geometry. */
-function scope({ setA, setB }: ClashCallOptions) {
-  const entries = [...(setA ?? []), ...(setB ?? [])]
-  // A session scene holds only model 0; refuse other models before preparing.
-  for (const { modelId = 0 } of entries) if (modelId !== 0) throw new RangeError('clash: set entry model ' + modelId + ' is not in the scene')
-  if (!setA || !setB || entries.some(entry => entry.expressIDs === undefined)) return undefined
-  const ids = new Set<number | bigint>()
-  for (const entry of entries) {
-    for (const id of Array.from(entry.expressIDs!)) {
-      const n = expressId(id)
-      ids.add(n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n)
+/** A shared preparation needs the union. An unrestricted side needs every product. */
+function scope(...sides: (readonly IfcClashSetEntry[] | undefined)[]) {
+  const ids = new Set<bigint>()
+  let all = false
+  for (const side of sides) {
+    if (!side) all = true
+    for (const { modelId = 0, expressIDs } of side ?? []) {
+      if (modelId !== 0) throw new RangeError('clash: set entry model ' + modelId + ' is not in the scene')
+      if (expressIDs === undefined) all = true
+      else for (const id of Array.from(expressIDs)) ids.add(expressId(id))
     }
   }
-  return { expressIDs: [...ids] }
+  return all ? {} : { expressIDs: [...ids] }
 }
 
 export function sessionClash(model: IfcModel, options: ClashCallOptions) {
-  const { raw, handle } = modelReadViewAccess(model)
-  if (model.getState() === 'sealed') return runClash(raw, [], options, handle)
+  const { raw, handle, prepareClashGeometry } = modelReadViewAccess(model)
+  const plan = selectors(options)
+  const sealed = model.getState() === 'sealed'
+  if (sealed && !plan) return runClash(raw, [], options, handle)
   const limit = options.memoryLimitBytes ?? defaultMemoryLimit
-  let renderData
+  const separate = plan && !plan.shared
+  const a = separate ? scope(options.setA) : scope(options.setA, options.setB)
+  const b = separate ? scope(options.setB) : undefined
+  // Keep geometry and relationship reads on one committed revision. A sealed
+  // session retains its immutable source but has no editable read views.
+  const source = sealed ? raw.livePin(handle) : raw.viewAcquire(handle)
   try {
-    renderData = model.prepareEditedGeometry({ maxRequestBytes: limit, ...(scope(options) ?? {}) }).renderData
+    const renderData = prepareClashGeometry(source, { maxRequestBytes: limit, ...a, ...plan?.a })
+    const second = b && prepareClashGeometry(source, { maxRequestBytes: limit, ...b, ...plan?.b })
+    return runClash(raw, [{ modelId: 0, renderData, digest: model.getSourceDigest() }], options,
+      undefined, undefined, typeof source === 'number' ? source : 0, plan && { second })
   } catch (error) {
     if (error instanceof IfcError && error.code === 'resource_limit') {
       error.message = `Clash geometry exceeded its preparation budget. Raise memoryLimitBytes (currently ${limit}) or restrict both setA and setB.`
     }
     throw error
-  }
-  const view = raw.viewAcquire(handle)
-  try {
-    return runClash(
-      raw,
-      [{ modelId: 0, renderData, digest: model.getSourceDigest() }],
-      options,
-      undefined,
-      undefined,
-      view,
-    )
   } finally {
-    raw.viewRelease(handle, view)
-  }
-}
-export async function withClashCancellation<T>(
-  options: IfcClashOptions,
-  run: (options: ClashCallOptions) => Promise<T>,
-): Promise<T> {
-  checkClashOptions(options)
-  const { signal, ...rest } = options
-  signal?.throwIfAborted()
-  const cancel =
-    signal && typeof SharedArrayBuffer !== 'undefined' && globalThis.crossOriginIsolated !== false
-      ? new Int32Array(new SharedArrayBuffer(4))
-      : undefined
-  const abort = () => {
-    if (cancel) Atomics.store(cancel, 0, 1)
-  }
-  signal?.addEventListener('abort', abort, { once: true })
-  try {
-    const result = await run(cancel ? { ...rest, cancel } : rest)
-    signal?.throwIfAborted()
-    return result
-  } finally {
-    signal?.removeEventListener('abort', abort)
+    if (typeof source === 'number') raw.viewRelease(handle, source)
+    else raw.livePinRelease(handle, source.id, source.owner)
   }
 }

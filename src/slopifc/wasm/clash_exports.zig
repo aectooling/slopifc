@@ -4,6 +4,7 @@ const std = @import("std");
 const abi = @import("types.zig");
 const engine = @import("../clash/clash.zig");
 const t = engine.types;
+const representations = engine.representations;
 const compare = @import("compare_exports.zig");
 const pin = @import("../edit/pin.zig");
 const Counter = compare.Counter;
@@ -32,7 +33,9 @@ comptime {
     std.debug.assert(@sizeOf(Info) == 56 and @offsetOf(Info, "work") == 16 and @sizeOf(Ingest) == 16 and @sizeOf(Page) == 48 and @sizeOf(Member) == 16);
 }
 const Block = struct { data: []align(8) u8, adopted: bool = false };
-const Source = struct { desc: Model, render: Render, hold: compare.Hold = .none, sealed: u32 = 0, semantic: ?*const abi.SemanticIndexDescriptor = null };
+// A v2 upload carries one source and, at reserved, an optional second
+// RenderDescriptor offset in the same owned block. Metadata is read once.
+const Source = struct { desc: Model, render: Render, second: ?Render = null, hold: compare.Hold = .none, sealed: u32 = 0, semantic: ?*const abi.SemanticIndexDescriptor = null };
 const Job = struct { id: u32, counter: Counter, arena: std.heap.ArenaAllocator, result: engine.Result, digests: []groups.ModelDigest, ingest_ns: u64, detect_ns: u64, output: []u8 = &.{} };
 const Scene = struct {
     id: u32,
@@ -55,6 +58,7 @@ const Scene = struct {
     }
     fn readable(s: *Scene) bool {
         for (s.models.items) |src| {
+            if (src.desc.version == 2 and src.hold == .none and !hasSealedSource()) return false;
             if (src.sealed != 0) {
                 var descriptor: u32 = 0;
                 if (host.slopifc_wasm_render_descriptor(src.sealed, &descriptor) != 0 or descriptor != src.desc.render) return false;
@@ -145,14 +149,27 @@ fn append(s: *Scene, src: Source) !void {
     for (s.models.items) |m| if (m.desc.model == src.desc.model) return error.DuplicateModel;
     try s.models.append(s.counter.interface(), src);
 }
+fn hasSealedSource() bool {
+    var info: abi.ModelInfo = .{};
+    return host.slopifc_wasm_model_info(abi.model_handle, &info) == 0 and info.state == @backingInt(abi.State.sealed);
+}
 pub export fn slopifc_wasm_edit_clash_scene_add_buffers(key: u32, d: *align(1) const Model, view: u32) i32 {
     if (badPtr(Model, d)) return fail(error.InvalidPointer);
     const s = scene(key) orelse return fail(error.UnknownScene);
     const b = s.block(d.block) orelse return fail(error.UnknownBuffer);
-    if (b.adopted or d.version != 1 or d.size != 48 or d.reserved != 0) return fail(error.InvalidDescriptor);
+    if (b.adopted or d.size != 48) return fail(error.InvalidDescriptor);
+    switch (d.version) {
+        1 => if (d.reserved != 0) return fail(error.InvalidDescriptor),
+        2 => {
+            if (d.model != 0 or d.meta.len != 0 or d.edges.len != 0) return fail(error.InvalidDescriptor);
+            if (view == 0 and !hasSealedSource()) return fail(error.UnpreparedModel);
+        },
+        else => return fail(error.InvalidDescriptor),
+    }
+    const second = if (d.reserved == 0) null else (slice(Render, .{ .ptr = d.reserved, .len = 1 }, b.data) catch |e| return fail(e))[0];
     const render = slice(Render, .{ .ptr = d.render, .len = 1 }, b.data) catch |e| return fail(e);
     const hold: compare.Hold = if (view == 0) .none else compare.bind(abi.model_handle, .{ .kind = compare.endpoint_view, .id = view }) catch |e| return fail(e);
-    append(s, .{ .desc = d.*, .render = render[0], .hold = hold }) catch |e| {
+    append(s, .{ .desc = d.*, .render = render[0], .second = second, .hold = hold }) catch |e| {
         hold.release();
         return fail(e);
     };
@@ -200,8 +217,22 @@ const Sets = struct {
 fn load(s: *Scene, src: Source, sets: ?*const Sets, meshes: *std.ArrayList(t.Mesh), products: *std.ArrayList(t.Product), excluded: *engine.exclusions.Index, a: std.mem.Allocator, c: *t.Control) ![]const u8 {
     @branchHint(.cold);
     const d = src.desc;
-    const r = src.render;
     const b: ?[]const u8 = if (src.sealed != 0) null else s.block(d.block).?.data;
+    const first_product = products.items.len;
+    var digest = try slice(u8, d.digest, b);
+    if (src.sealed != 0) {
+        var hash: [32]u8 = undefined;
+        if (host.slopifc_wasm_source_digest(src.sealed, &hash) != 0) return error.ClosedModel;
+        digest = try a.dupe(u8, &std.fmt.bytesToHex(hash, .lower));
+    }
+    const plan: representations.Plan = .{ .a = .{}, .b = .{}, .separate = src.second != null };
+    c.req.flags = plan.flags(c.req.flags);
+    try loadRender(src.render, plan.first(), d, b, digest, sets, meshes, products, a, c);
+    if (src.second) |second| try loadRender(second, plan.second().?, d, b, digest, sets, meshes, products, a, c);
+    return finishLoad(src, b, digest, first_product, products, excluded, a, c);
+}
+fn loadRender(r: Render, pass: representations.Pass, d: Model, b: ?[]const u8, digest: []const u8, sets: ?*const Sets, meshes: *std.ArrayList(t.Mesh), products: *std.ArrayList(t.Product), a: std.mem.Allocator, c: *t.Control) !void {
+    const sealed = b == null;
     const ng = r.geometry_count;
     const ni = r.instance_count;
     const ne = r.entity_count;
@@ -216,7 +247,6 @@ fn load(s: *Scene, src: Source, sets: ?*const Sets, meshes: *std.ArrayList(t.Mes
     const vstarts = try col(u32, r.geometry_vertex_offsets, b, ng);
     const vcounts = try col(u32, r.geometry_vertex_counts, b, ng);
     const base: u32 = @intCast(meshes.items.len);
-    const first_product = products.items.len;
     const bounds = try slice(f32, r.geometry_bounds, b);
     if (bounds.len != 0 and bounds.len != @as(u64, ng) * 6) return error.InvalidBounds;
     for (0..ng) |i| {
@@ -228,7 +258,7 @@ fn load(s: *Scene, src: Source, sets: ?*const Sets, meshes: *std.ArrayList(t.Mes
         if (@as(u64, starts[i]) + counts[i] > indices.len or counts[i] % 3 != 0 or end * stride > vertices.len) return error.InvalidGeometry;
         const idx = indices[starts[i]..][0..counts[i]];
         var box = t.Box{};
-        const from_descriptor = src.sealed != 0 and bounds.len != 0;
+        const from_descriptor = sealed and bounds.len != 0;
         if (from_descriptor) {
             const v = bounds[i * 6 ..];
             box = .{ .lo = .{ v[0], v[1], v[2] }, .hi = .{ v[3], v[4], v[5] } };
@@ -256,12 +286,6 @@ fn load(s: *Scene, src: Source, sets: ?*const Sets, meshes: *std.ArrayList(t.Mes
     if (!finite(origin)) return error.InvalidOrigin;
     const meta = try slice(Meta, d.meta, b);
     if (meta.len != 0 and meta.len != ne) return error.InvalidMetadata;
-    var digest = try slice(u8, d.digest, b);
-    if (src.sealed != 0) {
-        var hash: [32]u8 = undefined;
-        if (host.slopifc_wasm_source_digest(src.sealed, &hash) != 0) return error.ClosedModel;
-        digest = try a.dupe(u8, &std.fmt.bytesToHex(hash, .lower));
-    }
     for (0..ni) |i| {
         try c.tick();
         if (gi[i] >= ng or ei[i] >= ne) return error.InvalidInstance;
@@ -274,8 +298,7 @@ fn load(s: *Scene, src: Source, sets: ?*const Sets, meshes: *std.ArrayList(t.Mes
             if (k == 3) matrix.offset = p else matrix.cols[k] = p;
         }
         const set = if (sets) |v| v.bits(d.model, ids[ei[i]]) else 3;
-        if (set == 0) continue;
-        var prod = t.Product{ .id = ids[ei[i]], .model = d.model, .set = set, .origin = origin, .geometry = base + gi[i], .matrix = matrix, .digest = digest };
+        var prod = (try pass.instance(.{ .id = ids[ei[i]], .model = d.model, .set = set, .origin = origin, .geometry = gi[i], .matrix = matrix, .digest = digest }, base)) orelse continue;
         if (meta.len != 0) {
             const v = meta[ei[i]];
             prod.guid = try slice(u8, v.guid, b);
@@ -291,11 +314,15 @@ fn load(s: *Scene, src: Source, sets: ?*const Sets, meshes: *std.ArrayList(t.Mes
         }
         if (c.req.exclusion_flags & 16 == 0 or prod.physical) try products.append(a, prod);
     }
+}
+fn finishLoad(src: Source, b: ?[]const u8, digest: []const u8, first_product: usize, products: *std.ArrayList(t.Product), excluded: *engine.exclusions.Index, a: std.mem.Allocator, c: *t.Control) ![]const u8 {
+    const d = src.desc;
     for (try slice(engine.exclusions.Edge, d.edges, b)) |edge| {
         try c.tick();
         try excluded.add(a, d.model, edge.a, edge.b, edge.flags);
     }
     if (src.sealed != 0) try metadata(src.sealed, null, src.semantic, d.model, products.items[first_product..], excluded, a, c);
+    if (d.version == 2 and src.hold == .none) try metadata(abi.model_handle, null, null, d.model, products.items[first_product..], excluded, a, c);
     if (src.hold == .view) {
         var borrow = try pin.Borrow.begin(src.hold.view.snapshot);
         defer borrow.end();
@@ -460,7 +487,7 @@ pub fn modelClosed() void {
     var it = head;
     while (it) |s| {
         it = s.next;
-        for (s.models.items) |m| if (m.sealed != 0 or m.hold == .view) {
+        for (s.models.items) |m| if (m.sealed != 0 or m.hold == .view or m.desc.version == 2) {
             _ = slopifc_wasm_edit_clash_scene_close(s.id);
             break;
         };

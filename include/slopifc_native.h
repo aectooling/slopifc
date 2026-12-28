@@ -1762,6 +1762,20 @@ typedef struct {
  const uint64_t *set_b; uint64_t set_b_count;
 } SlopIfcClashOptions;
 uint32_t slopifc_native_clash_detect(SlopIfcFile *file, const SlopIfcGeometry *geometry, const SlopIfcClashOptions *options, SlopIfcCancellation *token, SlopIfcClashReport **out);
+/* Source-backed selection. geometry_a is required. Null geometry_b uses
+   one shared preparation; otherwise prepare each side independently from
+   this same file. Both accept v1 or v2 geometry options, including per-side
+   filters. Set membership is intersected with those filters. Metadata,
+   exclusions and canonical finding order are the same as clash_detect.
+   Non-null outputs are cleared on entry. Provide a distinct report output
+   for each requested diagnostic mode. Close all returned geometry reports
+   even after errors. opening_fallbacks is optional and sums preparations.
+   As for clash_detect, memory_limit_bytes covers detection, not preparation. */
+uint32_t slopifc_native_clash_detect_selected(SlopIfcFile *file,
+    const SlopIfcGeometryOptions *geometry_a, const SlopIfcGeometryOptions *geometry_b,
+    const SlopIfcClashOptions *options, SlopIfcCancellation *token,
+    SlopIfcClashReport **out, SlopIfcGeometryReport **report_a,
+    SlopIfcGeometryReport **report_b, uint64_t *opening_fallbacks);
 uint32_t slopifc_native_clash_report_json(const SlopIfcClashReport *report, SlopIfcText *out);
 void slopifc_native_clash_report_close(SlopIfcClashReport *report);
 #ifdef __cplusplus

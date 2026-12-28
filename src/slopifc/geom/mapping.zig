@@ -3809,18 +3809,8 @@ const RepresentationWalker = struct {
     }
 };
 
-/// Match an explicit request first (including analytical FootPrint). On the
-/// fallback pass, keep Body-FallBack and unnamed or misnamed bodies, but never
-/// use the other IFC IfcShapeRepresentation Table A identifiers as bodies.
-/// Only the product's root representation determines the role of mapped items.
-fn selectsRepresentation(rep: EntityInstance, identifier: ?[]const u8) bool {
-    const name = rep.stringAt(1) orelse return identifier == null;
-    if (identifier) |wanted| return std.ascii.eqlIgnoreCase(name, wanted);
-    for ([_][]const u8{ "CoG", "Box", "Annotation", "Axis", "FootPrint", "Profile", "Surface", "Reference", "Clearance", "Lighting" }) |non_body| {
-        if (std.ascii.eqlIgnoreCase(name, non_body)) return false;
-    }
-    return true;
-}
+const representation_mod = @import("representation.zig");
+const selectsRepresentation = representation_mod.matchesDefault;
 
 fn findFirstRepresentationItem(
     file: *const IfcFile,
@@ -4079,6 +4069,7 @@ pub fn profileRings(file: *const IfcFile, arena: std.mem.Allocator, profile: Ent
 }
 
 fn collectRepresentationItems(
+    selector: representation_mod.Selector,
     file: *const IfcFile,
     reps: []const entity_mod.Argument,
     identifier: ?[]const u8,
@@ -4091,7 +4082,7 @@ fn collectRepresentationItems(
             .ref_ => |id| file.byId(id) orelse continue,
             else => continue,
         };
-        if (!selectsRepresentation(rep, identifier)) continue;
+        if (!selector.matches(file, rep, identifier)) continue;
         var walker = RepresentationWalker.init(file, rep);
         walker.colors = colors;
         while (walker.next()) |walked| {
@@ -4117,12 +4108,16 @@ fn preferredRepresentation(file: *const IfcFile, reps: []const entity_mod.Argume
 }
 
 pub fn resolveStyledProductItems(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, analytical: bool, colors: ?*const ColorIndex) !?[]BodyItem {
+    return resolveStyledProductItemsSelected(file, alloc, product, analytical, colors, .{});
+}
+
+pub fn resolveStyledProductItemsSelected(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, analytical: bool, colors: ?*const ColorIndex, selector: representation_mod.Selector) !?[]BodyItem {
     var out: std.ArrayListUnmanaged(BodyItem) = .empty;
     defer out.deinit(alloc);
     const pds = file.refAt(product, 6) orelse return null;
     const reps = pds.listAt(2) orelse return null;
-    try collectRepresentationItems(file, reps, preferredRepresentation(file, reps, analytical), alloc, &out, colors);
-    if (out.items.len == 0) try collectRepresentationItems(file, reps, null, alloc, &out, colors);
+    try collectRepresentationItems(selector, file, reps, preferredRepresentation(file, reps, analytical), alloc, &out, colors);
+    if (selector.isDefault() and out.items.len == 0) try collectRepresentationItems(selector, file, reps, null, alloc, &out, colors);
 
     if (out.items.len == 0) return null;
     return try out.toOwnedSlice(alloc);
@@ -4131,6 +4126,10 @@ pub fn resolveStyledProductItems(file: *const IfcFile, alloc: std.mem.Allocator,
 /// Observe every selected representation leaf before the supported-type filter.
 /// Record the preferred representation's coverage before trying alternatives.
 pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, observer: *diagnostics.Product, analytical: bool, colors: ?*const ColorIndex) !?[]BodyItem {
+    return resolveProductItemsReportedSelected(file, alloc, product, observer, analytical, colors, .{});
+}
+
+pub fn resolveProductItemsReportedSelected(file: *const IfcFile, alloc: std.mem.Allocator, product: EntityInstance, observer: *diagnostics.Product, analytical: bool, colors: ?*const ColorIndex, selector: representation_mod.Selector) !?[]BodyItem {
     var out: std.ArrayListUnmanaged(BodyItem) = .empty;
     defer out.deinit(alloc);
     const representation_id = product.refIdAt(6) orelse {
@@ -4163,7 +4162,8 @@ pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocato
         return null;
     }
     const preferred = preferredRepresentation(file, reps, analytical);
-    for (0..2) |pass| {
+    const passes: usize = if (selector.isDefault()) 2 else 1;
+    for (0..passes) |pass| {
         for (reps) |arg| {
             const rep_id = switch (arg.value) {
                 .ref_ => |id| id,
@@ -4177,7 +4177,7 @@ pub fn resolveProductItemsReported(file: *const IfcFile, alloc: std.mem.Allocato
                 }
                 continue;
             };
-            const matches = selectsRepresentation(rep, preferred);
+            const matches = selector.matches(file, rep, preferred);
             if ((pass == 0) != matches) continue;
             var walker = RepresentationWalker.init(file, rep);
             walker.observer = observer;
@@ -7120,9 +7120,9 @@ pub fn isRepresentationEntity(file: *const IfcFile, rep: EntityInstance) bool {
     return isA(rep.type_name, "IFCREPRESENTATION");
 }
 
-/// Every item of an opening's Body, or of all its representations when it has
-/// no Body.
-pub fn openingItems(file: *const IfcFile, alloc: std.mem.Allocator, opening: EntityInstance, observed: *diagnostics.Issues) error{OutOfMemory}![]BodyItem {
+/// Explicit hosts use only matching Body roots. The default policy retains
+/// the legacy fallback to other representations when there is no Body.
+pub fn openingItems(file: *const IfcFile, alloc: std.mem.Allocator, opening: EntityInstance, observed: *diagnostics.Issues, selector: representation_mod.Selector) error{OutOfMemory}![]BodyItem {
     const pds = file.refAt(opening, 6) orelse {
         observed.addDetail(.opening_fallback, .missing_reference, opening.refIdAt(6) orelse opening.id);
         return &.{};
@@ -7139,15 +7139,15 @@ pub fn openingItems(file: *const IfcFile, alloc: std.mem.Allocator, opening: Ent
     errdefer items.deinit(alloc);
     var local_report: diagnostics.Report = .{};
     var observation = diagnostics.Product{ .report = &local_report, .id = opening.id };
-    var has_body = false;
-    for (reps) |arg| {
+    var has_body = !selector.isDefault();
+    if (!has_body) for (reps) |arg| {
         const rep = file.byId(arg.value.asRef() orelse continue) orelse continue;
         if (!rep.isType("IFCSHAPEREPRESENTATION")) continue;
         if (rep.stringAt(1)) |name| if (std.ascii.eqlIgnoreCase(name, "Body")) {
             has_body = true;
             break;
         };
-    }
+    };
     if (!has_body) observed.addDetail(.opening_fallback, .alternate_representation, pds.id);
     for (reps) |arg| {
         const rep = file.byId(arg.value.asRef() orelse {
@@ -7164,8 +7164,7 @@ pub fn openingItems(file: *const IfcFile, alloc: std.mem.Allocator, opening: Ent
         }
         if (has_body) {
             if (!rep.isType("IFCSHAPEREPRESENTATION")) continue;
-            const name = rep.stringAt(1) orelse continue;
-            if (!std.ascii.eqlIgnoreCase(name, "Body")) continue;
+            if (!selector.matches(file, rep, "Body")) continue;
         }
         if (!rep.isType("IFCSHAPEREPRESENTATION") or rep.listAt(3) == null or rep.listAt(3).?.len == 0) {
             observed.addDetail(.opening_fallback, .empty_representation, rep.id);
@@ -7182,8 +7181,8 @@ pub fn openingItems(file: *const IfcFile, alloc: std.mem.Allocator, opening: Ent
 }
 
 /// The sweep that is the only item of an opening, in world coordinates.
-pub fn mapOpeningExtrude(file: *const IfcFile, alloc: std.mem.Allocator, opening: EntityInstance, observed: *diagnostics.Issues, quality: ?curve_quality.Resolved) Error!?tax.Extrude {
-    const items = try openingItems(file, alloc, opening, observed);
+pub fn mapOpeningExtrude(file: *const IfcFile, alloc: std.mem.Allocator, opening: EntityInstance, observed: *diagnostics.Issues, quality: ?curve_quality.Resolved, selector: representation_mod.Selector) Error!?tax.Extrude {
+    const items = try openingItems(file, alloc, opening, observed, selector);
     defer alloc.free(items);
     if (items.len != 1 or !items[0].item.isType("IFCEXTRUDEDAREASOLID")) return null;
     const transform = Mat4.mul(productPlacementReported(file, opening, observed), items[0].transform);

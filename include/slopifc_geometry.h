@@ -109,6 +109,25 @@ typedef struct {
     uint64_t express_id_count;
     const SlopIfcCurveQuality *curve_quality; /* may be null */
 } SlopIfcGeometryOptions;
+/* Optional extension for prepare and iterator_create. Pass &options.base with
+   base.abi_version=2 and base.descriptor_size=104. Set one or more bits in
+   selector_flags, zero unused fields and reserved. All constraints apply to
+   the same root. An absent match skips the product without a fallback.
+   Identifier is borrowed UTF-8 without NUL, matched with ASCII case folding.
+   context_id names the direct context. target_scale is a positive finite
+   subcontext ratio (0.05 for 1:20). The iterator copies the identifier. */
+enum SlopIfcRepresentationFlags {
+    SLOPIFC_REPRESENTATION_IDENTIFIER=1,
+    SLOPIFC_REPRESENTATION_CONTEXT=2,
+    SLOPIFC_REPRESENTATION_SCALE=4
+};
+typedef struct {
+    SlopIfcGeometryOptions base;
+    uint32_t selector_flags, reserved;
+    const uint8_t *identifier;
+    uint64_t identifier_len, context_id;
+    double target_scale;
+} SlopIfcGeometryOptionsV2;
 /* Statuses: OK0, invalid1, schema3, OOM5, cancelled7, geometry/resource8,
    strict incomplete9; slopifc_last_error has the message. The options and all
    they point at are borrowed for this call. The result does not depend on the
@@ -182,10 +201,12 @@ uint64_t slopifc_native_geometry_batch_opening_fallbacks(const SlopIfcGeometryBa
 void slopifc_native_geometry_batch_close(SlopIfcGeometryBatch *batch);
 #if defined(__cplusplus)
 static_assert(sizeof(SlopIfcGeometryOptions)==64 && sizeof(SlopIfcGeometryBatchLimits)==48 && sizeof(SlopIfcGeometryBatchMemory)==80, "batch ABI sizes");
+static_assert(sizeof(SlopIfcGeometryOptionsV2)==104 && offsetof(SlopIfcGeometryOptionsV2, identifier)==72, "geometry selector layout");
 static_assert(sizeof(SlopIfcCurveQuality)==32 && offsetof(SlopIfcCurveQuality, chord_error_metres)==8, "quality ABI layout");
 static_assert(offsetof(SlopIfcGeometryOptions, express_ids)==40, "geometry options offset");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(SlopIfcGeometryOptions)==64 && sizeof(SlopIfcGeometryBatchLimits)==48 && sizeof(SlopIfcGeometryBatchMemory)==80, "batch ABI sizes");
+_Static_assert(sizeof(SlopIfcGeometryOptionsV2)==104 && offsetof(SlopIfcGeometryOptionsV2, identifier)==72, "geometry selector layout");
 _Static_assert(sizeof(SlopIfcCurveQuality)==32 && offsetof(SlopIfcCurveQuality, chord_error_metres)==8, "quality ABI layout");
 _Static_assert(offsetof(SlopIfcGeometryOptions, express_ids)==40, "geometry options offset");
 #endif

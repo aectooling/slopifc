@@ -4902,3 +4902,91 @@ test "PR #344 review regressions: cancelling BVH bounds, cyclic vertex witness/d
         }
     }
 }
+
+test "distinct clash representations restrict both sides but share product identity (#267)" {
+    const Plan = engine.representations.Plan;
+    const plan = try Plan.init(.{ .identifier = "Clearance" }, .{});
+    const a = plan.first();
+    const b = plan.second().?;
+    try std.testing.expectEqual(37, plan.flags(33));
+    var cupboard = product(18, 0);
+    cupboard.set = 3;
+    var bin = product(27, 0.6);
+    bin.set = 2;
+    try std.testing.expect(try a.instance(bin, 0) == null);
+    const area = (try a.instance(cupboard, 0)).?;
+    const body = (try b.instance(cupboard, 1)).?;
+    const other = (try b.instance(bin, 1)).?;
+    try std.testing.expectEqual(1, area.set);
+    try std.testing.expectEqual(2, body.set);
+    try std.testing.expectEqual(1, other.geometry);
+    try std.testing.expectEqual(cupboard.id, body.id);
+    try std.testing.expectEqual(cupboard.model, body.model);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var control = t.Control{ .req = .{ .flags = plan.flags(33), .exclusion_flags = 0 } };
+    // The owner's Body overlaps both its own area and the bin. Neither is
+    // a requested pair. Repeated leaves still yield one finding per pair.
+    const scene = engine.Scene{ .meshes = &.{ mesh, mesh }, .products = &.{ area, body, other, area }, .excluded = .{} };
+    const result = try engine.run(arena.allocator(), std.testing.allocator, scene, &control);
+    try std.testing.expectEqual(1, result.rows.len);
+    try std.testing.expectEqual(18, result.rows[0].a.express_id);
+    try std.testing.expectEqual(27, result.rows[0].b.express_id);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.4), result.rows[0].penetration_depth_m, 1e-8);
+    try std.testing.expectEqual(0, result.excluded_pairs);
+    var foreign = body;
+    foreign.model = 1;
+    const other_model = try engine.run(arena.allocator(), std.testing.allocator, .{ .meshes = scene.meshes, .products = &.{ area, foreign }, .excluded = .{} }, &control);
+    try std.testing.expectEqual(1, other_model.rows.len);
+}
+
+test "equal selectors share geometry and independent scales split even unrestricted sets (#267)" {
+    const Plan = engine.representations.Plan;
+    for ([_]Plan{
+        try Plan.init(.{}, .{}),
+        try Plan.init(.{ .identifier = "Clearance" }, .{ .identifier = "CLEARANCE" }),
+    }) |plan| {
+        try std.testing.expectEqual(3, plan.first().sides);
+        try std.testing.expect(plan.second() == null);
+        try std.testing.expectEqual(33, plan.flags(33));
+        try std.testing.expectEqual(37, plan.flags(37));
+    }
+    for ([_]Plan{
+        try Plan.init(.{}, .{ .identifier = "Body" }),
+        try Plan.init(.{ .identifier = "Body", .target_scale = 1 }, .{ .identifier = "Body", .target_scale = 0.05 }),
+        try Plan.init(.{ .context_id = 20 }, .{ .context_id = 21 }),
+    }) |plan| {
+        try std.testing.expectEqual(1, plan.first().sides);
+        try std.testing.expectEqual(2, plan.second().?.sides);
+        try std.testing.expectEqual(37, plan.flags(33));
+    }
+    try std.testing.expectError(error.InvalidOptions, Plan.init(.{}, .{ .target_scale = -1 }));
+    var bad = product(1, 0);
+    bad.geometry = 1;
+    try std.testing.expectError(error.InvalidGeometry, (try Plan.init(.{}, .{})).first().instance(bad, std.math.maxInt(u32)));
+}
+
+test "shared Clearance preparation tests distinct arms once and honors family exclusions (#267)" {
+    const plan = try engine.representations.Plan.init(.{ .identifier = "Clearance" }, .{ .identifier = "Clearance" });
+    const pass = plan.first();
+    var arm = product(7, 0);
+    arm.set = 3;
+    arm.family = 5;
+    var neighbor = arm;
+    neighbor.id = 8;
+    neighbor.matrix.offset[0] = 0.25;
+    const scene = engine.Scene{
+        .meshes = &.{mesh},
+        .products = &.{ (try pass.instance(arm, 0)).?, (try pass.instance(neighbor, 0)).? },
+        .excluded = .{},
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var control = t.Control{ .req = .{ .flags = plan.flags(37), .exclusion_flags = 0 } };
+    const hit = try engine.run(arena.allocator(), std.testing.allocator, scene, &control);
+    try std.testing.expectEqual(1, hit.rows.len);
+    control.req.exclusion_flags = 4;
+    const excluded = try engine.run(arena.allocator(), std.testing.allocator, scene, &control);
+    try std.testing.expectEqual(0, excluded.rows.len);
+    try std.testing.expectEqual(1, excluded.excluded_pairs);
+}

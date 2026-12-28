@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -83,6 +84,16 @@ internal unsafe struct NativeGeometryOptions
     public NativeCurveQuality* CurveQuality;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct NativeGeometryOptionsV2
+{
+    public NativeGeometryOptions Base;
+    public uint SelectorFlags, Reserved;
+    public byte* Identifier;
+    public ulong IdentifierLength, ContextId;
+    public double TargetScale;
+}
+
 /// <summary>Products with a body to build, how many are present and how many are missing.
 /// Counted with diagnostics off too; <see cref="GeometryDiagnosticMode.BestEffort"/> gives the reasons.</summary>
 public readonly record struct GeometryProductCounts(ulong WithBody, ulong Emitted, ulong LeftOut)
@@ -113,6 +124,12 @@ public sealed record GeometryOptions
     public bool CreaseNormals { get; init; }
     /// <summary>Null leaves IDs unrestricted; an empty list selects no products.</summary>
     public IReadOnlyList<ulong>? ExpressIds { get; init; }
+    /// <summary>Whole root RepresentationIdentifier, compared ignoring ASCII case. All selectors must match one root.</summary>
+    public string? Representation { get; init; }
+    /// <summary>Positive EXPRESS ID of the root's direct representation context.</summary>
+    public ulong? ContextId { get; init; }
+    /// <summary>Exact positive finite TargetScale of the root's geometric subcontext.</summary>
+    public double? TargetScale { get; init; }
     /// <summary>Types are unioned, then intersected with ExpressIds and scopes.</summary>
     public IReadOnlyList<string>? EntityTypes { get; init; }
     public bool IncludeSubtypes { get; init; } = true;
@@ -124,12 +141,36 @@ public sealed record GeometryOptions
     /// <summary>Native threads including the caller's, up to 32. Zero chooses from the machine
     /// and the model. The result does not depend on it.</summary>
     public uint Workers { get; init; }
-    /// <summary>The pointers must stay valid for the native call.</summary>
-    internal unsafe NativeGeometryOptions ToNative(ulong* ids, ulong count, bool selected, NativeCurveQuality* quality) => new()
+    internal bool HasSelector => Representation is not null || ContextId.HasValue || TargetScale.HasValue;
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    internal void ValidateSelector()
     {
-        AbiVersion = 1, DescriptorSize = 64, Flags = Flags, Workers = Workers, Mode = (uint)Diagnostics,
-        DiagnosticCapacity = DiagnosticCapacity, Selected = selected ? 1u : 0u,
-        ExpressIds = ids, ExpressIdCount = count, CurveQuality = quality,
+        if (Representation is not null && (string.IsNullOrWhiteSpace(Representation) || Representation.Contains('\0')))
+            throw new ArgumentException("Representation must be nonblank and contain no NUL.", nameof(Representation));
+        if (ContextId == 0) throw new ArgumentOutOfRangeException(nameof(ContextId));
+        if (TargetScale is double scale && (!double.IsFinite(scale) || scale <= 0))
+            throw new ArgumentOutOfRangeException(nameof(TargetScale));
+    }
+    internal byte[]? EncodeIdentifier()
+    {
+        ValidateSelector();
+        return Representation is null ? null : StrictUtf8.GetBytes(Representation);
+    }
+    /// <summary>Pin both arrays and keep quality alive until the native call returns. Null count means unrestricted.</summary>
+    internal unsafe NativeGeometryOptionsV2 ToNative(ulong* ids, int? count, NativeCurveQuality* quality,
+        byte* identifier, int identifierLength) => new()
+    {
+        Base = new()
+        {
+            AbiVersion = HasSelector ? 2u : 1u,
+            DescriptorSize = (uint)(HasSelector ? sizeof(NativeGeometryOptionsV2) : sizeof(NativeGeometryOptions)),
+            Flags = Flags, Workers = Workers, Mode = (uint)Diagnostics, DiagnosticCapacity = DiagnosticCapacity,
+            Selected = count.HasValue ? 1u : 0u, ExpressIds = ids, ExpressIdCount = (ulong)(count ?? 0),
+            CurveQuality = CurveQuality is null ? null : quality,
+        },
+        SelectorFlags = (Representation is null ? 0u : 1) | (ContextId.HasValue ? 2u : 0) | (TargetScale.HasValue ? 4u : 0),
+        Identifier = identifier, IdentifierLength = (ulong)identifierLength,
+        ContextId = ContextId ?? 0, TargetScale = TargetScale ?? 0,
     };
     internal GeometryOptions OwnedCopy() => this with
     {
@@ -315,7 +356,7 @@ public sealed partial class IfcPreparedGeometry : IDisposable
             ArrayBytes(d.MaterialRgba, 4) + ArrayBytes(d.MaterialNameData, 2) + (32L + IntPtr.Size) * d.MaterialCount +
             ArrayBytes(d.EntityExpressIds, 8) + ArrayBytes(d.EntityTypeIds, 2) +
             ArrayBytes(d.ModelOrigin, 8) + ArrayBytes(d.WorldFromModel, 8) + ArrayBytes(d.ModelBounds, 4) +
-            8L * (options?.ExpressIds?.Count ?? 0);
+            8L * (options?.ExpressIds?.Count ?? 0) + TextBytes(options?.Representation);
         if (report is null) return bytes;
         bytes += 1024 + TextBytes(report.Mode) + TextBytes(report.Failure) + TextBytes(report.FailureProductId) +
             TextBytes(report.FailureItemId) + TextBytes(report.Counts.GetRawText());

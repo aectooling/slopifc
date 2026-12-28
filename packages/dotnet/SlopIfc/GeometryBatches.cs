@@ -185,7 +185,7 @@ public sealed class IfcGeometryBatches : IDisposable, IEnumerable<GeometrySnapsh
 internal static partial class Native
 {
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_iterator_create")]
-    internal static partial uint GeometryIteratorCreate(nint model, in NativeGeometryOptions options,
+    internal static partial uint GeometryIteratorCreate(nint model, in NativeGeometryOptionsV2 options,
         in NativeBatchLimits limits, out nint iterator);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_iterator_products")]
     internal static partial uint GeometryIteratorProducts(nint iterator, out NativeProductCounts products);

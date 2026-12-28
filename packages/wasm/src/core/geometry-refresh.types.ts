@@ -6,7 +6,7 @@ import type { IfcEditedGeometry, IfcEditedGeometryOptions, IfcEditedGeometryStat
  * render options the scene was prepared with, its `modelOrigin` when it is
  * rebased (the default), and how many products it renders.
  */
-export interface IfcGeometryRefreshSceneOptions extends Omit<IfcEditedGeometryOptions, 'expressIDs' | 'entityTypes' | 'includeSubtypes' | 'maxRequestBytes'> {
+export interface IfcGeometryRefreshSceneOptions extends Omit<IfcEditedGeometryOptions, keyof import('./prepare-options.types.js').RepresentationOptions | 'expressIDs' | 'entityTypes' | 'includeSubtypes' | 'maxRequestBytes'> {
   /**
    * The displayed scene's `renderData.modelOrigin` (rebase origin, metres).
    * Moves require the original array from this session's full edited

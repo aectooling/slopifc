@@ -107,6 +107,20 @@ pub export fn slopifc_wasm_ids_alloc(count: u32, out: *align(1) u32) i32 {
     out.* = 0;
     if (wasm_model.active == null or (wasm_model.active.?.state != .open and wasm_model.active.?.state != .editing))
         return fail(.invalid_state, "ID transfers require an open or editing model", .{});
+    return allocateIDs(count, out);
+}
+
+// Live preparation can also pin a sealed session with a retained source.
+pub export fn slopifc_wasm_edit_live_ids_alloc(count: u32, out: *align(1) u32) i32 {
+    if (validateOutput(u32, out, "invalid ID allocation output")) |status| return status;
+    out.* = 0;
+    const model = wasm_model.active orelse return fail(.invalid_state, "missing live model", .{});
+    if (model.state != .open and model.state != .editing and model.state != .sealed)
+        return fail(.invalid_state, "invalid live model", .{});
+    return allocateIDs(count, out);
+}
+
+fn allocateIDs(count: u32, out: *align(1) u32) i32 {
     if (count == 0 or count > std.math.maxInt(usize) / @sizeOf(u64))
         return fail(.invalid_argument, "invalid ID allocation count", .{});
     const ids = abi_allocator.alloc(u64, count) catch {

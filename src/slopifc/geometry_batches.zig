@@ -14,6 +14,7 @@ const impl = native.implementation;
 const threaded = !@import("builtin").single_threaded;
 
 pub const Options = struct {
+    representation: @import("geom/representation.zig").Selector = .{},
     target_bytes: usize = 8 * 1024 * 1024,
     output_limit_bytes: usize = 64 * 1024 * 1024,
     scratch_limit_bytes: usize = 96 * 1024 * 1024,
@@ -27,6 +28,7 @@ pub const Options = struct {
 
 /// Validate before allocating an iterator or constructing a caller-owned file projection.
 pub fn validate(flags: u32, options: Options) error{InvalidOptions}!void {
+    try options.representation.validate();
     if (flags & ~native.allowed_flags != 0 or flags & (prepared.prepare_flag_scope_building | prepared.prepare_flag_scope_analytical | prepared.prepare_flag_scope_void) == 0 or
         options.target_bytes == 0 or options.target_bytes > options.output_limit_bytes or
         options.scratch_limit_bytes == 0 or options.context_limit_bytes == 0 or
@@ -225,6 +227,10 @@ pub const Iterator = struct {
             .init(self.scratch_lock.allocator(), options.scratch_limit_bytes, @min(1024 * 1024, options.scratch_limit_bytes));
         errdefer self.scratch.deinit();
         const context_alloc = self.context_lock.allocator();
+        if (options.representation.identifier) |name| {
+            self.options.representation.identifier = context_alloc.dupe(u8, name) catch |err| return self.classify(err, false);
+        }
+        errdefer if (self.options.representation.identifier) |name| context_alloc.free(name);
         errdefer self.selected.deinit(context_alloc);
         if (ids) |values| for (values) |id| {
             self.selected.put(context_alloc, id, {}) catch |err| return self.classify(err, false);
@@ -309,6 +315,7 @@ pub const Iterator = struct {
                     .scratch_backing_limit = if (threaded) null else &self.scratch_limit.last_failure_was_limit,
                     .colors = &self.colors,
                     .selection = if (self.has_selection) &self.selected else null,
+                    .selector = self.options.representation,
                     .execution = .{ .workers = self.options.workers },
                     .stream = if (threaded) &self.stream else null,
                 }, &control) catch |err| {
@@ -368,6 +375,7 @@ pub const Iterator = struct {
         if (threaded) self.stream.close();
         self.colors.deinit(self.context_lock.allocator());
         self.selected.deinit(self.context_lock.allocator());
+        if (self.options.representation.identifier) |name| self.context_lock.allocator().free(name);
         self.preparation.deinit();
         self.scratch.deinit();
         std.debug.assert(self.context_limit.active_bytes == 0 and self.scratch_limit.active_bytes == 0);

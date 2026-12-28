@@ -34,9 +34,19 @@ public sealed record IfcClashOptions
     public ulong? WorkBudget { get; init; }
     /// <summary>Peak engine memory; null is unlimited.</summary>
     public ulong? MemoryLimitBytes { get; init; }
-    /// <summary>Settings for automatic geometry preparation. With both clash sets specified, ExpressIds
-    /// defaults to their union. Already prepared snapshots are unchanged.</summary>
+    /// <summary>Common settings for automatic geometry preparation. Selected representations are
+    /// prepared for each side's eligible IDs, or their union when both sides share a selector.</summary>
     public GeometryOptions? Geometry { get; init; }
+    /// <summary>Override the corresponding common geometry selector for side A or B. Omitted fields inherit independently.</summary>
+    public string? RepresentationA { get; init; }
+    public string? RepresentationB { get; init; }
+    public ulong? ContextIdA { get; init; }
+    public ulong? ContextIdB { get; init; }
+    public double? TargetScaleA { get; init; }
+    public double? TargetScaleB { get; init; }
+
+    internal bool HasSelector => Geometry?.HasSelector == true || RepresentationA is not null || RepresentationB is not null ||
+        ContextIdA.HasValue || ContextIdB.HasValue || TargetScaleA.HasValue || TargetScaleB.HasValue;
 
     internal NativeClashOptions ToNative()
     {
@@ -82,6 +92,18 @@ public sealed record IfcClashReport(IReadOnlyList<IfcClash> Clashes, bool Partia
     /// <see cref="IfcClashOptions.IgnoreSameAssembly"/>, <see cref="IfcClashOptions.IgnoreConnected"/>).
     /// Non-physical products filtered by <see cref="IfcClashOptions.IgnoreNonPhysical"/> are excluded before broad-phase.</summary>
     public ulong ExcludedPairs { get; init; }
+    /// <summary>Preparation diagnostics when enabled. Equal selectors share one report.</summary>
+    public GeometryDiagnosticReport? GeometryReportA { get; init; }
+    public GeometryDiagnosticReport? GeometryReportB { get; init; }
+    public GeometryDiagnosticReport? GeometryReport => GeometryReportA;
+    /// <summary>Hosts with failed opening cuts, summed once per preparation.</summary>
+    public ulong OpeningFallbacks { get; init; }
+
+    internal static IfcClashReport Read(nint report, GeometryDiagnosticReport? a, GeometryDiagnosticReport? b, ulong fallbacks)
+    {
+        Native.Check(ClashNative.ReportJson(report, out var text));
+        return Parse(text.Decode()) with { GeometryReportA = a, GeometryReportB = b, OpeningFallbacks = fallbacks };
+    }
 
     internal static IfcClashReport Parse(string json)
     {
@@ -136,18 +158,20 @@ public static class IfcClashDetector
 
     /// <summary>Detects clashes in geometry already prepared from <paramref name="source"/>. Pass the
     /// model it was prepared from for names, storeys and relationship exclusions, or null to test
-    /// bare meshes (the <c>Ignore*</c> relationship switches then have nothing to act on).</summary>
+    /// bare meshes (the <c>Ignore*</c> relationship switches then have nothing to act on).
+    /// This overload rejects representation selectors. Use the reader overload to select other roots.</summary>
     public static IfcClashReport Detect(IfcPreparedGeometry geometry, IfcModel? source,
         IReadOnlyCollection<ulong>? setA = null, IReadOnlyCollection<ulong>? setB = null,
         IfcClashOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(geometry);
+        if (options?.HasSelector == true)
+            throw new ArgumentException("Select representations on the source model before preparing geometry.", nameof(options));
         if (source is not null && geometry.Provenance.Rendered.OwnerGeneration != 0 && geometry.Provenance.Rendered != source.GeometryRevision)
             throw new ArgumentException("The prepared geometry does not belong to the supplied source model.", nameof(source));
         var native = (options ?? new()).ToNative();
         var a = setA?.ToArray();
         var b = setB?.ToArray();
-        native.SetFlags = (a is null ? 0u : 1) | (b is null ? 0u : 2);
         if (source is null) return Run(0, geometry, native, a, b, cancellationToken);
         using var lease = source.Lease();
         return Run(lease.Pointer, geometry, native, a, b, cancellationToken);
@@ -158,19 +182,17 @@ public static class IfcClashDetector
     {
         cancellationToken.ThrowIfCancellationRequested();
         using var cancellation = new NativeCancellationScope(cancellationToken);
-        nint report;
-        fixed (ulong* setA = a) fixed (ulong* setB = b)
-        {
-            options.SetA = (nint)setA; options.SetACount = (ulong)(a?.Length ?? 0);
-            options.SetB = (nint)setB; options.SetBCount = (ulong)(b?.Length ?? 0);
-            Native.Check(ClashNative.Detect(file, geometry.Handle, in options, cancellation.Pointer, out report), cancellationToken);
-        }
+        nint report = 0;
         try
         {
-            Native.Check(ClashNative.ReportJson(report, out var text));
-            return IfcClashReport.Parse(text.Decode());
+            fixed (ulong* setA = a) fixed (ulong* setB = b)
+            {
+                options.BindSets(setA, a?.Length, setB, b?.Length);
+                Native.Check(ClashNative.Detect(file, geometry.Handle, in options, cancellation.Pointer, out report), cancellationToken);
+            }
+            return IfcClashReport.Read(report, geometry.Report, geometry.Report, geometry.Products.OpeningFallbacks);
         }
-        finally { ClashNative.ReportClose(report); }
+        finally { if (report != 0) ClashNative.ReportClose(report); }
     }
 }
 
@@ -182,10 +204,83 @@ public sealed partial class IfcModel
     {
         cancellationToken.ThrowIfCancellationRequested();
         var settings = options?.Geometry ?? new GeometryOptions();
+        if (options?.HasSelector == true)
+            return DetectSelected(settings, options, setA?.ToArray(), setB?.ToArray(), cancellationToken);
         if (setA is not null && setB is not null && settings.ExpressIds is null)
             settings = settings with { ExpressIds = setA.Union(setB).ToArray() };
         using var geometry = PrepareGeometry(settings, cancellationToken);
         return IfcClashDetector.Detect(geometry, this, setA, setB, options, cancellationToken);
+    }
+
+    private unsafe IfcClashReport DetectSelected(GeometryOptions common, IfcClashOptions options,
+        ulong[]? a, ulong[]? b, CancellationToken token)
+    {
+        common.ValidateSelector();
+        var left = common with { Representation = options.RepresentationA ?? common.Representation,
+            ContextId = options.ContextIdA ?? common.ContextId, TargetScale = options.TargetScaleA ?? common.TargetScale };
+        var right = common with { Representation = options.RepresentationB ?? common.Representation,
+            ContextId = options.ContextIdB ?? common.ContextId, TargetScale = options.TargetScaleB ?? common.TargetScale };
+        var nameA = left.EncodeIdentifier();
+        var nameB = right.EncodeIdentifier();
+        var shared = left.ContextId == right.ContextId && left.TargetScale == right.TargetScale && SameIdentifier(nameA, nameB);
+        var native = options.ToNative();
+        using var lease = Lease();
+        var allowed = SelectGeometry(lease.Pointer, common, token);
+        // Filter before tessellation so strict diagnostics only cover products requested on this side.
+        ulong[]? Filter(IEnumerable<ulong>? members) => members is null ? allowed?.ToArray()
+            : (allowed is null ? members.Distinct() : members.Intersect(allowed)).ToArray();
+        var idsA = shared ? Filter(a is null || b is null ? null : a.Concat(b)) : Filter(a);
+        var idsB = shared ? null : Filter(b);
+        var quality = common.CurveQuality?.ToNative() ?? default;
+        using var cancellation = new NativeCancellationScope(token);
+        nint report = 0, reportA = 0, reportB = 0;
+        try
+        {
+            uint status;
+            ulong fallbacks;
+            fixed (ulong* setA = a, setB = b, inputA = idsA, inputB = idsB)
+            fixed (byte* identifierA = nameA, identifierB = nameB)
+            {
+                native.BindSets(setA, a?.Length, setB, b?.Length);
+                var first = left.ToNative(inputA, idsA?.Length, &quality, identifierA, nameA?.Length ?? 0);
+                var second = right.ToNative(inputB, idsB?.Length, &quality, identifierB, nameB?.Length ?? 0);
+                status = ClashNative.DetectSelected(lease.Pointer, in first, shared ? null : &second, in native,
+                    cancellation.Pointer, out report, out reportA, out reportB, out fallbacks);
+            }
+            var message = status == 0 ? "" : Marshal.PtrToStringUTF8(Native.LastError()) ?? "Clash detection failed.";
+            var firstReport = reportA == 0 ? null : GeometryDiagnosticReport.Read(reportA);
+            var secondReport = reportB == 0 ? null : GeometryDiagnosticReport.Read(reportB);
+            if (status != 0)
+            {
+                // Status 10 is a clash limit even without diagnostics. Other statuses can occur in either phase.
+                var lastPreparation = shared ? firstReport : secondReport;
+                if (status == 10 || lastPreparation is { Failure: null })
+                {
+                    if (status == 7) throw new OperationCanceledException(message, token);
+                    throw new IfcException(message, status);
+                }
+                var failed = firstReport?.Failure is not null ? firstReport : secondReport;
+                throw IfcGeometryException.From(status, message, failed, token);
+            }
+            return IfcClashReport.Read(report, firstReport, shared ? firstReport : secondReport, fallbacks);
+        }
+        finally
+        {
+            if (reportB != 0) Native.GeometryReportClose(reportB);
+            if (reportA != 0) Native.GeometryReportClose(reportA);
+            if (report != 0) ClashNative.ReportClose(report);
+        }
+    }
+
+    // Native identifiers fold ASCII letters only. Unicode case folding could merge distinct roots.
+    private static bool SameIdentifier(byte[]? a, byte[]? b)
+    {
+        static int Fold(byte c) => c is >= (byte)'A' and <= (byte)'Z' ? c + ('a' - 'A') : c;
+        if (a is null || b is null) return a == b;
+        if (a.Length != b.Length) return false;
+        for (var i = 0; i < a.Length; i++)
+            if (Fold(a[i]) != Fold(b[i])) return false;
+        return true;
     }
 }
 
@@ -217,12 +312,22 @@ internal struct NativeClashOptions
     public ulong SetACount;
     public nint SetB;
     public ulong SetBCount;
+
+    internal unsafe void BindSets(ulong* a, int? countA, ulong* b, int? countB)
+    {
+        SetFlags = (countA.HasValue ? 1u : 0) | (countB.HasValue ? 2u : 0);
+        SetA = (nint)a; SetACount = (ulong)(countA ?? 0);
+        SetB = (nint)b; SetBCount = (ulong)(countB ?? 0);
+    }
 }
 
 internal static partial class ClashNative
 {
     [LibraryImport(Native.Library, EntryPoint = "slopifc_native_clash_detect")]
     internal static partial uint Detect(nint file, GeometryHandle geometry, in NativeClashOptions options, nint token, out nint report);
+    [LibraryImport(Native.Library, EntryPoint = "slopifc_native_clash_detect_selected")]
+    internal static unsafe partial uint DetectSelected(nint file, in NativeGeometryOptionsV2 a, NativeGeometryOptionsV2* b,
+        in NativeClashOptions options, nint token, out nint report, out nint reportA, out nint reportB, out ulong openingFallbacks);
     [LibraryImport(Native.Library, EntryPoint = "slopifc_native_clash_report_json")]
     internal static partial uint ReportJson(nint report, out NativeText text);
     [LibraryImport(Native.Library, EntryPoint = "slopifc_native_clash_report_close")]
