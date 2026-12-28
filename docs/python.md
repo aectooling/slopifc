@@ -333,11 +333,13 @@ with model.transaction() as tx:
     })
 ```
 
-Supply one owner ID, its matching object placement ID and a local XYZ
+Supply one owning `IfcElement` ID, its matching object placement ID and a local XYZ
 position in model units per port. Repeat both IDs for multiple ports on
 one element. The caller supplies the placement because staged products are
 private until publication. The builder checks consistency across repeated
-owners. It does not look up the element to verify that placement.
+owners. It does not verify element membership or placement ownership.
+Native reference checks enforce the schema attribute types, which allow
+the broader `IfcObjectDefinition` for a modern nest owner.
 Optional directions are nonzero local Z vectors. Omit the column for
 default axes. Equal frames share geometry within a call. Each port has
 its own local placement. Lists and NumPy arrays work as columns.
@@ -349,8 +351,14 @@ Modern schemas get one `IfcRelNests` per distinct owner in the call, in
 first-seen order, with members in input order.
 
 Optional `connections` are zero-based pairs of port rows in this call,
-ordered from RelatingPort to RelatedPort. A port may appear once in each
-role and cannot connect to itself. Each pair creates an `IfcRelConnectsPorts`.
+ordered from RelatingPort to RelatedPort on **different elements**. Each
+port may appear once in each role. For these ordinary directed connections,
+the relating port must allow SOURCE and the related port must allow SINK.
+SOURCEANDSINK permits either role. Explicit predefined types and system
+types must match across the pair. Omitted values, `None` and NOTDEFINED
+impose no constraint and are never inferred. The builder checks these
+rules before staging. It does not check geometric alignment or model
+internal flow paths. Each pair creates an `IfcRelConnectsPorts`.
 The returned `PortIds` contains `row_ids`, `placement_ids`, `attachment_ids`
 and `connection_ids` in those orders. All IDs are provisional. A staging
 error aborts the transaction, including earlier work. Native typed creation

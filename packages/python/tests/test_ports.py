@@ -130,3 +130,64 @@ def test_native_failure_after_placements_aborts_everything(monkeypatch):
                 with pytest.raises(ifc.IfcEditError, match="duplicate_global_id"):
                     tx.add_ports(dict(owners=[999] * 2, owner_placements=[998] * 2, positions=[[0, 0, 0]] * 2))
         assert len(model) == 0
+
+
+@pytest.mark.parametrize("schema", ["IFC2X3", "IFC4", "IFC4X3_ADD2"])
+@pytest.mark.parametrize("changes, error", [
+    (dict(owners=[10, Ref(10)], owner_placements=[12, 12]), "different elements"),
+    (dict(flow_directions=["SOURCE", "source"]), "flow_directions"),
+    (dict(flow_directions=["sink", "SINK"]), "flow_directions"),
+    (dict(flow_directions=["SINK", "SOURCE"]), "flow_directions"),
+    (dict(flow_directions=["SINK", None]), "flow_directions"),
+    (dict(flow_directions=["SOURCEANDSINK", "SOURCE"]), "flow_directions"),
+    (dict(connections=[(0, 1), (0, 1)]), "repeated source"),
+])
+def test_connection_refusal_precedes_geometry(schema, changes, error, monkeypatch):
+    columns = dict(owners=[10, 11], owner_placements=[12, 13], owner_history=14,
+                   positions=[[0, 0, 0]] * 2, connections=[(0, 1)], flow_directions=["SOURCE", "SINK"])
+    columns.update(changes)
+    monkeypatch.setattr(_ports, "_axes", lambda *_: pytest.fail("staged geometry before checking pairs"))
+    with ifc.create(schema) as model:
+        with pytest.raises(ifc.TransactionAbortedError):
+            with model.transaction() as tx:
+                tx.create_typed("IfcCartesianPoint", ([0., 0., 0.],))
+                with pytest.raises(ifc.IfcEditError, match=r"connections\[\d+\].*" + error):
+                    tx.add_ports(columns)
+        assert len(model) == 0
+
+
+@pytest.mark.parametrize("schema", ["IFC4", "IFC4X3_ADD2"])
+@pytest.mark.parametrize("name, values", [
+    ("predefined_types", ["pipe", "DUCT"]),
+    ("system_types", ["CHILLEDWATER", "ventilation"]),
+])
+def test_conflicting_port_types(schema, name, values, monkeypatch):
+    monkeypatch.setattr(_ports, "_axes", lambda *_: pytest.fail("staged geometry before checking pairs"))
+    with ifc.create(schema) as model:
+        with pytest.raises(ifc.IfcEditError, match=r"connections\[0\].*" + name), model.transaction() as tx:
+            tx.add_ports(dict(owners=[10, 11], owner_placements=[12, 13], positions=[[0, 0, 0]] * 2,
+                              connections=[(0, 1)], **{name: values}))
+        assert len(model) == 0
+
+
+@pytest.mark.parametrize("flows", [
+    None, [None, "SINK"], ["SOURCE", "NOTDEFINED"], ["SOURCEANDSINK", "SINK"],
+    ["SOURCE", "SOURCEANDSINK"], ["SOURCEANDSINK", "SOURCEANDSINK"],
+])
+def test_unspecified_and_bidirectional_connections(flows):
+    with ifc.create("IFC4") as model:
+        b = model.bootstrap("P", spatial=dict(site="S", building="B", storey="G")).created_ids.bootstrap
+        with model.transaction() as tx:
+            pipes = tx.add_products(dict(type_names=["IfcPipeSegment"] * 2, containers=[b.storey] * 2,
+                                         placements=[[0, 0, 0], [0, 0, 1]], items=[], item_offsets=[0, 0, 0]))
+            columns = dict(owners=pipes.row_ids, owner_placements=pipes.placement_ids,
+                           positions=[[0, 0, 0]] * 2, connections=[(0, 1)],
+                           predefined_types=["pipe", "NOTDEFINED"], system_types=[None, "CHILLEDWATER"])
+            if flows is not None:
+                columns["flow_directions"] = iter(flows)
+            ids = tx.add_ports(columns)
+        assert len(ids.connection_ids) == 1
+        ports = [model.by_id(i) for i in ids.row_ids]
+        assert [p.FlowDirection for p in ports] == (flows or [None, None])
+        assert [p.PredefinedType for p in ports] == ["PIPE", "NOTDEFINED"]
+        assert [p.SystemType for p in ports] == [None, "CHILLEDWATER"]

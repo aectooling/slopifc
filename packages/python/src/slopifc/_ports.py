@@ -126,27 +126,36 @@ def _attributes(columns, schema, count):
                        ("system_types", "IfcDistributionSystemEnum")])
     elif "predefined_types" in columns or "system_types" in columns:
         raise _invalid("IFC2X3 ports have no predefined_types or system_types")
+    encoded, literals = [], {}
     for name, enum in fields:
         if name not in columns:
-            yield [_B_OMITTED] * count
+            encoded.append([_B_OMITTED] * count)
             continue
-        allowed = set(ifc_enumeration_values(enum, schema)) if enum else None
+        allowed = {v: v for v in ifc_enumeration_values(enum, schema)} if enum else None
         cache = {None: _B_OMITTED}
-        encoded = []
-        for i, value in enumerate(_column(columns, name, count)):
+        values = _column(columns, name, count)
+        for i, value in enumerate(values):
             if value is not None and not isinstance(value, str):
                 raise _invalid(f"{name}[{i}] must be a string or None")
+            if enum and value is not None:
+                try:
+                    value = values[i] = allowed[value.upper()]
+                except KeyError:
+                    raise _invalid(f"invalid {name}[{i}]: {value!r}") from None
             if value not in cache:
-                if enum and value.upper() not in allowed:
-                    raise _invalid(f"invalid {name}[{i}]: {value!r}")
-                cache[value] = encode_value(Enumeration(value.upper()) if enum else value)
-            encoded.append(cache[value])
-        yield encoded
+                cache[value] = encode_value(Enumeration(value) if enum else value)
+        if enum:
+            literals[name] = values
+        encoded.append([cache[value] for value in values])
+    return encoded, literals
 
 
-def _pairs(columns, count):
+def _pairs(columns, owners, literals):
     from .edit import _invalid
 
+    count = len(owners)
+    flows = literals.get("flow_directions")
+    types = [(name, literals[name]) for name in ("predefined_types", "system_types") if name in literals]
     outgoing, incoming = set(), set()
     if "connections" in columns:
         for i, pair in enumerate(_column(columns, "connections")):
@@ -157,6 +166,17 @@ def _pairs(columns, count):
                 raise _invalid(f"connections[{i}] requires two valid zero-based row indices")
             if a == b or a in outgoing or b in incoming:
                 raise _invalid(f"connections[{i}] self connection or repeated source/target")
+            if owners[a] == owners[b]:
+                raise _invalid(f"connections[{i}] rows {a} and {b} must belong to different elements")
+            if flows is not None:
+                if flows[a] == "SINK":
+                    raise _invalid(f"connections[{i}] flow_directions[{a}] cannot be SINK on the relating port")
+                if flows[b] == "SOURCE":
+                    raise _invalid(f"connections[{i}] flow_directions[{b}] cannot be SOURCE on the related port")
+            for name, values in types:
+                left, right = values[a], values[b]
+                if left != right and left not in (None, "NOTDEFINED") and right not in (None, "NOTDEFINED"):
+                    raise _invalid(f"connections[{i}] incompatible {name} at rows {a} and {b}: {left} and {right}")
             outgoing.add(a)
             incoming.add(b)
             yield int(a), int(b)
@@ -210,8 +230,9 @@ def stage_ports(tx, columns):
         if group and parents[group[0]] != parents[i]:
             raise _invalid(f"inconsistent owner_placements[{i}]")
         group.append(i)
-    pairs = list(_pairs(columns, n))
-    names, *enums = _attributes(columns, schema, n)
+    (names, *enums), literals = _attributes(columns, schema, n)
+    pairs = list(_pairs(columns, owners, literals))
+    del literals
     directions = _vectors(columns, "directions", n) if "directions" in columns else [None] * n
     frames = {}
     indices = [frames.setdefault(frame, len(frames)) for frame in zip(_vectors(columns, "positions", n), directions, strict=True)]
