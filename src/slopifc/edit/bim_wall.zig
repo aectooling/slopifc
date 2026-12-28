@@ -910,6 +910,46 @@ fn wallGeometryChanged(a: Wall, b: Wall) bool {
         !near(a.ends.skew[1], b.ends.skew[1]);
 }
 
+// Sweep the final footprints along the host, so ordinary spaced partitions
+// need no polygon tests. A follower may cross another behind the cut face.
+const NeighbourFootprint = struct {
+    id: u64,
+    changed: bool,
+    points: [4]XY,
+    low: f64,
+    high: f64,
+    bottom: f64,
+    top: f64,
+
+    fn init(id: u64, wall: Wall, changed: bool, axis: XY) NeighbourFootprint {
+        const points = wall.corners();
+        var low = common.dot(points[0], axis);
+        var high = low;
+        for (points[1..]) |p| {
+            const x = common.dot(p, axis);
+            low = @min(low, x);
+            high = @max(high, x);
+        }
+        return .{ .id = id, .changed = changed, .points = points, .low = low, .high = high, .bottom = wall.base_z, .top = wall.base_z + wall.height };
+    }
+
+    fn less(_: void, a: NeighbourFootprint, b: NeighbourFootprint) bool {
+        return a.low < b.low;
+    }
+
+    fn validate(g: *const Graph, neighbours: []NeighbourFootprint) !void {
+        std.sort.heap(NeighbourFootprint, neighbours, {}, less);
+        for (neighbours, 0..) |a, i| {
+            for (neighbours[i + 1 ..]) |b| {
+                if (b.low >= a.high) break;
+                if ((!a.changed and !b.changed) or a.id == b.id) continue;
+                if (a.top <= b.bottom or b.top <= a.bottom) continue;
+                if (try hasAreaOverlap(g.a, &a.points, &b.points)) return error.AmbiguousWallJunction;
+            }
+        }
+    }
+};
+
 fn sortedIds(ids: []u64) []const u64 {
     std.sort.heap(u64, ids, {}, std.sort.asc(u64));
     var n: usize = 0;
@@ -958,6 +998,8 @@ pub fn updateWall(g: *const Graph, i: WallUpdate) !WallUpdateResult {
         }
     } else if (initial_joints.len != 0) {
         var queue: std.ArrayList(PendingJoint) = .empty;
+        const check_siblings = keep and plan_changed and initial_joints.len > 1;
+        var neighbours: std.ArrayList(NeighbourFootprint) = .empty;
         // Resolve the edited wall's ends before checking stems against its
         // final extent. Leave the original traversal order alone by default.
         const passes: usize = if (keep) 2 else 1;
@@ -992,7 +1034,7 @@ pub fn updateWall(g: *const Graph, i: WallUpdate) !WallUpdateResult {
                     if (@max(updated.base_z, other.base_z) < @min(updated.base_z + updated.height, other.base_z + other.height)) continue;
                 } else |err| {
                     if (err == error.OutOfMemory) return err;
-                    continue;
+                    if (!keep) continue;
                 }
             }
             const before_other: ?Wall = recognizeWall(g, item.j.other_id) catch |err| blk: {
@@ -1006,7 +1048,9 @@ pub fn updateWall(g: *const Graph, i: WallUpdate) !WallUpdateResult {
             if (try tryRejoin(g, item.updated_id, item.j, item.start_changed, item.end_changed, item.thick_changed, keep)) {
                 if (before_other) |bo| {
                     if (recognizeWall(g, item.j.other_id)) |after_other| {
-                        if (wallGeometryChanged(bo, after_other)) {
+                        const moved = wallGeometryChanged(bo, after_other);
+                        if (check_siblings) try neighbours.append(g.a, .init(item.j.other_id, after_other, moved, w.x_dir[0..2].*));
+                        if (moved) {
                             if (item.j.other_id != i.wall_id) try changed.append(g.a, item.j.other_id);
                             const p_start_changed = !near(bo.start_local[0], after_other.start_local[0]) or !near(bo.start_local[1], after_other.start_local[1]);
                             const p_end_changed = !near(bo.end_local[0], after_other.end_local[0]) or !near(bo.end_local[1], after_other.end_local[1]);
@@ -1027,6 +1071,11 @@ pub fn updateWall(g: *const Graph, i: WallUpdate) !WallUpdateResult {
                 }
                 continue;
             }
+            if (check_siblings) {
+                if (before_other) |other| {
+                    if (other.storey_id == w.storey_id) try neighbours.append(g.a, .init(item.j.other_id, other, false, w.x_dir[0..2].*));
+                }
+            }
             try g.o.?.delete(g.base, try deps.properties.rowFor(g.o.?, g.base, item.j.rel));
             if (item.updated_id == i.wall_id) try parted.append(g.a, item.j.other_id);
             if (item.j.other_id == i.wall_id) try parted.append(g.a, item.updated_id);
@@ -1037,6 +1086,7 @@ pub fn updateWall(g: *const Graph, i: WallUpdate) !WallUpdateResult {
             if (try squareWallEnd(g, item.updated_id, item.j.wall_end, .best_effort) and item.updated_id != i.wall_id)
                 try changed.append(g.a, item.updated_id);
         }
+        if (check_siblings and changed.items.len != 0) try NeighbourFootprint.validate(g, neighbours.items);
     }
     const parted_from = sortedIds(parted.items);
     return .{

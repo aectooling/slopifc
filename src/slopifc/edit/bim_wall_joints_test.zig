@@ -382,8 +382,88 @@ test "issue #231: an unspecified connection end is reported without inferring a 
     try t.expectEqualSlices(u64, &.{stem}, (try m.update(.{ .wall_id = host, .joints = .part })).parted_from);
 }
 
-test "issue #231: part refuses an unreadable mitre with a Clearance representation atomically" {
+test "issue #231: final skew followers respect clearance and elevation in either join order" {
+    for ([_]bool{ false, true }) |reverse| {
+        var m: Model = undefined;
+        try m.init();
+        defer m.deinit();
+        const host = try m.wall(.{ 0, 0 }, .{ 10, 0 }, 0.2);
+        const a = try m.wall(.{ 4, 0 }, .{ 0, 4 }, 0.2);
+        const b = try m.wall(.{ 6, 0 }, .{ 10, 4 }, 0.2);
+        _ = try m.join(host, if (reverse) b else a, .t_butt);
+        _ = try m.join(host, if (reverse) a else b, .t_butt);
+        _ = try m.overlay.commit(m.g.base);
+        const safe = try m.update(.{ .wall_id = host, .start = .{ 0, -0.9 }, .end = .{ 10, -0.9 }, .joints = .keep });
+        try t.expectEqualSlices(u64, &.{ a, b }, safe.changed);
+        try t.expectEqual(0, safe.parted_from.len);
+        _ = try m.overlay.undo();
+        const revision = m.overlay.revision;
+        const cursor = m.overlay.cursor;
+        const history = m.overlay.history.items.len;
+        const before = try writer.buffered(t.allocator, m.g.base, &m.overlay);
+        defer t.allocator.free(before.bytes);
+        const move: bim.WallUpdate = .{ .wall_id = host, .start = .{ 0, -1.1 }, .end = .{ 10, -1.1 }, .joints = .keep };
+        try t.expectError(error.AmbiguousWallJunction, m.update(move));
+        try t.expect(m.overlay.pending == null);
+        try t.expectEqual(revision, m.overlay.revision);
+        try t.expectEqual(cursor, m.overlay.cursor);
+        try t.expectEqual(history, m.overlay.history.items.len);
+        const after = try writer.buffered(t.allocator, m.g.base, &m.overlay);
+        defer t.allocator.free(after.bytes);
+        try t.expectEqualStrings(before.bytes, after.bytes);
+        _ = try m.overlay.redo();
+        _ = try m.overlay.undo();
+        _ = try m.update(.{ .wall_id = a, .height = 1, .joints = .keep });
+        _ = try m.update(.{ .wall_id = b, .base_z = 1, .height = 2, .joints = .keep });
+        const separated = try m.update(move);
+        try t.expectEqualSlices(u64, &.{ a, b }, separated.changed);
+        try t.expectEqual(0, separated.parted_from.len);
+    }
+}
+
+fn addClearance(m: *Model, b: u64) !void {
     const common = @import("bim_common.zig");
+    const shape = try m.g.link(b, 6);
+    const reps = try m.g.refs(shape, 2);
+    const items = try m.g.a.alloc(ctx.Value, reps.len + 1);
+    for (reps, 0..) |rep, k| items[k] = ctx.ref(rep);
+    const solid = try common.box(&m.g, .{ 0, 0.5, 0 }, 0.9, 1, 2.1);
+    const context = try ctx.resolve(&m.g, m.storey);
+    items[reps.len] = try common.shape(&m.g, 0, context.body_context, "Clearance", "SweptSolid", &.{ctx.ref(solid)});
+    try m.g.set(shape, 2, ctx.list(items));
+}
+
+test "issue #231: vertical keep reports unreadable neighbours without rewriting their geometry" {
+    var m: Model = undefined;
+    try m.init();
+    defer m.deinit();
+    const host = try m.wall(.{ 0, 0 }, .{ 10, 0 }, 0.2);
+    const a = try m.wall(.{ 4, 0 }, .{ 0, 4 }, 0.2);
+    const b = try m.wall(.{ 6, 0 }, .{ 10, 4 }, 0.2);
+    const ra = try m.join(host, a, .t_butt);
+    const rb = try m.join(host, b, .t_butt);
+    try addClearance(&m, b);
+    _ = try m.overlay.commit(m.g.base);
+    const shape = try m.g.link(b, 6);
+    const reps = try m.g.refs(shape, 2);
+    const placement = try m.g.link(b, 5);
+    const legacy = try m.update(.{ .wall_id = host, .base_z = 5 });
+    try t.expectEqualSlices(u64, &.{a}, legacy.parted_from);
+    try t.expectEqual(b, try m.g.link(rb, 6));
+    _ = try m.overlay.undo();
+    const result = try m.update(.{ .wall_id = host, .base_z = 5, .joints = .keep });
+    try t.expectEqualSlices(u64, &.{ a, b }, result.left_behind);
+    try t.expectEqualSlices(u64, &.{ a, b }, result.parted_from);
+    try t.expectEqual(0, result.changed.len);
+    try t.expect(m.g.lookup(ra) == null and m.g.lookup(rb) == null);
+    try t.expectEqual(placement, try m.g.link(b, 5));
+    try t.expectEqual(shape, try m.g.link(b, 6));
+    try t.expectEqualSlices(u64, reps, try m.g.refs(shape, 2));
+    _ = try m.overlay.undo();
+    try t.expectEqual(b, try m.g.link(rb, 6));
+}
+
+test "issue #231: part refuses an unreadable mitre with a Clearance representation atomically" {
     var m: Model = undefined;
     try m.init();
     defer m.deinit();
@@ -397,14 +477,7 @@ test "issue #231: part refuses an unreadable mitre with a Clearance representati
     _ = try m.overlay.undo();
 
     try m.overlay.begin();
-    const shape = try m.g.link(b, 6);
-    const reps = try m.g.refs(shape, 2);
-    const items = try m.g.a.alloc(ctx.Value, reps.len + 1);
-    for (reps, 0..) |rep, k| items[k] = ctx.ref(rep);
-    const solid = try common.box(&m.g, .{ 0, 0.5, 0 }, 0.9, 1, 2.1);
-    const context = try ctx.resolve(&m.g, m.storey);
-    items[reps.len] = try common.shape(&m.g, 0, context.body_context, "Clearance", "SweptSolid", &.{ctx.ref(solid)});
-    try m.g.set(shape, 2, ctx.list(items));
+    try addClearance(&m, b);
     _ = try m.overlay.commit(m.g.base);
     const revision = m.overlay.revision;
     const before = try writer.buffered(t.allocator, m.g.base, &m.overlay);
