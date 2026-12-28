@@ -48,7 +48,7 @@ fn vertex(p: *Placements, id: u64) !polyline.Point {
     return polyline.Point.read(try attribute(p, row, 0)) orelse error.Unsupported;
 }
 
-fn stationFrame(p: *Placements, expr: pin.Row) !Frame {
+fn stationFrame(p: *Placements, expr: pin.Row, large: *bool) !Frame {
     const distance = polyline.distanceMeasure(try attribute(p, expr, 0)) orelse return error.Unsupported;
     var lookup = polyline.Station.init(distance) orelse return error.Unsupported;
     const line = try resolve(p, try reference(p, expr, 4), "IFCPOLYLINE", 1);
@@ -79,6 +79,12 @@ fn stationFrame(p: *Placements, expr: pin.Row) !Frame {
     const f = lookup.frame orelse return error.Unsupported;
     // Offsets are in the station frame, before the optional axes.
     const offsets = polyline.Position{ try offset(p, expr, 3), try offset(p, expr, 1), try offset(p, expr, 2) };
+    // A distant endpoint may only supply a direction. Bound the travel
+    // and its starting point, then both operands of the offset translation.
+    large.* = p.largeLength(distance.value);
+    for (start.coords) |v| large.* = large.* or p.largeLength(v);
+    for (f.origin) |v| large.* = large.* or p.largeLength(v.hi);
+    for (offsets) |v| large.* = large.* or p.largeLength(v.hi);
     const origin = polyline.translate(f.origin, f.axes, offsets);
     for (origin) |v| if (!std.math.isFinite(@as(f64, @floatCast(v.hi)))) return error.Unsupported;
     return .{ .origin = origin, .axes = f.axes };
@@ -101,11 +107,11 @@ fn orientation(p: *Placements, row: pin.Row, linear: bool) !Frame {
     return p.oriented(@splat(.{}), axis, ref) orelse error.Unsupported;
 }
 
-pub fn evaluate(p: *Placements, row: pin.Row) !Frame {
+pub fn evaluate(p: *Placements, row: pin.Row, large: *bool) !Frame {
     try checkRow(p, row, 3);
     const position = try resolve(p, try reference(p, row, 1), "IFCAXIS2PLACEMENTLINEAR", 3);
     const expr = try resolve(p, try reference(p, position, 0), "IFCPOINTBYDISTANCEEXPRESSION", 5);
-    const station = try stationFrame(p, expr);
+    const station = try stationFrame(p, expr, large);
     // An optional CartesianPosition is redundant when the station is
     // evaluable. Never use it to conceal an unsupported or broken curve.
     const cartesian = try attribute(p, row, 2);

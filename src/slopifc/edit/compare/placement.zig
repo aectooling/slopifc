@@ -96,8 +96,14 @@ pub const Result = struct {
     /// A memo hit must not bypass the chain depth limit.
     height: u16 = 0,
     transform: Frame = .{},
+    has_linear: bool = false,
+    large_translation: bool = false,
     /// The placement row that stopped the evaluation, for locators.
     at: u64 = 0,
+
+    pub fn uncertainOrigin(self: *const Result) bool {
+        return self.has_linear and self.large_translation;
+    }
 
     /// Only narrow a product's composed frame when formatting its report.
     pub fn reported(self: *const Result) Transform {
@@ -105,7 +111,7 @@ pub const Result = struct {
     }
 };
 
-const Pending = struct { row: pin.Row, local: Frame };
+const Pending = struct { row: pin.Row, local: Frame, large: bool };
 
 const BasisKey = struct { axis: ?u32, ref: ?u32, dimension: usize };
 
@@ -162,7 +168,7 @@ pub const Placements = struct {
                 result = try self.store(row.slot, .{ .status = .unsupported, .height = result.height, .at = row.id });
                 continue;
             };
-            result = try self.finish(row, composed, result.height);
+            result = try self.finish(row, composed, result.height, result.has_linear, result.large_translation or entry.value.large);
         }
         return result;
     }
@@ -182,25 +188,43 @@ pub const Placements = struct {
             self.visits += 1;
             try self.work.charge(1, borrow);
             const invalid: Result = .{ .status = .unsupported, .at = id };
-            const local = self.relative(row) catch |err| switch (err) {
+            var large = false;
+            const local = self.relative(row, &large) catch |err| switch (err) {
                 error.Unsupported => return self.store(row.slot, invalid),
                 else => return err,
             };
             const raw = borrow.attribute(row, 0) orelse return self.store(row.slot, invalid);
             const parent = lazy.scan(raw) orelse return self.store(row.slot, invalid);
-            if (parent.kind == .omitted) return self.finish(row, local, 0);
+            if (parent.kind == .omitted) return self.finish(row, local, 0, false, large);
+            for (local.origin) |v| large = large or self.largeLength(v.hi);
             if (parent.kind != .ref) return self.store(row.slot, invalid);
-            try self.active.put(self.allocator, row.slot, .{ .row = row, .local = local });
+            try self.active.put(self.allocator, row.slot, .{ .row = row, .local = local, .large = large });
             id = parent.ref;
         }
     }
 
-    fn finish(self: *Placements, row: pin.Row, transform: Frame, height: u16) !Result {
+    // Extending a short span amplifies errors in endpoint subtraction.
+    // Bound both the model coordinates used for that subtraction and the
+    // physical travel. Keep the flag even when later translations cancel.
+    pub fn largeLength(self: *const Placements, value: f128) bool {
+        const magnitude = @abs(@as(f64, @floatCast(value)));
+        return magnitude >= 1e20 or magnitude * self.length_scale >= 1e14;
+    }
+
+    fn finish(self: *Placements, row: pin.Row, transform: Frame, height: u16, parent_linear: bool, large: bool) !Result {
+        var large_translation = large;
         for (transform.origin) |v| {
+            large_translation = large_translation or self.largeLength(v.hi);
             if (!std.math.isFinite(@as(f64, @floatCast(v.hi)) * self.length_scale))
                 return self.store(row.slot, .{ .status = .unsupported, .at = row.id, .height = height });
         }
-        const result: Result = .{ .status = .ok, .transform = transform, .height = height };
+        const result: Result = .{
+            .status = .ok,
+            .transform = transform,
+            .height = height,
+            .has_linear = parent_linear or !self.table.is(row.type_id, self.table.ids.local_placement),
+            .large_translation = large_translation,
+        };
         if (self.census_seen) |seen| {
             if (self.table.is(row.type_id, self.table.ids.local_placement) and !seen.isSet(row.slot)) {
                 seen.set(row.slot);
@@ -210,7 +234,7 @@ pub const Placements = struct {
         return self.store(row.slot, result);
     }
 
-    fn relative(self: *Placements, row: pin.Row) !Frame {
+    fn relative(self: *Placements, row: pin.Row, large: *bool) !Frame {
         if (self.table.is(row.type_id, self.table.ids.local_placement)) {
             var attrs = self.borrow.attributes(row);
             _ = attrs.next() orelse return error.Unsupported;
@@ -218,7 +242,7 @@ pub const Placements = struct {
             if (attrs.next() != null) return error.Unsupported;
             return self.localAxis(raw) orelse error.Unsupported;
         }
-        if (std.mem.eql(u8, self.table.typeName(row.type_id), "IFCLINEARPLACEMENT")) return linear.evaluate(self, row);
+        if (std.mem.eql(u8, self.table.typeName(row.type_id), "IFCLINEARPLACEMENT")) return linear.evaluate(self, row, large);
         return error.Unsupported;
     }
 

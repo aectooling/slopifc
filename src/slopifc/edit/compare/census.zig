@@ -273,10 +273,9 @@ pub const Census = struct {
                 try control.rows(.traversal, i);
                 if (!table.flagsOf(root.type_id).product) continue;
                 const row: pin.Row = .{ .slot = root.slot, .id = root.id, .type_id = root.type_id };
-                switch ((try placements.ofProduct(row)).status) {
-                    .ok, .absent => {},
-                    else => try unresolved.put(a, root.slot, {}),
-                }
+                const pl = try placements.ofProduct(row);
+                if (pl.uncertainOrigin() or (pl.status != .ok and pl.status != .absent))
+                    try unresolved.put(a, root.slot, {});
             }
         }
 

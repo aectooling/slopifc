@@ -85,6 +85,21 @@ printed origins. Incompatible length units leave placement unresolved.
 
 ## Coverage and limits
 
+For chains containing a linear placement, comparison requires translation
+magnitudes below both 1e14 metres and 1e20 model units. It checks the
+station distance, each component of the polyline start, station origin
+and offsets, and each relative and composed origin in the chain, even
+when later translations cancel. These conservative limits allow travel
+of 1e12 metres in projects using metres through micrometres. Extending a
+short segment can amplify rounding in the difference between its endpoints.
+At extreme distances even a metre of lateral offset can disappear.
+
+Outside these limits the placement is unresolved (`unsupported`) unless
+the basis alone proves a change or only one product has a placement.
+The limits do not apply to direction ratios, endpoints used only to
+establish direction, unused vertices or chains of local placements alone.
+They apply only to comparison. Geometry preparation is unchanged.
+
 Other basis curves, parameter-valued stations, grids, invalid references,
 zero-length segments, a vertical tangent at the station, unusable directions
 and out-of-range distances leave placement unresolved. The comparison checks

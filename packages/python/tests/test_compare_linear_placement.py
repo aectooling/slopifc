@@ -459,6 +459,57 @@ def test_linear_default_reference_uses_step_angular_cutoff(ratio, use_x):
     assert default[1, 0] == pytest.approx(-1 if use_x else 1)
 
 
+@pytest.mark.parametrize("split", [False, True])
+def test_extreme_linear_translation_is_unresolved(split):
+    # A metre disappears on the diagonal at 1e110. At 1e61, inserting
+    # an exact midpoint can instead manufacture a nanometre-scale move.
+    distance = "1.E61" if split else "1.E110"
+    source = LAMP.replace("100.,0.,0.", f"{distance},{distance},0.").replace("(10.)", f"({distance})")
+    if split:
+        source = extra("""#10=IFCCARTESIANPOINT((1.E61,4.E61,0.));
+#11=IFCCARTESIANPOINT((5.E60,5.E60,0.));
+#12=IFCPOLYLINE((#2,#11,#3,#10));""", source.replace("#2,#3", "#2,#3,#10"))
+    source = extra(f"""#13=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE({distance}),{'$' if split else '1.'},$,$,#{12 if split else 4});
+#14=IFCAXIS2PLACEMENTLINEAR(#13,$,$);
+#15=IFCLINEARPLACEMENT($,#14,$);""", source)
+    target = source.replace("$,#8,$", "$,#15,$")
+    for left, right in [(source, target), (target, source)]:
+        row, = independent(left, right, unresolved=1)
+        assert row["kind"] == "unsupported"
+    with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as base:
+        model.commit([(9, 5, Ref(15))])
+        with model.acquire_view() as edited:
+            for left, right in [(base, edited), (base, edited), (edited, base), (base, base)]:
+                row, = revisions(left, right, unresolved=1, indexed=True)
+                assert row["kind"] == "unsupported"
+
+
+def test_extreme_translation_before_cancellation():
+    source = LAMP.replace("(10.),$,$,$", "(1.E61),$,$,-1.E61")
+    independent(source, source, unresolved=1)
+    parents = extra("""#10=IFCCARTESIANPOINT((1.E61,0.,0.));
+#11=IFCCARTESIANPOINT((-1.E61,0.,0.));
+#12=IFCAXIS2PLACEMENT3D(#10,$,$);
+#13=IFCAXIS2PLACEMENT3D(#11,$,$);
+#14=IFCLOCALPLACEMENT($,#12);
+#15=IFCLOCALPLACEMENT(#14,#13);""", LAMP.replace("($,#7,$)", "(#15,#7,$)"))
+    independent(parents, parents, unresolved=1)
+    independent(LAMP, LAMP.replace("100.,0.,0.", "1.E110,0.,0."))
+
+
+@pytest.mark.parametrize(("prefix", "station", "unresolved"), [
+    ("$", "1.E14", 1),
+    (".MICRO.", "1.E18", 0),
+    (".NANO.", "1.E20", 1),
+])
+def test_linear_translation_limits_in_metres_and_model_units(prefix, station, unresolved):
+    source = extra(f"""#30=IFCUNITASSIGNMENT((#31));
+#31=IFCSIUNIT(*,.LENGTHUNIT.,{prefix},.METRE.);""",
+                   LAMP.replace("'Path',$,$,$,$,$,$", "'Path',$,$,$,$,$,#30")
+                   .replace("(10.)", f"({station})"))
+    independent(source, source, unresolved=unresolved)
+
+
 @pytest.mark.parametrize("power", [82, 83, 93, 94, 140])
 def test_large_station_crosses_bend_in_last_significant_digit(power):
     # The allowance and station grid scales become negative at 83 and 94.
@@ -680,6 +731,50 @@ def test_valid_rescaling_mixed_chain_and_omitted_reference():
     independent(omitted, omitted.replace("(#6,#10,$)", "(#6,#10,#11)"))
 
 
+def test_linear_child_uses_scaled_2d_parent():
+    source = extra("""#10=IFCCARTESIANPOINT((4.,5.));
+#11=IFCDIRECTION((0.,1.E-13));
+#12=IFCAXIS2PLACEMENT2D(#10,#11);
+#13=IFCLOCALPLACEMENT($,#12);""",
+                   LAMP.replace("PLACEMENT($,#7", "PLACEMENT(#13,#7"))
+    independent(source, source.replace("1.E-13", "1."))
+    actual = prepared_linear_matrix(source)
+    assert actual[:3, 0] == pytest.approx([0, 1, 0])
+    assert actual[:3, 3] == pytest.approx([4, 15, 0])
+
+
+@pytest.mark.parametrize(("axis", "ref", "projected"), [
+    ("0.,0.,1.", "0.,1.E-13,0.", "0.,1.,0."),
+    ("0.,0.,1.", "0.,1.E160,0.", "0.,1.,0."),
+    ("0.,1.E-13,0.", "2.,0.,0.", "1.,0.,0."),
+    ("1.,1.,1.", "300000000001.,299999999999.,300000000000.", "1.,-1.,0."),
+    ("0.,0.,1.", "0.,0.,0.", None),
+])
+def test_linear_child_uses_local_parent_frame(axis, ref, projected):
+    # The parent rotates both the tangent and the offsets about its own origin.
+    source = extra(f"""#10=IFCCARTESIANPOINT((10.,10.,0.));
+#11=IFCDIRECTION(({axis}));
+#12=IFCDIRECTION(({ref}));
+#13=IFCCARTESIANPOINT((4.,5.,6.));
+#14=IFCAXIS2PLACEMENT3D(#13,#11,#12);
+#15=IFCLOCALPLACEMENT($,#14);""",
+                   LAMP.replace("100.,0.,0.", "10.,0.,0.").replace("#2,#3", "#2,#3,#10")
+                   .replace("(10.),$,$,$", "(7.),1.,2.,3.").replace("PLACEMENT($,#7", "PLACEMENT(#15,#7"))
+    control = source.replace(f"#12=IFCDIRECTION(({ref}))", f"#12=IFCDIRECTION(({projected or '0.,1.,0.'}))")
+    control = control.replace("#11=IFCDIRECTION((0.,1.E-13,0.))", "#11=IFCDIRECTION((0.,1.,0.))")
+    independent(source, control, unresolved=int(projected is None))
+    actual = prepared_linear_matrix(source)
+    if projected is None:
+        # A zero reference remains unsupported but still draws with local X.
+        assert actual[:3, 0] == pytest.approx([1, 0, 0])
+        assert actual[:3, 3] == pytest.approx([14, 6, 8])
+        return
+    assert actual == pytest.approx(prepared_linear_matrix(control), abs=1e-6)
+    if projected == "0.,1.,0.":
+        assert actual[:3, 0] == pytest.approx([0, 1, 0])
+        assert actual[:3, 3] == pytest.approx([3, 15, 8])
+
+
 @pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize(("axis", "ref", "scaled", "projected"), [
     ("1.,1.,1.", "300000000001.,299999999999.,300000000000.",
@@ -699,9 +794,8 @@ def test_nearly_parallel_parent_preserves_projected_direction(local, axis, ref, 
                    .replace("$,#8,$", "$,#15,$"))
     if local:
         source = source.replace("IFCLINEARPLACEMENT($,#7,$)", "IFCLOCALPLACEMENT($,#14)")
-    else:
-        expected = prepared_linear_matrix(source.replace(ref, projected))
-        assert prepared_linear_matrix(source) == pytest.approx(expected, abs=1e-7)
+    expected = prepared_linear_matrix(source.replace(ref, projected))
+    assert prepared_linear_matrix(source) == pytest.approx(expected, abs=1e-7)
     mm = {"geometry_tolerance_metres": 0.001}
     with slopifc.open_for_edit_bytes(source.encode()) as model, model.acquire_view() as base:
         revisions(base, base, indexed=True, **mm)

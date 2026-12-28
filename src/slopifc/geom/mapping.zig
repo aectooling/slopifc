@@ -2088,14 +2088,9 @@ pub const Mat4 = struct {
 pub fn strictAxisPlacementTransform(file: *const IfcFile, placement_id: u64) ?Mat4 {
     const inst = file.byId(placement_id) orelse return null;
     const dimension: usize = if (inst.isType("IFCAXIS2PLACEMENT3D")) 3 else if (inst.isType("IFCAXIS2PLACEMENT2D")) 2 else return null;
-    const origin_id = inst.refIdAt(0) orelse return null;
-    const point = file.byId(origin_id) orelse return null;
-    if (!point.isType("IFCCARTESIANPOINT")) return null;
-    const coords = file.cartesianPointAt(origin_id) orelse return null;
-    if (coords.n != dimension) return null;
-    for (coords.c[0..dimension]) |value| if (!std.math.isFinite(value)) return null;
+    const origin = strictPlacementOrigin(file, inst, dimension) orelse return null;
     var basis = defaultBasis3();
-    basis.origin = coords.c;
+    basis.origin = origin;
     if (dimension == 2) {
         basis.x = strictPlacementDirection(file, inst, 1, 2, .{ 1, 0, 0 }) orelse return null;
         basis.y = .{ -basis.x[1], basis.x[0], 0 };
@@ -2109,6 +2104,36 @@ pub fn strictAxisPlacementTransform(file: *const IfcFile, placement_id: u64) ?Ma
         basis.x = vec.cross(basis.y, basis.z);
     }
     return Mat4.fromBasis(basis);
+}
+
+fn strictPlacementOrigin(file: *const IfcFile, inst: EntityInstance, dimension: usize) ?V3 {
+    const origin_id = inst.refIdAt(0) orelse return null;
+    const point = file.byId(origin_id) orelse return null;
+    if (!point.isType("IFCCARTESIANPOINT")) return null;
+    const coords = file.cartesianPointAt(origin_id) orelse return null;
+    if (coords.n != dimension) return null;
+    for (coords.c[0..dimension]) |value| if (!std.math.isFinite(value)) return null;
+    return coords.c;
+}
+
+// Local parents compose with linear stations. Project their original STEP
+// ratios before rounding to f64, including when inspecting a cached prefix.
+// Keep the permissive reader for malformed placements and representation maps.
+fn localAxisTransform(file: *const IfcFile, inst: EntityInstance) ?Mat4 {
+    if (inst.isType("IFCAXIS2PLACEMENT2D")) {
+        if (strictAxisPlacementTransform(file, inst.id)) |transform| return transform;
+    } else if (inst.isType("IFCAXIS2PLACEMENT3D") and inst.refIdAt(1) != null and inst.refIdAt(2) != null) {
+        if (strictPlacementOrigin(file, inst, 3)) |origin| {
+            if (@import("linear_axis.zig").placementOrientation(file, inst)) |rotation| {
+                var transform = rotation;
+                transform.m[3] = origin[0];
+                transform.m[7] = origin[1];
+                transform.m[11] = origin[2];
+                return transform;
+            }
+        }
+    }
+    return relativeAxisTransform(file, inst);
 }
 
 pub fn strictPlacementDirection(file: *const IfcFile, owner: EntityInstance, index: usize, dimension: usize, default: V3) ?V3 {
@@ -2221,7 +2246,7 @@ const PlacementPrefix = struct {
             const placement = file.byId(next) orelse return .{};
             if (!placement.isType("IFCLOCALPLACEMENT")) return .{};
             const axis = file.refAt(placement, 1) orelse return .{};
-            const transform = relativeAxisTransform(file, axis) orelse return .{};
+            const transform = localAxisTransform(file, axis) orelse return .{};
             if (index == 0) prefix.repeated = transform;
             prefix.append(transform);
             if (prefix.exact == null and prefix.repeated == null) break;
@@ -3266,7 +3291,7 @@ noinline fn linearRelative(file: *const IfcFile, placement: EntityInstance, cach
 
 fn relativePlacement(file: *const IfcFile, placement: EntityInstance) Mat4 {
     if (placement.isType("IFCLINEARPLACEMENT")) return linearRelative(file, placement, null) orelse Mat4.identity();
-    return placementRefTransform(file, file.refAt(placement, 1));
+    return localAxisTransform(file, file.refAt(placement, 1) orelse return Mat4.identity()) orelse Mat4.identity();
 }
 
 /// Brent's cycle detector observes the same parent walk used for composition.
@@ -3371,7 +3396,7 @@ pub fn productPlacementCached(file: *const IfcFile, product: EntityInstance, iss
         if (current.isType("IFCLOCALPLACEMENT")) {
             const relative = file.refAt(current, 1);
             inspectPlacementAttribute(file, current, 1, issues);
-            const transform = if (relative) |position| relativeAxisTransform(file, position) orelse invalid: {
+            const transform = if (relative) |position| localAxisTransform(file, position) orelse invalid: {
                 if (position.isType("IFCAXIS2PLACEMENT3D") or position.isType("IFCAXIS2PLACEMENT2D")) {
                     issues.addDetail(.invalid_placement, .invalid_placement, position.id);
                 } else issues.addDetail(.unsupported_placement, .unsupported_type, position.id);

@@ -1301,6 +1301,7 @@ fn pairQuiet(run: *Run, pair: identity.Pair, l: pin.Row, r: pin.Row, is_product:
             if (!run.length_ok) return false;
             const pl = try ls.placements.ofProduct(l);
             const pr = try rs.placements.ofProduct(r);
+            if (pl.uncertainOrigin() or pr.uncertainOrigin()) return false;
             if (pl.status != pr.status or (pl.status != .ok and pl.status != .absent)) return false;
             if (pl.status == .ok) {
                 const d = placement.frameDelta(&pl.transform, ls.units.placement_scale, &pr.transform, rs.units.placement_scale);
@@ -1657,22 +1658,24 @@ fn placementPair(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: typ
     const pr = try rs.placements.ofProduct(r);
     const products = try result.arena().dupe(u32, &.{product});
     if (pl.status == .absent and pr.status == .absent) return;
-    const bad = pl.status != .ok and pl.status != .absent or (pr.status != .ok and pr.status != .absent);
-    if (bad) {
-        const status = if (pl.status != .ok and pl.status != .absent) pl.status else pr.status;
+    var status = if (pl.status != .ok and pl.status != .absent) pl.status else pr.status;
+    const limit = @max(result.tolerance, placement_floor);
+    if (pl.status == .ok and pr.status == .ok) {
+        const d = placement.frameDelta(&pl.transform, ls.units.placement_scale, &pr.transform, rs.units.placement_scale);
+        // A rotation alone can prove a change even when the origin is unreliable.
+        if (d.basis <= limit) {
+            if (pl.uncertainOrigin() or pr.uncertainOrigin()) {
+                status = .unsupported;
+            } else if (d.translation <= limit) return;
+        }
+    }
+    if (status != .ok and status != .absent) {
         const reason: types.Reason = if (status == .cycle) .cycle_unresolved else .unsupported;
         const e = try result.add(.{ .section = .unresolved, .kind = types.kindOfReason(reason), .method = method, .key = key, .from = fl, .to = tl, .reason = reason, .detail = try std.fmt.allocPrint(result.arena(), "placement {s}", .{@tagName(status)}), .products = products });
         return result.markUnresolved(product, reason, .placement, e);
     }
     const lscale = ls.length_scale orelse 1;
     const rscale = rs.length_scale orelse 1;
-    const limit = @max(result.tolerance, placement_floor);
-    var changed = pl.status != pr.status;
-    if (!changed) {
-        const d = placement.frameDelta(&pl.transform, ls.units.placement_scale, &pr.transform, rs.units.placement_scale);
-        changed = d.translation > limit or d.basis > limit;
-    }
-    if (!changed) return;
     const before_text = if (pl.status == .ok) try transformText(run, pl.reported(), lscale) else "absent";
     const after_text = if (pr.status == .ok) try transformText(run, pr.reported(), rscale) else "absent";
     const e = (try result.add(.{
