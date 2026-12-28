@@ -910,6 +910,21 @@ marks a report that reached its traversal or field limit.
 Set `regenerateDonorConflicts` and pass 16 bytes of caller entropy
 to regenerate colliding donor GlobalIds.
 
+For discipline files that share rooms, pass
+`{ kind: 'merge', donor, joinSpacesAndZones: true }` or use
+`zigcconvert merge target.ifc donor.ifc --join-spaces-and-zones --output merged.ifc`.
+This joins `IfcSpace` (IFC2X3, IFC4 and IFC4X3) and `IfcSpatialZone` (IFC4 and
+IFC4X3) before GlobalId regeneration. The class, GlobalId and corresponding
+`IfcRelAggregates` parent must match. Both placements must be omitted or
+resolve to equivalent local transforms. A donor can omit its shape or supply
+the same shape. A different donor shape, conflicting placement or ambiguous
+parent refuses the merge even with regeneration enabled.
+
+The target keeps its attributes and both sets of contents. Look for
+`spatial` mappings and `metadataFields` in `readMappings()` (or `metadata_fields`
+in CLI `--dry-run` output). With the option off, matching room and zone IDs
+still cause a conflict or get regenerated like other donor objects.
+
 Pass `view` and `donorView` to use retained revisions. A Current plan expires
 if an input changes before writing. After acquisition the write keeps both
 revisions pinned while the sink acknowledges chunks. Chunks are owned by the

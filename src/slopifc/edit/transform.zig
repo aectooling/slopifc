@@ -28,7 +28,7 @@ pub const Request = union(enum) {
 pub const Policy = union(enum) {
     extract,
     strip: Request.Strip,
-    merge: struct { regenerate_donor_conflicts: bool },
+    merge: struct { regenerate_donor_conflicts: bool, join_spaces_and_zones: bool = false },
 };
 pub const Options = struct {
     cancellation: ?cold_host.parser_record_store.RecordStore.Cancellation = null,

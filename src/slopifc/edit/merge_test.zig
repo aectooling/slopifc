@@ -206,6 +206,95 @@ fn withMergeRows(file: []const u8, rows: []const u8) ![]u8 {
     return std.fmt.allocPrint(a, "{s}{s}\n{s}", .{ file[0..at], rows, file[at..] });
 }
 
+const room =
+    \\#30=IFCSPACE('0000000000000000000030',$,'1.01',$,$,#31,$,$,.ELEMENT.,.INTERNAL.,$);
+    \\#31=IFCLOCALPLACEMENT(#15,#2);
+    \\#32=IFCRELAGGREGATES('0000000000000000000032',$,$,$,#9,(#30));
+;
+
+test "merge joins nested spatial zones and rooms regardless of donor order (#144)" {
+    const rows =
+        \\#33=IFCSPATIALZONE('0000000000000000000033',$,'Ventilation',$,$,#31,$,$,.VENTILATION.);
+        \\#34=IFCRELAGGREGATES('0000000000000000000034',$,$,$,#30,(#33));
+        \\
+    ++ room;
+    const left = try withMergeRows(target, rows);
+    defer a.free(left);
+    const right = try withMergeRows(donor, rows ++
+        \\#35=IFCMEDICALDEVICE('1000000000000000000035',$,'Bed',$,$,#36,$,$,$);
+        \\#36=IFCLOCALPLACEMENT(#31,#37);
+        \\#37=IFCAXIS2PLACEMENT3D(#38,$,$);
+        \\#38=IFCCARTESIANPOINT((1.,2.,3.));
+        \\#39=IFCRELCONTAINEDINSPATIALSTRUCTURE('1000000000000000000039',$,$,$,(#35),#33);
+    );
+    defer a.free(right);
+    var pair = try Pair.open(left, right);
+    defer pair.deinit();
+    const source: merge.Source = .{ .pinned = &pair.right };
+    var plan = try merge.planMerge(a, &pair.left, source, .{ .join_spaces_and_zones = true, .regenerate_donor_conflicts = true }, .{});
+    defer plan.deinit();
+    try eq(null, plan.conflict);
+    try eq(0, plan.guid_changes.items.len);
+    const bytes = try output(&pair, &plan, source);
+    defer a.free(bytes);
+    try eq(1, countTag(bytes, "=IFCSPACE("));
+    try eq(1, countTag(bytes, "=IFCSPATIALZONE("));
+    try eq(1, countTag(bytes, "=IFCMEDICALDEVICE("));
+    try eq(1, countTag(bytes, "),#33);"));
+    try eq(1, countTag(bytes, "=IFCLOCALPLACEMENT(#31,"));
+    try eq(1, countTag(bytes, "=IFCCARTESIANPOINT((1.,2.,3.))"));
+}
+
+test "merge refuses unsafe room joins even with donor regeneration (#144)" {
+    const left = try withMergeRows(target, room);
+    defer a.free(left);
+    const shape =
+        \\#40=IFCPRODUCTDEFINITIONSHAPE($,$,(#41));
+        \\#41=IFCSHAPEREPRESENTATION(#5,'Box','BoundingBox',(#42));
+        \\#42=IFCBOUNDINGBOX(#1,1.,1.,1.);
+    ;
+    const moved =
+        \\#40=IFCAXIS2PLACEMENT3D(#41,$,$);
+        \\#41=IFCCARTESIANPOINT((1.,0.,0.));
+    ;
+    const Case = struct { from: []const u8, to: []const u8, extra: []const u8 = "", kind: []const u8 = "spatial_anchor_conflict", role: []const u8 };
+    for ([_]Case{
+        .{ .from = "#9,(#30)", .to = "#8,(#30)", .role = "Decomposes" },
+        .{ .from = "#31,$,$", .to = "$,$,$", .role = "ObjectPlacement" },
+        .{ .from = "(#15,#2)", .to = "(#31,#2)", .role = "ObjectPlacement" },
+        .{ .from = "(#15,#2)", .to = "(#15,#40)", .extra = moved, .role = "ObjectPlacement" },
+        .{ .from = "#31,$,$", .to = "#31,#40,$", .extra = shape, .role = "Representation" },
+        .{ .from = "$,'1.01'", .to = "#40,'1.01'", .extra = "#40=IFCWALL('1000000000000000000040',$,'Wall',$,$,#31,$,$,$);", .kind = "unsupported_edge", .role = "Pruned IfcRoot" },
+        .{ .from = "#30));", .to = "#30,#30));", .kind = "inverse_cardinality", .role = "RelatedObjects" },
+        .{ .from = "0000000000000000000030", .to = "bad", .kind = "invalid_global_id", .role = "GlobalId" },
+        .{ .from = "0000000000000000000030", .to = "0000000000000000000009", .kind = "duplicate_global_id", .role = "GlobalId" },
+        .{
+            .from = "IFCSPACE('0000000000000000000030',$,'1.01',$,$,#31,$,$,.ELEMENT.,.INTERNAL.,$)",
+            .to = "IFCSPATIALZONE('0000000000000000000030',$,'1.01',$,$,#31,$,$,.VENTILATION.)",
+            .role = "Spatial anchor identity",
+        },
+    }) |case| {
+        const rows = try std.mem.concat(a, u8, &.{ room, "\n", case.extra });
+        defer a.free(rows);
+        const changed = try std.mem.replaceOwned(u8, a, rows, case.from, case.to);
+        defer a.free(changed);
+        const right = try withMergeRows(donor, changed);
+        defer a.free(right);
+        var pair = try Pair.open(left, right);
+        defer pair.deinit();
+        var plan = try merge.planMerge(a, &pair.left, .{ .pinned = &pair.right }, .{
+            .join_spaces_and_zones = true,
+            .regenerate_donor_conflicts = true,
+            .entropy = @splat(7),
+        }, .{});
+        defer plan.deinit();
+        const conflict = plan.conflict orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(case.kind, @tagName(conflict.kind));
+        try std.testing.expectEqualStrings(case.role, conflict.role);
+        try eq(0, plan.summary.output_bytes);
+    }
+}
+
 test "merge checks a shared material property DAG within a bounded work budget" {
     var rows: std.ArrayList(u8) = .empty;
     defer rows.deinit(a);

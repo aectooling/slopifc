@@ -14,6 +14,8 @@ export type IfcTransformRequest =
     readonly donor: IfcTransformMethods
     readonly donorView?: IfcSessionReadView
     readonly donorExpected?: IfcViewStamp
+    /** Join compatible IfcSpace and IfcSpatialZone anchors before resolving GlobalId collisions. */
+    readonly joinSpacesAndZones?: boolean
     readonly regenerateDonorConflicts?: boolean
     /** Caller-provided 16 bytes, required if a colliding donor GlobalId is regenerated. */
     readonly entropy?: Uint8Array
@@ -22,7 +24,7 @@ export type IfcTransformRequest =
 export type IfcTransformPolicy =
   | { readonly kind: 'extract' }
   | { readonly kind: 'strip'; readonly profiles: readonly ('geometry' | 'properties')[] }
-  | { readonly kind: 'merge'; readonly regenerateDonorConflicts: boolean }
+  | { readonly kind: 'merge'; readonly regenerateDonorConflicts: boolean; readonly joinSpacesAndZones: boolean }
 
 export interface IfcTransformConflict {
   readonly kind: 'invalid_selection' | 'missing_reference' | 'required_reference' | 'missing_required_inverse' |
@@ -201,7 +203,7 @@ export function dispatchTransform(model: object, call: TransformCall): Transform
   const { raw, handle } = modelReadViewAccess(model)
   if (call.op === 'plan') {
     const { id, bytes } = raw.transformPlan(handle, call.view, call.input)
-    return { op: 'plan', id, report: JSON.parse(new TextDecoder().decode(bytes)) as PlanWire }
+    return { op: 'plan', id, report: JSON.parse(decoder.decode(bytes)) as PlanWire }
   }
   if (call.op === 'relay')
     return { op: 'relay', ...raw.transformRelay(handle, call.id ?? 0, RELAY[call.action], call.view ?? 0, call.input ?? new Uint8Array(0)) }
@@ -210,11 +212,12 @@ export function dispatchTransform(model: object, call: TransformCall): Transform
   const bytes = raw.transformControl(handle, call.id, CONTROL[call.op], first, second)
   switch (call.op) {
     case 'next': return bytes.length === 0 ? { op: 'next' } : { op: 'next', chunk: bytes }
-    case 'finish': return { op: 'finish', report: JSON.parse(new TextDecoder().decode(bytes)) as ResultWire }
-    case 'expansions': return { op: 'expansions', items: JSON.parse(new TextDecoder().decode(bytes)) as ExpansionWire[] }
-    case 'omissions': return { op: 'omissions', items: JSON.parse(new TextDecoder().decode(bytes)) as OmissionWire[] }
-    case 'mappings': return { op: 'mappings', items: JSON.parse(new TextDecoder().decode(bytes)) as MappingWire[] }
-    case 'guidChanges': return { op: 'guidChanges', items: JSON.parse(new TextDecoder().decode(bytes)) as GuidChangeWire[] }
+    case 'finish': return { op: 'finish', report: JSON.parse(decoder.decode(bytes)) as ResultWire }
+    case 'expansions':
+    case 'omissions':
+    case 'mappings':
+    case 'guidChanges':
+      return { op: call.op, items: JSON.parse(decoder.decode(bytes)) }
     default: return { op: call.op }
   }
 }
@@ -302,13 +305,22 @@ function viewID(endpoint: Endpoint, view: IfcSessionReadView | undefined, expect
   return endpoint.resolveView(view)
 }
 
-function mergeDonor(request: MergeRequest, target: Endpoint): DonorEndpoint {
-  const donor = request.donor && endpoints.get(request.donor.planTransform)
-  if (!donor || donor === target) throw new IfcInvalidArgumentError('merge requires a distinct donor owner')
-  if (request.entropy !== undefined && (!request.regenerateDonorConflicts || !(request.entropy instanceof Uint8Array) || request.entropy.length !== 16))
+function snapshotMerge(request: MergeRequest, target: Endpoint) {
+  const { donor, donorView, donorExpected, joinSpacesAndZones = false, regenerateDonorConflicts = false, entropy } = request
+  const endpoint = donor && endpoints.get(donor.planTransform)
+  if (!endpoint || endpoint === target) throw new IfcInvalidArgumentError('merge requires a distinct donor owner')
+  if (typeof joinSpacesAndZones !== 'boolean' || typeof regenerateDonorConflicts !== 'boolean')
+    throw new IfcInvalidArgumentError('merge policy flags must be boolean')
+  if (entropy !== undefined && (!regenerateDonorConflicts || !(entropy instanceof Uint8Array) || entropy.length !== 16))
     throw new IfcInvalidArgumentError('merge entropy requires regeneration and exactly 16 bytes')
-  return { endpoint: donor, view: request.donorView, expected: request.donorExpected }
+  return {
+    donor: { endpoint, view: donorView, expected: donorExpected },
+    policy: Object.freeze({ kind: 'merge' as const, regenerateDonorConflicts, joinSpacesAndZones }),
+    entropy: entropy === undefined ? undefined : new Uint8Array(entropy),
+  }
 }
+
+type MergeSnapshot = ReturnType<typeof snapshotMerge>
 
 async function relay(invoke: Invoke, call: Omit<Extract<TransformCall, { op: 'relay' }>, 'op'>) {
   const reply = await invoke({ op: 'relay', ...call })
@@ -337,7 +349,7 @@ async function openDonor(donor: DonorEndpoint, budget: number, replay?: IfcViewS
   }
 }
 
-function targetDescriptor(donor: DonorWire, budget: number, expected?: IfcViewStamp, request?: MergeRequest) {
+function targetDescriptor(donor: DonorWire, budget: number, expected?: IfcViewStamp, merge?: MergeSnapshot) {
   const input = mergeDescriptor(80, budget)
   const data = new DataView(input.buffer)
   if (expected !== undefined) {
@@ -347,9 +359,10 @@ function targetDescriptor(donor: DonorWire, budget: number, expected?: IfcViewSt
   writeStamp(data, 24, stamp(donor.stamp))
   input[48] = donor.schema
   input[49] = Number(donor.bom)
-  input[50] = Number(request?.regenerateDonorConflicts ?? false) | (request?.entropy === undefined ? 0 : 2)
+  input[50] = (merge?.policy.regenerateDonorConflicts ? 1 : 0) | (merge?.entropy === undefined ? 0 : 2) |
+    (merge?.policy.joinSpacesAndZones ? 4 : 0)
   data.setUint32(52, donor.rows, true)
-  if (request?.entropy !== undefined) input.set(request.entropy, 56)
+  if (merge?.entropy !== undefined) input.set(merge.entropy, 56)
   data.setBigUint64(72, BigInt(donor.pin_bytes), true)
   return input
 }
@@ -394,12 +407,12 @@ async function planSingle(invoke: Invoke, view: number, input: Uint8Array, optio
   }
 }
 
-async function planPair(target: Endpoint, targetView: number, donor: DonorEndpoint, request: MergeRequest, options: IfcTransformPlanOptions, budget: number) {
-  const held = await openDonor(donor, budget)
+async function planPair(target: Endpoint, targetView: number, merge: MergeSnapshot, options: IfcTransformPlanOptions, budget: number) {
+  const held = await openDonor(merge.donor, budget)
   let id = 0
   try {
     checkAborted(options.signal)
-    const opened = await relay(target.invoke, { action: 'target_open', view: targetView, input: targetDescriptor(held.descriptor, budget, options.expected, request) })
+    const opened = await relay(target.invoke, { action: 'target_open', view: targetView, input: targetDescriptor(held.descriptor, budget, options.expected, merge) })
     id = opened.id
     await donorPages(target.invoke, id, held, options)
     const reply = await finishPlanning(target.invoke, id, 'target_plan', options)
@@ -458,14 +471,14 @@ export function transformMethods(invoke: Invoke, resolveView?: ViewResolver): If
       if (!Number.isSafeInteger(memoryLimitBytes) || memoryLimitBytes < 1 || memoryLimitBytes > 0xffffffff)
         throw new IfcInvalidArgumentError('transform memoryLimitBytes must be an integer between 1 and 4294967295')
       const selectedView = viewID(endpoint, view, expected)
-      const donor = request?.kind === 'merge' ? mergeDonor(request, endpoint) : undefined
+      let donor: DonorEndpoint | undefined
       let policy: IfcTransformPolicy
       let reply: { id: number; report: PlanWire }
       if (request?.kind === 'merge') {
-        policy = Object.freeze({ kind: 'merge', regenerateDonorConflicts: request.regenerateDonorConflicts ?? false })
-        // Copy caller-supplied entropy before awaiting the donor worker.
-        const copied = request.entropy === undefined ? request : { ...request, entropy: new Uint8Array(request.entropy) }
-        reply = await planPair(endpoint, selectedView, donor!, copied, options, memoryLimitBytes).catch(error => { throw failure(error, false, memoryLimitBytes) })
+        const merge = snapshotMerge(request, endpoint)
+        donor = merge.donor
+        policy = merge.policy
+        reply = await planPair(endpoint, selectedView, merge, options, memoryLimitBytes).catch(error => { throw failure(error, false, memoryLimitBytes) })
       } else {
         const encoded = encode(request, expected, memoryLimitBytes)
         policy = encoded.policy
