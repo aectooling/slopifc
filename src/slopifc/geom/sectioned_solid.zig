@@ -488,6 +488,13 @@ fn linePoints(file: *const parser.IfcFile, a: A, rail: @import("../analytic/type
     return points.items;
 }
 
+fn directrixError(err: anyerror) anyerror {
+    return switch (err) {
+        error.Unsupported, error.UnsupportedEntity => error.UnsupportedDirectrix,
+        else => err,
+    };
+}
+
 /// The caller owns the scratch arena and transforms the finished solid once.
 pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: ?Quality, work: *Work) !tax.Faceted {
     try work.spend(1);
@@ -513,10 +520,10 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
     const bent = curve.isType("IFCPOLYLINE") and (curve.listAt(0) orelse return error.MalformedGeometry).len > 2;
     if (spine or bent or curve.isType("IFCINDEXEDPOLYCURVE") or curve.isType("IFCTRIMMEDCURVE") or first.isType("IFCCOMPOSITECURVESEGMENT")) {
         var reader = curves.Reader{ .a = a, .file = file, .angle_scale = units.resolvePlaneAngle(file).factor(), .pieces = 4096 };
-        const rail = try reader.read(curve);
+        const rail = reader.read(curve) catch |err| return if (spine) err else directrixError(err);
         const segment = rail.segments[0];
         if (segment.type == .line or segment.type == .polyline) {
-            const points = try linePoints(file, a, rail);
+            const points = linePoints(file, a, rail) catch |err| return if (spine) err else directrixError(err);
             if (spine) {
                 // Every bend must have an authored section. A single line
                 // may also have intermediate sections anywhere along it.
@@ -564,7 +571,7 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
                 limit = 0;
                 var incoming = vec.normalize(vec.sub(points[1], points[0])) orelse return error.MalformedGeometry;
                 for (points, distances, frames, 0..) |p, *distance, *basis, i| {
-                    if (p[2] != points[0][2]) return error.UnsupportedEntity;
+                    if (p[2] != points[0][2]) return error.UnsupportedDirectrix;
                     const outgoing = if (i + 1 == points.len) incoming else vec.normalize(vec.sub(points[i + 1], p)) orelse return error.MalformedGeometry;
                     if (i != 0) limit += vec.distance(points[i - 1], p);
                     distance.* = limit;
@@ -578,7 +585,7 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
             const radius = segment.radius.?;
             path = .{ .circular = .{ .center = segment.centre.?, .radial = Path.turn(segment.x_axis.?, normal, segment.start), .normal = if (segment.sweep < 0) vec.scale(normal, -1) else normal, .radius = radius } };
             limit = @abs(segment.sweep) * radius;
-        } else return error.UnsupportedEntity;
+        } else return if (spine) error.UnsupportedEntity else error.UnsupportedDirectrix;
     } else if (curve.isType("IFCPOLYLINE")) {
         const points = curve.listAt(0) orelse return error.MalformedGeometry;
         if (points.len != 2) return error.UnsupportedEntity;
@@ -586,12 +593,12 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
         const q = try curves.point(file, points[1].value.asRef() orelse return error.MalformedGeometry);
         limit = vec.distance(p, q);
     } else if (curve.isType("IFCBSPLINECURVEWITHKNOTS")) {
-        const spline = try @import("nurbs.zig").Curve.read(file, a, curve);
+        const spline = @import("nurbs.zig").Curve.read(file, a, curve) catch |err| return directrixError(err);
         const chord = if (quality) |q| q.chord_error orelse return error.MalformedGeometry else 0.0005 / units.resolveLength(file).scale_to_metres;
-        const rail = try @import("sectioned_spline.zig").init(a, work, spline, chord, if (quality) |q| q.max_angle else 0.1);
+        const rail = @import("sectioned_spline.zig").init(a, work, spline, chord, if (quality) |q| q.max_angle else 0.1) catch |err| return directrixError(err);
         limit = rail.stations[rail.stations.len - 1];
         path = .{ .spline = rail };
-    } else if (!curve.isType("IFCGRADIENTCURVE") and !curve.isType("IFCCOMPOSITECURVE") and !curve.isType("IFCSEGMENTEDREFERENCECURVE")) return error.UnsupportedEntity;
+    } else if (!curve.isType("IFCGRADIENTCURVE") and !curve.isType("IFCCOMPOSITECURVE") and !curve.isType("IFCSEGMENTEDREFERENCECURVE")) return error.UnsupportedDirectrix;
     if (!spine) {
         for (positions, stations, offsets) |pos, *station, *offset| {
             const placement = file.byId(pos.value.asRef() orelse return error.MalformedGeometry) orelse return error.MalformedGeometry;

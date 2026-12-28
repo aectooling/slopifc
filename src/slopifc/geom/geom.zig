@@ -4447,6 +4447,10 @@ fn mapBodyItemMeshWithBooleans(
             swept_area_solid.build(file, scratch, item, local_quality, &work);
         const solid = built catch |err| {
             try errors.propagateResource(err);
+            if (err == error.UnsupportedDirectrix) {
+                diagnostics.noteDetail(issues, .unsupported_item, .unsupported_curve, item.refIdAt(0).?);
+                return null;
+            }
             if (err == error.UnsupportedEntity or err == error.UnsupportedProfile) {
                 diagnostics.noteDetail(issues, .unsupported_item, if (err == error.UnsupportedProfile) .unsupported_profile else .unsupported_type, item.id);
                 return null;
