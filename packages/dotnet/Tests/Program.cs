@@ -998,6 +998,7 @@ using (var m = IfcEditModel.Create(IfcEditSchema.Ifc4,
     m.ExecuteBimCommand(JsonSerializer.Serialize(new { command = "unclip_wall", input = new { wall_id = wallId } }));
 }
 
+SlopIfc.Tests.BootstrapUnitChecks.Run(Check);
 SlopIfc.Tests.Wave7BindingChecks.Run(Check);
 SlopIfc.Tests.Wave8AttributeChecks.Run(Check);
 SlopIfc.Tests.ReplaceBodiesChecks.Run(Check);

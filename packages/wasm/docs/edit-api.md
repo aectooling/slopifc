@@ -234,7 +234,9 @@ export interface IfcBootstrapOwner {
 export interface IfcBootstrapOptions extends IfcMutationOptions {
   projectName: string
   /** Metre length-unit prefix. Context precision is 1e-5 metres, expressed in that unit. */
-  lengthPrefix?: IfcLengthPrefix
+  lengthPrefix?: IfcLengthPrefix | Uppercase<IfcLengthPrefix>
+  /** Additional project units, independent of lengthPrefix. */
+  units?: IfcBootstrapUnits
   spatial?: { site: string; building: string; storey: string }
   /** Required in IFC2X3. When supplied, creates owner records for every rooted entity. */
   owner?: IfcBootstrapOwner

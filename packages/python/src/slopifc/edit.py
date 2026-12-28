@@ -3481,10 +3481,14 @@ class EditableFile(_Builders):
         return place_on_map(self, crs, origin, vertical_datum, x_axis, turn, map_scale, expected_revision)
 
     def bootstrap(self, project_name: str, *, length_prefix: Optional[str] = None, spatial: Optional[Mapping] = None,
+                  units: Optional[Mapping[str, str]] = None,
                   owner: Optional[Mapping] = None, header_stamp: Optional[Mapping] = None, random_bytes=None, global_ids=None,
                   expected_revision=None, cancellation: Optional[CancellationToken] = None) -> MutationResult:
         """Create a project, units, contexts and an optional spatial tree (TS ``bootstrap``).
 
+        ``units`` adds project units, e.g. ``{"mass": "kg", "mass_density": "kg/m3"}``.
+        Other choices are time=s, power=W, pressure=kPa, temperature=C,
+        force=kN, speed=m/s, thermal_transmittance=W/m2K and flow=m3/h.
         ``created_ids.bootstrap`` holds the :class:`BootstrapIds`. IFC2X3 needs
         ``owner`` (``person``, ``organization``, ``application``,
         ``application_identifier``, ``application_version``, ``timestamp``).
@@ -3495,6 +3499,9 @@ class EditableFile(_Builders):
         _require("bootstrap")
         keep = _Keep(self)
         structure = abi.init(abi.ExtendedBootstrap())
+        if units is not None:
+            from ._bootstrap_units import unit_flags
+            structure.flags |= unit_flags(units)
         structure.project_name = keep.bytes(project_name)
         if length_prefix is not None:
             structure.flags |= 1 << 3

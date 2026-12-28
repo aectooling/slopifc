@@ -171,7 +171,10 @@ pub const Owner = struct {
     application_version: []const u8,
     timestamp: i64,
 };
+pub const BootstrapUnits = @import("bootstrap_units.zig").Units;
+
 pub const Options = struct {
+    units: BootstrapUnits = .{},
     project_name: []const u8,
     /// Only project, site, building and storey IDs are supplied. Derive aggregate IDs from their children.
     stable_ids: bool = false,
@@ -227,10 +230,6 @@ fn createOwner(o: *edit.EditOverlay, base: edit.Base, owner: Owner) !u64 {
         ref(org), string(owner.application_version), string(owner.application), string(owner.application_identifier),
     });
     return properties.ensureOwnerHistory(o, base, .{ .create_or_reuse = .{ .user = user, .application = app, .timestamp = owner.timestamp } });
-}
-
-fn siUnit(o: *edit.EditOverlay, base: edit.Base, unit_type: []const u8, prefix: Value, name: []const u8) !Value {
-    return ref(try o.createTyped(base, "IFCSIUNIT", &.{ .derived, enumeration(unit_type), prefix, enumeration(name) }));
 }
 
 fn lengthUnitMetres(schema: Schema, name: []const u8) !f64 {
@@ -298,12 +297,7 @@ pub fn bootstrap(o: *edit.EditOverlay, base: edit.Base, options: Options, random
     const owner_id = if (options.owner) |owner| try createOwner(o, base, owner) else 0;
     const owner = if (owner_id != 0) ref(owner_id) else omitted;
 
-    const units = try o.createTyped(base, "IFCUNITASSIGNMENT", &.{.{ .list = &.{
-        try siUnit(o, base, "LENGTHUNIT", prefix, "METRE"),
-        try siUnit(o, base, "AREAUNIT", omitted, "SQUARE_METRE"),
-        try siUnit(o, base, "VOLUMEUNIT", omitted, "CUBIC_METRE"),
-        try siUnit(o, base, "PLANEANGLEUNIT", omitted, "RADIAN"),
-    } }});
+    const units = try @import("bootstrap_units.zig").assignment(o, base, prefix, options.units);
     const point = try o.createTyped(base, "IFCCARTESIANPOINT", &.{.{ .list = &.{ .{ .real64 = 0 }, .{ .real64 = 0 }, .{ .real64 = 0 } } }});
     const axis = try o.createTyped(base, "IFCAXIS2PLACEMENT3D", &.{ ref(point), omitted, omitted });
     const context = try o.createTyped(base, "IFCGEOMETRICREPRESENTATIONCONTEXT", &.{

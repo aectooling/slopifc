@@ -168,7 +168,8 @@ pub const bootstrap_owner: u32 = 1 << 1;
 pub const bootstrap_header_stamp: u32 = 1 << 2;
 pub const bootstrap_length_prefix: u32 = 1 << 3;
 pub const bootstrap_random_bytes: u32 = random_bytes_flag;
-const bootstrap_flags = bootstrap_spatial | bootstrap_owner | bootstrap_header_stamp | bootstrap_length_prefix | bootstrap_random_bytes | stable_ids_flag;
+const bootstrap_units: u32 = std.math.maxInt(u10) << 6;
+const bootstrap_flags = bootstrap_units | bootstrap_spatial | bootstrap_owner | bootstrap_header_stamp | bootstrap_length_prefix | bootstrap_random_bytes | stable_ids_flag;
 
 pub const Bootstrap = extern struct {
     abi_version: u32 = 1,
@@ -257,6 +258,7 @@ fn bootstrapOptions(allocator: std.mem.Allocator, request: *const Bootstrap) !au
     if (flags & stable_ids_flag != 0 and flags & bootstrap_random_bytes != 0) return error.InvalidArgument;
     return .{
         .stable_ids = flags & stable_ids_flag != 0,
+        .units = @bitCast(@as(u10, @truncate(flags >> 6))),
         .project_name = try request.project_name.slice(),
         .length_prefix = if (flags & bootstrap_length_prefix != 0) try request.length_prefix.slice() else null,
         .spatial = if (flags & bootstrap_spatial != 0) .{

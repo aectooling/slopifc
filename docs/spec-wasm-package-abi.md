@@ -1272,7 +1272,7 @@ length: u32)` and use a single compact v1 Value. Brackets denote Value lists.
 
 | Export | Input Value | Additional output argument |
 | --- | --- | --- |
-| `slopifc_wasm_edit_bootstrap` | `[projectName, lengthPrefix?, [site, building, storey]?, [person, organization, application, applicationIdentifier, applicationVersion, timestamp]?, [timestamp, [authors...], originatingSystem]?, entropy]` | Pointer to nine aligned u64 Express IDs in order project, units, model context, Body context, Axis context, site, building, storey, OwnerHistory. Absent optional IDs are zero. |
+| `slopifc_wasm_edit_bootstrap` | `[projectName, lengthPrefix?, [site, building, storey]?, [person, organization, application, applicationIdentifier, applicationVersion, timestamp]?, [timestamp, [authors...], originatingSystem]?, entropy, stableIds?, unitMask?]` | Pointer to nine aligned u64 Express IDs in order project, units, model context, Body context, Axis context, site, building, storey, OwnerHistory. Absent optional IDs are zero. |
 | `slopifc_wasm_edit_storeys` | `[buildingRef, ownerHistoryRef?, [[name, elevationReal64]...], entropy]` | Pointer to aligned u64 Express IDs and a u32 output count equal to the number of input storeys. |
 | `slopifc_wasm_edit_stamp_header` | `[timestamp, [authors...], originatingSystem]` | |
 | `slopifc_wasm_edit_ensure_owner_history` | An OwnerHistory reference or `[userRef, applicationRef, timestamp]` | Pointer to an aligned u64 Express ID. |
@@ -1281,7 +1281,11 @@ Optional values use the omitted tag. OwnerHistory timestamps are integers in
 Unix seconds. Header timestamps use the same format as create-model. Header
 strings are limited to 256 characters each. Bootstrap consumes 16 binary bytes
 for the project or 112 with spatial entities. Each call publishes through the
-shared transaction path.
+shared transaction path. To append a unit mask, supply the stable-ID boolean
+first (false for random entropy). The integer mask uses bits 0 through 9
+for kg, s, W, kPa, degrees Celsius, kN, kg/m3, m/s, W/m2K and m3/h in
+that order. Other bits are invalid. Omitting the mask preserves the original
+four project units.
 
 Storey authoring consumes 16 entropy bytes per storey and 16 for the batch's
 aggregate relationship. In the products builder, kind 8 denotes `IfcSpace`.
