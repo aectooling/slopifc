@@ -1,6 +1,6 @@
 import { copyArray, editEntityId } from '../abi/edit-values.js'
 import { INSTANCE_FLAG_HIDDEN } from '../abi/constants.js'
-import { IfcInvalidArgumentError } from '../errors.js'
+import { IfcInvalidArgumentError, IfcInvalidStateError } from '../errors.js'
 import { resolveLengthScale } from '../snapshot/grid-axes.js'
 import type { IfcRenderData } from '../tables/render-data.types.js'
 import type { IfcModel } from './model.types.js'
@@ -115,6 +115,8 @@ function sample(batches: Iterable<IfcRenderData>, products: Set<bigint>, points:
   // Index the queries, not the mesh. Each triangle visits only its X interval.
   const sorted = points.slice().sort((a, b) => a.x - b.x)
   for (const data of batches) {
+    // Even an empty scene has a 16-value transform in the shared borrowed buffer.
+    if (!data.worldFromModel.length) throw new IfcInvalidStateError('render data is detached')
     const { instances, entities, geometries } = data
     for (let i = 0; i < instances.count; i++) {
       const id = entities.expressIDs[instances.entityIndices[i]!]!

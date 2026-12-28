@@ -399,6 +399,7 @@ export function createIfcModel(
     }, () => editContext), {
       roofAt(input: IfcRoofAtInput): (IfcRoofHit | null)[] {
         // Only direct models expose edit.roofAt. The runtime supplies it on both open and create.
+        assertModelState(['open', 'editing'], 'model.edit.roofAt()')
         return roofQuery!(model, input)
       },
     }),

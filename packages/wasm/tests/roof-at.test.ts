@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
+import { cloneOwnedRenderData } from '../src/snapshot/owned-snapshot.js'
 import { createSlopIfc, IfcInvalidArgumentError, IfcInvalidStateError, roofAtGeometry, type IfcRenderData } from '../src/index.js'
 
 const runtime = createSlopIfc({ wasmBinary: readFileSync(new URL('../dist/slopifc.wasm', import.meta.url)) })
@@ -97,10 +98,20 @@ it('uses the prepared scene while sealed and supports direct queries again after
   try {
     const points = [[10, -2], [12, -2]] as const
     const expected = model.edit.roofAt({ roofId: 20, points })
+    const empty = model.prepareEditedGeometry({ expressIDs: [] }).renderData
+    expect(empty.instances.count).toBe(0)
+    expect(roofAtGeometry({ renderData: empty, productIds: [20], points })).toEqual([null, null])
     const { renderData } = await model.prepare()
+    const copy = cloneOwnedRenderData(renderData!)
+    expect(() => model.edit.roofAt({ roofId: 20, points: [] })).toThrow(IfcInvalidStateError)
     expect(() => model.edit.roofAt({ roofId: 20, points })).toThrow(IfcInvalidStateError)
     expect(roofAtGeometry({ renderData: renderData!, productIds: [20], points })).toEqual(expected)
     model.enterEditing()
+    expect(renderData!.instances.entityIndices.buffer.byteLength).toBe(0)
+    expect(() => roofAtGeometry({ renderData: renderData!, productIds: [20], points })).toThrow(IfcInvalidStateError)
+    expect(() => roofAtGeometry({ renderData: [copy, renderData!], productIds: [20], points: [] })).toThrow(IfcInvalidStateError)
+    expect(roofAtGeometry({ renderData: copy, productIds: [20], points })).toEqual(expected)
+    expect(model.edit.roofAt({ roofId: 20, points: [] })).toEqual([])
     expect(model.edit.roofAt({ roofId: 20, points })).toEqual(expected)
   } finally { model.close() }
 })
