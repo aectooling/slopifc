@@ -231,6 +231,30 @@ export interface IfcAddStoreysOptions extends IfcMutationOptions {
   /** Sixteen bytes per storey plus sixteen for their aggregate relationship. Defaults to crypto.getRandomValues. */
   randomBytes?: Uint8Array
 }
+
+export interface IfcDeletePlanRow { id: bigint; type: string; name?: string; relationship: boolean }
+
+export interface IfcProductDeleteOptions extends IfcMutationOptions {
+  /** Recursively remove exclusively owned non-spatial parts, including nested ports. Off by default. */
+  cascadeParts?: boolean
+}
+
+export interface IfcProductDeleteResult {
+  revision: bigint
+  /** All surviving products that lost a direct owner, sorted by ID. */
+  survivingPartIds: bigint[]
+}
+
+export interface IfcProductDeletePlan {
+  /** Complete list, independent of row sampling. Absent with older WASM binaries. */
+  survivingPartIds?: bigint[]
+  revision: bigint
+  products: IfcDeletePlanRow[]
+  removed: { count: number; rows: IfcDeletePlanRow[] }
+  removedRelationships: { count: number; rows: IfcDeletePlanRow[] }
+  updated: { count: number; rows: IfcDeletePlanRow[] }
+  retained: { count: number; rows: IfcDeletePlanRow[] }
+}
 ```
 
 ## core/builders.ts
@@ -451,9 +475,11 @@ export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcB
   /** Stage geometry, occurrence and containment in a single transaction. */
   createPlacedProduct(product: IfcPlacedProduct, options?: IfcMutationOptions): bigint
   /** Preview an atomic, schema-aware deletion without publishing it. */
-  previewProductDelete(ids: readonly (number | bigint)[], options?: IfcMutationOptions): IfcProductDeletePlan
+  previewProductDelete(ids: readonly (number | bigint)[], options?: IfcProductDeleteOptions): IfcProductDeletePlan
   /** Remove the selected products and safely unlink their dependencies. */
-  removeProducts(ids: readonly (number | bigint)[], options?: IfcMutationOptions): bigint
+  removeProducts(ids: readonly (number | bigint)[], options?: IfcProductDeleteOptions): bigint
+  /** Publish once and return the complete list of surviving direct parts. */
+  removeProductsWithResult(ids: readonly (number | bigint)[], options?: IfcProductDeleteOptions): IfcProductDeleteResult
   /** Update FILE_NAME and optional FILE_DESCRIPTION fields in one transaction. */
   stampHeader(stamp: IfcHeaderStamp, options?: IfcMutationOptions): void
   /** Resolve an existing OwnerHistory ID or create/reuse one for the given user and application. */
@@ -692,7 +718,7 @@ type Methods = {
   findElementByGuid(guid: string): bigint | undefined
   getLengthUnit(): { symbol: string; metresPerUnit: number }
   readSceneStructure(types: readonly number[], options?: IfcMutationOptions): ReturnType<typeof readSceneStructure>
-} & IfcBimEditor & IfcByogEditor & Pick<IfcPropertyEditor, 'getRevision' | 'setAttribute' | 'setAttributes' | 'setProperty' | 'setPropertyValue' | 'save' | 'addStoreys' | 'addStoreysWithPlacements' | 'addSweptSolids' | 'addProducts' | 'addMappedItems' | 'addAnalyticBreps' | 'createPlacedProduct' | 'previewProductDelete' | 'removeProducts' | 'stampHeader'> & Pick<IfcModel, 'findPropertyByName' | 'findPropertiesByName'>
+} & IfcBimEditor & IfcByogEditor & Pick<IfcPropertyEditor, 'getRevision' | 'setAttribute' | 'setAttributes' | 'setProperty' | 'setPropertyValue' | 'save' | 'addStoreys' | 'addStoreysWithPlacements' | 'addSweptSolids' | 'addProducts' | 'addMappedItems' | 'addAnalyticBreps' | 'createPlacedProduct' | 'previewProductDelete' | 'removeProducts' | 'removeProductsWithResult' | 'stampHeader'> & Pick<IfcModel, 'findPropertyByName' | 'findPropertiesByName'>
 
 export interface IfcSessionEditMethods extends SessionBim, IfcNamedEditor<Promise<IfcNamedEditResult>> {
   /** Existing target OwnerHistory, usable headlessly for IFC2X3 add-set requests. */
@@ -721,6 +747,7 @@ export interface IfcSessionEditMethods extends SessionBim, IfcNamedEditor<Promis
   addAnalyticBreps(...args: Parameters<Methods['addAnalyticBreps']>): Promise<ReturnType<Methods['addAnalyticBreps']>>
   createPlacedProduct(...args: Parameters<Methods['createPlacedProduct']>): Promise<bigint>
   previewProductDelete(...args: Parameters<Methods['previewProductDelete']>): Promise<ReturnType<Methods['previewProductDelete']>>
+  removeProductsWithResult(...args: Parameters<Methods['removeProductsWithResult']>): Promise<ReturnType<Methods['removeProductsWithResult']>>
   removeProducts(...args: Parameters<Methods['removeProducts']>): Promise<bigint>
   getLengthUnit(): Promise<ReturnType<Methods['getLengthUnit']>>
   /** Read current datum positions and containment at the displayed geometry revision. */

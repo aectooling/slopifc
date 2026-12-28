@@ -107,6 +107,7 @@ export function dispatchSessionEdit(model: IfcModel, call: SessionEditCall): Ses
     case 'createPlacedProduct':
     case 'previewProductDelete':
     case 'removeProducts':
+    case 'removeProductsWithResult':
       return forwardEdit(model.edit, method, call)
     case 'getOwnerHistory': return model.getOwnerHistory(call.args[0])
     case 'findElementByGuid': return model.getEntities().byGuid(call.args[0])?.getExpressID()

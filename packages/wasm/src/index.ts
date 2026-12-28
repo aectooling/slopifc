@@ -145,7 +145,7 @@ export type IfcPropertyEditor = import('./core/model.types.js').IfcModel['edit']
 export type { EditValue, EditValueInput, IfcBulkBuilders, IfcEditTransaction, IfcCreateAttributes, IfcDeleteOptions, IfcReferenceIndexInfo, IfcRelationshipMembershipEdit, IfcPropertyScope, IfcOwnerHistory, IfcSingleValueProperty, IfcAddPropertySet, IfcPropertyEdit, IfcPullSave, IfcPullSaveState } from './core/property-editor.js'
 export type { IfcDeleteIndexBudget, IfcDeleteIndexInfo, IfcDeleteIndexPhase, IfcPrepareDeleteIndexOptions } from './core/delete-index.js'
 export type { IfcAuthoringSchema, IfcCreateModelOptions, IfcBootstrapOptions, IfcBootstrapOwner, IfcBootstrapResult, IfcLengthPrefix, IfcHeaderStamp, IfcStorey, IfcAddStoreysOptions } from './core/authoring.js'
-export type { IfcPlacedProduct, IfcProductGeometry, IfcProductDeletePlan, IfcDeletePlanRow } from './core/authoring.js'
+export type { IfcPlacedProduct, IfcProductGeometry, IfcProductDeleteOptions, IfcProductDeleteResult, IfcProductDeletePlan, IfcDeletePlanRow } from './core/authoring.js'
 export type * from './core/bim-authoring.js'
 export { roofAtGeometry, type IfcRoofAtInput, type IfcRoofGeometryInput, type IfcRoofHit } from './core/roof-at.js'
 export * from './core/coordinates.js'

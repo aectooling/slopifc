@@ -1613,23 +1613,35 @@ export function createWasmRawApi(
         return utf8Decoder.decode(bytes(scratchPtr, 22, 'GlobalId'))
       })
     },
-    editRemoveProducts(handle: number, ids: readonly bigint[], preview: boolean) {
-      const remove = requiredEditExport('slopifc_wasm_edit_remove_products')
+    editRemoveProducts(handle: number, ids: readonly bigint[], preview: boolean, cascadeParts: boolean, detailed = false) {
+      const v2 = cascadeParts || detailed || (preview && exports.slopifc_wasm_edit_remove_products_v2)
+        ? requiredEditExport('slopifc_wasm_edit_remove_products_v2') : undefined
       const input: EditValue = { kind: 'list', values: ids.map(expressID => ({ kind: 'ref', expressID })) }
       return withEditBytes(encodeEditValue(input), (ptr, len) => {
-        if (!preview) {
-          checkEditCommit(remove(handle, ptr, len, 0, scratchPtr), handle)
-          return []
-        }
         const limit = 64
-        return withEditAllocation(16 + 4 * limit * 8, out => {
-          checkEditCommit(remove(handle, ptr, len, 1, out), handle)
+        const size = 16 + 4 * limit * 8
+        return withEditAllocation(v2 ? size + 8 : preview ? size : 0, out => {
+          let survivingPartIds: bigint[] | undefined
+          if (v2) {
+            checkEditCommit(v2(handle, ptr, len, Number(preview), Number(cascadeParts), out), handle)
+            const view = dataView()
+            const start = view.getUint32(out + size, true)
+            const count = view.getUint32(out + size + 4, true)
+            survivingPartIds = withCleanup(
+              () => Array.from({ length: count }, (_, i) => view.getBigUint64(start + i * 8, true)),
+              () => check(exports.slopifc_wasm_ids_free(start, count)),
+            )
+          } else {
+            const remove = requiredEditExport('slopifc_wasm_edit_remove_products')
+            checkEditCommit(remove(handle, ptr, len, Number(preview), preview ? out : scratchPtr), handle)
+          }
           const view = dataView()
-          return Array.from({ length: 4 }, (_, group) => {
+          const groups = Array.from({ length: preview ? 4 : 0 }, (_, group) => {
             const count = view.getUint32(out + group * 4, true)
             const ids = Array.from({ length: Math.min(limit, count) }, (_, i) => view.getBigUint64(out + 16 + (group * limit + i) * 8, true))
             return { count, ids }
           })
+          return { groups, survivingPartIds }
         })
       })
     },

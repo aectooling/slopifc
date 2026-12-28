@@ -614,3 +614,97 @@ it('two fillings in one opening allow all wall and door commands while rejecting
     neg.model.close()
   }
 })
+
+it('reports nested ports and protects shared parts across the whole selection', async () => {
+  const model = await (await runtime).open(withRows(`#21=IFCPIPESEGMENT('0U0oF1wNT4JAc2nDVNnrpA',$,'A',$,$,$,$,$,.RIGIDSEGMENT.);
+#22=IFCPIPESEGMENT('1U0oF1wNT4JAc2nDVNnrpA',$,'B',$,$,$,$,$,.RIGIDSEGMENT.);
+#23=IFCDISTRIBUTIONPORT('2U0oF1wNT4JAc2nDVNnrpA',$,'Shared',$,$,$,$,.SINK.,.PIPE.,.CHEMICAL.);
+#24=IFCDISTRIBUTIONPORT('3U0oF1wNT4JAc2nDVNnrpA',$,'Private',$,$,$,$,.SINK.,.PIPE.,.CHEMICAL.);
+#25=IFCRELNESTS('0U0oF1wNT4JAc2nDVNnrpB',$,$,$,#21,(#24,#23));
+#26=IFCRELNESTS('1U0oF1wNT4JAc2nDVNnrpB',$,$,$,#22,(#23));`))
+  try {
+    const e = model.edit
+    const before = e.save()
+    const revision = e.getRevision()
+    expect(e.previewProductDelete([21]).survivingPartIds).toEqual([23n, 24n])
+    expect(e.removeProductsWithResult([21]).survivingPartIds).toEqual([23n, 24n])
+    e.undo()
+    expect(e.save()).toEqual(before)
+    expect(() => e.removeProductsWithResult([21], { expectedRevision: revision, cascadeParts: true }))
+      .toThrowError(expect.objectContaining({ code: 'stale_revision' }))
+    for (const cascadeParts of [1, 'false', null] as unknown as boolean[]) {
+      expect(() => e.removeProducts([21], { cascadeParts })).toThrow(/cascadeParts/)
+    }
+    const plan = e.previewProductDelete([21], { cascadeParts: true })
+    expect(plan.survivingPartIds).toEqual([23n])
+    let flags = 0, revisions = 0
+    const result = e.removeProductsWithResult([21], {
+      get cascadeParts() { flags++; return true },
+      get expectedRevision() { revisions++; return plan.revision },
+    })
+    expect([flags, revisions]).toEqual([1, 1])
+    expect(result).toEqual({ revision: plan.revision + 1n, survivingPartIds: [23n] })
+    expect(model.getEntities().get(23n)).toBeTruthy()
+    expect(model.getEntities().get(24n)).toBeFalsy()
+    e.undo()
+    expect(e.save()).toEqual(before)
+    expect(e.previewProductDelete([21, 22], { cascadeParts: true }).survivingPartIds).toEqual([])
+    expect(e.removeProducts([21, 22], { cascadeParts: true })).toBe(plan.revision + 3n)
+    expect([...model.getEntities().byType('IFCDISTRIBUTIONPORT')]).toHaveLength(0)
+  } finally { model.close() }
+})
+
+it('uses the legacy deletion ABI only for operations it can fulfill', () => {
+  const memory = new WebAssembly.Memory({ initial: 4 })
+  let cursor = 4096
+  const calls: number[] = []
+  const instance = { exports: {
+    memory,
+    slopifc_wasm_abi_version: () => SLOPIFC_WASM_ABI_VERSION,
+    slopifc_wasm_scratch_ptr: () => 64,
+    slopifc_wasm_scratch_len: () => 1024,
+    slopifc_wasm_edit_input_alloc(count: number, out: number) {
+      new DataView(memory.buffer).setUint32(out, cursor, true)
+      cursor += count * 8
+      return 0
+    },
+    slopifc_wasm_ids_free: () => 0,
+    slopifc_wasm_edit_remove_products(_h: number, _ptr: number, _len: number, preview: number) {
+      calls.push(preview)
+      return 0
+    },
+  } } as unknown as WebAssembly.Instance
+  const raw = createWasmRawApi(instance, memory, createWasmConversionBridge(memory))
+  expect(raw.editRemoveProducts(1, [1n], true, false).survivingPartIds).toBeUndefined()
+  raw.editRemoveProducts(1, [1n], false, false)
+  expect(() => raw.editRemoveProducts(1, [1n], true, true)).toThrow(IfcAbiError)
+  expect(() => raw.editRemoveProducts(1, [1n], false, true)).toThrow(IfcAbiError)
+  expect(() => raw.editRemoveProducts(1, [1n], false, false, true)).toThrow(IfcAbiError)
+  expect(calls).toEqual([1, 0])
+})
+
+it('previews and removes a generated 4 by 2 curtain wall in one revision', async () => {
+  const model = await (await runtime).createModel({ schema: 'IFC4' })
+  try {
+    const e = model.edit
+    const storeyId = e.bootstrap({
+      projectName: 'P', lengthPrefix: 'milli', spatial: { site: 'S', building: 'B', storey: 'G' },
+    }).spatial!.storey
+    const wall = e.createCurtainWall({
+      storeyId, name: 'C', start: [0, 0], end: [4000, 0], baseZ: 0, height: 3000,
+      columns: 4, rows: 2, mullionWidth: 50, mullionDepth: 100, transomHeight: 50, panelThickness: 20,
+    })
+    const parts = [...wall.memberIds, ...wall.plateIds].sort((a, b) => Number(a - b))
+    expect(parts).toHaveLength(25)
+    const ids = [wall.curtainWallId]
+    for (const cascadeParts of [false, true]) {
+      const plan = e.previewProductDelete(ids, { cascadeParts })
+      expect(plan.survivingPartIds).toEqual(cascadeParts ? [] : parts)
+      const result = e.removeProductsWithResult(ids, { cascadeParts, expectedRevision: plan.revision })
+      expect(result).toEqual({ revision: plan.revision + 1n, survivingPartIds: plan.survivingPartIds })
+      expect(parts.filter(id => model.getEntities().get(id))).toEqual(plan.survivingPartIds)
+      e.undo()
+      expect([...ids, ...parts].every(id => model.getEntities().get(id))).toBe(true)
+    }
+  } finally { model.close() }
+})

@@ -8,7 +8,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const sections = [
   ['core/edit-schema.ts', ['IfcEntityName', 'IfcSchemaRelease', 'IfcAttributeName']],
   ['core/named-editor.ts', ['IfcMutationOptions', 'IfcNamedEditOptions', 'IfcEditTarget', 'IfcNamedPropertyOptions', 'IfcPropertyInput', 'IfcNamedAttributeEdit', 'IfcNamedEditResult', 'IfcNamedEditor']],
-  ['core/authoring.ts', ['IfcAuthoringSchema', 'IfcCreateModelOptions', 'IfcHeaderStamp', 'IfcLengthPrefix', 'IfcBootstrapOwner', 'IfcBootstrapOptions', 'IfcBootstrapResult', 'IfcStorey', 'IfcAddStoreysOptions']],
+  ['core/authoring.ts', ['IfcAuthoringSchema', 'IfcCreateModelOptions', 'IfcHeaderStamp', 'IfcLengthPrefix', 'IfcBootstrapOwner', 'IfcBootstrapOptions', 'IfcBootstrapResult', 'IfcStorey', 'IfcAddStoreysOptions', 'IfcDeletePlanRow', 'IfcProductDeleteOptions', 'IfcProductDeletePlan', 'IfcProductDeleteResult']],
   ['core/builders.ts', ['IfcBuilderOptions', 'IfcFrameColumns', 'IfcSweptSolidColumns', 'IfcProductAttributes', 'IfcProductColumns', 'IfcMappedItemColumns', 'IfcBuilderMetrics', 'IfcBuilderResult', 'IfcSweptSolidResult', 'IfcProductResult', 'IfcMappedItemResult']],
   ['core/property-editor.ts', ['IfcLegacyPropertyScope', 'IfcPropertyScope', 'IfcOwnerHistory', 'IfcSingleValueProperty', 'IfcAddPropertySet', 'IfcPropertyEdit', 'IfcRelationshipMembershipEdit', 'IfcDeleteOptions', 'IfcCreateAttributes', 'IfcBulkBuilders', 'IfcEditTransaction', 'IfcPropertyEditor']],
   ['core/delete-index.ts', ['IfcDeleteIndexBudget', 'IfcDeleteIndexPhase', 'IfcDeleteIndexInfo', 'IfcPrepareDeleteIndexOptions']],
