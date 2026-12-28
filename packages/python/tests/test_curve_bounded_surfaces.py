@@ -144,3 +144,82 @@ def test_curve_bounded_surfaces(tmp_path):
 
             assert covered(1.5, 1.5) == (name != "plane")
             assert covered(4, 2) == (name == "solid patch")
+
+
+def test_concave_boundary_limits(tmp_path):
+    model = slopifc.create("IFC4X3_ADD2")
+    body = Ref(model.bootstrap("case").created_ids.bootstrap.body_context)
+    tx = model.transaction().begin()
+
+    def new(kind, *args):
+        return Ref(tx.create_typed(kind, args))
+
+    origin = new("IfcCartesianPoint", [0.0, 0.0, 0.0])
+    plane = new("IfcPlane", new("IfcAxis2Placement3D", origin, None, None))
+    expected = {}
+    for n in (257, 4096, 4097):
+        # Indent one vertex of a regular 10 m radius polygon by one metre.
+        step = 2 * np.pi / n
+        angles = np.arange(n) * step
+        xy = 10 * np.column_stack((np.cos(angles), np.sin(angles)))
+        xy[0, 0] = 9
+        points = [new("IfcCartesianPoint", p.tolist()) for p in xy]
+        line = new("IfcPolyline", points + points[:1])
+        segment = new(
+            "IfcCompositeCurveSegment",
+            E("CONTINUOUS"),
+            True,
+            new("IfcPcurve", plane, line),
+        )
+        boundary = new("IfcBoundaryCurve", [segment], False)
+        for kind, item in (
+            ("plane", new("IfcCurveBoundedPlane", plane, line, [])),
+            ("surface", new("IfcCurveBoundedSurface", plane, [boundary], False)),
+        ):
+            name = f"{kind}-{n}"
+            rep = new("IfcShapeRepresentation", body, "Body", "Surface3D", [item])
+            shape = new("IfcProductDefinitionShape", None, None, [rep])
+            new(
+                "IfcPlate",
+                slopifc.generate_global_id(),
+                None,
+                name,
+                None,
+                None,
+                None,
+                shape,
+                None,
+                None,
+            )
+            if n <= 4096:
+                # Two of the n triangles from the centre have a shorter radius.
+                expected[name] = (50 * n - 10) * np.sin(step)
+
+    tx.publish()
+    path = str(tmp_path / "concave.ifc")
+    model.save(path)
+    model.close()
+    with slopifc.open(path) as file:
+        g = file.prepare_geometry(
+            GeometryOptions(diagnostics="best_effort", diagnostic_capacity=99)
+        )
+        rows = {
+            int(g.entities.express_ids[int(r)]): i
+            for i, r in enumerate(g.instances.entity_indices)
+        }
+        plates = {p.Name: p.id for p in file.by_type("IfcPlate")}
+        assert set(rows) == {plates[name] for name in expected}
+        for name, pid in plates.items():
+            reasons = {
+                r["reason"] for r in g.report["records"] if int(r["product_id"]) == pid
+            }
+            if name not in expected:
+                assert "resource_limit" in reasons
+                continue
+            assert not reasons
+            mesh = g.instance_mesh(rows[pid])
+            v = np.asarray(mesh.vertices, float)
+            a, b, c = v[np.asarray(mesh.triangles, int)].transpose(1, 0, 2)
+            areas = np.cross(b - a, c - a)[:, 2] / 2
+            assert (areas > 0).all()
+            np.testing.assert_allclose(areas.sum(), expected[name], rtol=1e-7)

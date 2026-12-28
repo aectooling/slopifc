@@ -3250,10 +3250,11 @@ fn appendCurveBounded(ctx: *Context, item: Entity) Error!void {
             largest_area = size;
             largest = i;
         }
-        if (rings.len == 1) _ = pure_mesh.requireSimpleLoop(uv) catch |err| switch (err) {
-            error.MeshTooLarge => return error.GeometryTooLarge,
-            else => return invalid,
-        };
+        if (rings.len == 1) {
+            // Charge even the worst case where every edge box overlaps.
+            try ctx.work.spend(total * total);
+            if (!try @import("spatial_holes.zig").isSimpleLoopSweep(ctx.alloc, 1e-10, uv)) return invalid;
+        }
     }
     // Boundaries is a SET. Without an explicit outer marker the enclosing
     // loop must have the largest area. The hole triangulator checks nesting.
