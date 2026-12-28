@@ -29,6 +29,7 @@ import {
   markWasmInstanceFault,
   editErrorContext,
 } from '../errors.js'
+import type { ResolvedRepresentation } from '../core/prepare-options.js'
 import type { ResolvedConvertOptions } from '../core/conversion.js'
 import type { IfcViewStamp } from '../core/read-view.js'
 import { decodeUtf8Range, SealedMemory, type Span } from './memory-views.js'
@@ -1065,6 +1066,48 @@ export function createWasmRawApi(
     return { ptr, len: encoded.length }
   }
 
+  const checkGeometryFlags = (flags: number) => {
+    if (!Number.isInteger(flags) || flags < 0 || flags > 0xffffffff) throw new IfcInvalidArgumentError('geometry flags must be uint32')
+  }
+  const checkGeometryLimit = (limit: bigint) => {
+    if (typeof limit !== 'bigint' || limit < 0n || limit > 0xffffffffffffffffn) throw new IfcInvalidArgumentError('live geometry byte cap must be a u64 bigint')
+  }
+  const checkBatchChunk = (kind: number, index: number) => {
+    if ((kind !== 0 && kind !== 1) || !Number.isInteger(index) || index < 0 || index > 0xffffffff) throw new IfcInvalidArgumentError('invalid batch chunk kind or index')
+  }
+  const batchValues = (options: import('./raw-api.types.js').RawBatchOptions) =>
+    [options.targetBytes, options.outputLimitBytes, options.scratchLimitBytes, options.contextLimitBytes, options.cacheLimitBytes, options.mode]
+
+  // One temporary allocation holds IDs followed by UTF-8 bytes. Iterators
+  // copy both. A non-null pointer with count zero selects no products.
+  const withGeometryInputs = <T>(ids: readonly bigint[] | undefined, selector: ResolvedRepresentation | undefined,
+    offset: number, live: boolean, call: (ptr: number, count: number) => T): T => {
+    const count = ids?.length ?? 0
+    if (ids?.some(id => typeof id !== 'bigint' || id < 0n || id > 0xffffffffffffffffn)) throw new IfcInvalidArgumentError('geometry IDs must be uint64')
+    const name = selector?.representation === undefined ? undefined : utf8Encoder.encode(selector.representation)
+    const words = count + Math.ceil((name?.length ?? 0) / 8)
+    const block = words ? allocateIDs(words, live) : 0
+    return withCleanup(() => {
+      if (ids?.length) new BigUint64Array(memory.buffer, block, count).set(ids)
+      if (selector) {
+        const at = scratchPtr + offset
+        const view = dataView()
+        const start = name ? block + count * 8 : 0
+        if (name) new Uint8Array(memory.buffer, start, name.length).set(name)
+        const flags = (name ? 1 : 0) | (selector.contextId === undefined ? 0 : 2) | (selector.targetScale === undefined ? 0 : 4)
+        view.setUint32(at, 32, true)
+        view.setUint32(at + 4, flags, true)
+        view.setUint32(at + 8, start, true)
+        view.setUint32(at + 12, name?.length ?? 0, true)
+        view.setBigUint64(at + 16, selector.contextId ?? 0n, true)
+        view.setFloat64(at + 24, selector.targetScale ?? 0, true)
+      }
+      return call(ids === undefined ? 0 : block || scratchPtr + 64, count)
+    }, () => {
+      if (words) check(requiredExport('slopifc_wasm_ids_free')(block, words))
+    })
+  }
+
   // All live statistics, batch, stream and refresh results use byte
   // offsets in the same scratch block. Reacquire the view after growth.
   const word = (offset: number) => dataView().getUint32(scratchPtr + offset, true)
@@ -1115,9 +1158,9 @@ export function createWasmRawApi(
   /** `LiveStreamOptionsV1` at scratch offset 512 (96 bytes). */
   const writeStreamOptions = (options: import('./raw-api.types.js').RawStreamOptions): number => {
     if (scratchLen < 512 + 96) throw new IfcAbiError('incompatible stream options scratch size')
-    const values = [options.targetBytes, options.outputLimitBytes, options.scratchLimitBytes, options.contextLimitBytes, options.cacheLimitBytes, options.mode, options.windowBytes]
+    const values = [...batchValues(options), options.windowBytes]
     if (values.some(v => !Number.isInteger(v) || v < 0 || v > 0xffffffff) || options.windowBytes < 1) throw new IfcInvalidArgumentError('invalid live stream options')
-    if (typeof options.limitBytes !== 'bigint' || options.limitBytes < 0n || options.limitBytes > 0xffffffffffffffffn) throw new IfcInvalidArgumentError('live geometry byte cap must be a u64 bigint')
+    checkGeometryLimit(options.limitBytes)
     const frame = options.frame
     if (frame !== undefined && [...frame.reference, ...frame.origin].some(v => typeof v !== 'number' || !Number.isFinite(v))) throw new IfcInvalidArgumentError('stream frame must hold finite numbers')
     const base = scratchPtr + 512
@@ -1157,11 +1200,11 @@ export function createWasmRawApi(
     }
   }
 
-  const allocateIDs = (count: number) => {
+  const allocateIDs = (count: number, live = false) => {
     if (!Number.isSafeInteger(count) || count < 1 || count > 0x1fffffff) {
       throw new IfcInvalidArgumentError('ID transfer exceeds the wasm32 address space')
     }
-    check(requiredExport('slopifc_wasm_ids_alloc')(count, scratchPtr))
+    check(requiredExport(live && typeof exports.slopifc_wasm_edit_live_ids_alloc === 'function' ? 'slopifc_wasm_edit_live_ids_alloc' : 'slopifc_wasm_ids_alloc')(count, scratchPtr))
     return dataView().getUint32(scratchPtr, true)
   }
 
@@ -2598,24 +2641,18 @@ export function createWasmRawApi(
         'batch_report_json', 'close_batch_report',
       ].every(name => typeof optional[`slopifc_wasm_${name}`] === 'function')
     },
-    beginBatches(handle: number, flags: number, ids: readonly bigint[] | undefined, options: import('./raw-api.types.js').RawBatchOptions) {
+    beginBatches(handle: number, flags: number, ids: readonly bigint[] | undefined, options: import('./raw-api.types.js').RawBatchOptions, selector?: ResolvedRepresentation) {
       if (!this.supportsBatches()) throw new IfcAbiError('WASM module does not support batches')
-      if (!Number.isInteger(flags) || flags < 0 || flags > 0xffffffff) throw new IfcInvalidArgumentError('batch flags must be uint32')
-      const values = [options.targetBytes, options.outputLimitBytes, options.scratchLimitBytes, options.contextLimitBytes, options.cacheLimitBytes, options.mode]
+      checkGeometryFlags(flags)
+      const values = batchValues(options)
       if (values.some(v => !Number.isInteger(v) || v < 0 || v > 0xffffffff) || options.targetBytes === 0 || options.targetBytes > options.outputLimitBytes || options.scratchLimitBytes === 0 || options.contextLimitBytes === 0 || options.cacheLimitBytes > options.contextLimitBytes || options.mode > 1) throw new IfcInvalidArgumentError('invalid batch options')
-      if (ids?.some(id => typeof id !== 'bigint' || id < 0n || id > 0xffffffffffffffffn)) throw new IfcInvalidArgumentError('batch IDs must be uint64')
-      const count = ids?.length ?? 0
-      const ptr = count > 0 ? allocateIDs(count) : ids === undefined ? 0 : scratchPtr + 64
       let began = false
       try {
-        withCleanup(() => {
+        withGeometryInputs(ids, selector, 160, false, (ptr, count) => {
           const view = dataView()
-          ids?.forEach((id, i) => view.setBigUint64(ptr + i * 8, id, true))
-          ;[1, ...values].forEach((v, i) => view.setUint32(scratchPtr + 128 + i * 4, v, true))
+          ;[selector ? 2 : 1, ...values].forEach((v, i) => view.setUint32(scratchPtr + 128 + i * 4, v, true))
           check(requiredExport('slopifc_wasm_begin_batches_v1')(handle, flags, ptr, count, scratchPtr + 128))
           began = true
-        }, () => {
-          if (count > 0) check(requiredExport('slopifc_wasm_ids_free')(ptr, count))
         })
       } catch (error) {
         if (began) {
@@ -2638,7 +2675,7 @@ export function createWasmRawApi(
       return readRenderDescriptor(memory.buffer, scratchPtr)
     },
     batchChunk(handle: number, kind: 0 | 1, index: number): Span {
-      if ((kind !== 0 && kind !== 1) || !Number.isInteger(index) || index < 0 || index > 0xffffffff) throw new IfcInvalidArgumentError('invalid batch chunk kind or index')
+      checkBatchChunk(kind, index)
       check(requiredExport('slopifc_wasm_batch_chunk')(handle, kind, index, scratchPtr))
       return spanAt()
     },
@@ -2672,43 +2709,31 @@ export function createWasmRawApi(
       check(requiredLiveExport('slopifc_wasm_edit_live_pin_release')(handle, pin, BigInt.asUintN(64, owner)))
     },
     /** One whole preparation as an owned batch handle; close it with closeBatch. */
-    livePrepare(handle: number, pin: number, flags: number, ids: readonly bigint[] | undefined, limitBytes: bigint, owner: bigint | undefined, origin?: ArrayLike<number>): number {
-      if (!Number.isInteger(flags) || flags < 0 || flags > 0xffffffff) throw new IfcInvalidArgumentError('live geometry flags must be uint32')
-      if (typeof limitBytes !== 'bigint' || limitBytes < 0n || limitBytes > 0xffffffffffffffffn) throw new IfcInvalidArgumentError('live geometry byte cap must be a u64 bigint')
-      if (ids?.some(id => typeof id !== 'bigint' || id < 0n || id > 0xffffffffffffffffn)) throw new IfcInvalidArgumentError('live geometry IDs must be uint64')
-      const count = ids?.length ?? 0
-      const ptr = count > 0 ? allocateIDs(count) : ids === undefined ? 0 : scratchPtr + 64
-      return withCleanup(() => {
+    livePrepare(handle: number, pin: number, flags: number, ids: readonly bigint[] | undefined, limitBytes: bigint, owner: bigint | undefined, origin?: ArrayLike<number>, selector?: ResolvedRepresentation): number {
+      checkGeometryFlags(flags)
+      checkGeometryLimit(limitBytes)
+      return withGeometryInputs(ids, selector, 168, true, (ptr, count) => {
         const view = dataView()
-        ids?.forEach((id, i) => view.setBigUint64(ptr + i * 8, id, true))
-        view.setUint32(scratchPtr + 128, origin ? 2 : 1, true)
+        view.setUint32(scratchPtr + 128, (origin ? 2 : 1) + (selector ? 2 : 0), true)
         view.setUint32(scratchPtr + 132, ids === undefined ? 0 : 1, true)
         view.setBigUint64(scratchPtr + 136, limitBytes, true)
         if (origin) for (let axis = 0; axis < 3; axis++) view.setFloat64(scratchPtr + 144 + axis * 8, origin[axis]!, true)
         if (owner === undefined) check(requiredLiveExport('slopifc_wasm_edit_live_prepare_view')(handle, pin, flags, ptr, count, scratchPtr + 128, scratchPtr))
         else check(requiredLiveExport('slopifc_wasm_edit_live_prepare')(handle, pin, BigInt.asUintN(64, owner), flags, ptr, count, scratchPtr + 128, scratchPtr))
         return word(0)
-      }, () => {
-        if (count > 0) check(requiredExport('slopifc_wasm_ids_free')(ptr, count))
       })
     },
     /** `limitBytes` caps every byte the iteration holds requested at once; 0n is unbounded. */
-    liveBeginBatches(handle: number, pin: number, flags: number, ids: readonly bigint[] | undefined, options: import('./raw-api.types.js').RawBatchOptions, limitBytes: bigint, owner: bigint): void {
-      if (!Number.isInteger(flags) || flags < 0 || flags > 0xffffffff) throw new IfcInvalidArgumentError('live geometry flags must be uint32')
-      if (typeof limitBytes !== 'bigint' || limitBytes < 0n || limitBytes > 0xffffffffffffffffn) throw new IfcInvalidArgumentError('live geometry byte cap must be a u64 bigint')
-      const values = [options.targetBytes, options.outputLimitBytes, options.scratchLimitBytes, options.contextLimitBytes, options.cacheLimitBytes, options.mode]
+    liveBeginBatches(handle: number, pin: number, flags: number, ids: readonly bigint[] | undefined, options: import('./raw-api.types.js').RawBatchOptions, limitBytes: bigint, owner: bigint, selector?: ResolvedRepresentation): void {
+      checkGeometryFlags(flags)
+      checkGeometryLimit(limitBytes)
+      const values = batchValues(options)
       if (values.some(v => !Number.isInteger(v) || v < 0 || v > 0xffffffff)) throw new IfcInvalidArgumentError('invalid live batch options')
-      if (ids?.some(id => typeof id !== 'bigint' || id < 0n || id > 0xffffffffffffffffn)) throw new IfcInvalidArgumentError('live geometry IDs must be uint64')
-      const count = ids?.length ?? 0
-      const ptr = count > 0 ? allocateIDs(count) : ids === undefined ? 0 : scratchPtr + 64
-      withCleanup(() => {
+      withGeometryInputs(ids, selector, 168, true, (ptr, count) => {
         const view = dataView()
-        ids?.forEach((id, i) => view.setBigUint64(ptr + i * 8, id, true))
-        ;[1, ids === undefined ? 0 : 1, ...values].forEach((v, i) => view.setUint32(scratchPtr + 128 + i * 4, v, true))
+        ;[selector ? 2 : 1, ids === undefined ? 0 : 1, ...values].forEach((v, i) => view.setUint32(scratchPtr + 128 + i * 4, v, true))
         view.setBigUint64(scratchPtr + 160, limitBytes, true)
         check(requiredLiveExport('slopifc_wasm_edit_live_begin_batches')(handle, pin, BigInt.asUintN(64, owner), flags, ptr, count, scratchPtr + 128))
-      }, () => {
-        if (count > 0) check(requiredExport('slopifc_wasm_ids_free')(ptr, count))
       })
     },
     liveNextBatch(handle: number): number {
@@ -2741,14 +2766,14 @@ export function createWasmRawApi(
       return readRenderDescriptor(memory.buffer, scratchPtr)
     },
     liveBatchChunk(batch: number, kind: 0 | 1, index: number): Span {
-      if ((kind !== 0 && kind !== 1) || !Number.isInteger(index) || index < 0 || index > 0xffffffff) throw new IfcInvalidArgumentError('invalid batch chunk kind or index')
+      checkBatchChunk(kind, index)
       check(requiredLiveExport('slopifc_wasm_edit_live_batch_chunk')(batch, kind, index, scratchPtr))
       return spanAt()
     },
     liveCloseBatch(batch: number): void { check(requiredLiveExport('slopifc_wasm_edit_live_close_batch')(batch)) },
     /** Begin the model's geometry stream of the pinned revision's full scene (live ABI 3). */
     liveBeginStream(handle: number, pin: number, flags: number, options: import('./raw-api.types.js').RawStreamOptions, owner: bigint): void {
-      if (!Number.isInteger(flags) || flags < 0 || flags > 0xffffffff) throw new IfcInvalidArgumentError('live geometry flags must be uint32')
+      checkGeometryFlags(flags)
       const base = writeStreamOptions(options)
       check(requiredLiveExport('slopifc_wasm_edit_live_begin_stream')(handle, pin, BigInt.asUintN(64, owner), flags, base))
     },
@@ -2930,6 +2955,10 @@ export function createWasmRawApi(
       check(requiredExport('slopifc_wasm_geometry_report')(handle, scratchPtr))
       const json = readStringSpan()
       return json.length === 0 ? undefined : JSON.parse(json)
+    },
+    prepareRepresentation(handle: number, flags: number, ids: readonly bigint[] | undefined, selector: ResolvedRepresentation) {
+      const call = requiredExport('slopifc_wasm_prepare_representation')
+      withGeometryInputs(ids, selector, 128, false, (ptr, count) => check(call(handle, flags, ptr, count, scratchPtr + 128)))
     },
     prepareSelected(handle: number, flags: number, ids: readonly bigint[]) {
       const call = requiredExport('slopifc_wasm_prepare_selected')

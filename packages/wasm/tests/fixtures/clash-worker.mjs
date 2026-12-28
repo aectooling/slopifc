@@ -9,6 +9,22 @@ const data = source.replace(
 )
 const wasmBinary = await readFile(new URL('../../dist/slopifc.wasm', import.meta.url))
 const runtime = await createSlopIfc({ wasmBinary })
+const cupboard = await readFile(new URL('../../../../src/slopifc/testing/clearance.ifc.txt', import.meta.url))
+const sourceSession = await runtime.openSession(cupboard, { worker: true })
+try {
+  const selected = { representationA: 'Clearance', setA: [{ expressIDs: [18n] }] }
+  const snapshot = await sourceSession.prepareSnapshot({ render: { representation: 'Body', contextId: 2n } })
+  assert.equal(snapshot.renderData.instances.count, 2)
+  assert.equal((await sourceSession.detectClashes()).rows.length, 0)
+  assert.ok(Math.abs((await sourceSession.detectClashes(selected)).rows[0].penetration_depth_m - 0.4) < 1e-5)
+  await sourceSession.enterEditing()
+  await sourceSession.setAttribute(27, 'Name', 'New bin')
+  assert.equal((await sourceSession.detectClashes(selected)).rows[0].b.name, 'New bin')
+  const clearance = await sourceSession.prepareEditedGeometry({ representation: 'Clearance' })
+  assert.deepEqual([...clearance.renderData.entities.expressIDs], [18n])
+} finally {
+  sourceSession.dispose()
+}
 const session = await runtime.openSession(new TextEncoder().encode(data), { worker: true })
 try {
   await session.prepareSnapshot()

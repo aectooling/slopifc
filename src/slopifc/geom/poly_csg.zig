@@ -1369,7 +1369,7 @@ const Cutting = struct {
             const probe_a = probe.allocator();
             var observed: Issues = .{};
             const position = mapping.productPlacementReported(self.file, opening, &observed);
-            const items = try mapping.openingItems(self.file, probe_a, opening, &observed);
+            const items = try mapping.openingItems(self.file, probe_a, opening, &observed, if (self.progress) |p| p.selector else .{});
             const rep_incomplete = observed.incomplete();
             var reaches = false;
             for (items) |opening_item| {
@@ -1745,7 +1745,7 @@ const Cutting = struct {
             const probe_a = probe.allocator();
             var observed: Issues = .{};
             const position = mapping.productPlacementReported(file, opening, &observed);
-            const items = try mapping.openingItems(file, probe_a, opening, &observed);
+            const items = try mapping.openingItems(file, probe_a, opening, &observed, if (self.progress) |p| p.selector else .{});
             const rep_incomplete = observed.incomplete();
             // An opening shared with other parts may miss this one. Only its
             // bounds need to be trustworthy then.

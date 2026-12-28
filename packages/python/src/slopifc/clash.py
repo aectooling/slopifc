@@ -9,9 +9,10 @@ from dataclasses import dataclass, field, replace
 from numbers import Integral, Real
 from typing import TYPE_CHECKING, Literal
 
-from . import _id_array, _last_error, _lib, _NativeOwner, _OWNED_GEOMETRY_SNAPSHOT
+from . import _id_array, _last_error, _lib, _NativeOwner, _OWNED_GEOMETRY_REPORT, _OWNED_GEOMETRY_SNAPSHOT
 from .geometry import (
-    GeometryError, GeometryOptions, GeometryReport, _check_workers, _prepare_native, _raise_status,
+    GeometryError, GeometryOptions, GeometryReport, _Options as _GeometryOptions,
+    _check_workers, _configure, _native_options, _prepare_native, _raise_status, _report_dict, _selected_ids,
 )
 
 if TYPE_CHECKING:
@@ -61,7 +62,11 @@ class Clash:
 
 @dataclass(frozen=True)
 class ClashReport(Sequence[Clash]):
-    """Owned findings. Partial indicates a finding limit, independent of geometry coverage."""
+    """Owned findings. Partial indicates a finding limit, independent of geometry coverage.
+
+    excluded_pairs counts candidate pairs rejected by relationship filters.
+    Distinct selections can contribute both orientations of one product pair.
+    """
 
     clashes: tuple[Clash, ...]
     partial: bool
@@ -71,6 +76,12 @@ class ClashReport(Sequence[Clash]):
     raw_json: str = field(repr=False)
     geometry_report: GeometryReport | None = field(repr=False)
     opening_fallbacks: int
+    geometry_report_b: GeometryReport | None = field(default=None, repr=False)
+
+    @property
+    def geometry_report_a(self) -> GeometryReport | None:
+        """The first preparation's report. Equal selectors share one report."""
+        return self.geometry_report
 
     def __len__(self) -> int:
         return len(self.clashes)
@@ -115,23 +126,74 @@ _lib.slopifc_python_cancellation_flag.argtypes = [_ptr]
 _lib.slopifc_python_cancellation_flag.restype = _ptr
 _lib.slopifc_native_clash_detect.argtypes = [_ptr, _ptr, ctypes.POINTER(_Options), _ptr, ctypes.POINTER(_ptr)]
 _lib.slopifc_native_clash_detect.restype = _u32
+_lib.slopifc_native_clash_detect_selected.argtypes = [
+    _ptr, ctypes.POINTER(_GeometryOptions), ctypes.POINTER(_GeometryOptions),
+    ctypes.POINTER(_Options), _ptr, ctypes.POINTER(_ptr), ctypes.POINTER(_ptr),
+    ctypes.POINTER(_ptr), ctypes.POINTER(_u64),
+]
+_lib.slopifc_native_clash_detect_selected.restype = _u32
 _lib.slopifc_native_clash_report_json.argtypes = [_ptr, ctypes.POINTER(_Text)]
 _lib.slopifc_native_clash_report_json.restype = _u32
 
 
-def _run(model, geometry, workers, options, flag) -> ClashReport:
+def _selected(model, file, geometry, other, workers, options, flag, report):
+    """Prepare both sides against a single borrowed revision and own every output."""
+    _configure(_lib)
+    # Materialize common filters (which can be generators) once against the
+    # checked revision. Exclude out-of-set products before strict diagnostics.
+    selected = _selected_ids(model, geometry)
+    a_ids = options.set_a[:options.set_a_count] if options.set_flags & 1 else None
+    b_ids = options.set_b[:options.set_b_count] if options.set_flags & 2 else None
+
+    def build(side, members):
+        ids = selected
+        if members is not None:
+            ids = set(members) if selected is None else selected.intersection(members)
+        filtered = replace(side, express_ids=None if ids is None else list(ids), entity_types=None)
+        return _native_options(model, filtered, workers)
+
+    if other is None:
+        union = None if a_ids is None or b_ids is None else set(a_ids).union(b_ids)
+        left, right = build(geometry, union), None
+    else:
+        left, right = build(geometry, a_ids), build(other, b_ids)
+    first = _NativeOwner(_OWNED_GEOMETRY_REPORT)
+    second = _NativeOwner(_OWNED_GEOMETRY_REPORT)
+    fallbacks = _u64()
+    try:
+        status = _lib.slopifc_native_clash_detect_selected(
+            file, ctypes.byref(left), ctypes.byref(right) if right is not None else None,
+            ctypes.byref(options), flag, ctypes.byref(report.pointer), ctypes.byref(first.pointer),
+            ctypes.byref(second.pointer), ctypes.byref(fallbacks))
+        message = _last_error() if status else ""
+        a = _report_dict(_lib, first.pointer) if first.pointer else None
+        b = _report_dict(_lib, second.pointer) if second.pointer else None
+        if status:
+            _raise_status(status, message, b if b is not None else a)
+        return a, b if right is not None else a, fallbacks.value
+    finally:
+        second.close()
+        first.close()
+
+
+def _run(model, geometry, other, workers, options, flag) -> ClashReport:
     snapshot = _NativeOwner(_OWNED_GEOMETRY_SNAPSHOT)
     report = _NativeOwner(_OWNED_CLASH_REPORT)
     try:
         with model._lock:
             # Keep exactly this file alive through both calls even if closed concurrently.
             file = model._open()
-            diagnostics = _prepare_native(model, file, geometry, workers, snapshot, cancellation=flag)
-            fallbacks = _lib.slopifc_geometry_opening_fallbacks(snapshot.pointer)
-            status = _lib.slopifc_native_clash_detect(
-                file, snapshot.pointer, ctypes.byref(options), flag, ctypes.byref(report.pointer))
-            if status:
-                _raise_status(status, _last_error(), diagnostics)
+            if other is not None or geometry._selector() != (None, None, None):
+                diagnostics, diagnostics_b, fallbacks = _selected(
+                    model, file, geometry, other, workers, options, flag, report)
+            else:
+                diagnostics = _prepare_native(model, file, geometry, workers, snapshot, cancellation=flag)
+                diagnostics_b = diagnostics
+                fallbacks = _lib.slopifc_geometry_opening_fallbacks(snapshot.pointer)
+                status = _lib.slopifc_native_clash_detect(
+                    file, snapshot.pointer, ctypes.byref(options), flag, ctypes.byref(report.pointer))
+                if status:
+                    _raise_status(status, _last_error(), diagnostics)
         text = _Text()
         status = _lib.slopifc_native_clash_report_json(report.pointer, ctypes.byref(text))
         if status:
@@ -145,7 +207,7 @@ def _run(model, geometry, workers, options, flag) -> ClashReport:
     if data["version"] != 1 or data["count"] != len(data["findings"]):
         raise RuntimeError("incompatible native clash report")
     return ClashReport(tuple(map(_finding, data["findings"])), data["partial"], data["work"],
-                       data["peak_bytes"], data["excluded_pairs"], raw, diagnostics, fallbacks)
+                       data["peak_bytes"], data["excluded_pairs"], raw, diagnostics, fallbacks, diagnostics_b)
 
 
 def _distance(value, name):
@@ -171,6 +233,16 @@ def _bit(value, name, bit):
     return bit if value else 0
 
 
+def _side(base, representation, context_id, target_scale):
+    # Unspecified fields inherit the common geometry settings independently.
+    side = replace(base,
+                   representation=base.representation if representation is None else representation,
+                   context_id=base.context_id if context_id is None else context_id,
+                   target_scale=base.target_scale if target_scale is None else target_scale)
+    name, context, scale = side._selector()
+    return side, (name.lower() if name is not None else None, context, scale)
+
+
 def detect_clashes(
     self: File | EditableFile, set_a=None, set_b=None, *,
     tolerance: float = 0.001, clearance: float | None = None, detect_hard: bool = True,
@@ -178,6 +250,9 @@ def detect_clashes(
     ignore_same_assembly: bool = True, ignore_connected: bool = False, ignore_non_physical: bool = True,
     max_clashes: int = 10_000, fail_when_limited: bool = False, work_budget: int | None = None,
     memory_limit_bytes: int | None = None, geometry: GeometryOptions | None = None,
+    representation_a: str | None = None, representation_b: str | None = None,
+    context_id_a: int | None = None, context_id_b: int | None = None,
+    target_scale_a: float | None = None, target_scale_b: float | None = None,
     workers: int | None = None, cancellation: CancellationToken | None = None,
 ) -> ClashReport:
     """Check pairs between two selections of IDs or entities from this model.
@@ -185,6 +260,9 @@ def detect_clashes(
     None selects all products, an empty collection selects none. A positive
     clearance adds gap checks. Distances are in metres. Editable models use
     a buffered snapshot of the committed revision without marking it saved.
+    Side-specific representation, context ID and target scale override the
+    corresponding geometry fields. Products without a match skip that side.
+    Findings retain canonical product order even when the selectors differ.
     """
     from . import open_bytes
     from .edit import EditableFile, IfcEditCancelledError, _borrow_token
@@ -194,6 +272,7 @@ def detect_clashes(
         geometry = GeometryOptions()
     if not isinstance(geometry, GeometryOptions):
         raise TypeError("geometry must be GeometryOptions or None")
+    geometry._selector()  # Validate even common fields overridden by both sides.
     options = _Options(1, ctypes.sizeof(_Options))
     options.hard_tolerance_m = _distance(tolerance, "tolerance")
     options.clearance_m = 0 if clearance is None else _distance(clearance, "clearance")
@@ -222,7 +301,10 @@ def detect_clashes(
         options.set_flags |= 2
     if geometry.express_ids is not None and isinstance(self, EditableFile):
         geometry = self._geometry_options(geometry)
-    elif a is not None and b is not None and geometry.express_ids is None:
+    left, key_a = _side(geometry, representation_a, context_id_a, target_scale_a)
+    right, key_b = _side(geometry, representation_b, context_id_b, target_scale_b)
+    geometry, other = left, None if key_a == key_b else right
+    if key_a == key_b == (None, None, None) and a is not None and b is not None and geometry.express_ids is None:
         geometry = replace(geometry, express_ids=list(set(a).union(b)))
 
     with _borrow_token(cancellation) as token:
@@ -235,8 +317,8 @@ def detect_clashes(
                 saved.receipt.release()
                 with open_bytes(saved.bytes, name="<clash snapshot>") as projection:
                     del saved
-                    return _run(projection, geometry, workers, options, flag)
-            return _run(self, geometry, workers, options, flag)
+                    return _run(projection, geometry, other, workers, options, flag)
+            return _run(self, geometry, other, workers, options, flag)
         except GeometryError as error:
             if error.status == 7:
                 raise IfcEditCancelledError("cancelled", str(error), status=7) from error

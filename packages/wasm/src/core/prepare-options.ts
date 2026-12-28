@@ -35,6 +35,26 @@ export const DEFAULT_RENDER_OPTIONS = {
 
 const VALID_SCOPES: readonly IfcRenderScope[] = ['building', 'analytical', 'void']
 
+export function resolveRepresentation(representation?: string, contextId?: number | bigint, targetScale?: number) {
+  if (representation === undefined && contextId === undefined && targetScale === undefined) return undefined
+  if (representation !== undefined && (typeof representation !== 'string' || !representation.trim() || /[\0\ud800-\udfff]/u.test(representation))) {
+    throw new IfcInvalidArgumentError('representation must be a nonempty Unicode identifier without NUL')
+  }
+  if (contextId !== undefined && (typeof contextId !== 'bigint' && !Number.isSafeInteger(contextId) || contextId <= 0 || contextId > 0xffffffffffffffffn)) {
+    throw new IfcInvalidArgumentError('contextId must be a positive uint64 EXPRESS ID')
+  }
+  if (targetScale !== undefined && (!Number.isFinite(targetScale) || targetScale <= 0)) {
+    throw new IfcInvalidArgumentError('targetScale must be positive and finite')
+  }
+  return {
+    ...(representation === undefined ? {} : { representation }),
+    ...(contextId === undefined ? {} : { contextId: BigInt(contextId) }),
+    ...(targetScale === undefined ? {} : { targetScale }),
+  }
+}
+
+export type ResolvedRepresentation = NonNullable<ReturnType<typeof resolveRepresentation>>
+
 function resolveRenderOptions(options: RenderOptions) {
   if (options.creaseNormals !== undefined && typeof options.creaseNormals !== 'boolean') {
     throw new IfcInvalidArgumentError('render.creaseNormals must be boolean')
@@ -85,6 +105,7 @@ function resolveRenderOptions(options: RenderOptions) {
     includeNormals:
       options.includeNormals ?? DEFAULT_RENDER_OPTIONS.includeNormals,
     creaseNormals: options.creaseNormals ?? DEFAULT_RENDER_OPTIONS.creaseNormals,
+    selector: resolveRepresentation(options.representation, options.contextId, options.targetScale),
     ...resolveGeometrySelection(options),
   }
 }

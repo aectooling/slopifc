@@ -35,7 +35,7 @@ export interface CreateSlopIfcOptions {
 export type IfcSource = File | Blob | ArrayBuffer | Uint8Array
 
 /** The part of a runtime that runs on the calling thread and needs no worker. */
-export type SlopIfcEngine = Pick<SlopIfcRuntime, 'open' | 'createModel' | 'convert' | 'detectClashes'>
+export type SlopIfcEngine = Pick<SlopIfcRuntime, 'open' | 'createModel' | 'convert'>
 
 /**
  * A compiled slopifc module.

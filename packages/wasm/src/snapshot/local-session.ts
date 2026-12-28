@@ -1,7 +1,8 @@
 /** The session that runs the engine on this thread; loaded only when one opens. */
 import { editEntityId } from '../abi/edit-values.js'
 import type { IfcBootstrapOptions } from '../core/authoring.js'
-import { withClashCancellation, sessionClash } from '../core/clash.js'
+import { withClashCancellation } from '../core/clash-options.js'
+import { sessionClash } from '../core/clash.js'
 import { type CompareCall, copyCompareCall, dispatchCompare, compareInSession, openSessionCompareStore, releaseCompareOwner } from '../core/compare.js'
 import { copyPrepareDeleteIndexOptions, abortReason, driveDeleteIndex, yieldToEvents } from '../core/delete-index.js'
 import { createAsyncEditedGeometryStream, copyEditedOptions, createAsyncEditedGeometry, copyStreamOptions, copySceneOptions, copyRefreshOptions, nativePublishConsumed } from '../core/geometry-options.js'

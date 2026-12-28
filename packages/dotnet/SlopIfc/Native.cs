@@ -135,7 +135,7 @@ internal static partial class Native
     [LibraryImport(Library, EntryPoint = "slopifc_geometry_close")]
     internal static partial void GeometryClose(nint geometry);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_prepare")]
-    internal static partial uint PrepareGeometry(nint file, in NativeGeometryOptions options, nint token, out nint geometry, out nint report);
+    internal static partial uint PrepareGeometry(nint file, in NativeGeometryOptionsV2 options, nint token, out nint geometry, out nint report);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_report_json")]
     internal static partial uint GeometryReportJson(nint report, out nint bytes, out ulong length);
     [LibraryImport(Library, EntryPoint = "slopifc_native_geometry_report_close")]

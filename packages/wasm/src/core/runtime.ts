@@ -1,6 +1,7 @@
 import { compileSlopIfcModule, planMemoryLayout, readModuleMemoryInfo, validateCreateOptions } from './wasm-module.js'
 import { prepareSnapshot } from '../snapshot/snapshot.js'
 import { createModelSession, openModelSession } from '../snapshot/session.js'
+import { withClashCancellation } from './clash-options.js'
 import { compareFiles } from './compare.js'
 import { generateGlobalId } from './global-id.js'
 import { SLOPIFC_WASM_ABI_VERSION } from '../abi/constants.js'
@@ -22,7 +23,7 @@ export async function createSlopIfc(
   validateCreateOptions(options)
   const module = await compileSlopIfcModule(options)
   // Memory limits that cannot work fail here, not at the first open.
-  planMemoryLayout(readModuleMemoryInfo(module), options.initialMemoryPages, options.maximumMemoryPages)
+  const layout = planMemoryLayout(readModuleMemoryInfo(module), options.initialMemoryPages, options.maximumMemoryPages)
   // The engine is most of the package, and a page whose sessions run in a
   // worker never needs it on this thread: load it on first use.
   // Only direct models expose the synchronous roof query. Keep its triangle
@@ -35,7 +36,6 @@ export async function createSlopIfc(
     open: async (input, options) => (await load()).open(input, options),
     createModel: async options => (await load()).createModel(options),
     convert: async (input, options) => (await load()).convert(input, options),
-    detectClashes: async (models, options) => (await load()).detectClashes(models, options),
   }
   const createOptions = { ...options, wasmModule: module }
   const runtime: SlopIfcRuntime = {
@@ -43,6 +43,12 @@ export async function createSlopIfc(
     abiVersion: SLOPIFC_WASM_ABI_VERSION,
     generateGlobalId,
     ...engine,
+    detectClashes(models, options = {}) {
+      return withClashCancellation(options, async settings => {
+        const { instantiateSlopIfc, runClash } = await import('./engine.js')
+        return runClash(await instantiateSlopIfc(module, layout), models, settings)
+      }, false)
+    },
     prepareSnapshot(input, options = {}) {
       return prepareSnapshot(engine, input, options, createOptions)
     },

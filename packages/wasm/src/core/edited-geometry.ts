@@ -1,5 +1,6 @@
 import type { WasmRawApi } from '../abi/raw-api.js'
-import type { RawLiveStats } from '../abi/raw-api.types.js'
+import type { ResolvedRepresentation } from './prepare-options.js'
+import type { RawLivePin, RawLiveStats } from '../abi/raw-api.types.js'
 import { withCleanup } from '../cleanup.js'
 import { IfcInvalidStateError } from '../errors.js'
 import { createOwnedBatchRenderData } from '../tables/render-data.js'
@@ -39,17 +40,19 @@ export function prepareEditedGeometry(
   cap: bigint,
   expected: bigint | undefined,
   origin?: ArrayLike<number>,
-  view?: number,
+  source?: number | RawLivePin,
+  selector?: ResolvedRepresentation,
 ): IfcEditedGeometry {
-  const pin = view === undefined ? pinCurrent(raw, handle, expected) : undefined
+  const pin = source === undefined ? pinCurrent(raw, handle, expected) : undefined
+  const revision = source ?? pin!
   return withCleanup(() => {
-    const batch = raw.livePrepare(handle, pin?.id ?? view!, flags, ids, cap, pin?.owner, origin)
+    const batch = raw.livePrepare(handle, typeof revision === 'number' ? revision : revision.id, flags, ids, cap, typeof revision === 'number' ? undefined : revision.owner, origin, selector)
     const renderData = withCleanup(() => createOwnedBatchRenderData(liveBatchReader(raw), memory, batch), () => raw.liveCloseBatch(batch))
     const stats = raw.liveStats(handle)
     return Object.freeze({
       renderData,
       revision: stats.revision,
-      scope: ids === undefined ? 'full' as const : 'selected' as const,
+      scope: ids === undefined && !selector ? 'full' as const : 'selected' as const,
       admission: admissionOf(stats),
       stats: statsOf(stats),
     })
@@ -82,9 +85,10 @@ export function createEditedGeometryIterator(
   cap: bigint,
   expected: bigint | undefined,
   onClose: () => void,
+  selector?: ResolvedRepresentation,
 ): { iterator: IfcEditedGeometryIterator; detach: () => void } {
   const pin = pinCurrent(initialRaw, handle, expected)
-  try { initialRaw.liveBeginBatches(handle, pin.id, flags, ids, options, cap, pin.owner) }
+  try { initialRaw.liveBeginBatches(handle, pin.id, flags, ids, options, cap, pin.owner, selector) }
   catch (error) {
     try { initialRaw.livePinRelease(handle, pin.id, pin.owner) } catch { /* Preserve the primary error. */ }
     throw error

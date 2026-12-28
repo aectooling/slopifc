@@ -155,6 +155,7 @@ pub const allowed_flags = prepared.prepare_flag_scope_building |
 /// Optional inputs of `prepare`. The defaults prepare every product, as fast
 /// as the machine allows, without a report.
 pub const Options = struct {
+    representation: @import("geom/representation.zig").Selector = .{},
     express_ids: ?[]const u64 = null,
     /// Belongs to the caller, and stays readable if preparation fails.
     report: ?*@import("geom/diagnostics.zig").Report = null,
@@ -204,10 +205,7 @@ pub fn prepare(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, options
         return error.InvalidOptions;
     const schema = Schema.forName(file.header.schemaName() orelse "") orelse return error.UnsupportedSchema;
     const lookup = EntityLookup{ .file = file, .schema = schema };
-    return (if (options.auto_glb_frame)
-        implementation.buildSelectedForGlb(allocator, file, lookup, flags, options.cancellation, options.express_ids, options.report, options.quality, options.execution)
-    else
-        implementation.buildSelectedReportedQuality(allocator, file, lookup, flags, options.cancellation, options.express_ids, options.report, options.quality, options.execution)) catch |err| {
+    return implementation.buildSelectedWithFrame(allocator, file, lookup, flags, options.cancellation, options.express_ids, options.report, options.quality, options.execution, options.auto_glb_frame, options.representation) catch |err| {
         if (options.report) |r| switch (err) {
             error.OutOfMemory => r.fatal(.out_of_memory),
             error.GeometryTooLarge => r.fatal(.resource_limit),

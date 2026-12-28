@@ -1,5 +1,6 @@
 const std = @import("std");
 pub const types = @import("types.zig");
+pub const representations = @import("representations.zig");
 pub const exclusions = @import("exclusions.zig");
 pub const report = @import("report.zig");
 const narrow = @import("narrow.zig");

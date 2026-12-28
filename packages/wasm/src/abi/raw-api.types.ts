@@ -313,6 +313,8 @@ export interface WasmAbiExports {
   slopifc_wasm_geometry_diagnostics(handle: number, mode: number, capacity: number): number
   slopifc_wasm_curve_quality(handle: number, chordErrorMetres: number, maxAngleRadians: number, maxSegments: number): number
   slopifc_wasm_geometry_report(handle: number, out: number): number
+  slopifc_wasm_prepare_representation(handle: number, flags: number, ids: number, count: number, selector: number): number
+  slopifc_wasm_edit_live_ids_alloc(count: number, out: number): number
   slopifc_wasm_prepare_selected(handle: number, flags: number, ids: number, count: number): number
   slopifc_wasm_render_descriptor(handle: number, out: number): number
   slopifc_wasm_metadata_descriptor(handle: number, out: number): number

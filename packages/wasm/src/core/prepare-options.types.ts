@@ -10,7 +10,17 @@ export interface CurveQualityOptions {
   maxSegments?: number
 }
 
-export interface RenderOptions {
+/** All supplied constraints must match the same product representation. */
+export interface RepresentationOptions {
+  /** Whole root RepresentationIdentifier, ASCII case insensitive. */
+  representation?: string
+  /** Positive EXPRESS ID of the direct representation context. */
+  contextId?: number | bigint
+  /** Exact positive TargetScale of a geometric subcontext. */
+  targetScale?: number
+}
+
+export interface RenderOptions extends RepresentationOptions {
   scopes?: readonly IfcRenderScope[]
   subtractOpenings?: boolean
   coordinateToOrigin?: boolean

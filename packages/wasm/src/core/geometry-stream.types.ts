@@ -8,7 +8,7 @@ import type { IfcEditedGeometryBatchOptions } from './edited-geometry.types.js'
  * are those of `iterEditedGeometry` for the full scene, plus the window cut
  * and an optional fixed frame.
  */
-export interface IfcEditedGeometryStreamOptions extends Omit<IfcEditedGeometryBatchOptions, 'expressIDs' | 'entityTypes' | 'includeSubtypes'> {
+export interface IfcEditedGeometryStreamOptions extends Omit<IfcEditedGeometryBatchOptions, keyof import('./prepare-options.types.js').RepresentationOptions | 'expressIDs' | 'entityTypes' | 'includeSubtypes'> {
   /** Window cut: record bytes of a window's render closure. Default 2 MiB. */
   windowBytes?: number
   /**

@@ -1,4 +1,4 @@
-import { withClashCancellation } from '../core/clash.js'
+import { withClashCancellation } from '../core/clash-options.js'
 import { transformMethods, type TransformCall } from '../core/transform.js'
 import { sessionEditTransferables, sessionEditMethods, isSessionEditRead } from './session-edit.js'
 import { copyHeaderStamp, type IfcBootstrapOptions } from '../core/authoring.js'

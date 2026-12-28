@@ -4,6 +4,7 @@ const c = @import("c_abi.zig");
 const geometry = @import("native_geometry.zig");
 const reports = @import("geometry_report.zig");
 const quality_abi = @import("curve_quality_abi.zig");
+const Selector = @import("geom/representation.zig").Selector;
 const File = @import("native_file.zig").NativeFile;
 const IfcFile = @import("parser/ifc_file.zig").IfcFile;
 const record_store = @import("parser/record_store.zig");
@@ -33,7 +34,36 @@ pub const Options = extern struct {
     curve_quality: ?*align(1) const quality_abi.Options = null,
 };
 
+/// The v1 prefix remains the parameter type of both prepare and iterator_create.
+/// Only read beyond it after checking both the version and the complete size.
+pub const OptionsV2 = extern struct {
+    base: Options,
+    selector_flags: u32,
+    reserved: u32 = 0,
+    identifier: ?[*]const u8 = null,
+    identifier_len: u64 = 0,
+    context_id: u64 = 0,
+    target_scale: f64 = 0,
+
+    fn selector(self: *const OptionsV2) error{InvalidOptions}!Selector {
+        const bits = self.selector_flags;
+        if (bits == 0 or bits > 7 or self.reserved != 0 or
+            (bits & 1 != 0) != (self.identifier != null) or (bits & 1 != 0) != (self.identifier_len != 0) or
+            self.identifier_len > std.math.maxInt(isize) or
+            (bits & 2 != 0) != (self.context_id != 0) or (bits & 4 != 0) != (self.target_scale != 0))
+            return error.InvalidOptions;
+        const result: Selector = .{
+            .identifier = if (self.identifier) |ptr| ptr[0..self.identifier_len] else null,
+            .context_id = if (bits & 2 != 0) self.context_id else null,
+            .target_scale = if (bits & 4 != 0) self.target_scale else null,
+        };
+        try result.validate();
+        return result;
+    }
+};
+
 pub const Decoded = struct {
+    representation: Selector,
     flags: u32,
     express_ids: ?[]const u64,
     /// Null when diagnostics are off.
@@ -45,7 +75,15 @@ pub const Decoded = struct {
 
 pub fn decode(options: ?*const Options) error{InvalidOptions}!Decoded {
     const o = options orelse return error.InvalidOptions;
-    if (o.abi_version != 1 or o.descriptor_size != @sizeOf(Options) or o.reserved != 0 or
+    const representation: Selector = switch (o.abi_version) {
+        1 => if (o.descriptor_size == @sizeOf(Options)) .{} else return error.InvalidOptions,
+        2 => if (o.descriptor_size == @sizeOf(OptionsV2))
+            try @as(*const OptionsV2, @ptrCast(o)).selector()
+        else
+            return error.InvalidOptions,
+        else => return error.InvalidOptions,
+    };
+    if (o.reserved != 0 or
         o.workers > max_workers or o.instancing > 1 or o.mode > 2 or o.selected > 1 or
         (o.selected == 0 and o.express_id_count != 0) or
         o.express_id_count > std.math.maxInt(usize) / @sizeOf(u64) or
@@ -53,6 +91,7 @@ pub fn decode(options: ?*const Options) error{InvalidOptions}!Decoded {
         o.diagnostic_capacity > std.math.maxInt(usize) / @sizeOf(reports.diagnostics.Record) or
         (o.mode == 0 and o.diagnostic_capacity != 0)) return error.InvalidOptions;
     return .{
+        .representation = representation,
         .flags = o.flags,
         .express_ids = if (o.selected == 0) null else if (o.express_id_count == 0) &.{} else o.express_ids.?[0..@intCast(o.express_id_count)],
         .mode = switch (o.mode) {
@@ -176,6 +215,7 @@ fn prepare(file: ?*File, options: ?*const Options, cancellation: ?*const std.ato
     };
     errdefer allocator.destroy(result);
     result.* = try geometry.prepare(allocator, try parsed(source, report), request.flags, .{
+        .representation = request.representation,
         .express_ids = request.express_ids,
         .report = report orelse unreported,
         .quality = request.quality,
@@ -273,6 +313,7 @@ pub export fn slopifc_native_geometry_report_close(report: ?*reports.Owned) void
 comptime {
     std.debug.assert(@sizeOf(usize) == 8);
     std.debug.assert(@sizeOf(Options) == 64);
+    std.debug.assert(@sizeOf(OptionsV2) == 104 and @offsetOf(OptionsV2, "identifier") == 72);
     std.debug.assert(@offsetOf(Options, "express_ids") == 40);
 }
 
@@ -343,4 +384,22 @@ test "cancellation, selection and strict failure each keep their status" {
     try std.testing.expectEqual(@as(u64, 1), left_out.products_with_body);
     try std.testing.expectEqual(@as(u64, 0), left_out.products_emitted);
     try std.testing.expectEqual(@as(u64, 1), left_out.products_left_out);
+}
+
+test "v2 rejects missing or contradictory selector fields before geometry (#267)" {
+    const base: Options = .{ .abi_version = 2, .descriptor_size = @sizeOf(OptionsV2), .flags = 8 };
+    for ([_]OptionsV2{
+        .{ .base = base, .selector_flags = 0 },
+        .{ .base = base, .selector_flags = 8 },
+        .{ .base = base, .selector_flags = 1 },
+        .{ .base = base, .selector_flags = 1, .identifier = "A\x00B", .identifier_len = 3 },
+        .{ .base = base, .selector_flags = 1, .identifier = "Body", .identifier_len = 4, .context_id = 22 },
+        .{ .base = base, .selector_flags = 2 },
+        .{ .base = base, .selector_flags = 4 },
+        .{ .base = base, .selector_flags = 4, .target_scale = std.math.nan(f64) },
+        .{ .base = base, .selector_flags = 4, .target_scale = 1, .reserved = 1 },
+    }) |bad| try std.testing.expectError(error.InvalidOptions, decode(&bad.base));
+    const good: OptionsV2 = .{ .base = base, .selector_flags = 7, .identifier = "Body", .identifier_len = 4, .context_id = 21, .target_scale = 0.05 };
+    const decoded = try decode(&good.base);
+    try std.testing.expect(decoded.representation.eql(.{ .identifier = "body", .context_id = 21, .target_scale = 0.05 }));
 }

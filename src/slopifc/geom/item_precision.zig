@@ -67,6 +67,8 @@ const Graph = struct {
     }
 };
 
+const Selector = @import("representation.zig").Selector;
+
 const Key = struct { product_id: u64, analytical: bool };
 
 const Product = struct {
@@ -90,6 +92,7 @@ threadlocal var active: ?*Scope = null;
 pub const Scope = struct {
     allocator: std.mem.Allocator,
     file: *const IfcFile,
+    selector: Selector = .{},
     previous: ?*Scope = null,
     last: Product = .{},
     /// Products that share mapped items take turns.
@@ -170,7 +173,8 @@ pub const Scope = struct {
                 graph.malformed = true;
                 continue;
             };
-            if (preferred and !std.ascii.eqlIgnoreCase(root.stringAt(1) orelse continue, name)) continue;
+            if (preferred and !self.selector.matches(file, root, name)) continue;
+            if (!preferred and !self.selector.isDefault()) continue;
             const index = try self.read(graph, root, 0) orelse continue;
             self.representations.values()[index].reached.merge(.{ .root_representation_id = root.id, .paths = 1 });
         }
@@ -310,6 +314,7 @@ pub fn find(allocator: std.mem.Allocator, file: *const IfcFile, product: EntityI
         const graph = try scope.graphOf(product, analytical, preferred);
         if (graph.too_deep or (reading == .strict and graph.malformed)) return error.Unreadable;
         if (graph.items.get(item_id)) |item| return item;
+        if (!scope.selector.isDefault()) break;
     }
     return null;
 }
@@ -324,9 +329,9 @@ pub fn readable(allocator: std.mem.Allocator, file: *const IfcFile, product: Ent
 
 /// Whether a representation of the product lists a mapped item itself.
 pub fn hasMappedItems(file: *const IfcFile, product: EntityInstance, analytical: bool) error{OutOfMemory}!bool {
-    const scope = scopeFor(file) orelse return listsMappedItem(file, product);
+    const scope = scopeFor(file) orelse return listsMappedItem(file, product, .{});
     const known = try scope.productOf(.{ .product_id = product.id, .analytical = analytical });
-    if (known.has_mapped_items == null) known.has_mapped_items = listsMappedItem(file, product);
+    if (known.has_mapped_items == null) known.has_mapped_items = listsMappedItem(file, product, scope.selector);
     return known.has_mapped_items.?;
 }
 
@@ -335,11 +340,12 @@ fn scopeFor(file: *const IfcFile) ?*Scope {
     return if (scope.file == file) scope else null;
 }
 
-fn listsMappedItem(file: *const IfcFile, product: EntityInstance) bool {
+fn listsMappedItem(file: *const IfcFile, product: EntityInstance, selector: Selector) bool {
     const shape = file.refAt(product, 6) orelse return false;
     const representations = shape.listAt(2) orelse return false;
     for (representations) |rep_arg| {
         const rep = file.byId(rep_arg.value.asRef() orelse continue) orelse continue;
+        if (!selector.isDefault() and !selector.matches(file, rep, "Body")) continue;
         const items = rep.listAt(3) orelse continue;
         for (items) |item_arg| {
             const item = file.byId(item_arg.value.asRef() orelse continue) orelse continue;

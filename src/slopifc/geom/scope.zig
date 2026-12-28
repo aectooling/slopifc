@@ -25,6 +25,7 @@ pub const ScopeSet = struct {
 };
 
 pub const ConvertGeomOptions = struct {
+    internal_representation: @import("representation.zig").Selector = .{},
     scopes: ScopeSet = .buildingOnly(),
     subtract_openings: bool = true,
     /// Optional caller-owned coverage report. Text serializers use best effort when null.
@@ -135,21 +136,22 @@ pub const ProductFilter = struct {
     }
 
     pub fn matchesAt(self: *ProductFilter, index: usize) bool {
+        const decision = self.decisionAt(index);
+        if (decision == .reject) return false;
+        if (!self.opts.internal_representation.isDefault())
+            return self.opts.internal_representation.includesProduct(self.file, self.file.instanceAt(index));
+        return decision == .accept or represented(self.file, self.file.instanceAt(index));
+    }
+
+    fn decisionAt(self: *ProductFilter, index: usize) TypeDecision {
         const type_id = self.file.typeIdAt(index);
         const cache_type = self.cache_by_type and type_id < self.decisions.len;
-        if (cache_type) {
-            switch (self.decisions[type_id]) {
-                .accept => return true,
-                .reject => return false,
-                .inspect_representation => return represented(self.file, self.file.instanceAt(index)),
-                .unknown => {},
-            }
-        }
+        if (cache_type and self.decisions[type_id] != .unknown) return self.decisions[type_id];
 
         const inst = self.file.instanceAt(index);
         const decision = classify(self.file, inst.type_name, inst, self.opts);
         if (cache_type) self.decisions[type_id] = decision;
-        return decision.matches(self.file, inst);
+        return decision;
     }
 };
 

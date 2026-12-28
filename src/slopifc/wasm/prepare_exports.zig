@@ -6,6 +6,8 @@ const semantic = @import("../semantic/relation_index.zig");
 const SemanticRelationIndex = semantic.SemanticRelationIndex;
 const geometry_report = @import("../geometry_report.zig");
 const curve_quality = @import("../geom/curve_quality.zig");
+const representation = @import("representation.zig");
+const Selector = representation.Selector;
 const wasm_memory = @import("memory.zig");
 const Model = @import("model.zig").Model;
 const NativeSpan = @import("../native_geometry.zig").Span;
@@ -120,7 +122,7 @@ pub export fn slopifc_wasm_metadata_project_attribute(
 
 /// Prepare the requested data and seal the model.
 pub export fn slopifc_wasm_prepare(handle: u32, flags: u32) i32 {
-    return prepareSelected(handle, flags, null);
+    return prepareSelected(handle, flags, null, .{});
 }
 
 /// Configure immutable curve sampling before render preparation; never allocates.
@@ -180,11 +182,24 @@ pub export fn slopifc_wasm_prepare_selected(handle: u32, flags: u32, ids: ?[*]al
             return fail(.invalid_argument, "invalid selected IDs", .{});
         break :blk @alignCast(ptr[0..count]);
     };
-    return prepareSelected(handle, flags, selected);
+    return prepareSelected(handle, flags, selected, .{});
 }
 
-fn prepareSelected(handle: u32, flags: u32, selected: ?[]const u64) i32 {
-    const status = prepareSelectedImpl(handle, flags, selected);
+/// Null IDs mean all products. A non-null empty selection means none.
+pub export fn slopifc_wasm_prepare_representation(handle: u32, flags: u32, ids: ?[*]align(1) const u64, count: u32, wire: ?*align(1) const representation.Wire) i32 {
+    if (flags & prepare_flag_render == 0 or (ids == null and count != 0))
+        return fail(.invalid_argument, "invalid representation preparation", .{});
+    const selector = representation.Wire.read(wire) catch return fail(.invalid_argument, "invalid representation selector", .{});
+    const selected: ?[]const u64 = if (ids) |ptr| blk: {
+        if (@intFromPtr(ptr) % @alignOf(u64) != 0 or !validSlice(u64, ptr, count))
+            return fail(.invalid_argument, "invalid selected IDs", .{});
+        break :blk @alignCast(ptr[0..count]);
+    } else null;
+    return prepareSelected(handle, flags, selected, selector);
+}
+
+fn prepareSelected(handle: u32, flags: u32, selected: ?[]const u64, selector: Selector) i32 {
+    const status = prepareSelectedImpl(handle, flags, selected, selector);
     const model = switch (requireModel(handle, &.{ .open, .preparing })) {
         .status => return status,
         .model => |m| m,
@@ -205,7 +220,7 @@ fn prepareSelected(handle: u32, flags: u32, selected: ?[]const u64) i32 {
     return status;
 }
 
-fn prepareSelectedImpl(handle: u32, flags: u32, selected: ?[]const u64) i32 {
+fn prepareSelectedImpl(handle: u32, flags: u32, selected: ?[]const u64, selector: Selector) i32 {
     const model = switch (requireBaseModel(handle, &.{.open})) {
         .status => |s| return s,
         .model => |m| m,
@@ -275,7 +290,7 @@ fn prepareSelectedImpl(handle: u32, flags: u32, selected: ?[]const u64) i32 {
     }
     if (flags & prepare_flag_render != 0) {
         var failure: GeometryFailure = .{};
-        buildRender(model, flags, selected, &failure) catch |err| {
+        buildRender(model, flags, selected, selector, &failure) catch |err| {
             return switch (err) {
                 error.OutOfMemory => outOfMemory(),
                 error.Parse => if (model.projection_file) |file| unreadableRecord(file) else fail(.parse, "could not parse IFC geometry input", .{}),
@@ -324,13 +339,13 @@ const GeometryFailure = struct {
     detail: geometry_report.diagnostics.Detail = .unspecified,
 };
 
-fn buildRender(model: *Model, flags: u32, selected: ?[]const u64, failure: *GeometryFailure) render_impl.BuildError!void {
+fn buildRender(model: *Model, flags: u32, selected: ?[]const u64, selector: Selector, failure: *GeometryFailure) render_impl.BuildError!void {
     const geom_file = model.projection(false) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Parse;
     geom_file.usable(if (model.geometry_diagnostics) |owned| owned.report.mode == .best_effort else false) catch return error.Parse;
     // Diagnostics off prepares as best effort; this summary only names a failure.
     var unreported: geometry_report.diagnostics.Report = .{};
     const report = if (model.geometry_diagnostics) |owned| &owned.report else &unreported;
-    var result = render_impl.buildSelectedReportedQuality(abi_allocator, geom_file, model, flags, null, selected, report, model.curve_quality_options, .{}) catch |err| {
+    var result = render_impl.buildSelectedWithFrame(abi_allocator, geom_file, model, flags, null, selected, report, model.curve_quality_options, .{}, false, selector) catch |err| {
         failure.* = .{ .product_id = report.failure_product_id, .item_id = report.failure_item_id, .detail = report.failure_detail };
         return switch (err) {
             error.Cancelled => unreachable,

@@ -26,6 +26,13 @@ export interface IfcClashSetEntry {
   expressIDs?: ArrayLike<number | bigint>
 }
 export interface IfcClashOptions {
+  /** Source sessions only. Each side defaults independently to the normal geometry policy. */
+  representationA?: string
+  representationB?: string
+  contextIdA?: number | bigint
+  contextIdB?: number | bigint
+  targetScaleA?: number
+  targetScaleB?: number
   mode?: 'hard' | 'clearance' | 'both'
   hardToleranceM?: number
   clearanceM?: number
