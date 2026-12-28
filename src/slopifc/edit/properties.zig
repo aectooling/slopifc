@@ -175,6 +175,10 @@ pub fn acceptsType(schema: cold_host.schema_metadata.Schema, occurrence: u16, ta
         const candidate = std.fmt.bufPrint(&buf, "{s}{s}", .{ class_name, if (style) "STYLE" else "TYPE" }) catch return false;
         const family = schema.entityIndex(candidate) orelse continue;
         if (!schema.isAbstract(family)) return family == target;
+        // IFC2X3 uses generic MEP occurrences with specialized concrete types.
+        // Stop at their nearest abstract family, even when the target differs.
+        if (schema == .ifc2x3 and schema.isA(family, schema.entityIndex("IFCDISTRIBUTIONELEMENTTYPE").?))
+            return target < schema.entityCount() and !schema.isAbstract(target) and schema.isA(target, family);
     }
     return false;
 }
@@ -199,6 +203,8 @@ const MembershipGuard = struct {
         const entry = o.stagedState(base, try rowFor(o, base, item.id)).record;
         const t = entry.type_id;
         const table = base.schema.validationTable();
+        const tasks = base.schema == .ifc2x3 and reference.isA(base, t, "IFCRELASSIGNSTASKS");
+        if (!tasks and item.added.count() == 0) return;
         const typing = reference.isA(base, t, "IFCRELDEFINESBYTYPE");
         const material = reference.isA(base, t, "IFCRELASSOCIATESMATERIAL");
         const containment = reference.isA(base, t, "IFCRELCONTAINEDINSPATIALSTRUCTURE");
@@ -210,6 +216,15 @@ const MembershipGuard = struct {
             if (value.kind != .ref) return error.InvalidPropertyGraph;
             break :blk value.ref;
         } else 0;
+        // IFC2X3 IfcRelAssignsTasks.WR1–WR3 constrain the final live record,
+        // including a removal-only repair. Empty relationships are deleted first.
+        if (tasks) {
+            if (item.members.len != 1) return error.InvalidPropertyRequest;
+            const task = o.stagedState(base, try rowFor(o, base, item.members[0])).record;
+            const control = o.stagedState(base, try rowFor(o, base, parent)).record;
+            if (!reference.isA(base, task.type_id, "IFCTASK") or !reference.isA(base, control.type_id, "IFCWORKCONTROL"))
+                return error.WrongEntityType;
+        }
         const type_id = if (typing) o.stagedState(base, try rowFor(o, base, parent)).record.type_id else 0;
         var ids = item.added.keyIterator();
         while (ids.next()) |id| {
@@ -349,7 +364,7 @@ pub const Memberships = struct {
                 try o.delete(base, try rowFor(o, base, item.id));
                 continue;
             }
-            if (item.added.count() != 0) try guard.collect(o, base, item, a);
+            if (item.added.count() != 0 or base.schema == .ifc2x3) try guard.collect(o, base, item, a);
             var values: std.ArrayList(Value) = .empty;
             for (item.members) |member| if (item.has(member)) try values.append(a, .{ .ref = member });
             try o.setAttribute(base, item.id, item.column, .{ .list = values.items });

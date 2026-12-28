@@ -92,3 +92,74 @@ def test_indexed_move_retains_source_and_checks_only_final_additions():
         assert model.referrers(moved[-1]) == [dest]
         model.undo()
         assert model.referrers(moved[-1]) == [source]
+
+
+@pytest.mark.parametrize("occurrence, family, wrong", [
+    ("IfcFlowTerminal", "IfcSanitaryTerminalType", "IfcPumpType"),
+    ("IfcDistributionControlElement", "IfcSensorType", "IfcSanitaryTerminalType"),
+])
+def test_ifc2x3_distribution_type_family(occurrence, family, wrong):
+    with s.create("IFC2X3") as model:
+        owner = model.bootstrap("MEP", owner=dict(person="P", organization="O", application="A",
+                                application_identifier="I", application_version="1", timestamp=0)).created_ids.bootstrap
+        with model.transaction() as tx:
+            def root(kind, **kw):
+                return tx.create_typed(kind, GlobalId=s.generate_global_id(),
+                                       OwnerHistory=Ref(owner.owner_history), **kw)
+
+            first, second, third = [root(occurrence) for _ in range(3)]
+            target = root(family, PredefinedType=s.Enumeration("NOTDEFINED"))
+            other = root(wrong, PredefinedType=s.Enumeration("NOTDEFINED"))
+            relation = root("IfcRelDefinesByType", RelatingType=Ref(target), RelatedObjects=[Ref(first)])
+            incompatible = root("IfcFlowMovingDevice")
+        before = model.save_buffered().bytes
+        with pytest.raises(s.IfcEditError):
+            model.update_relationship_members([dict(relationship=relation, add=[second, incompatible])])
+        with pytest.raises(s.IfcEditError):
+            model.set_type([third], other)
+        assert model.save_buffered().bytes == before
+        model.update_relationship_members([dict(relationship=relation, add=[second])])
+        model.set_type([third], target)
+        assert [x.id for x in model.by_id(relation).RelatedObjects] == [first, second, third]
+
+
+def test_ifc2x3_task_assignment_final_record():
+    data = b"""ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION((''),'2;1');
+FILE_NAME('model.ifc','2026-11-22T12:00:00',('A'),(''),'','','');
+FILE_SCHEMA(('IFC2X3'));
+ENDSEC;
+DATA;
+#1=IFCTASK('0000000000000000000001',$,$,$,$,'T',$,$,.F.,$);
+#2=IFCWORKSCHEDULE('0000000000000000000002',$,$,$,$,'S',$,$,$,$,$,$,$,$,$);
+#3=IFCTASK('0000000000000000000003',$,$,$,$,'T2',$,$,.F.,$);
+#4=IFCRELASSIGNSTASKS('0000000000000000000004',$,$,$,(#1),$,#2,$);
+#5=IFCFLOWTERMINAL('0000000000000000000005',$,$,$,$,$,$,$);
+#6=IFCCOSTITEM('0000000000000000000006',$,$,$,$);
+ENDSEC;
+END-ISO-10303-21;"""
+    add = dict(relationship=4, add=[3])
+    remove = dict(relationship=4, remove=[1])
+    replace = dict(relationship=4, remove=[1], add=[5])
+    for source, batch in [
+        (data, [add]),
+        (data, [replace]),
+        (data.replace(b",$,#2,$);", b",$,#6,$);"), [add, remove]),
+        (data.replace(b"(#1)", b"(#1,#5)"), [remove]),
+    ]:
+        with s.open_for_edit_bytes(source) as model:
+            before = model.save_buffered().bytes
+            revision = model.get_revision()
+            with pytest.raises(s.IfcEditError):
+                model.update_relationship_members(batch)
+            assert model.get_revision() == revision
+            assert model.save_buffered().bytes == before
+    with s.open_for_edit_bytes(data) as model:
+        for batch in ([add, remove], [remove, add], [replace, dict(relationship=4, remove=[5], add=[3])]):
+            model.update_relationship_members(batch)
+            assert model.referrers(3) == [4]
+            model.undo()
+            assert model.referrers(1) == [4]
+        model.update_relationship_members([remove])
+        assert model.referrers(1) == []
