@@ -453,6 +453,26 @@ const Triangulator = struct {
         fn against(x: f64, item: Hollow) std.math.Order {
             return std.math.order(x, item.coordinate);
         }
+
+        /// Keep the part of this sorted range that can lie on or left of
+        /// a -> b. At a fixed coordinate, orient is largest at one extreme
+        /// of the other axis. There it varies monotonically along the range,
+        /// so strictly negative values rule out a whole prefix or suffix.
+        fn trim(items: []Hollow, axis: usize, other: []const Hollow, a: P, b: P, budget: *planar.Budget) Error![]Hollow {
+            const high = if (axis == 0) b[0] > a[0] else b[1] < a[1];
+            const increasing = if (axis == 0) b[1] < a[1] else b[0] > a[0];
+            var w: P = undefined;
+            w[1 - axis] = other[if (high) other.len - 1 else 0].coordinate;
+            var lo: usize = 0;
+            var hi = items.len;
+            while (lo < hi) {
+                try budget.charge(1);
+                const mid = lo + (hi - lo) / 2;
+                w[axis] = items[mid].coordinate;
+                if ((orient(a, b, w) < 0) == increasing) lo = mid + 1 else hi = mid;
+            }
+            return if (increasing) items[lo..] else items[0..lo];
+        }
     };
 
     fn isEar(self: *Triangulator, p: u32, i: u32, q: u32, convex: []const bool, hollow: [2][]Hollow) Error!bool {
@@ -461,11 +481,23 @@ const Triangulator = struct {
         const b = self.flat[ring[i]];
         const c = self.flat[ring[q]];
         var candidates = hollow[0];
+        var along: usize = 0;
         for (hollow, 0..) |index, axis| {
             const first = std.sort.lowerBound(Hollow, index, @min(a[axis], b[axis], c[axis]), Hollow.against);
             const count = std.sort.upperBound(Hollow, index[first..], @max(a[axis], b[axis], c[axis]), Hollow.against);
-            if (count < candidates.len) candidates = index[first..][0..count];
+            if (count < candidates.len) {
+                candidates = index[first..][0..count];
+                along = axis;
+            }
             if (candidates.len == 0) break;
+        }
+        // Long, thin ears can span most of a row of slots even when
+        // they only touch that row at one end.
+        if (candidates.len > 32) {
+            const other = hollow[1 - along];
+            candidates = try Hollow.trim(candidates, along, other, a, b, self.budget);
+            candidates = try Hollow.trim(candidates, along, other, b, c, self.budget);
+            candidates = try Hollow.trim(candidates, along, other, c, a, self.budget);
         }
         try self.budget.charge(candidates.len + 1);
         for (candidates) |item| {
@@ -560,4 +592,58 @@ fn between(p: P, q: P, x: P) bool {
     const d = P{ q[0] - p[0], q[1] - p[1] };
     const t = (x[0] - p[0]) * d[0] + (x[1] - p[1]) * d[1];
     return t > 0 and t < d[0] * d[0] + d[1] * d[1];
+}
+
+test "ear pruning keeps boundary points in either search direction" {
+    const Hollow = Triangulator.Hollow;
+    var items: [9]Hollow = undefined;
+    for (&items, 0..) |*item, i| item.* = .{ .coordinate = @as(f64, @floatFromInt(i)) - 4, .at = @intCast(i) };
+    const other = items[2..7];
+    var budget: planar.Budget = .{ .scratch = std.testing.allocator };
+    for (0..2) |axis| {
+        for ([_]P{ .{ 1, 1 }, .{ 1, -1 }, .{ -1, 1 }, .{ -1, -1 } }) |end| {
+            const kept = try Hollow.trim(&items, axis, other, .{ 0, 0 }, end, &budget);
+            // Compare with testing both extremes, including equality at the diagonal.
+            for (items) |item| {
+                const x = item.coordinate;
+                const lo: P = if (axis == 0) .{ x, -2 } else .{ -2, x };
+                const hi: P = if (axis == 0) .{ x, 2 } else .{ 2, x };
+                const possible = orient(.{ 0, 0 }, end, lo) >= 0 or orient(.{ 0, 0 }, end, hi) >= 0;
+                try std.testing.expectEqual(possible, x >= kept[0].coordinate and x <= kept[kept.len - 1].coordinate);
+            }
+        }
+    }
+}
+
+test "long rows of slots clip within budget on either axis" {
+    const slots = 512;
+    var flat: [4 * slots + 4]P = undefined;
+    flat[0] = .{ 0, 0 };
+    for (0..slots) |i| {
+        const x: f64 = @floatFromInt(4 * i + 1);
+        flat[4 * i + 1 ..][0..4].* = .{ .{ x, 0 }, .{ x, 1 }, .{ x + 2, 1 }, .{ x + 2, 0 } };
+    }
+    flat[flat.len - 3 ..].* = .{ .{ 4 * slots, 0 }, .{ 4 * slots, 2 }, .{ 0, 2 } };
+    for (0..2) |_| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        // Scanning the full axis ranges takes over 500,000 charges.
+        var budget: planar.Budget = .{ .scratch = a, .work = 64_000 };
+        var face: Triangulator = .{ .a = a, .budget = &budget, .flat = &flat };
+        for (0..flat.len) |i| try face.ring.append(a, @intCast(i));
+        try face.clip();
+        try std.testing.expectEqual(flat.len - 2, face.tris.items.len);
+        var area: f64 = 0;
+        for (face.tris.items) |t| {
+            const twice = orient(flat[t[0]], flat[t[1]], flat[t[2]]);
+            try std.testing.expect(twice > 0);
+            area += twice / 2;
+        }
+        try std.testing.expectEqual(6 * slots, area);
+        for (&flat) |*p| {
+            const x = p[0];
+            p.* = .{ -p[1], x };
+        }
+    }
 }
