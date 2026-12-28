@@ -1,5 +1,6 @@
 import { IfcError, namedEditError } from '../errors.js'
 import { copyArray, editEntityId, type EditValue } from '../abi/edit-values.js'
+import { entropyBytes } from './entropy.js'
 import { copyMutationOptions, type IfcMutationOptions } from './named-editor.js'
 import type { IfcPlacementFrame, IfcPoint3 } from './coordinates.js'
 
@@ -131,6 +132,19 @@ export interface IfcStoreyUpdate {
   storeyId: ID
   elevation?: number
   name?: string
+}
+export interface IfcMoveToStoreyInput {
+  ids: readonly ID[]
+  storeyId: ID
+  /** Preserve world placement (default) or height above the source storey. */
+  keep?: 'place' | 'height'
+  /** Exactly 16 bytes for a possible new containment GlobalId. */
+  randomBytes?: Uint8Array
+}
+export interface IfcMoveToStoreyResult {
+  revision: bigint
+  /** Requested roots in input order, excluding implicit dependents. */
+  ids: bigint[]
 }
 export interface IfcGridInput {
   containerId: ID
@@ -436,6 +450,7 @@ export interface IfcBimEditor {
   detectRoomBoundary(input: IfcRoomDetectInput, options?: IfcMutationOptions): IfcDetectedRoomBoundary
   createStorey(input: IfcStoreyInput, options?: IfcMutationOptions): IfcSingleId
   updateStorey(input: IfcStoreyUpdate, options?: IfcMutationOptions): IfcSingleId
+  moveToStorey(input: IfcMoveToStoreyInput, options?: IfcMutationOptions): IfcMoveToStoreyResult
   createGrid(input: IfcGridInput, options?: IfcMutationOptions): IfcGridIds
   updateGrid(input: IfcGridUpdate, options?: IfcMutationOptions): IfcGridIds
   createSlab(input: IfcSlabInput, options?: IfcMutationOptions): IfcSingleId
@@ -545,10 +560,8 @@ function curtainEntropy(cols: number, rows: number) {
     : 0
 }
 export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) => Uint8Array): IfcBimEditor {
-  const random = (n: number, bytes?: Uint8Array): EditValue => {
-    const pool = entropy(n, bytes)
-    return { kind: 'binary', bytes: pool, bitLength: BigInt(pool.length * 8) }
-  }
+  const binary = (bytes: Uint8Array): EditValue => ({ kind: 'binary', bytes, bitLength: BigInt(bytes.length * 8) })
+  const random = (n: number, bytes?: Uint8Array) => binary(entropy(n, bytes))
   function command(op: number, args: () => EditValue[], options?: IfcMutationOptions): IfcBimResult {
     const { revision, fields } = call(true, () => request(op, tuple(args())), options)
     const [wallId, openingId, windowId] = fields as [bigint, bigint | undefined, bigint | undefined]
@@ -700,6 +713,23 @@ export function bimEditor(call: Call, entropy: (n: number, bytes?: Uint8Array) =
     updateStorey(i, options) {
       const settings = copyMutationOptions(options)
       return singleId(call(true, () => request(6, tuple([id(i.storeyId), num(i.elevation), name(i.name)])), settings))
+    },
+    moveToStorey(i, options) {
+      const { revision, fields } = call(
+        true,
+        () =>
+          request(
+            26,
+            tuple([
+              list(i.ids, value => id(value, 'moveToStorey.ids')),
+              id(i.storeyId, 'moveToStorey.storeyId'),
+              enumeration(i.keep),
+              binary(entropyBytes(16, i.randomBytes)),
+            ]),
+          ),
+        copyMutationOptions(options),
+      )
+      return { revision, ids: fields[0] as bigint[] }
     },
     createGrid(i, options) {
       const settings = copyMutationOptions(options)

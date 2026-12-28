@@ -136,6 +136,20 @@ class UpdateStorey(_Storey, total=False):
     name: str
 
 
+class _MoveOptions(_Entropy, total=False):
+    keep: Literal["place", "height"]
+
+
+class MoveToStorey(_Storey, _MoveOptions):
+    """Keep world placement (default) or height above the storey.
+
+    Owned parts and hosted openings follow. Output ids echo only the requested
+    elements, in input order.
+    """
+
+    ids: Sequence[EntityId]
+
+
 class GridAxis(TypedDict):
     tag: str
     start: Point
