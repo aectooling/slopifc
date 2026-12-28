@@ -2121,7 +2121,11 @@ fn strictPlacementOrigin(file: *const IfcFile, inst: EntityInstance, dimension: 
 // Keep the permissive reader for malformed placements and representation maps.
 fn localAxisTransform(file: *const IfcFile, inst: EntityInstance) ?Mat4 {
     if (inst.isType("IFCAXIS2PLACEMENT2D")) {
-        if (strictAxisPlacementTransform(file, inst.id)) |transform| return transform;
+        if (strictPlacementOrigin(file, inst, 2)) |origin| {
+            if (@import("linear_axis.zig").localReference2D(file, inst)) |x| {
+                return Mat4.fromBasis(.{ .origin = origin, .x = x, .y = .{ -x[1], x[0], 0 }, .z = .{ 0, 0, 1 } });
+            }
+        }
     } else if (inst.isType("IFCAXIS2PLACEMENT3D") and inst.refIdAt(1) != null and inst.refIdAt(2) != null) {
         if (strictPlacementOrigin(file, inst, 3)) |origin| {
             if (@import("linear_axis.zig").placementOrientation(file, inst)) |rotation| {

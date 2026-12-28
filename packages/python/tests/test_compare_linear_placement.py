@@ -731,6 +731,29 @@ def test_valid_rescaling_mixed_chain_and_omitted_reference():
     independent(omitted, omitted.replace("(#6,#10,$)", "(#6,#10,#11)"))
 
 
+@pytest.mark.parametrize(("ratios", "x", "y", "station"), [
+    ("5.E-324,7.E-324", 5, 7, 7),
+    ("-3.E-324,4.E-324", -3, 4, 7),
+    ("5.E-324,7.E-324", 5, 7, 10),
+])
+def test_2d_parent_normalizes_before_rounding(ratios, x, y, station):
+    source = extra(f"""#10=IFCCARTESIANPOINT((0.,0.));
+#11=IFCDIRECTION(({ratios}));
+#12=IFCAXIS2PLACEMENT2D(#10,#11);
+#13=IFCLOCALPLACEMENT($,#12);
+#14=IFCCARTESIANPOINT((10.,10.,0.));""",
+                   LAMP.replace("100.,0.,0.", "10.,0.,0.").replace("#2,#3", "#2,#3,#14")
+                   .replace("(10.),$,$,$", f"({station}.),1.,2.,3.").replace("PLACEMENT($,#7", "PLACEMENT(#13,#7"))
+    control = source.replace(ratios, f"{x}.,{y}.")
+    independent(source, control)
+    actual = prepared_linear_matrix(source)
+    assert actual == pytest.approx(prepared_linear_matrix(control), abs=1e-6)
+    # At the bend the incoming tangent still carries the longitudinal offset.
+    norm = math.hypot(x, y)
+    assert actual[:3, 0] == pytest.approx([x / norm, y / norm, 0])
+    assert actual[:3, 3] == pytest.approx([((station + 3) * x - y) / norm, ((station + 3) * y + x) / norm, 2])
+
+
 def test_linear_child_uses_scaled_2d_parent():
     source = extra("""#10=IFCCARTESIANPOINT((4.,5.));
 #11=IFCDIRECTION((0.,1.E-13));

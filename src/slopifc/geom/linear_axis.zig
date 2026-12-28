@@ -78,9 +78,9 @@ fn sourceAttribute(file: *const IfcFile, entity: Entity, index: u16) ?lazy.Value
     return (lazy.scan(entity.source) orelse return null).child(index);
 }
 
-fn placementDirection(file: *const IfcFile, position: Entity, index: usize) ?directions.Direction {
+fn placementDirection(file: *const IfcFile, position: Entity, index: usize, dimension: usize) ?directions.Direction {
     const value = position.valueAt(index) orelse return null;
-    if (value == .omitted) return if (index == 1)
+    if (value == .omitted) return if (dimension == 3 and index == 1)
         .{ .values = polyline_station.Frame.identity[2], .text = .{ "0", "0", "1" } }
     else
         .{ .values = polyline_station.Frame.identity[0], .text = .{ "1", "0", "0" } };
@@ -88,7 +88,7 @@ fn placementDirection(file: *const IfcFile, position: Entity, index: usize) ?dir
     if (!direction.isType("IFCDIRECTION")) return null;
     if (sourceAttribute(file, direction, 0)) |list| {
         const ratios = polyline_station.Point.read(list) orelse return null;
-        if (ratios.dimension != 3) return null;
+        if (ratios.dimension != dimension) return null;
         var values: polyline_station.Position = undefined;
         for (&values, ratios.coords, ratios.tokens) |*v, n, token| {
             if (!std.math.isFinite(@as(f64, @floatCast(n)))) return null;
@@ -97,13 +97,20 @@ fn placementDirection(file: *const IfcFile, position: Entity, index: usize) ?dir
         return .{ .values = values, .text = ratios.tokens };
     }
     // Programmatically constructed entities may have no STEP source.
-    const v = mapping.strictPlacementDirection(file, position, index, 3, .{ 0, 0, 0 }) orelse return null;
+    const v = mapping.strictPlacementDirection(file, position, index, dimension, .{ 0, 0, 0 }) orelse return null;
     return .{ .values = polyline_station.position(.{ v[0], v[1], v[2] }) };
 }
 
+pub fn localReference2D(file: *const IfcFile, position: Entity) ?V3 {
+    const ref = placementDirection(file, position, 1, 2) orelse return null;
+    // Distinct subnormal ratios can round to the same f64 before normalization.
+    const x = polyline_station.unit(ref.values) orelse return null;
+    return .{ @floatCast(x[0].hi), @floatCast(x[1].hi), 0 };
+}
+
 pub fn placementOrientation(file: *const IfcFile, position: Entity) ?Mat4 {
-    const axis = placementDirection(file, position, 1) orelse return null;
-    const ref = placementDirection(file, position, 2) orelse return null;
+    const axis = placementDirection(file, position, 1, 3) orelse return null;
+    const ref = placementDirection(file, position, 2, 3) orelse return null;
     const omitted = (position.valueAt(2) orelse return null) == .omitted;
     const frame: polyline_station.Frame = .{ .axes = directions.basis(axis, ref, omitted) orelse return null };
     const axes = frame.axes64();

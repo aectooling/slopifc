@@ -65,6 +65,9 @@ retain up to 64 significant digits. Even a tiny rounding error in a unit
 axis can move a distant child. Station tangents and parent axes retain
 the remainder from normalization when applied to a distance. Comparison
 renormalizes composed axes to prevent scale drift along long chains.
+For 2D local parents, geometry normalizes the STEP direction before
+rounding to double precision. This preserves the angle even when both
+ratios would round to the same subnormal value.
 
 Comparison converts declared context precision to metres using the
 project's SI prefix and nested conversion factors. It combines length
