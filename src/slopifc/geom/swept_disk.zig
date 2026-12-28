@@ -427,7 +427,7 @@ fn prepareRail(r: *Reader, solid: Entity, quality: ?quality_mod.Resolved, statio
         const is_plain_indexed = rail.isType("IFCINDEXEDPOLYCURVE") and rail.valueAt(1) != null and rail.valueAt(1).? == .omitted;
         if (!is_polyline and !is_plain_indexed) return r.bad(solid.id, .invalid_attribute);
     }
-    if (!polygonal and (rail.isType("IFCBSPLINECURVEWITHKNOTS") or rail.isType("IFCRATIONALBSPLINECURVEWITHKNOTS"))) {
+    if (!polygonal and (rail.isType("IFCPOLYNOMIALCURVE") or rail.isType("IFCBSPLINECURVEWITHKNOTS") or rail.isType("IFCRATIONALBSPLINECURVEWITHKNOTS"))) {
         try splineStations(r, solid, rail, radius, quality, stations);
     } else if (rail.isType("IFCGRADIENTCURVE")) {
         try straightGrade(r, solid, rail, stations);
@@ -629,16 +629,19 @@ fn splineStations(r: *Reader, solid: Entity, rail: Entity, radius: f64, quality:
     var arena = std.heap.ArenaAllocator.init(r.alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const curve = try Curve.read(r.file, a, rail);
-    for (rail.listAt(1).?) |cp| _ = try r.point(cp.value);
+    const polynomial = rail.isType("IFCPOLYNOMIALCURVE");
+    const curve = if (polynomial) try @import("polynomial.zig").read(r.file, a, solid, rail, r.issues) else try Curve.read(r.file, a, rail);
+    if (!polynomial) for (rail.listAt(1).?) |cp| {
+        _ = try r.point(cp.value);
+    };
     const domain = curve.basis.domain();
     var range = domain;
-    for (solid.args[3..5], &range) |arg, *u| {
+    if (!polynomial) for (solid.args[3..5], &range) |arg, *u| {
         if (arg.value == .omitted) {
             if (std.ascii.startsWithIgnoreCase(r.file.header.schemaName() orelse "", "IFC2X3")) return r.bad(solid.id, .invalid_attribute);
         } else u.* = arg.value.asReal() orelse return r.bad(solid.id, .invalid_attribute);
         if (!std.math.isFinite(u.*) or u.* < domain[0] or u.* > domain[1]) return r.bad(solid.id, .invalid_attribute);
-    }
+    };
     if (range[0] >= range[1]) return r.bad(solid.id, .invalid_attribute);
     var work: @import("work.zig").Work = .{};
     var params: std.ArrayListUnmanaged(f64) = .empty;
