@@ -5487,6 +5487,7 @@ fn walkElementGroupedCore(
                 break :eligible if (qualityCacheEligible(context, item_placement, item_transform)) .{} else null;
             if (affine.reflected or bake_product_placement or measurements == null or opts.internal_text_output or
                 !placement.isRigid() or placement_issues.incomplete()) break :eligible null;
+            if (opts.internal_bake_scaled) |baked| if (baked.contains(.{ inst.id, body_ordinal })) break :eligible null;
             var scaled = scaledMapSampling(file, bi.item, mapping_mod.Mat4.mul(placement, item_transform), context.curve_quality, opts.internal_render_crease_normals) orelse break :eligible null;
             scaled.precision = ordinaryProductPrecision(alloc, file, inst, bi.item, analytical) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;

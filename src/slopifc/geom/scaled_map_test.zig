@@ -418,3 +418,83 @@ test "scaled maps survive a postponed 40 km batch in millimetres with and withou
         try testing.expect(try iter.next() == null);
     }
 }
+
+fn placedMaps(comptime x: []const u8, comptime other: []const u8, comptime reverse: bool) []const u8 {
+    const scaled =
+        "#14=IFCCARTESIANPOINT((" ++ x ++ ",0.,0.));\n" ++
+        \\#100=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#14,10.,$);
+        \\#101=IFCMAPPEDITEM(#13,#100);
+        \\#103=IFCSHAPEREPRESENTATION(#3,'Body','MappedRepresentation',(#101));
+        \\#104=IFCPRODUCTDEFINITIONSHAPE($,$,(#103));
+        \\#105=IFCMEMBER('a',$,$,$,$,$,#104,$,$);
+        ;
+    const second =
+        "#15=IFCCARTESIANPOINT((" ++ other ++ ",0.,0.));\n" ++
+        \\#110=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#15,10.,$);
+        \\#111=IFCMAPPEDITEM(#13,#110);
+        \\#113=IFCSHAPEREPRESENTATION(#3,'Body','MappedRepresentation',(#111));
+        \\#114=IFCPRODUCTDEFINITIONSHAPE($,$,(#113));
+        \\#115=IFCMEMBER('b',$,$,$,$,$,#114,$,$);
+        ;
+    return @import("../testing/step_fixture.zig").document("IFC4", &.{
+        context,
+        "#10=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(5.1,0.,0.),(0.,1.,0.)));",
+        "#11=IFCTRIANGULATEDFACESET(#10,$,.F.,((1,2,3)),$);",
+        "#12=IFCSHAPEREPRESENTATION(#3,'Body','Tessellation',(#11));",
+        "#13=IFCREPRESENTATIONMAP(#2,#12);",
+        if (reverse) second else scaled,
+        if (reverse) scaled else second,
+    });
+}
+
+fn expectComplete(report: *const diagnostics.Report) !void {
+    try testing.expectEqual(2, report.counts.attempted_products);
+    try testing.expectEqual(2, report.counts.exported_products);
+    try testing.expectEqual(2, report.counts.emitted_items);
+    try testing.expectEqual(0, report.observed_count);
+    try testing.expectEqual(null, report.failure);
+}
+
+test "scaled maps retry with the final origin and count each product once" {
+    // The local error in f32(5.1) * 10 fits alone. Translation after
+    // rebasing uses the remaining budget even for an exact absolute offset.
+    inline for (.{
+        .{ "32768.0009999", "-32819.0009999", diagnostics.Mode.best_effort },
+        .{ "4096.0000999", "-4147.0000999", diagnostics.Mode.strict },
+        .{ "1000000.", "934412.9980002", diagnostics.Mode.best_effort },
+        .{ "1000000.", "991756.9998002", diagnostics.Mode.strict },
+    }) |case| {
+        inline for (.{ false, true }) |reverse| {
+            var file = try parser.parseBytes(a, placedMaps(case[0], case[1], reverse), "placed.ifc");
+            defer file.deinit();
+            const options = flags | prepared.prepare_flag_coordinate_to_origin;
+            var report = diagnostics.Report{ .mode = case[2] };
+            var result = try native.prepare(a, &file, options, .{ .report = &report });
+            defer result.render_storage.deinit(a);
+            try testing.expectEqual(2, result.render.instance_count);
+            try expectComplete(&report);
+            if (!@import("builtin").single_threaded) for ([_]usize{ 0, 1, 1024 * 1024 }) |limit| {
+                const iter = try batches.Iterator.create(a, &file, options, null, .{ .mode = case[2], .workers = 2, .cache_limit_bytes = limit }, null, &.{});
+                defer iter.destroy();
+                var count: usize = 0;
+                while (try iter.next()) |batch| {
+                    defer batch.destroy();
+                    count += batch.result.render.instance_count;
+                }
+                try testing.expectEqual(2, count);
+                try expectComplete(&iter.report);
+            };
+        }
+    }
+}
+
+test "scaled maps still share when large offsets cancel at the final origin" {
+    var file = try parser.parseBytes(a, placedMaps("1000000.", "1000051.", false), "nearby.ifc");
+    defer file.deinit();
+    var report = diagnostics.Report{ .mode = .strict };
+    var result = try native.prepare(a, &file, flags | prepared.prepare_flag_coordinate_to_origin, .{ .report = &report });
+    defer result.render_storage.deinit(a);
+    try expectComplete(&report);
+    try testing.expectEqualSlices(u32, &.{ 0, 0 }, result.render_storage.instance_geometry_indices);
+    try testing.expectEqual(10, result.render_storage.instance_matrices[0]);
+}
