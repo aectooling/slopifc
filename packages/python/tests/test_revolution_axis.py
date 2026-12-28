@@ -26,12 +26,12 @@ def revolution(kind, parameters=(), *, points=(), origin=(0, 0, 0), direction=(0
     return columns
 
 
-def write_part(path, scale, position=0, **kwargs):
+def write_part(path, scale, position=0, *, z=None, **kwargs):
     with slopifc.create("IFC4") as model:
         boot = model.bootstrap("Turned parts", length_prefix="MILLI" if scale == 1000 else None,
                                spatial={"site": "S", "building": "B", "storey": "G"}).created_ids.bootstrap
         columns = revolution(scale=scale, **kwargs)
-        columns["placements"] = [(position * scale,) * 3]
+        columns["placements"] = [(position * scale, position * scale, (position if z is None else z) * scale)]
         solid = model.add_swept_solids(columns).created_ids.row_ids[0]
         model.add_products({
             "type_names": ["IfcMember"], "containers": [boot.storey], "body_context": boot.body_context,
@@ -163,6 +163,45 @@ def test_oblique_knob(tmp_path, scale, angle, position):
     volume = angle / 2 * (0.01**2 * 0.02 + 0.02**2 * 0.01)
     check_part(path, volume, 2)
     check_oracle(path, volume)
+
+
+@pytest.mark.parametrize("scale", [1, 1000])
+@pytest.mark.parametrize("angle", [pi / 2, tau])
+@pytest.mark.parametrize("shift", [10, 20, 100])
+def test_translated_oblique_knob(tmp_path, scale, angle, shift):
+    path = tmp_path / "translated.ifc"
+    profile = [(0, 0), (0, 0.03), (0.02, 0.03), (0.02, 0.02), (0.01, 0.02), (0.01, 0)]
+    points = [(shift + 0.8*r + 0.6*h, shift - 0.6*r + 0.8*h) for r, h in profile]
+    options = dict(kind=Profile.POLYLINE, points=points, direction=(-3, -4, 0), angle=angle)
+
+    def origin(gap):
+        return (shift + 0.006 - 0.8*gap, shift + 0.008 + 0.6*gap, 0)
+
+    for gap in (0, 1e-5):
+        # Keep the small bore near world XY zero for float32 storage.
+        position = (0 if gap else 100) - shift
+        z = 0 if gap else position
+        write_part(path, scale, position=position, z=z, origin=origin(gap), **options)
+        volume = angle / 2 * sum(((r + gap)**2 - gap**2) * h for r, h in [(0.01, 0.02), (0.02, 0.01)])
+        check_part(path, volume, 0 if gap and angle == tau else 2)
+        with slopifc.open(path) as model:
+            mesh = model.prepare_geometry(slopifc.GeometryOptions(diagnostics="strict")).instance_mesh(0)
+            x, y, height = (mesh.vertices - np.array([position + shift, position + shift, z])).T
+            radius = np.hypot(0.8*x - 0.6*y + gap, height)
+            if gap:
+                assert radius.min() == pytest.approx(gap, abs=1e-8)
+            else:
+                assert np.count_nonzero(radius < 1e-5) == 2
+            if angle == pi / 2:
+                assert height.max() == pytest.approx(0.02 + gap, abs=1e-5)
+
+    with slopifc.create("IFC4") as model:
+        model.bootstrap("P", length_prefix="MILLI" if scale == 1000 else None)
+        revision = model.get_revision()
+        for gap in (-1e-5, -1e-12):
+            with pytest.raises(slopifc.IfcEditError, match="RevolutionAxisIntersectsProfile"):
+                model.add_swept_solids(revolution(scale=scale, origin=origin(gap), **options))
+            assert model.get_revision() == revision
 
 
 @pytest.mark.parametrize("angle", [pi / 2, tau])

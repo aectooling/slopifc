@@ -50,10 +50,18 @@ fans meeting at the same position with independent vertex indices and
 normals. Welding those coincident vertices would create a non-manifold
 vertex.
 
-The builder allows binary64 projection roundoff at contact. If a very
-distant oblique axis origin makes contact ambiguous at mesh resolution,
-choose a point on the same line near the section. The error code
-`revolution_axis_clearance` covers this case and actual crossings.
+Anchor an oblique axis near the profile. Authoring accounts for binary64
+rounding of the input coordinates as well as the projection. With an
+extremely distant anchor, cancellation can hide a small residual of
+either sign. A real gap or a shallow crossing below the precision of
+the projection can look like contact. If the uncertainty at contact
+exceeds mesh resolution, authoring rejects the axis.
+
+The reader checks the placed geometry independently. Large local offsets
+cancelled by a placement can still cause strict tessellation to reject
+contact. Keep the profile and axis near their local origin and use the
+placement to position the part. The reader diagnostic
+`revolution_axis_clearance` covers unresolved clearance and crossings.
 As with other meshes, extremely small features can still be lost in
 float32 storage or placement. A collapsed or reversed triangle causes
 tessellation to fail instead of leaving an open shell.
