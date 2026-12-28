@@ -23,6 +23,45 @@ Booleans require BOOLEAN/LOGICAL, numbers require REAL-based types, bigints supp
 integers, and strings require string-based wrappers. Missing names throw
 `property_not_found`. Mutations can check `expectedRevision` in the owning queue.
 
+## Bulk reads and cleanup
+
+Read an open or editing model without preparing geometry. The returned arrays own their
+data, including after edits or close. On a session, await each method directly.
+
+```ts
+const table = model.readProperties(ids)
+for (const product of table.products) {
+  for (const assignment of product.assignments) {
+    const set = table.sets[assignment.set]!
+    for (const index of set.members) {
+      const property = table.properties[index]!
+      console.log(product.id, set.name, property.name, property.values)
+    }
+  }
+}
+const [names, members] = model.readColumns(relationshipIds, ['Name', 'RelatedObjects']).columns
+const preview = model.edit.purgeUnreferenced(['IfcPropertySingleValue'], { dryRun: true })
+model.edit.purgeUnreferenced(['IfcPropertySingleValue'], { expectedRevision: preview.revision })
+```
+
+Omit IDs to select all products. An empty array selects nothing. Inherited
+assignments precede direct ones (typeId 0n). Pass { includeType: false } to
+exclude inheritance. Set and property members index the shared properties
+array, and unit fields index units. Values retain their IFC measure. Bounded
+values are upper, lower, set point and description. Table values are defining
+and defined lists, expression, interpolation and description. Columns preserve
+selection order, duplicates, lists and references. A missing attribute differs
+from an omitted ($) or derived (*) value. skipped counts undecodable items.
+
+All three cleanup methods return complete ID lists. dryRun checks the plan
+without publication, and newly created IDs are provisional. Passing no purge
+filter or [] selects all eligible types. removeRelationshipMember accepts
+{ cascadeDependents: true } for dependent removal. For dropPropertySet pass
+{ products: ids }, { types: ids }, or explicitly 'sharedDefinition' to remove
+the definition everywhere. Splitting multi-definition relationships uses
+16 random bytes per new GlobalId, supplied automatically or via randomBytes.
+Older WASM builds without bulk support reject these calls with IfcAbiError.
+
 ## Delete entities
 
 `model.edit.deleteEntities(idOrIds, { expectedRevision })` returns the new bigint
@@ -125,12 +164,12 @@ export type IfcNamedPropertyOptions = IfcNamedEditOptions & {
   /** Intentional wrapper conversion always requires a named target type. */
   { convert: true; valueType: string } | { convert?: false; valueType?: string })
 
-export type IfcPropertyInput = string | number | bigint | boolean | EditValue
+export type IfcPropertyInput = string | number | bigint | boolean | EditValueInput
 
 export interface IfcNamedAttributeEdit<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease> extends IfcNamedEditOptions {
   expressID: number | bigint
   name: IfcAttributeName<T, R>
-  value: string | EditValue
+  value: string | EditValueInput
 }
 
 export interface IfcNamedEditResult {
@@ -142,10 +181,10 @@ export interface IfcNamedEditResult {
 /** Shared signatures for synchronous models and async local/worker sessions. */
 export interface IfcNamedEditor<Result = IfcNamedEditResult> {
   /** Set a scalar schema attribute on an IfcObjectDefinition, including inherited names. Refuses identity and structural slots. */
-  setAttribute<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease>(id: IfcEditTarget, name: IfcAttributeName<T, R>, value: string | EditValue, options?: IfcNamedEditOptions): Result
+  setAttribute<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease>(id: IfcEditTarget, name: IfcAttributeName<T, R>, value: string | EditValueInput, options?: IfcNamedEditOptions): Result
   /** Resolve every name before committing the entire selection as one transaction and undo step. */
   setAttributes<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease>(edits: readonly IfcNamedAttributeEdit<T, R>[], options?: IfcNamedEditOptions): Result
-  /** Edit a named scalar property. Defaults to only-this occurrence isolation, preserving its IFC wrapper. */
+  /** Edit a scalar or select one enumerated value. Referenced choices constrain conversions too. Defaults to only-this occurrence isolation. */
   setProperty(id: IfcEditTarget, psetName: string, propName: string, value: IfcPropertyInput, options?: IfcNamedPropertyOptions): Result
 }
 ```
@@ -326,8 +365,8 @@ export interface IfcProductColumns extends IfcProductAttributes {
   readonly placements: IfcFrameColumns
   /** One spatial container or parent element ID per row. An element parent aggregates its parts. For space rows, supply an IfcBuildingStorey ID. */
   readonly containers: BigUint64Array
-  /** The 3D Body subcontext, for example `bootstrap().bodyContext`. */
-  readonly bodyContext: bigint | number
+  /** The 3D Body subcontext, for example `bootstrap().bodyContext`. Optional (or `0n`) when `items` is empty. */
+  readonly bodyContext?: bigint | number
   /** Required for IFC2X3; applied to every product and relationship. */
   readonly ownerHistory?: bigint | number
   /** Representation item IDs, grouped by itemOffsets. Items in one product share a representation type. */
@@ -402,24 +441,24 @@ export type IfcPropertyScope = 'only-this' | 'shared' | IfcLegacyPropertyScope
 
 export type IfcOwnerHistory = bigint | number | { user: bigint | number; application: bigint | number; timestamp: bigint }
 
-export type IfcSingleValueProperty = { name: string; value: EditValue }
+export type IfcSingleValueProperty<V extends EditValueInput = EditValue> = { name: string; value: V }
 
-export type IfcAddPropertySet = IfcMutationOptions & {
+export type IfcAddPropertySet<V extends EditValueInput = EditValue> = IfcMutationOptions & {
   products: readonly (bigint | number)[]
   name: string
-  properties: readonly IfcSingleValueProperty[]
+  properties: readonly IfcSingleValueProperty<V>[]
   ownerHistory?: IfcOwnerHistory
   /** Two independent 128-bit values (set and relationship). Default: crypto.getRandomValues. */
   randomBytes?: Uint8Array
 }
 
-export type IfcPropertyEdit = IfcMutationOptions & {
+export type IfcPropertyEdit<V extends EditValueInput = EditValue> = IfcMutationOptions & {
   products: readonly (bigint | number)[]
   propertySet: bigint | number
   property: bigint | number
   /** Add this missing single-value property to propertySet atomically. Internal named create path. */
   createName?: string
-  value: EditValue
+  value: V
   /** Explicitly opt in to changing the existing IFC wrapper type; must match value.name. */
   valueType?: string
   /** Product scope refuses unnamed inherited sets (UnnamedInheritedPropertySet). Shared-definition stays allowed. */
@@ -437,7 +476,7 @@ export type IfcDeleteOptions = IfcMutationOptions & {
   onIndexProgress?: (info: IfcDeleteIndexInfo) => void
 }
 
-export type IfcCreateAttributes = readonly EditValue[] | Readonly<Record<string, EditValue>>
+export type IfcCreateAttributes = readonly EditValueInput[] | Readonly<Record<string, EditValueInput>>
 
 export interface IfcBulkBuilders {
   /** Append storeys to an existing IfcBuilding and return their Express IDs in input order. */
@@ -462,7 +501,7 @@ export interface IfcEditTransaction extends IfcBulkBuilders {
   reserveIds(count: number | bigint): bigint
   createTyped(type: string, attributes: IfcCreateAttributes): bigint
   createTypedAt(id: number | bigint, type: string, attributes: IfcCreateAttributes): bigint
-  stageAttributes(edits: readonly IfcAttributeEdit[]): void
+  stageAttributes(edits: readonly IfcAttributeEdit<EditValueInput>[]): void
 }
 
 export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcBimEditor, IfcByogEditor {
@@ -494,7 +533,13 @@ export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcB
   visiblePropertyUserCount(set: number | bigint, property: number | bigint): number
   visiblePropertyUsers(set: number | bigint, property: number | bigint): bigint[]
   /** Atomically replace indexed attributes without geometry preparation; returns a bigint revision. Wrapper conversions use setPropertyValue with valueType. */
-  commit(edits: readonly IfcAttributeEdit[], options?: IfcMutationOptions): bigint
+  commit(edits: readonly IfcAttributeEdit<EditValueInput>[], options?: IfcMutationOptions): bigint
+  /** Reclaim eligible unreferenced resources, optionally limited to schema types and their subtypes. */
+  purgeUnreferenced(types?: readonly string[], options?: IfcCleanupOptions): IfcCleanupResult
+  /** Remove a member from a schema-supported relationship and resolve required dependents. */
+  removeRelationshipMember(relationship: number | bigint, member: number | bigint, options?: IfcCleanupOptions & { cascadeDependents?: boolean }): IfcCleanupResult
+  /** Detach a set from selected owners or explicitly remove the shared definition. */
+  dropPropertySet(set: number | bigint, scope: IfcDropScope, options?: IfcCleanupOptions & { randomBytes?: Uint8Array }): IfcCleanupResult
   /** Delete one or more live entities in one undo step. Throws an IfcError with code `entity_referenced` if any surviving entity references a target. Returns the new revision. */
   deleteEntities(target: IfcDeleteTarget, options?: IfcDeleteOptions): bigint
   /** Build the complete base index used for delete checks, in chunks. A throw from
@@ -518,17 +563,17 @@ export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcB
   /** Add/remove occurrence membership in one atomic transaction. */
   updateRelationshipMembers(requests: readonly IfcRelationshipMembershipEdit[], options?: IfcMutationOptions): void
   /** Each call is one transaction and one undo entry. Returns the resulting set ID. */
-  addPropertySet(request: IfcAddPropertySet): bigint
+  addPropertySet(request: IfcAddPropertySet<EditValueInput>): bigint
   /** Create an IfcElementQuantity. Supply typed length, area, volume, count, mass or time measures. */
-  addQuantitySet(request: IfcAddPropertySet): bigint
+  addQuantitySet(request: IfcAddPropertySet<EditValueInput>): bigint
   /** Remove an occurrence set added since the saved baseline, including its private
    * single-value properties and added relationships. Refuses existing/shared records.
    * One atomic, undoable transaction; later unrelated edits are preserved. */
   removeAddedPropertySet(set: bigint | number, options?: IfcMutationOptions): bigint
   /** Edit one scalar, defaulting to isolation of the selected products. Preserves its wrapper type. */
-  setPropertyValue(request: IfcPropertyEdit, randomBytes?: Uint8Array, options?: IfcMutationOptions): bigint
+  setPropertyValue(request: IfcPropertyEdit<EditValueInput>, randomBytes?: Uint8Array, options?: IfcMutationOptions): bigint
   /** One transaction; relationship membership rewrites coalesce. Returns the last resulting set. */
-  setPropertyValues(requests: readonly IfcPropertyEdit[], randomBytes?: Uint8Array, options?: IfcMutationOptions): bigint
+  setPropertyValues(requests: readonly IfcPropertyEdit<EditValueInput>[], randomBytes?: Uint8Array, options?: IfcMutationOptions): bigint
   /** Undo one transaction; returns the new monotonic bigint revision. */
   undo(options?: IfcMutationOptions): bigint
   /** Redo one transaction; returns the new monotonic bigint revision. */
@@ -618,6 +663,55 @@ export type IfcPrepareDeleteIndexOptions = IfcDeleteIndexBudget & {
 }
 ```
 
+## core/bulk.ts
+
+[Source](../src/core/bulk.ts)
+
+```ts
+export type IfcCleanupOptions = IfcMutationOptions & { dryRun?: boolean }
+
+export type IfcCleanupResult = {
+  revision: bigint
+  removedIds: bigint[]
+  updatedIds: bigint[]
+  created: { id: bigint; globalId: string }[]
+}
+
+type IDs = readonly (number | bigint)[]
+
+export type IfcDropScope = { products: IDs } | { types: IDs } | 'sharedDefinition'
+
+export type IfcTableValue = (
+  | { kind: 'missing' | 'omitted' | 'derived' }
+  | { kind: 'ref'; expressID: bigint }
+  | { kind: 'integer'; value: bigint }
+  | { kind: 'real'; value: number }
+  | { kind: 'string' | 'enumeration'; value: string }
+  | { kind: 'stringBytes'; bytes: Uint8Array }
+  | { kind: 'binary'; bytes: Uint8Array; bitLength: bigint }
+  | { kind: 'list' | 'typed'; values: IfcTableValue[] }
+) & { measure?: string }
+
+export type IfcColumnTable = { columns: IfcTableValue[][]; skipped: bigint }
+
+const setKinds = ['properties', 'quantities', 'predefined'] as const
+
+const propertyKinds = ['single', 'enumerated', 'list', 'bounded', 'table', 'reference', 'complex', 'quantity', 'complexQuantity', 'attribute'] as const
+
+export type IfcTableProperty = {
+  id: bigint; name: string; type: string; kind: typeof propertyKinds[number]
+  values: IfcTableValue[]; members: number[]; unit: number | undefined; definedUnit: number | undefined
+}
+
+export type IfcPropertyTable = {
+  products: { id: bigint; assignments: { relationshipId: bigint; typeId: bigint; set: number }[] }[]
+  sets: { id: bigint; name: string; type: string; kind: typeof setKinds[number]; members: number[] }[]
+  properties: IfcTableProperty[]
+  units: { id: bigint; type: string; unitType: string; prefix: string; name: string }[]
+  skipped: bigint
+}
+```
+
 ## core/model.types.ts
 
 [Source](../src/core/model.types.ts)
@@ -625,7 +719,10 @@ export type IfcPrepareDeleteIndexOptions = IfcDeleteIndexBudget & {
 ```ts
 export interface IfcModel extends Disposable, IfcTransformMethods {
   /** Edit and author on open/editing models. Call enterEditing() before mutating sealed models. */
-  readonly edit: import('./property-editor.js').IfcPropertyEditor
+  readonly edit: import('./property-editor.js').IfcPropertyEditor & {
+    /** Sample a roof or slab in absolute project coordinates while open or editing. For a sealed scene use roofAtGeometry. */
+    roofAt(input: import('./roof-at.js').IfcRoofAtInput): (import('./roof-at.js').IfcRoofHit | null)[]
+  }
   getSchema(): string
   /** Number of live records; this is not an iteration bound after edits. */
   getEntityCount(): number
@@ -639,6 +736,10 @@ export interface IfcModel extends Disposable, IfcTransformMethods {
   getOpenDiagnostics(): { readonly opaqueCount: number; readonly opaqueTypes: readonly string[] }
   /** Existing product OwnerHistory ID, available without geometry preparation. */
   getOwnerHistory(id: number | bigint): bigint | undefined
+  /** Owned property and quantity definitions. Omit ids to select all assigned objects. */
+  readProperties(ids?: readonly (number | bigint)[], options?: { includeType?: boolean }): import('./bulk.js').IfcPropertyTable
+  /** One column per attribute name, zero-based position or 'type', in request order. */
+  readColumns(ids: readonly (number | bigint)[], columns: readonly (string | number)[]): import('./bulk.js').IfcColumnTable
   /** One relationship pass for all requested IDs, including inherited sets, results in input order. Throws on ambiguous matches. */
   findPropertiesByName(ids: readonly (number | bigint)[], setName: string, propertyName: string): (import('./property-lookup.js').IfcNamedProperty | undefined)[]
   /** Read-only scan including type-inherited sets; occurrence properties win. Throws on ambiguous matches. */
@@ -718,7 +819,7 @@ type Methods = {
   findElementByGuid(guid: string): bigint | undefined
   getLengthUnit(): { symbol: string; metresPerUnit: number }
   readSceneStructure(types: readonly number[], options?: IfcMutationOptions): ReturnType<typeof readSceneStructure>
-} & IfcBimEditor & IfcByogEditor & Pick<IfcPropertyEditor, 'getRevision' | 'setAttribute' | 'setAttributes' | 'setProperty' | 'setPropertyValue' | 'save' | 'addStoreys' | 'addStoreysWithPlacements' | 'addSweptSolids' | 'addProducts' | 'addMappedItems' | 'addAnalyticBreps' | 'createPlacedProduct' | 'previewProductDelete' | 'removeProducts' | 'removeProductsWithResult' | 'stampHeader'> & Pick<IfcModel, 'findPropertyByName' | 'findPropertiesByName'>
+} & IfcBimEditor & IfcByogEditor & Pick<IfcPropertyEditor, 'getRevision' | 'setAttribute' | 'setAttributes' | 'setProperty' | 'setPropertyValue' | 'save' | 'addStoreys' | 'addStoreysWithPlacements' | 'addSweptSolids' | 'addProducts' | 'addMappedItems' | 'addAnalyticBreps' | 'createPlacedProduct' | 'previewProductDelete' | 'removeProducts' | 'removeProductsWithResult' | 'stampHeader' | 'purgeUnreferenced' | 'removeRelationshipMember' | 'dropPropertySet'> & Pick<IfcModel, 'findPropertyByName' | 'findPropertiesByName' | 'readColumns' | 'readProperties'>
 
 export interface IfcSessionEditMethods extends SessionBim, IfcNamedEditor<Promise<IfcNamedEditResult>> {
   /** Existing target OwnerHistory, usable headlessly for IFC2X3 add-set requests. */
@@ -727,6 +828,11 @@ export interface IfcSessionEditMethods extends SessionBim, IfcNamedEditor<Promis
   findElementByGuid(guid: string): Promise<bigint | undefined>
   /** Canonical monotonic revision, matching model.edit.getRevision(). */
   getRevision(): Promise<bigint>
+  purgeUnreferenced(...args: Parameters<Methods['purgeUnreferenced']>): Promise<ReturnType<Methods['purgeUnreferenced']>>
+  removeRelationshipMember(...args: Parameters<Methods['removeRelationshipMember']>): Promise<ReturnType<Methods['removeRelationshipMember']>>
+  dropPropertySet(...args: Parameters<Methods['dropPropertySet']>): Promise<ReturnType<Methods['dropPropertySet']>>
+  readProperties(...args: Parameters<Methods['readProperties']>): Promise<ReturnType<Methods['readProperties']>>
+  readColumns(...args: Parameters<Methods['readColumns']>): Promise<ReturnType<Methods['readColumns']>>
   findPropertiesByName(...args: Parameters<Methods['findPropertiesByName']>): Promise<ReturnType<Methods['findPropertiesByName']>>
   findPropertyByName(...args: Parameters<Methods['findPropertyByName']>): Promise<ReturnType<Methods['findPropertyByName']>>
   setPropertyValue(...args: Parameters<Methods['setPropertyValue']>): Promise<bigint>
@@ -806,7 +912,7 @@ export interface IfcModelSession extends Disposable, IfcSessionEditMethods, IfcT
   /** Warm property references without mutating the document. Calling this method is optional; property mutations build the index lazily. */
   prepareEditReferences(): Promise<void>
   /** Atomically publish typed attribute updates after entering editing. */
-  commit(edits: readonly IfcAttributeEdit[], options?: IfcMutationOptions): Promise<IfcMutationResult>
+  commit(edits: readonly IfcAttributeEdit<EditValueInput>[], options?: IfcMutationOptions): Promise<IfcMutationResult>
   /** Delete one or more live entities atomically. Refuses if any surviving entity references a target. Check `change.geometryChanged` for an affected scene. */
   deleteEntities(target: IfcDeleteTarget, options?: IfcMutationOptions): Promise<IfcMutationResult>
   /** Build the complete base index used for delete checks. Chunks yield to the event loop,
@@ -817,9 +923,9 @@ export interface IfcModelSession extends Disposable, IfcSessionEditMethods, IfcT
   releaseDeleteIndex(): Promise<IfcDeleteIndexInfo>
   getDeleteIndexInfo(): Promise<IfcDeleteIndexInfo>
   /** Atomically edit scalar properties; product scope isolates occurrences and preserves IFC wrapper types. */
-  setPropertyValues(edits: readonly import('../core/property-editor.js').IfcPropertyEdit[], options?: IfcMutationOptions): Promise<IfcMutationResult>
+  setPropertyValues(edits: readonly import('../core/property-editor.js').IfcPropertyEdit<EditValueInput>[], options?: IfcMutationOptions): Promise<IfcMutationResult>
   /** Add one occurrence set to the requested products as a single undo step. */
-  addPropertySet(request: import('../core/property-editor.js').IfcAddPropertySet): Promise<IfcMutationResult>
+  addPropertySet(request: import('../core/property-editor.js').IfcAddPropertySet<EditValueInput>): Promise<IfcMutationResult>
   /** Remove a set added since the last save in one undoable transaction. */
   removeAddedPropertySet(set: bigint | number, options?: IfcMutationOptions): Promise<IfcMutationResult>
   /** Read owned edit fields and provenance at the current revision. Accepts a safe number or u64 bigint. */
@@ -1020,10 +1126,10 @@ export interface IfcEditingState {
 }
 
 /** One typed attribute update, staged atomically with the rest of its batch. */
-export interface IfcAttributeEdit {
+export interface IfcAttributeEdit<V extends EditValueInput = EditValue> {
   expressID: bigint | number
   attribute: number
-  value: EditValue
+  value: V
 }
 
 /** One Express ID or a batch of Express IDs to delete in a single transaction. */
@@ -1035,13 +1141,15 @@ export type IfcDeleteTarget = number | bigint | readonly (number | bigint)[]
 [Source](../src/abi/edit-values.ts)
 
 ```ts
+/** Canonical write representation emitted by `toEditValue` and `copyEditValue`. */
 export type EditValue =
   | { kind: 'omitted' | 'derived' }
   | { kind: 'integer'; value: bigint }
   | { kind: 'real32' | 'real64'; value: number }
   | { kind: 'boolean'; value: boolean }
   | { kind: 'logical'; value: boolean | 'unknown' }
-  | { kind: 'string' | 'enumeration'; value: string }
+  | { kind: 'string'; value: string; invalidUtf8?: true; rawBytes?: Uint8Array }
+  | { kind: 'enumeration'; value: string }
   | { kind: 'binary'; bytes: Uint8Array; bitLength: bigint }
   | { kind: 'ref'; expressID: bigint | number }
   | { kind: 'typed'; name: string; value: EditValue }

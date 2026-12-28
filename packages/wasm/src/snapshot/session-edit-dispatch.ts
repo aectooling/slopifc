@@ -105,6 +105,9 @@ export function dispatchSessionEdit(model: IfcModel, call: SessionEditCall): Ses
     case 'stampHeader':
     case 'addAnalyticBreps':
     case 'createPlacedProduct':
+    case 'purgeUnreferenced':
+    case 'removeRelationshipMember':
+    case 'dropPropertySet':
     case 'previewProductDelete':
     case 'removeProducts':
     case 'removeProductsWithResult':
@@ -112,6 +115,8 @@ export function dispatchSessionEdit(model: IfcModel, call: SessionEditCall): Ses
     case 'getOwnerHistory': return model.getOwnerHistory(call.args[0])
     case 'findElementByGuid': return model.getEntities().byGuid(call.args[0])?.getExpressID()
     case 'getRevision': return model.edit.getRevision()
+    case 'readProperties': return model.readProperties(...call.args)
+    case 'readColumns': return model.readColumns(...call.args)
     case 'findPropertiesByName': return model.findPropertiesByName(...call.args)
     case 'findPropertyByName': return model.findPropertyByName(...call.args)
     case 'readSceneStructure': return readSceneStructure(model, ...call.args)

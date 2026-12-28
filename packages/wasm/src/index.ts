@@ -1,3 +1,4 @@
+export type { IfcCleanupOptions, IfcCleanupResult, IfcDropScope, IfcTableProperty, IfcTableValue, IfcColumnTable, IfcPropertyTable } from './core/bulk.js'
 /**
  * `@aectooling/slopifc-wasm` — the supported browser and Node interface to slopifc.
  *

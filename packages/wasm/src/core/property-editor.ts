@@ -1,7 +1,8 @@
+import { bulkIds, BulkOp, type IfcCleanupOptions, type IfcCleanupResult, type IfcDropScope } from './bulk.js'
 import {byogEditor, type IfcByogEditor} from './byog-editor.js'
 import { requireEditTarget, requireEditableType, attributeDescriptor, targetContext, validateAttributeInput, validateEditInput, isSchemaSubtype, type EditValidationContext } from './edit-validation.js'
 import { propertyWrapper } from './property-lookup.js'
-import { checkExpectedRevision, copyMutationOptions, createNamedEditor, type IfcMutationOptions, type IfcNamedEditor } from './named-editor.js'
+import { copyCleanupOptions, checkExpectedRevision, copyMutationOptions, createNamedEditor, type IfcMutationOptions, type IfcNamedEditor } from './named-editor.js'
 import { copyArray, copyBytes, copyEditValue, editEntityId, encodeEditAttributes, encodeEditValue, validateEditString, type EditValue, type EditValueInput } from '../abi/edit-values.js'
 import type { IfcAttributeEdit, IfcDeleteTarget } from '../snapshot/editing.types.js'
 import { type WasmRawApi } from '../abi/raw-api.js'
@@ -107,6 +108,12 @@ export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcB
   visiblePropertyUsers(set: number | bigint, property: number | bigint): bigint[]
   /** Atomically replace indexed attributes without geometry preparation; returns a bigint revision. Wrapper conversions use setPropertyValue with valueType. */
   commit(edits: readonly IfcAttributeEdit<EditValueInput>[], options?: IfcMutationOptions): bigint
+  /** Reclaim eligible unreferenced resources, optionally limited to schema types and their subtypes. */
+  purgeUnreferenced(types?: readonly string[], options?: IfcCleanupOptions): IfcCleanupResult
+  /** Remove a member from a schema-supported relationship and resolve required dependents. */
+  removeRelationshipMember(relationship: number | bigint, member: number | bigint, options?: IfcCleanupOptions & { cascadeDependents?: boolean }): IfcCleanupResult
+  /** Detach a set from selected owners or explicitly remove the shared definition. */
+  dropPropertySet(set: number | bigint, scope: IfcDropScope, options?: IfcCleanupOptions & { randomBytes?: Uint8Array }): IfcCleanupResult
   /** Delete one or more live entities in one undo step. Throws an IfcError with code `entity_referenced` if any surviving entity references a target. Returns the new revision. */
   deleteEntities(target: IfcDeleteTarget, options?: IfcDeleteOptions): bigint
   /** Build the complete base index used for delete checks, in chunks. A throw from
@@ -685,6 +692,13 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
         propertyName: property?.name, expectedType: propertyValue?.kind === 'typed' ? propertyValue.name : undefined })
     }
   }
+  function cleanup(op: BulkOp, settings: IfcCleanupOptions, args: EditValue[]) {
+    return publish(settings, () => {
+      const result = raw().editBulk(handle, op, settings.dryRun === true, args, output => output.cleanup())
+      if (!settings.dryRun) changed()
+      return result
+    })
+  }
   function removeProducts(ids: readonly (number | bigint)[], options: IfcProductDeleteOptions | undefined, detailed: boolean) {
     const settings = copyProductDeleteOptions(options)
     const targets = copyArray(ids, editEntityId)
@@ -842,6 +856,37 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
           return revision
         }
       })
+    },
+    purgeUnreferenced(types = [], options) {
+      const settings = copyCleanupOptions(options)
+      if (!Array.isArray(types)) throw new IfcInvalidArgumentError('Expected an array of schema types')
+      return cleanup(BulkOp.Purge, settings, copyArray(types, value => ({ kind: 'string', value })))
+    },
+    removeRelationshipMember(relationship, member, options) {
+      const settings = copyCleanupOptions(options, 'cascadeDependents')
+      const cascade = options?.cascadeDependents ?? false
+      if (typeof cascade !== 'boolean') throw new IfcInvalidArgumentError('Expected a boolean cascadeDependents')
+      return cleanup(BulkOp.Member, settings, [ref(relationship), ref(member), { kind: 'boolean', value: cascade }])
+    },
+    dropPropertySet(set, scope, options) {
+      const settings = copyCleanupOptions(options, 'randomBytes')
+      const supplied = options?.randomBytes
+      const target = ref(set)
+      if (scope === 'sharedDefinition') return cleanup(BulkOp.Shared, settings, [target, list([]), binary(new Uint8Array())])
+      if (!scope || typeof scope !== 'object' || ('products' in scope) === ('types' in scope)) {
+        throw new IfcInvalidArgumentError('Specify products, types or sharedDefinition')
+      }
+      if ('types' in scope) return cleanup(BulkOp.Types, settings, [target, bulkIds(scope.types), binary(new Uint8Array())])
+      const owners = bulkIds(scope.products)
+      // Only a split of a multi-definition relationship needs a new GlobalId.
+      // Retry with a larger pool if an owner participates in several splits.
+      for (let size = 0; ; size = Math.max(64, size * 2)) {
+        const pool = entropy(size, supplied, false)
+        try { return cleanup(BulkOp.Products, settings, [target, owners, pool]) }
+        catch (error) {
+          if (supplied !== undefined || !(error instanceof IfcError) || error.code !== 'insufficient_entropy') throw error
+        }
+      }
     },
     deleteEntities(target, options) {
       assertIdle()
