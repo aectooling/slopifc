@@ -3,7 +3,7 @@ import type { IfcByogEditor } from '../core/byog-editor.js'
 import type { IfcBimEditor } from '../core/bim-authoring.js'
 type SessionBim = { [K in keyof (IfcBimEditor & IfcByogEditor)]: (...args: Parameters<(IfcBimEditor & IfcByogEditor)[K]>) => Promise<ReturnType<(IfcBimEditor & IfcByogEditor)[K]>> }
 import type { IfcModel } from '../core/model.types.js'
-import { copyMutationOptions, copyNamedAttributes, copyNamedAttributeOptions, copyNamedPropertyOptions, copyNamedTarget, type IfcNamedEditor, type IfcNamedEditResult, type IfcMutationOptions } from '../core/named-editor.js'
+import { copyCleanupOptions, copyMutationOptions, copyNamedAttributes, copyNamedAttributeOptions, copyNamedPropertyOptions, copyNamedTarget, type IfcNamedEditor, type IfcNamedEditResult, type IfcMutationOptions } from '../core/named-editor.js'
 import { IfcInvalidArgumentError } from '../errors.js'
 import { copyArray, copyBytes, copyEditValue } from '../abi/edit-values.js'
 import { copyPropertyEdits } from '../core/property-copies.js'
@@ -17,7 +17,7 @@ type Methods = {
   findElementByGuid(guid: string): bigint | undefined
   getLengthUnit(): { symbol: string; metresPerUnit: number }
   readSceneStructure(types: readonly number[], options?: IfcMutationOptions): ReturnType<typeof readSceneStructure>
-} & IfcBimEditor & IfcByogEditor & Pick<IfcPropertyEditor, 'getRevision' | 'setAttribute' | 'setAttributes' | 'setProperty' | 'setPropertyValue' | 'save' | 'addStoreys' | 'addStoreysWithPlacements' | 'addSweptSolids' | 'addProducts' | 'addMappedItems' | 'addAnalyticBreps' | 'createPlacedProduct' | 'previewProductDelete' | 'removeProducts' | 'removeProductsWithResult' | 'stampHeader'> & Pick<IfcModel, 'findPropertyByName' | 'findPropertiesByName'>
+} & IfcBimEditor & IfcByogEditor & Pick<IfcPropertyEditor, 'getRevision' | 'setAttribute' | 'setAttributes' | 'setProperty' | 'setPropertyValue' | 'save' | 'addStoreys' | 'addStoreysWithPlacements' | 'addSweptSolids' | 'addProducts' | 'addMappedItems' | 'addAnalyticBreps' | 'createPlacedProduct' | 'previewProductDelete' | 'removeProducts' | 'removeProductsWithResult' | 'stampHeader' | 'purgeUnreferenced' | 'removeRelationshipMember' | 'dropPropertySet'> & Pick<IfcModel, 'findPropertyByName' | 'findPropertiesByName' | 'readColumns' | 'readProperties'>
 export type SessionEditCall = { [K in keyof Methods]: { method: K; args: Parameters<Methods[K]> } }[keyof Methods]
 export type SessionEditResult = ReturnType<Methods[keyof Methods]>
 export interface IfcSessionEditMethods extends SessionBim, IfcNamedEditor<Promise<IfcNamedEditResult>> {
@@ -27,6 +27,11 @@ export interface IfcSessionEditMethods extends SessionBim, IfcNamedEditor<Promis
   findElementByGuid(guid: string): Promise<bigint | undefined>
   /** Canonical monotonic revision, matching model.edit.getRevision(). */
   getRevision(): Promise<bigint>
+  purgeUnreferenced(...args: Parameters<Methods['purgeUnreferenced']>): Promise<ReturnType<Methods['purgeUnreferenced']>>
+  removeRelationshipMember(...args: Parameters<Methods['removeRelationshipMember']>): Promise<ReturnType<Methods['removeRelationshipMember']>>
+  dropPropertySet(...args: Parameters<Methods['dropPropertySet']>): Promise<ReturnType<Methods['dropPropertySet']>>
+  readProperties(...args: Parameters<Methods['readProperties']>): Promise<ReturnType<Methods['readProperties']>>
+  readColumns(...args: Parameters<Methods['readColumns']>): Promise<ReturnType<Methods['readColumns']>>
   findPropertiesByName(...args: Parameters<Methods['findPropertiesByName']>): Promise<ReturnType<Methods['findPropertiesByName']>>
   findPropertyByName(...args: Parameters<Methods['findPropertyByName']>): Promise<ReturnType<Methods['findPropertyByName']>>
   setPropertyValue(...args: Parameters<Methods['setPropertyValue']>): Promise<bigint>
@@ -55,7 +60,7 @@ export interface IfcSessionEditMethods extends SessionBim, IfcNamedEditor<Promis
 }
 
 export function isSessionEditRead(method: SessionEditCall['method']): boolean {
-  return ['resolveAuthoringContext', 'recognizeWall', 'recognizeHostedWindow', 'recognizeStorey', 'recognizeGrid', 'recognizeSlab', 'recognizeHostedDoor', 'recognizeSpace', 'recognizeRoof', 'recognizeCurtainWall', 'recognizeWallDetails', 'recognizeGableRoof', 'detectRoomBoundary', 'getOwnerHistory', 'findElementByGuid', 'getRevision', 'findPropertyByName', 'findPropertiesByName', 'previewProductDelete', 'readSceneStructure', 'getLengthUnit'].includes(method)
+  return ['resolveAuthoringContext', 'recognizeWall', 'recognizeHostedWindow', 'recognizeStorey', 'recognizeGrid', 'recognizeSlab', 'recognizeHostedDoor', 'recognizeSpace', 'recognizeRoof', 'recognizeCurtainWall', 'recognizeWallDetails', 'recognizeGableRoof', 'detectRoomBoundary', 'getOwnerHistory', 'findElementByGuid', 'getRevision', 'findPropertyByName', 'findPropertiesByName', 'readProperties', 'readColumns', 'previewProductDelete', 'readSceneStructure', 'getLengthUnit'].includes(method)
 }
 // Copy each occurrence of a point or axis. A caller may reuse the same value
 // in several rings or grid directions, including across a worker boundary.
@@ -105,6 +110,21 @@ function ownedByogViews(value: unknown, seen = new WeakMap<object,unknown>()): u
 /** Snapshot revision expectations before caller-controlled payloads in either session. */
 function copySessionEdit(call: SessionEditCall): SessionEditCall {
   switch (call.method) {
+    case 'purgeUnreferenced': {
+      const settings = copyCleanupOptions(call.args[1])
+      return { method: call.method, args: [structuredClone(call.args[0]), settings] }
+    }
+    case 'removeRelationshipMember': {
+      const [relationship, member, options] = call.args
+      const settings = copyCleanupOptions(options, 'cascadeDependents')
+      return { method: call.method, args: [relationship, member, { ...settings, cascadeDependents: options?.cascadeDependents ?? false }] }
+    }
+    case 'dropPropertySet': {
+      const [set, scope, options] = call.args
+      const settings = copyCleanupOptions(options, 'randomBytes')
+      const bytes = options?.randomBytes
+      return { method: call.method, args: [set, structuredClone(scope), bytes === undefined ? settings : { ...settings, randomBytes: copyBytes(bytes, 'randomBytes') }] }
+    }
     case 'previewProductDelete':
     case 'removeProducts':
     case 'removeProductsWithResult': {
@@ -234,5 +254,5 @@ function copyBuilderOptions(options?: import('../core/builders.js').IfcBuilderOp
 
 /** One definition supplies both local and worker async signatures and forwarding. */
 export function sessionEditMethods(invoke: (call: SessionEditCall) => Promise<SessionEditResult>): IfcSessionEditMethods {
-  return Object.fromEntries(['placeGeometry', 'replaceProductGeometry', 'resolveAuthoringContext', 'recognizeWall', 'recognizeHostedWindow', 'recognizeStorey', 'recognizeGrid', 'recognizeSlab', 'recognizeHostedDoor', 'recognizeSpace', 'recognizeRoof', 'recognizeCurtainWall', 'recognizeWallDetails', 'recognizeGableRoof', 'detectRoomBoundary', 'createWall', 'placeHostedWindow', 'updateWall', 'updateHostedWindow', 'createStorey', 'updateStorey', 'moveToStorey', 'moveElements', 'createGrid', 'updateGrid', 'createSlab', 'updateSlab', 'addSlabVoid', 'placeHostedDoor', 'updateHostedDoor', 'createSpace', 'updateSpace', 'createRoof', 'updateRoof', 'createCurtainWall', 'updateCurtainWall', 'joinWalls', 'unjoinWall', 'createGableRoof', 'updateGableRoof', 'clipWallToRoof', 'unclipWall', 'getOwnerHistory', 'findElementByGuid', 'getRevision', 'setAttribute', 'setAttributes', 'setProperty', 'setPropertyValue', 'findPropertyByName', 'findPropertiesByName', 'save', 'addStoreys', 'addStoreysWithPlacements', 'addSweptSolids', 'addProducts', 'addMappedItems', 'stampHeader', 'addAnalyticBreps', 'createPlacedProduct', 'previewProductDelete', 'removeProducts', 'removeProductsWithResult', 'readSceneStructure', 'getLengthUnit'].map(method => [method, async (...args: unknown[]) => invoke(copySessionEdit({ method, args } as SessionEditCall))])) as unknown as IfcSessionEditMethods
+  return Object.fromEntries(['placeGeometry', 'replaceProductGeometry', 'resolveAuthoringContext', 'recognizeWall', 'recognizeHostedWindow', 'recognizeStorey', 'recognizeGrid', 'recognizeSlab', 'recognizeHostedDoor', 'recognizeSpace', 'recognizeRoof', 'recognizeCurtainWall', 'recognizeWallDetails', 'recognizeGableRoof', 'detectRoomBoundary', 'createWall', 'placeHostedWindow', 'updateWall', 'updateHostedWindow', 'createStorey', 'updateStorey', 'moveToStorey', 'moveElements', 'createGrid', 'updateGrid', 'createSlab', 'updateSlab', 'addSlabVoid', 'placeHostedDoor', 'updateHostedDoor', 'createSpace', 'updateSpace', 'createRoof', 'updateRoof', 'createCurtainWall', 'updateCurtainWall', 'joinWalls', 'unjoinWall', 'createGableRoof', 'updateGableRoof', 'clipWallToRoof', 'unclipWall', 'getOwnerHistory', 'findElementByGuid', 'getRevision', 'setAttribute', 'setAttributes', 'setProperty', 'setPropertyValue', 'findPropertyByName', 'findPropertiesByName', 'readProperties', 'readColumns', 'save', 'addStoreys', 'addStoreysWithPlacements', 'addSweptSolids', 'addProducts', 'addMappedItems', 'stampHeader', 'addAnalyticBreps', 'createPlacedProduct', 'purgeUnreferenced', 'removeRelationshipMember', 'dropPropertySet', 'previewProductDelete', 'removeProducts', 'removeProductsWithResult', 'readSceneStructure', 'getLengthUnit'].map(method => [method, async (...args: unknown[]) => invoke(copySessionEdit({ method, args } as SessionEditCall))])) as unknown as IfcSessionEditMethods
 }

@@ -10,6 +10,9 @@ const editing = @import("edit_exports.zig");
 const mem = @import("memory.zig");
 const types = @import("types.zig");
 const Schema = @import("../schema/metadata.zig").Schema;
+comptime {
+    _ = @import("edit_tables.zig");
+}
 const safe = @import("../edit/safe_delete.zig");
 const swept = @import("../edit/swept_solids.zig");
 const meshes = @import("../edit/meshes.zig");
@@ -256,7 +259,7 @@ const DeletePreview = extern struct {
     ids: [4][delete_preview_limit]u64,
 };
 
-fn preflightDelete(context: *anyopaque, _: []const u64, _: []const u64, _: []const safe.Result.Created) !void {
+pub fn preflightDelete(context: *anyopaque, _: []const u64, _: []const u64, _: []const safe.Result.Created) !void {
     const model: *models.Model = @ptrCast(@alignCast(context));
     try model.preflightTransactionText();
 }

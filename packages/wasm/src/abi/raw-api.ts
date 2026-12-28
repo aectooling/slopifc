@@ -1,3 +1,4 @@
+import { bulkOutput, BulkOp } from '../core/bulk.js'
 import { editProfilingEnabled, profileSync } from '../diagnostics/edit-profile.js'
 import { decodeEditDiff, type IfcDiffBaseline } from '../core/edit-diff.js'
 import { brepColumns, builderAbortReason } from '../core/builders.js'
@@ -1612,6 +1613,16 @@ export function createWasmRawApi(
         check(requiredEditExport('slopifc_wasm_edit_global_id')(ptr, len, scratchPtr))
         return utf8Decoder.decode(bytes(scratchPtr, 22, 'GlobalId'))
       })
+    },
+    editBulk<T>(handle: number, op: BulkOp, flag: boolean, args: EditValue[], read: (output: ReturnType<typeof bulkOutput>) => T): T {
+      const execute = requiredEditExport('slopifc_wasm_edit_bulk_v1')
+      const release = requiredEditExport('slopifc_wasm_edit_bulk_release_v1')
+      return withEditBytes(encodeEditValue({ kind: 'list', values: args }), (ptr, len) =>
+        withEditAllocation(80, out => {
+          checkEditCommit(execute(handle, op, Number(flag), ptr, len, out), handle)
+          if (op < BulkOp.Properties && !flag) resetGuidIndex()
+          return withCleanup(() => read(bulkOutput(dataView(), out)), release)
+        }))
     },
     editRemoveProducts(handle: number, ids: readonly bigint[], preview: boolean, cascadeParts: boolean, detailed = false) {
       const v2 = cascadeParts || detailed || (preview && exports.slopifc_wasm_edit_remove_products_v2)

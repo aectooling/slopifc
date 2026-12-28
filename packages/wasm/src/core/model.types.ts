@@ -51,6 +51,10 @@ export interface IfcModel extends Disposable, IfcTransformMethods {
   getOpenDiagnostics(): { readonly opaqueCount: number; readonly opaqueTypes: readonly string[] }
   /** Existing product OwnerHistory ID, available without geometry preparation. */
   getOwnerHistory(id: number | bigint): bigint | undefined
+  /** Owned property and quantity definitions. Omit ids to select all assigned objects. */
+  readProperties(ids?: readonly (number | bigint)[], options?: { includeType?: boolean }): import('./bulk.js').IfcPropertyTable
+  /** One column per attribute name, zero-based position or 'type', in request order. */
+  readColumns(ids: readonly (number | bigint)[], columns: readonly (string | number)[]): import('./bulk.js').IfcColumnTable
   /** One relationship pass for all requested IDs, including inherited sets, results in input order. Throws on ambiguous matches. */
   findPropertiesByName(ids: readonly (number | bigint)[], setName: string, propertyName: string): (import('./property-lookup.js').IfcNamedProperty | undefined)[]
   /** Read-only scan including type-inherited sets; occurrence properties win. Throws on ambiguous matches. */

@@ -1,3 +1,4 @@
+import type { IfcCleanupOptions } from './bulk.js'
 import { requireEditTarget, type EditValidationContext } from './edit-validation.js'
 import { copyArray, copyBytes, copyEditValue, editEntityId, type EditValue, type EditValueInput } from '../abi/edit-values.js'
 import { IfcInvalidArgumentError, IfcError, editErrorContext, namedEditError } from '../errors.js'
@@ -42,6 +43,16 @@ export interface IfcNamedEditor<Result = IfcNamedEditResult> {
   setAttributes<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease>(edits: readonly IfcNamedAttributeEdit<T, R>[], options?: IfcNamedEditOptions): Result
   /** Edit a scalar or select one enumerated value. Referenced choices constrain conversions too. Defaults to only-this occurrence isolation. */
   setProperty(id: IfcEditTarget, psetName: string, propName: string, value: IfcPropertyInput, options?: IfcNamedPropertyOptions): Result
+}
+
+export function copyCleanupOptions(options?: IfcCleanupOptions, extra?: string): IfcCleanupOptions {
+  const settings = copyMutationOptions(options)
+  for (const key in options) {
+    if (key !== 'expectedRevision' && key !== 'dryRun' && key !== extra) throw new IfcInvalidArgumentError('Unknown cleanup option ' + key)
+  }
+  const dryRun = options?.dryRun
+  if (dryRun !== undefined && typeof dryRun !== 'boolean') throw new IfcInvalidArgumentError('Expected a boolean dryRun')
+  return { ...settings, dryRun: dryRun === true }
 }
 
 export function copyMutationOptions(options?: IfcMutationOptions): IfcMutationOptions {

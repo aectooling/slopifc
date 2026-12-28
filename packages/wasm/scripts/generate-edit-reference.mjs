@@ -12,6 +12,7 @@ const sections = [
   ['core/builders.ts', ['IfcBuilderOptions', 'IfcFrameColumns', 'IfcSweptSolidColumns', 'IfcProductAttributes', 'IfcProductColumns', 'IfcMappedItemColumns', 'IfcBuilderMetrics', 'IfcBuilderResult', 'IfcSweptSolidResult', 'IfcProductResult', 'IfcMappedItemResult']],
   ['core/property-editor.ts', ['IfcLegacyPropertyScope', 'IfcPropertyScope', 'IfcOwnerHistory', 'IfcSingleValueProperty', 'IfcAddPropertySet', 'IfcPropertyEdit', 'IfcRelationshipMembershipEdit', 'IfcDeleteOptions', 'IfcCreateAttributes', 'IfcBulkBuilders', 'IfcEditTransaction', 'IfcPropertyEditor']],
   ['core/delete-index.ts', ['IfcDeleteIndexBudget', 'IfcDeleteIndexPhase', 'IfcDeleteIndexInfo', 'IfcPrepareDeleteIndexOptions']],
+  ['core/bulk.ts', ['IfcCleanupOptions', 'IfcCleanupResult', 'IDs', 'IfcDropScope', 'IfcTableValue', 'IfcColumnTable', 'setKinds', 'propertyKinds', 'IfcTableProperty', 'IfcPropertyTable']],
   ['core/model.types.ts', ['IfcModel']],
   ['snapshot/session-edit.ts', ['Methods', 'IfcSessionEditMethods']],
   ['snapshot/session.types.ts', ['IfcModelSession']],
@@ -49,7 +50,46 @@ integers, and strings require string-based wrappers. Missing names throw
 \`property_not_found\`. Mutations can check \`expectedRevision\` in the owning queue.
 
 `
-markdown += `## Delete entities
+markdown += `## Bulk reads and cleanup
+
+Read an open or editing model without preparing geometry. The returned arrays own their
+data, including after edits or close. On a session, await each method directly.
+
+\`\`\`ts
+const table = model.readProperties(ids)
+for (const product of table.products) {
+  for (const assignment of product.assignments) {
+    const set = table.sets[assignment.set]!
+    for (const index of set.members) {
+      const property = table.properties[index]!
+      console.log(product.id, set.name, property.name, property.values)
+    }
+  }
+}
+const [names, members] = model.readColumns(relationshipIds, ['Name', 'RelatedObjects']).columns
+const preview = model.edit.purgeUnreferenced(['IfcPropertySingleValue'], { dryRun: true })
+model.edit.purgeUnreferenced(['IfcPropertySingleValue'], { expectedRevision: preview.revision })
+\`\`\`
+
+Omit IDs to select all products. An empty array selects nothing. Inherited
+assignments precede direct ones (typeId 0n). Pass { includeType: false } to
+exclude inheritance. Set and property members index the shared properties
+array, and unit fields index units. Values retain their IFC measure. Bounded
+values are upper, lower, set point and description. Table values are defining
+and defined lists, expression, interpolation and description. Columns preserve
+selection order, duplicates, lists and references. A missing attribute differs
+from an omitted ($) or derived (*) value. skipped counts undecodable items.
+
+All three cleanup methods return complete ID lists. dryRun checks the plan
+without publication, and newly created IDs are provisional. Passing no purge
+filter or [] selects all eligible types. removeRelationshipMember accepts
+{ cascadeDependents: true } for dependent removal. For dropPropertySet pass
+{ products: ids }, { types: ids }, or explicitly 'sharedDefinition' to remove
+the definition everywhere. Splitting multi-definition relationships uses
+16 random bytes per new GlobalId, supplied automatically or via randomBytes.
+Older WASM builds without bulk support reject these calls with IfcAbiError.
+
+## Delete entities
 
 \`model.edit.deleteEntities(idOrIds, { expectedRevision })\` returns the new bigint
 revision. \`await session.deleteEntities(idOrIds, { expectedRevision })\` returns an
@@ -116,7 +156,7 @@ export function ifcEnumerationValues(typeName: string, schema?: string): readonl
 for (const [path, names] of sections) {
   const text = await readFile(resolve(root, 'src', path), 'utf8')
   const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true)
-  const declarations = source.statements.filter(node => node.name && names.includes(node.name.text))
+  const declarations = source.statements.filter(node => node.name ? names.includes(node.name.text) : ts.isVariableStatement(node) && node.declarationList.declarations.some(d => names.includes(d.name.getText(source))))
   if (declarations.length !== names.length) throw new Error(`Reference declarations missing in ${path}`)
   markdown += `## ${path}\n\n[Source](../src/${path})\n\n\`\`\`ts\n`
   markdown += declarations.map(node => node.getFullText(source).trim()).join('\n\n') + '\n```\n\n'

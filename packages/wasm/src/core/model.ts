@@ -1,3 +1,4 @@
+import { bulkIds, BulkOp, columnInput } from './bulk.js'
 import { IfcReadViewError, acquireSelectedView, readViewError, type ViewSelection } from './read-view.js'
 import { withCleanup } from '../cleanup.js'
 import { dispatchTransform, transformMethods } from './transform.js'
@@ -454,6 +455,19 @@ export function createIfcModel(
     getOwnerHistory(id: number | bigint) {
       assertReadable('getOwnerHistory()')
       return entities.get(id)?.getRef('OwnerHistory')?.getExpressID()
+    },
+    readProperties(ids?: readonly (number | bigint)[], options?: { includeType?: boolean }) {
+      const includeType = options?.includeType ?? true
+      if (typeof includeType !== 'boolean') throw new IfcInvalidArgumentError('Expected a boolean includeType')
+      const selection = ids === undefined ? { kind: 'omitted' as const } : bulkIds(ids)
+      assertModelState(['open', 'editing'], 'readProperties()')
+      return requireRaw().editBulk(handle, BulkOp.Properties, includeType, [selection], output => output.properties())
+    },
+    readColumns(ids: readonly (number | bigint)[], columns: readonly (string | number)[]) {
+      const selection = bulkIds(ids), fields = columnInput(columns)
+      assertModelState(['open', 'editing'], 'readColumns()')
+      return requireRaw().editBulk(handle, BulkOp.Columns, false, [selection, fields], output =>
+        output.columns(fields.values.length, selection.values.length))
     },
     findPropertiesByName(ids: readonly (number | bigint)[], setName: string, propertyName: string) {
       assertReadable('findPropertiesByName()')
