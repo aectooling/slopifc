@@ -1,6 +1,7 @@
 //! Edit-engine tests: save/reopen oracles, writer round trips and differentials.
 test {
     _ = @import("edit/authoring_test.zig");
+    _ = @import("edit/bim_move_to_storey_test.zig");
     _ = @import("edit/checks_test.zig");
     _ = @import("edit/compare_soundness_test.zig");
     _ = @import("edit/compare_test.zig");

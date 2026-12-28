@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace SlopIfc.Tests;
 
-internal static class BimAuthoringChecks
+internal static partial class BimAuthoringChecks
 {
     private static IfcEditModel Create(out IfcBootstrapIds ids) => IfcEditModel.Create(IfcEditSchema.Ifc4,
         new IfcBootstrapOptions("House") { Spatial = new("Site", "Building", "Ground") }, out ids);
@@ -29,6 +29,7 @@ internal static class BimAuthoringChecks
         HostedOpenings(check);
         ShellAndJoins(check);
         GridAndCurtain(check);
+        MoveToStorey(check);
         Compatibility(check);
     }
 

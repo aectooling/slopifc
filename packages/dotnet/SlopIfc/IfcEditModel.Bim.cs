@@ -38,6 +38,10 @@ public sealed record IfcBimResult(JsonElement Output, IfcMutationResult? Mutatio
         };
         return Output.GetProperty(key).GetUInt64();
     }
+
+    /// <summary>Read an array of IDs in result order, such as <c>ids</c> from a storey move.</summary>
+    public IReadOnlyList<ulong> Ids(string field = "ids") =>
+        Output.GetProperty(field).EnumerateArray().Select(item => item.GetUInt64()).ToArray();
 }
 
 /// <summary>Slab uses supported by the shared BIM builder.</summary>
@@ -77,6 +81,7 @@ public sealed record IfcPlacementFrame(double[] Position, double[]? Axis = null,
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(Dictionary<string, object?>))]
 [JsonSerializable(typeof(ulong))]
+[JsonSerializable(typeof(ulong[]))]
 [JsonSerializable(typeof(uint))]
 [JsonSerializable(typeof(double))]
 [JsonSerializable(typeof(double[][][]))]
@@ -382,6 +387,16 @@ public sealed partial class IfcEditModel
         Command("create_storey", new()
         {
             ["building_id"] = buildingId, ["name"] = name, ["elevation"] = elevation,
+        }, randomBytes, expectedRevision, cancellationToken);
+
+    /// <summary>Reassign directly contained elements and their owned parts and openings.
+    /// Keep world placement (<c>place</c>) or height above the storey (<c>height</c>).
+    /// <c>Ids()</c> returns only the requested elements in input order.</summary>
+    public IfcBimResult MoveToStorey(IReadOnlyList<ulong> ids, ulong storeyId, string keep = "place",
+        byte[]? randomBytes = null, ulong? expectedRevision = null, CancellationToken cancellationToken = default) =>
+        Command("move_to_storey", new()
+        {
+            ["ids"] = ids.ToArray(), ["storey_id"] = storeyId, ["keep"] = keep,
         }, randomBytes, expectedRevision, cancellationToken);
 
     /// <summary>Joins two walls at a corner or tee. <paramref name="mode"/> is <c>auto</c>, <c>l_miter</c>,
