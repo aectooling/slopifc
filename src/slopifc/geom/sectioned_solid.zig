@@ -195,6 +195,29 @@ pub const Path = union(enum) {
     circular: struct { center: V, radial: V, normal: V, radius: f64 },
     revolution: struct { placement: Frame, center: V, radial: V, axis: V },
 
+    // Canonicalize once, before clipping, interpolation and frame lookup.
+    // The decimal allowance is local to the joint. Only binary rounding
+    // scales with the survey coordinates or the accumulated path length.
+    fn snapStation(self: Path, station: f64) f64 {
+        if (self != .joints or self.joints.explicit) return station;
+        const joints = self.joints;
+        var best = station;
+        var gap = std.math.inf(f64);
+        for (joints.stations, joints.frames, 0..) |distance, basis, i| {
+            const delta = @abs(station - distance);
+            if (delta == 0) return distance;
+            if (delta >= gap) continue;
+            const span = if (i == 0) 0 else distance - joints.stations[i - 1];
+            const decimal = @import("polyline_station.zig").endSlack(span);
+            const scale = if (i == 0) 0 else @max(distance, @abs(basis.m[3]), @abs(basis.m[7]), @abs(joints.frames[0].m[3]), @abs(joints.frames[0].m[7]));
+            if (delta <= @max(decimal, 4 * std.math.floatEps(f64) * scale)) {
+                best = distance;
+                gap = delta;
+            }
+        }
+        return best;
+    }
+
     fn frame(self: Path, file: *const parser.IfcFile, station: f64) !Frame {
         switch (self) {
             .spline => |rail| return rail.frame(station),
@@ -293,7 +316,10 @@ const Loft = struct {
         const max_gap = if (self.chord > 0) 0.5 * self.chord else 0.00025 / self.unit_scale;
         while (pending.len != 0) {
             const station = pending.*[0];
-            const tiny = 1e-11 * @max(1, @abs(station));
+            // Polyline section stations already share exact values with
+            // their matching joints. A second tolerance could skip a bend
+            // that was deliberately kept separate by snapStation.
+            const tiny = if (self.path == .joints) 0 else @import("polyline_station.zig").endSlack(@abs(station));
             if (station >= right.station - tiny) break;
             if (station <= last.station + tiny) {
                 pending.* = pending.*[1..];
@@ -539,7 +565,8 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
         for (positions, stations, offsets) |pos, *station, *offset| {
             const placement = file.byId(pos.value.asRef() orelse return error.MalformedGeometry) orelse return error.MalformedGeometry;
             const location = try Section.location(file, curve, placement);
-            station.* = location.station;
+            if (path == .joints) try work.spend(path.joints.stations.len);
+            station.* = path.snapStation(location.station);
             offset.* = location.offset;
         }
     }

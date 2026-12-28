@@ -79,6 +79,33 @@ def test_offset_interpolates_to_clipped_end(tmp_path):
     assert _volume(v, t) == pytest.approx(0.08, rel=2e-6)
 
 
+@pytest.mark.parametrize("origin", [0., 0.1, 5e6])
+@pytest.mark.parametrize("side", [-1, 0, 1])
+def test_mitre_at_rounded_station(tmp_path, origin, side):
+    def build(new, point, direction):
+        line = new("IfcPolyline", [point(origin, 0, 0), point(origin + 1.3, 0, 0), point(origin + 1.3, 2, 0)])
+        # Put authored sections on either side of the calculated joint and end.
+        return _solid(new, line, [(0,), (1.3 + side * 1e-12,), (3.3 + side * 1e-12,)])
+
+    v, t = _mesh(tmp_path, build)
+    assert _volume(v, t) == pytest.approx(0.066, rel=2e-6)
+    local = v - [origin, 0, 0]
+    for corner in ([1.4, -0.1, 0.05], [1.2, 0.1, -0.05], [1.4, 2, 0.05]):
+        assert np.linalg.norm(local - corner, axis=1).min() < 3e-7
+
+
+@pytest.mark.parametrize("start", [1.3, 1.30002])
+def test_survey_mitre_and_distinct_start_cap(tmp_path, start):
+    def build(new, point, direction):
+        line = new("IfcPolyline", [point(5e6, 0, 0), point(5e6 + 1.3, 0, 0), point(5e6 + 1.3, 2, 0)])
+        return _solid(new, line, [(start,), (3.3,)])
+
+    v, t = _mesh(tmp_path, build)
+    # A section 20 micrometres beyond the mitre is square to the outgoing leg.
+    assert v[:, 1].min() == pytest.approx(-0.1 if start == 1.3 else start - 1.3, abs=2e-7)
+    assert _volume(v, t) == pytest.approx(0.02 * (3.3 - start), rel=2e-6)
+
+
 def test_eight_chords_with_intermediate_mitres(tmp_path):
     length = 16 * 10 * math.sin(0.4 / 16)
 
