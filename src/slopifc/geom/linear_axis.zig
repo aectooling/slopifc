@@ -7,12 +7,16 @@ const vec = @import("vec.zig");
 const curves = @import("../analytic/curves.zig");
 const IfcFile = @import("../parser/ifc_file.zig").IfcFile;
 const Entity = @import("../parser/entity_instance.zig").EntityInstance;
+const lazy = @import("../parser/lazy_value.zig");
 const Mat4 = mapping.Mat4;
 const V2 = vec.Vec2;
 const V3 = vec.Vec3;
 
 // Bounds the work of a single station lookup even on pathological inputs.
-const max_segments = 4096;
+const polyline_station = @import("polyline_station.zig");
+const directions = @import("placement_direction.zig");
+const max_segments = polyline_station.max_segments;
+const endSlack = polyline_station.endSlack;
 
 pub fn length(e: Entity, index: usize) ?f64 {
     const value = e.valueAt(index) orelse return null;
@@ -31,14 +35,17 @@ fn offset(e: Entity, index: usize) ?f64 {
 pub fn pointFrame(file: *const IfcFile, expr: Entity) ?Mat4 {
     if (!expr.isType("IFCPOINTBYDISTANCEEXPRESSION")) return null;
     const curve = file.refAt(expr, 4) orelse return null;
-    var frame = curveFrame(file, curve, length(expr, 0) orelse return null) orelse return null;
+    const station = length(expr, 0) orelse return null;
     // The longitudinal offset is a translation in the evaluated tangent
     // frame, not another distance to follow around the bend.
-    const p = frame.transformPoint(.{
+    const offsets: V3 = .{
         offset(expr, 3) orelse return null,
         offset(expr, 1) orelse return null,
         offset(expr, 2) orelse return null,
-    });
+    };
+    if (curve.isType("IFCPOLYLINE")) return polylineFrame(file, curve, expr, station, offsets);
+    var frame = curveFrame(file, curve, station) orelse return null;
+    const p = frame.transformPoint(offsets);
     for (p, 0..) |x, i| {
         if (!std.math.isFinite(x)) return null;
         frame.m[4 * i + 3] = x;
@@ -48,7 +55,7 @@ pub fn pointFrame(file: *const IfcFile, expr: Entity) ?Mat4 {
 
 pub fn curveFrame(file: *const IfcFile, curve: Entity, station: f64) ?Mat4 {
     if (!std.math.isFinite(station) or station < 0) return null;
-    if (curve.isType("IFCPOLYLINE")) return polyline(file, curve, station);
+    if (curve.isType("IFCPOLYLINE")) return polylineFrame(file, curve, null, station, @splat(0));
     const rolled = curve.isType("IFCSEGMENTEDREFERENCECURVE");
     const grade = if (rolled) file.refAt(curve, 2) orelse return null else curve;
     const gradient = grade.isType("IFCGRADIENTCURVE");
@@ -65,31 +72,122 @@ pub fn curveFrame(file: *const IfcFile, curve: Entity, station: f64) ?Mat4 {
     return if (rolled) cantFrame(file, curve, station, frame) else frame;
 }
 
-fn endSlack(station: f64) f64 {
-    // Allow roundoff in the STEP decimal representation of the last station.
-    return 1e-11 * @max(1, station);
+fn sourceAttribute(file: *const IfcFile, entity: Entity, index: u16) ?lazy.Value {
+    // A projection retains the whole record, an eager file the argument tuple.
+    if (file.cursorById(entity.id)) |cursor| return cursor.attribute(index);
+    return (lazy.scan(entity.source) orelse return null).child(index);
 }
 
-fn polyline(file: *const IfcFile, line: Entity, station: f64) ?Mat4 {
+fn placementDirection(file: *const IfcFile, position: Entity, index: usize, dimension: usize) ?directions.Direction {
+    const value = position.valueAt(index) orelse return null;
+    if (value == .omitted) return if (dimension == 3 and index == 1)
+        .{ .values = polyline_station.Frame.identity[2], .text = .{ "0", "0", "1" } }
+    else
+        .{ .values = polyline_station.Frame.identity[0], .text = .{ "1", "0", "0" } };
+    const direction = file.byId(value.asRef() orelse return null) orelse return null;
+    if (!direction.isType("IFCDIRECTION")) return null;
+    if (sourceAttribute(file, direction, 0)) |list| {
+        const ratios = polyline_station.Point.read(list) orelse return null;
+        if (ratios.dimension != dimension) return null;
+        var values: polyline_station.Position = undefined;
+        for (&values, ratios.coords, ratios.tokens) |*v, n, token| {
+            if (!std.math.isFinite(@as(f64, @floatCast(n)))) return null;
+            v.* = polyline_station.Coordinate.fromStep(n, token);
+        }
+        return .{ .values = values, .text = ratios.tokens };
+    }
+    // Programmatically constructed entities may have no STEP source.
+    const v = mapping.strictPlacementDirection(file, position, index, dimension, .{ 0, 0, 0 }) orelse return null;
+    return .{ .values = polyline_station.position(.{ v[0], v[1], v[2] }) };
+}
+
+pub fn localReference2D(file: *const IfcFile, position: Entity) ?V3 {
+    const ref = placementDirection(file, position, 1, 2) orelse return null;
+    // Distinct subnormal ratios can round to the same f64 before normalization.
+    const x = polyline_station.unit(ref.values) orelse return null;
+    return .{ @floatCast(x[0].hi), @floatCast(x[1].hi), 0 };
+}
+
+pub fn placementOrientation(file: *const IfcFile, position: Entity) ?Mat4 {
+    const axis = placementDirection(file, position, 1, 3) orelse return null;
+    const ref = placementDirection(file, position, 2, 3) orelse return null;
+    const omitted = (position.valueAt(2) orelse return null) == .omitted;
+    const frame: polyline_station.Frame = .{ .axes = directions.basis(axis, ref, omitted) orelse return null };
+    const axes = frame.axes64();
+    return Mat4.fromBasis(.{ .origin = .{ 0, 0, 0 }, .x = axes[0], .y = axes[1], .z = axes[2] });
+}
+
+fn polylinePoint(file: *const IfcFile, id: u64) ?polyline_station.Point {
+    const point = file.byId(id) orelse return null;
+    if (!point.isType("IFCCARTESIANPOINT")) return null;
+    if (sourceAttribute(file, point, 0)) |value| {
+        if (polyline_station.Point.read(value)) |p| return p;
+    }
+    // Retain the geometry reader's handling of points without a usable
+    // source tuple, including its first-three rule for overlong lists.
+    const v = curves.point(file, id) catch return null;
+    return .{ .coords = .{ v[0], v[1], v[2] }, .dimension = 3 };
+}
+
+pub fn polylineDistance(file: *const IfcFile, expr: ?*const Entity, station: f64) polyline_station.Distance {
+    // Even the last bit of the station can decide which tangent is used.
+    // Revisit the same STEP decimals as comparison, retaining the numeric
+    // arguments for direct curve queries and entities without source text.
+    const fallback: polyline_station.Distance = .{ .value = station };
+    const e = expr orelse return fallback;
+    const measure = sourceAttribute(file, e.*, 0) orelse return fallback;
+    return polyline_station.distanceMeasure(measure) orelse fallback;
+}
+
+pub fn polylineFrame(file: *const IfcFile, line: Entity, expr: ?Entity, station: f64, offsets: V3) ?Mat4 {
+    const distance = polylineDistance(file, if (expr) |*e| e else null, station);
+    var shift: polyline_station.Vector = .{ offsets[0], offsets[1], offsets[2] };
+    if (expr) |e| {
+        for (&shift, [_]u16{ 3, 1, 2 }) |*v, index| {
+            if (v.* == 0) continue;
+            if (sourceAttribute(file, e, index)) |value| v.* = polyline_station.number(value) orelse v.*;
+        }
+    }
+    return (polylineFrameSpan(file, line, distance, shift) orelse return null).frame;
+}
+
+pub fn polylineFrameSpan(file: *const IfcFile, line: Entity, distance: polyline_station.Distance, shift: polyline_station.Vector) ?mapping.LinearFrameSpan {
     const refs = line.listAt(0) orelse return null;
     if (refs.len < 2 or refs.len > max_segments + 1) return null;
-    var a = curves.point(file, refs[0].value.asRef() orelse return null) catch return null;
-    var d = station;
-    for (refs[1..]) |ref| {
-        const b = curves.point(file, ref.value.asRef() orelse return null) catch return null;
-        const delta = vec.sub(b, a);
-        const span = vec.length(delta);
-        if (!(span > 0) or !std.math.isFinite(span)) return null;
-        // A two-point directrix defines a single line. Explicit cross-section
-        // stations can extend along that line past its second control point.
-        if (refs.len == 2 or d <= span + endSlack(station)) {
-            const x = vec.normalize(delta) orelse return null;
-            const y = vec.normalize(.{ -x[1], x[0], 0 }) orelse return null;
-            const p = if (@abs(d - span) <= endSlack(station)) b else vec.add(a, vec.scale(x, d));
-            for (p) |v| if (!std.math.isFinite(v)) return null;
-            return Mat4.fromBasis(.{ .origin = p, .x = x, .y = y, .z = vec.cross(x, y) });
+    const first = polylinePoint(file, refs[0].value.asRef() orelse return null) orelse return null;
+    var a = first;
+    var lookup = polyline_station.Station.init(distance) orelse return null;
+    var remaining = refs[1..];
+    while (remaining.len != 0) {
+        const ref = remaining[0];
+        remaining = remaining[1..];
+        const b = polylinePoint(file, ref.value.asRef() orelse return null) orelse return null;
+        lookup.advance(a, b, refs.len == 2) catch |err| switch (err) {
+            error.Unsupported => return null,
+            error.Refine => {
+                remaining = refs[1..];
+                a = first;
+                continue;
+            },
+        };
+        if (lookup.frame) |f| {
+            const p = polyline_station.translate(f.origin, f.axes, polyline_station.position(shift));
+            var origin: V3 = undefined;
+            for (&origin, p) |*v, value| {
+                v.* = @floatCast(value.hi);
+                if (!std.math.isFinite(v.*)) return null;
+            }
+            const axes = f.axes64();
+            // Use the very segment chosen by the snap rule. Recomputing
+            // lengths from rounded survey coordinates can select its neighbour.
+            const start = distance.value - lookup.remaining.hi;
+            return .{
+                .frame = Mat4.fromBasis(.{ .origin = origin, .x = axes[0], .y = axes[1], .z = axes[2] }),
+                .seg_lo = @floatCast(start),
+                .seg_hi = if (refs.len == 2) std.math.inf(f64) else @floatCast(start + lookup.segment_length),
+                .linear_speed = 1,
+            };
         }
-        d -= span;
         a = b;
     }
     return null;
@@ -441,6 +539,34 @@ test "linear axis uses 3D distance on a two-point directrix including an extende
     const frame = curveFrame(&file, file.byId(3).?, 6).?;
     try expectVec(.{ 3.6, 0, 4.8 }, frame.transformPoint(.{ 0, 0, 0 }));
     try std.testing.expect(curveFrame(&file, file.byId(4).?, 0) == null);
+}
+
+test "survey station and tangent use the source coordinates in eager and projected geometry" {
+    const a = std.testing.allocator;
+    const src = step_fixture.document("IFC4X3_ADD2", &.{
+        "#1=IFCCARTESIANPOINT((500000.,6000000.));",
+        "#2=IFCCARTESIANPOINT((500000.,6000010.1));",
+        "#3=IFCCARTESIANPOINT((500100.,6000010.1));",
+        "#4=IFCPOLYLINE((#1,#2,#3));",
+        "#5=IFCCARTESIANPOINT((500001.,6000000.1));",
+        "#6=IFCPOLYLINE((#1,#5));",
+        "#7=IFCCARTESIANPOINT((500010.,6000001.));",
+        "#8=IFCPOLYLINE((#1,#7));",
+    });
+    var eager = try parser.parseBytes(a, src, "survey.ifc");
+    defer eager.deinit();
+    var store = try parser.RecordStore.initOwned(a, try a.dupe(u8, src));
+    defer store.deinit();
+    var projected = IfcFile.init(a, "projected.ifc");
+    defer projected.deinit();
+    try projected.loadFromRecordStore(&store);
+    for ([_]*const IfcFile{ &eager, &projected }) |file| {
+        const bend = curveFrame(file, file.byId(4).?, 10.1).?;
+        try expectVec(.{ 499999, 6000010.1, 0 }, bend.transformPoint(.{ 0, 1, 0 }));
+        const line = curveFrame(file, file.byId(6).?, 284832.65).?;
+        const extended = curveFrame(file, file.byId(8).?, 284832.65).?;
+        try expectVec(extended.transformPoint(.{ 0, 0, 0 }), line.transformPoint(.{ 0, 0, 0 }));
+    }
 }
 
 test "parabolic grade requires a canonical parent and forward station tangent" {

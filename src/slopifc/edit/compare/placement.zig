@@ -3,13 +3,21 @@
 //! context's world coordinate system are excluded; re-parenting with the same
 //! composed transform is placement-equivalent.
 //!
-//! Supported: `IfcLocalPlacement` chains of `IfcAxis2Placement3D` and
-//! `IfcAxis2Placement2D`. Grid, linear and other placements are
-//! `unsupported`; a cyclic chain is `cycle`.
+//! Local 2D/3D and polyline-based linear placements can be mixed in one
+//! chain. Grid and other placements are `unsupported`; a cycle is `cycle`.
 const std = @import("std");
 const pin = @import("../pin.zig");
 const lazy = @import("../../parser/lazy_value.zig");
+const Decimal = @import("../../parser/step_decimal.zig");
+const vec = @import("../../geom/vec.zig");
+const polyline = @import("../../geom/polyline_station.zig");
+const Frame = polyline.Frame;
+const Vector = polyline.Vector;
+const Position = polyline.Position;
+const Coordinate = polyline.Coordinate;
 const ev = @import("evidence.zig");
+const linear = @import("linear_placement.zig");
+const directions = @import("../../geom/placement_direction.zig");
 
 pub const Status = enum(u8) { ok, absent, unsupported, cycle, dangling };
 
@@ -18,6 +26,18 @@ pub const Transform = struct {
     axes: [3][3]f64 = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
     origin: [3]f64 = .{ 0, 0, 0 },
 
+    fn fromFrame(f: Frame) Transform {
+        var out: Transform = .{ .axes = f.axes64() };
+        for (f.origin, 0..) |v, i| out.origin[i] = @floatCast(v.hi);
+        return out;
+    }
+
+    fn toFrame(self: Transform) Frame {
+        var out: Frame = .{ .origin = polyline.position(widen(self.origin)) };
+        for (&out.axes, self.axes) |*axis, v| axis.* = polyline.position(widen(v));
+        return out;
+    }
+
     pub fn compose(parent: Transform, local: Transform) Transform {
         var out: Transform = .{};
         for (0..3) |c| out.axes[c] = parent.apply(local.axes[c]);
@@ -25,6 +45,7 @@ pub const Transform = struct {
         for (0..3) |i| out.origin[i] = moved[i] + parent.origin[i];
         return out;
     }
+
     fn apply(self: Transform, v: [3]f64) [3]f64 {
         var out: [3]f64 = .{ 0, 0, 0 };
         for (0..3) |c| {
@@ -34,147 +55,335 @@ pub const Transform = struct {
     }
 };
 
+// Check the same rigidity tolerance as geometry, without rounding the axes
+// that will be used for a child's translation.
+fn rigidBasis(f: Frame) bool {
+    const axes = f.axes64();
+    for (axes, 0..) |axis, i| {
+        if (!(@abs(vec.dot(axis, axis) - 1) <= 1e-9)) return false;
+        for (axes[0..i]) |other| {
+            if (!(@abs(vec.dot(axis, other)) <= 1e-9)) return false;
+        }
+    }
+    return true;
+}
+
+pub fn checkedCompose(parent: Frame, local: Frame) ?Frame {
+    // A shared identity parent is common for storeys with many products.
+    if (std.meta.eql(parent.axes, Frame.identity)) {
+        if (std.meta.eql(parent.origin, (Frame{}).origin)) return local;
+        var out = local;
+        for (&out.origin, parent.origin) |*v, shift| v.* = v.add(shift);
+        return out;
+    }
+    var out = parent;
+    const rotated = !std.meta.eql(local.axes, Frame.identity);
+    if (rotated) {
+        for (&out.axes, local.axes) |*axis, v| axis.* = polyline.translate(@splat(.{}), parent.axes, v);
+    }
+    if (!rigidBasis(out)) return null;
+    // Products of rounded rotations accumulate a scale error. Remove it
+    // before caching the parent, retaining even tiny angular components.
+    if (rotated) {
+        for (&out.axes) |*axis| axis.* = polyline.unit(axis.*) orelse return null;
+    }
+    out.origin = polyline.translate(parent.origin, parent.axes, local.origin);
+    return out;
+}
+
 pub const Result = struct {
     status: Status,
-    transform: Transform = .{},
+    /// A memo hit must not bypass the chain depth limit.
+    height: u16 = 0,
+    transform: Frame = .{},
+    has_linear: bool = false,
+    large_translation: bool = false,
     /// The placement row that stopped the evaluation, for locators.
     at: u64 = 0,
+
+    pub fn uncertainOrigin(self: *const Result) bool {
+        return self.has_linear and self.large_translation;
+    }
+
+    /// Only narrow a product's composed frame when formatting its report.
+    pub fn reported(self: *const Result) Transform {
+        return Transform.fromFrame(self.transform);
+    }
 };
 
+const Pending = struct { row: pin.Row, local: Frame, large: bool };
+
+const BasisKey = struct { axis: ?u32, ref: ?u32, dimension: usize };
+
 pub const Placements = struct {
-    evidence: *ev.Evidence,
+    allocator: std.mem.Allocator,
+    borrow: *const pin.Borrow,
+    table: *const ev.TypeTable,
+    work: *ev.Work,
+    length_scale: f64,
+    resolver: @import("resolve.zig").Resolver = .{},
     memo: std.AutoHashMapUnmanaged(u32, Result) = .empty,
-    active: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    // Insertion order doubles as the path back down from the parent.
+    active: std.AutoArrayHashMapUnmanaged(u32, Pending) = .empty,
+    // Different origins can share the same directions. Keep one basis per
+    // pin, after resolving and charging all of the referenced records.
+    last_basis: ?struct { key: BasisKey, axes: polyline.Basis } = null,
+    /// During the base census, retain local transforms only on reuse.
+    census_seen: ?*std.DynamicBitSetUnmanaged = null,
     visits: u64 = 0,
 
     pub fn deinit(self: *Placements) void {
-        self.memo.deinit(self.evidence.allocator);
-        self.active.deinit(self.evidence.allocator);
+        self.memo.deinit(self.allocator);
+        self.active.deinit(self.allocator);
         self.* = undefined;
     }
 
     /// The product's composed placement.
-    pub fn ofProduct(self: *Placements, row: pin.Row) !Result {
-        const info = self.evidence.table.of(row.type_id);
+    pub inline fn ofProduct(self: *Placements, row: pin.Row) !Result {
+        const info = self.table.of(row.type_id);
         if (info.placement == ev.none16) return .{ .status = .absent };
-        const raw = self.evidence.borrow.attribute(row, info.placement) orelse return .{ .status = .absent };
-        const value = lazy.scan(raw) orelse return .{ .status = .absent };
+        const raw = self.borrow.attribute(row, info.placement) orelse return .{ .status = .absent };
+        const value = lazy.scan(raw) orelse return .{ .status = .unsupported, .at = row.id };
         if (value.kind == .omitted) return .{ .status = .absent };
         if (value.kind != .ref) return .{ .status = .unsupported, .at = row.id };
-        return self.ofPlacement(value.ref, 0);
+        return self.ofPlacement(value.ref);
     }
 
-    fn ofPlacement(self: *Placements, id: u64, depth: u32) anyerror!Result {
-        const borrow = self.evidence.borrow;
-        const table = self.evidence.table;
-        const row = borrow.byId(id) orelse return .{ .status = .dangling, .at = id };
-        if (self.memo.get(row.slot)) |hit| return hit;
-        if (self.active.contains(row.slot) or depth > 256) return .{ .status = .cycle, .at = id };
-        self.visits += 1;
-        try self.evidence.work.charge(1, borrow);
-        if (!table.is(row.type_id, table.ids.local_placement)) return .{ .status = .unsupported, .at = id };
-        try self.active.put(self.evidence.allocator, row.slot, {});
-        defer _ = self.active.remove(row.slot);
-        var result: Result = .{ .status = .ok };
-        const local = self.axisPlacement(row, 1) catch return self.store(row.slot, .{ .status = .unsupported, .at = id });
-        result.transform = local;
-        if (borrow.attribute(row, 0)) |raw| if (lazy.scan(raw)) |parent| if (parent.kind == .ref) {
-            const up = try self.ofPlacement(parent.ref, depth + 1);
-            if (up.status != .ok) return self.store(row.slot, up);
-            result.transform = Transform.compose(up.transform, local);
-        };
-        return self.store(row.slot, result);
-    }
-
-    fn store(self: *Placements, slot: u32, result: Result) !Result {
-        if (result.status != .cycle) try self.memo.put(self.evidence.allocator, slot, result);
+    fn ofPlacement(self: *Placements, id: u64) !Result {
+        // Keep at most 257 pending frames off the WASM call stack. A depth
+        // failure is specific to this traversal and must never be cached.
+        defer if (self.active.count() != 0) self.active.clearRetainingCapacity();
+        var result = try self.ascend(id);
+        if (result.status == .cycle) return result;
+        while (self.active.pop()) |entry| {
+            const row = entry.value.row;
+            // Propagated failures use the original locator and count the
+            // same parent links as successful compositions.
+            result.height += 1;
+            if (result.status != .ok) {
+                result = try self.store(row.slot, result);
+                continue;
+            }
+            const composed = checkedCompose(result.transform, entry.value.local) orelse {
+                result = try self.store(row.slot, .{ .status = .unsupported, .height = result.height, .at = row.id });
+                continue;
+            };
+            result = try self.finish(row, composed, result.height, result.has_linear, result.large_translation or entry.value.large);
+        }
         return result;
     }
 
-    fn axisPlacement(self: *Placements, holder: pin.Row, index: u32) !Transform {
-        const borrow = self.evidence.borrow;
-        const table = self.evidence.table;
-        const raw = borrow.attribute(holder, index) orelse return error.Unsupported;
-        const value = lazy.scan(raw) orelse return error.Unsupported;
-        if (value.kind != .ref) return error.Unsupported;
-        const row = borrow.byId(value.ref) orelse return error.Unsupported;
-        const three = table.is(row.type_id, table.ids.axis3d);
-        if (!three and !table.is(row.type_id, table.ids.axis2d)) return error.Unsupported;
-        const origin = try self.point(row, 0);
-        var z: [3]f64 = .{ 0, 0, 1 };
-        var x: [3]f64 = .{ 1, 0, 0 };
-        if (three) {
-            if (try self.direction(row, 1)) |axis| z = axis;
-            if (try self.direction(row, 2)) |ref| x = ref;
-        } else if (try self.direction(row, 1)) |ref| x = ref;
-        return axisTransform(origin, z, x) orelse error.Unsupported;
+    fn ascend(self: *Placements, start: u64) !Result {
+        const borrow = self.borrow;
+        var id = start;
+        while (true) {
+            const depth = self.active.count();
+            if (depth > 256) return .{ .status = .cycle, .at = id };
+            const row = borrow.byId(id) orelse return .{ .status = .dangling, .at = id };
+            if (self.active.contains(row.slot)) return .{ .status = .cycle, .at = id };
+            if (self.memo.get(row.slot)) |hit| {
+                if (depth + hit.height > 256) return .{ .status = .cycle, .at = id };
+                return hit;
+            }
+            self.visits += 1;
+            try self.work.charge(1, borrow);
+            const invalid: Result = .{ .status = .unsupported, .at = id };
+            var large = false;
+            const local = self.relative(row, &large) catch |err| switch (err) {
+                error.Unsupported => return self.store(row.slot, invalid),
+                else => return err,
+            };
+            const raw = borrow.attribute(row, 0) orelse return self.store(row.slot, invalid);
+            const parent = lazy.scan(raw) orelse return self.store(row.slot, invalid);
+            if (parent.kind == .omitted) return self.finish(row, local, 0, false, large);
+            for (local.origin) |v| large = large or self.largeLength(v.hi);
+            if (parent.kind != .ref) return self.store(row.slot, invalid);
+            try self.active.put(self.allocator, row.slot, .{ .row = row, .local = local, .large = large });
+            id = parent.ref;
+        }
     }
 
-    fn point(self: *Placements, holder: pin.Row, index: u32) ![3]f64 {
-        const borrow = self.evidence.borrow;
-        const raw = borrow.attribute(holder, index) orelse return error.Unsupported;
-        const value = lazy.scan(raw) orelse return error.Unsupported;
-        if (value.kind != .ref) return error.Unsupported;
-        const row = borrow.byId(value.ref) orelse return error.Unsupported;
-        if (!self.evidence.table.is(row.type_id, self.evidence.table.ids.cartesian_point)) return error.Unsupported;
-        return coordinates(borrow, row) orelse error.Unsupported;
+    // Extending a short span amplifies errors in endpoint subtraction.
+    // Bound both the model coordinates used for that subtraction and the
+    // physical travel. Keep the flag even when later translations cancel.
+    pub fn largeLength(self: *const Placements, value: f128) bool {
+        const magnitude = @abs(@as(f64, @floatCast(value)));
+        return magnitude >= 1e20 or magnitude * self.length_scale >= 1e14;
     }
 
-    fn direction(self: *Placements, holder: pin.Row, index: u32) !?[3]f64 {
-        const borrow = self.evidence.borrow;
-        const raw = borrow.attribute(holder, index) orelse return null;
+    fn finish(self: *Placements, row: pin.Row, transform: Frame, height: u16, parent_linear: bool, large: bool) !Result {
+        var large_translation = large;
+        for (transform.origin) |v| {
+            large_translation = large_translation or self.largeLength(v.hi);
+            if (!std.math.isFinite(@as(f64, @floatCast(v.hi)) * self.length_scale))
+                return self.store(row.slot, .{ .status = .unsupported, .at = row.id, .height = height });
+        }
+        const result: Result = .{
+            .status = .ok,
+            .transform = transform,
+            .height = height,
+            .has_linear = parent_linear or !self.table.is(row.type_id, self.table.ids.local_placement),
+            .large_translation = large_translation,
+        };
+        if (self.census_seen) |seen| {
+            if (self.table.is(row.type_id, self.table.ids.local_placement) and !seen.isSet(row.slot)) {
+                seen.set(row.slot);
+                return result;
+            }
+        }
+        return self.store(row.slot, result);
+    }
+
+    fn relative(self: *Placements, row: pin.Row, large: *bool) !Frame {
+        if (self.table.is(row.type_id, self.table.ids.local_placement)) {
+            var attrs = self.borrow.attributes(row);
+            _ = attrs.next() orelse return error.Unsupported;
+            const raw = attrs.next() orelse return error.Unsupported;
+            if (attrs.next() != null) return error.Unsupported;
+            return self.localAxis(raw) orelse error.Unsupported;
+        }
+        if (std.mem.eql(u8, self.table.typeName(row.type_id), "IFCLINEARPLACEMENT")) return linear.evaluate(self, row, large);
+        return error.Unsupported;
+    }
+
+    fn store(self: *Placements, slot: u32, result: Result) !Result {
+        if (result.status != .cycle) try self.memo.put(self.allocator, slot, result);
+        return result;
+    }
+
+    fn localAxis(self: *Placements, raw: []const u8) ?Frame {
         const value = lazy.scan(raw) orelse return null;
-        if (value.kind == .omitted) return null;
-        if (value.kind != .ref) return error.Unsupported;
-        const row = borrow.byId(value.ref) orelse return error.Unsupported;
-        if (!self.evidence.table.is(row.type_id, self.evidence.table.ids.direction)) return error.Unsupported;
-        return coordinates(borrow, row) orelse error.Unsupported;
+        if (value.kind != .ref) return null;
+        const row = self.resolver.row(self.borrow, value.ref) orelse return null;
+        const three = self.table.is(row.type_id, self.table.ids.axis3d);
+        if (!three and !self.table.is(row.type_id, self.table.ids.axis2d)) return null;
+        const dim: usize = if (three) 3 else 2;
+        var attrs = self.borrow.attributes(row);
+        const point = lazy.scan(attrs.next() orelse return null) orelse return null;
+        const origin = self.localVector(point, self.table.ids.cartesian_point, dim) orelse return null;
+        const first = lazy.scan(attrs.next() orelse return null) orelse return null;
+        const ref = if (three) lazy.scan(attrs.next() orelse return null) orelse return null else first;
+        if (attrs.next() != null or (first.kind == .omitted) != (ref.kind == .omitted)) return null;
+        const p = origin.precise();
+        if (ref.kind == .omitted) return .{ .origin = p };
+        const x = self.localVector(ref, self.table.ids.direction, dim) orelse return null;
+        const z = if (three) self.localVector(first, self.table.ids.direction, dim) orelse return null else null;
+        return self.oriented(p, z, x);
+    }
+
+    pub fn oriented(self: *Placements, origin: Position, axis: ?Coordinates, ref: ?Coordinates) ?Frame {
+        const key: BasisKey = .{
+            .axis = if (axis) |a| a.slot else null,
+            .ref = if (ref) |r| r.slot else null,
+            .dimension = if (ref) |r| r.dimension else 3,
+        };
+        if (self.last_basis) |*last| {
+            if (std.meta.eql(last.key, key)) return .{ .origin = origin, .axes = last.axes };
+        }
+        const result = placementFrame(origin, axis, ref) orelse return null;
+        self.last_basis = .{ .key = key, .axes = result.axes };
+        return result;
+    }
+
+    fn localVector(self: *Placements, value: lazy.Value, expected: ?u16, dim: usize) ?Coordinates {
+        if (value.kind != .ref) return null;
+        const row = self.resolver.row(self.borrow, value.ref) orelse return null;
+        if (!self.table.is(row.type_id, expected)) return null;
+        var attrs = self.borrow.attributes(row);
+        const vector = coordinateList(attrs.next() orelse return null, row.slot) orelse return null;
+        if (vector.dimension != dim or attrs.next() != null) return null;
+        return vector;
     }
 };
 
-fn coordinates(borrow: *const pin.Borrow, row: pin.Row) ?[3]f64 {
-    return coordinatesFromRaw(borrow.attribute(row, 0) orelse return null);
+pub fn coordinatesFromRaw(raw: []const u8) ?[3]f64 {
+    return (coordinateList(raw, null) orelse return null).values;
 }
 
-pub fn coordinatesFromRaw(raw: []const u8) ?[3]f64 {
+pub const Coordinates = struct {
+    values: vec.Vec3,
+    dimension: usize = 3,
+    slot: ?u32 = null,
+    // Borrowed from the pin only for the duration of frame construction.
+    text: ?[3][]const u8 = null,
+
+    // Integer products and differences are exact in f64 here. A nonzero
+    // cross has length >= 1, while |a||b| <= 3 * 2^38 < 10^12. Check the
+    // spelling too: a non-integer STEP ratio can round to an integer.
+    fn smallIntegers(self: Coordinates) bool {
+        for (self.values, 0..) |v, i| {
+            if (v == 0) continue;
+            if (!(@abs(v) <= 0x1p19) or @trunc(v) != v) return false;
+            if (self.text) |tokens| {
+                const s = tokens[i];
+                if (std.mem.indexOfAny(u8, s, ".eE")) |pos| {
+                    if (s[pos] != '.' or !std.mem.allEqual(u8, s[pos + 1 ..], '0')) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    fn precise(self: Coordinates) Position {
+        var p = polyline.position(widen(self.values));
+        if (self.text) |tokens| {
+            for (&p, tokens) |*v, token| v.* = polyline.Coordinate.fromStep(v.hi, token);
+        }
+        return p;
+    }
+};
+
+pub fn coordinateList(raw: []const u8, slot: ?u32) ?Coordinates {
     const list = lazy.scan(raw) orelse return null;
     if (list.kind != .list) return null;
     var out: [3]f64 = .{ 0, 0, 0 };
+    var tokens: [3][]const u8 = @splat("0");
     var elements = lazy.ElementIterator.init(list.inner);
     var i: usize = 0;
-    while (elements.next()) |element| : (i += 1) {
+    while (elements.nextChecked() catch return null) |element| : (i += 1) {
         if (i == 3) return null;
         const value = lazy.scan(element) orelse return null;
+        tokens[i] = value.text;
         out[i] = switch (value.kind) {
-            .real => value.real,
+            .real => if (Decimal.validReal(value.text)) value.real else return null,
             .integer => @floatFromInt(value.integer),
             else => return null,
         };
     }
     if (i < 2) return null;
-    return out;
+    return .{ .values = out, .dimension = i, .slot = slot, .text = tokens };
 }
 
-pub fn axisTransform(origin: [3]f64, axis: [3]f64, direction: [3]f64) ?Transform {
-    const z = normalize(axis) orelse return null;
-    var x = direction;
-    // Project RefDirection onto the plane normal to Axis.
-    const d = dot(x, z);
-    for (0..3) |i| x[i] -= d * z[i];
-    x = normalize(x) orelse return null;
-    return .{ .origin = origin, .axes = .{ x, cross(z, x), z } };
+/// Numeric callers (merge and authoring) have no STEP text to revisit.
+pub fn axisTransform(origin: vec.Vec3, axis: vec.Vec3, direction: ?vec.Vec3) ?Transform {
+    const result = placementFrame(polyline.position(widen(origin)), .{ .values = axis }, if (direction) |d| .{ .values = d } else null) orelse return null;
+    return Transform.fromFrame(result);
 }
 
-fn dot(x: [3]f64, y: [3]f64) f64 {
-    return x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+fn widen(v: vec.Vec3) Vector {
+    return .{ v[0], v[1], v[2] };
 }
-fn cross(x: [3]f64, y: [3]f64) [3]f64 {
-    return .{ x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0] };
+
+fn placementFrame(origin: Position, axis: ?Coordinates, direction: ?Coordinates) ?Frame {
+    const a = axis orelse Coordinates{ .values = .{ 0, 0, 1 }, .text = .{ "0", "0", "1" } };
+    const b = direction orelse Coordinates{ .values = .{ 1, 0, 0 }, .text = .{ "1", "0", "0" } };
+    // Even a well-separated pair can have a cancelling cross component.
+    if (a.smallIntegers() and b.smallIntegers()) {
+        const cross = vec.cross(a.values, b.values);
+        if (vec.dot(cross, cross) != 0) {
+            if (a.values[0] == 0 and a.values[1] == 0 and a.values[2] > 0 and cross[0] == 0 and cross[1] > 0)
+                return .{ .origin = origin };
+            const axes = directions.fromCross(polyline.position(widen(a.values)), polyline.position(widen(cross))) orelse return null;
+            return frame(origin, axes);
+        }
+    }
+    const axes = directions.basis(.{ .values = a.precise(), .text = a.text }, .{ .values = b.precise(), .text = b.text }, direction == null) orelse return null;
+    return frame(origin, axes);
 }
-fn normalize(v: [3]f64) ?[3]f64 {
-    const n = @sqrt(dot(v, v));
-    if (!(n > 1e-12) or !std.math.isFinite(n)) return null;
-    return .{ v[0] / n, v[1] / n, v[2] / n };
+
+fn frame(origin: Position, axes: polyline.Basis) ?Frame {
+    const result: Frame = .{ .origin = origin, .axes = axes };
+    return if (rigidBasis(result)) result else null;
 }
 
 pub const Delta = struct {
@@ -184,21 +393,33 @@ pub const Delta = struct {
     basis: f64,
 };
 
-/// Placement difference after scaling both origins to metres.
-pub fn delta(left: Transform, left_scale: f64, right: Transform, right_scale: f64) Delta {
-    var t: f64 = 0;
-    for (0..3) |i| {
-        const d = left.origin[i] * left_scale - right.origin[i] * right_scale;
-        t += d * d;
+fn distance(a: Position, b: Position) f128 {
+    return polyline.length(.{ a[0].sub(b[0]).hi, a[1].sub(b[1]).hi, a[2].sub(b[2]).hi });
+}
+
+fn originDistance(left: *const Frame, left_scale: Coordinate, right: *const Frame, right_scale: Coordinate) f128 {
+    if (std.meta.eql(left_scale, right_scale)) {
+        if (std.meta.eql(left.origin, right.origin)) return 0;
+        return distance(left.origin, right.origin) * left_scale.hi;
     }
-    var basis: f64 = 0;
-    for (0..3) |c| {
-        var b: f64 = 0;
-        for (0..3) |i| {
-            const d = left.axes[c][i] - right.axes[c][i];
-            b += d * d;
-        }
-        basis = @max(basis, @sqrt(b));
+    // A tiny difference between equivalent unit declarations can move a
+    // survey origin. Retain both scale remainders until after subtraction.
+    var displacement: Vector = undefined;
+    for (&displacement, left.origin, right.origin) |*d, a, b| d.* = a.product(left_scale).sub(b.product(right_scale)).hi;
+    return polyline.length(displacement);
+}
+
+/// A near-equal pair of rounded axes can lose the rotation that decides
+/// the comparison. Keep the cached precision through both distances.
+pub fn frameDelta(left: *const Frame, left_scale: Coordinate, right: *const Frame, right_scale: Coordinate) Delta {
+    var basis: f128 = 0;
+    for (left.axes, right.axes) |a, b| {
+        if (!std.meta.eql(a, b)) basis = @max(basis, distance(a, b));
     }
-    return .{ .translation = @sqrt(t), .basis = basis };
+    return .{ .translation = @floatCast(originDistance(left, left_scale, right, right_scale)), .basis = @floatCast(basis) };
+}
+
+/// Numeric transforms used by merge have no cached STEP frame.
+pub fn delta(left: Transform, left_scale: f128, right: Transform, right_scale: f128) Delta {
+    return frameDelta(&left.toFrame(), .{ .hi = left_scale }, &right.toFrame(), .{ .hi = right_scale });
 }

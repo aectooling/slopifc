@@ -12,7 +12,8 @@ const lazy = @import("../../parser/lazy_value.zig");
 const siPrefixScale = @import("../../units.zig").siPrefixScale;
 const ev = @import("evidence.zig");
 const Control = @import("control.zig").Control;
-const Decimal = @import("unit_decimal.zig");
+const Coordinate = @import("../../geom/placement_coordinate.zig");
+const Decimal = @import("../../parser/step_decimal.zig");
 
 pub const State = enum(u8) { resolved, contextual, unresolved, absent };
 
@@ -41,7 +42,9 @@ pub const Units = struct {
     project: u64 = 0,
     assignment: u64 = 0,
     /// Valid declared precisions of geometric contexts, in model length units.
-    precision: ?f64 = null,
+    precision: ?f128 = null,
+    /// Retain the project length factor before rounding it for unit reports.
+    placement_scale: Coordinate = .{ .hi = 1 },
 
     pub fn deinit(self: *Units, a: std.mem.Allocator) void {
         self.entries.deinit(a);
@@ -113,7 +116,8 @@ pub fn resolveProject(a: std.mem.Allocator, evidence: *ev.Evidence, project: pin
                     if (member.kind != .ref) continue;
                     const row = borrow.byId(member.ref) orelse continue;
                     const unit_type = unitTypeOf(evidence, row) orelse continue;
-                    const unit = try resolveUnit(evidence, row, 0);
+                    const length = std.mem.eql(u8, unit_type, "LENGTHUNIT");
+                    const unit = try resolveWithScale(evidence, row, 0, if (length) &self.placement_scale else null);
                     try self.entries.append(a, .{ .unit_type = unit_type, .unit = unit });
                 }
             };
@@ -129,8 +133,12 @@ pub fn resolveProject(a: std.mem.Allocator, evidence: *ev.Evidence, project: pin
             if (!table.is(row.type_id, table.ids.geometric_context) or table.is(row.type_id, table.ids.geometric_subcontext)) continue;
             const precision_raw = borrow.attribute(row, 3) orelse continue;
             const precision = lazy.scan(precision_raw) orelse continue;
-            if (precision.kind != .real or !(precision.real > 0) or !std.math.isFinite(precision.real)) continue;
-            self.precision = if (self.precision) |p| @min(p, precision.real) else precision.real;
+            if (precision.kind != .real or !(precision.real > 0) or !std.math.isFinite(precision.real) or
+                !Decimal.validReal(precision.text)) continue;
+            // Keep the STEP decimal through conversion to metres. Rounding
+            // 0.09 mm before scaling makes the declared tolerance too small.
+            const wide = std.fmt.parseFloat(f128, precision.text) catch continue;
+            self.precision = if (self.precision) |p| @min(p, wide) else wide;
         }
     };
     // A repeated unit type makes that dimension unresolved.
@@ -141,6 +149,7 @@ pub fn resolveProject(a: std.mem.Allocator, evidence: *ev.Evidence, project: pin
             try evidence.work.checkNow(borrow);
             if (std.mem.eql(u8, self.entries.items[i].unit_type, self.entries.items[j].unit_type)) {
                 self.entries.items[i].unit.state = .unresolved;
+                if (std.mem.eql(u8, self.entries.items[i].unit_type, "LENGTHUNIT")) self.placement_scale = .{ .hi = 1 };
                 _ = self.entries.orderedRemove(j);
             } else j += 1;
         }
@@ -168,9 +177,21 @@ pub fn unitTypeOf(evidence: *ev.Evidence, row: pin.Row) ?[]const u8 {
 /// A declaration that cannot be resolved keeps its canonical digest, so two
 /// identical unresolved declarations are still equivalent.
 pub fn resolveUnit(evidence: *ev.Evidence, row: pin.Row, depth: u32) anyerror!Unit {
-    var scale: Scale = .{ .plain = 1 };
-    var unit = try resolveScale(evidence, row, depth, &scale);
+    return resolveWithScale(evidence, row, depth, null);
+}
+
+fn resolveWithScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, placement_scale: ?*Coordinate) anyerror!Unit {
+    var scale: Scale = if (placement_scale != null) .{ .length = Decimal.one } else .{ .plain = 1 };
+    var unit = try resolveScale(evidence, row, depth, &scale, depth != 0 or placement_scale != null);
     if (unit.state == .unresolved) unit.digest = (try evidence.nodeDigest(row.slot)).bytes;
+    if (unit.state == .resolved) {
+        if (placement_scale) |out| out.* = switch (scale) {
+            .length => |d| Coordinate.fromDecimal(d),
+            .wide_length => |v| v,
+            .plain => |v| .{ .hi = v },
+            .exact => unreachable, // The outermost shift consumes the divisor.
+        };
+    }
     return unit;
 }
 
@@ -180,6 +201,10 @@ const max_depth = 8;
 // prefixes the scale and SI origin share Unit.divisor. Outside that prefix,
 // keep the wide scale through intermediate binary64 subnormals.
 const Scale = union(enum) {
+    // Compose project length factors before rounding to binary. Overflow
+    // falls back to the wide path, unlike a mandatory exact affine scale.
+    length: Decimal,
+    wide_length: Coordinate,
     plain: f128,
     exact: Decimal,
 };
@@ -197,11 +222,31 @@ fn rankineMultiple(factor: Decimal) ?Decimal {
     return if (std.math.isPowerOfTwo(@as(u128, @intCast(c)))) multiple else null;
 }
 
-fn convert(unit: *Unit, scale: *Scale, value: []const u8, temperature: bool, local: Decimal, last_shift: bool) ?void {
-    const factor = if (temperature or scale.* == .exact) Decimal.parse(value) else null;
+fn convert(unit: *Unit, scale: *Scale, value: []const u8, temperature: bool, local: Decimal, outer: std.meta.Tag(Scale)) ?void {
+    const factor = if (temperature or scale.* == .length or scale.* == .exact) Decimal.parse(value) else null;
     if (factor) |f| if (f.coefficient <= 0) return null;
     const degrees = if (temperature and factor != null) rankineMultiple(factor.?) else null;
     const divisor: Decimal = if (degrees != null) .{ .coefficient = 18, .exponent = -1 } else Decimal.one;
+    if (scale.* == .length) {
+        if (!temperature and factor != null) {
+            if (scale.length.mul(factor.?)) |product| {
+                scale.length = product;
+                unit.scale = @floatCast(product.toFloat(f128));
+                return;
+            }
+        }
+        const accumulated = Coordinate.fromDecimal(scale.length);
+        scale.* = .{ .wide_length = accumulated };
+    }
+    if (scale.* == .wide_length) {
+        const wide = std.fmt.parseFloat(f128, value) catch return null;
+        const multiplier: Coordinate = if (degrees) |d|
+            Coordinate.fromDecimal(d).div(Coordinate.fromDecimal(divisor))
+        else if (Decimal.validReal(value)) Coordinate.fromStep(wide, value) else .{ .hi = wide };
+        scale.wide_length = scale.wide_length.product(multiplier);
+        unit.scale = @floatCast(scale.wide_length.hi);
+        return;
+    }
     if (scale.* == .plain) {
         const multiplier = if (degrees) |d| d.toFloat(f128) / divisor.toFloat(f128) else std.fmt.parseFloat(f128, value) catch return null;
         scale.plain *= multiplier;
@@ -217,7 +262,17 @@ fn convert(unit: *Unit, scale: *Scale, value: []const u8, temperature: bool, loc
     unit.exact_offset = unit.exact_offset.mul(divisor) orelse return null;
     const wide = numerator.toFloat(f128) / unit.divisor.toFloat(f128);
     unit.scale = @floatCast(wide);
-    scale.* = if (last_shift) .{ .plain = wide } else .{ .exact = numerator };
+    // Resume the caller's scale representation after the outermost shift.
+    // Cancelling shifts must preserve the same length factor as direct SI.
+    scale.* = switch (outer) {
+        .exact => .{ .exact = numerator },
+        .plain => .{ .plain = wide },
+        .length => if (numerator.divideExact(unit.divisor)) |d|
+            .{ .length = d }
+        else
+            .{ .wide_length = Coordinate.fromDecimal(numerator).div(Coordinate.fromDecimal(unit.divisor)) },
+        .wide_length => unreachable, // Only entered while unwinding nested conversions.
+    };
     if (local.coefficient == 0) return;
 
     const delta = local.mul(numerator) orelse return null;
@@ -231,7 +286,21 @@ fn convert(unit: *Unit, scale: *Scale, value: []const u8, temperature: bool, loc
     unit.offset = offset;
 }
 
-fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale) !Unit {
+test "nested length factors preserve the decimal product when widening" {
+    const t = std.testing;
+    var unit: Unit = .{};
+    var scale: Scale = .{ .length = Decimal.one };
+    const factor = "1.000000000000001";
+    // The square fits the checked coefficient. The cube needs 46 digits.
+    for (0..2) |_| convert(&unit, &scale, factor, false, .{}, .length) orelse return error.TestUnexpectedResult;
+    try t.expect(scale == .length);
+    convert(&unit, &scale, factor, false, .{}, .length) orelse return error.TestUnexpectedResult;
+    try t.expect(scale == .wide_length);
+    const expected = Coordinate.fromStep(1, "1.000000000000003000000000000003000000000000001");
+    try t.expect(@abs(scale.wide_length.sub(expected).hi) < 1e-60);
+}
+
+fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale, need_wide: bool) !Unit {
     const borrow = evidence.borrow;
     try evidence.work.checkNow(borrow);
     const table = evidence.table;
@@ -250,11 +319,17 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
             unit.exact_offset = .{ .coefficient = 27315, .exponent = -2 };
             unit.offset = 273.15;
         }
-        if (scale.* == .exact or (depth != 0 and unit.scale != 1)) {
+        // A direct project length needs the same precision as a nested SI factor.
+        if (scale.* == .exact or (need_wide and unit.scale != 1)) {
             // All SI prefixes are powers of ten.
             const exponent: i32 = @intFromFloat(@round(@log10(prefix_scale)));
             const decimal: Decimal = .{ .coefficient = 1, .exponent = power * exponent - @as(i32, if (base == 1) 0 else 3) };
-            if (scale.* == .exact) scale.exact = decimal else scale.plain = decimal.toFloat(f128);
+            switch (scale.*) {
+                .length => scale.length = decimal,
+                .wide_length => unreachable, // Only entered while unwinding nested conversions.
+                .exact => scale.exact = decimal,
+                .plain => scale.plain = decimal.toFloat(f128),
+            }
         }
         unit.state = .resolved;
         return unit;
@@ -276,15 +351,15 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
             if (offset.kind != .real and offset.kind != .integer) return unit;
             break :blk Decimal.parse(offset.text) orelse return unit;
         } else .{};
-        const last_shift = local.coefficient != 0 and scale.* == .plain;
-        if (last_shift) scale.* = .{ .exact = Decimal.one };
-        const inner = try resolveScale(evidence, inner_row, depth + 1, scale);
+        const outer = std.meta.activeTag(scale.*);
+        if (local.coefficient != 0) scale.* = .{ .exact = Decimal.one };
+        const inner = try resolveScale(evidence, inner_row, depth + 1, scale, true);
         if (inner.state != .resolved) return unit;
         unit.offset = inner.offset;
         unit.exact_offset = inner.exact_offset;
         unit.divisor = inner.divisor;
         const temperature = std.mem.eql(u8, enumAt(borrow, row, 1) orelse "", "THERMODYNAMICTEMPERATUREUNIT");
-        convert(&unit, scale, value, temperature, local, last_shift) orelse return unit;
+        convert(&unit, scale, value, temperature, local, outer) orelse return unit;
         if (!std.math.isFinite(unit.scale) or unit.scale <= 0) return unit;
         unit.state = .resolved;
         return unit;
@@ -311,7 +386,7 @@ fn resolveScale(evidence: *ev.Evidence, row: pin.Row, depth: u32, scale: *Scale)
             derived *= std.math.pow(f64, resolved.scale, @floatFromInt(exponent.integer));
         }
         unit.scale = derived;
-        if (scale.* == .exact) scale.exact = Decimal.fromFloat(derived) orelse return unit else scale.plain = derived;
+        if (scale.* == .exact) scale.exact = Decimal.fromFloat(derived) orelse return unit else scale.* = .{ .plain = derived };
         unit.state = .resolved;
         return unit;
     }
