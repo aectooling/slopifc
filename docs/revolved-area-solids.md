@@ -57,14 +57,21 @@ either sign. A real gap or a shallow crossing below the precision of
 the projection can look like contact. If the uncertainty at contact
 exceeds mesh resolution, authoring rejects the axis.
 
-The reader checks the placed geometry independently. Large local offsets
-cancelled by a placement can still cause strict tessellation to reject
-contact. Keep the profile and axis near their local origin and use the
-placement to position the part. The reader diagnostic
-`revolution_axis_clearance` covers unresolved clearance and crossings.
-As with other meshes, extremely small features can still be lost in
-float32 storage or placement. A collapsed or reversed triangle causes
-tessellation to fail instead of leaving an open shell.
+The reader checks the placed geometry independently. For an oblique
+axis it accounts for rounding in the local coordinates even when the
+placement cancels a large offset. For a distant polyline revolution,
+if the placement and local offset largely cancel in one coordinate,
+the reader stores the mesh relative to a point on the axis near the
+profile. This keeps a small bore from being rounded away by the offset.
+The diagnostic `revolution_axis_clearance` covers unresolved clearance
+and crossings.
+
+Keep the profile and axis near their local origin and use the placement
+to position the part. The mesh still uses float32 coordinates. A small
+feature far from the mesh origin can lose precision even when the bore
+is preserved. For example, a 1 mm lip on a 1,000 m tall profile can
+measure 0.97656 mm. A collapsed or reversed triangle causes tessellation
+to fail instead of leaving an open shell.
 
 The analytical volume equals the profile area times the centroid's
 distance from the axis times the angle in radians. For the disc above

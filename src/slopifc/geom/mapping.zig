@@ -1897,6 +1897,7 @@ pub const RevolvedSolid = struct {
     base_loop: []const tax.Point3,
     inner_loops: []const []const tax.Point3,
     axis_pt: tax.Point3,
+    axis_input: tax.Vec3,
     axis_dir: tax.Vec3,
     angle: f64,
 
@@ -1947,6 +1948,13 @@ pub fn mapRevolvedAreaSolidWithQuality(file: *const IfcFile, alloc: std.mem.Allo
 
     const axis_pt_world = vec.add(basis.origin, mapVec3(basis, axis_loc));
     const axis_dir_world = mapVec3(basis, axis_dir);
+    // Placement can cancel large local coordinates before the mesh sees them.
+    // Keep the absolute contributions only where axial motion affects this coordinate.
+    var axis_input: V3 = @splat(0);
+    for (basis.x, basis.y, &axis_input) |x, y, *m| {
+        if (x * axis_dir[0] != 0 or y * axis_dir[1] != 0)
+            m.* = @abs(x * axis_loc[0]) + @abs(y * axis_loc[1]);
+    }
 
     const outer = try mapLoop3(alloc, basis, profile.outer);
     errdefer alloc.free(outer);
@@ -1954,6 +1962,7 @@ pub fn mapRevolvedAreaSolidWithQuality(file: *const IfcFile, alloc: std.mem.Allo
         .base_loop = outer,
         .inner_loops = try mapLoops3(alloc, basis, profile.inner),
         .axis_pt = axis_pt_world,
+        .axis_input = axis_input,
         .axis_dir = axis_dir_world,
         .angle = angle,
     };

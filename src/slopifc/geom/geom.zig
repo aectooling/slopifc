@@ -3716,7 +3716,31 @@ fn distantSolidOrigin(file: *const IfcFile, root: EntityInstance, strict_unit_sc
     const magnitude = @max(@abs(point[0]), @abs(point[1]), @abs(point[2]));
     if (!std.math.isFinite(magnitude) or magnitude == 0) return null;
     const scale = strict_unit_scale orelse return null;
-    return if (tolerance.step(magnitude) * scale > tolerance.displacement_metres) point else null;
+    if (!(tolerance.step(magnitude) * scale > tolerance.displacement_metres)) return null;
+    if (!solid.isType("IFCREVOLVEDAREASOLID")) return point;
+
+    // A remote Position can cancel a large profile offset. Project onto the
+    // axis so the starting radius never becomes a translation of the mesh.
+    const profile = file.refAt(solid, 0) orelse return point;
+    if (!profile.isType("IFCARBITRARYCLOSEDPROFILEDEF") and !profile.isType("IFCARBITRARYPROFILEDEFWITHVOIDS")) return point;
+    const outer = file.refAt(profile, 2) orelse return point;
+    if (!outer.isType("IFCPOLYLINE")) return point;
+    const position = file.refAt(solid, 1) orelse return point;
+    const frame = mapping_mod.strictAxisPlacementTransform(file, position.id) orelse return point;
+    const line = file.refAt(solid, 2) orelse return point;
+    const location = file.refAt(line, 0) orelse return point;
+    const origin = (file.cartesianPointAt(location.id) orelse return point).c;
+    const direction = mapping_mod.strictPlacementDirection(file, line, 1, 3, .{ 0, 1, 0 }) orelse return point;
+    var budget: usize = 2;
+    const vertex = firstPoint(file, outer, &budget) orelse return point;
+    const anchor = projectToAxis(frame.transformPoint(origin), frame.transformVec(direction), frame.transformPoint(.{ vertex[0], vertex[1], 0 })) orelse return point;
+    for (anchor) |v| if (!std.math.isFinite(v)) return point;
+    // Require cancellation in the same component. Elevation alone can
+    // trigger distant storage even when XY are below the distance cutoff.
+    for (point, anchor) |from, to| {
+        if (@abs(to) < @min(@abs(from), @abs(from - to))) return anchor;
+    }
+    return point;
 }
 
 /// Some f64 source point of a faceted or swept item, in the item's own frame.
@@ -4261,7 +4285,7 @@ fn mapBodyItemMeshWithBooleans(
             legacy_deflection,
             0.5,
             local_quality,
-            .{ .anchor = anchor, .origin = r.axis_pt },
+            .{ .anchor = anchor, .origin = r.axis_pt, .input = r.axis_input },
         ) catch |err| fallback: {
             try errors.propagateResource(err);
             break :fallback null;
@@ -4460,8 +4484,12 @@ fn mapBodyItemMeshWithBooleans(
 /// The point on the axis next to the profile, around which the mesh of a
 /// revolution is stored first.
 fn revolutionAnchor(r: mapping_mod.RevolvedSolid) ?taxonomy_mod.Point3 {
-    const axis = vec.normalize(r.axis_dir) orelse return null;
-    return vec.add(r.axis_pt, vec.scale(axis, vec.dot(vec.sub(r.base_loop[0], r.axis_pt), axis)));
+    return projectToAxis(r.axis_pt, r.axis_dir, r.base_loop[0]);
+}
+
+fn projectToAxis(origin: taxonomy_mod.Point3, direction: taxonomy_mod.Point3, point: taxonomy_mod.Point3) ?taxonomy_mod.Point3 {
+    const axis = vec.normalize(direction) orelse return null;
+    return vec.add(origin, vec.scale(axis, vec.dot(vec.sub(point, origin), axis)));
 }
 
 pub const PolyContext = struct {
