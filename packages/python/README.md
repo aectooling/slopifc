@@ -97,6 +97,23 @@ with slopifc.create("IFC4") as model:
 For bulk builders, `IfcProfileKind`, `IfcSweepKind` and `IfcProductKind`
 provide integer constants such as `slopifc.IfcProductKind.SLAB` for byte columns.
 
+### Project units
+
+Bootstrap assigns length, area, volume and plane angle by default. Add any
+subset of the following units in the same undo step.
+
+```python
+with slopifc.create("IFC4") as model:
+    model.bootstrap("Pagoda", length_prefix="MILLI", units={"mass": "kg", "mass_density": "kg/m3"})
+    model.save("pagoda.ifc")
+```
+
+The other accepted pairs are `time="s"`, `power="W"`, `pressure="kPa"`,
+`temperature="C"`, `force="kN"`, `speed="m/s"`, `thermal_transmittance="W/m2K"`
+and `flow="m3/h"`. Symbols are case sensitive. Derived units use metres
+even in millimetre projects. Their factors are only assigned as project
+units when requested.
+
 ### BIM commands
 
 For wall, slab, space, roof and gable roof creation, pass `body_style_name`

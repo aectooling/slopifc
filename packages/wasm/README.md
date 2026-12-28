@@ -197,6 +197,21 @@ try {
 }
 ```
 
+To add project units alongside length, area, volume and plane angle, pass
+any subset of these case-sensitive choices on an empty model.
+
+```ts
+model.edit.bootstrap({
+  projectName: 'Plant', lengthPrefix: 'MILLI',
+  units: { mass: 'kg', force: 'kN', pressure: 'kPa', temperature: 'C', flow: 'm3/h' },
+})
+```
+
+The other choices are `time: 's'`, `power: 'W'`, `massDensity: 'kg/m3'`,
+`speed: 'm/s'` and `thermalTransmittance: 'W/m2K'`. Derived units use
+metres independently of the length prefix. Auxiliary factors such as the
+hour in cubic metres per hour stay outside the project assignment.
+
 Bootstrap is one undo step. IFC2X3 requires an `owner` descriptor to create
 the OwnerHistory shared by every rooted entity. `owner.person` becomes
 `IfcPerson.FamilyName`. On an open model,

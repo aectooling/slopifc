@@ -192,13 +192,18 @@ fn stage(model: *models.Model, a: std.mem.Allocator, input: values.Value, compti
     const base = model.editBase();
     switch (operation) {
         .bootstrap => {
-            if (input != .list or (input.list.len != 6 and input.list.len != 7)) return error.MalformedValue;
+            if (input != .list or input.list.len < 6 or input.list.len > 8) return error.MalformedValue;
             const args = input.list;
-            if (args.len == 7 and args[6] != .boolean) return error.MalformedValue;
+            if (args.len >= 7 and args[6] != .boolean) return error.MalformedValue;
             const entropy = args[5];
             if (entropy != .binary or entropy.binary.bit_length % 8 != 0) return error.MalformedValue;
             var config = try options(a, args);
-            config.stable_ids = args.len == 7 and args[6].boolean;
+            config.stable_ids = args.len >= 7 and args[6].boolean;
+            if (args.len == 8) {
+                if (args[7] != .integer) return error.MalformedValue;
+                const mask = std.math.cast(u10, args[7].integer) orelse return error.MalformedValue;
+                config.units = @bitCast(mask);
+            }
             return authoring.bootstrap(overlay, base, config, entropy.binary.data);
         },
         .storeys => {

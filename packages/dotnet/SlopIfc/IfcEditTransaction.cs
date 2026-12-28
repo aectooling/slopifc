@@ -23,6 +23,7 @@ public sealed record IfcHeaderStamp(string Timestamp, IReadOnlyList<string>? Aut
 public sealed record IfcBootstrapOptions(string ProjectName)
 {
     public string? LengthPrefix { get; init; }
+    public IfcBootstrapUnits Units { get; init; }
     public IfcSpatialNames? Spatial { get; init; }
     public IfcBootstrapOwner? Owner { get; init; }
     public IfcHeaderStamp? Header { get; init; }
@@ -226,6 +227,12 @@ public sealed partial class IfcEditModel
     /// <summary>Test hook invoked between reading omitted FILE_NAME fields and calling native StampHeader/Bootstrap.</summary>
     [ThreadStatic] internal static Action? HeaderStampResolvedProbe;
 
+    private static uint BootstrapUnitFlags(IfcBootstrapUnits units)
+    {
+        if ((uint)units > 0x3ff) throw new ArgumentOutOfRangeException(nameof(units));
+        return (uint)units << 6;
+    }
+
     public unsafe IfcMutationResult Bootstrap(IfcBootstrapOptions options, ulong? expectedRevision = null,
         CancellationToken cancellationToken = default)
     {
@@ -252,7 +259,7 @@ public sealed partial class IfcEditModel
                     Header = EditHeader.For<EditBootstrap>(), ProjectName = inputs.Text(options.ProjectName),
                     Flags = (options.Spatial is null ? 0u : 1u) | (options.Owner is null ? 0u : 2u) |
                         (resolvedHeader is null ? 0u : 4u) | (options.LengthPrefix is null ? 0u : 8u) |
-                        ids.Flags,
+                        ids.Flags | BootstrapUnitFlags(options.Units),
                     LengthPrefix = inputs.Text(options.LengthPrefix?.ToUpperInvariant()),
                     Site = inputs.Text(options.Spatial?.Site), Building = inputs.Text(options.Spatial?.Building), Storey = inputs.Text(options.Spatial?.Storey),
                     Person = inputs.Text(options.Owner?.Person), Organization = inputs.Text(options.Owner?.Organization),

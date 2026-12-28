@@ -1,3 +1,4 @@
+import { bootstrapUnitMask, type IfcBootstrapUnits } from './bootstrap-units.js'
 import { editEntityId, validateEditString, type EditValue } from '../abi/edit-values.js'
 import { IfcInvalidArgumentError, namedEditError } from '../errors.js'
 import { copyMutationOptions, type IfcMutationOptions } from './named-editor.js'
@@ -42,7 +43,9 @@ export interface IfcBootstrapOwner {
 export interface IfcBootstrapOptions extends IfcMutationOptions {
   projectName: string
   /** Metre length-unit prefix. Context precision is 1e-5 metres, expressed in that unit. */
-  lengthPrefix?: IfcLengthPrefix
+  lengthPrefix?: IfcLengthPrefix | Uppercase<IfcLengthPrefix>
+  /** Additional project units, independent of lengthPrefix. */
+  units?: IfcBootstrapUnits
   spatial?: { site: string; building: string; storey: string }
   /** Required in IFC2X3. When supplied, creates owner records for every rooted entity. */
   owner?: IfcBootstrapOwner
@@ -210,6 +213,7 @@ export function encodeHeaderStamp(stamp: IfcHeaderStamp): EditValue {
 
 export function encodeBootstrap(options: IfcBootstrapOptions, random: EditValue, stable = false): EditValue {
   const { spatial, owner, headerStamp, lengthPrefix } = options
+  const units = bootstrapUnitMask(options.units)
   return list([
     text(options.projectName),
     lengthPrefix === undefined ? omitted : text(lengthPrefix),
@@ -220,7 +224,8 @@ export function encodeBootstrap(options: IfcBootstrapOptions, random: EditValue,
     ]),
     headerStamp === undefined ? omitted : encodeHeaderStamp(headerStamp),
     random,
-    ...(stable ? [{ kind: 'boolean' as const, value: true }] : []),
+    ...(stable || units ? [{ kind: 'boolean' as const, value: stable }] : []),
+    ...(units ? [{ kind: 'integer' as const, value: BigInt(units) }] : []),
   ])
 }
 
