@@ -85,7 +85,14 @@ def test_rotated_wire_physical_chord_error(scale):
     assert counts[1] > counts[0]
 
 
+# (t - 2^30)^4 has exactly representable coefficients but its terms
+# dwarf the unit-scale result even in binary128.
+SHIFT = 2**30
+QUARTIC = ",".join(f"{math.comb(4, i) * (-SHIFT)**(4 - i)}." for i in range(5))
+
+
 @pytest.mark.parametrize("kwargs,detail", [
+    ({"coefficients": f"({-SHIFT}.,1.),$,({QUARTIC})", "bounds": f"{SHIFT}.,{SHIFT + 1}."}, "precision_loss"),
     ({"bounds": "$,$"}, "invalid_attribute"),
     ({"bounds": "0.,$"}, "invalid_attribute"),
     ({"bounds": "2.,2."}, "invalid_attribute"),
@@ -156,3 +163,34 @@ def test_wire_chords_and_length_in_metres(scale, span, sag, precision):
     slope = 2 * k * span
     length = span * math.hypot(1, slope) / 2 + math.asinh(slope) / (4 * k)
     assert np.linalg.norm(np.diff(centers, axis=0), axis=1).sum() == pytest.approx(length, abs=0.00005)
+
+
+@pytest.mark.parametrize("scale", [1, 1000])
+def test_inflection_chord_extrema(scale):
+    np = pytest.importorskip("numpy")
+    # For z = 0.01 x^3, the chord across [-0.5, 0.5] passes through
+    # the midpoint but misses the curve by 0.481 mm on either side.
+    points = mesh_for(wire(f"(0.,{scale}.),$,(0.,0.,0.,{0.01 * scale})",
+                           "-1.5,1.5", scale=scale)).vertices
+    sides = np.count_nonzero(abs((points - [-1.5, 0, -0.03375]) @ [1, 0, 0.0675]) < 1e-6)
+    x, _, z = points.reshape(-1, sides, 3).mean(axis=1).T
+    np.testing.assert_allclose(z, 0.01 * x**3, atol=1e-6)
+    for a, b, za, zb in zip(x, x[1:], z, z[1:]):
+        slope = (zb - za) / (b - a)
+        # Interior extrema occur where the tangent parallels the chord.
+        root = math.sqrt(slope / 0.03)
+        for t in (-root, root):
+            if a < t < b:
+                error = abs(0.01 * t**3 - za - slope * (t - a)) / math.hypot(1, slope)
+                assert error <= 0.0001
+
+
+@pytest.mark.parametrize("shift", [10**8, -(10**8), 2**32])
+def test_shifted_parabola_preserves_metres(shift):
+    np = pytest.importorskip("numpy")
+    coefficients = f"({-shift}.,1.),$,({shift**2}.,{-2 * shift}.,1.)"
+    points = mesh_for(wire(coefficients, f"{shift}.,{shift + 1}.")).vertices
+    sides = np.count_nonzero(abs(points[:, 0]) < 1e-6)
+    centers = points.reshape(-1, sides, 3).mean(axis=1)
+    np.testing.assert_allclose(centers[[0, -1]], [[0, 0, 0], [1, 0, 1]], atol=1e-6)
+    np.testing.assert_allclose(centers[:, 2], centers[:, 0]**2, atol=1e-6)

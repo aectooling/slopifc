@@ -630,7 +630,9 @@ fn splineStations(r: *Reader, solid: Entity, rail: Entity, radius: f64, quality:
     defer arena.deinit();
     const a = arena.allocator();
     const polynomial = rail.isType("IFCPOLYNOMIALCURVE");
-    const curve = if (polynomial) try @import("polynomial.zig").read(r.file, a, solid, rail, r.issues) else try Curve.read(r.file, a, rail);
+    const sagitta = if (quality) |q| q.chord_error orelse radius / 100 else radius / 100;
+    const poly = @import("polynomial.zig");
+    const curve = if (polynomial) try poly.read(r.file, a, solid, rail, @min(r.join_tolerance, sagitta / 1000), r.issues) else try Curve.read(r.file, a, rail);
     if (!polynomial) for (rail.listAt(1).?) |cp| {
         _ = try r.point(cp.value);
     };
@@ -655,7 +657,8 @@ fn splineStations(r: *Reader, solid: Entity, rail: Entity, radius: f64, quality:
         if (used >= cap) return error.GeometryTooLarge;
         const limit = Curve.Limit{
             .turn = if (quality) |q| q.max_angle else std.math.pi / 32.0,
-            .sagitta = if (quality) |q| q.chord_error orelse radius / 100 else radius / 100,
+            .sagitta = sagitta,
+            .second_derivative_bound = if (polynomial) poly.secondDerivativeBound(curve) else null,
             .offset = radius,
             .count = cap - used - 1,
         };

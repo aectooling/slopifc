@@ -17,7 +17,10 @@ run from constant to highest power. At least two coordinate lists must be
 present. An omitted coordinate is zero and a singleton list is accepted as
 a constant. The bounded interval becomes one Bezier span, sampled with the
 spline chord and angle limits above. The maximum degree is 15 after
-discarding trailing zeros.
+discarding trailing zeros. A bound on the second derivative limits chord
+error even across inflections. The conversion uses binary128 arithmetic
+and reports `precision_loss` when cancellation or rounding could erase
+significant features of the wire.
 
 A standalone `IfcGradientCurve` with one straight plan segment and one
 constant grade uses horizontal station for both trims. Each curve can end
