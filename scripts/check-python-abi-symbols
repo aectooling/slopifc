@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ALLOWLIST = {
     "slopifc_python_cancellation_flag",
     "slopifc_native_clash_detect",
+    "slopifc_native_clash_detect_readers",
     "slopifc_native_clash_detect_selected",
     "slopifc_native_clash_report_json",
     "slopifc_native_clash_report_close",
@@ -192,6 +193,8 @@ ALLOWLIST = {
     "slopifc_native_edit_result_placement_ids",
     "slopifc_native_edit_result_created_view",
     "slopifc_native_edit_stage_attributes",
+    "slopifc_native_edit_stage_replace_bodies",
+    "slopifc_python_edit_stage_removal",
     "slopifc_native_edit_stamp_header",
     "slopifc_native_edit_swept_solids",
     "slopifc_native_edit_triangle_meshes",
