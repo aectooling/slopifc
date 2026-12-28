@@ -3469,6 +3469,17 @@ class EditableFile(_Builders):
         return MutationResult(result.content_revision, result.editing, result.change,
                               created_ids=CreatedIds(new_id, 1, (new_id,)))
 
+    def place_on_map(self, *, crs: str, origin: Sequence[float], vertical_datum: Optional[str] = None,
+                     x_axis: Optional[Sequence[float]] = None, turn: Optional[float] = None,
+                     map_scale: float = 1.0, expected_revision=None) -> tuple[str, ...]:
+        """Replace the Model context's map conversion in one undo step.
+
+        Supply XYZ in map metres and either an XY direction or a counterclockwise
+        turn in degrees. Returns names of potentially stale geographic attributes.
+        """
+        from ._georeferencing import place_on_map
+        return place_on_map(self, crs, origin, vertical_datum, x_axis, turn, map_scale, expected_revision)
+
     def bootstrap(self, project_name: str, *, length_prefix: Optional[str] = None, spatial: Optional[Mapping] = None,
                   owner: Optional[Mapping] = None, header_stamp: Optional[Mapping] = None, random_bytes=None, global_ids=None,
                   expected_revision=None, cancellation: Optional[CancellationToken] = None) -> MutationResult:

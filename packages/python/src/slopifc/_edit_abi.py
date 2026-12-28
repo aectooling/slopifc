@@ -711,6 +711,10 @@ def configure(lib):
             function = getattr(lib, name)
             function.restype = restype
             function.argtypes = argtypes
+        removal = getattr(lib, "slopifc_python_edit_stage_removal", None)
+        if removal is not None:
+            removal.restype = _S
+            removal.argtypes = [_ptr, _u64, _u64, _u32, PP]
         ids = getattr(lib, "slopifc_native_ids_evaluate", None)
         if ids is not None:
             ids.restype = _S
