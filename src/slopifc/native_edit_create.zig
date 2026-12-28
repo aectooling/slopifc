@@ -46,7 +46,8 @@ pub const feature_builder_ids: u64 = 1 << 38;
 const stable_ids_flag: u32 = 1 << 5;
 pub const feature_product_attributes: u64 = 1 << 39;
 pub const feature_product_shapes: u64 = 1 << 41;
-pub const features = feature_product_shapes | feature_product_attributes | feature_builder_ids | feature_staged_builders | feature_create | feature_bootstrap | feature_transactions | feature_meshes | feature_analytic_breps |
+pub const feature_replace_bodies: u64 = 1 << 48;
+pub const features = feature_replace_bodies | feature_product_shapes | feature_product_attributes | feature_builder_ids | feature_staged_builders | feature_create | feature_bootstrap | feature_transactions | feature_meshes | feature_analytic_breps |
     feature_swept_solids | feature_products | feature_mapped_items | feature_storeys | feature_bim | abi.feature_byog;
 pub const feature_bim: u64 = 1 << 34;
 
@@ -544,6 +545,24 @@ pub export fn slopifc_native_edit_stage_attributes(owner: ?*Owner, token: u64, a
             return abi.fail(err_out, err, .{ .request_index = i, .entity = attr.entity_id, .attribute = attr.attribute_index, .detail = detail });
         };
     }
+    return .ok;
+}
+
+pub export fn slopifc_native_edit_stage_replace_bodies(owner: ?*Owner, token: u64, product_ids: ?[*]const u64, items: ?[*]const u64, styles: ?[*]const u64, count: u64, out: ?*?*Result, err_out: ?*?*Error) Status {
+    abi.reset(err_out);
+    const target = out orelse return abi.fail(err_out, error.InvalidArgument, .{});
+    target.* = null;
+    const model = retain(owner, err_out) orelse return .invalid_argument;
+    defer model.release();
+    model.lock();
+    defer model.unlock();
+    staged(model, token) catch |err| return abi.fail(err_out, err, .{});
+    var context: Context = .{};
+    target.* = @import("native_edit_replace_bodies.zig").stage(model, product_ids, items, styles, count, &context) catch |err| {
+        context.detail = model.overlay.last_write_failure;
+        abortActive(model);
+        return abi.fail(err_out, err, context);
+    };
     return .ok;
 }
 
