@@ -101,3 +101,56 @@ it.each([
     await target.dispose()
   }
 })
+
+it.each([
+  [true, false], [true, true], [false, true],
+] as const)('snapshots merge getters once (join=%s, regenerate=%s)', async (join, regenerate) => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const target = await runtime.openSession(model('IFC4', false, false), { worker: false })
+  const donor = await runtime.openSession(model('IFC4', false, true), { worker: false })
+  try {
+    let joins = 0
+    let regenerations = 0
+    let donors = 0
+    let seeds = 0
+    class Join {
+      readonly kind = 'merge'
+      readonly donor = donor
+      get joinSpacesAndZones() { joins++; return true }
+      readonly regenerateDonorConflicts = regenerate
+    }
+    class JoinWithEntropy extends Join {
+      readonly entropy = new Uint8Array(16).fill(7)
+    }
+    const changing = {
+      kind: 'merge' as const,
+      get donor() { return ++donors === 1 ? donor : target },
+      get joinSpacesAndZones() { return ++joins !== 1 },
+      get regenerateDonorConflicts() { return ++regenerations === 1 },
+      get entropy() { return new Uint8Array(++seeds === 1 ? 16 : 0).fill(7) },
+    }
+    const request = !join ? changing : regenerate ? new JoinWithEntropy() : new Join()
+    const plan = await target.planTransform(request)
+    try {
+      const policy = { kind: 'merge', joinSpacesAndZones: join, regenerateDonorConflicts: regenerate }
+      expect(plan.policy).toEqual(policy)
+      expect(plan.conflict).toBeNull()
+      expect(plan.guidChangeCount).toBe(join ? 0 : 1)
+      const changes = await plan.readGuidChanges()
+      let text = ''
+      const receipt = await target.writeTransform(plan, chunk => { text += new TextDecoder().decode(chunk) })
+      expect(receipt.policy).toEqual(policy)
+      const rooms = Array.from(text.matchAll(/#(\d+)=IFCSPACE\('([^']+)'/g), match => [match[1], match[2]])
+      const original = ['12', '0000000000000000000012']
+      const room = (await plan.readMappings()).find(mapping => mapping.donor === 42n)!
+      expect(rooms).toEqual(join ? [original] : [original, [String(room.target), changes[0]!.new]])
+      expect(joins).toBe(1)
+      if (!join) expect([regenerations, donors, seeds]).toEqual([1, 1, 1])
+    } finally {
+      await plan.release()
+    }
+  } finally {
+    await donor.dispose()
+    await target.dispose()
+  }
+})
