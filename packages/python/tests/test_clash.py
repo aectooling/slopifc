@@ -2,6 +2,7 @@
 import ctypes
 import json
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -40,6 +41,38 @@ DATA;
 #24=IFCBUILDINGSTOREY('0000000000000000000024',$,'Ground',$,$,$,$,$,.ELEMENT.,0.);
 #25=IFCRELCONTAINEDINSPATIALSTRUCTURE('0000000000000000000025',$,$,$,(#21,#22,#23),#24);
 ENDSEC;END-ISO-10303-21;"""
+
+
+PLACEMENT = (Path(__file__).resolve().parents[3] / "src/slopifc/testing/clash-placement.ifc.txt").read_bytes()
+
+
+@pytest.mark.parametrize("selectors", [{}, {"representation_a": "Body", "representation_b": "body"},
+                                       {"representation_a": "Body"}, {"representation_b": "Body"}])
+def test_remote_product_preserves_overlap(selectors):
+    options = slopifc.GeometryOptions(diagnostics="best_effort")
+    with slopifc.open_bytes(PLACEMENT) as model:
+        for side in ([37], [27, 37]):
+            hit, = model.detect_clashes([18], side, geometry=options, **selectors)
+            assert (hit.a.express_id, hit.b.express_id) == (18, 37)
+            assert hit.depth == pytest.approx(0.0011, abs=1e-7)
+        assert not model.detect_clashes([18], [27, 37], tolerance=0.0012, geometry=options, **selectors)
+
+
+def test_remote_product_preserves_strict_render_guard_and_explicit_coverage():
+    with slopifc.open_bytes(PLACEMENT) as model:
+        strict = slopifc.GeometryOptions(diagnostics="strict", diagnostic_capacity=4, express_ids=[18, 27, 37])
+        with pytest.raises(slopifc.GeometryError) as failure:
+            model.detect_clashes([18], [37], geometry=strict)
+        assert failure.value.status == 9
+        assert failure.value.report["records"][0]["detail"] == "render_precision"
+
+
+@pytest.mark.parametrize("position,kind", [(b"20999.9", "hard"), (b"21000.1", "clearance")])
+def test_remote_product_preserves_submillimetre_overlap_and_gap(position, kind):
+    data = BOXES.replace(b"20500.", position).replace(b"21750.", b"20020001.")
+    with slopifc.open_bytes(data) as model:
+        hit, = model.detect_clashes([21], [22, 23], tolerance=1e-6, clearance=0.0002)
+        assert hit.kind == kind and hit.distance == pytest.approx(0.0001, abs=1e-7)
 
 
 def test_file_report_is_owned_and_in_world_metres(tmp_path):
@@ -169,7 +202,7 @@ def test_invalid_arguments(kwargs, error):
         model.detect_clashes(**kwargs)
 
 
-@pytest.mark.parametrize("phase", ["edit_save_buffered", "geometry_prepare", "clash_detect"])
+@pytest.mark.parametrize("phase", ["edit_save_buffered", "clash_detect_selected"])
 def test_cancellation_and_release_during_a_borrow(monkeypatch, phase):
     token = slopifc.CancellationToken()
     function = "slopifc_native_" + phase
@@ -280,16 +313,16 @@ def test_pre_cancelled_and_cleanup_after_report_interrupt(monkeypatch):
         monkeypatch.setattr(slopifc._lib, "slopifc_python_close_owned", record)
         monkeypatch.setattr(slopifc._lib, "slopifc_native_clash_report_json", interrupt)
         with pytest.raises(KeyboardInterrupt):
-            model.detect_clashes()
-        assert closed == [clash._OWNED_CLASH_REPORT, slopifc._OWNED_GEOMETRY_SNAPSHOT]
+            model.detect_clashes(geometry=slopifc.GeometryOptions(diagnostics="best_effort"))
+        assert closed == [slopifc._OWNED_GEOMETRY_REPORT, clash._OWNED_CLASH_REPORT]
 
 
 def test_file_close_during_detection_retains_geometry_source(monkeypatch):
-    native = slopifc._lib.slopifc_native_clash_detect
+    native = slopifc._lib.slopifc_native_clash_detect_selected
     with slopifc.open_bytes(BOXES) as model:
         def close_then_call(*args):
             model.close()
             return native(*args)
 
-        monkeypatch.setattr(slopifc._lib, "slopifc_native_clash_detect", close_then_call)
+        monkeypatch.setattr(slopifc._lib, "slopifc_native_clash_detect_selected", close_then_call)
         assert model.detect_clashes()[0].a.name == "A's wall"

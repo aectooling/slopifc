@@ -189,8 +189,13 @@ pub fn failSchema(file: ?*const File) u32 {
 pub export fn slopifc_native_geometry_prepare(file: ?*File, options: ?*const Options, cancellation: ?*const std.atomic.Value(u32), out: ?*?*geometry.Result, report_out: ?*?*reports.Owned) u32 {
     if (out) |o| o.* = null;
     if (report_out) |o| o.* = null;
+    const request = decode(options) catch |err| return fail(err);
+    return prepareDecoded(file, request, cancellation, out, report_out);
+}
+
+pub fn prepareDecoded(file: ?*File, request: Decoded, cancellation: ?*const std.atomic.Value(u32), out: ?*?*geometry.Result, report_out: ?*?*reports.Owned) u32 {
     var unreported: reports.diagnostics.Report = .{ .capture_details = false };
-    prepare(file, options, cancellation, out, report_out, &unreported) catch |err| {
+    prepare(file, request, cancellation, out, report_out, &unreported) catch |err| {
         if (err == error.UnsupportedSchema) return failSchema(file);
         const owned = if (report_out) |ptr| ptr.* else null;
         return failAt(err, if (owned) |r| &r.report else &unreported);
@@ -198,10 +203,9 @@ pub export fn slopifc_native_geometry_prepare(file: ?*File, options: ?*const Opt
     return success();
 }
 
-fn prepare(file: ?*File, options: ?*const Options, cancellation: ?*const std.atomic.Value(u32), out: ?*?*geometry.Result, report_out: ?*?*reports.Owned, unreported: *reports.diagnostics.Report) !void {
+fn prepare(file: ?*File, request: Decoded, cancellation: ?*const std.atomic.Value(u32), out: ?*?*geometry.Result, report_out: ?*?*reports.Owned, unreported: *reports.diagnostics.Report) !void {
     const output = out orelse return error.InvalidOptions;
     const source = file orelse return error.InvalidOptions;
-    const request = try decode(options);
     var report: ?*reports.diagnostics.Report = null;
     if (request.mode) |mode| {
         const report_output = report_out orelse return error.InvalidOptions;
