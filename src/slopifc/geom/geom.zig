@@ -78,6 +78,7 @@ test {
     _ = @import("advanced_brep_test.zig");
     _ = @import("invalid_geometry_test.zig");
     _ = @import("profile_test.zig");
+    _ = @import("scaled_map_test.zig");
     _ = @import("profile_sections.zig");
     _ = @import("sectioned_solid.zig");
     _ = @import("spatial_holes.zig");
@@ -1536,8 +1537,9 @@ fn buildAnalyticExtrude(
 
 // Preserve the established scalar normal field, including finite small sums.
 // Source-normal recovery is intentionally deferred; geometry is checked separately.
-fn finishFacetedNormals(normals: []f32) error{IncompleteGeometry}!void {
+fn finishFacetedNormals(normals: []f32) error{IncompleteGeometry}!bool {
     @setFloatMode(.strict);
+    var used_fallback = false;
     var base: usize = 0;
     while (base < normals.len) : (base += 3) {
         const nx = normals[base];
@@ -1551,6 +1553,7 @@ fn finishFacetedNormals(normals: []f32) error{IncompleteGeometry}!void {
                 normals[base + 1] = ny / length;
                 normals[base + 2] = nz / length;
             } else {
+                used_fallback = true;
                 normals[base] = 0;
                 normals[base + 1] = 0;
                 normals[base + 2] = 1;
@@ -1568,6 +1571,7 @@ fn finishFacetedNormals(normals: []f32) error{IncompleteGeometry}!void {
             normals[base + 2] = @floatCast(z / scaled_length);
         }
     }
+    return used_fallback;
 }
 
 // Shared original scalar cross and authored corner-order f32 accumulation.
@@ -1622,7 +1626,7 @@ fn buildMeshFromIndexedFaceted(
         tris[3 * ti + 2] = t[2];
         ti += 1;
     }
-    try finishFacetedNormals(norms);
+    const used_fallback = try finishFacetedNormals(norms);
 
     for (f.verts, 0..) |p, i| {
         verts[3 * i + 0] = @floatCast(p[0]);
@@ -1638,6 +1642,7 @@ fn buildMeshFromIndexedFaceted(
         .verts = verts,
         .norms = norms,
         .tris = tris,
+        .faceted_normal_fallback = used_fallback,
         .raw_bounds = Mesh.computeRawBounds(verts, nv),
     };
 }
@@ -1762,7 +1767,7 @@ fn buildMeshFromFaceted(
         accumulateFacetedTriangle(f.verts[t[0]], f.verts[t[1]], f.verts[t[2]], .{ tris[3 * ti], tris[3 * ti + 1], tris[3 * ti + 2] }, norms);
         ti += 1;
     }
-    try finishFacetedNormals(norms);
+    const used_fallback = try finishFacetedNormals(norms);
     const verts = try mesh_alloc.alloc(f32, @as(usize, nv) * 3);
     errdefer mesh_alloc.free(verts);
     var entries = weld.iterator();
@@ -1779,29 +1784,115 @@ fn buildMeshFromFaceted(
         .tris = tris,
         .tri_faces = tri_faces,
         .source_face_count = if (has_face_map) f.source_face_count else 0,
+        .faceted_normal_fallback = used_fallback,
         .raw_bounds = Mesh.computeRawBounds(verts, nv),
     };
 }
 
-/// Cache eligibility requires mapped provenance, a rigid
-/// positive-determinant transform, and no host-specific opening subtraction.
-fn mapCacheEligible(
-    openings_index: *const void_graph_mod.OpeningsIndex,
-    via_map: bool,
-    accum: mapping_mod.Mat4,
-    host: ?EntityInstance,
-    subtract_voids: bool,
-) bool {
-    if (!via_map or AffineFrame.init(accum) == null or !accum.isRigid()) return false;
-    if (!subtract_voids) return true;
-    const h = host orelse return true;
-    return !void_graph_mod.hostHasOpeningsIndexed(openings_index, h.id);
+/// Reserve a little stretch for floating-point rotations at every level.
+const quality_cache_stretch = 1.0 + 1e-8;
+
+const MapSampling = struct {
+    level: u8 = 0,
+    stretch: f64 = quality_cache_stretch,
+    // Occurrence-specific. Never part of the master or its sampling key.
+    precision: ?f64 = null,
+
+    fn fits(self: MapSampling, mesh: Mesh, before: ?absolute.Bound, placement: mapping_mod.Mat4, transform: mapping_mod.Mat4, unit_scale: ?f64) bool {
+        if (mesh.faceted_normal_fallback) return false;
+        const bound = before orelse return false;
+        const scale = unit_scale orelse return false;
+        const sf = @import("source_frame.zig");
+        const precision = if (self.precision) |p|
+            render_rounding.multiply(sf.exact(p), sf.exact(scale)).low
+        else
+            @import("render_tolerance.zig").displacement_metres;
+
+        // Only the linear part changes when we bake. Translation and the
+        // final batch origin are still checked together after placement.
+        var linear = mapping_mod.Mat4.mul(placement, transform);
+        for (0..3) |row| linear.m[4 * row + 3] = 0;
+        var rounded: [16]f32 = undefined;
+        for (0..4) |row| for (0..4) |col| {
+            rounded[4 * col + row] = @floatCast(linear.m[4 * row + col]);
+        };
+        var bounds = mesh.raw_bounds orelse Mesh.computeRawBounds(mesh.verts, mesh.nv) orelse return false;
+        var placed: absolute.Bound = @splat(0);
+        if (scale == 1) {
+            absolute.occurrence(&placed, bound, @splat(0), @splat(0), linear, linear, 1) catch return false;
+        } else {
+            // Predict the same direct binary32 SI upload as the shared table.
+            absolute.scaledUpload(&placed, bound, mesh.verts, null, 3, mesh.nv, linear, scale) catch return false;
+            for (&bounds) |*v| v.* = @floatCast(@as(f64, v.*) * scale);
+        }
+        return absolute.within(placed, precision) and
+            absolute.finalPreparedWholeBox(bounds, placed, linear, &rounded, scale, @splat(0), precision);
+    }
+};
+
+/// Keep shear and reflections on the baked path. The emitted f32 basis
+/// must also remain finite and invertible for inverse-transpose normals.
+fn scaledAxes(matrix: mapping_mod.Mat4) bool {
+    var axes = matrix;
+    var rounded = matrix;
+    for (0..3) |col| {
+        const axis = vec.normalize(.{ matrix.m[col], matrix.m[4 + col], matrix.m[8 + col] }) orelse return false;
+        for (0..3) |row| {
+            axes.m[4 * row + col] = axis[row];
+            rounded.m[4 * row + col] = @as(f32, @floatCast(matrix.m[4 * row + col]));
+        }
+    }
+    const frame = AffineFrame.init(rounded) orelse return false;
+    return !frame.reflected and axes.isRigid();
 }
 
-/// Map one Body item to a product-local mesh (MappedItem transform applied;
-/// product ObjectPlacement is applied by the caller). Null when unmappable.
-/// The preparation cache reuses identity-frame masters for eligible MappedItems.
-const quality_cache_stretch = 1.0 + 1e-8;
+/// Only measured render consumers can discharge source error after scaling.
+/// Flat sources need no new samples. For a perpendicular sweep every curved
+/// chord lies in the positioned profile plane, even at the far cap.
+fn scaledMapSampling(file: *const IfcFile, item: EntityInstance, world: mapping_mod.Mat4, quality: ?curve_quality.Resolved, crease_normals: bool) ?MapSampling {
+    if (!scaledAxes(world) or (crease_normals and !isSimilarity(world))) return null;
+    if (isTriangulatedFaceSet(item.type_name) or item.isType("IFCPOLYGONALFACESET") or
+        item.isType("IFCTESSELLATEDFACESET") or mapping_mod.isFacetedBrep(item)) return .{};
+    if (!item.isType("IFCEXTRUDEDAREASOLID") or invalidSolidPlacement(file, item)) return null;
+    const dir = mapping_mod.strictPlacementDirection(file, item, 2, 3, .{ 0, 0, 0 }) orelse return null;
+    if (dir[0] != 0 or dir[1] != 0 or @abs(dir[2]) != 1) return null;
+    var plane = world;
+    if (file.refAt(item, 1)) |position| {
+        const basis = mapping_mod.placement3Basis(file, position) orelse return null;
+        plane = mapping_mod.Mat4.mul(world, mapping_mod.Mat4.fromBasis(basis));
+        if (!scaledAxes(plane)) return null;
+    }
+    const profile = file.refAt(item, 0) orelse return null;
+    if (profile.isType("IFCRECTANGLEPROFILEDEF")) return .{};
+    if (profile.isType("IFCARBITRARYCLOSEDPROFILEDEF")) {
+        const curve = file.refAt(profile, 2) orelse return null;
+        if (curve.isType("IFCPOLYLINE")) return .{};
+    }
+    const q = quality orelse return .{}; // Legacy fixed-angle sampling.
+    for (0..3) |row| plane.m[4 * row + 2] = 0;
+    const stretch = curve_quality.stretchBound(plane.m) catch return null;
+    // Deterministic upper bounds keep sampling independent of worker order.
+    // Only group enlarged curves whose entire segment budget we can check.
+    // Hollow circles use the outer radius for both rings.
+    const circle = profile.isType("IFCCIRCLEPROFILEDEF") or profile.isType("IFCCIRCLEHOLLOWPROFILEDEF");
+    if (!circle and !profile.isType("IFCELLIPSEPROFILEDEF")) {
+        // Contraction might fit a segment cap that the master exceeds.
+        if ((curve_quality.stretchBound(world.m) catch return null) < quality_cache_stretch) return null;
+        return if (stretch <= quality_cache_stretch) .{} else null;
+    }
+    const radius = (profile.valueAt(3) orelse return null).asReal() orelse return null;
+    const other = if (circle) radius else (profile.valueAt(4) orelse return null).asReal() orelse return null;
+    var sampling: MapSampling = .{};
+    while (sampling.stretch < stretch) {
+        sampling.stretch *= 2;
+        sampling.level += 1;
+    }
+    // If the upper bound would exceed max_segments, let the exact path
+    // decide. A cache optimization must not turn a valid copy into an error.
+    const resolved = q.withStretch(sampling.stretch) catch return null;
+    _ = resolved.segments(@max(radius, other), std.math.tau, 3) catch return null;
+    return sampling;
+}
 
 /// Bound the source numbers too: an identity-frame f32 tessellation can drop
 /// whole features, so inspecting only the surviving mesh is not sufficient.
@@ -3104,6 +3195,7 @@ fn mapBodyItemMesh(
     subtract_voids: bool,
     placement: mapping_mod.Mat4,
     via_map: bool,
+    sampling: ?MapSampling,
     master_origin: ?taxonomy_mod.Point3,
     master_anchor_out: ?*?taxonomy_mod.Point3,
     master_meta_out: ?*mesh_cache_mod.MasterMeta,
@@ -3119,12 +3211,8 @@ fn mapBodyItemMesh(
     if (error_out) |out| out.* = null;
     if (master_anchor_out) |out| out.* = null;
     if (master_meta_out) |out| out.* = .{};
-    // Cache bypassed when `analytic_out` is set (STEP B-Rep arc detection).
-    if (analytic_out == null and mapCacheEligible(openings_index, via_map, accum, host, subtract_voids) and qualityCacheEligible(context, placement, accum)) {
-        const output_transform = if (preserve_map_transform.*)
-            mapping_mod.Mat4.identity()
-        else
-            accum;
+    if (sampling) |plan| cache: {
+        std.debug.assert(via_map and preserve_map_transform.* and analytic_out == null);
         const buildLocalized = struct {
             fn build(f: *const IfcFile, output_alloc: std.mem.Allocator, scratch_alloc: std.mem.Allocator, it: EntityInstance, quality: ?curve_quality.Resolved, observed: ?*diagnostics.Issues, out: ?*?absolute.Bound, origin: ?taxonomy_mod.Point3, used_origin: *?taxonomy_mod.Point3) Error!?Mesh {
                 return buildCacheMaster(f, output_alloc, scratch_alloc, it, quality, observed, out, origin, used_origin);
@@ -3132,7 +3220,7 @@ fn mapBodyItemMesh(
         }.build;
         const master_alloc = if (masters) |own| own.meshes else mesh_alloc;
         const build_alloc = if (masters) |own| own.scratch() else alloc;
-        const quality = if (context.curve_quality) |q| q.withStretch(quality_cache_stretch) catch return error.GeometryTooLarge else null;
+        const quality = if (context.curve_quality) |q| q.withStretch(plan.stretch) catch return error.GeometryTooLarge else null;
         // Apart from what `issues` has already: a held master brings its own
         // to every use.
         var found: diagnostics.Issues = .{};
@@ -3143,18 +3231,19 @@ fn mapBodyItemMesh(
         const cached: mesh_cache_mod.MapMeshCache.ObservedResult = if (context.map_meshes.budget_bytes == 0)
             .{ .mesh = null, .resolved = false }
         else
-            try context.map_meshes.getOrBuildLocalized(file, item, output_transform, master_alloc, build_alloc, .{ .build = buildLocalized, .origin = master_origin, .retain_origin = preserve_map_transform.* }, quality, observed, error_out);
-        const key = mesh_cache_mod.Masters.Key{ .id = item.id, .anchored = master_origin != null };
+            try context.map_meshes.getOrBuildLocalized(file, item, mapping_mod.Mat4.identity(), master_alloc, build_alloc, .{ .build = buildLocalized, .origin = master_origin, .retain_origin = true, .sampling_level = plan.level }, quality, observed, error_out);
+        const key = mesh_cache_mod.Masters.Key{ .id = item.id, .anchored = master_origin != null, .sampling_level = plan.level };
         var master = cached.mesh;
         var used_origin = cached.origin;
         var master_meta = cached.master_meta;
-        if (preserve_map_transform.* and !cached.resolved and master == null) {
+        if (!cached.resolved and master == null) build: {
             if (masters) |own| if (own.held.getPtr(key)) |held| if (held.measured or error_out == null) {
                 if (error_out) |out| out.* = held.error_bound;
-                if (master_anchor_out) |out| out.* = held.origin;
-                if (master_meta_out) |out| out.* = .{ .id = held.master_id, .flags = held.master_flags };
+                master = held.borrow();
+                used_origin = held.origin;
+                master_meta = .{ .id = held.master_id, .flags = held.master_flags };
                 found = held.issues;
-                return held.borrow();
+                break :build;
             };
             master = try buildCacheMaster(file, master_alloc, if (masters) |own| own.scratch() else alloc, item, quality, observed, error_out, master_origin, &used_origin);
             // As the cache returns it: whether it still admits meshes
@@ -3164,12 +3253,19 @@ fn mapBodyItemMesh(
             };
         }
         if (master) |mesh| {
-            if (preserve_map_transform.*) {
-                if (master_anchor_out) |out| out.* = used_origin;
-                if (master_meta_out) |out| out.* = master_meta;
+            // Baking from f64 can avoid errors in the source, SI upload,
+            // rounded scale or local normals that a master would amplify.
+            // An automatic midpoint would also introduce an extra frame
+            // unknown to placement refresh.
+            if (!accum.isRigid() and (used_origin != null or error_out == null or !plan.fits(mesh, error_out.?.*, placement, accum, context.strict_unit_scale))) {
+                var refused = mesh;
+                refused.deinit();
+                found = .{};
+                break :cache;
             }
+            if (master_anchor_out) |out| out.* = used_origin;
+            if (master_meta_out) |out| out.* = master_meta;
             const own = masters orelse return mesh;
-            if (!preserve_map_transform.*) return try own.use(mesh);
             const held = try own.hold(key, .{ .mesh = mesh, .measured = error_out != null, .error_bound = if (error_out) |out| out.* else null, .origin = used_origin, .issues = found, .master_id = master_meta.id, .master_flags = master_meta.flags });
             if (master_meta_out) |out| out.* = held.meta;
             return held.mesh;
@@ -4671,10 +4767,12 @@ pub const ItemMesh = struct {
     /// Outermost representation-map grouping hint, not the leaf cache key.
     /// Render meshes that cannot safely be shared omit this hint.
     representation_map_id: ?u64 = null,
+    /// Only retained, certified map masters can carry a sampling level.
+    map_sampling_level: ?u8 = null,
     /// Remaining render map transform. An isolated affine mesh may retain
     /// just its translation while its linear part is baked into `mesh`.
     map_transform: mapping_mod.Mat4 = mapping_mod.Mat4.identity(),
-    /// False when the render path retained a rigid transform or translation.
+    /// False when the render path retained a map transform or translation.
     map_transform_baked: bool = true,
     /// Product ObjectPlacement; retained separately by the render path.
     placement_transform: mapping_mod.Mat4 = mapping_mod.Mat4.identity(),
@@ -5382,13 +5480,22 @@ fn walkElementGroupedCore(
                 continue;
             }
         }
-        var preserve_map_transform = !want_analytic and mapCacheEligible(
-            openings_index,
-            bi.via_map,
-            item_transform,
-            host,
-            subtract_voids,
-        ) and qualityCacheEligible(context, item_placement, item_transform);
+        const sampling: ?MapSampling = eligible: {
+            if (want_analytic or !bi.via_map or (subtract_voids and openings_index.contains(inst.id))) break :eligible null;
+            const affine = AffineFrame.init(item_transform) orelse break :eligible null;
+            if (item_transform.isRigid())
+                break :eligible if (qualityCacheEligible(context, item_placement, item_transform)) .{} else null;
+            if (affine.reflected or bake_product_placement or measurements == null or opts.internal_text_output or
+                !placement.isRigid() or placement_issues.incomplete()) break :eligible null;
+            if (opts.internal_bake_scaled) break :eligible null;
+            var scaled = scaledMapSampling(file, bi.item, mapping_mod.Mat4.mul(placement, item_transform), context.curve_quality, opts.internal_render_crease_normals) orelse break :eligible null;
+            scaled.precision = ordinaryProductPrecision(alloc, file, inst, bi.item, analytical) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                break :eligible null;
+            };
+            break :eligible scaled;
+        };
+        var preserve_map_transform = sampling != null;
         var defer_map_translation = false;
         var axis_voided_retry = false;
         var adopted_preview_matches = false;
@@ -5402,7 +5509,7 @@ fn walkElementGroupedCore(
         var master_meta: mesh_cache_mod.MasterMeta = .{};
         const anchorable = ordinary_faceted and measurements != null and !bake_product_placement and !want_analytic and
             if (ordinaryProductPrecision(alloc, file, inst, bi.item, analytical)) |_| true else |err| if (err == error.OutOfMemory) return error.OutOfMemory else false;
-        // Use the source position as a common origin for rigid occurrences.
+        // Use the source position as a common origin for retained occurrences.
         // The occurrence carries its transformed origin in f64.
         const solid_origin = if (measurements != null and !bake_product_placement and !want_analytic and !placement_issues.incomplete())
             distantSolidOrigin(file, bi.item, context.strict_unit_scale, anchorable and (!opts.internal_text_output or (subtract_voids and openings_index.contains(inst.id))))
@@ -5448,7 +5555,7 @@ fn walkElementGroupedCore(
             if (origin != null and master_origin == null) preserve_map_transform = false;
             const storage = if (origin) |at| mapping_mod.Mat4.mul(translationBy(vec.scale(at, -1)), item_transform) else item_transform;
             const frame = if (origin) |at| mapping_mod.Mat4.mul(item_placement, translationBy(at)) else item_placement;
-            const direct = mapBodyItemMesh(context, openings_index, file, alloc, mesh_alloc, if (builtin.single_threaded) null else opts.internal_masters, bi.item, storage, host, subtract_voids, frame, bi.via_map and (origin == null or master_origin != null), master_origin, &master_auto_origin, &master_meta, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or boolean or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null);
+            const direct = mapBodyItemMesh(context, openings_index, file, alloc, mesh_alloc, if (builtin.single_threaded) null else opts.internal_masters, bi.item, storage, host, subtract_voids, frame, bi.via_map and (origin == null or master_origin != null), if (preserve_map_transform) sampling else null, master_origin, &master_auto_origin, &master_meta, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or boolean or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null);
             // Features thinner than the binary32 grid at the authored distance
             // are gone from a direct build. Go back to the f64 source. A brep
             // reports that as an error, and null for invalid topology.
@@ -5969,6 +6076,7 @@ fn walkElementGroupedCore(
                 .item_id = bi.item.id,
                 .diagnostic_location = .{ .item_id = if (bi.first_item_id == 0) bi.item.id else bi.first_item_id, .source_id = bi.representation_map_id orelse bi.item.id },
                 .representation_map_id = if (isolated_render_mesh or mapped_source != null) null else bi.representation_map_id,
+                .map_sampling_level = if (preserve_map_transform and sampling != null) sampling.?.level else null,
                 .map_transform = remaining_map,
                 .map_transform_baked = anchor == null and (bake_product_placement or (!preserve_map_transform and !defer_map_translation)),
                 .placement_transform = placement,

@@ -38,6 +38,7 @@ pub const MeasuredBuilder = struct {
 pub const LocalizedBuilder = struct {
     origin: ?[3]f64,
     retain_origin: bool,
+    sampling_level: u8 = 0,
     build: *const fn (*const IfcFile, std.mem.Allocator, std.mem.Allocator, EntityInstance, ?quality.Resolved, ?*diagnostics.Issues, ?*?absolute.Bound, ?[3]f64, *?[3]f64) GeometryError!?Mesh,
 };
 
@@ -122,7 +123,7 @@ pub const Masters = struct {
     /// The untransformed masters of one product, by representation item. Its
     /// groups borrow them: what a product repeats takes memory once, and counts
     /// once, also where the cache is full.
-    pub const Key = struct { id: u64, anchored: bool };
+    pub const Key = struct { id: u64, anchored: bool, sampling_level: u8 = 0 };
     pub const Held = std.AutoHashMapUnmanaged(Key, Master);
     pub const Master = struct {
         mesh: Mesh,
@@ -241,8 +242,11 @@ pub const defaultBudgetBytes: usize = 128 * 1024 * 1024;
 pub var bailouts: std.atomic.Value(u32) = .init(0);
 
 pub const MapMeshCache = struct {
+    // The base quality is fixed for a preparation. A larger profile may
+    // need a finer master, including its own negative result and diagnostics.
+    const Key = struct { id: u64, sampling_level: u8 };
     mutex: std.atomic.Mutex = .unlocked,
-    entries: std.AutoHashMapUnmanaged(u64, *Entry) = .empty,
+    entries: std.AutoHashMapUnmanaged(Key, *Entry) = .empty,
     alloc: std.mem.Allocator,
 
     /// Counters are modified under `mutex` and should be read after workers join.
@@ -538,13 +542,14 @@ pub const MapMeshCache = struct {
         }
         const anchored = (@TypeOf(build_fn) == MeasuredBuilder or @TypeOf(build_fn) == LocalizedBuilder) and build_fn.origin != null;
         const retain_origin = @TypeOf(build_fn) == LocalizedBuilder and build_fn.retain_origin;
+        const key = Key{ .id = item.id, .sampling_level = if (@TypeOf(build_fn) == LocalizedBuilder) build_fn.sampling_level else 0 };
         var is_new = false;
-        const entry: *Entry = if (self.bailed_out) self.entries.get(item.id) orelse {
+        const entry: *Entry = if (self.bailed_out) self.entries.get(key) orelse {
             self.unavailable += 1;
             self.unlock();
             return null;
         } else blk: {
-            const gop = self.entries.getOrPut(self.alloc, item.id) catch {
+            const gop = self.entries.getOrPut(self.alloc, key) catch {
                 self.unlock();
                 return error.OutOfMemory;
             };
@@ -553,7 +558,7 @@ pub const MapMeshCache = struct {
             // getOrPut inserted an undefined value. Remove the key if entry
             // allocation fails so no reader can dereference that value.
             const created = self.alloc.create(Entry) catch {
-                _ = self.entries.remove(item.id);
+                _ = self.entries.remove(key);
                 self.unlock();
                 return error.OutOfMemory;
             };
@@ -820,6 +825,7 @@ fn packMasterIntoArena(arena_alloc: std.mem.Allocator, src: Mesh) error{OutOfMem
             .nv = src.nv,
             .nt = src.nt,
             .raw_bounds = src.raw_bounds,
+            .faceted_normal_fallback = src.faceted_normal_fallback,
             .oblique = src.oblique,
         };
     }
@@ -842,6 +848,7 @@ fn packMasterIntoArena(arena_alloc: std.mem.Allocator, src: Mesh) error{OutOfMem
         .nv = src.nv,
         .nt = src.nt,
         .raw_bounds = src.raw_bounds,
+        .faceted_normal_fallback = src.faceted_normal_fallback,
         .oblique = src.oblique,
     };
 }
@@ -976,6 +983,7 @@ fn cloneAndTransform(
     };
     mesh.tri_faces = tri_faces;
     mesh.source_face_count = master.source_face_count;
+    mesh.faceted_normal_fallback = master.faceted_normal_fallback;
     mesh.oblique = master.oblique;
     if (master.nv > mesh.nv) {
         var invalid = mesh;

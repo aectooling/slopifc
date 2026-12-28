@@ -1,4 +1,4 @@
-import { BatchedMesh, BufferGeometry, InterleavedBufferAttribute, Matrix4, Mesh, Ray, Vector3, type Intersection } from 'three'
+import { BatchedMesh, BufferGeometry, InstancedMesh, InterleavedBufferAttribute, Matrix4, Mesh, Ray, Vector3, type Intersection } from 'three'
 
 export type MeasurementEdge = {
   start: Vector3
@@ -196,9 +196,9 @@ export function formatDistance(metres: number): string {
   return `${metres.toFixed(metres < 10 ? 2 : 1)} m`
 }
 
-// Feature edges are extracted per element geometry and reused across hovers;
-// caching position.version invalidates entries when in-place offsets (e.g. Explode) mutate vertices.
-type CachedFeatureEdges = { version: number; edges: MeasurementEdge[] }
+// Welding and crease detection depend on scale. Keep only the last result per
+// range start, and invalidate it on in-place position updates (e.g. Explode).
+type CachedFeatureEdges = { version: number; count: number; scale: Vector3; edges: MeasurementEdge[] }
 const featureEdgeCache = new WeakMap<BufferGeometry, Map<number, CachedFeatureEdges>>()
 
 export function hitFeatureEdges(hit: Intersection): MeasurementEdge[] | null {
@@ -208,12 +208,18 @@ export function hitFeatureEdges(hit: Intersection): MeasurementEdge[] | null {
   if (geometry == null || index == null || position == null) return null
   let start = geometry.drawRange.start
   let count = Math.min(geometry.drawRange.count, index.count - start)
+  let worldMatrix = hit.object.matrixWorld
   if (hit.object instanceof BatchedMesh) {
     if (hit.batchId == null) return null
     const range = hit.object.getGeometryRangeAt(hit.object.getGeometryIdAt(hit.batchId))
     if (range == null) return null
     start = range.start
     count = range.count
+    worldMatrix = hit.object.getMatrixAt(hit.batchId, new Matrix4()).premultiply(worldMatrix)
+  } else if (hit.object instanceof InstancedMesh && hit.instanceId != null) {
+    const instanceMatrix = new Matrix4()
+    hit.object.getMatrixAt(hit.instanceId, instanceMatrix)
+    worldMatrix = instanceMatrix.premultiply(worldMatrix)
   }
   let byRange = featureEdgeCache.get(geometry)
   if (byRange === undefined) {
@@ -222,16 +228,16 @@ export function hitFeatureEdges(hit: Intersection): MeasurementEdge[] | null {
   }
   const version = position instanceof InterleavedBufferAttribute ? position.data.version : position.version
   const cached = byRange.get(start)
-  if (cached !== undefined && cached.version === version) return cached.edges
-  const meshScale = new Vector3().setFromMatrixScale(hit.object.matrix)
+  const scale = new Vector3().setFromMatrixScale(worldMatrix)
+  if (cached?.version === version && cached.count === count && cached.scale.equals(scale)) return cached.edges
   const edges = extractFeatureEdges(
     position,
     index.array as ArrayLike<number>,
     start,
     count,
-    [meshScale.x, meshScale.y, meshScale.z],
+    [scale.x, scale.y, scale.z],
   )
-  byRange.set(start, { version, edges })
+  byRange.set(start, { version, count, scale, edges })
   return edges
 }
 

@@ -17,6 +17,9 @@ pub const Mesh = struct {
     /// Optional exact min/max of finite `verts` (`[min_x, min_y, min_z, max_x, max_y, max_z]`),
     /// populated by `MapMeshCache` for pre-validated canonical identity masters.
     raw_bounds: ?[6]f32 = null,
+    /// An area-weighted normal was too small to normalize in this frame.
+    /// Its substitute direction is not transferable across scales.
+    faceted_normal_fallback: bool = false,
     /// An extrusion that leans more than 45 degrees from its cap normal, still
     /// laid out as its producer made it. Its solid is proved as stored, but a
     /// later rounding can turn it inside out, so each one owes a new proof.
@@ -75,6 +78,7 @@ pub const Mesh = struct {
         errdefer copy.deinit();
         if (self.tri_faces.len != 0) copy.tri_faces = try allocator.dupe(u32, self.tri_faces);
         copy.source_face_count = self.source_face_count;
+        copy.faceted_normal_fallback = self.faceted_normal_fallback;
         copy.oblique = self.oblique;
         return copy;
     }

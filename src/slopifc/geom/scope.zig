@@ -43,6 +43,10 @@ pub const ConvertGeomOptions = struct {
     internal_text_output: bool = false,
     /// Actual prepared stream capability; absent for other grouped callers.
     internal_render_include_normals: ?bool = null,
+    /// Nonuniform scales can change which edges cross the crease angle.
+    internal_render_crease_normals: bool = false,
+    /// Replay the selected frame with all non-rigid maps baked from source.
+    internal_bake_scaled: bool = false,
     /// Internal to render preparation: per-product allocator limit flags. An
     /// allocation failure with either flag set is that product's resource
     /// limit, not exhaustion of the caller's allocator.

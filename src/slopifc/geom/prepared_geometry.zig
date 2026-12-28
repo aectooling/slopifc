@@ -398,7 +398,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             walked: WalkedProduct,
             location: geom.diagnostics.Location,
             deferred_render: bool = false,
-            // Occurrence-specific completed-mesh -> shared SI upload residual.
+            // Source (or completed mesh for unmeasured paths) -> shared SI upload.
+            // Scaling can amplify the same local error differently for every copy.
             // Shared geometry must never supply another occurrence's bound.
             render_upload_error: absolute.Bound = .{ 0, 0, 0 },
 
@@ -1385,7 +1386,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
 
         const RenderPrecision = struct {
             declared: f64 = 0,
-            error_bound: absolute.Measurement = .none,
+            measurement: std.meta.Tag(absolute.Measurement) = .none,
             holed_extrusion: bool = false,
             faceted: bool = false,
             oblique_extrusion: bool = false,
@@ -1878,36 +1879,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             return sv.sigma_min * summary.min_distinct_gap > 2 * r * (1 + 1e-6);
         }
 
-        /// O(1) whole-AABB enclosure matching `faceted_error.finalPrepared`'s fast path.
-        /// Returns true only when every vertex in `bounds` is guaranteed within `precision`.
-        fn finalPreparedWholeBox(bounds: [6]f32, error_bound: absolute.Bound, instance: mapping.Mat4, serialized: []const f32, scale: f64, origin: [3]f64, precision: f64) bool {
-            if (!std.math.isFinite(precision) or precision <= 0 or !std.math.isFinite(scale) or scale <= 0 or serialized.len != 16) return false;
-            for (error_bound) |value| if (!std.math.isFinite(value) or value < 0) return false;
-            const sf = @import("source_frame.zig");
-            var difference: [3]render_rounding.Interval = undefined;
-            for (0..3) |axis| {
-                const row = [4]f32{ serialized[axis], serialized[4 + axis], serialized[8 + axis], serialized[12 + axis] };
-                const roundoff = render_rounding.rowError(row, bounds) orelse return false;
-                const trans = render_rounding.subtract(render_rounding.multiply(sf.exact(instance.m[axis * 4 + 3]), sf.exact(scale)), sf.exact(origin[axis]));
-                if (!sf.finite(trans)) return false;
-                difference[axis] = render_rounding.subtract(sf.exact(row[3]), trans);
-                for (0..3) |col| {
-                    const nom = instance.m[axis * 4 + col];
-                    if (!std.math.isFinite(nom)) return false;
-                    const change = render_rounding.subtract(sf.exact(row[col]), sf.exact(nom));
-                    difference[axis] = sf.add(difference[axis], render_rounding.multiply(change, .{ .low = bounds[col], .high = bounds[col + 3] }));
-                }
-                difference[axis] = sf.add(sf.add(difference[axis], .{ .low = -error_bound[axis], .high = error_bound[axis] }), .{ .low = -roundoff, .high = roundoff });
-            }
-            return render_rounding.displacement(difference, .{ 0, 0, 0 }) <= precision;
-        }
-
         /// O(1) sound certificate for `render_tolerance.acceptableWithBounds` (and
         /// zero canonical triangle loss when `zero_loss_out` is set to true).
-        fn acceptableOccurrenceFast(summary: *MeshSummary, vertices: []const f32, indices: []const u32, stride: usize, vertex_offset: u32, count: usize, bounds: [6]f32, precision: RenderPrecision, upload_error: absolute.Bound, nominal: mapping.Mat4, serialized: []const f32, scale: f64, reference: [3]f64, origin_offset: [3]f64, closed: bool, zero_loss_out: ?*bool) bool {
+        fn acceptableOccurrenceFast(summary: *MeshSummary, vertices: []const f32, indices: []const u32, stride: usize, vertex_offset: u32, count: usize, bounds: [6]f32, residual: absolute.Bound, nominal: mapping.Mat4, serialized: []const f32, scale: f64, reference: [3]f64, origin_offset: [3]f64, closed: bool, zero_loss_out: ?*bool) bool {
             if (zero_loss_out) |z| z.* = false;
             if (serialized.len != 16 or !std.math.isFinite(scale) or scale <= 0) return false;
-            const residual = if (precision.error_bound == .source) precision.error_bound.source else upload_error;
             const rounded = serializedToRounded(serialized);
             const sf = @import("source_frame.zig");
             const tol = @import("render_tolerance.zig");
@@ -2234,9 +2210,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             return output;
         }
 
-        fn acceptableRender(vertices: []const f32, corners: []const u32, stride: usize, offset: u32, count: usize, precision: RenderPrecision, upload_error: absolute.Bound, nominal: mapping.Mat4, serialized: []const f32, scale: f64, reference: [3]f64, origin_offset: [3]f64, closed: bool, uploaded_bounds: [6]f32) bool {
+        fn acceptableRender(vertices: []const f32, corners: []const u32, stride: usize, offset: u32, count: usize, residual: absolute.Bound, nominal: mapping.Mat4, serialized: []const f32, scale: f64, reference: [3]f64, origin_offset: [3]f64, closed: bool, uploaded_bounds: [6]f32) bool {
             if (builtin.is_test) test_render_evaluations += 1;
-            const residual = if (precision.error_bound == .source) precision.error_bound.source else upload_error;
             return @import("render_tolerance.zig").acceptableWithBounds(vertices, corners, stride, offset, count, nominal, serialized, scale, reference, origin_offset, residual, closed, uploaded_bounds);
         }
 
@@ -2253,6 +2228,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         const SharedGeometryKey = struct {
             representation_map_id: u64,
             item_id: u64,
+            sampling_level: u8,
         };
 
         fn appendChecked(comptime T: type, abi_allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged(T), value: T) RenderBuildError!void {
@@ -2658,7 +2634,26 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         }
 
         pub fn buildWithContext(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: anytype, flags: u32, cancellation: ?*const std.atomic.Value(u32), caller_report: ?*geom.diagnostics.Report, context: BuildContext, batch: ?*BatchControl) RenderBuildError!Result {
-            return buildEntities(abi_allocator, geom_file, .of(&model), flags, cancellation, caller_report, context, batch);
+            // Even a passing scale can move the frame enough to invalidate a
+            // neighbour. Retry the entire frame once from source, restoring the
+            // report and accepted row range before rebuilding bounds and uploads.
+            const before = if (caller_report) |r| r.* else null;
+            const first = if (batch) |b| b.next_row else 0;
+            var end: ?usize = null;
+            for ([_]bool{ false, true }) |bake_scaled| {
+                return buildEntities(abi_allocator, geom_file, .of(&model), flags, cancellation, caller_report, context, batch, bake_scaled, end) catch |err| switch (err) {
+                    error.RetryScaled => {
+                        if (caller_report) |r| r.* = before.?;
+                        if (batch) |b| {
+                            end = b.next_row;
+                            b.next_row = first;
+                        }
+                        continue;
+                    },
+                    else => |failure| return failure,
+                };
+            }
+            unreachable;
         }
 
         const Loss = @import("render_matrix.zig").RenderLoss;
@@ -2698,13 +2693,13 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const off = if (data.frame_rebased) data.origin_offset else [3]f64{ 0, 0, 0 };
             const g_bounds = data.geometry_bounds.items[6 * @as(usize, g) ..][0..6].*;
             if (cache) |c| {
-                if (acceptableOccurrenceFast(c.summaryForGeometry(g), fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], g_bounds, data.geometry_precision.items[g], instance.render_upload_error, instance.matrix, serialized, data.unit_scale, ref, off, closed, zero_loss_out)) {
+                if (acceptableOccurrenceFast(c.summaryForGeometry(g), fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], g_bounds, instance.render_upload_error, instance.matrix, serialized, data.unit_scale, ref, off, closed, zero_loss_out)) {
                     if (builtin.is_test) test_render_evaluations += 1;
                     return true;
                 }
             }
             if (zero_loss_out) |z| z.* = false;
-            return acceptableRender(fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], data.geometry_precision.items[g], instance.render_upload_error, instance.matrix, serialized, data.unit_scale, ref, off, closed, g_bounds);
+            return acceptableRender(fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], instance.render_upload_error, instance.matrix, serialized, data.unit_scale, ref, off, closed, g_bounds);
         }
 
         fn checkFinal(data: anytype, cache: *FinalBounds, instance: TempInstance, index: usize, marker: ?Marker, render_losses: *LossMap, failure_detail: *geom.diagnostics.Detail) RenderBuildError!?OccurrenceFailure {
@@ -2712,8 +2707,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 const serialized = data.instance_matrices.items[16 * index ..][0..16];
                 const representation_item = data.geom_file.byId(data.representation_item_ids.items[instance.geometry_index]);
                 const ordinary_faceted = data.geometry_precision.items[instance.geometry_index].faceted;
-                const measured_extrude = !ordinary_faceted and data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| geom.measuredExtrusionItem(data.geom_file, item) else false;
-                const measured_sweep = data.geometry_precision.items[instance.geometry_index].error_bound == .source and if (representation_item) |item| mapping.isSweptDisk(item) else false;
+                const measured_extrude = !ordinary_faceted and data.geometry_precision.items[instance.geometry_index].measurement == .source and if (representation_item) |item| geom.measuredExtrusionItem(data.geom_file, item) else false;
+                const measured_sweep = data.geometry_precision.items[instance.geometry_index].measurement == .source and if (representation_item) |item| mapping.isSweptDisk(item) else false;
                 const measured_holed = data.geometry_precision.items[instance.geometry_index].holed_extrusion;
                 const ordinary_precision = if (ordinary_faceted or measured_extrude or measured_sweep) precision: {
                     const product = data.geom_file.byId(data.model.expressIdAt(instance.entity_index)) orelse break :instance_check error.IncompleteGeometry;
@@ -2732,8 +2727,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     };
                 } else null;
                 const legacy_measured = (ordinary_faceted or measured_extrude or measured_sweep) and ordinary_precision == null;
-                const placement_stage = data.geometry_precision.items[instance.geometry_index].error_bound == .placement or
-                    data.geometry_precision.items[instance.geometry_index].error_bound == .placement_candidate;
+                const placement_stage = data.geometry_precision.items[instance.geometry_index].measurement == .placement or
+                    data.geometry_precision.items[instance.geometry_index].measurement == .placement_candidate;
                 if (marker != null and placement_stage) break :instance_check error.IncompleteGeometry;
                 if (marker) |obligation| {
                     if (data.cancellation) |token| if (token.load(.acquire) != 0) break :instance_check error.Cancelled;
@@ -2797,8 +2792,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         const g = instance.geometry_index;
                         var at_declared = false;
                         if (!legacy_measured) {
-                            if (data.geometry_precision.items[g].error_bound != .source) break :instance_check error.IncompleteGeometry;
-                            const error_bound = data.geometry_precision.items[g].error_bound.source;
+                            if (data.geometry_precision.items[g].measurement != .source) break :instance_check error.IncompleteGeometry;
+                            const error_bound = instance.render_upload_error;
                             const declared_scale = data.strict_unit_scale orelse {
                                 failure_detail.* = .invalid_attribute;
                                 break :instance_check error.IncompleteGeometry;
@@ -2822,11 +2817,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             // Try O(1) whole-box declared-precision proof first. If that misses in
                             // best-effort mode, try the O(1) SI recovery + zero-loss certificate
                             // before falling into `absolute.finalPrepared`'s per-vertex interval loop.
-                            const whole_box_declared = finalPreparedWholeBox(g_bounds, error_bound, instance.matrix, serialized, data.unit_scale, data.origin, declared);
+                            const whole_box_declared = absolute.finalPreparedWholeBox(g_bounds, error_bound, instance.matrix, serialized, data.unit_scale, data.origin, declared);
                             if (!whole_box_declared and data.exclude_failed_products) {
                                 const closed_fast = if (ordinary_faceted) (!instance.double_sided_surface and geom.closedSolidItem(data.geom_file, representation_item.?)) else true;
                                 var zero_loss = false;
-                                if (acceptableOccurrenceFast(cache.summaryForGeometry(g), fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], g_bounds, data.geometry_precision.items[g], instance.render_upload_error, instance.matrix, serialized, data.unit_scale, if (data.frame_rebased) data.bounds_reference else .{ 0, 0, 0 }, if (data.frame_rebased) data.origin_offset else .{ 0, 0, 0 }, closed_fast, &zero_loss) and zero_loss) {
+                                if (acceptableOccurrenceFast(cache.summaryForGeometry(g), fields, corners, data.vertex_stride, data.geometry_vertex_offsets.items[g], data.geometry_vertex_counts.items[g], g_bounds, instance.render_upload_error, instance.matrix, serialized, data.unit_scale, if (data.frame_rebased) data.bounds_reference else .{ 0, 0, 0 }, if (data.frame_rebased) data.origin_offset else .{ 0, 0, 0 }, closed_fast, &zero_loss) and zero_loss) {
                                     if (builtin.is_test) test_render_evaluations += 1;
                                     recovered = true;
                                     loss_checked = true;
@@ -2963,7 +2958,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 // A rebased compatibility fast path can pass on rounded
                 // uploads even when no unrebased proof was deferred. Any
                 // retained upload residual still owes the combined SI budget.
-                const upload_changed = instance.render_upload_error[0] != 0 or instance.render_upload_error[1] != 0 or instance.render_upload_error[2] != 0;
+                const upload_changed = data.geometry_precision.items[instance.geometry_index].measurement != .source and
+                    (instance.render_upload_error[0] != 0 or instance.render_upload_error[1] != 0 or instance.render_upload_error[2] != 0);
                 if (!recovered and (render_failed or instance.deferred_render or upload_changed)) {
                     if (instance.deferred_render or upload_changed) failure_detail.* = .render_precision;
                     const closed = if (representation_item) |item| !instance.double_sided_surface and (geom.closedSolidItem(data.geom_file, item) or item.isType("IFCBOOLEANRESULT") or item.isType("IFCBOOLEANCLIPPINGRESULT")) else false;
@@ -3049,7 +3045,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             return proofs;
         }
 
-        fn buildEntities(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: EntityIndex, flags: u32, cancellation: ?*const std.atomic.Value(u32), caller_report: ?*geom.diagnostics.Report, context: BuildContext, batch: ?*BatchControl) RenderBuildError!Result {
+        fn buildEntities(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: EntityIndex, flags: u32, cancellation: ?*const std.atomic.Value(u32), caller_report: ?*geom.diagnostics.Report, context: BuildContext, batch: ?*BatchControl, bake_scaled: bool, replay_end: ?usize) (RenderBuildError || error{RetryScaled})!Result {
             if (context.auto_glb_frame and batch != null) return error.InvalidOptions;
             // Diagnostics off prepares exactly as best effort, without returning
             // the report: it is never stricter, and failed products are excluded.
@@ -3133,6 +3129,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const unit_scale = units.resolveLength(geom_file).scale_to_metres;
             const opts: geom_scope.ConvertGeomOptions = .{
                 .internal_colors = colors,
+                .internal_bake_scaled = bake_scaled,
                 .scopes = .{
                     .building = flags & prepare_flag_scope_building != 0,
                     .analytical = flags & prepare_flag_scope_analytical != 0,
@@ -3142,6 +3139,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .diagnostics = report,
                 .internal_unrebased_render_unit_scale = if (coordinate_to_origin) null else unit_scale,
                 .internal_render_include_normals = include_normals,
+                .internal_render_crease_normals = include_normals and flags & prepare_flag_crease_normals != 0,
                 .internal_product_limit_flags = .{ &product_scratch.last_failure_was_limit, &product_mesh_limit.last_failure_was_limit, context.scratch_backing_limit, null },
             };
             const prev_borrow_masters = preparation.map_meshes.borrow_identity_masters;
@@ -3221,13 +3219,19 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     abi_allocator.destroy(c);
                 }
             }
-            const walker = if (threaded) if (streaming) context.stream.?.walker.? else created: {
+            // The stream may already hold the next batch's first product. Replay
+            // exactly the accepted rows on a private walker, leaving it intact.
+            const walker = if (threaded) if (replay_end != null and context.stream != null) replay: {
+                var serial = context;
+                serial.execution.workers = 1;
+                break :replay try Walker.create(context.stream.?.shared, geom_file, opts, report.?, cancellation, serial);
+            } else if (streaming) context.stream.?.walker.? else created: {
                 const made = try Walker.create(if (context.stream) |stream| stream.shared else abi_allocator, geom_file, opts, report.?, cancellation, context);
                 if (context.stream) |stream| stream.walker = made;
                 break :created made;
             } else {};
             defer if (threaded) {
-                if (context.stream == null) walker.destroy();
+                if (context.stream == null or replay_end != null) walker.destroy();
             };
             // Beside the limits of a product and of the output: what is kept for
             // the checks must not decide what fits.
@@ -3235,16 +3239,17 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             precisions.enter();
             defer precisions.leave();
             const backing_limit = context.scratch_backing_limit;
-            const spatial_batches = threaded and batch != null and context.stream != null and context.stream.?.spatial_batches and
+            const spatial_batches = replay_end == null and threaded and batch != null and context.stream != null and context.stream.?.spatial_batches and
                 context.frame == null and coordinate_to_origin and exclude_failed_products;
+            var retained_scale = false;
             var product_filter = geom_scope.ProductFilter.init(geom_file, opts);
-            for ((if (batch) |b| b.next_row else 0)..geom_file.instanceCount()) |entity_index| {
+            for ((if (batch) |b| b.next_row else 0)..(replay_end orelse geom_file.instanceCount())) |entity_index| {
                 if (cancellation) |token| if (token.load(.acquire) != 0) return error.Cancelled;
                 if (batch) |b| {
                     // The walk's measurements are scratch, and are held
                     // elsewhere where there can be threads.
                     const walked_bytes = measured_groups.values.capacity * @sizeOf(absolute.Measurement);
-                    if (temp_instances.items.len != 0 and b.output.active_bytes - walked_bytes >= b.target_bytes) break;
+                    if (replay_end == null and temp_instances.items.len != 0 and b.output.active_bytes - walked_bytes >= b.target_bytes) break;
                     b.next_row = entity_index + 1;
                 }
                 if (context.selection) |selected| if (!selected.contains(geom_file.ids.items[entity_index])) continue;
@@ -3331,6 +3336,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 // safety check: its instances, source obligations and new shared
                 // uploads are discarded, and orphaned uploads are compacted away.
                 const product_instance_start = temp_instances.items.len;
+                var product_scaled = false;
                 const vertex_checkpoint = vertex_data.checkpoint();
                 const index_checkpoint = indices.checkpoint();
                 // Interning only appends: entries added for this product are
@@ -3374,6 +3380,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     );
                     const rigid = combined.isRigid();
                     const map_rigid = group.map_transform.isRigid();
+                    if (!map_rigid and group.map_sampling_level != null) product_scaled = true;
                     const placement_rigid = group.placement_transform.isRigid();
                     const localize_map = group.map_transform_baked and rigid and map_rigid;
                     const retained_map = !group.map_transform_baked;
@@ -3393,12 +3400,13 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         rigid and map_rigid and !has_host_openings and
                         !materials.colors.by_face.contains(group.item_id);
                     const structural_key: usize = if (group.structural_master) |m| @intFromPtr(m) else 0;
-                    const can_share_map = reference_map != null or (!marked and group.representation_map_id != null and rigid and map_rigid and
-                        !has_host_openings);
+                    const can_share_map = reference_map != null or (!marked and group.representation_map_id != null and
+                        ((rigid and map_rigid) or (retained_map and group.map_sampling_level != null)) and !has_host_openings);
                     const can_share = can_share_map or can_share_structural;
                     const shared_key: SharedGeometryKey = .{
                         .representation_map_id = reference_map orelse group.representation_map_id orelse 0,
                         .item_id = group.item_id,
+                        .sampling_level = group.map_sampling_level orelse 0,
                     };
                     const sharing = if (reference_map != null) &reference_geometry else &shared_geometry;
                     const cached_geometry = if (can_share_structural)
@@ -3444,7 +3452,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         try appendChecked(u64, abi_allocator, &representation_item_ids, group.item_id);
                         const master_prec = geometry_precision.items[master_g];
                         try appendChecked(RenderPrecision, abi_allocator, &geometry_precision, .{
-                            .error_bound = if (measured != null) .{ .source = .{ 0, 0, 0 } } else .none,
+                            .measurement = if (measured != null) .source else .none,
                             .holed_extrusion = holed_extrusion,
                             .faceted = group.faceted,
                             .oblique_extrusion = group.mesh.oblique,
@@ -3547,7 +3555,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         }
                         const master_id = if (direct_local and group.mesh.borrowed) group.immutable_master_id else 0;
                         try appendChecked(RenderPrecision, abi_allocator, &geometry_precision, .{
-                            .error_bound = if (measured != null) .{ .source = .{ 0, 0, 0 } } else .none,
+                            .measurement = if (measured != null) .source else .none,
                             .holed_extrusion = holed_extrusion,
                             .faceted = group.faceted,
                             .oblique_extrusion = group.mesh.oblique,
@@ -3592,6 +3600,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
 
                     if ((measured != null or placement_owed or placement_candidate) and geometry_index < product_geometry_start)
                         try product_precision_undo.append(abi_allocator, .{ .geometry = geometry_index, .value = geometry_precision.items[geometry_index] });
+                    var render_upload_error: absolute.Bound = .{ 0, 0, 0 };
                     if (measured) |before| {
                         const g = geometry_index;
                         const offset = geometry_vertex_offsets.items[g];
@@ -3603,7 +3612,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         if (cached_geometry != null and !same_pinned_master) {
                             for (corners, group.mesh.tris) |actual, source| if (actual < offset or actual - offset != source) break :upload error.IncompleteGeometry;
                         }
-                        if (geometry_precision.items[g].error_bound != .source) break :upload error.IncompleteGeometry;
+                        if (geometry_precision.items[g].measurement != .source) break :upload error.IncompleteGeometry;
                         if (measured_sweep and (!retained_map or localize_map)) break :upload error.IncompleteGeometry;
                         const ordinary_holed = measured_extrude and !nonvoided_extrude;
                         if (ordinary_holed) {
@@ -3644,11 +3653,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             break :finite_mat true;
                         };
                         if (fast_occ) {
-                            absolute.occurrence(&geometry_precision.items[g].error_bound.source, before, .{ 0, 0, 0 }, .{ 0, 0, 0 }, mesh_to_world, instance_matrix, 1) catch |err| break :upload err;
+                            absolute.occurrence(&render_upload_error, before, .{ 0, 0, 0 }, .{ 0, 0, 0 }, mesh_to_world, instance_matrix, 1) catch |err| break :upload err;
                         } else {
-                            absolute.occurrences(&geometry_precision.items[g].error_bound.source, before, group.mesh.verts, fields, vertex_stride, count, mesh_to_world, instance_matrix, unit_scale) catch |err| break :upload err;
+                            absolute.occurrences(&render_upload_error, before, group.mesh.verts, fields, vertex_stride, count, mesh_to_world, instance_matrix, unit_scale) catch |err| break :upload err;
                         }
-                    } else if (cached_geometry != null and geometry_precision.items[geometry_index].error_bound != .none) break :upload error.IncompleteGeometry;
+                    } else if (cached_geometry != null and geometry_precision.items[geometry_index].measurement != .none) break :upload error.IncompleteGeometry;
 
                     if (placement_owed or placement_candidate) {
                         const g = geometry_index;
@@ -3670,7 +3679,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             exact = exact and std.math.isFinite(source) and source == output;
                         };
                         if (placement_owed and !exact) break :upload error.IncompleteGeometry;
-                        if (exact) geometry_precision.items[g].error_bound = if (placement_owed) .placement else .placement_candidate;
+                        if (exact) geometry_precision.items[g].measurement = if (placement_owed) .placement else .placement_candidate;
                         if (!exact and placement_candidate and @import("render_matrix.zig").signedAxis(instance_matrix) and
                             std.mem.eql(f64, &mesh_to_world.m, &instance_matrix.m))
                         {
@@ -3682,7 +3691,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                                 try @import("render_matrix.zig").preservesPositiveSupport(group.mesh.verts, 3, fields, vertex_stride, count, corners, offset, scaled, null))
                             {
                                 try absolute.occurrences(&geometry_precision.items[g].placement_upload_error, .{ 0, 0, 0 }, group.mesh.verts, fields, vertex_stride, count, mesh_to_world, instance_matrix, unit_scale);
-                                geometry_precision.items[g].error_bound = .placement_candidate;
+                                geometry_precision.items[g].measurement = .placement_candidate;
                             }
                         }
                     }
@@ -3690,7 +3699,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     // Retain every unmeasured occurrence's actual upload residual
                     // before the completed mesh dies, including deferred .none and
                     // reused uploads. Measured routes already include it in source.
-                    var render_upload_error: absolute.Bound = .{ 0, 0, 0 };
                     if (exclude_failed_products and measured == null) {
                         const g = geometry_index;
                         const offset = geometry_vertex_offsets.items[g];
@@ -3788,6 +3796,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     report.?.excludeProductAt(product.id, failing_location, failureReason(err), walked.outcome, walked.exported, walked.summary);
                     continue;
                 };
+                retained_scale = retained_scale or product_scaled;
                 if (product_bounds[0] <= product_bounds[3]) {
                     const primary_frame = !geom_scope.isFeatureSubtraction(geom_file, product.type_name);
                     for (0..3) |axis| {
@@ -3906,6 +3915,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             var fewest: usize = std.math.maxInt(usize);
             const fixed_frame = if (context.frame) |frame| frame.fixed else false;
             var widths: []const f64 = if (coordinate_to_origin and exclude_failed_products and !fixed_frame) &.{ 65536, 32768, 16384, 8192, 4096 } else &.{};
+            const can_retry_scaled = retained_scale and !bake_scaled;
             matrix_frame: while (true) {
                 for (temp_instances.items) |instance| {
                     var failure_detail: geom.diagnostics.Detail = .precision_loss;
@@ -3915,8 +3925,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     if (cancellation) |token| if (token.load(.acquire) != 0) return sourceFailure(report, error.Cancelled);
                     if (instance.entity_index == unresolved_entity_index) return error.GeometryTooLarge;
                     const geometry_index = instance.geometry_index;
-                    const candidate = geometry_precision.items[geometry_index].error_bound == .placement_candidate;
-                    var placement_required = geometry_precision.items[geometry_index].error_bound == .placement or
+                    const candidate = geometry_precision.items[geometry_index].measurement == .placement_candidate;
+                    var placement_required = geometry_precision.items[geometry_index].measurement == .placement or
                         (coordinate_to_origin and !frame_rebased and candidate);
                     if (candidate and frame_rebased) {
                         const fields = vertex_data.chunks.items[geometry_vertex_chunk_indices.items[geometry_index]][@as(usize, geometry_vertex_offsets.items[geometry_index]) * vertex_stride ..];
@@ -3971,7 +3981,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                                 break :recovery widened and @import("render_matrix.zig").preservesClosedSupport(fields, vertex_stride, fields, vertex_stride, geometry_vertex_counts.items[g], corners, geometry_vertex_offsets.items[g], instance.matrix, serialized) catch |err| break :placement_check err;
                             };
                             if (!admitted) {
-                                const alternate_safe = if (!exclude_failed_products) true else if (!context.auto_glb_frame or centre != null or !frame_rebased or geometry_precision.items[g].error_bound != .placement_candidate) false else alternate: {
+                                const alternate_safe = if (!exclude_failed_products) true else if (!context.auto_glb_frame or centre != null or !frame_rebased or geometry_precision.items[g].measurement != .placement_candidate) false else alternate: {
                                     // A product unrenderable in both frames has no vote.
                                     if (!alternate_ready) {
                                         for (temp_instances.items) |sibling| {
@@ -3982,8 +3992,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                                             var alternate_matrix = matrixPreview(sibling.matrix, unit_scale, .{ 0, 0, 0 }, null);
                                             var preferred = matrixPreview(sibling.matrix, unit_scale, bounds_reference, origin_offset);
                                             const sg_bounds = geometry_bounds.items[6 * @as(usize, sg) ..][0..6].*;
-                                            const alternate_ok = alternate_matrix != null and acceptableRender(sf, si, vertex_stride, geometry_vertex_offsets.items[sg], geometry_vertex_counts.items[sg], geometry_precision.items[sg], sibling.render_upload_error, sibling.matrix, &alternate_matrix.?, unit_scale, .{ 0, 0, 0 }, .{ 0, 0, 0 }, closed, sg_bounds);
-                                            const preferred_ok = preferred != null and acceptableRender(sf, si, vertex_stride, geometry_vertex_offsets.items[sg], geometry_vertex_counts.items[sg], geometry_precision.items[sg], sibling.render_upload_error, sibling.matrix, &preferred.?, unit_scale, bounds_reference, origin_offset, closed, sg_bounds);
+                                            const alternate_ok = alternate_matrix != null and acceptableRender(sf, si, vertex_stride, geometry_vertex_offsets.items[sg], geometry_vertex_counts.items[sg], sibling.render_upload_error, sibling.matrix, &alternate_matrix.?, unit_scale, .{ 0, 0, 0 }, .{ 0, 0, 0 }, closed, sg_bounds);
+                                            const preferred_ok = preferred != null and acceptableRender(sf, si, vertex_stride, geometry_vertex_offsets.items[sg], geometry_vertex_counts.items[sg], sibling.render_upload_error, sibling.matrix, &preferred.?, unit_scale, bounds_reference, origin_offset, closed, sg_bounds);
                                             const vote = try alternate_products.getOrPut(abi_allocator, sibling.entity_index);
                                             if (!vote.found_existing) vote.value_ptr.* = .{};
                                             vote.value_ptr.preferred = vote.value_ptr.preferred and preferred_ok;
@@ -4000,7 +4010,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                                     }
                                     break :alternate !alternate_veto and (alternate_gain or ((alternate_products.get(instance.entity_index) orelse FrameViability{ .preferred = false, .alternate = false }).alternate));
                                 };
-                                if (context.auto_glb_frame and centre == null and frame_rebased and geometry_precision.items[g].error_bound == .placement_candidate and alternate_safe) {
+                                if (context.auto_glb_frame and centre == null and frame_rebased and geometry_precision.items[g].measurement == .placement_candidate and alternate_safe) {
                                     if (cancellation) |token| if (token.load(.acquire) != 0) break :placement_check error.Cancelled;
                                     // Retry only final placement. Geometry and source obligations stay immutable.
                                     frame_rebased = false;
@@ -4024,12 +4034,14 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             break :placement_check;
                         };
                         checked catch |err| {
-                            if (!exclude_failed_products or (err != error.IncompleteGeometry and err != error.GeometryTooLarge)) return sourceFailure(report, err);
+                            if (err != error.IncompleteGeometry and err != error.GeometryTooLarge) return sourceFailure(report, err);
                             const g = instance.geometry_index;
                             const fields = vertex_data.chunks.items[geometry_vertex_chunk_indices.items[g]][@as(usize, geometry_vertex_offsets.items[g]) * vertex_stride ..];
                             const corners = indices.chunks.items[geometry_index_chunk_indices.items[g]][geometry_index_offsets.items[g]..][0..geometry_index_counts.items[g]];
-                            if (err == error.IncompleteGeometry and placement_rounding and
-                                acceptableRender(fields, corners, vertex_stride, geometry_vertex_offsets.items[g], geometry_vertex_counts.items[g], geometry_precision.items[g], instance.render_upload_error, instance.matrix, serialized, unit_scale, if (frame_rebased) bounds_reference else .{ 0, 0, 0 }, if (frame_rebased) origin_offset else .{ 0, 0, 0 }, true, geometry_bounds.items[6 * @as(usize, g) ..][0..6].*)) continue;
+                            if (exclude_failed_products and err == error.IncompleteGeometry and placement_rounding and
+                                acceptableRender(fields, corners, vertex_stride, geometry_vertex_offsets.items[g], geometry_vertex_counts.items[g], instance.render_upload_error, instance.matrix, serialized, unit_scale, if (frame_rebased) bounds_reference else .{ 0, 0, 0 }, if (frame_rebased) origin_offset else .{ 0, 0, 0 }, true, geometry_bounds.items[6 * @as(usize, g) ..][0..6].*)) continue;
+                            if (can_retry_scaled and err == error.IncompleteGeometry) return error.RetryScaled;
+                            if (!exclude_failed_products) return sourceFailure(report, err);
                             try noteExclusion(abi_allocator, &excluded, instance, failureReason(err), if (err == error.IncompleteGeometry) failure_detail else geom.diagnostics.defaultDetail(failureReason(err)));
                         };
                     }
@@ -4102,10 +4114,12 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     };
                     if (try checkFinal(&validation, &final_bounds, instance, index, marker, &render_losses, &failure_detail)) |failure| {
                         const err = failure.reason;
+                        if (can_retry_scaled and err == error.IncompleteGeometry) return error.RetryScaled;
                         if (!exclude_failed_products or (err != error.IncompleteGeometry and err != error.GeometryTooLarge)) return sourceFailure(report, err);
                         try noteExclusion(abi_allocator, &excluded, instance, failureReason(err), if (err == error.IncompleteGeometry) failure_detail else geom.diagnostics.defaultDetail(failureReason(err)));
                     }
                 }
+                if (can_retry_scaled and render_losses.count() != 0) return error.RetryScaled;
                 var rejected: usize = 0;
                 if (excluded.count() != 0) for (product_world_bounds.items) |product| {
                     rejected += @intFromBool(product.primary == has_frame_bounds and excluded.contains(product.entity_index));
@@ -4726,7 +4740,7 @@ test "cached MeshSummary precision checks match exact checks including collapsin
             serialized[4 * col + row] = @floatCast(@import("render_matrix.zig").component(mat, row, col, 1.0, .{ 0, 0, 0 }, .{ dist * 0.5, 0, 0 }));
         };
         var zero_loss = false;
-        try std.testing.expect(render.acceptableOccurrenceFast(&summary, &verts, &tris, 3, 0, 8, bounds, prec, .{ 0, 0, 0 }, mat, &serialized, 1.0, .{ 0, 0, 0 }, .{ dist * 0.5, 0, 0 }, true, &zero_loss));
+        try std.testing.expect(render.acceptableOccurrenceFast(&summary, &verts, &tris, 3, 0, 8, bounds, .{ 0, 0, 0 }, mat, &serialized, 1.0, .{ 0, 0, 0 }, .{ dist * 0.5, 0, 0 }, true, &zero_loss));
         try std.testing.expect(zero_loss);
         try std.testing.expect(render.renderedSupportFast(&summary, &verts, &tris, 3, 0, 8, bounds, mat, &serialized, true));
         try std.testing.expect(render.preservesPositiveSupportFast(&summary, &verts, &tris, 3, 0, 8, bounds, mat, &serialized));
@@ -4746,7 +4760,7 @@ test "cached MeshSummary precision checks match exact checks including collapsin
         far_ser[4 * col + row] = @floatCast(@import("render_matrix.zig").component(far_mat, row, col, 1.0, .{ 0, 0, 0 }, .{ 0, 0, 0 }));
     };
     var far_zero_loss = false;
-    try std.testing.expect(!render.acceptableOccurrenceFast(&summary, &verts, &tris, 3, 0, 8, bounds, prec, .{ 0, 0, 0 }, far_mat, &far_ser, 1.0, .{ 0, 0, 0 }, .{ 0, 0, 0 }, true, &far_zero_loss));
+    try std.testing.expect(!render.acceptableOccurrenceFast(&summary, &verts, &tris, 3, 0, 8, bounds, .{ 0, 0, 0 }, far_mat, &far_ser, 1.0, .{ 0, 0, 0 }, .{ 0, 0, 0 }, true, &far_zero_loss));
     try std.testing.expect(!render.renderedSupportFast(&summary, &verts, &tris, 3, 0, 8, bounds, far_mat, &far_ser, true));
     try std.testing.expect(!render.preservesPositiveSupportFast(&summary, &verts, &tris, 3, 0, 8, bounds, far_mat, &far_ser));
     try std.testing.expectError(error.IncompleteGeometry, render.checkRebasedInstanceReportedCached(a, &summary, bounds, &verts, &tris, 3, 0, 8, prec, far_mat, 1.0, .{ 0, 0, 0 }, .{ 0, 0, 0 }, null));
@@ -4919,15 +4933,10 @@ test "volumePreserved rejects mathematically flat tetrahedron with f64 residual"
         0, -1, 0, 0,
         0, 0,  0, 1,
     };
-    const prec = render.RenderPrecision{
-        .declared = 1e-5,
-        .minimum_altitude = render.renderMinimumAltitude(&verts, &tris, 3, 0),
-        .magnitude = .{ 1, 1, 1 },
-    };
     var summary: render.MeshSummary = .{};
     var zero_loss = false;
     try std.testing.expect(!render.renderedSupportFast(&summary, &verts, &tris, 3, 0, 4, bounds, rot, &ser, true));
-    try std.testing.expect(!render.acceptableOccurrenceFast(&summary, &verts, &tris, 3, 0, 4, bounds, prec, .{ 0, 0, 0 }, rot, &ser, 1.0, .{ 0, 0, 0 }, .{ 0, 0, 0 }, true, &zero_loss));
+    try std.testing.expect(!render.acceptableOccurrenceFast(&summary, &verts, &tris, 3, 0, 4, bounds, .{ 0, 0, 0 }, rot, &ser, 1.0, .{ 0, 0, 0 }, .{ 0, 0, 0 }, true, &zero_loss));
     try std.testing.expect(!try @import("render_matrix.zig").renderedSupport(&verts, &tris, 3, 0, 4, &ser, true));
 
     // End-to-end IFC check under both full cache (1 MiB) and evicted cache (1 byte):
@@ -5111,15 +5120,10 @@ test "preservesPositiveSupportFast declines mesh containing locally collinear ze
         0,    0,   1, 0,
         0,    0,   0, 1,
     };
-    const prec = render.RenderPrecision{
-        .declared = 1e-5,
-        .minimum_altitude = 0,
-        .magnitude = .{ 9, 3, 0 },
-    };
     var summary: render.MeshSummary = .{};
     var zero_loss = false;
     try std.testing.expect(!render.preservesPositiveSupportFast(&summary, &verts, &tris, 3, 0, 4, bounds, rot, &ser));
-    try std.testing.expect(!render.acceptableOccurrenceFast(&summary, &verts, &tris, 3, 0, 4, bounds, prec, .{ 0, 0, 0 }, rot, &ser, 1.0, .{ 0, 0, 0 }, .{ 0, 0, 0 }, false, &zero_loss));
+    try std.testing.expect(!render.acceptableOccurrenceFast(&summary, &verts, &tris, 3, 0, 4, bounds, .{ 0, 0, 0 }, rot, &ser, 1.0, .{ 0, 0, 0 }, .{ 0, 0, 0 }, false, &zero_loss));
     try std.testing.expect(!try @import("render_matrix.zig").preservesPositiveSupport(&verts, 3, &verts, 3, 4, &tris, 0, rot, &ser));
 }
 

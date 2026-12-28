@@ -4,12 +4,25 @@ import { productStoreys } from './viewer-spatial'
 
 type Resources = Pick<LoadedIfc['renderResources'], 'geometries' | 'worldMatrices' | 'createOverlayGeometry'>
 
-/** Feature edges (20°) of one element geometry, in its own space: computed once per geometry. */
+/** Feature edges (20°) of rigid copies, shared in geometry-local space. */
 const MAX_CACHED_RESOURCE_EDGES = 512
 const edgeCacheByGeometry = new WeakMap<BufferGeometry, Float32Array | null>()
 const edgeCacheByResources = new WeakMap<object, Map<number, Float32Array | null>>()
 
-export function geometryEdges(resources: Resources, geometryIndex: number): Float32Array | null {
+// EdgesGeometry ignores drawRange. The private overlay isolates this geometry
+// from its chunk and can be scaled without modifying the shared render data.
+function extractEdges(resources: Resources, geometryIndex: number, scale?: Vector3) {
+  const overlay = resources.createOverlayGeometry(geometryIndex)
+  if (!overlay) return null
+  if (scale) overlay.scale(scale.x, scale.y, scale.z)
+  const source = new EdgesGeometry(overlay, 20)
+  const edges = Float32Array.from(source.getAttribute('position').array)
+  source.dispose()
+  overlay.dispose()
+  return edges
+}
+
+function geometryEdges(resources: Resources, geometryIndex: number): Float32Array | null {
   const geometry = resources.geometries[geometryIndex]
   if (geometry !== undefined) {
     const cached = edgeCacheByGeometry.get(geometry)
@@ -24,16 +37,7 @@ export function geometryEdges(resources: Resources, geometryIndex: number): Floa
       return value
     }
   }
-  // Shared geometry wrappers use drawRange into a larger index chunk, which EdgesGeometry ignores:
-  // the overlay geometry isolates this element so no neighbour's edges come with it.
-  const overlay = resources.createOverlayGeometry(geometryIndex)
-  let edges: Float32Array | null = null
-  if (overlay !== undefined) {
-    const source = new EdgesGeometry(overlay, 20)
-    edges = Float32Array.from(source.getAttribute('position').array)
-    source.dispose()
-    overlay.dispose()
-  }
+  const edges = extractEdges(resources, geometryIndex)
   if (geometry !== undefined) {
     edgeCacheByGeometry.set(geometry, edges)
   } else {
@@ -51,30 +55,42 @@ export function geometryEdges(resources: Resources, geometryIndex: number): Floa
   return edges
 }
 
+/** Classify in scaled local space, before large world translations can round away a fold. */
+export function instanceEdges(resources: Resources, item: ViewerInstance) {
+  const matrix = new Matrix4().fromArray(resources.worldMatrices, item.instanceIndex * 16)
+  const scale = new Vector3().setFromMatrixScale(matrix)
+  // Allow for f32 rotation columns. Other scales affect welding or crease
+  // angles, so bypass both rigid caches instead of retaining every variant.
+  const rigid = Math.max(Math.abs(scale.x - 1), Math.abs(scale.y - 1), Math.abs(scale.z - 1)) < 1e-6
+  const edges = rigid ? geometryEdges(resources, item.geometryIndex) : extractEdges(resources, item.geometryIndex, scale)
+  if (!edges?.length) return null
+  if (!rigid) matrix.scale(new Vector3(1 / scale.x, 1 / scale.y, 1 / scale.z))
+  return { matrix, edges }
+}
+
 /**
  * Outlines for many elements as a few line batches (one draw call each):
- * each element's cached edges, placed by its world matrix, merged per storey
+ * each element's edges, placed by its world matrix, merged per storey
  * (`productStoreys`, the storey its meshes explode with). A storey moves as
  * one when exploded, so its batch takes the storey's offset as a translation
  * and the slider never rebuilds it.
  */
 export function outlineBatches(model: Pick<LoadedIfc, 'snapshot' | 'instances' | 'levels'> & { renderResources: Resources }, instances: readonly ViewerInstance[]) {
   const storeys = productStoreys(model)
-  const byStorey = new Map<number | null, { parts: [ViewerInstance, Float32Array][]; length: number }>()
+  const byStorey = new Map<number | null, { parts: { matrix: Matrix4; edges: Float32Array }[]; length: number }>()
   for (const item of instances) {
-    const edges = geometryEdges(model.renderResources, item.geometryIndex)
-    if (!edges?.length) continue
+    const part = instanceEdges(model.renderResources, item)
+    if (!part) continue
     const storey = storeys.get(item.expressID) ?? null
     const batch = byStorey.get(storey) ?? byStorey.set(storey, { parts: [], length: 0 }).get(storey)!
-    batch.parts.push([item, edges])
-    batch.length += edges.length
+    batch.parts.push(part)
+    batch.length += part.edges.length
   }
-  const matrix = new Matrix4(), point = new Vector3()
+  const point = new Vector3()
   return [...byStorey].map(([storey, { parts, length }]) => {
     const positions = new Float32Array(length)
     let at = 0
-    for (const [item, edges] of parts) {
-      matrix.fromArray(model.renderResources.worldMatrices, item.instanceIndex * 16)
+    for (const { matrix, edges } of parts) {
       for (let i = 0; i < edges.length; i += 3) {
         point.set(edges[i]!, edges[i + 1]!, edges[i + 2]!).applyMatrix4(matrix)
         positions[at++] = point.x; positions[at++] = point.y; positions[at++] = point.z
