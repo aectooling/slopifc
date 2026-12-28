@@ -18,7 +18,7 @@ export interface IfcProjectedCRS {
   readonly vertical_datum: string | null
   readonly map_projection: string | null
   readonly map_zone: string | null
-  /** Null means the target inherits the project's length unit. */
+  /** Null for inherited units or IFC2X3 labels. See target_metres_per_unit. */
   readonly map_unit_id: string | null
 }
 

@@ -12,7 +12,7 @@ const diagnostic = @import("parser/diagnostic.zig");
 const parse_error = @import("parser/error.zig");
 const Tokenizer = @import("parser/step_tokenizer.zig").Tokenizer;
 const georeferencing = @import("georeferencing.zig");
-const georeferencing_seeds = @import("edit/live_outputs.zig").georeferencing_seeds;
+const live_outputs = @import("edit/live_outputs.zig");
 const IfcFile = @import("parser/ifc_file.zig").IfcFile;
 const NativeFile = @import("native_file.zig").NativeFile;
 const Argument = entity.Argument;
@@ -150,6 +150,14 @@ const IndexSource = struct {
 
 /// Owned JSON, independent of the file.
 pub fn georeferencingJson(allocator: std.mem.Allocator, file: *const NativeFile) ![:0]u8 {
+    var subset = try georeferencingProjection(allocator, file);
+    defer subset.deinit();
+    return georeferencing.fileJson(allocator, &subset);
+}
+
+/// Caller owns the projection and releases it with deinit().
+pub fn georeferencingProjection(allocator: std.mem.Allocator, file: *const NativeFile) !IfcFile {
+    const georeferencing_seeds = live_outputs.georeferencingSeeds(file.store.schema());
     const seeds = try allocator.alloc([]const u8, file.type_names.len);
     defer allocator.free(seeds);
     for (file.type_names, seeds) |name, *seed| {
@@ -158,10 +166,10 @@ pub fn georeferencingJson(allocator: std.mem.Allocator, file: *const NativeFile)
         } else "";
     }
     var subset: IfcFile = .init(allocator, "<native>");
-    defer subset.deinit();
+    errdefer subset.deinit();
     const rows: SeedRows = .{ .file = file, .seeds = seeds };
-    try subset.loadDependencyProjectionFrom(rows, file.store.schema(), &georeferencing_seeds, false);
-    return georeferencing.fileJson(allocator, &subset);
+    try subset.loadDependencyProjectionFrom(rows, file.store.schema(), georeferencing_seeds, false);
+    return subset;
 }
 
 /// Names only the seed types, since the projection compares every row's name.

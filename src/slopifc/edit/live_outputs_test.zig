@@ -124,7 +124,7 @@ pub fn oracleGeoreferencing(bytes: []const u8) ![:0]u8 {
             return m.base().baseRowForId(id);
         }
     };
-    try subset.loadDependencyProjection(&model.store, model, Rows.find, &live.georeferencing_seeds);
+    try subset.loadDependencyProjection(&model.store, model, Rows.find, live.georeferencingSeeds(model.store.schema()));
     const seeded = try georeferencing.fileJson(a, &subset);
     defer a.free(seeded);
     try t.expectEqualStrings(full, seeded);

@@ -351,11 +351,8 @@ pub export fn slopifc_wasm_georeferencing(handle: u32) i32 {
     var subset = parser.IfcFile.init(abi_allocator, "wasm-model.ifc");
     defer subset.deinit();
     const file = model.projection_file orelse blk: {
-        subset.loadDependencyProjection(model.recordStore(), model, georeferencingRow, &.{
-            "IFCPROJECT",             "IFCGEOMETRICREPRESENTATIONCONTEXT", "IFCGEOMETRICREPRESENTATIONSUBCONTEXT",
-            "IFCMAPCONVERSION",       "IFCMAPCONVERSIONSCALED",            "IFCRIGIDOPERATION",
-            "IFCCOORDINATEOPERATION",
-        }) catch |err| return switch (err) {
+        const store = model.recordStore();
+        subset.loadDependencyProjection(store, model, georeferencingRow, live_outputs.georeferencingSeeds(store.schema())) catch |err| return switch (err) {
             error.OutOfMemory => outOfMemory(),
             else => fail(.parse, "georeferencing source could not be decoded: {s}", .{@errorName(err)}),
         };

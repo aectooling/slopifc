@@ -339,6 +339,12 @@ pub const georeferencing_seeds = [_][]const u8{
     "IFCCOORDINATEOPERATION",
 };
 
+const legacy_seeds = georeferencing_seeds ++ .{ "IFCRELDEFINESBYPROPERTIES", "IFCSITE" };
+
+pub fn georeferencingSeeds(schema: []const u8) []const []const u8 {
+    return if (georeferencing.isLegacy(schema)) &legacy_seeds else &georeferencing_seeds;
+}
+
 /// Live rows for `loadDependencyProjectionFrom`, indexed by saved position:
 /// position `i` is the `i`-th row of `borrow.rows()`. The projection writes
 /// its subset in position order, so it lists records as the saved file
@@ -415,7 +421,7 @@ pub fn projectGeoreferencing(allocator: std.mem.Allocator, borrow: *const pin.Bo
     defer rows.deinit(allocator);
     var subset = IfcFile.init(allocator, options.source_name);
     errdefer subset.deinit();
-    try subset.loadDependencyProjectionFrom(&rows, borrow.schemaName(), &georeferencing_seeds, true);
+    try subset.loadDependencyProjectionFrom(&rows, borrow.schemaName(), georeferencingSeeds(borrow.schemaName()), true);
     return subset;
 }
 
