@@ -156,7 +156,8 @@ fn sectioned(file: *const File, a: A, item: Entity) !Faceted {
     var last: f64 = -1;
     for (placements, profiles, 0..) |pos, ref, i| {
         const placement = file.byId(pos.value.asRef() orelse return invalid) orelse return invalid;
-        const station = try sections.Section.distance(file, curve, placement);
+        const location = try sections.Section.location(file, curve, placement);
+        const station = location.station;
         if (!(station > last)) return invalid;
         last = station;
         const frame = axis.curveFrame(file, curve, station) orelse return invalid;
@@ -164,7 +165,7 @@ fn sectioned(file: *const File, a: A, item: Entity) !Faceted {
         if (!shape.isType(first.type_name)) return invalid;
         const points = if (shape.id == first.id) initial else try profile(file, a, shape);
         if (points.len != initial.len) return unsupported;
-        for (points, 0..) |p, j| verts[i * points.len + j] = frame.transformPoint(.{ 0, p[0], p[1] });
+        for (points, 0..) |p, j| verts[i * points.len + j] = frame.transformPoint(.{ 0, p[0] + location.offset[0], p[1] + location.offset[1] });
     }
     return strip(a, verts, initial.len, false, false);
 }

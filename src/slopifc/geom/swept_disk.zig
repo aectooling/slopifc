@@ -429,6 +429,8 @@ fn prepareRail(r: *Reader, solid: Entity, quality: ?quality_mod.Resolved, statio
     }
     if (!polygonal and (rail.isType("IFCBSPLINECURVEWITHKNOTS") or rail.isType("IFCRATIONALBSPLINECURVEWITHKNOTS"))) {
         try splineStations(r, solid, rail, radius, quality, stations);
+    } else if (rail.isType("IFCGRADIENTCURVE")) {
+        try straightGrade(r, solid, rail, stations);
     } else {
         try r.curve(rail, 0);
         if (bend > 0) try fillet(r, solid, bend, radius);
@@ -574,6 +576,43 @@ fn fillet(r: *Reader, solid: Entity, radius: f64, disk_radius: f64) Error!void {
 
 /// Trim in native knot coordinates. Sample each span independently so the
 /// two tangents at a repeated knot can form a real mitre.
+// A constant grade over one plan line is exactly a 3D line. Its trim
+// parameters are horizontal stations, not distances down the slope.
+// Alignments commonly finish with a zero-length station marker.
+fn straightGrade(r: *Reader, solid: Entity, rail: Entity, stations: *std.ArrayListUnmanaged(Station)) Error!void {
+    const axis = @import("linear_axis.zig");
+    const plan = try r.ref(rail, 2);
+    if (!plan.isType("IFCCOMPOSITECURVE")) return r.unsupported(rail.id, .unsupported_curve);
+    var end: f64 = 0;
+    for ([_]Entity{ plan, rail }) |curve| {
+        const refs = curve.listAt(0) orelse return r.bad(curve.id, .invalid_attribute);
+        if (refs.len == 0 or refs.len > 2) return r.unsupported(rail.id, .unsupported_curve);
+        for (refs, 0..) |ref, i| {
+            const segment = r.file.byId(ref.value.asRef() orelse return r.bad(curve.id, .invalid_attribute)) orelse return error.MissingReference;
+            if (!segment.isType("IFCCURVESEGMENT") or !(try r.ref(segment, 4)).isType("IFCLINE")) return r.unsupported(rail.id, .unsupported_curve);
+            const span = axis.length(segment, 3) orelse return r.unsupported(rail.id, .unsupported_curve);
+            if (i == 1 and span != 0) return r.unsupported(rail.id, .unsupported_curve);
+            if (i == 0 and curve.id == plan.id) end = @abs(span);
+        }
+    }
+    if (!(end > 0)) return r.bad(rail.id, .invalid_dimension);
+    var range = [2]f64{ 0, end };
+    for (solid.args[3..5], &range) |arg, *station| {
+        if (arg.value != .omitted) station.* = arg.value.asReal() orelse return r.bad(solid.id, .invalid_attribute);
+        if (!std.math.isFinite(station.*) or station.* < 0 or station.* > end) return r.bad(solid.id, .invalid_attribute);
+    }
+    if (range[0] >= range[1]) return r.bad(solid.id, .invalid_attribute);
+    for (range) |station| {
+        const frame = axis.curveFrame(r.file, rail, station) orelse return r.unsupported(rail.id, .unsupported_curve);
+        const tangent = frame.transformVec(.{ 1, 0, 0 });
+        try stations.append(r.alloc, .{ .point = frame.transformPoint(@splat(0)), .incoming = tangent, .outgoing = tangent });
+    }
+    const first = stations.items[0];
+    const last = stations.items[1];
+    const direction = unit(vec.sub(last.point, first.point)) orelse return r.bad(rail.id, .invalid_dimension);
+    if (vec.distance(direction, first.incoming) > 1e-10 or vec.distance(direction, last.incoming) > 1e-10) return r.unsupported(rail.id, .unsupported_curve);
+}
+
 fn splineStations(r: *Reader, solid: Entity, rail: Entity, radius: f64, quality: ?quality_mod.Resolved, stations: *std.ArrayListUnmanaged(Station)) Error!void {
     const Curve = @import("nurbs.zig").Curve;
     if (rail.enumAt(4)) |v| if (std.ascii.eqlIgnoreCase(v, ".T.")) return r.bad(rail.id, .self_intersecting_loop);

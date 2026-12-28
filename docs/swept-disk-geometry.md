@@ -9,6 +9,13 @@ and keeps both tangents at an interior knot. The chord budget covers all
 spans together. Without a physical tolerance the sampler uses one percent
 of the disk radius for spline chord error.
 
+A standalone `IfcGradientCurve` with one straight plan segment and one
+constant grade uses horizontal station for both trims. Each curve can end
+with a zero-length station marker. For example, stations 20 to 60 on a
+1-in-50 descent give a 40 m run and a 0.8 m drop. The disk caps are normal
+to the 3D slope. Curved plans and grade transitions on this directrix
+remain unsupported.
+
 The section is a 64-sided disk by default. Optional
 `CurveQuality` controls both section and rail sampling; rail sampling uses the
 bend's outer radius (bend radius plus disk radius); section sampling accounts

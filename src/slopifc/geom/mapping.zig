@@ -2393,7 +2393,7 @@ fn parseLinearMeasure(e: EntityInstance, index: usize) ?LinearMeasure {
     return null;
 }
 
-fn parseLinearOffset(e: EntityInstance, index: usize) ?f64 {
+pub fn parseLinearOffset(e: EntityInstance, index: usize) ?f64 {
     const value = e.valueAt(index) orelse return null;
     if (value == .omitted) return 0;
     const x = value.asReal() orelse return null;
