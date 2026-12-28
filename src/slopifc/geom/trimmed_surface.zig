@@ -1977,16 +1977,8 @@ pub fn append(ctx: *Context, e: Entity, same_sense: bool, authored: []const []co
             try face.vertices.append(ctx.alloc, vertex);
         }
     }
-    const up = V{ 0, 0, 1 };
     const strip_tris = if (flat.len == 1) try triangulateConvexStrip(ctx.alloc, face.vertices.items) else null;
-    const triangles = if (strip_tris) |tris| tris else blk: {
-        const cut = if (flat.len == 1) pure_mesh.triangulateLoop(ctx.alloc, flat[0], up) else pure_mesh.triangulateWithHoles(ctx.alloc, flat[0], flat[1..], up, null);
-        break :blk cut catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.MeshTooLarge => return error.GeometryTooLarge,
-            else => return invalid,
-        };
-    };
+    const triangles = strip_tris orelse try triangulateFlat(ctx.alloc, flat);
     for (triangles) |t| {
         const v = face.vertices.items;
         if (!(orient(v[t[0]].uv, v[t[1]].uv, v[t[2]].uv) > 0)) return invalid;
@@ -3036,14 +3028,14 @@ pub const Face = struct {
 const StandaloneError = Error || error{SegmentCapExceeded};
 
 pub fn supportsStandalone(item: Entity) bool {
-    return item.isType("IFCBSPLINESURFACEWITHKNOTS") or
+    return item.isType("IFCCURVEBOUNDEDPLANE") or item.isType("IFCCURVEBOUNDEDSURFACE") or
+        item.isType("IFCBSPLINESURFACEWITHKNOTS") or
         item.isType("IFCRATIONALBSPLINESURFACEWITHKNOTS") or
         item.isType("IFCRECTANGULARTRIMMEDSURFACE");
 }
 
-/// Tessellate a standalone `IfcBSplineSurfaceWithKnots`,
-/// `IfcRationalBSplineSurfaceWithKnots`, or `IfcRectangularTrimmedSurface`
-/// item from a `Body`/`Surface3D` representation. Supports display coarsening
+/// Tessellate a standalone bounded surface from a `Body`/`Surface3D`
+/// representation. Supports display coarsening
 /// on internal work limits (with `culprit` reporting for `resource_limit`)
 /// while strictly enforcing explicit `max_segments` caps without weakening
 /// them, and fails closed on unsupported basis surfaces or invalid trim domains.
@@ -3154,7 +3146,127 @@ fn appendQuadOriented(ctx: *Context, q00: u32, q10: u32, q11: u32, q01: u32, sam
     try appendTriOriented(ctx, q00, q11, q01, same_sense);
 }
 
+fn triangulateFlat(alloc: A, rings: []const []V) Error![][3]u32 {
+    const up = V{ 0, 0, 1 };
+    const cut = if (rings.len == 1) pure_mesh.triangulateLoop(alloc, rings[0], up) else pure_mesh.triangulateWithHoles(alloc, rings[0], rings[1..], up, null);
+    return cut catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.MeshTooLarge => return error.GeometryTooLarge,
+        else => return invalid,
+    };
+}
+
+// Keep all boundaries in plane coordinates until triangulation. In particular
+// the reference curve of an IfcPcurve is not a world-space edge.
+fn appendPolyline(ctx: *Context, points: *std.ArrayList(V), curve: Entity, forward: bool) Error!void {
+    ctx.at = curve.id;
+    if (!curve.isType("IFCPOLYLINE")) return unsupported;
+    const refs = curve.listAt(0) orelse return invalid;
+    if (refs.len < 2) return invalid;
+    const added = if (points.items.len == 0) refs.len else refs.len - 1;
+    if (added > max_boundary + 1 - points.items.len) return error.GeometryTooLarge;
+    try ctx.work.spend(refs.len);
+    for (0..refs.len) |i| {
+        const ref = refs[if (forward) i else refs.len - 1 - i];
+        const point = mapping.curveCoordinates(ctx.file, ref.value) catch return invalid;
+        if (point.n != 2) return invalid;
+        if (points.getLastOrNull()) |last| {
+            const same = std.mem.eql(f64, &last, &point.c);
+            if (i == 0) {
+                if (!same) return invalid;
+                continue;
+            }
+            if (same) return invalid;
+        }
+        try points.append(ctx.alloc, point.c);
+    }
+}
+
+fn planeRing(ctx: *Context, boundary: Entity, basis: ?u64) Error![]V {
+    var points: std.ArrayList(V) = .empty;
+    if (basis) |plane| {
+        ctx.at = boundary.id;
+        if (!boundary.isType("IFCBOUNDARYCURVE") and !boundary.isType("IFCOUTERBOUNDARYCURVE")) return invalid;
+        const intersects = boundary.enumAt(1) orelse return invalid;
+        if (!std.ascii.eqlIgnoreCase(intersects, ".F.") and !std.ascii.eqlIgnoreCase(intersects, ".U.")) return invalid;
+        const segments = boundary.listAt(0) orelse return invalid;
+        if (segments.len == 0) return invalid;
+        if (segments.len > max_boundary) return error.GeometryTooLarge;
+        for (segments) |ref| {
+            const segment = ctx.file.byId(ref.value.asRef() orelse return invalid) orelse return invalid;
+            ctx.at = segment.id;
+            if (segment.isType("IFCCURVESEGMENT") or segment.isType("IFCREPARAMETRISEDCOMPOSITECURVESEGMENT")) return unsupported;
+            if (!segment.isType("IFCCOMPOSITECURVESEGMENT")) return invalid;
+            const transition = segment.enumAt(0) orelse return invalid;
+            if (!std.ascii.eqlIgnoreCase(transition, ".CONTINUOUS.") and
+                !std.ascii.eqlIgnoreCase(transition, ".CONTSAMEGRADIENT.") and
+                !std.ascii.eqlIgnoreCase(transition, ".CONTSAMEGRADIENTSAMECURVATURE.")) return invalid;
+            const parent = ctx.file.refAt(segment, 2) orelse return invalid;
+            ctx.at = parent.id;
+            if (parent.isType("IFCSURFACECURVE") or parent.isType("IFCSEAMCURVE")) return unsupported;
+            if (!parent.isType("IFCPCURVE")) return invalid;
+            if (parent.refIdAt(0) != plane) return invalid;
+            try appendPolyline(ctx, &points, ctx.file.refAt(parent, 1) orelse return invalid, try boolFlag(segment, 1));
+        }
+    } else try appendPolyline(ctx, &points, boundary, true);
+    if (points.items.len < 4 or !std.mem.eql(f64, &points.items[0], &points.getLast())) return invalid;
+    _ = points.pop();
+    return points.items;
+}
+
+fn appendCurveBounded(ctx: *Context, item: Entity) Error!void {
+    const basis = ctx.file.refAt(item, 0) orelse return invalid;
+    const plane = item.isType("IFCCURVEBOUNDEDPLANE");
+    if (basis.id == item.id or (plane and !basis.isType("IFCPLANE"))) return invalid;
+    ctx.at = basis.id;
+    if (!basis.isType("IFCPLANE")) return unsupported;
+    const frame = try placement(ctx.file, basis, 0);
+    ctx.at = item.id;
+    if (!plane and try boolFlag(item, 2)) return unsupported;
+    const refs = item.listAt(if (plane) 2 else 1) orelse return invalid;
+    if (!plane and refs.len == 0) return invalid;
+    if (refs.len > max_boundary / 3) return error.GeometryTooLarge;
+    const offset: usize = @intFromBool(plane);
+    const rings = try ctx.alloc.alloc([]V, refs.len + offset);
+    var outer: ?usize = null;
+    var largest: usize = 0;
+    var largest_area: f64 = 0;
+    var total: usize = 0;
+    for (rings, 0..) |*ring, i| {
+        const id = if (i < offset) item.refIdAt(1) else refs[i - offset].value.asRef();
+        const boundary = ctx.file.byId(id orelse return invalid) orelse return invalid;
+        if (i < offset or boundary.isType("IFCOUTERBOUNDARYCURVE")) {
+            if (outer != null) return invalid;
+            outer = i;
+        }
+        ring.* = try planeRing(ctx, boundary, if (plane) null else basis.id);
+        total += ring.len;
+        if (total > max_boundary) return error.GeometryTooLarge;
+        const uv = try ctx.alloc.alloc(UV, ring.len);
+        for (ring.*, uv) |p, *q| q.* = .{ p[0], p[1] };
+        const size = @abs(area(uv));
+        if (!std.math.isFinite(size) or size == 0) return invalid;
+        if (size > largest_area) {
+            largest_area = size;
+            largest = i;
+        }
+        if (rings.len == 1) {
+            // Charge even the worst case where every edge box overlaps.
+            try ctx.work.spend(total * total);
+            if (!try @import("spatial_holes.zig").isSimpleLoopSweep(ctx.alloc, 1e-10, uv)) return invalid;
+        }
+    }
+    // Boundaries is a SET. Without an explicit outer marker the enclosing
+    // loop must have the largest area. The hole triangulator checks nesting.
+    std.mem.swap([]V, &rings[0], &rings[outer orelse largest]);
+    try ctx.work.spend(total * total);
+    const tris = try triangulateFlat(ctx.alloc, rings);
+    for (rings) |ring| for (ring) |p| try ctx.verts.append(ctx.alloc, frame.transformPoint(p));
+    try ctx.tris.appendSlice(ctx.alloc, tris);
+}
+
 fn appendStandalone(ctx: *Context, item: Entity) StandaloneError!void {
+    if (item.isType("IFCCURVEBOUNDEDPLANE") or item.isType("IFCCURVEBOUNDEDSURFACE")) return appendCurveBounded(ctx, item);
     if (item.isType("IFCBSPLINESURFACEWITHKNOTS") or item.isType("IFCRATIONALBSPLINESURFACEWITHKNOTS")) {
         const spline = try Spline.read(ctx.file, ctx.alloc, ctx.work, item);
         return tessellateSplineRect(ctx, spline, spline.net.u.domain(), spline.net.v.domain(), true);
