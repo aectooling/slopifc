@@ -199,37 +199,71 @@ const MembershipGuard = struct {
         try self.targets.put(a, key.member, {});
     }
 
+    /// IfcCorrectObjectAssignment uses the optional enumeration in IFC2X3
+    /// and IFC4. IFC4X3 retains the slot as IfcStrippedOptional only.
+    fn assignmentConstraint(base: edit.Base, body: []const u8) !?u16 {
+        if (base.schema == .ifc4x3_add2) return null;
+        const value = lazy.scan(edit.EditOverlay.attr(body, 5) orelse return error.InvalidPropertyGraph) orelse return error.InvalidPropertyGraph;
+        if (value.kind == .omitted) return null;
+        if (value.kind != .enum_) return error.InvalidPropertyGraph;
+        if (std.ascii.eqlIgnoreCase(value.payload, "NOTDEFINED")) return null;
+        for ([_][]const u8{ "IFCPRODUCT", "IFCPROCESS", "IFCCONTROL", "IFCRESOURCE", "IFCACTOR", "IFCGROUP", "IFCPROJECT" }) |root| {
+            if (std.ascii.eqlIgnoreCase(value.payload, root[3..])) return base.schema.entityIndex(root);
+        }
+        return error.InvalidPropertyGraph;
+    }
+
     fn collect(self: *MembershipGuard, o: *edit.EditOverlay, base: edit.Base, item: *Relationship, a: std.mem.Allocator) !void {
         const entry = o.stagedState(base, try rowFor(o, base, item.id)).record;
         const t = entry.type_id;
         const table = base.schema.validationTable();
-        const tasks = base.schema == .ifc2x3 and reference.isA(base, t, "IFCRELASSIGNSTASKS");
-        if (!tasks and item.added.count() == 0) return;
+        const body = o.bytes(base, entry);
+        const legacy = base.schema == .ifc2x3;
+        const assigns = reference.isA(base, t, "IFCRELASSIGNS");
+        const tasks = legacy and reference.isA(base, t, "IFCRELASSIGNSTASKS");
+        const costs = legacy and reference.isA(base, t, "IFCRELSCHEDULESCOSTITEMS");
+        const association = legacy and reference.isA(base, t, "IFCRELASSOCIATES");
+        const nests = reference.isA(base, t, "IFCRELNESTS");
         const typing = reference.isA(base, t, "IFCRELDEFINESBYTYPE");
         const material = reference.isA(base, t, "IFCRELASSOCIATESMATERIAL");
         const containment = reference.isA(base, t, "IFCRELCONTAINEDINSPATIALSTRUCTURE");
-        const parent_col: ?u16 = if (typing or containment) 5 else if (reference.isA(base, t, "IFCRELAGGREGATES") or
-            reference.isA(base, t, "IFCRELNESTS") or reference.isA(base, t, "IFCRELDECLARES")) 4 else if (reference.isA(base, t, "IFCRELASSIGNS")) 6 else null;
+        const spatial = reference.isA(base, t, "IFCRELREFERENCEDINSPATIALSTRUCTURE");
+        const parent_col: ?u16 = if (assigns) 6 else if (typing or containment) 5 else if (nests or
+            reference.isA(base, t, "IFCRELAGGREGATES") or reference.isA(base, t, "IFCRELDECLARES") or
+            reference.isA(base, t, "IFCRELPOSITIONS")) 4 else null;
         const parent = if (parent_col) |col| blk: {
-            const raw = edit.EditOverlay.attr(o.bytes(base, entry), col) orelse return error.InvalidPropertyGraph;
+            const raw = edit.EditOverlay.attr(body, col) orelse return error.InvalidPropertyGraph;
             const value = lazy.scan(raw) orelse return error.InvalidPropertyGraph;
             if (value.kind != .ref) return error.InvalidPropertyGraph;
             break :blk value.ref;
         } else 0;
-        // IFC2X3 IfcRelAssignsTasks.WR1–WR3 constrain the final live record,
-        // including a removal-only repair. Empty relationships are deleted first.
-        if (tasks) {
-            if (item.members.len != 1) return error.InvalidPropertyRequest;
-            const task = o.stagedState(base, try rowFor(o, base, item.members[0])).record;
-            const control = o.stagedState(base, try rowFor(o, base, parent)).record;
-            if (!reference.isA(base, task.type_id, "IFCTASK") or !reference.isA(base, control.type_id, "IFCWORKCONTROL"))
+        // Validate the final live collection once, allowing either swap order.
+        // Empty relationships have already taken the deletion path.
+        const required = if (assigns) try assignmentConstraint(base, body) else null;
+        const parent_type = if (tasks or costs or (legacy and nests))
+            o.stagedState(base, try rowFor(o, base, parent)).record.type_id
+        else
+            edit.unknown_type;
+        if (tasks and item.members.len != 1) return error.InvalidPropertyRequest;
+        if (tasks and !reference.isA(base, parent_type, "IFCWORKCONTROL")) return error.WrongEntityType;
+        if (costs and !reference.isA(base, parent_type, "IFCCOSTSCHEDULE")) return error.WrongEntityType;
+        for (item.members) |member| {
+            if (member == parent) return error.InvalidPropertyRequest;
+            if (required == null and !tasks and !costs and !association and !(legacy and nests) and !spatial) continue;
+            const actual = o.stagedState(base, try rowFor(o, base, member)).record.type_id;
+            if (required) |root| if (actual >= base.schema.entityCount() or !base.schema.isA(actual, root)) return error.WrongEntityType;
+            if (tasks and !reference.isA(base, actual, "IFCTASK")) return error.WrongEntityType;
+            if (costs and !reference.isA(base, actual, "IFCCOSTITEM")) return error.WrongEntityType;
+            if (legacy and nests and actual != parent_type) return error.WrongEntityType;
+            if (association and !reference.isA(base, actual, "IFCOBJECTDEFINITION") and !reference.isA(base, actual, "IFCPROPERTYDEFINITION"))
+                return error.WrongEntityType;
+            if (spatial and reference.isA(base, actual, "IFCSPATIALSTRUCTUREELEMENT") and (legacy or !reference.isA(base, actual, "IFCSPACE")))
                 return error.WrongEntityType;
         }
         const type_id = if (typing) o.stagedState(base, try rowFor(o, base, parent)).record.type_id else 0;
         var ids = item.added.keyIterator();
         while (ids.next()) |id| {
             if (!item.has(id.*)) continue;
-            if (id.* == parent) return error.InvalidPropertyRequest;
             const actual = o.stagedState(base, try rowFor(o, base, id.*)).record.type_id;
             if (containment and reference.isA(base, actual, "IFCSPATIALSTRUCTUREELEMENT")) return error.WrongEntityType;
             if (material and !acceptsMaterialMember(base, actual)) return error.WrongEntityType;
@@ -359,12 +393,13 @@ pub const Memberships = struct {
         var guard: MembershipGuard = .{};
         for (self.changed.items) |item| {
             // Property-set membership alone cannot remove a mandatory inverse.
-            if (item.definitions.len == 0 and item.secondary == null) check_dependents = true;
+            const general = item.definitions.len == 0 and item.secondary == null;
+            if (general) check_dependents = true;
             if (item.live.count() == 0 or (item.secondary != null and item.secondary.?.ids.len == 0)) {
                 try o.delete(base, try rowFor(o, base, item.id));
                 continue;
             }
-            if (item.added.count() != 0 or base.schema == .ifc2x3) try guard.collect(o, base, item, a);
+            if (general) try guard.collect(o, base, item, a);
             var values: std.ArrayList(Value) = .empty;
             for (item.members) |member| if (item.has(member)) try values.append(a, .{ .ref = member });
             try o.setAttribute(base, item.id, item.column, .{ .list = values.items });

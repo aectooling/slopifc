@@ -26,8 +26,9 @@ def test_membership_guards(schema):
                                RelatingStructure=Ref(floors[i])) for i in range(2)]
             typing = [root("IfcRelDefinesByType", RelatedObjects=[Ref(walls[i])],
                            RelatingType=Ref(types[i])) for i in range(2)]
+            parents = [root("IfcWall") for _ in range(2)]
             nests = [root("IfcRelNests", RelatedObjects=[Ref(walls[i])],
-                          RelatingObject=Ref(floors[i])) for i in range(2)]
+                          RelatingObject=Ref(parents[i])) for i in range(2)]
             aggregates = [root("IfcRelAggregates", RelatedObjects=[Ref(walls[i + 2])],
                                RelatingObject=Ref(floors[i])) for i in range(2)]
         data = model.save_buffered().bytes
@@ -42,7 +43,7 @@ def test_membership_guards(schema):
             assert model.save_buffered().bytes == before
 
         for target, invalid in [(containers[0], floors[1]), (typing[0], door), (material, virtual),
-                                (nests[0], floors[0]), (aggregates[0], floors[0])]:
+                                (nests[0], parents[0]), (aggregates[0], floors[0])]:
             reject(dict(relationship=target, add=[invalid]))
         for (source, destination), member in [(containers, walls[0]), (typing, walls[0]),
                                                (nests, walls[0]), (aggregates, walls[2])]:
@@ -59,6 +60,7 @@ def test_membership_guards(schema):
         cross = dict(relationship=aggregates[1], add=[walls[0]])
         if schema == "IFC2X3":
             reject(cross)
+            reject(dict(relationship=nests[0], add=[door]))
         else:
             model.update_relationship_members([cross, dict(relationship=nests[0], add=[walls[0], walls[0]])])
             assert len(model.by_id(nests[0]).get_info()["RelatedObjects"]) == 3
@@ -163,3 +165,66 @@ END-ISO-10303-21;"""
             assert model.referrers(1) == [4]
         model.update_relationship_members([remove])
         assert model.referrers(1) == []
+
+
+@pytest.mark.parametrize("schema", ["IFC2X3", "IFC4", "IFC4X3_ADD2"])
+def test_relationship_member_predicates_on_final_state(schema):
+    ios = pytest.importorskip("ifcopenshell")
+    f = ios.file(schema=schema)
+
+    def root(kind, **attrs):
+        return f.create_entity("Ifc" + kind, GlobalId=ios.guid.new(), **attrs)
+
+    wall, other, cost = root("Wall"), root("Wall"), root("CostItem")
+    spatial = root("RelReferencedInSpatialStructure", RelatedElements=[wall],
+                   RelatingStructure=root("BuildingStorey"))
+    rejected = [(spatial, root("BuildingStorey"))]
+    accepted = [(spatial, other)]
+    (rejected if schema == "IFC2X3" else accepted).append((spatial, root("Space")))
+    group = root("Group")
+
+    def assignment(**attrs):
+        return root("RelAssignsToGroup", RelatedObjects=[wall], RelatingGroup=group, **attrs)
+
+    accepted.append((assignment(), cost))
+    if schema == "IFC4X3_ADD2":
+        grid = root("Grid")
+        positions = root("RelPositions", RelatingPositioningElement=grid, RelatedProducts=[wall])
+        rejected.append((positions, grid))
+        accepted.extend([(positions, other), (spatial, group)])
+    else:
+        products = assignment(RelatedObjectsType="PRODUCT")
+        rejected.append((products, cost))
+        accepted.extend([(products, other), (assignment(RelatedObjectsType="NOTDEFINED"), cost)])
+    if schema == "IFC2X3":
+        association = root("RelAssociates", RelatedObjects=[wall])
+        schedule = root("RelSchedulesCostItems", RelatedObjects=[cost], RelatingControl=root("CostSchedule"))
+        wrong = root("RelSchedulesCostItems", RelatedObjects=[cost], RelatingControl=root("WorkSchedule"))
+        another_cost = root("CostItem")
+        rejected.extend([(association, spatial), (schedule, wall), (wrong, another_cost)])
+        accepted.extend([(association, root("PropertySet")), (schedule, another_cost)])
+
+    with s.open_for_edit_bytes(f.to_string().encode()) as model:
+        before = model.save_buffered().bytes
+        revision = model.get_revision()
+        for rel, member in rejected:
+            with pytest.raises(s.IfcEditError):
+                model.update_relationship_members([
+                    dict(relationship=spatial.id(), add=[other.id()]),
+                    dict(relationship=rel.id(), add=[member.id()]),
+                ])
+            assert model.get_revision() == revision
+            assert model.save_buffered().bytes == before
+        for rel, member in accepted:
+            model.update_relationship_members([dict(relationship=rel.id(), add=[member.id()])])
+            assert rel.id() in model.referrers(member.id())
+            model.undo()
+        if schema != "IFC4X3_ADD2":
+            add = dict(relationship=products.id(), add=[other.id()])
+            remove = dict(relationship=products.id(), remove=[wall.id()])
+            for batch in ([add, remove], [remove, add],
+                          [dict(relationship=products.id(), add=[cost.id()]), remove,
+                           dict(relationship=products.id(), remove=[cost.id()]), add]):
+                model.update_relationship_members(batch)
+                assert [x.id for x in model.by_id(products.id()).RelatedObjects] == [other.id()]
+                model.undo()
