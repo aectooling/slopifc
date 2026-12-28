@@ -441,7 +441,7 @@ fn movableItem(analysis: anytype, item: pin.Row, rotation: ?*const Rotation, map
         if (position.kind != .ref) return false;
         const axis = try linked(analysis, item, 1) orelse return false;
         if (kind(p, axis) != .axis3) return false;
-        const local = try axisMatrix(p, axis, analysis) orelse return false;
+        const local = try axisMatrix(p, axis, analysis, false) orelse return false;
         if (may_retry and (local.m[8] != 0 or local.m[9] != 0 or local.m[11] != 0 or @abs(local.m[10]) != 1)) return false;
         if (!local.isIdentity()) {
             if (mapped.isIdentity()) {
@@ -502,7 +502,7 @@ fn mapLevel(analysis: anytype, item: pin.Row, map: pin.Row, rotating: bool) !?Ma
     try analysis.visit();
     const point = vector(p, target, 2, 3, null) orelse return null;
     const axis = try linked(analysis, map, 0) orelse return null;
-    const origin = try axisMatrix(p, axis, analysis) orelse return null;
+    const origin = try axisMatrix(p, axis, analysis, false) orelse return null;
     var operator = Mat4.identity();
     for (0..3) |i| {
         operator.m[4 * i + i] = factor;
@@ -560,22 +560,30 @@ fn movableShape(analysis: anytype, product: pin.Row, rows: u32, rotation: ?*cons
     return remaining == 0 and std.mem.allEqual(bool, frames.matched[0..rows], true);
 }
 
+const PlacementVector = struct {
+    values: Vec,
+    source: ?host.parser_lazy_value.Value = null,
+};
+
 fn vector(p: *const pin.Borrow, axis: pin.Row, index: u32, dim: usize, default: ?Vec) ?Vec {
+    return (readVector(p, axis, index, dim, default) orelse return null).values;
+}
+
+fn readVector(p: *const pin.Borrow, axis: pin.Row, index: u32, dim: usize, default: ?Vec) ?PlacementVector {
     const value = p.value(axis, &.{index}) catch return null;
-    if (value.kind == .omitted) return default;
+    if (value.kind == .omitted) return .{ .values = default orelse return null };
     if (value.kind != .ref) return null;
     const row = p.byId(value.ref) orelse return null;
     const expected: Kind = if (default == null) .point else .direction;
     if (kind(p, row) != expected) return null;
     const raw = p.attribute(row, 0) orelse return null;
-    const coordinates = host.parser_lazy_value.scan(raw) orelse return null;
-    if (coordinates.kind != .list or coordinates.childCount() != dim) return null;
-    const v = placement.coordinatesFromRaw(raw) orelse return null;
-    for (v) |component| if (!std.math.isFinite(component)) return null;
-    return v;
+    const coords = placement.coordinateList(raw, null) orelse return null;
+    if (coords.dimension != dim) return null;
+    for (coords.values) |component| if (!std.math.isFinite(component)) return null;
+    return .{ .values = coords.values, .source = host.parser_lazy_value.scan(raw) orelse return null };
 }
 
-fn axisMatrix(p: *const pin.Borrow, axis: pin.Row, budget: anytype) !?Mat4 {
+fn axisMatrix(p: *const pin.Borrow, axis: pin.Row, budget: anytype, comptime product_local: bool) !?Mat4 {
     const dim: usize = switch (kind(p, axis)) {
         .axis3 => 3,
         .axis2 => 2,
@@ -584,15 +592,32 @@ fn axisMatrix(p: *const pin.Borrow, axis: pin.Row, budget: anytype) !?Mat4 {
     // One point and at most two directions.
     if (comptime @TypeOf(budget) != @TypeOf(null)) for (0..dim) |_| try budget.visit();
     const point = vector(p, axis, 0, dim, null) orelse return null;
-    const z = if (dim == 3) vector(p, axis, 1, dim, .{ 0, 0, 1 }) orelse return null else Vec{ 0, 0, 1 };
-    const x = vector(p, axis, if (dim == 3) 2 else 1, dim, .{ 1, 0, 0 }) orelse return null;
+    const up = PlacementVector{ .values = .{ 0, 0, 1 } };
+    const axis_z = if (dim == 3) readVector(p, axis, 1, dim, up.values) orelse return null else up;
+    const ref_x = readVector(p, axis, if (dim == 3) 2 else 1, dim, .{ 1, 0, 0 }) orelse return null;
+    const z = axis_z.values;
+    const x = ref_x.values;
     // Match mapping.placement3Basis, including the renderer's rejection
     // of a short projected RefDirection. The compare reader accepts
     // shorter vectors, for which the rendered placement can be absent.
     const zn = vec.normalize(z) orelse return null;
     const xn = vec.normalize(vec.sub(x, vec.scale(zn, vec.dot(x, zn)))) orelse return null;
     if (@abs(vec.dot(xn, zn)) > vec.normalization_tolerance) return null;
-    return Mat4.fromBasis(.{ .origin = point, .x = xn, .y = vec.cross(zn, xn), .z = zn });
+    const projected = Mat4.fromBasis(.{ .origin = point, .x = xn, .y = vec.cross(zn, xn), .z = zn });
+    // Match mapping.localAxisTransform only for explicit product directions.
+    // Maps, solid positions and near-parallel pairs below the STEP cutoff
+    // use the validated projection above.
+    if (!product_local or ref_x.source == null or (dim == 3 and axis_z.source == null)) return projected;
+    const linear = host.geom_linear_axis;
+    const ref = linear.sourceDirection(ref_x.source.?, dim) orelse return null;
+    if (dim == 2) {
+        const dir = linear.reference2D(ref) orelse return null;
+        return Mat4.fromBasis(.{ .origin = point, .x = dir, .y = .{ -dir[1], dir[0], 0 }, .z = zn });
+    }
+    const normal = linear.sourceDirection(axis_z.source.?, dim) orelse return null;
+    var result = linear.orientation(normal, ref, false) orelse return projected;
+    for (point, 0..) |v, i| result.m[4 * i + 3] = v;
+    return result;
 }
 
 fn asMatrix(t: Transform) Mat4 {
@@ -612,7 +637,7 @@ fn resolve(p: *const pin.Borrow, product: pin.Row, budget: anytype) !?Transform 
         const local = p.byId(id) orelse return null;
         if (kind(p, local) != .local) return null;
         const axis = p.byId(reference(p, local, 1) orelse return null) orelse return null;
-        const basis = try axisMatrix(p, axis, budget) orelse return null;
+        const basis = try axisMatrix(p, axis, budget, true) orelse return null;
         result = basis.mul(result);
         const parent = p.value(local, &.{0}) catch return null;
         if (parent.kind == .omitted) {

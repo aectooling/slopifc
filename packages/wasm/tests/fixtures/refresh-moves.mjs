@@ -136,7 +136,7 @@ for (const worker of [false, true]) {
     const options = { curveQuality, modelOrigin: data.modelOrigin }
     let scene = await curves.openGeometryRefreshScene({ ...options, cacheState: 'snapshot', sceneProducts: 4 })
     await curves.commit([{ expressID: 59n, attribute: 0, value: {
-      kind: 'list', values: [1, 1, 1].map(value => ({ kind: 'real64', value })),
+      kind: 'list', values: [1, 1, 3].map(value => ({ kind: 'real64', value })),
     } }])
     const patch = await curves.refreshGeometry(scene, { scenePercent: 100 })
     assert.equal(patch.kind, 'patch')

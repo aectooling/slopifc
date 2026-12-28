@@ -642,3 +642,40 @@ test "refresh: patched scenes equal the full oracle and save/reopen" {
     try t.expectEqual([3]f64{ 0, 0, 0 }, s.scene.frame.?.reference);
     try t.expectEqual(frame.origin, s.scene.frame.?.origin);
 }
+
+test "refresh: cancellation in explicit product directions preserves a rotation" {
+    // #302 and #303 round to identical f64 ratios. Their STEP cross products
+    // differ enough to move a child 100 m along local X by about 2.91 mm.
+    const rows = comptime blk: {
+        @setEvalBranchQuota(5000);
+        var rows = sg.base_rows ++ [_][]const u8{
+            "#304=IFCCARTESIANPOINT((100000.,0.,0.));",
+            "#305=IFCAXIS2PLACEMENT3D(#304,$,$);",
+            "#306=IFCLOCALPLACEMENT($,#95);",
+            "#301=IFCDIRECTION((6000.,8000.,0.));",
+            "#302=IFCDIRECTION((6000.,8000.,1.1E-8));",
+            "#303=IFCDIRECTION((6000.0000000000004,8000.,1.1E-8));",
+        };
+        for (&rows) |*row| {
+            if (std.mem.startsWith(u8, row.*, "#94=")) row.* = "#94=IFCCARTESIANPOINT((2000.,3000.,-100000.));";
+            if (std.mem.startsWith(u8, row.*, "#96=")) row.* = "#96=IFCLOCALPLACEMENT(#306,#305);";
+            if (std.mem.startsWith(u8, row.*, "#95=")) row.* = "#95=IFCAXIS2PLACEMENT3D(#94,#301,#302);";
+        }
+        break :blk rows;
+    };
+    const s = try Session.open(document("IFC4", &rows));
+    defer s.deinit();
+    try s.registerInstances();
+    const model = s.model();
+    try model.overlay.begin();
+    try model.replace(95, "#95=IFCAXIS2PLACEMENT3D(#94,#301,#303);");
+    try commit(s);
+    const patch = try s.refreshNow();
+    defer patch.destroy();
+    const moves = patch.plan.moves orelse return error.TestUnexpectedResult;
+    try t.expectEqual(1, moves.rows.len);
+    var fresh = try s.oracle(patch.target.?);
+    defer fresh.render_storage.deinit(a);
+    const offset = 16 * moves.rows[0];
+    try t.expectEqualSlices(f32, fresh.render_storage.instance_matrices[offset..][0..16], &moves.matrices[0]);
+}

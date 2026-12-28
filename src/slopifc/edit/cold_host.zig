@@ -9,6 +9,7 @@ pub const fast_hash = @import("../fast_hash.zig");
 pub const geom_curve_quality = @import("../geom/curve_quality.zig");
 pub const geom_diagnostics = @import("../geom/diagnostics.zig");
 pub const geom = @import("../geom/geom.zig");
+pub const geom_linear_axis = @import("../geom/linear_axis.zig");
 pub const geom_mesh_cache = @import("../geom/mesh_cache.zig");
 pub const geom_prepared_geometry = @import("../geom/prepared_geometry.zig");
 pub const geom_revolution_limits = @import("../geom/revolution_limits.zig");

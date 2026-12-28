@@ -556,7 +556,7 @@ it('resamples a rotating column at the default chord boundary but can translate 
     const translation = moves(model.refreshGeometry(scene))
     expect([...translation.matrices.slice(12, 15)]).toEqual([1, 2, 3])
     scene = model.publishGeometryRefresh(scene, translation)
-    model.edit.commit([xyz(17n, 1, 1, 1)])
+    model.edit.commit([xyz(17n, 1, 1, 3)])
     const patch = model.refreshGeometry(scene)
     if (patch.kind !== 'patch') throw new Error(patch.kind)
     const oracle = model.prepareEditedGeometry(options).renderData
@@ -580,7 +580,7 @@ it('rechecks the segment cap for direct, mapped and nested items after rotation'
       const scene = model.openGeometryRefreshScene({
         ...options, modelOrigin: data.modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
       })
-      model.edit.commit([xyz(17n, 1, 1, 1)])
+      model.edit.commit([xyz(17n, 1, 1, 3)])
       const result = model.refreshGeometry(scene)
       expect(model.prepareEditedGeometry(options).renderData.instances.count).toBe(0)
       if (depth === 2) {
@@ -637,9 +637,66 @@ it('checks projected RefDirection in both revisions against the rendered basis',
   }
 })
 
-// Every individual projected X has a residual below 1e-10. The composed
-// X/Z dot exceeds the renderer's 1e-9 limit at the eleventh placement.
-function nestedPlate(depth: number, extra: 'none' | 'map' | 'solid' = 'none', reverse = false) {
+it('rounds an explicit 2D local rotation from the STEP ratios', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.open(document(`
+#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.125,2.);
+#11=IFCEXTRUDEDAREASOLID(#10,#3,#2,3.);
+#15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#11));
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#15));
+#17=IFCCARTESIANPOINT((0.,0.));
+#18=IFCDIRECTION((1.,0.));
+#19=IFCAXIS2PLACEMENT2D(#17,#18);
+#20=IFCLOCALPLACEMENT($,#19);
+#100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Plate',$,$,#20,#16,$,$);`))
+  try {
+    const data = model.prepareEditedGeometry().renderData
+    const options = { modelOrigin: data.modelOrigin }
+    const scene = model.openGeometryRefreshScene(options)
+    model.edit.commit([xyz(18n, 0.8660253865780591, 0.5000000298023224)])
+    const result = moves(model.refreshGeometry(scene))
+    const fresh = model.prepareEditedGeometry(options).renderData
+    expect(result.matrices).toEqual(fresh.instances.matrices)
+    model.discardGeometryRefresh(result)
+    model.closeGeometryRefreshScene(scene)
+  } finally { model.close() }
+})
+
+it('preserves STEP direction ratios when the edited axis nearly parallels the reference', async () => {
+  // Rounding the reference X to 60 before projection loses 1.09 mm at y = 50 m.
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.open(document(`
+#10=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.125,100.);
+#11=IFCEXTRUDEDAREASOLID(#10,#3,#2,3.);
+#15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#11));
+#16=IFCPRODUCTDEFINITIONSHAPE($,$,(#15));
+#17=IFCDIRECTION((0.,0.,1.));
+#18=IFCDIRECTION((60.000000000000003,80.,1.1E-10));
+#19=IFCAXIS2PLACEMENT3D(#1,#17,#18);
+#20=IFCLOCALPLACEMENT($,#19);
+#100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Plate',$,$,#20,#16,$,$);`))
+  try {
+    const options = { modelOrigin: [0, 0, 0] }
+    const data = model.prepareEditedGeometry(options).renderData
+    const scene = model.openGeometryRefreshScene({ modelOrigin: data.modelOrigin })
+    model.edit.commit([xyz(17n, 0.6, 0.8, 0)])
+    const result = moves(model.refreshGeometry(scene))
+    const fresh = model.prepareEditedGeometry(options).renderData
+    // Local Y is the normalized cross product (8.8e-11, -6.6e-11, -2.4e-15).
+    expect(fresh.instances.matrices[6]).toBeCloseTo(-2.4e-15 / 1.1e-10, 9)
+    expect(result.matrices).toEqual(fresh.instances.matrices)
+    model.discardGeometryRefresh(result)
+    model.closeGeometryRefreshScene(scene)
+  } finally { model.close() }
+})
+
+// The sine of the angle is ~1e-13, below the STEP direction cutoff.
+// The renderer falls back to projecting (1e6, 0, -9.49e-5) against
+// Z = (1, 0, -9.5e-11). In f64 the projection is (0, 0, 1e-7),
+// so X = (0, 0, 1). In the XZ plane the basis is [[0,1],[1,-e]]
+// for e = 9.5e-11. Its nth power has X/Z dot -n*e + O(e^3),
+// inside 1e-9 at ten placements and outside at eleven.
+function nestedPlate(depth: number, extra: 'none' | 'map' | 'solid' = 'none', reverse = false, axis = '1.,0.,-9.5E-11') {
   const chain = Array.from({ length: depth }, (_, i) =>
     `#${20 + i}=IFCLOCALPLACEMENT(${i ? '#' + (19 + i) : '$'},#19);`).join('\n')
   return document(`
@@ -647,11 +704,11 @@ function nestedPlate(depth: number, extra: 'none' | 'map' | 'solid' = 'none', re
 #11=IFCEXTRUDEDAREASOLID(#10,${extra === 'solid' ? '#41' : '#3'},#2,3.);
 #15=IFCSHAPEREPRESENTATION(#6,'Body','SweptSolid',(#11));
 #16=IFCPRODUCTDEFINITIONSHAPE($,$,(#${extra === 'map' ? 45 : 15}));
-#17=IFCDIRECTION((1.,0.,0.1));
-#18=IFCDIRECTION((${reverse ? '1.,0.,0.1000022' : '0.,1.,0.'}));
+#17=IFCDIRECTION((${axis}));
+#18=IFCDIRECTION((${reverse ? '1000000.,0.,-0.0000949' : '0.,1.,0.'}));
 #19=IFCAXIS2PLACEMENT3D(#1,#17,#18);
 ${chain}
-#40=IFCDIRECTION((1.,0.,0.1000022));
+#40=IFCDIRECTION((1000000.,0.,-0.0000949));
 #41=IFCAXIS2PLACEMENT3D(#1,#17,#40);
 ${extra === 'map' ? `#42=IFCREPRESENTATIONMAP(#41,#15);
 #43=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);
@@ -673,7 +730,7 @@ it('checks renderer rigidity after the entire placement chain and each local tra
       const scene = model.openGeometryRefreshScene({
         ...options, modelOrigin: data.modelOrigin, cacheState: stats.cacheEnabled ? 'enabled' : 'disabled', cacheBailedOut: stats.cacheBailedOut,
       })
-      model.edit.commit([reverse ? xyz(18n, 0, 1, 0) : xyz(18n, 1, 0, 0.1000022)])
+      model.edit.commit([reverse ? xyz(18n, 0, 1, 0) : xyz(18n, 1000000, 0, -0.0000949)])
       const patch = model.refreshGeometry(scene)
       const fresh = model.prepareEditedGeometry(options).renderData
       if (depth === 10 && extra === 'none') {
@@ -683,10 +740,8 @@ it('checks renderer rigidity after the entire placement chain and each local tra
       } else {
         if (patch.kind !== 'patch') throw new Error(`${depth}/${extra}: ${patch.kind}`)
         expect(patch.renderData!.instances.matrices).toEqual(fresh.instances.matrices)
-        if (depth === 11) {
-          expect(patch.removed).toEqual([100n])
-          expect(fresh.instances.count).toBe(0)
-        }
+        expect(patch.removed).toEqual(depth === 11 ? [100n] : [])
+        expect(fresh.instances.count).toBe(depth === 11 ? 0 : 1)
       }
       model.publishGeometryRefresh(scene, patch)
       model.closeGeometryRefreshScene(scene)
@@ -694,10 +749,51 @@ it('checks renderer rigidity after the entire placement chain and each local tra
   }
 })
 
+it('retains the orthogonal STEP basis across eleven local placements', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.open(nestedPlate(11, 'none', false, '1.,0.,0.1'))
+  try {
+    const options = { modelOrigin: [0, 0, 0] }
+    const data = model.prepareEditedGeometry(options).renderData
+    const scene = model.openGeometryRefreshScene({ modelOrigin: data.modelOrigin })
+    model.edit.commit([xyz(18n, 1, 0, 0.1000022)])
+    const patch = moves(model.refreshGeometry(scene))
+    apply(data, patch)
+    model.discardGeometryRefresh(patch)
+    model.closeGeometryRefreshScene(scene)
+    const fresh = model.prepareEditedGeometry(options).renderData
+    expect(fresh.instances.count).toBe(1)
+    // The XZ reflection squares to identity, leaving one copy at odd depth.
+    const k = 1 / Math.sqrt(1.01)
+    expect(fresh.instances.matrices[0]).toBe(Math.fround(-0.1 * k))
+    expect(fresh.instances.matrices[2]).toBe(Math.fround(k))
+    expect(data.instances.matrices).toEqual(fresh.instances.matrices)
+  } finally { model.close() }
+})
+
+it('uses the STEP direction when projection loses precision', async () => {
+  const runtime = await createSlopIfc({ wasmBinary })
+  const model = await runtime.open(nestedPlate(1, 'none', false, '1.,1.,0.'))
+  try {
+    const options = { modelOrigin: [0, 0, 0] }
+    const data = model.prepareEditedGeometry(options).renderData
+    const scene = model.openGeometryRefreshScene({ modelOrigin: data.modelOrigin })
+    model.edit.commit([xyz(18n, 800.000000002, 799.999999998, 2e-9)])
+    const patch = moves(model.refreshGeometry(scene))
+    const fresh = model.prepareEditedGeometry(options).renderData
+    // Subtracting the component along (1,1,0) leaves 2e-9 * (1,-1,1).
+    const x = Math.fround(1 / Math.sqrt(3))
+    expect(Array.from(fresh.instances.matrices.slice(0, 3))).toEqual([x, -x, x])
+    expect(patch.matrices).toEqual(fresh.instances.matrices)
+    model.discardGeometryRefresh(patch)
+    model.closeGeometryRefreshScene(scene)
+  } finally { model.close() }
+})
+
 it('accounts for the distance from the placement to a rebased solid or mapped item', async () => {
   const runtime = await createSlopIfc({ wasmBinary })
-  for (const mapped of [false, true]) {
-    // The two reference directions project onto +Z. A small residual
+  for (const mapped of [false, true]) for (const projected of [false, true]) {
+    // Only the below-cutoff pair falls back to projection. Its residual
     // along the placement axis moves this 1 mm plate by more than its
     // thickness if the transposed basis is used as an exact inverse.
     const model = await runtime.open(document(`
@@ -711,8 +807,8 @@ ${mapped ? `#36=IFCREPRESENTATIONMAP(#3,#15);
 #38=IFCMAPPEDITEM(#36,#37);
 #39=IFCSHAPEREPRESENTATION(#6,'Body','MappedRepresentation',(#38));` : ''}
 #16=IFCPRODUCTDEFINITIONSHAPE($,$,(${mapped ? '#39' : '#15'}));
-#17=IFCDIRECTION((1.,1.,0.));
-#18=IFCDIRECTION((1.,1.,0.0000032));
+#17=IFCDIRECTION((${projected ? '1.,0.,-9.5E-11' : '1.,1.,0.'}));
+#18=IFCDIRECTION((${projected ? '1000000.,0.,-0.0000949' : '1.,1.,0.0000032'}));
 #19=IFCAXIS2PLACEMENT3D(#1,#17,#18);
 #20=IFCLOCALPLACEMENT($,#19);
 #100=IFCPLATE('0YvctVUKr0kugbFTf53O9M',$,'Plate',$,$,#20,#16,$,$);`))
@@ -724,10 +820,14 @@ ${mapped ? `#36=IFCREPRESENTATIONMAP(#3,#15);
       })
       model.edit.commit([xyz(18n, 0, 0, 1)])
       const result = model.refreshGeometry(scene)
-      if (result.kind !== 'patch') throw new Error(result.kind)
       const oracle = model.prepareEditedGeometry({ modelOrigin: data.modelOrigin }).renderData
       expect(oracle.instances.count).toBe(1)
-      expect(result.renderData!.instances.matrices).toEqual(oracle.instances.matrices)
+      if (projected) {
+        if (result.kind !== 'patch') throw new Error(result.kind)
+        expect(result.renderData!.instances.matrices).toEqual(oracle.instances.matrices)
+      } else {
+        expect(moves(result).matrices).toEqual(oracle.instances.matrices)
+      }
       model.publishGeometryRefresh(scene, result)
       model.closeGeometryRefreshScene(scene)
     } finally { model.close() }
