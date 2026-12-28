@@ -26,7 +26,7 @@ pub const Asset = struct {
     mirrored: []const bool,
 };
 
-fn refs(g: *const Graph, ids: []const u64) ![]V {
+pub fn refs(g: *const Graph, ids: []const u64) ![]V {
     const vals = try g.a.alloc(V, ids.len);
     for (vals, ids) |*v, id| v.* = ref(id);
     return vals;
@@ -242,7 +242,7 @@ pub fn placeOccurrences(g: *const Graph, a: Asset, rows: []const V, ids: []u64, 
     }
 }
 
-fn label(g: *const Graph, id: u64, i: usize) !V {
+pub fn label(g: *const Graph, id: u64, i: usize) !V {
     return if (try common.readLabel(g, id, i)) |s| str(s) else .omitted;
 }
 

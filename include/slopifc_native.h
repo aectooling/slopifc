@@ -954,6 +954,11 @@ typedef struct {
 } SlopIfcEditTypedCreate;
 SlopIfcEditStatus slopifc_native_edit_create_typed(SlopIfcEditModel *, uint64_t token, const SlopIfcEditTypedCreate *, uint64_t count, uint64_t *ids, SlopIfcEditError **);
 SlopIfcEditStatus slopifc_native_edit_create_typed_at(SlopIfcEditModel *, uint64_t token, const SlopIfcEditTypedCreate *, uint64_t count, SlopIfcEditError **);
+#define SLOPIFC_EDIT_FEATURE_REPLACE_BODIES (UINT64_C(1) << 48)
+/* Stage one existing Body per product using triangle mesh item IDs from the
+ * transaction. All columns have count rows. NULL styles or zero entries inherit
+ * the first style. The result helper view reports staged removed IDs. */
+SlopIfcEditStatus slopifc_native_edit_stage_replace_bodies(SlopIfcEditModel *, uint64_t token, const uint64_t *products, const uint64_t *items, const uint64_t *styles, uint64_t count, SlopIfcEditResult **, SlopIfcEditError **);
 /* Indexed attribute writes inside the transaction, including rows it created. */
 SlopIfcEditStatus slopifc_native_edit_stage_attributes(SlopIfcEditModel *, uint64_t token, const SlopIfcAttributeEdit *, uint64_t count, SlopIfcEditError **);
 
