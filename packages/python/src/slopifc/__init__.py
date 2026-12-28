@@ -51,6 +51,7 @@ __all__ = [
     "BodyTable",
     "GeometryOptions",
     "GeometryBatchOptions",
+    "GeometryFrames",
     "GeometryIterator",
     "CurveQuality",
     "GeometryError",
@@ -657,6 +658,14 @@ class File:
         return prepare_geometry(self, options, copy=copy, workers=workers,
                                 implicit_instancing=implicit_instancing)
 
+    def prepare_geometry_frames(self, options: GeometryOptions | None = None, *,
+                                batches: GeometryBatchOptions | None = None, copy: bool = True,
+                                workers: int | None = None) -> GeometryFrames:
+        """Collect all iterator batches with their own origins. Retains the entire result."""
+        with self.iter_geometry(options, batches=batches, copy=copy, workers=workers) as iterator:
+            frames = tuple(iterator)
+            return GeometryFrames(frames, iterator.products, iterator.report)
+
     def iter_geometry(self, options: GeometryOptions | None = None, *, batches=None, copy: bool = True,
                       workers: int | None = None):
         """Pull owned geometry batches; use as a context manager to release early."""
@@ -1203,7 +1212,7 @@ def version() -> str:
 
 
 from .geometry import BodyTable, CurveQuality, Geometry, GeometryOptions, GeometryError, Mesh, ProductCounts
-from .geometry_batches import GeometryBatchOptions, GeometryIterator
+from .geometry_batches import GeometryBatchOptions, GeometryFrames, GeometryIterator
 from .edit_values import DERIVED, Enumeration, Logical, Real32, Ref
 from .edit import (
     BrepEncoding,

@@ -116,6 +116,42 @@ preempting an arbitrary CPU-only geometry operation.
 The [paired controls](../bench/review/2026-10-05/owned-batches/README.md) record
 default-path parity, first-batch latency, throughput and released/retained memory.
 
+## Keeping a whole route in Python
+
+Use `prepare_geometry_frames()` to collect the iterator in one call. It accepts
+the same options, filters, `batches`, `copy` and `workers` as `iter_geometry()`.
+The result owns a tuple of snapshots in pull order. Its `products` and
+`report` include the final pull, even when no frame was returned.
+
+```python
+with slopifc.open("route.ifc") as model:
+    route = model.prepare_geometry_frames(
+        slopifc.GeometryOptions(diagnostics="best_effort", diagnostic_capacity=64))
+
+if route.instance_count:
+    i = route.instance_count - 1
+    frame_index, local = route.locate_instance(i)
+    frame = route.frames[frame_index]
+    product = frame.entities.express_ids[frame.instances.entity_indices[local]]
+    mesh = route.instance_mesh(i)  # world coordinates in float64 metres
+```
+
+Global instance indices start at zero and follow frame order. Each frame
+keeps its own entity, mesh and material indices. Pass `world_coordinates=False`
+for coordinates relative to that frame. For camera-relative rendering, keep
+the camera position in float64 world metres. For each frame compute
+`(frame.model_origin - camera_world).astype("float32")` and add this offset
+once to the positions produced by its local instance matrices before applying
+the view rotation. Converting the world positions to float32 first loses precision.
+
+All frames stay in memory, including meshes repeated across frames.
+`copy=False` pins native buffers instead of copying them. Iterator budgets
+do not cap the retained total. Stream with `iter_geometry()` to release
+frames as you go. The spatial splitting limits above still apply, including
+byte-only boundaries in strict mode and the unchanged 1 mm check for a single
+wide product. `prepare_geometry()` continues to use one origin and can leave
+out distant parts. Check `products.left_out` for either API.
+
 ## Native and Python adapters
 
 The `slopifc_native_geometry_iterator_*` entrypoints in
