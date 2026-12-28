@@ -455,7 +455,27 @@ fn windowAssembly(g: *const Graph, id: u64, door: bool) !struct { window: Window
     const b = try openingBounds(g, opening, host, wall);
     return .{ .wall = wall, .window = .{ .window_id = id, .opening_id = opening, .wall_id = host, .offset_along_wall = b.offset, .sill_height = b.sill, .width = b.w, .height = b.h, .shared_representation = try shared(g, id, 6, &.{}), .shared_placement = try shared(g, id, 5, &.{}) } };
 }
-pub const WallUpdate = struct { wall_id: u64, start: ?XY = null, end: ?XY = null, base_z: ?f64 = null, thickness: ?f64 = null, height: ?f64 = null };
+pub const WallUpdate = struct {
+    wall_id: u64,
+    start: ?XY = null,
+    end: ?XY = null,
+    base_z: ?f64 = null,
+    thickness: ?f64 = null,
+    height: ?f64 = null,
+    /// Omission retains the bounded rejoin and propagation behaviour of #177.
+    joints: ?enum { keep, part } = null,
+};
+pub const WallUpdateResult = struct {
+    wall_id: u64,
+    opening_id: u64 = 0,
+    window_id: u64 = 0,
+    /// Geometrically changed neighbours, excluding the requested wall.
+    changed: []const u64,
+    /// Direct neighbours that could not follow an explicit keep request.
+    left_behind: []const u64,
+    /// All direct connections lost, including those explicitly parted.
+    parted_from: []const u64,
+};
 pub const WindowUpdate = struct { window_id: u64, offset_along_wall: ?f64 = null, sill_height: ?f64 = null, width: ?f64 = null, height: ?f64 = null };
 
 const FillPlacement = struct {
@@ -622,7 +642,7 @@ fn detectJoinMode(a: Wall, b: Wall, end_a: End, end_b: End) JoinMode {
     return if (butt_err + 1e-6 < miter_err) .l_butt else .l_miter;
 }
 
-fn collectJoints(g: *const Graph, id: u64, w: Wall) ![]const JointRecord {
+fn collectJoints(g: *const Graph, id: u64, w: Wall, include_unresolved: bool) ![]const JointRecord {
     var out: std.ArrayList(JointRecord) = .empty;
     for (try g.related(id, connection)) |r| {
         const a_id = try g.link(r, 5);
@@ -630,8 +650,23 @@ fn collectJoints(g: *const Graph, id: u64, w: Wall) ![]const JointRecord {
         if (a_id != id and b_id != id) continue;
         const wall_is_relating = a_id == id;
         const other_id = if (wall_is_relating) b_id else a_id;
-        const wall_end = existingEnd(g, r, id) catch continue;
-        const other_end = existingEnd(g, r, other_id) catch continue;
+        const own = existingEnd(g, r, id) catch null;
+        const partner = existingEnd(g, r, other_id) catch null;
+        if (own == null or partner == null) {
+            // NOTDEFINED gives no reliable end to trim. Explicit policies
+            // must report the parting without guessing either endpoint.
+            if (include_unresolved) try out.append(g.a, .{
+                .rel = r,
+                .other_id = other_id,
+                .wall_is_relating = wall_is_relating,
+                .wall_end = .ATPATH,
+                .other_end = .ATPATH,
+                .mode = .t_butt,
+            });
+            continue;
+        }
+        const wall_end = own.?;
+        const other_end = partner.?;
         const mode: JoinMode = if (recognizeWall(g, other_id)) |other|
             (if (wall_is_relating) detectJoinMode(w, other, wall_end, other_end) else detectJoinMode(other, w, other_end, wall_end))
         else |err| blk: {
@@ -650,19 +685,22 @@ fn collectJoints(g: *const Graph, id: u64, w: Wall) ![]const JointRecord {
     return out.items;
 }
 
-fn squareWallEnd(g: *const Graph, id: u64, end: End) !void {
-    if (end == .ATPATH) return;
-    const other = recognizeWall(g, id) catch |err| return if (err == error.OutOfMemory) err else {};
+fn squareWallEnd(g: *const Graph, id: u64, end: End, policy: enum { required, best_effort }) !bool {
+    if (end == .ATPATH) return false;
+    // Explicit part promises a clean end. Abort the transaction if the
+    // partner cannot be read safely, e.g. it also carries a Clearance shape.
+    const other = recognizeWall(g, id) catch |err| return if (policy == .required or err == error.OutOfMemory) err else false;
     var ends = other.ends;
     const slot: usize = @intFromBool(end == .ATEND);
-    if (near(ends.skew[slot], 0)) return;
+    if (near(ends.skew[slot], 0)) return false;
     ends.skew[slot] = 0;
     var changes = Replacements.begin(g);
     _ = try reshapeWall(g, &changes, .{ .wall_id = id }, other, ends, 0, true);
     try changes.finish(g);
+    return true;
 }
 
-fn validateTrim(g: *const Graph, id: u64, w: Wall, end: End, s: f64, skew: f64, scale: f64) !void {
+fn validateTrim(g: *const Graph, id: u64, w: Wall, end: End, s: f64, skew: f64, scale: f64, follower: bool) !void {
     if (end == .ATPATH) return;
     var ends = w.ends;
     const start = end == .ATSTART;
@@ -680,12 +718,16 @@ fn validateTrim(g: *const Graph, id: u64, w: Wall, end: End, s: f64, skew: f64, 
         try transformClipInPlace(g.a, clip, w, f.origin, f.x);
     }
     try activePlanes(g.a, &ends, f.length, w.thickness, w.height, scale);
+    // Mirror the read-only prerequisites of reshapeWall before either end
+    // is written. A valid IFC filling can have no usable local placement.
+    if (follower) _ = try readAxisInfo(g, id);
     for (w.opening_ids) |oid| {
         var b = try openingBounds(g, oid, id, w);
         b.offset -= start_shift;
         if (!safeAlong(b, f.length, ends.skew)) return error.JoinClipsOpening;
         try fits(b, f.length, w.height);
         try openingClearance(g.a, b, w.thickness, ends, scale);
+        if (follower) _ = try captureFills(g, oid);
     }
 }
 
@@ -708,7 +750,7 @@ fn proposedCorners(w: Wall, end: End, s: f64, skew: f64) [4]XY {
     return pts;
 }
 
-fn checkPartnerSiblingOverlap(g: *const Graph, partner_id: u64, edited_id: u64, edited_corners: *const [4]XY, skip_rel: u64) !bool {
+fn checkPartnerSiblingOverlap(g: *const Graph, partner_id: u64, edited_id: u64, edited_corners: *const [4]XY, skip_rel: u64, elevation: ?*const Wall) !bool {
     for (try g.related(partner_id, connection)) |r| {
         if (r == skip_rel) continue;
         const ra = try g.link(r, 5);
@@ -716,14 +758,57 @@ fn checkPartnerSiblingOverlap(g: *const Graph, partner_id: u64, edited_id: u64, 
         if (ra != partner_id and rb != partner_id) continue;
         const sibling_id = if (ra == partner_id) rb else ra;
         if (sibling_id == edited_id) continue;
-        const sibling = recognizeWall(g, sibling_id) catch |err| return if (err == error.OutOfMemory) err else false;
+        const sibling = recognizeWall(g, sibling_id) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            if (elevation == null) return false;
+            continue;
+        };
+        if (elevation) |w| {
+            if (@max(w.base_z, sibling.base_z) >= @min(w.base_z + w.height, sibling.base_z + sibling.height)) continue;
+        }
         const sibling_corners = sibling.corners();
         if (try hasAreaOverlap(g.a, edited_corners, &sibling_corners)) return true;
     }
     return false;
 }
 
-fn tryRejoin(g: *const Graph, updated_id: u64, j: JointRecord, start_changed: bool, end_changed: bool, thick_changed: bool) !bool {
+// Intersect the stem's cut face with the finite host side it abuts. An
+// oblique cut can miss that side even when the axes cross inside the host.
+fn teeContact(host: *const [4]XY, axis: XY, stem: *const [4]XY, end: End) bool {
+    if (end == .ATPATH) return false;
+    const left = common.cross(axis, common.sub(stem[1], stem[0])) * end.away() > 0;
+    const origin = host[if (left) 3 else 0];
+    const length = common.dot(axis, common.sub(host[if (left) 2 else 1], origin));
+    const a = common.sub(stem[if (end == .ATSTART) 0 else 1], origin);
+    const b = common.sub(stem[if (end == .ATSTART) 3 else 2], origin);
+    if (@abs(common.cross(axis, a)) > 1e-6 or @abs(common.cross(axis, b)) > 1e-6) return false;
+    const x = common.dot(axis, a);
+    const y = common.dot(axis, b);
+    return @min(length, @max(x, y)) - @max(0, @min(x, y)) > 1e-9;
+}
+
+// The opposite end stays fixed. Check every branch against the proposed
+// footprint without propagating changes to a second ring of neighbours.
+fn preservesOtherJoints(g: *const Graph, j: JointRecord, wall: Wall, corners: *const [4]XY) !bool {
+    if (j.other_end == .ATPATH) return true;
+    for (try g.related(j.other_id, connection)) |r| {
+        if (r == j.rel) continue;
+        const a = try g.link(r, 5);
+        const b = try g.link(r, 6);
+        if (a != j.other_id and b != j.other_id) continue;
+        const end = existingEnd(g, r, j.other_id) catch return false;
+        if (end == j.other_end) return false;
+        if (end != .ATPATH) continue;
+        const stem_id = if (a == j.other_id) b else a;
+        const stem_end = existingEnd(g, r, stem_id) catch return false;
+        const stem = recognizeWall(g, stem_id) catch |err| return if (err == error.OutOfMemory) err else false;
+        if (!teeContact(corners, wall.x_dir[0..2].*, &stem.corners(), stem_end)) return false;
+    }
+    return true;
+}
+
+fn tryRejoin(g: *const Graph, updated_id: u64, j: JointRecord, start_changed: bool, end_changed: bool, thick_changed: bool, keep: bool) !bool {
+    if (keep and (updated_id == j.other_id or (j.wall_end == .ATPATH and j.other_end == .ATPATH))) return false;
     const ids = [2]u64{
         if (j.wall_is_relating) updated_id else j.other_id,
         if (j.wall_is_relating) j.other_id else updated_id,
@@ -764,7 +849,9 @@ fn tryRejoin(g: *const Graph, updated_id: u64, j: JointRecord, start_changed: bo
             // do not snap it back; drop the joint cleanly instead.
             const endpoint: f64 = if (e == .ATSTART) 0 else w.length;
             if (@abs(s - endpoint) > (ha + hb) / sine + 1e-6) return false;
-        } else {
+        } else if (!keep or k == updated_idx) {
+            // An explicitly connected follower can extend along its own line
+            // farther than the proximity limit used to establish a new join.
             if (s < -extension or s > w.length + extension) return false;
         }
     }
@@ -779,12 +866,21 @@ fn tryRejoin(g: *const Graph, updated_id: u64, j: JointRecord, start_changed: bo
     }
     const context = try ctx.resolve(g, a.storey_id);
     for (walls, ids, ends, stations, skews) |w, id, e, s, sk| {
-        validateTrim(g, id, w, e, s, sk, context.metres_per_unit) catch |err| return if (err == error.OutOfMemory) err else false;
+        validateTrim(g, id, w, e, s, sk, context.metres_per_unit, keep and id != updated_id) catch |err| return if (err == error.OutOfMemory) err else false;
     }
-    // Reject thickening either a corner wall or a T-stem into a sibling wall joined to the same partner.
-    if (thick_changed) {
-        const updated_corners = proposedCorners(walls[updated_idx], ends[updated_idx], stations[updated_idx], skews[updated_idx]);
-        if (try checkPartnerSiblingOverlap(g, ids[1 - updated_idx], ids[updated_idx], &updated_corners, j.rel)) {
+    if (keep or thick_changed) {
+        var corners: [2][4]XY = undefined;
+        for (walls, ends, stations, skews, &corners) |w, e, s, sk, *pts| pts.* = proposedCorners(w, e, s, sk);
+        if (keep and tee) {
+            const host: usize = @intFromBool(ends[1] == .ATPATH);
+            if (!teeContact(&corners[host], walls[host].x_dir[0..2].*, &corners[1 - host], ends[1 - host])) return false;
+        }
+        const other = 1 - updated_idx;
+        if (keep and !try preservesOtherJoints(g, j, walls[other], &corners[other])) return false;
+        // Moving a terminating wall into a sibling is as ambiguous as
+        // thickening it into that sibling. Abort the requested edit atomically.
+        const moved_end = keep and j.wall_end != .ATPATH and (start_changed or end_changed);
+        if ((thick_changed or moved_end) and try checkPartnerSiblingOverlap(g, ids[other], updated_id, &corners[updated_idx], j.rel, if (keep) &walls[updated_idx] else null)) {
             return error.AmbiguousWallJunction;
         }
     }
@@ -814,7 +910,18 @@ fn wallGeometryChanged(a: Wall, b: Wall) bool {
         !near(a.ends.skew[1], b.ends.skew[1]);
 }
 
-pub fn updateWall(g: *const Graph, i: WallUpdate) !Ids {
+fn sortedIds(ids: []u64) []const u64 {
+    std.sort.heap(u64, ids, {}, std.sort.asc(u64));
+    var n: usize = 0;
+    for (ids) |id| {
+        if (n != 0 and ids[n - 1] == id) continue;
+        ids[n] = id;
+        n += 1;
+    }
+    return ids[0..n];
+}
+
+pub fn updateWall(g: *const Graph, i: WallUpdate) !WallUpdateResult {
     @branchHint(.cold);
     errdefer g.o.?.abort();
     try g.requireSchema();
@@ -824,15 +931,38 @@ pub fn updateWall(g: *const Graph, i: WallUpdate) !Ids {
     const thick_changed = i.thickness != null and !near(i.thickness.?, w.thickness);
     const z_changed = (i.base_z != null and !near(i.base_z.?, w.base_z)) or (i.height != null and !near(i.height.?, w.height));
     const plan_changed = start_changed or end_changed or thick_changed;
-    const initial_joints = if (plan_changed or z_changed) try collectJoints(g, i.wall_id, w) else &.{};
-    var ends = w.ends;
-    if (plan_changed) ends.skew = .{ 0, 0 };
-    var changes = Replacements.begin(g);
-    const result = try reshapeWall(g, &changes, i, w, ends, 0, false);
-    try changes.finish(g);
-    if (initial_joints.len != 0) {
-        var queue: std.ArrayList(PendingJoint) = .empty;
+    const part = i.joints == .part;
+    const keep = i.joints == .keep;
+    const initial_joints = if (plan_changed or z_changed or part) try collectJoints(g, i.wall_id, w, i.joints != null) else &.{};
+    if (keep) {
+        var claimed = [2]bool{ false, false };
         for (initial_joints) |j| {
+            if (j.wall_end == .ATPATH) continue;
+            const slot = @intFromBool(j.wall_end == .ATEND);
+            if (claimed[slot]) return error.AmbiguousWallJunction;
+            claimed[slot] = true;
+        }
+    }
+    var changed: std.ArrayList(u64) = .empty;
+    var parted: std.ArrayList(u64) = .empty;
+    var ends = w.ends;
+    if (plan_changed or part) ends.skew = .{ 0, 0 };
+    var changes = Replacements.begin(g);
+    _ = try reshapeWall(g, &changes, i, w, ends, 0, false);
+    try changes.finish(g);
+    if (part) {
+        try removeConnections(g, i.wall_id);
+        for (initial_joints) |j| {
+            try parted.append(g.a, j.other_id);
+            if (try squareWallEnd(g, j.other_id, j.other_end, .required)) try changed.append(g.a, j.other_id);
+        }
+    } else if (initial_joints.len != 0) {
+        var queue: std.ArrayList(PendingJoint) = .empty;
+        // Resolve the edited wall's ends before checking stems against its
+        // final extent. Leave the original traversal order alone by default.
+        const passes: usize = if (keep) 2 else 1;
+        for (0..passes) |pass| for (initial_joints) |j| {
+            if (keep and @intFromBool(j.wall_end == .ATPATH) != pass) continue;
             try queue.append(g.a, .{
                 .updated_id = i.wall_id,
                 .j = j,
@@ -840,7 +970,7 @@ pub fn updateWall(g: *const Graph, i: WallUpdate) !Ids {
                 .end_changed = end_changed,
                 .thick_changed = thick_changed,
             });
-        }
+        };
         var idx: usize = 0;
         var visits: std.AutoHashMapUnmanaged(u64, u32) = .empty;
         while (idx < queue.items.len) : (idx += 1) {
@@ -854,6 +984,8 @@ pub fn updateWall(g: *const Graph, i: WallUpdate) !Ids {
                 seen_rel.value_ptr.* += 1;
             }
             const item_plan_changed = item.start_changed or item.end_changed or item.thick_changed;
+            // A vertical edit cannot change the cut in plan. Retain existing
+            // joins (including custom angles) while elevations still overlap.
             if (!item_plan_changed) {
                 const updated = recognizeWall(g, item.updated_id) catch |err| return if (err == error.OutOfMemory) err else continue;
                 if (recognizeWall(g, item.j.other_id)) |other| {
@@ -867,14 +999,15 @@ pub fn updateWall(g: *const Graph, i: WallUpdate) !Ids {
                 if (err == error.OutOfMemory) return err;
                 break :blk null;
             };
-            const partner_other_joints: []const JointRecord = if (before_other) |bo|
-                try collectJoints(g, item.j.other_id, bo)
+            const partner_other_joints: []const JointRecord = if (!keep and before_other != null)
+                try collectJoints(g, item.j.other_id, before_other.?, false)
             else
                 &.{};
-            if (try tryRejoin(g, item.updated_id, item.j, item.start_changed, item.end_changed, item.thick_changed)) {
+            if (try tryRejoin(g, item.updated_id, item.j, item.start_changed, item.end_changed, item.thick_changed, keep)) {
                 if (before_other) |bo| {
                     if (recognizeWall(g, item.j.other_id)) |after_other| {
                         if (wallGeometryChanged(bo, after_other)) {
+                            if (item.j.other_id != i.wall_id) try changed.append(g.a, item.j.other_id);
                             const p_start_changed = !near(bo.start_local[0], after_other.start_local[0]) or !near(bo.start_local[1], after_other.start_local[1]);
                             const p_end_changed = !near(bo.end_local[0], after_other.end_local[0]) or !near(bo.end_local[1], after_other.end_local[1]);
                             for (partner_other_joints) |pj| {
@@ -895,11 +1028,23 @@ pub fn updateWall(g: *const Graph, i: WallUpdate) !Ids {
                 continue;
             }
             try g.o.?.delete(g.base, try deps.properties.rowFor(g.o.?, g.base, item.j.rel));
-            try squareWallEnd(g, item.j.other_id, item.j.other_end);
-            try squareWallEnd(g, item.updated_id, item.j.wall_end);
+            if (item.updated_id == i.wall_id) try parted.append(g.a, item.j.other_id);
+            if (item.j.other_id == i.wall_id) try parted.append(g.a, item.updated_id);
+            // A failed keep leaves the neighbour's complete shape untouched,
+            // even if its old cut was oblique.
+            if (!keep and try squareWallEnd(g, item.j.other_id, item.j.other_end, .best_effort) and item.j.other_id != i.wall_id)
+                try changed.append(g.a, item.j.other_id);
+            if (try squareWallEnd(g, item.updated_id, item.j.wall_end, .best_effort) and item.updated_id != i.wall_id)
+                try changed.append(g.a, item.updated_id);
         }
     }
-    return result;
+    const parted_from = sortedIds(parted.items);
+    return .{
+        .wall_id = i.wall_id,
+        .changed = sortedIds(changed.items),
+        .left_behind = if (keep) parted_from else &.{},
+        .parted_from = parted_from,
+    };
 }
 
 fn transformClipInPlace(a: std.mem.Allocator, p: *Plane, w: Wall, new_origin: Vec3, new_x: Vec3) !void {
@@ -1199,7 +1344,7 @@ pub noinline fn recognizeWallDetails(g: *const Graph, id: u64) !WallDetails {
 pub noinline fn unjoinWall(g: *const Graph, id: u64) !common.SingleId {
     errdefer g.o.?.abort();
     const w = try recognizeWall(g, id);
-    const joints = try collectJoints(g, id, w);
+    const joints = try collectJoints(g, id, w, false);
     try removeConnections(g, id);
     var ends = w.ends;
     ends.skew = .{ 0, 0 };
@@ -1207,7 +1352,7 @@ pub noinline fn unjoinWall(g: *const Graph, id: u64) !common.SingleId {
     if (!std.meta.eql(ends.skew, w.ends.skew)) _ = try reshapeWall(g, &changes, .{ .wall_id = id }, w, ends, 0, true);
     try changes.finish(g);
     for (joints) |j| {
-        try squareWallEnd(g, j.other_id, j.other_end);
+        _ = try squareWallEnd(g, j.other_id, j.other_end, .best_effort);
     }
     return .{ .id = id };
 }

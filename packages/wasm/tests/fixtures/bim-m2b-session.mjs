@@ -92,6 +92,30 @@ try {
   await session.unjoinWall(a)
   assert.deepEqual((await session.recognizeWallDetails(a)).connectedWallIds, [])
   assert.equal((await session.recognizeWallDetails(a)).endSkew, 0)
+
+  const corridor = await wall([0, 6000], [9000, 6000])
+  const free = await wall([2000, 6000], [2000, 11000])
+  const blocked = await wall([4000, 6000], [4000, 11000])
+  for (const wallBId of [free, blocked]) await session.joinWalls({ wallAId: corridor, wallBId, mode: 't_butt' })
+  const { doorId } = await session.placeHostedDoor({
+    wallId: blocked, offsetAlongWall: 100, width: 800, height: 2000, frameWidth: 50, frameDepth: 80, name: 'Door',
+  })
+  const move = { wallId: corridor, start: [0, 6600], end: [9000, 6600], joints: 'keep' }
+  await refused(() => session.updateWall({ ...move, joints: 'cut' }), 'invalid_value')
+  const revision = await session.getRevision()
+  const pending = session.updateWall(move, { expectedRevision: revision })
+  move.joints = 'part'
+  assert.deepEqual(await pending, {
+    revision: revision + 1n, wallId: corridor, changed: [free], leftBehind: [blocked], partedFrom: [blocked],
+  })
+  assert.equal((await session.recognizeWall(free)).startLocal[1], 6700)
+  assert.equal((await session.recognizeWall(blocked)).startLocal[1], 6100)
+  assert.equal((await session.recognizeHostedDoor(doorId)).offsetAlongWall, 100)
+  assert.deepEqual((await session.recognizeWallDetails(blocked)).connectedWallIds, [])
+  await session.undo()
+  assert.equal((await session.recognizeWall(free)).startLocal[1], 6100)
+  assert.deepEqual((await session.recognizeWallDetails(blocked)).connectedWallIds, [corridor])
+  assert.deepEqual((await session.updateWall(move)).partedFrom, [free, blocked])
 } finally {
   session.dispose()
 }

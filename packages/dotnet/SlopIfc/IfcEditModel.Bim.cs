@@ -42,7 +42,16 @@ public sealed record IfcBimResult(JsonElement Output, IfcMutationResult? Mutatio
     /// <summary>Read an array of IDs in result order, such as <c>ids</c> from a storey move.</summary>
     public IReadOnlyList<ulong> Ids(string field = "ids") =>
         Output.GetProperty(field).EnumerateArray().Select(item => item.GetUInt64()).ToArray();
+
+    /// <summary>Boundary joints removed by MoveElements, in relation ID order.</summary>
+    public IReadOnlyList<IfcPartedJoint> Parted() =>
+        Output.GetProperty("parted").EnumerateArray().Select(item => new IfcPartedJoint(
+            item.GetProperty("relation_id").GetUInt64(), item.GetProperty("moved_id").GetUInt64(),
+            item.GetProperty("outside_id").GetUInt64())).ToArray();
 }
+
+/// <summary>A removed path relation and its moving and stationary endpoints.</summary>
+public readonly record struct IfcPartedJoint(ulong RelationId, ulong MovedId, ulong OutsideId);
 
 /// <summary>Slab uses supported by the shared BIM builder.</summary>
 public enum IfcSlabType { Floor, Roof, Landing, BaseSlab, NotDefined }
@@ -398,6 +407,15 @@ public sealed partial class IfcEditModel
         {
             ["ids"] = ids.ToArray(), ["storey_id"] = storeyId, ["keep"] = keep,
         }, randomBytes, expectedRevision, cancellationToken);
+
+    /// <summary>Translate roots and owned dependents in world axes and project units.
+    /// Internal joints and both end cuts survive. See <see cref="IfcBimResult.Parted"/> for removed joints.</summary>
+    public IfcBimResult MoveElements(IReadOnlyList<ulong> ids, (double X, double Y, double Z) by,
+        ulong? expectedRevision = null, CancellationToken cancellationToken = default) =>
+        Command("move_elements", new()
+        {
+            ["ids"] = ids.ToArray(), ["by"] = new[] { by.X, by.Y, by.Z },
+        }, null, expectedRevision, cancellationToken);
 
     /// <summary>Joins two walls at a corner or tee. <paramref name="mode"/> is <c>auto</c>, <c>l_miter</c>,
     /// <c>l_butt</c> or <c>t_butt</c>. The result has <c>wall_a_id</c>, <c>wall_b_id</c> and <c>connection_id</c>.</summary>

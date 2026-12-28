@@ -133,6 +133,32 @@ When creating a wall, slab, space, roof or gable roof, pass
 Matching case-sensitive names and colours share a surface style in the
 editing session. Omit the name to share an unnamed style by colour.
 
+### Update a joined wall
+
+```ts
+const { changed, leftBehind, partedFrom } = model.edit.updateWall({
+  wallId: corridor, start: [0, 525], end: [9000, 525], joints: 'keep',
+})
+```
+
+`'keep'` extends or trims directly joined walls along their axes where possible.
+Their openings stay in place. A neighbour that cannot follow, for example
+because a door would no longer fit, keeps its shape and loses the join.
+`'part'` disconnects all direct joins. Omit `joints` to retain the existing
+distance limit and propagation rules for rejoining.
+
+Each update is one undoable revision and returns three sorted arrays of wall IDs (`bigint[]`).
+
+- `changed` lists other walls whose geometry changed.
+- `leftBehind` lists neighbours that could not follow a `'keep'` request.
+- `partedFrom` lists all disconnected neighbours, including those in `leftBehind`.
+
+Local and worker sessions use `await session.updateWall(...)`.
+
+To [move a group together](docs/move-elements.md), use
+`model.edit.moveElements({ ids: walls, by: [1000, 0, 0] })`. Internal joints
+survive. The result lists removed boundary joints in `parted`.
+
 ### Compare revisions in a session
 
 Use `session.compare({ from: 'saved', to: 'current' })` to compare the last
