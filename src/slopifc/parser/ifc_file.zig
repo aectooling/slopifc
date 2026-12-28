@@ -1212,6 +1212,37 @@ pub const IfcFile = struct {
         return @call(.always_inline, loadDependencyProjectionFrom, .{ self, Rows{ .store = store, .context = context, .rowForId = rowForId }, store.schema(), seeds, false });
     }
 
+    // Legacy georeferencing needs inverse links. Include only relationships
+    // naming a project/site, and follow only RelatingPropertyDefinition.
+    // Traversing RelatedObjects would pull unrelated products and geometry
+    // into the projection. Site records themselves are leaves.
+    fn legacyDefinition(rows: anytype, row: u32) !?u32 {
+        const record = rows.recordAt(row) orelse return Error.MalformedToken;
+        const start = findArgsOpen(record) orelse return Error.MalformedToken;
+        var tokens = Tokenizer.init(record[start..]);
+        var owner = false;
+        var depth: usize = 0;
+        var attribute: usize = 0;
+        while (true) switch (try tokens.next()) {
+            .eof => return null,
+            .l_paren => depth += 1,
+            .r_paren => if (depth == 0) return null else {
+                depth -= 1;
+            },
+            .comma => if (depth == 1) {
+                attribute += 1;
+            },
+            .ref_ => |raw| {
+                if (attribute != 4 and attribute != 5) continue;
+                const id = Tokenizer_.parseU64Decimal(raw) orelse continue;
+                if (attribute == 5) return if (owner) rows.find(id) else null;
+                const name = rows.typeAt(rows.find(id) orelse continue) orelse continue;
+                if (std.mem.eql(u8, name, "IFCPROJECT") or std.mem.eql(u8, name, "IFCSITE")) owner = true;
+            },
+            else => {},
+        };
+    }
+
     /// `loadDependencyProjection` over any row source in saved order, such as
     /// a pinned live revision. `rows` provides `count()`, `typeAt(row)`,
     /// `recordAt(row)` and `find(id)`. With `skip_inactive`, a row whose type
@@ -1222,9 +1253,22 @@ pub const IfcFile = struct {
         defer selected.deinit(self.allocator);
         var pending: std.ArrayList(u32) = .empty;
         defer pending.deinit(self.allocator);
+        const legacy_map = Schema.forName(schema) == .ifc2x3 and for (seeds) |seed| {
+            if (std.mem.eql(u8, seed, "IFCMAPCONVERSION")) break true;
+        } else false;
         for (0..rows.count()) |row| {
             const name = rows.typeAt(row) orelse if (skip_inactive) continue else return Error.MalformedToken;
             for (seeds) |seed| if (std.mem.eql(u8, name, seed)) {
+                if (legacy_map and std.mem.eql(u8, seed, "IFCSITE")) {
+                    try selected.put(self.allocator, @intCast(row), {});
+                    break;
+                }
+                if (legacy_map and std.mem.eql(u8, seed, "IFCRELDEFINESBYPROPERTIES")) {
+                    const definition = try legacyDefinition(rows, @intCast(row)) orelse break;
+                    try selected.put(self.allocator, @intCast(row), {});
+                    try pending.append(self.allocator, definition);
+                    break;
+                }
                 try pending.append(self.allocator, @intCast(row));
                 break;
             };

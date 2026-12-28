@@ -34,7 +34,7 @@ Allocation failure is an API error; malformed georeferencing produces a report.
 ## Choosing an operation
 
 `operations` preserves each declared `IfcMapConversion`,
-`IfcMapConversionScaled`, or `IfcRigidOperation`. Each has an ID, source and
+`IfcMapConversionScaled`, `IfcRigidOperation`, or IFC2X3 `ePSet_MapConversion`. Each has an ID, source and
 target IDs, project ownership, projected CRS fields, raw STEP arguments, parsed
 numeric parameters, units, and one of these statuses:
 
@@ -49,7 +49,7 @@ Every other status has a `reason` and null matrices. `reason` strings may grow a
 coverage expands. Missing conversion data never yields an identity transform.
 An empty `operations` array means no supported kind of coordinate-operation
 record was declared; it does not establish that the model is georeferenced.
-`schema_supported` is false for IFC2X3, missing schemas, and unknown schemas.
+`schema_supported` is false for missing and unknown schemas.
 
 There is no automatically selected global operation. Match the representation's
 `ContextOfItems` to `contexts[].id`, then use its `root_context_id` to find the
@@ -65,6 +65,32 @@ parameters mean absent, nonnumeric, nonfinite, or outside the supported typed
 coordinate subset; consult status and raw data.
 For unsupported CRS-to-CRS chains, `source_context_id` retains the declared
 SourceCRS ID even though it does not identify an engineering context.
+
+## IFC2X3 property sets
+
+The reader pairs `ePSet_MapConversion` and `ePSet_ProjectedCRS` attached by
+`IfcRelDefinesByProperties` to the **same** project or site. A site requires
+a single project in the file. The source is that project's unique root
+`Model` context. Site placement, latitude and longitude do not supply another
+transform. Competing project and site conversions for one context are
+ambiguous. A missing CRS or missing CRS Name is invalid. A CRS alone creates
+no operation. Other schemas ignore these sets.
+
+The operation type is `ePSet_MapConversion`. Its `id` and `raw_arguments`
+belong to the conversion set and `target_crs_id` identifies the CRS set.
+Name, Description, GeodeticDatum, VerticalDatum, MapProjection and MapZone
+come from text properties. MapUnit is a label, so `crs.map_unit_id` is null.
+Use `target_metres_per_unit` for the output unit. Supported labels include
+METRE, MILLIMETRE and FOOT (international foot). An absent MapUnit inherits
+the project length unit. Unknown labels yield an unsupported operation.
+
+Eastings, Northings and OrthogonalHeight must be `IfcLengthMeasure` single
+values. Each explicit Unit overrides the project length unit for that
+property. The returned parameters and matrices express all three offsets in
+the target unit. For example, with a millimetre project and METRE target,
+an Eastings value of 500000 without Unit and 500 with an explicit metre Unit
+both give 500. The optional `IfcReal` axis components and Scale are unitless.
+A scale of 0.001 maps one millimetre to 0.001 metres in this example.
 
 ## Matrix and unit composition
 
@@ -136,8 +162,8 @@ than assuming a conversion. Its parsed values appear in `first_coordinate`,
 `second_coordinate`, and `height`; map-conversion parameter fields remain null.
 Omitted height remains null in metadata even though the matrix uses zero.
 
-Angular rigid coordinates, CRS-to-CRS operation chains, geographic projection between
-CRSs, and IFC2X3 legacy georeferencing property sets are unsupported. This API
+Angular rigid coordinates, CRS-to-CRS operation chains and geographic projection
+between CRSs are unsupported. This API
 does not validate the entire IFC file or claim an EPSG identifier matches its
 descriptive fields. Geometry support for grid/linear placements is separate.
 

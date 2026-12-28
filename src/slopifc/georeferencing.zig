@@ -76,6 +76,11 @@ pub const Report = struct {
     }
 };
 
+pub fn isLegacy(name: []const u8) bool {
+    const schema = registry.find(name) orelse return false;
+    return schema.release == .ifc2x3_tc1;
+}
+
 const operation_types = [_][]const u8{ "IFCMAPCONVERSION", "IFCMAPCONVERSIONSCALED", "IFCRIGIDOPERATION", "IFCCOORDINATEOPERATION" };
 
 /// Owned metadata survives file closure. Only allocation failure is an API error;
@@ -86,7 +91,7 @@ pub fn read(allocator: std.mem.Allocator, file: *const IfcFile) std.mem.Allocato
     const a = arena.allocator();
     const declared = file.header.schemaName();
     const schema = if (declared) |name| registry.find(name) else null;
-    const supported = if (schema) |s| s.release != .ifc2x3_tc1 else false;
+    const legacy = if (schema) |s| s.release == .ifc2x3_tc1 else false;
     var contexts: std.ArrayList(Context) = .empty;
     for ([_][]const u8{ "IFCGEOMETRICREPRESENTATIONCONTEXT", "IFCGEOMETRICREPRESENTATIONSUBCONTEXT" }) |kind| {
         var it = file.byType(kind);
@@ -99,29 +104,27 @@ pub fn read(allocator: std.mem.Allocator, file: *const IfcFile) std.mem.Allocato
             });
         }
     }
-    // Count source operations once, including unsupported operations. Selecting
-    // one of multiple operations for a context would silently choose a CRS.
-    var counts: std.AutoHashMapUnmanaged(u64, usize) = .empty;
-    for (operation_types) |kind| {
-        var it = file.byType(kind);
-        while (it.next()) |operation| if (operation.refIdAt(0)) |source| {
-            const entry = try counts.getOrPut(a, source);
-            if (!entry.found_existing) entry.value_ptr.* = 0;
-            entry.value_ptr.* += 1;
-        };
-    }
     var operations: std.ArrayList(Operation) = .empty;
     for (operation_types) |kind| {
         var it = file.byType(kind);
         while (it.next()) |operation| {
-            var result = try inspectOperation(a, file, operation, if (schema) |s| s.release else null);
-            if (operation.refIdAt(0)) |source| if ((counts.get(source) orelse 0) > 1) {
-                result.status = .ambiguous;
-                result.reason = "multiple_operations_for_source";
-                result.map_from_model_units = null;
-                result.map_from_model_metres = null;
-            };
-            try operations.append(a, result);
+            try operations.append(a, try inspectOperation(a, file, operation, if (schema) |s| s.release else null));
+        }
+    }
+    if (legacy) try @import("georeferencing_legacy.zig").append(a, file, &operations);
+    // Count every declared operation, including invalid and unsupported ones.
+    // A second declaration must never silently select the first CRS.
+    var counts: std.StringHashMapUnmanaged(usize) = .empty;
+    for (operations.items) |op| {
+        const entry = try counts.getOrPut(a, op.source_context_id orelse continue);
+        if (!entry.found_existing) entry.value_ptr.* = 0;
+        entry.value_ptr.* += 1;
+    }
+    for (operations.items) |*op| {
+        if (counts.get(op.source_context_id orelse continue).? > 1) {
+            op.* = rejected(op.*, .ambiguous, "multiple_operations_for_source");
+            op.map_from_model_units = null;
+            op.map_from_model_metres = null;
         }
     }
     // Allocate before copying the arena into the result: a node allocated
@@ -131,7 +134,7 @@ pub fn read(allocator: std.mem.Allocator, file: *const IfcFile) std.mem.Allocato
     const operation_rows = try operations.toOwnedSlice(a);
     return .{ .arena = arena, .data = .{
         .schema = schema_name,
-        .schema_supported = supported,
+        .schema_supported = schema != null,
         .contexts = context_rows,
         .operations = operation_rows,
     } };
@@ -158,7 +161,7 @@ fn rootContext(file: *const IfcFile, context: Entity) ?Entity {
     return if (parent.isType("IFCGEOMETRICREPRESENTATIONCONTEXT")) parent else null;
 }
 
-fn trueNorth(file: *const IfcFile, context: Entity) ?[2]f64 {
+pub fn trueNorth(file: *const IfcFile, context: Entity) ?[2]f64 {
     const north = file.refAt(context, 5) orelse return null;
     if (!north.isType("IFCDIRECTION")) return null;
     const ratios = north.listAt(0) orelse return null;
@@ -228,10 +231,7 @@ fn inspectOperation(a: std.mem.Allocator, file: *const IfcFile, entity: Entity, 
     const target_unit_value = crs.valueAt(6) orelse return rejected(result, .invalid, "invalid_map_unit");
     const target_unit = if (target_unit_value == .omitted) source_unit else units.resolveNamedLengthStrict(file, target_unit_value.asRef() orelse return rejected(result, .invalid, "invalid_map_unit")) orelse return rejected(result, .invalid, "invalid_map_unit");
     result.target_metres_per_unit = target_unit.scale_to_metres;
-    const wcs_id = context.refIdAt(4) orelse return rejected(result, .invalid, "invalid_world_coordinate_system");
-    const placement = file.byId(wcs_id) orelse return rejected(result, .invalid, "invalid_world_coordinate_system");
-    if (!placement.isType(if (dimension == 3) "IFCAXIS2PLACEMENT3D" else "IFCAXIS2PLACEMENT2D")) return rejected(result, .invalid, "invalid_world_coordinate_system");
-    const wcs = mapping.strictAxisPlacementTransform(file, wcs_id) orelse return rejected(result, .invalid, "invalid_world_coordinate_system");
+    const wcs = worldPlacement(file, context, dimension) orelse return rejected(result, .invalid, "invalid_world_coordinate_system");
     result.true_north = trueNorth(file, context);
     if (rigid) {
         if (typedNumber(entity, 2, "IFCPLANEANGLEMEASURE") != null and typedNumber(entity, 3, "IFCPLANEANGLEMEASURE") != null)
@@ -258,11 +258,26 @@ fn inspectOperation(a: std.mem.Allocator, file: *const IfcFile, entity: Entity, 
         result.status = .supported;
         return result;
     }
-    const east = number(entity, 2) orelse return rejected(result, .invalid, "invalid_parameters");
-    const north = number(entity, 3) orelse return rejected(result, .invalid, "invalid_parameters");
-    const height = number(entity, 4) orelse return rejected(result, .invalid, "invalid_parameters");
-    var ax = optionalNumber(entity, 5, 1) orelse return rejected(result, .invalid, "invalid_parameters");
-    var ay = optionalNumber(entity, 6, 0) orelse return rejected(result, .invalid, "invalid_parameters");
+    if (optionalNumber(entity, 5, 1) == null or optionalNumber(entity, 6, 0) == null or optionalNumber(entity, 7, 1) == null)
+        return rejected(result, .invalid, "invalid_parameters");
+    return mapConversion(result, wcs, scaled);
+}
+
+pub fn worldPlacement(file: *const IfcFile, context: Entity, dimension: f64) ?Mat4 {
+    const wcs_id = context.refIdAt(4) orelse return null;
+    const placement = file.byId(wcs_id) orelse return null;
+    if (!placement.isType(if (dimension == 3) "IFCAXIS2PLACEMENT3D" else "IFCAXIS2PLACEMENT2D")) return null;
+    return mapping.strictAxisPlacementTransform(file, wcs_id);
+}
+
+pub fn mapConversion(operation: Operation, wcs: Mat4, scaled: bool) Operation {
+    var result = operation;
+    const p = result.parameters;
+    const east = p.eastings orelse return rejected(result, .invalid, "invalid_parameters");
+    const north = p.northings orelse return rejected(result, .invalid, "invalid_parameters");
+    const height = p.orthogonal_height orelse return rejected(result, .invalid, "invalid_parameters");
+    var ax = p.x_axis_abscissa orelse 1;
+    var ay = p.x_axis_ordinate orelse 0;
     const axis_magnitude = @max(@abs(ax), @abs(ay));
     if (axis_magnitude == 0) return rejected(result, .invalid, "invalid_axis");
     ax /= axis_magnitude;
@@ -270,16 +285,16 @@ fn inspectOperation(a: std.mem.Allocator, file: *const IfcFile, entity: Entity, 
     const axis_length = @sqrt(ax * ax + ay * ay);
     ax /= axis_length;
     ay /= axis_length;
-    const scale = optionalNumber(entity, 7, 1) orelse return rejected(result, .invalid, "invalid_parameters");
+    const scale = p.scale orelse 1;
     if (scale == 0) return rejected(result, .invalid, "invalid_scale");
-    const fx = if (scaled) number(entity, 8) orelse return rejected(result, .invalid, "invalid_factors") else 1;
-    const fy = if (scaled) number(entity, 9) orelse return rejected(result, .invalid, "invalid_factors") else 1;
-    const fz = if (scaled) number(entity, 10) orelse return rejected(result, .invalid, "invalid_factors") else 1;
+    const fx = if (scaled) p.factor_x orelse return rejected(result, .invalid, "invalid_factors") else 1;
+    const fy = if (scaled) p.factor_y orelse return rejected(result, .invalid, "invalid_factors") else 1;
+    const fz = if (scaled) p.factor_z orelse return rejected(result, .invalid, "invalid_factors") else 1;
     if (fx == 0 or fy == 0 or fz == 0) return rejected(result, .invalid, "invalid_factors");
     const conversion: Mat4 = .{ .m = .{ scale * fx * ax, -scale * fy * ay, 0, east, scale * fx * ay, scale * fy * ax, 0, north, 0, 0, scale * fz, height, 0, 0, 0, 1 } };
     const from_units = Mat4.mul(conversion, wcs.invertOrthonormal());
     var inverse_units = Mat4.identity();
-    inverse_units.m[0] = 1 / source_unit.scale_to_metres;
+    inverse_units.m[0] = 1 / result.project_metres_per_unit.?;
     inverse_units.m[5] = inverse_units.m[0];
     inverse_units.m[10] = inverse_units.m[0];
     const from_metres = Mat4.mul(from_units, inverse_units);
@@ -295,7 +310,7 @@ fn inspectOperation(a: std.mem.Allocator, file: *const IfcFile, entity: Entity, 
     return result;
 }
 
-fn rejected(result: Operation, status: Status, reason: []const u8) Operation {
+pub fn rejected(result: Operation, status: Status, reason: []const u8) Operation {
     var copy = result;
     copy.status = status;
     copy.reason = reason;
@@ -304,7 +319,7 @@ fn rejected(result: Operation, status: Status, reason: []const u8) Operation {
 fn rigidLength(entity: Entity, index: usize) ?f64 {
     return typedNumber(entity, index, "IFCLENGTHMEASURE");
 }
-fn typedNumber(entity: Entity, index: usize, name: []const u8) ?f64 {
+pub fn typedNumber(entity: Entity, index: usize, name: []const u8) ?f64 {
     const v = entity.valueAt(index) orelse return null;
     if (v != .typed_wrapper) return null;
     const w = v.typed_wrapper;
@@ -320,7 +335,7 @@ fn optionalNumber(entity: Entity, index: usize, default: f64) ?f64 {
     const value = entity.valueAt(index) orelse return null;
     return if (value == .omitted) default else number(entity, index);
 }
-fn idString(a: std.mem.Allocator, id: u64) ![]const u8 {
+pub fn idString(a: std.mem.Allocator, id: u64) ![]const u8 {
     return a.print("{d}", .{id});
 }
 fn refString(a: std.mem.Allocator, entity: Entity, index: usize) !?[]const u8 {
@@ -401,4 +416,19 @@ test "rigid translation composes inverse rotated WCS in inherited millimetres" {
     const json = try fileJson(std.testing.allocator, &file);
     defer std.testing.allocator.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "first_coordinate") != null);
+}
+
+test "IFC2X3 project property sets place the control point independently of true north" {
+    var file = try parser.parseBytes(std.testing.allocator, @embedFile("testing/georeferencing-ifc2x3.ifc.txt"), "map.ifc");
+    var report = try read(std.testing.allocator, &file);
+    defer report.deinit();
+    file.deinit();
+    try std.testing.expect(report.data.schema_supported);
+    try std.testing.expectEqual(1, report.data.operations.len);
+    const op = report.data.operations[0];
+    try std.testing.expectEqual(Status.supported, op.status);
+    try std.testing.expectEqualStrings("ePSet_MapConversion", op.operation_type);
+    try std.testing.expectEqualStrings("EPSG:4095", op.crs.?.name.?);
+    try std.testing.expectEqual([2]f64{ 0.6, 0.8 }, op.true_north.?);
+    try expectPoint(.{ 651283.4, 1172346.8, 6 }, transformed(op.map_from_model_metres.?, .{ 10, 0, 0 }));
 }
