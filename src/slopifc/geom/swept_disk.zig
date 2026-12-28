@@ -609,8 +609,18 @@ fn straightGrade(r: *Reader, solid: Entity, rail: Entity, stations: *std.ArrayLi
     }
     const first = stations.items[0];
     const last = stations.items[1];
-    const direction = unit(vec.sub(last.point, first.point)) orelse return r.bad(rail.id, .invalid_dimension);
-    if (vec.distance(direction, first.incoming) > 1e-10 or vec.distance(direction, last.incoming) > 1e-10) return r.unsupported(rail.id, .unsupported_curve);
+    // Compare analytical directions independently of survey-coordinate
+    // subtraction. Check the displacement in length units so endpoint
+    // rounding cannot be amplified by normalizing a short trim.
+    const tangent = first.incoming;
+    if (vec.distance(tangent, last.incoming) > 1e-10) return r.unsupported(rail.id, .unsupported_curve);
+    const run = vec.length(.{ tangent[0], tangent[1], 0 });
+    if (!(run > 0)) return r.bad(rail.id, .invalid_direction);
+    const length = (range[1] - range[0]) / run;
+    const delta = vec.sub(last.point, first.point);
+    if (!(vec.length(delta) > 0)) return r.bad(rail.id, .invalid_dimension);
+    const tolerance = @import("../analytic/curves.zig").lengthTolerance(&.{ first.point, last.point }, length);
+    if (vec.distance(delta, vec.scale(tangent, length)) > tolerance) return r.unsupported(rail.id, .unsupported_curve);
 }
 
 fn splineStations(r: *Reader, solid: Entity, rail: Entity, radius: f64, quality: ?quality_mod.Resolved, stations: *std.ArrayListUnmanaged(Station)) Error!void {
@@ -1086,7 +1096,7 @@ fn collectSweep(r: *Reader, alloc: std.mem.Allocator, solid: Entity, transform: 
     return .{ .verts = verts, .tris = tris, .verts_are_welded = true };
 }
 
-fn transport(x: V, from: V, to: V) ?V {
+pub fn transport(x: V, from: V, to: V) ?V {
     const cosine = vec.dot(from, to);
     if (cosine < -0.999999) return null;
     const cross = vec.cross(from, to);

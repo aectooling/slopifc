@@ -94,6 +94,8 @@ Things that work today, and things that don't, listed by feature area.
   placements. On a chain, supply one placement at each vertex in order.
   The loft joins corresponding points in the supplied section planes
   with straight edges. An edge that folds behind either plane is rejected.
+  The profile axes may turn with the bend. Additional roll relative to
+  parallel transport between consecutive section normals is unsupported.
   Tapered revolutions interpolate compatible profiles on the same side of
   the axis for partial turns. These use the sectioned-solid loft checks.
   Support for a surface in a solid does not imply that the same surface can

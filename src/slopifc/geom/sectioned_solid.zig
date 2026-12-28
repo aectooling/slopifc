@@ -475,11 +475,24 @@ pub noinline fn build(file: *const parser.IfcFile, a: A, item: Entity, quality: 
                     const delta = vec.sub(points[k + 1], points[k]);
                     const tangent = vec.normalize(delta) orelse return error.MalformedGeometry;
                     const length = vec.distance(points[k], points[k + 1]);
-                    const along = if (points.len == 2) vec.dot(vec.sub(origin, points[k]), tangent) else if (i == 0) @as(f64, 0) else length;
-                    if (along < 0 or along > length or vec.distance(origin, vec.add(points[k], vec.scale(tangent, along))) > mapping.sourceTolerance(file, &.{ origin, points[k] }, length)) return error.MalformedGeometry;
+                    const along = if (points.len == 2) std.math.clamp(vec.dot(vec.sub(origin, points[k]), tangent), 0, length) else if (i == 0) @as(f64, 0) else length;
+                    // Check the distance to the bounded segment. Projection at
+                    // the endpoint can exceed its length by a rounding step.
+                    if (vec.distance(origin, vec.add(points[k], vec.scale(tangent, along))) > mapping.sourceTolerance(file, &.{ origin, points[k] }, length)) return error.MalformedGeometry;
                     station.* = limit + along;
                     if (points.len != 2) limit = station.*;
                     basis.* = Frame.fromBasis(.{ .origin = origin, .x = local.transformVec(.{ 0, 0, 1 }), .y = local.transformVec(.{ 1, 0, 0 }), .z = local.transformVec(.{ 0, 1, 0 }) });
+                    if (i > 0) {
+                        // The profile-space wall checks assume no relative roll.
+                        // Remove the bend before comparing the transverse axes.
+                        const prev = frames[i - 1];
+                        const transported = @import("swept_disk.zig").transport(
+                            prev.transformVec(.{ 0, 1, 0 }),
+                            prev.transformVec(.{ 1, 0, 0 }),
+                            basis.transformVec(.{ 1, 0, 0 }),
+                        ) orelse return error.UnsupportedEntity;
+                        if (vec.distance(transported, basis.transformVec(.{ 0, 1, 0 })) > 1e-10) return error.UnsupportedEntity;
+                    }
                 }
                 if (points.len == 2) limit = vec.distance(points[0], points[1]);
                 path = .{ .joints = .{ .stations = stations, .frames = frames, .explicit = true } };

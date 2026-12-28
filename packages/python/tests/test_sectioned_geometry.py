@@ -9,7 +9,7 @@ import slopifc
 from slopifc import Enumeration as E, Ref, TypedValue as T
 
 
-def _mesh(tmp_path, build, representation="AdvancedSweptSolid", *, rejected=False, quality=slopifc.CurveQuality.adaptive()):
+def _mesh(tmp_path, build, representation="AdvancedSweptSolid", *, rejected=None, quality=slopifc.CurveQuality.adaptive()):
     path = tmp_path / "section.ifc"
     with slopifc.create("IFC4X3_ADD2") as model:
         body = Ref(model.bootstrap("case").created_ids.bootstrap.body_context)
@@ -34,7 +34,7 @@ def _mesh(tmp_path, build, representation="AdvancedSweptSolid", *, rejected=Fals
         g = file.prepare_geometry(options)
         if rejected:
             assert not len(g.instances.entity_indices)
-            assert any(r["reason"] == "unsupported_item" for r in g.report["records"])
+            assert any(r["reason"] == rejected for r in g.report["records"])
             return
         assert not g.report["records"], g.report
         mesh = g.instance_mesh(0)
@@ -99,7 +99,7 @@ def test_longitudinal_offset_stays_unsupported(tmp_path):
         line = new("IfcPolyline", [point(0, 0, 0), point(4, 0, 0)])
         return _solid(new, line, [(0,), (4, None, None, 1.)])
 
-    _mesh(tmp_path, build, rejected=True)
+    _mesh(tmp_path, build, rejected="unsupported_item")
 
 
 def test_sectioned_surface_offset_area(tmp_path):
@@ -169,15 +169,67 @@ def test_distance_rails(tmp_path, kind):
         assert np.isclose(v[:, 0], 2.).any()
 
 
-@pytest.mark.parametrize("start,end", [(None, None), (20., 60.)])
-def test_constant_grade_disk(tmp_path, start, end):
+def _single_spine(new, point, end, start_axes, end_axes, placement_end=None):
+    p, q = point(0, 0, 0), point(*end)
+    segment = new("IfcCompositeCurveSegment", E("DISCONTINUOUS"), True, new("IfcPolyline", [p, q]))
+    rail = new("IfcCompositeCurve", [segment], False)
+    box = new("IfcRectangleProfileDef", E("AREA"), None, None, 0.4, 0.4)
+    places = [new("IfcAxis2Placement3D", p, *start_axes),
+              new("IfcAxis2Placement3D", placement_end or q, *end_axes)]
+    return new("IfcSectionedSpine", rail, [box, box], places)
+
+
+@pytest.mark.parametrize("degrees", [-15, -1, 1, 15, 90, 180])
+def test_spine_twist_is_diagnosed(tmp_path, degrees):
+    def build(new, point, direction):
+        a = math.radians(degrees)
+        up = direction(0, 0, 1)
+        return _single_spine(new, point, (0, 0, 2), (up, direction(1, 0, 0)),
+                             (up, direction(math.cos(a), math.sin(a), 0)))
+
+    _mesh(tmp_path, build, "SectionedSpine", rejected="unsupported_item")
+
+
+@pytest.mark.parametrize("beyond", [0., 0.01])
+def test_inclined_spine_endpoint(tmp_path, beyond):
+    def build(new, point, direction):
+        axes = (direction(2, 0, 3), direction(0, 1, 0))
+        return _single_spine(new, point, (2, 0, 3), axes, axes, point(2 + 2 * beyond, 0, 3 + 3 * beyond))
+
+    if beyond:
+        _mesh(tmp_path, build, "SectionedSpine", rejected="invalid_geometry")
+        return
+    v, t = _mesh(tmp_path, build, "SectionedSpine")
+    assert _volume(v, t) == pytest.approx(0.16 * math.sqrt(13), rel=2e-6)
+
+
+@pytest.mark.parametrize("angle", [0.2, 0.4])
+def test_turned_spine_endpoint(tmp_path, angle):
+    def build(new, point, direction):
+        c, s = math.cos(angle), math.sin(angle)
+        return _single_spine(new, point, (2 - 2 * c, 0, 2 * s),
+                             (direction(0, 0, 1), direction(1, 0, 0)),
+                             (direction(s, 0, c), direction(c, 0, -s)))
+
+    v, t = _mesh(tmp_path, build, "SectionedSpine")
+    assert _volume(v, t) == pytest.approx(0.16 * 2 * math.sin(angle), rel=2e-6)
+
+
+@pytest.mark.parametrize("start,end,origin", [(None, None, None), (20., 60., None), (20., 21., 0.), (20., 21., 5e6)])
+def test_constant_grade_disk(tmp_path, start, end, origin):
+    offset = np.array([origin or 0., origin or 0., 0.])
+    heading = np.array([1., 0., 0.] if origin is None else [0.6, 0.8, 0.])
+
     def build(new, point, direction):
         line = new("IfcLine", point(0, 0), new("IfcVector", direction(1, 0), 1.))
 
         def segments(fall):
             result = []
             for x, span, code in [(0., 100., "CONTINUOUS"), (100., 0., "DISCONTINUOUS")]:
-                place = new("IfcAxis2Placement2D", point(x, -x * fall), direction(1, -fall))
+                if fall:
+                    place = new("IfcAxis2Placement2D", point(x, -x * fall), direction(1, -fall))
+                else:
+                    place = new("IfcAxis2Placement2D", point(*(offset + x * heading)[:2]), direction(*heading[:2]))
                 result.append(new("IfcCurveSegment", E(code), place, T("IfcLengthMeasure", 0.),
                                   T("IfcLengthMeasure", span * math.hypot(1, fall)), line))
             return result
@@ -189,8 +241,9 @@ def test_constant_grade_disk(tmp_path, start, end):
     v, t = _mesh(tmp_path, build)
     lo, hi = start or 0., end or 100.
     for x in (lo, hi):
-        cap = v[np.abs(v[:, 0] - x) < 0.01]
-        np.testing.assert_allclose((cap.min(0) + cap.max(0)) / 2, [x, 0, -0.02 * x], atol=5e-6)
+        local = v - offset
+        cap = local[np.abs(local @ heading - x) < 0.01]
+        np.testing.assert_allclose((cap.min(0) + cap.max(0)) / 2, x * heading + [0, 0, -0.02 * x], atol=5e-6, rtol=0)
     length = (hi - lo) * math.hypot(1, 0.02)
     # Adaptive sampling gives 32 sides for a 100 mm radius at 0.5 mm sagitta.
     polygon_area = 16 * 0.1**2 * math.sin(math.tau / 32)
