@@ -14,6 +14,7 @@ const Span = abi.Span;
 const Render = abi.RenderDescriptor;
 const limit: u64 = 128 << 20;
 const host = struct {
+    extern fn slopifc_wasm_edit_clash_translations(u32, u32, *Span) i32;
     extern fn slopifc_wasm_render_descriptor(u32, *u32) i32;
     extern fn slopifc_wasm_semantic_index_descriptor(u32, *u32) i32;
     extern fn slopifc_wasm_entity_line(u32, u32, *Span) i32;
@@ -35,7 +36,7 @@ comptime {
 const Block = struct { data: []align(8) u8, adopted: bool = false };
 // A v2 upload carries one source and, at reserved, an optional second
 // RenderDescriptor offset in the same owned block. Metadata is read once.
-const Source = struct { desc: Model, render: Render, second: ?Render = null, hold: compare.Hold = .none, sealed: u32 = 0, semantic: ?*const abi.SemanticIndexDescriptor = null };
+const Source = struct { translations: [2]Span = .{ .{}, .{} }, desc: Model, render: Render, second: ?Render = null, hold: compare.Hold = .none, sealed: u32 = 0, semantic: ?*const abi.SemanticIndexDescriptor = null };
 const Job = struct { id: u32, counter: Counter, arena: std.heap.ArenaAllocator, result: engine.Result, digests: []groups.ModelDigest, ingest_ns: u64, detect_ns: u64, output: []u8 = &.{} };
 const Scene = struct {
     id: u32,
@@ -154,6 +155,13 @@ fn hasSealedSource() bool {
     return host.slopifc_wasm_model_info(abi.model_handle, &info) == 0 and info.state == @backingInt(abi.State.sealed);
 }
 pub export fn slopifc_wasm_edit_clash_scene_add_buffers(key: u32, d: *align(1) const Model, view: u32) i32 {
+    return addBuffers(key, d, view, null);
+}
+/// Session-only sidecars live in the same owned block as the render columns.
+pub export fn slopifc_wasm_edit_clash_scene_add_prepared(key: u32, d: *align(1) const Model, view: u32, offsets: u32) i32 {
+    return addBuffers(key, d, view, offsets);
+}
+fn addBuffers(key: u32, d: *align(1) const Model, view: u32, offsets: ?u32) i32 {
     if (badPtr(Model, d)) return fail(error.InvalidPointer);
     const s = scene(key) orelse return fail(error.UnknownScene);
     const b = s.block(d.block) orelse return fail(error.UnknownBuffer);
@@ -168,8 +176,15 @@ pub export fn slopifc_wasm_edit_clash_scene_add_buffers(key: u32, d: *align(1) c
     }
     const second = if (d.reserved == 0) null else (slice(Render, .{ .ptr = d.reserved, .len = 1 }, b.data) catch |e| return fail(e))[0];
     const render = slice(Render, .{ .ptr = d.render, .len = 1 }, b.data) catch |e| return fail(e);
+    var translations: [2]Span = .{ .{}, .{} };
+    if (offsets) |ptr| {
+        const spans = slice(Span, .{ .ptr = ptr, .len = 2 }, b.data) catch |e| return fail(e);
+        translations = spans[0..2].*;
+        if (translations[0].len != @as(u64, render[0].instance_count) * 3 or
+            translations[1].len != (if (second) |r| @as(u64, r.instance_count) * 3 else 0)) return fail(error.InvalidColumn);
+    }
     const hold: compare.Hold = if (view == 0) .none else compare.bind(abi.model_handle, .{ .kind = compare.endpoint_view, .id = view }) catch |e| return fail(e);
-    append(s, .{ .desc = d.*, .render = render[0], .second = second, .hold = hold }) catch |e| {
+    append(s, .{ .translations = translations, .desc = d.*, .render = render[0], .second = second, .hold = hold }) catch |e| {
         hold.release();
         return fail(e);
     };
@@ -183,7 +198,11 @@ pub export fn slopifc_wasm_edit_clash_scene_add_sealed(key: u32, handle: u32, op
     var ptr: u32 = 0;
     var sem: u32 = 0;
     if (host.slopifc_wasm_render_descriptor(handle, &ptr) != 0 or host.slopifc_wasm_semantic_index_descriptor(handle, &sem) != 0) return fail(error.UnpreparedModel);
-    append(s, .{ .desc = .{ .version = 1, .size = 48, .model = opt.model, .block = 0, .render = ptr, .meta = .{}, .edges = .{}, .digest = .{} }, .render = @as(*const Render, @ptrFromInt(ptr)).*, .sealed = handle, .semantic = @ptrFromInt(sem) }) catch |e| return fail(e);
+    var offsets: Span = .{};
+    if (host.slopifc_wasm_edit_clash_translations(handle, 0, &offsets) != 0) return fail(error.UnpreparedModel);
+    const render = @as(*const Render, @ptrFromInt(ptr)).*;
+    if (offsets.len != @as(u64, render.instance_count) * 3) return fail(error.InvalidColumn);
+    append(s, .{ .translations = .{ offsets, .{} }, .desc = .{ .version = 1, .size = 48, .model = opt.model, .block = 0, .render = ptr, .meta = .{}, .edges = .{}, .digest = .{} }, .render = render, .sealed = handle, .semantic = @ptrFromInt(sem) }) catch |e| return fail(e);
     return 0;
 }
 fn slice(comptime T: type, sp: Span, b: ?[]const u8) ![]const T {
@@ -227,11 +246,11 @@ fn load(s: *Scene, src: Source, sets: ?*const Sets, meshes: *std.ArrayList(t.Mes
     }
     const plan: representations.Plan = .{ .a = .{}, .b = .{}, .separate = src.second != null };
     c.req.flags = plan.flags(c.req.flags);
-    try loadRender(src.render, plan.first(), d, b, digest, sets, meshes, products, a, c);
-    if (src.second) |second| try loadRender(second, plan.second().?, d, b, digest, sets, meshes, products, a, c);
+    try loadRender(src.render, src.translations[0], plan.first(), d, b, digest, sets, meshes, products, a, c);
+    if (src.second) |second| try loadRender(second, src.translations[1], plan.second().?, d, b, digest, sets, meshes, products, a, c);
     return finishLoad(src, b, digest, first_product, products, excluded, a, c);
 }
-fn loadRender(r: Render, pass: representations.Pass, d: Model, b: ?[]const u8, digest: []const u8, sets: ?*const Sets, meshes: *std.ArrayList(t.Mesh), products: *std.ArrayList(t.Product), a: std.mem.Allocator, c: *t.Control) !void {
+fn loadRender(r: Render, translations: Span, pass: representations.Pass, d: Model, b: ?[]const u8, digest: []const u8, sets: ?*const Sets, meshes: *std.ArrayList(t.Mesh), products: *std.ArrayList(t.Product), a: std.mem.Allocator, c: *t.Control) !void {
     const sealed = b == null;
     const ng = r.geometry_count;
     const ni = r.instance_count;
@@ -276,6 +295,7 @@ fn loadRender(r: Render, pass: representations.Pass, d: Model, b: ?[]const u8, d
     const gi = try col(u32, r.instance_geometry_indices, b, ni);
     const ei = try col(u32, r.instance_entity_indices, b, ni);
     const matrices = try col(f32, r.instance_matrices, b, try std.math.mul(usize, ni, 16));
+    const offsets = if (translations.len == 0) &.{} else try col(f64, translations, b, try std.math.mul(usize, ni, 3));
     if (r.instance_flags.len != 0) {
         const flags = try col(u8, r.instance_flags, b, ni);
         try engine.joinFacePartitions(a, meshes.items[base..], gi, flags, ei, matrices, c);
@@ -296,6 +316,10 @@ fn loadRender(r: Render, pass: representations.Pass, d: Model, b: ?[]const u8, d
             const p: t.V = .{ m[k * 4], m[k * 4 + 1], m[k * 4 + 2] };
             if (!finite(p)) return error.InvalidMatrix;
             if (k == 3) matrix.offset = p else matrix.cols[k] = p;
+        }
+        if (offsets.len != 0) {
+            matrix.offset = offsets[3 * i ..][0..3].*;
+            if (!finite(matrix.offset)) return error.InvalidMatrix;
         }
         const set = if (sets) |v| v.bits(d.model, ids[ei[i]]) else 3;
         var prod = (try pass.instance(.{ .id = ids[ei[i]], .model = d.model, .set = set, .origin = origin, .geometry = gi[i], .matrix = matrix, .digest = digest }, base)) orelse continue;

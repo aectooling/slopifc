@@ -33,6 +33,7 @@ const character_decoder = @import("parser/character_decoder.zig");
 const Encoding = character_decoder.Encoding;
 
 pub const Options = struct {
+    clash_translations: bool = false,
     flags: u32,
     scope: scoped.Scope,
     /// Required for `.selected`.
@@ -73,6 +74,7 @@ pub fn prepare(backing: std.mem.Allocator, borrow: *const pin.Borrow, options: O
         .cancellation = options.cancellation,
         .stats = stats,
         .frame = options.frame,
+        .clash_translations = options.clash_translations,
         .force_cache = options.force_cache,
     }) catch |err| {
         // The caller's cap, not the instance, refused the work.

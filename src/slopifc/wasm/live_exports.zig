@@ -477,11 +477,14 @@ fn preparePinned(handle: u32, id: u32, live_owner: ?u64, flags: u32, ids: ?[*]al
     return status;
 }
 
-fn prepareInto(model: *Model, state: *LiveState, snapshot: *pin.Snapshot, flags: u32, selected: ?[]const u64, selector: representation.Selector, o: LiveOptionsV1, frame: ?*scoped.RenderFrame, stats: *scoped.Stats, out_batch: *align(1) u32) i32 {
+fn prepareInto(model: *Model, state: *LiveState, snapshot: *pin.Snapshot, request_flags: u32, selected: ?[]const u64, selector: representation.Selector, o: LiveOptionsV1, frame: ?*scoped.RenderFrame, stats: *scoped.Stats, out_batch: *align(1) u32) i32 {
+    // Private opt-in for the session clash uploader. Keep ordinary live batches unchanged.
+    const clash = request_flags & (1 << 31) != 0;
+    const flags = request_flags & 0x7fffffff;
     live.validateFlags(flags) catch |err| return failure(err);
     reserveBatch() catch |err| return failure(err);
     if (!selector.isDefault()) {
-        const batch = prepareRepresentation(model, state, snapshot, flags, selected, selector, frame, limitOf(o.limit_bytes), stats) catch |err| return failureIn(snapshot, err);
+        const batch = prepareRepresentation(model, state, snapshot, flags, selected, selector, frame, limitOf(o.limit_bytes), stats, clash) catch |err| return failureIn(snapshot, err);
         state.stats.retained_bytes = batch.output.active_bytes;
         state.stats.instance_count = batch.result.render.instance_count;
         out_batch.* = registerBatch(batch);
@@ -499,6 +502,7 @@ fn prepareInto(model: *Model, state: *LiveState, snapshot: *pin.Snapshot, flags:
         state.stats.delta_bytes = delta.bytes();
     }
     const batch = live.prepare(abi_allocator, &borrow, .{
+        .clash_translations = clash,
         .flags = flags,
         .scope = if (selected) |s| .{ .selected = s } else .full,
         .index = view,
@@ -514,7 +518,7 @@ fn prepareInto(model: *Model, state: *LiveState, snapshot: *pin.Snapshot, flags:
 
 /// Reuse the live iterator's pinned projection, cache admission, selection and
 /// capped allocator. Build once without a batch boundary, even for zero matches.
-fn prepareRepresentation(model: *Model, state: *LiveState, snapshot: *pin.Snapshot, flags: u32, ids: ?[]const u64, selector: representation.Selector, frame: ?*scoped.RenderFrame, limit: usize, stats: *scoped.Stats) !*batches.Batch {
+fn prepareRepresentation(model: *Model, state: *LiveState, snapshot: *pin.Snapshot, flags: u32, ids: ?[]const u64, selector: representation.Selector, frame: ?*scoped.RenderFrame, limit: usize, stats: *scoped.Stats, clash: bool) !*batches.Batch {
     const context = try live.Batches.create(abi_allocator, snapshot, .{
         .flags = flags,
         .ids = ids,
@@ -538,6 +542,7 @@ fn prepareRepresentation(model: *Model, state: *LiveState, snapshot: *pin.Snapsh
         .colors = &it.colors,
         .selection = if (ids != null) &it.selected else null,
         .selector = it.options.representation,
+        .execution = .{ .clash_translations = clash },
         .frame = frame,
     }, null) catch |err| return if (err == error.OutOfMemory and (context.budget.refused or batch.output.last_failure_was_limit)) error.ResourceLimit else err;
     context.projection.finish() catch |err| return if (context.budget.refused) error.ResourceLimit else err;
@@ -1078,6 +1083,21 @@ pub fn registerBatch(batch: *batches.Batch) u32 {
 fn findBatch(id: u32) ?*batches.Batch {
     for (live_batches.items) |entry| if (entry.id == id) return entry.batch;
     return null;
+}
+
+/// Private bridge for the separately compiled clash object and session uploader.
+/// Batch zero borrows the sealed render, otherwise the span lives until batch close.
+pub export fn slopifc_wasm_edit_clash_translations(handle: u32, id: u32, out: *align(1) types.Span) i32 {
+    if (mem.validateOutput(types.Span, out, "invalid clash translations output")) |s| return s;
+    const storage = if (id == 0) sealed: {
+        const model = switch (models.requireBaseModel(handle, &.{.sealed})) {
+            .status => |s| return s,
+            .model => |m| m,
+        };
+        break :sealed &model.render_storage;
+    } else &(findBatch(id) orelse return mem.fail(.invalid_handle, "invalid live batch handle", .{})).result.render_storage;
+    out.* = types.Span.ofSlice(f64, storage.clash_translations);
+    return ok;
 }
 
 /// Release an owned live batch; it outlives its pin, iterator and model.

@@ -2772,6 +2772,11 @@ export function createWasmRawApi(
     },
     liveReset(handle: number): void { check(requiredLiveExport('slopifc_wasm_edit_live_reset')(handle)) },
     /** Live batches have their own registry; layouts equal batchDescriptor/batchChunk. */
+    liveClashTranslations(handle: number, batch: number) {
+      check(requiredLiveExport('slopifc_wasm_edit_clash_translations')(handle, batch, scratchPtr))
+      const { ptr, len } = spanAt()
+      return new Float64Array(memory.buffer, ptr, len).slice()
+    },
     liveBatchDescriptor(batch: number): RawRenderDescriptor {
       if (scratchLen < RENDER_DESCRIPTOR_SIZE) throw new IfcAbiError('incompatible batch descriptor scratch size')
       check(requiredLiveExport('slopifc_wasm_edit_live_batch_descriptor')(batch, scratchPtr))

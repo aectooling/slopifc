@@ -52,7 +52,7 @@ fn reopenedRender(bytes: []const u8, frame: ?prepared.RenderFrame, force_cache: 
         };
     }
     var forced = frame;
-    return Impl.buildScoped(a, &file, ReopenedLookup{ .file = &file, .schema = schema }, flags, null, null, null, null, counts, null, if (forced) |*f| f else null);
+    return Impl.buildScoped(a, &file, ReopenedLookup{ .file = &file, .schema = schema }, flags, null, null, null, null, counts, null, if (forced) |*f| f else null, .{});
 }
 
 fn hasInstances(result: *const Result, product: u64) bool {

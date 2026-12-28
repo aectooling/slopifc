@@ -83,7 +83,7 @@ fn oracleInFrame(revision: *sg.Revision, frame: prepared.RenderFrame, outcome: ?
     const file = &revision.oracle.file;
     var forced = frame;
     const counts: Impl.MappedCounts = .{ .mapped_items = file.byType("IFCMAPPEDITEM").count(), .representation_maps = file.byType("IFCREPRESENTATIONMAP").count() };
-    return Impl.buildScoped(a, file, OracleLookup{ .file = file, .schema = revision.oracle.model.schema }, flags, null, null, null, null, counts, outcome, &forced);
+    return Impl.buildScoped(a, file, OracleLookup{ .file = file, .schema = revision.oracle.model.schema }, flags, null, null, null, null, counts, outcome, &forced, .{});
 }
 
 /// Every product in exactly one batch, equal to its oracle slice, and no

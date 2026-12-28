@@ -51,3 +51,64 @@ try {
 } finally {
   session.dispose()
 }
+
+const placement = await readFile(new URL('../../../../src/slopifc/testing/clash-placement.ifc.txt', import.meta.url), 'utf8')
+// The cupboard ends at x = 0.5 m and the bin extends 0.2 m either side of its
+// placement. A second bin 20 km away must not change the local clash or gap.
+for (const worker of [false, true]) {
+  for (const [near, far, tolerance, expected] of [
+    ['0.6989', '20000.001', 0.001, 0.0011],
+    ['0.6999', '20000.001', 0.000001, 0.0001],
+    ['0.6991', '20000.', 0.001, 0],
+    ['0.7011', '20000.001', 0.000001, 0],
+    ['0.7009', '20000.', 0.000001, 0.0009],
+  ]) {
+    const scene = placement.replace('0.6989', near).replace('20000.001', far)
+    const s = await runtime.openSession(new TextEncoder().encode(scene), { worker })
+    try {
+      const { renderData } = await s.prepareSnapshot()
+      assert.equal(renderData.instances.count, 3)
+      const options = {
+        setA: [{ expressIDs: [18] }], setB: [{ expressIDs: [27, 37] }], hardToleranceM: tolerance,
+        ...(Number(near) > 0.7 ? { mode: 'clearance', clearanceM: 0.001 } : {}),
+      }
+      // The public upload path must continue to use the supplied f32 matrices.
+      if (near === '0.6989') {
+        const uploaded = await runtime.detectClashes([{ modelId: 0, renderData }], { ...options, hardToleranceM: 1e-6 })
+        assert.ok(Math.abs(uploaded.rows[0].penetration_depth_m - 0.00078125) < 1e-7)
+      }
+      for (const edited of [false, true]) {
+        if (edited) {
+          await s.enterEditing()
+          await s.setAttribute(37, 'Name', 'Near')
+        }
+        for (const selector of [{}, { representationA: 'Body' }, { representationB: 'Body' }, { representationA: 'Body', representationB: 'Body' }]) {
+          const { rows } = await s.detectClashes({ ...options, ...selector })
+          const label = JSON.stringify({ worker, near, edited, selector })
+          assert.equal(rows.length, expected ? 1 : 0, label)
+          if (!expected) continue
+          const [row] = rows
+          assert.deepEqual([row.a.express_id, row.b.express_id], [18, 37], label)
+          const distance = options.mode ? row.clearance_distance_m : row.penetration_depth_m
+          assert.ok(Math.abs(distance - expected) < 1e-7, label)
+        }
+      }
+      if (near === '0.6989') {
+        // Refuse a selected preparation, then move the bin across the threshold.
+        // Neither the failed batch nor the old revision can supply offsets.
+        const selected = { ...options, representationA: 'Body' }
+        await assert.rejects(s.detectClashes({ ...selected, memoryLimitBytes: 32 }), /memoryLimitBytes/)
+        await s.commit([{ expressID: 30n, attribute: 0, value: {
+          kind: 'list', values: [0.6991, 0, 0].map(value => ({ kind: 'real64', value })),
+        } }])
+        for (const request of [options, selected]) {
+          assert.equal((await s.detectClashes(request)).rows.length, 0)
+          const { rows } = await s.detectClashes({ ...request, hardToleranceM: 1e-6 })
+          assert.ok(Math.abs(rows[0].penetration_depth_m - 0.0009) < 1e-7)
+        }
+      }
+    } finally {
+      s.dispose()
+    }
+  }
+}

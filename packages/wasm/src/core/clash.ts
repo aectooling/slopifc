@@ -45,7 +45,7 @@ function setMembers(options: ClashCallOptions, models: readonly number[]) {
 }
 
 /** One relocatable block per input. Every column uses the existing RenderDescriptor layout. */
-function upload(raw: WasmRawApi, scene: number, model: IfcClashModel, call: Call, live: number, selected: boolean, second?: IfcClashModel['renderData']) {
+function upload(raw: WasmRawApi, scene: number, model: IfcClashModel, call: Call, live: number, selected: boolean, second?: IfcClashModel['renderData'], translations?: Float64Array[]) {
   const renders = second ? [model.renderData, second] : [model.renderData]
   const meta = model.metadata,
     edges = model.exclusions ?? []
@@ -71,6 +71,8 @@ function upload(raw: WasmRawApi, scene: number, model: IfcClashModel, call: Call
     const table = span(at, arrays.length, arrays.length * 8)
     arrays.forEach((array, i) => column(table + i * 8, array))
   }
+  const offsets = translations && reserve(16)
+  translations?.forEach((values, i) => column(offsets! + 8 * i, values))
   renders.forEach((data, i) => {
     const r = 48 + i * 280
     const g = data.geometries, inst = data.instances
@@ -138,7 +140,8 @@ function upload(raw: WasmRawApi, scene: number, model: IfcClashModel, call: Call
       view.setBigUint64(base + at + 8, expressId(edge.b), true)
       u32(at + 16, edge.flags)
     })
-    call('scene_add_buffers', scene, base, live)
+    if (offsets) call('scene_add_prepared', scene, base, live, base + offsets)
+    else call('scene_add_buffers', scene, base, live)
   } catch (e) {
     call('scene_free', scene, base)
     throw e
@@ -153,6 +156,7 @@ export function runClash(
   poll?: () => boolean,
   live = 0,
   prepared?: { second: IfcClashModel['renderData'] | undefined },
+  translations?: Float64Array[],
 ): IfcClashReportSummaryAndRows {
   const s = raw.scratchPtr
   const view = () => new DataView(raw.memory.buffer)
@@ -187,7 +191,7 @@ export function runClash(
       new Uint32Array(raw.memory.buffer, s + 64, 4).set([1, 16, 0, 0])
       call('scene_add_sealed', scene, handle, s + 64)
     }
-    for (const model of models) upload(raw, scene, model, call, live, !!prepared, prepared?.second)
+    for (const model of models) upload(raw, scene, model, call, live, !!prepared, prepared?.second, translations)
     const members = setMembers(options, [...(handle !== undefined ? [0] : []), ...models.map(model => model.modelId)])
     let membersPtr = 0
     if (members?.length) {
@@ -283,10 +287,14 @@ export function sessionClash(model: IfcModel, options: ClashCallOptions) {
   // session retains its immutable source but has no editable read views.
   const source = sealed ? raw.livePin(handle) : raw.viewAcquire(handle)
   try {
-    const renderData = prepareClashGeometry(source, { maxRequestBytes: limit, ...a, ...plan?.a })
-    const second = b && prepareClashGeometry(source, { maxRequestBytes: limit, ...b, ...plan?.b })
+    // Older ABI v2 binaries expose only the render matrices.
+    const precise = raw.exports.slopifc_wasm_edit_clash_scene_add_prepared && raw.exports.slopifc_wasm_edit_clash_translations
+    const translations: Float64Array[] | undefined = precise ? [] : undefined
+    const capture = translations && ((values: Float64Array) => translations.push(values))
+    const renderData = prepareClashGeometry(source, { maxRequestBytes: limit, ...a, ...plan?.a }, capture)
+    const second = b && prepareClashGeometry(source, { maxRequestBytes: limit, ...b, ...plan?.b }, capture)
     return runClash(raw, [{ modelId: 0, renderData, digest: model.getSourceDigest() }], options,
-      undefined, undefined, typeof source === 'number' ? source : 0, plan && { second })
+      undefined, undefined, typeof source === 'number' ? source : 0, plan && { second }, translations)
   } catch (error) {
     if (error instanceof IfcError && error.code === 'resource_limit') {
       error.message = `Clash geometry exceeded its preparation budget. Raise memoryLimitBytes (currently ${limit}) or restrict both setA and setB.`

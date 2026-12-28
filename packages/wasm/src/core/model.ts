@@ -1071,11 +1071,12 @@ export function createIfcModel(
     handle,
     memory: requireMemory(),
     hasActiveBatch: () => activeBatchIterator !== undefined,
-    prepareClashGeometry(source, options) {
+    prepareClashGeometry(source, options, onTranslations) {
       const request = resolveEditedGeometry('detectClashes()', options)
       const activeRaw = requireRaw()
       applyLiveCurveQuality(activeRaw, request.curveQuality, request.explicitQuality)
-      return prepareEditedGeometry(activeRaw, requireMemory(), handle, request.flags, request.ids, request.cap, undefined, undefined, source, request.selector).renderData
+      const flags = onTranslations ? request.flags + 0x80000000 : request.flags
+      return prepareEditedGeometry(activeRaw, requireMemory(), handle, flags, request.ids, request.cap, undefined, undefined, source, request.selector, onTranslations).renderData
     },
     applyLiveCurveQuality: (quality, explicit) => applyLiveCurveQuality(requireRaw(), quality, explicit),
   }))

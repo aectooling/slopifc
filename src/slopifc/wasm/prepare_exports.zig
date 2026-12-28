@@ -345,7 +345,7 @@ fn buildRender(model: *Model, flags: u32, selected: ?[]const u64, selector: Sele
     // Diagnostics off prepares as best effort; this summary only names a failure.
     var unreported: geometry_report.diagnostics.Report = .{};
     const report = if (model.geometry_diagnostics) |owned| &owned.report else &unreported;
-    var result = render_impl.buildSelectedWithFrame(abi_allocator, geom_file, model, flags, null, selected, report, model.curve_quality_options, .{}, false, selector) catch |err| {
+    var result = render_impl.buildSelectedWithFrame(abi_allocator, geom_file, model, flags, null, selected, report, model.curve_quality_options, .{ .clash_translations = model.semantic_index != null }, false, selector) catch |err| {
         failure.* = .{ .product_id = report.failure_product_id, .item_id = report.failure_item_id, .detail = report.failure_detail };
         return switch (err) {
             error.Cancelled => unreachable,

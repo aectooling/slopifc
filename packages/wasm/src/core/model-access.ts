@@ -15,7 +15,7 @@ export interface ModelReadViewAccess {
   handle: number
   memory: WebAssembly.Memory
   hasActiveBatch: () => boolean
-  prepareClashGeometry: (source: number | import('../abi/raw-api.types.js').RawLivePin, options: import('./edited-geometry.types.js').IfcEditedGeometryOptions) => import('../tables/render-data.types.js').IfcRenderData
+  prepareClashGeometry: (source: number | import('../abi/raw-api.types.js').RawLivePin, options: import('./edited-geometry.types.js').IfcEditedGeometryOptions, onTranslations?: (offsets: Float64Array) => void) => import('../tables/render-data.types.js').IfcRenderData
   applyLiveCurveQuality: (quality: Required<CurveQualityOptions> | null, explicit: boolean) => void
 }
 
