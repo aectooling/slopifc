@@ -55,15 +55,35 @@ pub const Exact = struct {
     }
 
     pub fn magnitude(self: Exact) f64 {
-        // WebAssembly cannot convert this width. The top 64 bits round the same
-        // when their last bit says that something was cut off.
+        // LLVM cannot lower a direct u896-to-f64 conversion on AArch64.
+        // Keep 64 leading bits and fold any discarded ones into the low
+        // bit. This preserves the guard and sticky bits for the single
+        // ties-to-even rounding to 53 bits, including a carry into bit 64.
         const n = @abs(self.sum);
-        const cut = @bitSizeOf(Wide) - @as(u32, @clz(n)) -| 64;
-        const top: u64 = @truncate(n >> @intCast(cut));
-        const rest = @intFromBool(@ctz(n) < cut);
-        return std.math.ldexp(@as(f64, @floatFromInt(top | rest)), @as(i32, @intCast(cut)) - 447);
+        const shift = (@bitSizeOf(Wide) - 64) -| @clz(n);
+        const top: u64 = @truncate(n >> shift);
+        const sticky: u64 = @intFromBool((@as(u896, top) << shift) != n);
+        const rounded: f64 = @floatFromInt(top | sticky);
+        return std.math.ldexp(rounded, @as(i32, shift) - 447);
     }
 };
+
+test "exact body magnitude rounds once across discarded bits and exponent carries" {
+    const unit = @as(Wide, 1) << 447;
+    const half = unit >> 53;
+    for ([_]struct { sum: Wide, expected: f64 }{
+        .{ .sum = 0, .expected = 0 },
+        .{ .sum = -1, .expected = 0x1p-447 },
+        .{ .sum = unit + half - 1, .expected = 1 },
+        .{ .sum = unit + half, .expected = 1 },
+        .{ .sum = -(unit + half + 1), .expected = 0x1.0000000000001p0 },
+        .{ .sum = unit + 3 * half, .expected = 0x1.0000000000002p0 },
+        .{ .sum = 2 * unit - half, .expected = 2 },
+        .{ .sum = (@as(Wide, 1) << 860) - 1, .expected = 0x1p413 },
+    }) |case| {
+        try std.testing.expectEqual(case.expected, (Exact{ .sum = case.sum }).magnitude());
+    }
+}
 
 test "exact body determinant preserves the smallest product across large cancellation" {
     const large = std.math.floatMax(f32);
@@ -75,19 +95,4 @@ test "exact body determinant preserves the smallest product across large cancell
     exact.add(.{ -tiny, 0, 0 }, .{ 0, tiny, 0 }, .{ 0, 0, tiny });
     exact.add(.{ 0, large, 0 }, .{ large, 0, 0 }, .{ 0, 0, large });
     try std.testing.expectEqual(@as(f64, 0x1p-447), exact.magnitude());
-}
-
-test "a magnitude rounds like the whole integer" {
-    if (@import("builtin").target.cpu.arch.isWasm()) return error.SkipZigTest;
-    var random = std.Random.DefaultPrng.init(7);
-    for (0..20000) |i| {
-        var words: [14]u64 = undefined;
-        for (&words) |*w| w.* = random.random().int(u64);
-        const whole: Wide = @bitCast(words);
-        var n = whole >> @intCast(34 + i % 862);
-        // Close to halfway between two numbers.
-        if (i % 3 == 0) n &= ~(@as(Wide, 0x3ff) << 20);
-        const exact: Exact = .{ .sum = n };
-        try std.testing.expectEqual(@as(f64, @floatFromInt(@abs(n))) * 0x1p-447, exact.magnitude());
-    }
 }

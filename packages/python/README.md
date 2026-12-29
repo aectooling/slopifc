@@ -63,6 +63,9 @@ with slopifc.open_for_edit("input.ifc") as model:
 
 ```
 
+Use [named edits, membership moves and referrers](../../docs/general-edits.md)
+to update schedules and inspect incoming references with `model.referrers(id)`.
+
 Compare immutable revisions within a session or use `slopifc.compare`
 with views from two models.
 

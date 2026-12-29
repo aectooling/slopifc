@@ -1000,6 +1000,7 @@ using (var m = IfcEditModel.Create(IfcEditSchema.Ifc4,
 
 SlopIfc.Tests.BootstrapUnitChecks.Run(Check);
 SlopIfc.Tests.Wave7BindingChecks.Run(Check);
+SlopIfc.Tests.GeneralEditChecks.Run(Check);
 SlopIfc.Tests.Wave8AttributeChecks.Run(Check);
 SlopIfc.Tests.ReplaceBodiesChecks.Run(Check);
 SlopIfc.Tests.EnumeratedPropertyChecks.Run(Check);

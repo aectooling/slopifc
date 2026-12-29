@@ -296,7 +296,7 @@ pub fn visibleUsers(model: *Owner, token: ?*Cancellation, set: u64, property: u6
 }
 
 pub fn referenceOwners(model: *Owner, token: ?*Cancellation, id: u64, kind: u32, scratch: std.mem.Allocator) ![]const u64 {
-    if (kind > 4) return error.InvalidArgument;
+    if (kind > 5) return error.InvalidArgument;
     try prepareIndex(model, token);
     return properties.referenceOwners(&model.overlay, model.base(), id, kind, scratch);
 }
@@ -333,7 +333,7 @@ fn typeOf(model: *Owner, id: u64) ?u16 {
 }
 
 /// TS requireEditTarget: unknown_entity, then wrong_entity_type by ancestry.
-pub fn requireTarget(model: *Owner, id: u64, expected_type: []const u8, context: *Context) !void {
+pub fn requireTarget(model: *Owner, id: u64, expected_type: ?[]const u8, context: *Context) !void {
     if (id == 0) return error.InvalidEntityId;
     const type_id = typeOf(model, id) orelse {
         if (context.entity == 0) context.entity = id;
@@ -346,7 +346,7 @@ pub fn requireTarget(model: *Owner, id: u64, expected_type: []const u8, context:
         model.overlay.last_write_failure = null;
         return failure;
     };
-    const wanted = schema.entityIndex(expected_type) orelse return error.WrongEntityType;
+    const wanted = schema.entityIndex(expected_type orelse return) orelse return error.WrongEntityType;
     if (type_id != edit.unknown_type and schema.isA(type_id, wanted)) return;
     if (context.entity == 0) context.entity = id;
     if (context.entity_type == null) context.entity_type = if (type_id == edit.unknown_type) null else schema.entityName(type_id);
@@ -913,9 +913,9 @@ fn memberships(model: *Owner, edits: []const MembershipEdit, settings: Settings,
             context.request_index = index;
         };
         if (row.abi_version != 1 or row.descriptor_size != @sizeOf(MembershipEdit) or row.reserved != 0) return error.InvalidArgument;
-        try requireTarget(model, row.relationship, "IFCRELDEFINESBYPROPERTIES", context);
-        try checkProducts(model, try ids(row.add, row.add_count), context);
-        try checkProducts(model, try ids(row.remove, row.remove_count), context);
+        try requireTarget(model, row.relationship, null, context);
+        for (try ids(row.add, row.add_count)) |id| try requireTarget(model, id, null, context);
+        for (try ids(row.remove, row.remove_count)) |id| try requireTarget(model, id, null, context);
     }
     const retry_mark = model.retryMark();
     try prepareIndex(model, settings.cancellation);

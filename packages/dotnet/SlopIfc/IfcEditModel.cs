@@ -7,7 +7,7 @@ namespace SlopIfc;
 
 public enum IfcEditSchema : uint { Ifc4 = 0, Ifc2X3 = 1, Ifc4X3 = 2 }
 public enum IfcEditBaseline : uint { Original, Saved }
-public enum IfcReferenceRole : uint { Property, Set, Type, Product, AssignedType }
+public enum IfcReferenceRole : uint { Property, Set, Type, Product, AssignedType, All }
 public sealed record IfcOpenDiagnostics(uint OpaqueCount, IReadOnlyList<string> OpaqueTypes);
 
 public sealed record IfcRevisionChange(ulong Revision, bool SemanticsChanged, bool GeometryChanged,

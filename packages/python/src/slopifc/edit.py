@@ -1401,9 +1401,9 @@ def _mutation(result: _Result, *, helper: bool = False, created: bool = False,
         extra["property_set_id"] = int(helper_view.property_set_id) or None
         extra["applied"] = bool(helper_view.applied)
         if helper_view.routes and helper_view.route_count:
-            routes = ctypes.cast(helper_view.routes, ctypes.POINTER(abi.Route))
-            extra["routes"] = tuple(ProductRoute(int(r.product), int(r.property_set) or None, int(r.property) or None)
-                                    for r in (routes[i] for i in range(int(helper_view.route_count))))
+            routes = (abi.Route * helper_view.route_count).from_address(helper_view.routes)
+            extra["routes"] = tuple(ProductRoute(r.product, r.property_set or None, r.property or None)
+                                    for r in routes)
 
         def ids(pointer, count):
             if not pointer or not count:
@@ -2633,7 +2633,7 @@ def _schema_number(schema: str) -> int:
     return abi.SCHEMAS[name]
 
 
-_REFERENCE_ROLES = ("property", "set", "type", "product", "assigned-type")
+_REFERENCE_ROLES = ("property", "set", "type", "product", "assigned-type", "all")
 _DROP_SCOPES = {"products": 0, "types": 1, "shared_definition": 2, "shared-definition": 2}
 _COMMAND_KINDS = {"set_property_values": 1, "setPropertyValues": 1, "add_property_set": 2,
                   "addPropertySet": 2, "set_property": 3, "setProperty": 3,
@@ -2875,7 +2875,7 @@ class EditableFile(_Builders):
 
     def set_attribute(self, target, name: str, value, *, expected_revision=None, products=None,
                       cancellation: Optional[CancellationToken] = None) -> NamedEditResult:
-        """Set a scalar attribute of an IfcObjectDefinition by name (TS ``setAttribute``)."""
+        """Set a scalar attribute of a schema entity by name (TS ``setAttribute``)."""
         _require("named")
         keep = _Keep(self)
         express_id, options = self._named_options(keep, target, expected_revision, products)
@@ -2903,12 +2903,26 @@ class EditableFile(_Builders):
     def _named_attribute_rows(keep: _Keep, edits):
         edits = list(edits)
         array = (abi.NamedAttributeEdit * len(edits))()
+        names = {}
         for slot, edit in zip(array, edits):
             abi.init(slot)
             slot.express_id = keep.id(_field(edit, "express_id", "expressID"))
-            slot.name = keep.bytes(edit["name"])
+            name = edit["name"]
+            if type(name) is str:
+                if name not in names:
+                    names[name] = keep.bytes(name)
+                cached = names[name]
+            else:
+                cached = keep.bytes(name)
+            slot.name.ptr = cached.ptr
+            slot.name.len = cached.len
             slot.value_wire_version = abi.VALUE_WIRE_VERSION
-            slot.value = keep.value(edit["value"])
+            # Keep the borrowing pointer alive without building a ctypes cast
+            # ownership graph for every value. The wire can contain NULs.
+            blob = encode_value(edit["value"], keep.model)
+            pointer = keep.keep(ctypes.c_char_p(blob))
+            slot.value.ptr = ctypes.c_void_p.from_buffer(pointer).value
+            slot.value.len = len(blob)
             _expected(slot, _field(edit, "expected_revision", "expectedRevision"))
             products = _field(edit, "products")
             if products is not None:
@@ -3082,7 +3096,7 @@ class EditableFile(_Builders):
             return _mutation(result, helper=True)
 
     def update_relationship_members(self, requests: Iterable[Mapping], *, expected_revision=None) -> MutationResult:
-        """Add/remove occurrence membership in one transaction (TS ``updateRelationshipMembers``)."""
+        """Add/remove relationship members in one transaction (TS ``updateRelationshipMembers``)."""
         _require("helpers")
         keep = _Keep(self)
         requests = list(requests)
@@ -3242,8 +3256,12 @@ class EditableFile(_Builders):
 
     # --------------------------------------------------- reference queries
 
+    def referrers(self, express_id, *, cancellation: Optional[CancellationToken] = None) -> List[int]:
+        """Return every live entity referring to this ID, once in ascending ID order."""
+        return self.reference_owners(express_id, "all", cancellation=cancellation)
+
     def reference_owners(self, express_id, kind: str, *, cancellation: Optional[CancellationToken] = None) -> List[int]:
-        """Reverse references by TS role (``property``, ``set``, ``type``, ``product``, ``assigned-type``)."""
+        """Reverse references by TS role (``property``, ``set``, ``type``, ``product``, ``assigned-type``, ``all``)."""
         _require("references")
         if kind not in _REFERENCE_ROLES:
             raise _invalid(f"unknown reference role {kind!r}")

@@ -56,7 +56,7 @@ pub fn failureStatus(err: anyerror) types.Status {
         error.AmbiguousOccurrenceSet,     error.UnnamedInheritedPropertySet, error.DuplicateOccurrenceSetName, error.NotPropertyRelationship,
         error.ExpectedTypedPropertyValue, error.InvalidBootstrap,            error.InvalidHeaderStamp,         error.MissingFileName,
         error.StringTooLong,              error.InvalidMeshColumns,          error.InvalidMeshOffsets,         error.InvalidMeshIndex,
-        error.MeshRequiresSchema,         error.OpaqueEntityNotEditable,
+        error.MeshRequiresSchema,         error.OpaqueEntityNotEditable,     error.NotRelationship,            error.WrongEntityType,
     }, err) or includesFailure(&builder_errors, err)) return .invalid_argument;
     return .invalid_state;
 }
@@ -740,10 +740,10 @@ pub export fn slopifc_wasm_edit_require_base(handle: u32) i32 {
 }
 
 /// Indexed current ownership: property->sets, set->owners, type->products,
-/// product->property relationships, product->types. ID zero primes the index.
+/// product->property relationships, product->types, all referrers. ID zero primes the index.
 pub export fn slopifc_wasm_edit_references(handle: u32, id: u64, kind: u32, out: *align(1) types.Span) i32 {
     if (mem.validateOutput(types.Span, out, "invalid references output")) |s| return s;
-    if (kind > 4) return mem.fail(.invalid_argument, "invalid reference kind", .{});
+    if (kind > 5) return mem.fail(.invalid_argument, "invalid reference kind", .{});
     const model = switch (models.requireModel(handle, &.{ .open, .editing })) {
         .status => |s| return s,
         .model => |m| m,
@@ -754,10 +754,10 @@ pub export fn slopifc_wasm_edit_references(handle: u32, id: u64, kind: u32, out:
         model.abortTransaction();
     }
     const state = model.edit_abi.?;
-    if (state.property_names == null) state.property_names = properties.PropertyNames.init(overlay_allocator, model.editBase()) catch |err| return failure(err);
     var temporary = std.heap.ArenaAllocator.init(allocator);
     defer temporary.deinit();
-    if (state.visibility == null) {
+    if (kind != 5 and state.visibility == null) {
+        if (state.property_names == null) state.property_names = properties.PropertyNames.init(overlay_allocator, model.editBase()) catch |err| return failure(err);
         state.visibility = properties.VisibilityCache.init(overlay_allocator);
         state.visibility.?.prepare(model.overlay.?, model.editBase(), &state.property_names.?, temporary.allocator()) catch |err| return failure(err);
     }

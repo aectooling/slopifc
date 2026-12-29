@@ -617,27 +617,11 @@ fn finishAggregateItem(text: []const u8, pos: *usize) bool {
 }
 
 fn attributeValueStart(record_: []const u8, index: usize) ?usize {
-    var pos = attributesStart(record_) orelse return null;
-    for (0..index) |_| {
-        var depth: usize = 0;
-        var scanner = step_tokenizer.StructuralScanner.init(record_, pos);
-        while (scanner.nextTrusted()) |item| {
-            switch (item.byte) {
-                '(' => depth += 1,
-                ')' => {
-                    if (depth == 0) return null;
-                    depth -= 1;
-                },
-                ',' => if (depth == 0) {
-                    pos = item.offset + 1;
-                    skipWhitespace(record_, &pos);
-                    break;
-                },
-                else => {},
-            }
-        } else return null;
-    }
-    return pos;
+    var attrs = record_store.AttrIterator.init(record_);
+    for (0..index) |_| _ = attrs.next() orelse return null;
+    if (attrs.done) return null;
+    skipWhitespace(record_, &attrs.pos);
+    return attrs.pos;
 }
 
 fn skipWhitespace(text: []const u8, pos: *usize) void {
@@ -815,6 +799,25 @@ test "entity cursor directly decodes dense faceted topology" {
     try std.testing.expectEqual(@as(?u32, 1), pn_indices.next());
     try std.testing.expectEqual(@as(?u32, 3), pn_indices.next());
     try std.testing.expectEqual(@as(?u32, null), pn_indices.next());
+}
+
+test "triangulated indices after dense normals keep their PnIndex and terrain flags" {
+    const source = try std.testing.allocator.dupe(u8, @import("../testing/step_fixture.zig").document("IFC4X3_ADD2", &.{
+        "#1=IFCTRIANGULATEDIRREGULARNETWORK(#2,(" ++
+            "(0.123456789,0.234567891,0.345678912),(0.123456789,0.234567891,0.345678912)," ++
+            "(0.123456789,0.234567891,0.345678912),(0.123456789,0.234567891,0.345678912)," ++
+            "(0.123456789,0.234567891,0.345678912),/* ),( */(0.,0.,1.)),.F.,/* , */((3,2,1),(4,5,6)),(6,5,4,3,2,1),(-1,0));",
+    }));
+    var store = try RecordStore.initOwned(std.testing.allocator, source);
+    defer store.deinit();
+    const cursor = EntityCursor.init(&store, 0).?;
+    var triangles = cursor.triangulatedFaceCoordIndices().?;
+    try std.testing.expectEqual([3]u32{ 3, 2, 1 }, triangles.next().?);
+    try std.testing.expectEqual([3]u32{ 4, 5, 6 }, triangles.next().?);
+    try std.testing.expect(triangles.next() == null);
+    var pn = triangles.followingIndexList().?;
+    try std.testing.expectEqual(6, pn.next().?);
+    try std.testing.expectEqualStrings("(-1,0)", cursor.attribute(5).?.text);
 }
 
 test "DenseIndexIterator rejects trailing comma and malformed single-list faces" {

@@ -713,7 +713,7 @@ the caller's `requestIndex`, `productIndex` within that request, and target enti
 
 Strings are shorthand only for string attributes. Other attribute values use
 `EditValue`. Generated `IfcAttributeName<'IfcWall'>` contains **editable scalar names
-only**, excluding GlobalId, OwnerHistory, references, SELECTs and aggregates.
+only**, including scalar SELECT alternatives and excluding GlobalId, OwnerHistory, references and aggregates.
 Use `setAttribute<'IfcWall', 'IFC2X3'>(...)` or
 `setAttributes<'IfcWall', 'IFC2X3'>(...)` to exclude IFC4-only names such as wall
 PredefinedType. Numeric IDs carry no compile-time entity/schema information, so
@@ -995,10 +995,18 @@ caller. Use transactional storage when a failed sink must discard its prefix.
 
 ### Edit errors
 
-Named attribute edits require an `IfcObjectDefinition`: occurrences, type definitions
-and contexts (including IFC4/IFC4X3 `IfcProject`) are supported. Property definitions,
-property sets, relationships and other non-definitions are rejected with
-`wrong_entity_type`, their actual `entityType`, and the required `expectedType`.
+Named attribute edits accept any entity in the opened schema, including task times,
+materials, quantities and relationships. For a scalar SELECT such as
+`IfcPropertySingleValue.NominalValue`, supply an explicit typed scalar.
+Use `model.edit.referrers(id)` for all current direct holder IDs, including
+references in nested lists and wrappers. Results are unique and sorted by ID.
+
+`updateRelationshipMembers` resolves the aggregate from the relationship and
+member types. It removes matching IDs before appending additions. SET and
+UNIQUE aggregates keep one copy. Ordinary LISTs preserve order and repetitions.
+Moving the final member deletes the empty relationship in the same undo step.
+See [relationship editing](../../docs/general-edits.md) for examples.
+
 Property edit and add-set `products` lists require `IfcProduct` occurrences; these
 helpers do not target types or contexts directly. Edit a type-owned property through
 an occurrence with explicit `shared` scope; adding sets directly to types is not
@@ -1032,7 +1040,7 @@ including `property_type_change` errors. `IfcOutOfMemoryError` also exposes `req
 | --- | --- |
 | `attribute_not_found` | Choose a name from the error’s opened-schema editable list. |
 | `identity_attribute` | GlobalId/OwnerHistory require deliberate indexed edits. |
-| `structural_attribute` | References, SELECTs and aggregates require deliberate indexed edits. |
+| `structural_attribute` | References, non-scalar SELECTs and aggregates require deliberate indexed edits. |
 | `duplicate_attribute` | Supply one value per target/attribute. |
 | `ambiguous_selection` | Use one products target; avoid conflicting or batch-wide selections on multiple edits. |
 | `unknown_entity` | ID is absent or deleted; refresh target selection. |
@@ -1103,7 +1111,7 @@ including `property_type_change` errors. `IfcOutOfMemoryError` also exposes `req
 | `prepare()`, `iterGeometry()` | Refuse changed entity records; prepare before editing for viewer use, or reopen saved IFC to regenerate geometry. `iterGeometry()` allows a header-only stamp. `prepare()` also refuses an unsaved header stamp, because sealing would make it unsaveable: acknowledge the save (`saveBuffered` + `markSaved`) or undo the stamp, and the same open model can prepare. |
 | Entities, names, property helpers, semantic queries, edit diff, IFC save | Read the live overlay; headless editing needs no geometry. |
 | Prepared/sealed model | Mutation requires the explicit `enterEditing()` transition. |
-| Safe by-name attributes | Refuse identity, references, SELECTs and aggregates; use deliberate indexed commits if needed. |
+| Safe by-name attributes | Refuse identity, references, non-scalar SELECTs and aggregates; use deliberate indexed commits if needed. |
 | Create / existing record arity | Creates require exact schema arity. Existing present slots preserve extension arguments; missing slots require satisfiable optional/derived gaps. |
 | Record size | Record lengths use u32 and available WASM memory. Editing a long record rewrites the statement and retains prior bodies in history. |
 | Input / output offsets | wasm32/u32 offsets; output must remain reopenable within that range. |

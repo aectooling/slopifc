@@ -3,6 +3,7 @@ import { requireEditTarget, type EditValidationContext } from './edit-validation
 import { copyArray, copyBytes, copyEditValue, editEntityId, type EditValue, type EditValueInput } from '../abi/edit-values.js'
 import { IfcInvalidArgumentError, IfcError, editErrorContext, namedEditError } from '../errors.js'
 import type { EditSchema, IfcAttributeName, IfcEntityName, IfcSchemaRelease } from './edit-schema.js'
+import type { PropertyRenames } from './property-renames.js'
 import { createPropertyNameLookup, propertyWrapper } from './property-lookup.js'
 import type { IfcPropertyEditor, IfcPropertyEdit, IfcOwnerHistory } from './property-editor.js'
 
@@ -37,7 +38,7 @@ export interface IfcNamedEditResult {
 }
 /** Shared signatures for synchronous models and async local/worker sessions. */
 export interface IfcNamedEditor<Result = IfcNamedEditResult> {
-  /** Set a scalar schema attribute on an IfcObjectDefinition, including inherited names. Refuses identity and structural slots. */
+  /** Set a scalar schema attribute on any schema entity, including inherited names. Refuses identity and structural slots. */
   setAttribute<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease>(id: IfcEditTarget, name: IfcAttributeName<T, R>, value: string | EditValueInput, options?: IfcNamedEditOptions): Result
   /** Resolve every name before committing the entire selection as one transaction and undo step. */
   setAttributes<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease>(edits: readonly IfcNamedAttributeEdit<T, R>[], options?: IfcNamedEditOptions): Result
@@ -129,7 +130,7 @@ function editableNames(table: EditSchema, type: string): string[] {
 const kinds: Record<string, readonly string[]> = {
   string: ['string'], real: ['real32', 'real64', 'integer'], integer: ['integer'],
   boolean: ['boolean'], logical: ['logical', 'boolean'], enum: ['enumeration'],
-  binary: ['binary'], aggregate: ['list'], entity: ['ref'],
+  binary: ['binary'], aggregate: ['list'], entity: ['ref'], select: ['typed'],
 }
 function coerceForCategory(category: string | undefined, value: EditValue): EditValue {
   if (value.kind !== 'enumeration' || typeof value.value !== 'string') return value
@@ -180,7 +181,7 @@ function scalarRecovery(wrapper: string | undefined, category: string | undefine
 }
 
 /** Only adapts names/values; the existing core transaction owns all publication and rollback. */
-export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'getRevision' | 'referenceOwners'>, context: () => EditValidationContext, commitProperties: (requests: readonly IfcPropertyEdit[], randomBytes: Uint8Array | undefined, options: IfcMutationOptions, routes: import('../abi/raw-api.types.js').RawEditPropertyRoute[]) => bigint): IfcNamedEditor {
+export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'getRevision' | 'referenceOwners'>, context: () => EditValidationContext, createRenames: () => PropertyRenames, commitProperties: (requests: readonly IfcPropertyEdit[], randomBytes: Uint8Array | undefined, options: IfcMutationOptions, routes: import('../abi/raw-api.types.js').RawEditPropertyRoute[]) => bigint): IfcNamedEditor {
   const metadata = () => {
     const { entities, schema, table } = context()
     if (!table) throw new IfcInvalidArgumentError(`Unsupported edit schema ${schema}. Open an IFC2X3, IFC4 or IFC4X3_ADD2 model.`)
@@ -195,6 +196,7 @@ export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'ge
     if (options.products !== undefined && edits.length > 1) namedEditError('ambiguous_selection', 'Batch-level products cannot be combined with multiple attribute edits.', {}, 'Put products on each edit, or use setAttribute({ products }, name, value).')
     const { entities, table, schema } = metadata()
     const origins: { requestIndex: number; productIndex: number; entityId: bigint }[] = []
+    const renames = createRenames()
     const pairs = new Set<string>()
     const ids = new Set<bigint>()
     const staged = edits.flatMap((edit, requestIndex) => {
@@ -204,21 +206,24 @@ export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'ge
         if ('scope' in settings) namedEditError('invalid_argument', 'Attribute edits have no scope option.', { requestIndex }, 'Remove scope and select the attribute targets explicitly.')
         return selection(edit.expressID, settings).map((id, productIndex) => {
           try {
-            requireEditTarget(context(), id, 'IFCOBJECTDEFINITION')
+            requireEditTarget(context(), id, null)
             const entity = entities.get(id)
             if (!entity) throw new IfcInvalidArgumentError(`edit: UnknownEntity; entity #${id}`)
             const type = entity.getTypeName().toUpperCase()
             const attr = attribute(table, type, edit.name)
             if (!attr) namedEditError('attribute_not_found', `${type} has no attribute '${edit.name}' in ${schema}. Editable names: ${editableNames(table, type).join(', ')}.`, { entityId: id, entityType: type, attributeName: edit.name, productIndex }, 'Choose one of the listed editable names for the opened schema.')
             const [index, category] = attr
-            if (edit.name === 'GlobalId' || edit.name === 'OwnerHistory' || category === 'entity' || category === 'aggregate' || category === 'select') {
+            const rawValue = typeof edit.value === 'string' ? { kind: 'string' as const, value: edit.value } : (edit.value as EditValue)
+            const scalarSelect = rawValue?.kind === 'typed' &&
+              !['list', 'ref', 'typed', 'omitted', 'derived'].includes(rawValue.value.kind)
+            if (edit.name === 'GlobalId' || edit.name === 'OwnerHistory' || category === 'entity' || category === 'aggregate' || (category === 'select' && !scalarSelect)) {
               namedEditError(['GlobalId', 'OwnerHistory'].includes(edit.name) ? 'identity_attribute' : 'structural_attribute', `${type}.${edit.name} is identity or structural data.`, { entityId: id, entityType: type, attributeName: edit.name, productIndex }, 'Use an explicit indexed commit after checking identity and references.')
             }
-            const rawValue = typeof edit.value === 'string' ? { kind: 'string' as const, value: edit.value } : (edit.value as EditValue)
             const value = rawValue && typeof rawValue === 'object' ? coerceForCategory(category, rawValue) : rawValue
             if (!value || typeof value !== 'object' || !matches(category, value)) return editErrorContext(new IfcInvalidArgumentError('edit: value_kind'), { entityId: id, entityType: type, attributeName: edit.name, expectedKind: category, receivedKind: value?.kind ?? typeof value })
             const pair = `${id}:${index}`
             if (pairs.has(pair)) namedEditError('duplicate_attribute', `Attribute ${edit.name} on #${id} is targeted twice.`, { requestIndex, productIndex, entityId: id, entityType: type, attributeName: edit.name }, 'Supply one value per target and attribute in a batch.')
+            if (edit.name === 'Name') renames.add(table, type, id, { name: value.kind === 'string' ? value.value : undefined, requestIndex, productIndex })
             pairs.add(pair); origins.push({ requestIndex, productIndex, entityId: id })
             ids.add(id)
             return { expressID: id, attribute: index, value }
@@ -226,6 +231,7 @@ export function createNamedEditor(editor: Pick<IfcPropertyEditor, 'commit' | 'ge
         })
       } catch (error) { return editErrorContext(error, { requestIndex }) }
     })
+    renames.validate(entities)
     let revision: bigint
     try { revision = editor.commit(staged, options) } catch (error) {
       if (error instanceof IfcError && error.requestIndex !== undefined) { const origin = origins[error.requestIndex]; if (origin) { error.requestIndex = origin.requestIndex; error.productIndex = origin.productIndex; error.entityId ??= origin.entityId } }

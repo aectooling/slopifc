@@ -21,7 +21,7 @@ dotnet run --project packages/dotnet/Tests -c Release
 ```
 
 The script cross-compiles all five runtime assets, checks that the managed and
-native package versions agree, and packs `out/dotnet/packages/SlopIfc.0.3.0.nupkg`.
+native package versions agree, and packs `out/dotnet/packages/SlopIfc.0.4.0.nupkg`.
 It verifies the managed assembly and all five native assets inside the archive.
 `--check-consumer` copies the consumer outside the checkout, restores only from
 the local feed into a new NuGet cache, and runs it against a copied IFC fixture.
@@ -264,6 +264,9 @@ model.SetAttribute(9, "Name", IfcEditValue.String("Exterior"),
     expectedRevision: model.GetRevision());
 IfcExportOutcome saved = model.Save("reviewed.ifc");
 ```
+
+See [named edits, membership moves and referrers](../../docs/general-edits.md)
+for a containment move using `Referrers` and `UpdateRelationshipMembers`.
 
 `IfcEditModel` implements `IIfcReader` and supports explicit transactions,
 history, property and relationship edits, safe deletion, authoring,

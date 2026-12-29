@@ -2,6 +2,7 @@ import { bulkIds, BulkOp, type IfcCleanupOptions, type IfcCleanupResult, type If
 import {byogEditor, type IfcByogEditor} from './byog-editor.js'
 import { requireEditTarget, requireEditableType, attributeDescriptor, targetContext, validateAttributeInput, validateEditInput, isSchemaSubtype, type EditValidationContext } from './edit-validation.js'
 import { propertyWrapper } from './property-lookup.js'
+import { PropertyRenames } from './property-renames.js'
 import { copyCleanupOptions, checkExpectedRevision, copyMutationOptions, createNamedEditor, type IfcMutationOptions, type IfcNamedEditor } from './named-editor.js'
 import { copyArray, copyBytes, copyEditValue, editEntityId, encodeEditAttributes, encodeEditValue, validateEditString, type EditValue, type EditValueInput } from '../abi/edit-values.js'
 import type { IfcAttributeEdit, IfcDeleteTarget } from '../snapshot/editing.types.js'
@@ -99,6 +100,8 @@ export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcB
   ensureOwnerHistory(request: IfcOwnerHistory, options?: IfcMutationOptions): bigint
   /** Net record, attribute and header differences from the original or last acknowledged save. */
   diff(baseline?: import('./edit-diff.js').IfcDiffBaseline): import('./edit-diff.js').IfcEditDiff
+  /** Every live entity referring to this ID, once in ascending ID order. */
+  referrers(id: number | bigint): bigint[]
   /** Current reverse references, maintained by commit/undo/redo. property -> sets;
    * set -> owning relationship/type-object IDs (not products); type -> products;
    * product -> property-relationship IDs; assigned-type -> type-object IDs. ID 0 primes it. */
@@ -134,7 +137,7 @@ export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcB
   getReferenceIndexInfo(): IfcReferenceIndexInfo
   /** Encode 128 random bits as an IFC GlobalId; defaults to crypto.getRandomValues. */
   generateGlobalId(randomBytes?: Uint8Array): string
-  /** Add/remove occurrence membership in one atomic transaction. */
+  /** Add/remove relationship members in one atomic transaction. */
   updateRelationshipMembers(requests: readonly IfcRelationshipMembershipEdit[], options?: IfcMutationOptions): void
   /** Each call is one transaction and one undo entry. Returns the resulting set ID. */
   addPropertySet(request: IfcAddPropertySet<EditValueInput>): bigint
@@ -803,6 +806,7 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
       })
     },
     diff(baseline = 'saved') { assertEditable(); return raw().editDiff(handle, baseline) },
+    referrers(id) { assertEditable(); return raw().editReferences(handle, editEntityId(id), 5) },
     referenceOwners(id, kind) { assertEditable(); return raw().editReferences(handle, id, ['property', 'set', 'type', 'product', 'assigned-type'].indexOf(kind)) },
     visiblePropertyUserCount(set, property) { assertEditable(); requireEditTarget(context?.(), set, 'IFCPROPERTYSET'); requireEditTarget(context?.(), property, 'IFCPROPERTYSINGLEVALUE'); return raw().editVisibleUserCount(handle, set, property) },
     visiblePropertyUsers(set, property) { assertEditable(); requireEditTarget(context?.(), set, 'IFCPROPERTYSET'); requireEditTarget(context?.(), property, 'IFCPROPERTYSINGLEVALUE'); return raw().editVisibleUsers(handle, set, property) },
@@ -973,7 +977,10 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
       assertEditable(); check(settings)
       if (requests.length === 0) throw new IfcInvalidArgumentError('at least one membership edit is required')
       const encoded = encodeEditValue(list([entropy(0), list(requests.map((request, requestIndex) => {
-        try { requireEditTarget(context?.(), request.relationship, 'IFCRELDEFINESBYPROPERTIES'); checkProducts(request.add ?? [], requestIndex); checkProducts(request.remove ?? [], requestIndex); return list([ref(request.relationship), products(request.add ?? []), products(request.remove ?? [])]) }
+        try {
+          requireEditTarget(context?.(), request.relationship, null)
+          return list([ref(request.relationship), products(request.add), products(request.remove)])
+        }
         catch (error) { return editErrorContext(error, { ...targetContext(context?.(), request.relationship), requestIndex }) }
       }))]))
       publish(settings, () => { raw().editProperties(handle, 2, encoded); changed() })
@@ -1124,10 +1131,11 @@ export function createPropertyEditor(raw: () => WasmRawApi, handle: number, asse
       })
     },
   }
+  // Keep graph validation in the model bundle. Worker pages only need the named option copiers.
   const api = Object.assign(editor, createNamedEditor(editor, () => {
     if (!context) throw new IfcInvalidArgumentError('Named editing needs a model context. Use runtime.open().edit.')
     return context()
-  }, (requests, randomBytes, options, routes) => setValues(requests, randomBytes, options, routes)))
+  }, () => new PropertyRenames(), (requests, randomBytes, options, routes) => setValues(requests, randomBytes, options, routes)))
   // One error boundary covers host validation as well as native failures.
   // Keep the actual error/context intact; only append missing recovery advice.
   return Object.fromEntries(Object.entries(api).map(([name, method]) => [name, (...args: unknown[]) => {

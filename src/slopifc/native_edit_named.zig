@@ -443,6 +443,8 @@ pub const NamedAttributeEdit = extern struct {
     value: Bytes = .{},
 };
 
+pub const Renames = @import("native_edit_renames.zig").Renames;
+
 const Named = struct {
     expected: ?u64 = null,
     products: ?[]const u64 = null,
@@ -482,7 +484,7 @@ fn selection(id: u64, target_products: ?[]const u64, option_products: ?[]const u
 
 const Staged = struct { id: u64, attribute: u32, value: values.Value, request_index: usize, product_index: usize };
 
-fn stageAttributes(model: *Owner, edits: []const NamedAttributeEdit, decoded: []const values.Value, options: Named, scratch: std.mem.Allocator, context: *Context) !*Result {
+fn stageAttributes(model: *Owner, edits: []const NamedAttributeEdit, decoded: []const values.Value, options: Named, scratch: std.mem.Allocator, context: *Context, renames: *Renames) !*Result {
     try model.checkOpen();
     try model.checkRevision(options.expected);
     try Cancellation.check(options.cancellation);
@@ -506,7 +508,7 @@ fn stageAttributes(model: *Owner, edits: []const NamedAttributeEdit, decoded: []
                 if (context.product_index == null) context.product_index = product_index;
                 if (context.entity == 0) context.entity = id;
             }
-            try helpers.requireTarget(model, id, "IFCOBJECTDEFINITION", context);
+            try helpers.requireTarget(model, id, null, context);
             const type_id = typeOf(model, id).?;
             const type_name = schema.entityName(type_id);
             const attr = attribute(schema, type_id, name) orelse {
@@ -515,13 +517,19 @@ fn stageAttributes(model: *Owner, edits: []const NamedAttributeEdit, decoded: []
                 context.attribute_name = name;
                 return error.AttributeNotFound;
             };
-            if (std.mem.eql(u8, name, "GlobalId") or std.mem.eql(u8, name, "OwnerHistory") or attr.category == .entity or attr.category == .aggregate or attr.category == .select) {
+            // A SELECT can expose a scalar (e.g. IfcValue), but an aggregate
+            // or reference wrapped in a typed value is still structural.
+            const scalar_select = attr.category == .select and value == .typed and switch (value.typed.value.*) {
+                .list, .ref, .typed, .omitted, .derived => false,
+                else => true,
+            };
+            if (std.mem.eql(u8, name, "GlobalId") or std.mem.eql(u8, name, "OwnerHistory") or attr.category == .entity or attr.category == .aggregate or (attr.category == .select and !scalar_select)) {
                 context.entity = id;
                 context.entity_type = type_name;
                 context.attribute_name = name;
                 return if (std.mem.eql(u8, name, "GlobalId") or std.mem.eql(u8, name, "OwnerHistory")) error.IdentityAttribute else error.StructuralAttribute;
             }
-            if (!matches(attr.category, value)) {
+            if (!scalar_select and !matches(attr.category, value)) {
                 context.entity = id;
                 context.entity_type = type_name;
                 context.attribute_name = name;
@@ -537,15 +545,16 @@ fn stageAttributes(model: *Owner, edits: []const NamedAttributeEdit, decoded: []
                 context.attribute_name = name;
                 return error.DuplicateAttribute;
             }
+            if (std.mem.eql(u8, name, "Name")) try renames.add(scratch, model.base(), type_id, id, request_index, product_index);
             try products.put(scratch, id, {});
             try staged.append(scratch, .{ .id = id, .attribute = attr.index, .value = value, .request_index = request_index, .product_index = product_index });
         }
     }
-    return commitStaged(model, staged.items, products.keys(), options, context);
+    return commitStaged(model, staged.items, products.keys(), options, context, renames);
 }
 
 /// TS commit(): domain checks, then the indexed core transaction.
-fn commitStaged(model: *Owner, staged: []const Staged, products: []const u64, options: Named, context: *Context) !*Result {
+fn commitStaged(model: *Owner, staged: []const Staged, products: []const u64, options: Named, context: *Context, renames: *Renames) !*Result {
     const schema = model.schema;
     for (staged) |item| {
         const type_id = typeOf(model, item.id).?;
@@ -578,7 +587,7 @@ fn commitStaged(model: *Owner, staged: []const Staged, products: []const u64, op
     const saved_context = context.*;
     var attempt: u8 = 0;
     while (true) : (attempt += 1) {
-        stageAndPublishNamed(model, staged, result, old, options, context) catch |err| {
+        stageAndPublishNamed(model, staged, result, old, options, context, renames) catch |err| {
             if (err == error.OutOfMemory and attempt == 0 and model.recoverFromOom(retry_mark)) {
                 context.* = saved_context;
                 continue;
@@ -590,7 +599,7 @@ fn commitStaged(model: *Owner, staged: []const Staged, products: []const u64, op
     return result;
 }
 
-fn stageAndPublishNamed(model: *Owner, staged: []const Staged, result: *Result, old: session.Cursor, options: Named, context: *Context) !void {
+fn stageAndPublishNamed(model: *Owner, staged: []const Staged, result: *Result, old: session.Cursor, options: Named, context: *Context, renames: *Renames) !void {
     const o = &model.overlay;
     try helpers.beginOverlay(model);
     errdefer if (!model.staging) o.abort();
@@ -609,6 +618,7 @@ fn stageAndPublishNamed(model: *Owner, staged: []const Staged, result: *Result, 
     try model.checkOpen();
     // A staged command leaves the final checks and publication to apply_commands.
     if (model.staging) return;
+    try renames.validate(model, context, options.cancellation);
     try reserve(result, model);
     const summary = o.commit(model.base()) catch |err| {
         if (o.last_write_failure) |detail| {
@@ -648,12 +658,13 @@ fn attributesAbi(owner: ?*Owner, edits: []const NamedAttributeEdit, input: ?*con
     model.lock();
     defer model.unlock();
     var context: Context = .{};
-    target.* = setAttributesLocked(model, edits, input, scratch.allocator(), &context) catch |err| return abi.fail(err_out, err, context);
+    var renames: Renames = .{};
+    target.* = setAttributesLocked(model, edits, input, scratch.allocator(), &context, &renames) catch |err| return abi.fail(err_out, err, context);
     return .ok;
 }
 
 /// set_attributes under the owner lock: decode, check names and stage (or publish).
-pub fn setAttributesLocked(model: *Owner, edits: []const NamedAttributeEdit, input: ?*const NamedOptions, scratch: std.mem.Allocator, context: *Context) !*Result {
+pub fn setAttributesLocked(model: *Owner, edits: []const NamedAttributeEdit, input: ?*const NamedOptions, scratch: std.mem.Allocator, context: *Context, renames: *Renames) !*Result {
     const options = try namedOptions(input);
     const decoded = try scratch.alloc(values.Decoded, edits.len);
     const decoded_values = try scratch.alloc(values.Value, edits.len);
@@ -670,7 +681,7 @@ pub fn setAttributesLocked(model: *Owner, edits: []const NamedAttributeEdit, inp
         decoded_values[i] = decoded[i].value;
     }
     context.* = .{ .expected = options.expected, .current = model.overlay.revision };
-    return stageAttributes(model, edits, decoded_values, options, scratch, context) catch |err| {
+    return stageAttributes(model, edits, decoded_values, options, scratch, context, renames) catch |err| {
         if (err == error.RevisionChanged and context.expected == null) {
             for (edits) |row| if (row.flags & helpers.flag_expected != 0 and row.expected_revision != model.overlay.revision) {
                 context.expected = row.expected_revision;

@@ -1,40 +1,56 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
-- Core performance: add runtime x86_64 CPUID SHA-NI dispatch in baseline libraries, batch `removeProducts` member-list rewrites once per relationship, make `.NET` `EntityAt`/`Count` and Python `len(model)` O(1) via `slopifc_native_edit_read_state`, index `ReplaceProductGeometry` holder lookups across base and bulk rows, cache product property-set assignment indexes for `psets([id])`, and keep `addPropertySet`/`addQuantitySet` GUID and occurrence-name checks O(1) (#268, #271, #254, #237, #137, #129).
-- Localized planar CSG cuts, multi-level spatial plane-hash indexing, windowed plane-pair tracing, and face-backed opening intersection pre-checks allow large triangulated ground meshes and thin curved plates with hundreds of openings to cut cleanly within the per-product work budget (#133, #148).
-- `IfcAdvancedBrep` faces on an `IfcSphericalSurface` or an `IfcToroidalSurface` are drawn, with or without a seam and with any holes. A record for a face that cannot be drawn names its surface or curve (#255).
-- `IfcSweptDiskSolidPolygonal` rounds its corners with a `FilletRadius` (#125).
-- A solid with several large curved faces is drawn coarser instead of left out when it exceeds its limits, and one large face no longer depends on how late it does (#122).
-- Clash detection adds a cached vertex-bounded PCA cylinder broad-phase filter for oblique parallel pipes, localizes crossed-pair vertex probing to overlapping BVH leaves on large meshes, and measures through-obstruction depth when a thin-walled hollow duct passes through a solid beam (#119, #146).
-- Unmapped identical `IfcExtrudedAreaSolid` elements share canonical local-frame master meshes via content-addressed structural auto-instancing (retaining rigid `Position` placements in `f64` and per-instance item provenance), and multi-hole profile validation, hole-separation checks, bridging, ear clipping, and failure classification use 2D AABB BVHs to eliminate quadratic scaling and classify nested/overlapping holes accurately beyond 90–2,000+ holes (#123, #90).
-- Alignment sweeps preserve sharp bends near the start at map coordinates, accept 6-decimal cant lift/direction tolerances, interpolate roll and lift linearly across continuous `IfcLine` cant transitions, and accept nonzero constant terms in `IfcPolynomialCurve` vertical grades (#114, #115, #153, #264).
-- Tapered extrusions evaluate exact `f64` operands in CSG Booleans at any product offset and compact short stored sides within declared context precision; thin circular hollow profiles match inner/outer chord counts at coarse curve quality (#113, #117, #147).
-- Slanted extrusions with near-collinear corners and wavy profiles above 256 points (up to 4096 vertices with stack-256 fast paths) render cleanly, off-origin mapped parts retain shared instancing via localized masters, and distant faceted-brep/surface-model openings are culled before allocation without tripping per-product resource limits (#116, #205, #240, #258).
-- Clash detection accelerates large ground meshes with nearer-child-first BVH distance and ray traversal, excludes `PROVISIONFORVOID` proxies/types under `ignoreNonPhysical`, avoids false hard clashes on flush open surfaces and grazing contact spikes, and preserves apostrophes and backslashes in .NET clash metadata (#118, #132, #135, #251, #253, #259).
-- Python bulk builders pass `bytes`, `bytearray` and byte `memoryview` columns directly without element-by-element checks, and `create_typed_many` packs attributes and reuses a scratch decode arena (#111, #112).
-- Clash containment checks weld connected components once per mesh instead of casting a ray for every triangle corner, and expose named `ignore*` switches plus `excluded_pairs` in TypeScript and .NET (#106, #108).
-- Thin sloped parts far from the model middle and `IfcSectionedSolidHorizontal` solids starting just before an alignment joint are no longer dropped due to float32 quantization (#52, #109).
-- Strict and batch geometry errors name the per-product limit reached (`product_scratch_limit`, `product_mesh_limit`, `sweep_intersection_limit`), and TypeScript transaction and bulk-builder errors report offending enum values, expected/received reference types, abstract types, arity counts and columns (#56, #107).
-- Bulk builders accept empty-representation assemblies, `IfcSurfaceFeature`, nested spaces, hollow circular/rectangular swept profiles, `IfcPolygonalFaceSet`, CSG primitives and sectioned solids; 2D B-spline profiles and composite B-spline rails are now drawn (#62, #73, #90).
-- Rounded piers and outlines with very short edges now retain their extrusion when endpoint rounding stays within model precision (#79, #101).
-- Geometry preparation avoids repeated precision checks on distant swept disks and uses less memory for large excavation cuts (#100, #102).
-- Large spline faces can retry with coarser display sampling and report the reduced quality. Product diagnostics distinguish scratch, mesh and swept-disk intersection limits (#103, #56).
-- Added circular centre lines, rounded crane rails, spline rails for swept disks, curved surface generators and linear cant transitions (#72, #73).
-- Header stamps can set model view descriptions and preserve other header fields. Unknown keys are rejected in Python and TypeScript (#105).
-- WASM reads project units for bounded and list properties. .NET can create quantity sets (#104, #85).
-- Bootstrap accepts stable GlobalIds. BIM creation can reuse named body colours, and bulk placement directions no longer emit negative zero (#92, #59, #65).
-- Typed edits check enumeration members and reference classes. Validation now counts constrained inverse relationships, including multiple spatial containers (#63, #98).
-- Walls with large grids of rectangular openings keep their cuts. Geometry coverage includes a count of products with opening fallbacks even when detailed diagnostics are disabled (#88).
-- Fine arc sampling, distant solids and swept-disk joins respect the precision of the geometry more consistently (#51, #80, #82).
-- Repeated small authoring operations use indexed GUID and property lookups. Geometry preparation distributes occurrences of a shared shape across workers and accelerates triangulation and deep translation chains (#60, #69, #90).
-- Wall joins handle face justification and remove superseded private geometry. Equal body colours share a style within an editing session, and rendering no longer repeats the base colour as a diffuse multiplier (#57–59).
-- Added transactional creation in TypeScript, BIM commands in Python, named attributes and additional BIM options in .NET, and expanded property and quantity editing (#47, #48, #66, #85, #92).
-- Rendering now supports additional profiles, sweeps, shell boundaries, alignment segments and additive projections. Indexed colours and layer styles have wider coverage. GLB exports split normals at sharp edges (#54, #72, #73, #75, #77, #91, #94).
-- Hard clashes now account for the local thickness of overlapping solids. A wall that barely enters the notch of an L-shaped slab no longer reports the full slab thickness as penetration (#55).
-- Small extrusions retain their end caps across project units, including kilometre files. This also fixes missing circular and I-shaped sections (#83).
-- Semantic comparison follows material and profile properties, item styles and presentation layers back to the products they describe. Changes to density, inertia, colour and layer names now appear in comparison results (#96).
+### Editing and authoring
+
+- Set scalar attributes by name and inspect live referrers. Update relationship members in one undoable batch. Typed edits check enumeration values and reference classes (#63, #438).
+- Assign containers, types and materials in batches. Move elements between storeys with their owned parts. When removing products, choose whether to remove owned parts recursively and see which direct parts and ports survive (#376, #389, #392, #407, #420, #429).
+- Wall edits preserve straight joints, face alignment and reference lines. Joined walls can move together. Gable and single-slope roof edits retain external through openings (#57–59, #354, #409, #410).
+- Start projects with stable GlobalIds and optional units. Set the STEP file name and model view without overwriting unrelated header fields. Python and TypeScript reject unknown header keys (#92, #105, #400, #436).
+- Select enumerated property values and preserve property metadata during edits. WASM reads project units for bounded and list properties. .NET can create quantity sets (#85, #104, #349, #366).
+- Bulk builders accept assemblies without geometry, surface features, nested spaces, hollow round and rectangular profiles, polygonal face sets, CSG primitives and sectioned solids. Placement directions no longer contain negative zero (#62, #65, #73, #90).
+
+### Bindings and Grasshopper
+
+- Python adds BIM commands and transactional creation of distribution ports and connections. Bulk builders accept `bytes`, `bytearray` and byte `memoryview` columns directly and `create_typed_many` packs attributes in batches (#111, #112, #383, #424).
+- .NET adds typed BIM commands, recognition, named attribute reads and `GetAttributes`. Replace several triangle bodies in one undoable edit (#355, #379, #425).
+- TypeScript adds transactional creation, bulk reads and atomic cleanup. Generate GlobalIds without opening a model and set memory limits per transform plan (#49, #374, #377, #427).
+- In Grasshopper 0.1.0-beta.5, **Create Roof** returns the gable roof's GlobalId and **Place Openings** returns the door's GlobalId when placing a door.
+
+### Geometry and rendering
+
+- Refresh eligible rigid placement edits by updating transforms. Smaller local coordinate frames keep round parts visible along long routes and preserve thin sloped parts far from the origin. Alignment sweeps retain sharp early bends and sectioned solids starting just before a joint (#52, #109, #114, #372, #391, #417).
+- Draw planar curve-bounded surfaces with holes, spherical and toroidal B-rep faces, spline surfaces, curved surface generators, shell boundaries and additive projections. Sweeps support offset sections, bent spines, spline rails and bounded polynomial rails for swept disks (#73, #75, #91, #287, #333, #428, #434).
+- Added circular centre lines, rounded crane rails, 2D B-spline profiles and filleted polygonal swept disks. Alignment sweeps handle rounded cant inputs, linear roll and lift transitions and vertical polynomial grades with a nonzero constant (#72, #73, #115, #125, #153, #264).
+- Small sections retain their caps across project units. Rounded, slanted and densely sampled outlines tolerate short or nearly collinear edges. Thin hollow circles use matching inner and outer segment counts (#79, #83, #101, #116, #147, #205).
+- Arc sampling, swept-disk joins and tapered extrusion cuts respect model precision at large offsets. Walls with grids of openings, thin curved plates and triangulated terrain can keep their cuts within the work limit (#51, #80, #82, #88, #113, #117, #292).
+- Reuse named body colours and share matching styles within an edit session. Rendering handles more indexed colours and layer styles and applies the base colour once. GLB exports split normals at sharp edges (#54, #57–59, #77, #94).
+- Measure closure, area and volume of drawn instances. Sample roof heights with TypeScript's `roofAtGeometry` or cast batches of rays with .NET's `FirstHits` (#367, #398, #399).
+
+### Coordination and comparison
+
+- Choose representations for geometry and independently for each side of a clash check. Python checks a single file or edited snapshot. Native, .NET and TypeScript can check separate georeferenced models in map metres (#381, #416, #431, #433).
+- Read IFC2X3 map conversion and projected coordinate system properties. Python can place a project on a map in one undoable edit. Extraction preserves georeferencing, ports, groups and connections (#321, #426, #432).
+- Clash depths account for local thickness at notches and hollow ducts passing through beams. Flush sheets and grazing contacts produce fewer false hard clashes. .NET preserves apostrophes and backslashes in clash metadata (#55, #119, #135, #251, #253, #259).
+- Filter clashes by relationship and inspect the excluded pair count with TypeScript's `summary.excluded_pairs` or .NET's `ExcludedPairs`. The nonphysical filter also skips provision-for-void proxies identified by occurrence or type (#108, #132).
+- Group repeated changes and trace material, profile, style and presentation layer changes to affected products. Merges retain compatible units, reuse matching materials and styles and can join matching spaces and spatial zones (#96, #356, #357, #403).
+
+### Diagnostics and compatibility
+
+- Locate malformed STEP records on open. Validation detects cycles in aggregation, placements and complex properties and checks inverse constraints such as multiple spatial containers. Inspect schema attributes without a model (#98, #375, #387, #405).
+- TypeScript errors identify invalid columns, argument counts, abstract types, enumeration values and reference type mismatches (#107, #358).
+- Large curved faces and solids can retry at coarser quality. Geometry reports identify unsupported surfaces, curves and directrices, non-planar faces, reduced quality and chord error for coarsened cuts (#103, #287, #359, #384, #435).
+- Strict and batch errors distinguish scratch, mesh and swept-disk intersection limits. Coverage counts products with opening fallbacks even with detailed diagnostics off (#56, #88).
+- Use the JavaScript wrapper and WASM binary from the same release. The WASM ABI remains 11.
+
+### Performance
+
+- The STEP reader scans dense lists in blocks when locating triangulated face indices (#440). Python allocates fewer ctypes objects for batches of named attribute edits (#441).
+- Known regression on the Windows x64 viewer sample in #440. Compared with 0.3.0, `prepare_geometry` went from 4.92 to 7.18 ms with one worker and from 3.35 to 3.73 ms with default settings. The slowdown predates #440. These timings apply only to that sample and setup.
+- Native libraries use SHA-NI when available on x86-64. Python `len(model)` and .NET `Count` and `EntityAt` use constant-time reads. Indexed lookups cover GlobalIds, property and quantity sets and geometry replacement. Batch removal rewrites each affected member list once (#60, #291).
+- Identical extrusions and distant mapped parts share meshes. Workers can split occurrences of a shared shape. Deep translation chains require less repeated work. Geometry preparation reuses precision checks, skips distant openings and uses less memory for excavation cuts. Dense profiles use spatial indexes to triangulate and distinguish nested from overlapping holes (#69, #90, #100, #102, #240, #258, #288).
+- Clash checks reuse connected components and narrow the search for parallel pipes, large ground meshes and overlapping triangles (#106, #118, #146, #289).
 
 ## 0.3.0
 

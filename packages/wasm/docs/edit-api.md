@@ -180,7 +180,7 @@ export interface IfcNamedEditResult {
 
 /** Shared signatures for synchronous models and async local/worker sessions. */
 export interface IfcNamedEditor<Result = IfcNamedEditResult> {
-  /** Set a scalar schema attribute on an IfcObjectDefinition, including inherited names. Refuses identity and structural slots. */
+  /** Set a scalar schema attribute on any schema entity, including inherited names. Refuses identity and structural slots. */
   setAttribute<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease>(id: IfcEditTarget, name: IfcAttributeName<T, R>, value: string | EditValueInput, options?: IfcNamedEditOptions): Result
   /** Resolve every name before committing the entire selection as one transaction and undo step. */
   setAttributes<T extends IfcEntityName = IfcEntityName, R extends IfcSchemaRelease = IfcSchemaRelease>(edits: readonly IfcNamedAttributeEdit<T, R>[], options?: IfcNamedEditOptions): Result
@@ -527,6 +527,8 @@ export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcB
   ensureOwnerHistory(request: IfcOwnerHistory, options?: IfcMutationOptions): bigint
   /** Net record, attribute and header differences from the original or last acknowledged save. */
   diff(baseline?: import('./edit-diff.js').IfcDiffBaseline): import('./edit-diff.js').IfcEditDiff
+  /** Every live entity referring to this ID, once in ascending ID order. */
+  referrers(id: number | bigint): bigint[]
   /** Current reverse references, maintained by commit/undo/redo. property -> sets;
    * set -> owning relationship/type-object IDs (not products); type -> products;
    * product -> property-relationship IDs; assigned-type -> type-object IDs. ID 0 primes it. */
@@ -562,7 +564,7 @@ export interface IfcPropertyEditor extends IfcBulkBuilders, IfcNamedEditor, IfcB
   getReferenceIndexInfo(): IfcReferenceIndexInfo
   /** Encode 128 random bits as an IFC GlobalId; defaults to crypto.getRandomValues. */
   generateGlobalId(randomBytes?: Uint8Array): string
-  /** Add/remove occurrence membership in one atomic transaction. */
+  /** Add/remove relationship members in one atomic transaction. */
   updateRelationshipMembers(requests: readonly IfcRelationshipMembershipEdit[], options?: IfcMutationOptions): void
   /** Each call is one transaction and one undo entry. Returns the resulting set ID. */
   addPropertySet(request: IfcAddPropertySet<EditValueInput>): bigint

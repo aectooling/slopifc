@@ -1799,7 +1799,11 @@ pub const AttrIterator = struct {
         while (scanner.nextTrusted()) |item| {
             self.pos = item.offset + 1;
             switch (item.byte) {
-                '(' => depth += 1,
+                '(' => {
+                    depth += 1;
+                    if (depth == 1 and self.record.len >= 256)
+                        skipAggregateBlocks(&scanner, &depth);
+                },
                 ')' => {
                     if (depth == 0) {
                         self.done = true;
@@ -1817,6 +1821,60 @@ pub const AttrIterator = struct {
         return null;
     }
 };
+
+/// Inside an aggregate only parentheses affect the next attribute boundary.
+/// Dense normals and indices can span megabytes. Leave the first block with
+/// a possible string, binary or comment to the regular structural scanner.
+fn skipAggregateBlocks(scanner: *step_tokenizer.StructuralScanner, depth: *usize) void {
+    if (comptime std.simd.suggestVectorLength(u8) == null) return;
+    const Block = @Vector(16, u8);
+    while (scanner.buf.len - scanner.pos >= 16) : (scanner.pos += 16) {
+        const bytes: Block = scanner.buf[scanner.pos..][0..16].*;
+        if (@reduce(.Or, (bytes == @as(Block, @splat('\''))) |
+            (bytes == @as(Block, @splat('"'))) |
+            (bytes == @as(Block, @splat('/'))))) return;
+        var parens: u16 = @bitCast((bytes == @as(Block, @splat('('))) |
+            (bytes == @as(Block, @splat(')'))));
+        while (parens != 0) : (parens &= parens - 1) {
+            const pos = scanner.pos + @ctz(parens);
+            if (scanner.buf[pos] == '(') {
+                depth.* += 1;
+            } else {
+                depth.* -= 1;
+                if (depth.* == 0) {
+                    scanner.pos = pos + 1;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+test "dense aggregate boundaries survive nested tuples, trivia and quoted delimiters" {
+    var buffer: [1024]u8 = undefined;
+    const rows = comptime blk: {
+        var text: []const u8 = "";
+        for (0..28) |_| text = text ++ "(1.,2.,3.),";
+        break :blk text;
+    };
+    const blanks: [32]u8 = @splat(' ');
+    for (0..32) |padding| {
+        const spaces = blanks[0..padding];
+        for ([_][]const u8{ "4.", "'a''),('", "/* ),( */5.", "\"0ABC\"", "((6.),7.)" }) |last| {
+            const record = try std.fmt.bufPrint(&buffer, "#1=T(#2,({s}{s}{s}),.T.,((3,2,1)),$);", .{ rows, spaces, last });
+            var attrs = AttrIterator.init(record);
+            try std.testing.expectEqualStrings("#2", attrs.next().?);
+            try std.testing.expectEqual(2 + rows.len + padding + last.len, attrs.next().?.len);
+            try std.testing.expectEqualStrings(".T.", attrs.next().?);
+            try std.testing.expectEqualStrings("((3,2,1))", attrs.next().?);
+            try std.testing.expectEqualStrings("$", attrs.next().?);
+            try std.testing.expect(attrs.next() == null);
+        }
+        const truncated = try std.fmt.bufPrint(&buffer, "#1=T(({s}{s}(1.,2.,3.)", .{ rows, spaces });
+        var attrs = AttrIterator.init(truncated);
+        try std.testing.expect(attrs.next() == null);
+    }
+}
 
 test "record block scans match scalar boundaries for every byte and alignment" {
     var buffer: [160]u8 = undefined;
