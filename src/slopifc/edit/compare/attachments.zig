@@ -1,10 +1,75 @@
-//! Inverse payloads belong to the anonymous node they describe. Exclude the
+//! Inverse payloads belong to the node they describe. Exclude the
 //! link back to that node so changing a shared layer does not pull unrelated
 //! geometry into its hash. Sort by content, never by Express ID or file order.
 const std = @import("std");
 const ev = @import("evidence.zig");
+const identity = @import("identity.zig");
+const routing = @import("routing.zig");
 const types = @import("types.zig");
 const refs = @import("../ref_scan.zig");
+const Control = @import("control.zig").Control;
+
+const Context = struct {
+    project: u32,
+    duplicate: bool = false,
+    used: bool = false,
+};
+const Contexts = std.AutoHashMapUnmanaged(u32, Context);
+
+/// Only index declared project contexts when an operation exists. Most
+/// contexts are distinct by content alone. For identical declarations,
+/// distinguish a representation's context from an unused twin without
+/// depending on STEP IDs, file order, or the geometry of the products.
+fn indexContexts(forward: *ev.Evidence, roots: []const identity.Root, owners: *Contexts, invalid: *types.Categories) !void {
+    const a = forward.allocator;
+    const borrow = forward.borrow;
+    const control = forward.work.control orelse Control{};
+    var contexts: std.ArrayList(u32) = .empty;
+    defer contexts.deinit(a);
+    var seen: std.AutoHashMapUnmanaged([32]u8, u32) = .empty;
+    defer seen.deinit(a);
+    var duplicates = false;
+    for (roots, 0..) |root, i| {
+        try control.rows(.traversal, i);
+        if (!forward.table.flagsOf(root.type_id).project) continue;
+        contexts.clearRetainingCapacity();
+        seen.clearRetainingCapacity();
+        try routing.appendRefSlots(borrow, borrow.rowAt(root.slot).?, ev.project_contexts, &contexts, a, control);
+        for (contexts.items) |slot| {
+            try forward.work.charge(1, borrow);
+            const owner = try owners.getOrPut(a, slot);
+            if (owner.found_existing) {
+                if (owner.value_ptr.project != root.slot) invalid.insert(.attributes);
+                continue;
+            }
+            owner.value_ptr.* = .{ .project = root.slot };
+            if (contexts.items.len == 1) continue;
+            const first = try seen.getOrPut(a, (try forward.nodeDigest(slot)).bytes);
+            if (!first.found_existing) {
+                first.value_ptr.* = slot;
+            } else {
+                duplicates = true;
+                owners.getPtr(first.value_ptr.*).?.duplicate = true;
+                owner.value_ptr.duplicate = true;
+            }
+        }
+    }
+    if (!duplicates) return;
+    const representation = forward.table.schema.entityIndex("IFCREPRESENTATION") orelse return;
+    var rows = borrow.rowsOfType(representation, true);
+    while (try control.nextRow(&rows)) |row| {
+        try forward.work.charge(1, borrow);
+        const ref = borrow.value(row, &.{0}) catch continue; // ContextOfItems
+        if (ref.kind != .ref) continue;
+        var ctx = borrow.byId(ref.ref) orelse continue;
+        if (forward.table.is(ctx.type_id, forward.table.ids.geometric_subcontext)) {
+            const parent = borrow.value(ctx, &.{6}) catch continue; // ParentContext
+            if (parent.kind != .ref) continue;
+            ctx = borrow.byId(parent.ref) orelse continue;
+        }
+        if (owners.getPtr(ctx.slot)) |owner| owner.used = true;
+    }
+}
 
 const Edge = struct {
     target: u32,
@@ -48,21 +113,48 @@ pub const Attachments = struct {
         return rest[0..std.sort.upperBound(Edge, rest, slot, order)];
     }
 
-    pub fn build(self: *Attachments, main: *ev.Evidence, slots: []const u32) !void {
+    pub fn build(self: *Attachments, main: *ev.Evidence, slots: []const u32, roots: []const identity.Root) !void {
         if (slots.len == 0) return;
         const a = main.allocator;
         const borrow = main.borrow;
-        const control = main.work.control orelse @import("control.zig").Control{};
+        const control = main.work.control orelse Control{};
         // Keep forward-only memo entries isolated from the augmented graph.
         var forward = try ev.Evidence.init(a, borrow, main.table, main.work, main.duplicates, main.limits.memo_entries, main.limits.depth);
         defer forward.deinit();
         var edges: std.ArrayList(Edge) = .empty;
         defer edges.deinit(a);
+        var owners: Contexts = .empty;
+        defer owners.deinit(a);
+        var indexed_projects = false;
         self.targets = try .initEmpty(a, borrow.slotBound());
         for (slots) |slot| {
             try main.work.charge(1, borrow);
             const row = borrow.rowAt(slot).?;
             const info = main.table.of(row.type_id);
+            if (info.flags.coordinate_operation) {
+                // SourceCRS points back to a context. Attach the operation to
+                // its project, never to the shared ContextOfItems reached by
+                // every product. Keep both CRS references in the digest.
+                if (!indexed_projects) {
+                    try indexContexts(&forward, roots, &owners, &self.invalid);
+                    indexed_projects = true;
+                }
+                const source = borrow.value(row, &.{0}) catch {
+                    self.invalid.insert(.attributes);
+                    continue;
+                };
+                const context = if (source.kind == .ref) borrow.byId(source.ref) else null;
+                if (context == null) {
+                    self.invalid.insert(.attributes);
+                    continue;
+                }
+                const owner = owners.get(context.?.slot) orelse continue;
+                var payload = try forward.nodeDigest(slot);
+                if (owner.duplicate and owner.used) payload.bytes = try control.digest(.hashing, &([_]u8{'R'} ++ payload.bytes));
+                self.targets.set(owner.project);
+                try edges.append(a, .{ .target = owner.project, .holder = slot, .payload = payload });
+                continue;
+            }
             const category: types.Category = if (info.flags.inverse_properties) .properties else .representation;
             const raw = borrow.attribute(row, info.attachment_target) orelse {
                 self.invalid.insert(category);

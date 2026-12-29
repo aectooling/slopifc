@@ -74,6 +74,9 @@ pub const Outcome = struct {
     path: []const Step = &.{},
     before: []const u8 = "",
     after: []const u8 = "",
+    /// A project gained, lost or replaced an entire coordinate operation.
+    /// The record spans are borrowed until the root entry is written.
+    operation_records: bool = false,
 
     fn rank(self: Outcome) u8 {
         return switch (self.verdict) {
@@ -402,7 +405,11 @@ pub const Descent = struct {
         const rv = lazy.scan(rraw) orelse return self.changed(lraw, rraw);
         const info = self.left.table.of(l.type_id);
         const unordered = bit(info.unordered, index);
-        const outcome = try self.value(lv, rv, bit(info.length, index), unordered);
+        // Prefer the declaration when an operation and the project's
+        // forward context SET both changed. Either can supply a witness.
+        var outcome: Outcome = .{};
+        if (info.flags.project and index == ev.project_contexts) outcome = try self.attachments(l, r);
+        if (outcome.verdict != .changed) outcome.merge(try self.value(lv, rv, bit(info.length, index), unordered));
         return self.prefix(.{
             .attribute = index,
             .aggregate = lv.kind == .list or rv.kind == .list,
@@ -1307,13 +1314,34 @@ pub const Descent = struct {
         if (a == null and b == null) return .{};
         if (a != null and b != null and a.?.type_id == b.?.type_id) {
             const info = self.left.table.of(a.?.type_id);
+            var within = false;
             var index: u16 = 0;
             while (index < info.attribute_count) : (index += 1) {
                 if (index == info.attachment_target) continue;
+                // The operation's parameters (after the two CRS references)
+                // are declared values, including typed IfcRigidOperation
+                // coordinates. Preserve normal tolerance in the context.
+                const saved = self.tolerance;
+                defer self.tolerance = saved;
+                if (info.flags.coordinate_operation and index >= 2) self.tolerance = 0;
                 const step = try self.compareAttribute(a.?, b.?, index);
                 if (step.verdict == .changed or step.verdict == .unresolved) return step;
+                within = within or step.verdict == .within;
+            }
+            if (info.flags.coordinate_operation) {
+                if (within) return .{ .verdict = .within };
+                // Equal forward values but distinct source-context roles.
+                const from = self.left.borrow.attribute(a.?, 0) orelse "$";
+                const to = self.right.borrow.attribute(b.?, 0) orelse "$";
+                return self.prefix(.{ .attribute = 0, .type_name = self.left.table.typeName(a.?.type_id), .from = a.?.id, .to = b.?.id }, self.changed(from, to));
             }
         }
+        if (self.left.table.flagsOf(l.type_id).project) return .{
+            .verdict = .changed,
+            .operation_records = true,
+            .before = if (a) |row| try self.left.borrow.statement(row) else "$",
+            .after = if (b) |row| try self.right.borrow.statement(row) else "$",
+        };
         return self.changed(if (a) |row| self.left.borrow.record(row) else "$", if (b) |row| self.right.borrow.record(row) else "$");
     }
 

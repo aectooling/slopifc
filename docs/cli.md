@@ -256,6 +256,20 @@ path. `--mode guid_only` selects the cross-schema identity comparison.
 `geometryToleranceMetres`, `fastPathOff` and `limits` from the
 [Compare contract](plans/ifc-write-edit-m7/c3-contract.md).
 
+With `relationships` enabled, the `Material` membership compares each
+product's effective assignment. A direct assignment takes precedence over
+the material of its assigned type. Each affected occurrence gets one
+membership entry. With `attributes` enabled, the material relationship
+keeps its own detail, including edits to attached material properties.
+
+The `attributes` category also follows declared coordinate operations from
+`IfcProject.RepresentationContexts`. An edit to a map parameter or target
+CRS appears on the project with the source attribute and its old and new
+values. Adding or removing an operation shows the operation record. These
+checks compare declarations without reprojecting local product coordinates.
+The geometry tolerance applies to local geometry. Map parameters are
+compared by value, so equivalent STEP real spellings are quiet.
+
 In `session`, `retain_point` takes an optional `name` and
 `expectedRevision`, and `release_point` takes a `name` or `stamp`.
 `points` lists the current, original, saved and explicit points.

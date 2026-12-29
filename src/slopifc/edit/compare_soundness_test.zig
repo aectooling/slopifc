@@ -54,6 +54,227 @@ fn expectParity(base: *pin.Snapshot, head: *pin.Snapshot, request: compare.Reque
     return fast;
 }
 
+/// Compare the same edit incrementally, by full traversal and after saving.
+fn compareEdit(source: []const u8, statement: []const u8, request: compare.Request) !*compare.Result {
+    const model = try ct.openModel(source, 1);
+    defer model.deinit();
+    const base = try model.acquire();
+    defer base.releaseLocked();
+    try edit(model, &.{statement});
+    const head = try model.acquire();
+    defer head.releaseLocked();
+    const live = try expectParity(base, head, request);
+    errdefer live.destroy();
+    const saved = try model.save();
+    defer a.free(saved);
+    const reopened = try ct.compareSources(source, saved, request);
+    defer reopened.destroy();
+    const x = try ct.content(a, live, 2);
+    defer a.free(x);
+    const y = try ct.content(a, reopened, 2);
+    defer a.free(y);
+    try t.expectEqualStrings(y, x);
+    return live;
+}
+
+const typed_columns =
+    \\#70=IFCMATERIAL('Concrete',$,$);
+    \\#71=IFCMATERIAL('Steel',$,$);
+    \\#72=IFCRELASSOCIATESMATERIAL('0Cmp000000000000000072',#2,$,$,(#73),#70);
+    \\#73=IFCCOLUMNTYPE('0Cmp000000000000000073',#2,'CT',$,$,$,$,$,$,.NOTDEFINED.);
+    \\#74=IFCRELDEFINESBYTYPE('0Cmp000000000000000074',#2,$,$,(#110,#120),#73);
+    \\#78=IFCCOLUMNTYPE('0Cmp000000000000000078',#2,'Other',$,$,$,$,$,$,.NOTDEFINED.);
+    \\#79=IFCRELDEFINESBYTYPE('0Cmp000000000000000079',#2,$,$,(#130),#78);
+    \\#80=IFCPROPERTYSINGLEVALUE('MassDensity',$,IFCMASSDENSITYMEASURE(2500.),$);
+    \\#81=IFCMATERIALPROPERTIES('Pset_MaterialCommon',$,(#80),#70);
+    \\
+;
+
+fn columnSource() ![]u8 {
+    const walls = try ct.Fixture.source(a, .{ .extra_records = typed_columns });
+    defer a.free(walls);
+    return std.mem.replaceOwned(u8, a, walls, "IFCWALL(", "IFCCOLUMN(");
+}
+
+test "compare (#444): inherited material changes reach each column once unless directly overridden" {
+    const source = try columnSource();
+    defer a.free(source);
+    const overridden = try insertRows(a, source, "#75=IFCRELASSOCIATESMATERIAL('0Cmp000000000000000075',#2,$,$,(#120),#71);\n");
+    defer a.free(overridden);
+    for ([_][]const u8{ source, overridden }, [_]usize{ 2, 1 }) |input, count| {
+        const result = try compareEdit(input, "#80=IFCPROPERTYSINGLEVALUE('MassDensity',$,IFCMASSDENSITYMEASURE(2600.),$);", .{});
+        defer result.destroy();
+        try t.expectEqual(compare.result.Status.complete, result.status);
+        try t.expectEqual(count, result.products.items.len);
+        try t.expectEqual(1 + count, result.entryCount());
+        const detail = result.entryAt(0);
+        try t.expectEqual(compare.types.Kind.attribute_changed, detail.kind);
+        try t.expectEqual(80, detail.source.?.from);
+        try t.expectEqualStrings("IFCMASSDENSITYMEASURE(2500.)", detail.before.?.step);
+        try t.expectEqualStrings("IFCMASSDENSITYMEASURE(2600.)", detail.after.?.step);
+        for (result.products.items, 0..) |product, i| {
+            try t.expectEqual(110 + 10 * i, product.from.?.id);
+            try t.expectEqual(product.from.?.id, product.to.?.id);
+            try t.expectEqual(compare.types.ProductStatus.changed, product.status);
+            const membership = result.entryAt(1 + i);
+            try t.expectEqual(compare.types.Kind.membership_changed, membership.kind);
+            try t.expectEqualStrings("Material", membership.role);
+            try t.expectEqualSlices(u32, &.{product.key}, membership.products);
+        }
+    }
+
+    // Reassigning the relationship leaves the type and its occurrences
+    // untouched. The sparse walk still has to select both columns.
+    const reassigned = try compareEdit(source, "#72=IFCRELASSOCIATESMATERIAL('0Cmp000000000000000072',#2,$,$,(#73),#71);", .{
+        .categories = .init(.{ .relationships = true }),
+    });
+    defer reassigned.destroy();
+    try t.expect(reassigned.execution.fast_path);
+    try t.expectEqual(2, reassigned.products.items.len);
+    try t.expectEqual(2, reassigned.entryCount());
+    try t.expectEqual(71, reassigned.entryAt(0).locators[1].id);
+}
+
+test "compare (#444): moving, adding and removing a type assignment reaches the old and new occurrences" {
+    const source = try columnSource();
+    defer a.free(source);
+    const moved = try compareEdit(source, "#72=IFCRELASSOCIATESMATERIAL('0Cmp000000000000000072',#2,$,$,(#78),#70);", .{});
+    defer moved.destroy();
+    try t.expect(moved.execution.fast_path);
+    try t.expectEqual(3, moved.products.items.len);
+    for (moved.products.items, 0..) |product, i| {
+        try t.expectEqual(110 + 10 * i, product.to.?.id);
+        const entry = moved.entryAt(1 + i);
+        try t.expectEqualStrings("Material", entry.role);
+        try t.expectEqual(1, entry.locators.len);
+        try t.expectEqual(if (i == 2) compare.types.Side.to else .from, entry.locators[0].side.?);
+    }
+
+    const model = try ct.openModel(source, 1);
+    defer model.deinit();
+    const base = try model.acquire();
+    defer base.releaseLocked();
+    try model.overlay.begin();
+    _ = try model.overlay.delete(model.base(), model.rowOf(72));
+    _ = try model.overlay.commit(model.base());
+    const head = try model.acquire();
+    defer head.releaseLocked();
+    const saved = try model.save();
+    defer a.free(saved);
+    for ([_]bool{ false, true }) |reverse| {
+        const live = if (reverse) try expectParity(head, base, .{}) else try expectParity(base, head, .{});
+        defer live.destroy();
+        const reopened = if (reverse) try ct.compareSources(saved, source, .{}) else try ct.compareSources(source, saved, .{});
+        defer reopened.destroy();
+        for ([_]*compare.Result{ live, reopened }) |result| {
+            try t.expectEqual(compare.result.Status.complete, result.status);
+            try t.expectEqual(2, result.products.items.len);
+            try t.expectEqual(110, result.products.items[0].to.?.id);
+            try t.expectEqual(120, result.products.items[1].to.?.id);
+            try t.expectEqual(if (reverse) compare.types.Kind.added else .removed, result.entryAt(0).kind);
+        }
+    }
+}
+
+const survey =
+    \\#76=IFCPROJECTEDCRS('EPSG:25832',$,$,$,$,$,#11);
+    \\#77=IFCMAPCONVERSION(#20,#76,585400.,5548200.,412.,1.,0.,1.);
+    \\
+;
+
+test "compare (#445): declared map operation and CRS changes stay on the project" {
+    const source = try ct.Fixture.source(a, .{ .extra_records = survey });
+    defer a.free(source);
+    const east = "#77=IFCMAPCONVERSION(#20,#76,585401.,5548200.,412.,1.,0.,1.);";
+    const crs = "#76=IFCPROJECTEDCRS('EPSG:25833',$,$,$,$,$,#11);";
+    const Case = struct { edit: []const u8, id: u64, index: u16, before: []const u8, after: []const u8 };
+    for ([_]Case{
+        .{ .edit = east, .id = 77, .index = 2, .before = "585400.", .after = "585401." },
+        .{ .edit = crs, .id = 76, .index = 0, .before = "'EPSG:25832'", .after = "'EPSG:25833'" },
+    }) |case| {
+        const result = try compareEdit(source, case.edit, .{});
+        defer result.destroy();
+        try t.expectEqual(compare.result.Status.complete, result.status);
+        try t.expectEqual(0, result.products.items.len);
+        try t.expectEqual(1, result.entryCount());
+        const entry = result.entryAt(0);
+        try t.expectEqual(compare.types.Kind.attribute_changed, entry.kind);
+        try t.expectEqualStrings("IFCPROJECT", entry.from.?.type_name);
+        try t.expectEqualStrings("RepresentationContexts", entry.attribute.?.name);
+        try t.expectEqual(case.id, entry.source.?.from);
+        try t.expectEqual(case.id, entry.source.?.to);
+        try t.expectEqual(case.index, entry.source.?.attribute);
+        try t.expectEqualStrings(case.before, entry.before.?.step);
+        try t.expectEqualStrings(case.after, entry.after.?.step);
+        try t.expectEqual(0, entry.products.len);
+    }
+    const same = try compareEdit(source, "#77=IFCMAPCONVERSION(#20,#76,585400.00,5.5482E6,412.,1.,-0.,1.);", .{});
+    defer same.destroy();
+    try t.expectEqual(0, same.entryCount());
+    const local = try compareEdit(source, east, .{ .categories = .init(.{ .placement = true, .representation = true }) });
+    defer local.destroy();
+    try t.expectEqual(0, local.entryCount());
+    const grouped = try compareEdit(source, crs, .{ .categories = .init(.{ .attributes = true }), .group = .same_change });
+    defer grouped.destroy();
+    try t.expectEqual(1, grouped.groups.len);
+    try t.expectEqualStrings("'EPSG:25833'", grouped.entryAt(0).after.?.step);
+    const small = try compareEdit(source, "#77=IFCMAPCONVERSION(#20,#76,585400.000001,5548200.,412.,1.,0.,1.);", .{});
+    defer small.destroy();
+    try t.expectEqual(1, small.entryCount());
+    try t.expectEqualStrings("585400.000001", small.entryAt(0).after.?.step);
+    const limited = try compareEdit(source, east, .{ .limits = .{ .tolerance_visits = 1 } });
+    defer limited.destroy();
+    try t.expectEqual(compare.result.Status.partial, limited.status);
+    try t.expectEqualStrings("tolerance_visits", limited.coverage[@backingInt(compare.types.Category.attributes)].reason);
+}
+
+test "compare (#445): renumber, add, remove and move a map operation between two model contexts" {
+    const source = try ct.Fixture.source(a, .{ .extra_records = survey });
+    defer a.free(source);
+    const renumbered = try ct.Fixture.source(a, .{ .shift = 1000, .extra_records =
+        \\#1077=IFCMAPCONVERSION(#1020,#1076,585400.00,5548200.,412.,1.,0.,1.);
+        \\#1076=IFCPROJECTEDCRS('EPSG:25832',$,$,$,$,$,#1011);
+        \\
+    });
+    defer a.free(renumbered);
+    const same = try ct.compareSources(source, renumbered, .{});
+    defer same.destroy();
+    try t.expectEqual(0, same.entryCount());
+    const plain = try ct.Fixture.source(a, .{});
+    defer a.free(plain);
+    for ([_]bool{ false, true }) |remove| {
+        const diff = if (remove) try ct.compareSources(source, plain, .{}) else try ct.compareSources(plain, source, .{});
+        defer diff.destroy();
+        try t.expectEqual(1, diff.entryCount());
+        try t.expectEqual(0, diff.products.items.len);
+        const entry = diff.entryAt(0);
+        try t.expectEqualStrings("$", if (remove) entry.after.?.step else entry.before.?.step);
+        try t.expect(std.mem.indexOf(u8, if (remove) entry.before.?.step else entry.after.?.step, "IFCMAPCONVERSION") != null);
+        try t.expect(entry.source == null);
+    }
+    const extra = try insertRows(a, source, "#78=IFCGEOMETRICREPRESENTATIONCONTEXT('Other','Model',3,1.E-05,#21,$);\n");
+    defer a.free(extra);
+    const two = try replaceOnce(a, extra, "(#20),#10", "(#20,#78),#10");
+    defer a.free(two);
+    const moved = try compareEdit(two, "#77=IFCMAPCONVERSION(#78,#76,585400.,5548200.,412.,1.,0.,1.);", .{});
+    defer moved.destroy();
+    try t.expectEqual(1, moved.entryCount());
+    try t.expectEqual(0, moved.products.items.len);
+    try t.expectEqualStrings("IFCPROJECT", moved.entryAt(0).from.?.type_name);
+
+    // The two forward declarations can be identical. The representations
+    // still use #20, so assigning the survey to unused #78 is a real change.
+    const twins = try replaceOnce(a, two, "'Other','Model'", "$,'Model'");
+    defer a.free(twins);
+    const detached = try compareEdit(twins, "#77=IFCMAPCONVERSION(#78,#76,585400.,5548200.,412.,1.,0.,1.);", .{});
+    defer detached.destroy();
+    try t.expectEqual(1, detached.entryCount());
+    try t.expectEqual(0, detached.products.items.len);
+    try t.expectEqualStrings("IFCPROJECT", detached.entryAt(0).from.?.type_name);
+    try t.expectEqualStrings("#20", detached.entryAt(0).before.?.step);
+    try t.expectEqualStrings("#78", detached.entryAt(0).after.?.step);
+}
+
 // All four attachments point into the first product's graph. The other
 // products provide negative controls for accidental model-wide attribution.
 const column_attachments =

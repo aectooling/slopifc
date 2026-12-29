@@ -60,7 +60,7 @@ pub fn scanRoots(a: std.mem.Allocator, borrow: *const pin.Borrow, table: *const 
     while (try control.nextRow(&rows)) |row| : (visited += 1) {
         try control.rows(.traversal, visited);
         const flags = table.flagsOf(row.type_id);
-        if (attachments) |list| if (flags.inverse_properties or flags.inverse_presentation) {
+        if (attachments) |list| if (flags.inverseAttachment()) {
             try list.append(a, row.slot);
         };
         if (!flags.root) continue;
