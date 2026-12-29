@@ -12,6 +12,12 @@ Clients must check the version before calling any other operation. The
 `slopifc_native_edit_*` functions have a version of their own:
 `slopifc_native_edit_abi_version()` returns 3. Their descriptors carry version 1.
 
+`zig build native-wasm` installs the same interface as a static wasm32-wasi
+library, `zig-out/wasm/slopifc_native.wasm.a`, for a program that is itself
+compiled to WebAssembly. Its pointers are 32 bits wide, so compile against the
+headers for that target; the layout assertions hold for 64-bit targets only.
+It is single-threaded.
+
 `slopifc_native_edit_save_publish_path` and its `_ex` form write a temporary
 beside the destination, flush it, check the destination and swap the file in
 atomically. The model then counts as saved, unless it is a delivery-only save.

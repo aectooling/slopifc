@@ -1145,7 +1145,7 @@ fn editContextQuery(model: *Owner, context: *Context, id: u64, token: ?*Cancella
         var identity_only = false;
         if (revision != 0 and previous.revision == revision - 1) if (model.last_change) |last| {
             const change = last.view.change;
-            const touched = if (change.touched_ids) |ptr| ptr[0..change.touched_count] else &.{};
+            const touched = if (change.touched_ids) |ptr| ptr[0..@intCast(change.touched_count)] else &.{};
             if (change.revision == revision and change.semantics_changed == 0 and change.geometry_changed == 0 and touched.len != 0) {
                 const product_type = m.schema.entityIndex("IFCPRODUCT").?;
                 identity_only = for (touched) |target| {

@@ -91,7 +91,7 @@ pub fn describeValue(owner: *session.Owner, id: u64, path: []align(1) const u32,
     const result = try session.Result.create(7, 0);
     errdefer result.release();
     // A value has text or bytes, never both.
-    result.bytes = try session.a.dupe(u8, if (out.text_len != 0) out.text_ptr.?[0..out.text_len] else out.binary_ptr.?[0..out.binary_len]);
+    result.bytes = try session.a.dupe(u8, if (out.text_len != 0) out.text_ptr.?[0..@intCast(out.text_len)] else out.binary_ptr.?[0..@intCast(out.binary_len)]);
     if (out.text_len != 0) out.text_ptr = result.bytes.ptr else out.binary_ptr = result.bytes.ptr;
     return result;
 }

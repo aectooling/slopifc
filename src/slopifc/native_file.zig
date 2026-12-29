@@ -760,7 +760,7 @@ const Guids = struct {
 
     fn slotOf(self: *const Guids, file: *NativeFile, guid: []const u8) Error!*u32 {
         const mask = self.slots.len - 1;
-        var i = std.hash.Wyhash.hash(0, guid) & mask;
+        var i: usize = @intCast(std.hash.Wyhash.hash(0, guid) & mask);
         while (self.slots[i] != no_row) : (i = (i + 1) & mask) {
             const other = try file.guidText(self.slots[i]);
             if (std.mem.eql(u8, other.?, guid)) break;
