@@ -168,7 +168,7 @@ remain fatal, and a serialization failure can make a report unavailable.
 ## CLI
 
 ```sh
-zigcconvert convert model.ifc --output model.glb --geometry-report report.json --geometry-mode strict --diagnostic-capacity 64
+slopifc convert model.ifc --output model.glb --geometry-report report.json --geometry-mode strict --diagnostic-capacity 64
 ```
 
 Default CLI geometry exports retain supported partial output and print coverage

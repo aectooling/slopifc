@@ -1,4 +1,4 @@
-//! zigcconvert CLI.
+//! slopifc CLI.
 //! Exit codes: 0 ok, 1 arguments, 2 parse, 3 geometry, 4 I/O,
 //! 5 schema bind, 6 invalid, 7 indeterminate, 8 edit refused and
 //! 9 output not installed.

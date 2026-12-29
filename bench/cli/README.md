@@ -1,11 +1,11 @@
 # CLI benchmarks
 
-Bun/TypeScript harnesses for the `zigcconvert` binary.
+Bun/TypeScript harnesses for the `slopifc` binary.
 
 | Command | Measured surface | Default selection | Output |
 |---|---|---|---|
-| `parse` | subprocess wall time of `zigcconvert parse FILE` | full `samples/` | `bench/results/parse/cli.json` |
-| `export` | subprocess wall time of `zigcconvert parse` + `convert` | full `samples/` | `bench/results/export/` |
+| `parse` | subprocess wall time of `slopifc parse FILE` | full `samples/` | `bench/results/parse/cli.json` |
+| `export` | subprocess wall time of `slopifc parse` + `convert` | full `samples/` | `bench/results/export/` |
 
 ## Setup
 
@@ -40,7 +40,7 @@ disk under `bench/results/export/`. Prefer `--limit` first.
 ## Timing
 
 - Input discovery, reporting, and artifact inspection stay **outside** timers.
-- Timers wrap whole `zigcconvert` subprocess wall time (stdout/stderr captured).
+- Timers wrap whole `slopifc` subprocess wall time (stdout/stderr captured).
 - `--repeat N` means N measured runs; rows store `samples_ms` and `median_ms`.
 - `--warmup` means one unmeasured run on the first selected file.
 
@@ -82,7 +82,7 @@ python3 bench/cli/reference.py \
 
 Use repeated `--case parse:PATH` / `--case obj:PATH` options to override the
 default cases. Paths are relative to `--fixture-root`. `--repo` selects the
-checkout containing `zig-out/bin/zigcconvert`; build that checkout explicitly
+checkout containing `zig-out/bin/slopifc`; build that checkout explicitly
 before measuring. The build command is caller-supplied provenance, not inferred
 from the executable. Results include its hash, source revision/dirty state,
 fixture hashes/sizes, harness hash, host/tool versions, exact child commands,

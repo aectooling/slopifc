@@ -135,6 +135,8 @@ pub fn main(init: std.process.Init) !void {
 
     // Exit statuses: 0 ok, 1 usage, 2 parse, 3 geometry, 4 I/O, 6 schema-invalid,
     // 8 refused, 9 exists.
+    if (!std.mem.eql(u8, std.fs.path.stem(exe), "slopifc")) return error.UnexpectedCliName;
+    try check(allocator, io, exe, wd, &.{}, 0, "slopifc <command> [options]", null);
     try check(allocator, io, exe, wd, &.{"version"}, 0, "slopifc", null);
     try check(allocator, io, exe, wd, &.{ "parse", "fixture.ifc", "--typo" }, 1, null, "unexpected argument '--typo'");
     try check(allocator, io, exe, wd, &.{ "parse", "missing.ifc" }, 4, null, null);

@@ -37,7 +37,7 @@ pub fn run(ctx: Context, iter: *ArgIterator) !void {
     const err = ctx.err;
 
     const in_path = iter.next() orelse {
-        try err.print("usage: zigcconvert convert <in> --output <out> [--geometry-scope <building|analytical|void>]\n", .{});
+        try err.print("usage: slopifc convert <in> --output <out> [--geometry-scope <building|analytical|void>]\n", .{});
         return error.MissingArg;
     };
     if (in_path.len > 1 and in_path[0] == '-') {

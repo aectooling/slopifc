@@ -16,7 +16,7 @@ import {
   printRunBanner,
   resolveCorpus,
   resolveResultsDir,
-  resolveZigcconvert,
+  resolveSlopifc,
   timeCli,
   writeJson,
   type Row,
@@ -50,7 +50,7 @@ Options:
   --results-dir <dir>  Output root (default: bench/results)
   --formats <list>     Comma-separated: obj,dxf (default: obj,dxf)
   --build-mode <mode>  Caller-supplied Zig mode (default: unknown)
-  --binary <path>      zigcconvert path`
+  --binary <path>      slopifc path`
 }
 
 function parseFormats(raw: string): Format[] {
@@ -137,7 +137,7 @@ export function main(argv: string[] = process.argv.slice(2)): number {
   try {
     repeat = parsePositiveInt(args.repeat, '--repeat')
     formats = parseFormats(args.formats)
-    binary = resolveZigcconvert(args.binary)
+    binary = resolveSlopifc(args.binary)
     corpusRoot = resolveCorpus(args.corpus)
     files = discoverIfcFiles(corpusRoot, args.limit)
     if (files.length === 0) throw new Error(`no .ifc files under ${corpusRoot}`)
@@ -156,7 +156,7 @@ export function main(argv: string[] = process.argv.slice(2)): number {
     title: 'export.convert',
     corpusRoot,
     files,
-    surfaces: formats.map((f) => `zigcconvert convert → ${f}`),
+    surfaces: formats.map((f) => `slopifc convert → ${f}`),
     repeat,
     warmup: args.warmup,
     resultsDir,
@@ -283,7 +283,7 @@ export function main(argv: string[] = process.argv.slice(2)): number {
       warmup: args.warmup,
       limit: args.limit,
       formats,
-      timer_boundary: 'subprocess wall time of zigcconvert parse/convert',
+      timer_boundary: 'subprocess wall time of slopifc parse/convert',
       derived_field: 'convert_minus_parse_ms (estimate from separate processes; may be negative)',
       binary,
       build_mode: args.buildMode,

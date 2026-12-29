@@ -20,8 +20,8 @@ sha = lambda data: hashlib.sha256(data).hexdigest()
 result = {
     'method': 'ReleaseFast; 3 warmups; 25 alternating paired fresh processes; parse, startup, file and sidecar writing included; hash after timing; same output path',
     'sources': {key: subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip() for key, root in roots.items()},
-    'binaries': {key: {'bytes': (root / 'zig-out/bin/zigcconvert.exe').stat().st_size,
-                       'sha256': sha((root / 'zig-out/bin/zigcconvert.exe').read_bytes())} for key, root in roots.items()},
+    'binaries': {key: {'bytes': (root / 'zig-out/bin/slopifc.exe').stat().st_size,
+                       'sha256': sha((root / 'zig-out/bin/slopifc.exe').read_bytes())} for key, root in roots.items()},
     'cases': [],
 }
 for model in (190, 109):
@@ -31,7 +31,7 @@ for model in (190, 109):
     for pair in range(-3, 25):
         for key in (('base', 'candidate') if pair % 2 == 0 else ('candidate', 'base')):
             start = time.perf_counter()
-            completed = subprocess.run([str(roots[key] / 'zig-out/bin/zigcconvert.exe'), 'convert', str(source), '--output', str(destination)], capture_output=True)
+            completed = subprocess.run([str(roots[key] / 'zig-out/bin/slopifc.exe'), 'convert', str(source), '--output', str(destination)], capture_output=True)
             elapsed = (time.perf_counter() - start) * 1000
             assert completed.returncode == 0, completed.stderr
             if pair >= 0:

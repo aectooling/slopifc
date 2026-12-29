@@ -1,4 +1,4 @@
-"""Dump IFC files through the JSON and OBJ files that zigcconvert writes."""
+"""Dump IFC files through the JSON and OBJ files that slopifc writes."""
 import json
 import os
 import subprocess
@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-CLI = ROOT / "zig-out/bin" / ("zigcconvert.exe" if os.name == "nt" else "zigcconvert")
+CLI = ROOT / "zig-out/bin" / ("slopifc.exe" if os.name == "nt" else "slopifc")
 SCRATCH = ROOT / ".build/parity"
 IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
 
@@ -15,7 +15,7 @@ def convert(path, output):
     output.unlink(missing_ok=True)
     done = subprocess.run([CLI, "convert", path, "--output", output], capture_output=True, text=True, encoding="utf-8")
     if done.returncode:
-        raise RuntimeError(f"zigcconvert {output.suffix} export of {path} returned {done.returncode}: {done.stderr}")
+        raise RuntimeError(f"slopifc {output.suffix} export of {path} returned {done.returncode}: {done.stderr}")
     return output.read_text(encoding="utf-8")
 
 

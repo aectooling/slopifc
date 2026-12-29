@@ -1,4 +1,4 @@
-//! The zigcconvert view of the library: the public root API plus the native
+//! The slopifc view of the library: the public root API plus the native
 //! edit session adapter, which the `edit`, `create` and `session` commands call
 //! directly (the same Zig functions that back the C ABI). The public package
 //! root (root.zig) is unchanged.

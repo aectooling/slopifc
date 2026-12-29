@@ -30,7 +30,7 @@ dotnet add package SlopIfc
 
 | Surface | Doc |
 |---|---|
-| CLI (`zigcconvert`) | [`docs/cli.md`](./docs/cli.md) |
+| CLI (`slopifc`) | [`docs/cli.md`](./docs/cli.md) |
 | Python (`import slopifc`) | [`docs/python.md`](./docs/python.md) |
 | .NET 8 ([NuGet](https://www.nuget.org/packages/SlopIfc)) | [`packages/dotnet/README.md`](./packages/dotnet/README.md) |
 | Grasshopper 1 beta (Rhino 8.21+, .NET 8) | [`packages/dotnet/SlopIfc.Grasshopper/README.md`](./packages/dotnet/SlopIfc.Grasshopper/README.md) |
@@ -67,7 +67,7 @@ preserve/trim/omit contract.
 
 ```bash
 zig build
-./zig-out/bin/zigcconvert convert testdata/wall_with_opening.ifc --output wall.obj
+./zig-out/bin/slopifc convert testdata/wall_with_opening.ifc --output wall.obj
 
 ./examples/python/run.sh
 # uv manages the Python example dependencies
@@ -95,7 +95,7 @@ zig build -Dtarget=x86_64-linux-gnu -Doptimize=fast
 zig build -Dtarget=x86_64-windows-gnu -Doptimize=fast
 ```
 
-Outputs under `zig-out/`: `bin/zigcconvert`, `lib/libslopifc.a`.
+Outputs under `zig-out/`: `bin/slopifc`, `lib/libslopifc.a`.
 
 ## Optional benchmark models
 

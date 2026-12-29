@@ -6,7 +6,7 @@ artifacts under `bench/results/`. See the [dataset setup](../README.md#optional-
 
 | Binding | Orchestrator | Measured surface |
 |---|---|---|
-| [`cli/`](./cli/README.md) | Bun/TS | `zigcconvert` parse / convert |
+| [`cli/`](./cli/README.md) | Bun/TS | `slopifc` parse / convert |
 | [`python/`](./python/README.md) | uv | `slopifc.open_bytes` |
 | [`wasm/`](./wasm/README.md) | Bun | `runtime.open` / render-first session / lazy element data |
 

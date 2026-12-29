@@ -8,7 +8,7 @@ parser.add_argument('checkout', type=pathlib.Path)
 ROOT = parser.parse_args().checkout.resolve()
 OUT = ROOT / '.work' / 'quality-cli-smoke'
 OUT.mkdir(parents=True, exist_ok=True)
-EXE = ROOT / 'zig-out/bin/zigcconvert.exe'
+EXE = ROOT / 'zig-out/bin/slopifc.exe'
 FIXTURE = ROOT / 'src/slopifc/testing/curve-quality.ifc.txt'
 BARE = OUT / 'bare.ifc'
 BARE.write_text('\n'.join(line for line in FIXTURE.read_text().splitlines() if not line.startswith('#10=')))

@@ -1,4 +1,4 @@
-// slopifc build — zigcconvert CLI, tests, Python/WASM C ABI libs.
+// slopifc build — slopifc CLI, tests, Python/WASM C ABI libs.
 
 const std = @import("std");
 
@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(slopifc_lib);
 
-    // zigcconvert CLI
+    // slopifc CLI
     const exe_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -45,7 +45,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.link_libc = true;
 
     const exe = b.addExecutable(.{
-        .name = "zigcconvert",
+        .name = "slopifc",
         .root_module = exe_mod,
     });
     exe.root_module.linkLibrary(slopifc_lib);
@@ -54,7 +54,7 @@ pub fn build(b: *std.Build) void {
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
-    const run_step = b.step("run", "Run zigcconvert");
+    const run_step = b.step("run", "Run slopifc");
     run_step.dependOn(&run_cmd.step);
 
     // tests

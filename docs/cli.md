@@ -1,20 +1,25 @@
-# CLI (`zigcconvert`)
+# CLI (`slopifc`)
+
+On Windows, the separate slopifc-authoring bundle also ships a
+`slopifc.exe`. If both are on your PATH, run `Get-Command slopifc -All`
+in PowerShell to check which one runs first. Use `.\zig-out\bin\slopifc.exe`
+from this checkout to select the IFC tools explicitly.
 
 Build the dependency-free CLI and library:
 
 ```bash
 zig build
-./zig-out/bin/zigcconvert version            # prints slopifc 0.4.0
-./zig-out/bin/zigcconvert parse   testdata/rich.ifc
-./zig-out/bin/zigcconvert schema-entities testdata/rich.ifc
-./zig-out/bin/zigcconvert schema-check --profile ifc-instance-v1 testdata/rich.ifc
-./zig-out/bin/zigcconvert schema-check --profile ifc-instance-v1 --json testdata/rich.ifc
-./zig-out/bin/zigcconvert step-roundtrip testdata/rich.ifc
-./zig-out/bin/zigcconvert convert testdata/rich.ifc --output rich.json
+./zig-out/bin/slopifc version            # prints slopifc 0.4.0
+./zig-out/bin/slopifc parse   testdata/rich.ifc
+./zig-out/bin/slopifc schema-entities testdata/rich.ifc
+./zig-out/bin/slopifc schema-check --profile ifc-instance-v1 testdata/rich.ifc
+./zig-out/bin/slopifc schema-check --profile ifc-instance-v1 --json testdata/rich.ifc
+./zig-out/bin/slopifc step-roundtrip testdata/rich.ifc
+./zig-out/bin/slopifc convert testdata/rich.ifc --output rich.json
 # Geometry scope (OBJ / STEP / DXF / GLB): building (default), analytical, void
-./zig-out/bin/zigcconvert convert testdata/wall_with_opening.ifc \
+./zig-out/bin/slopifc convert testdata/wall_with_opening.ifc \
     --output wall.obj --geometry-scope building
-./zig-out/bin/zigcconvert convert testdata/wall_with_opening.ifc \
+./zig-out/bin/slopifc convert testdata/wall_with_opening.ifc \
     --output openings.obj --geometry-scope void
 python3 -m codegen --schema IFC4 --output src/slopifc/schema/ifc4.zig  # regen
 ```
@@ -115,11 +120,11 @@ Zig functions that back the C ABI (the
 [M5 design](plans/ifc-write-edit-m5/bindings.md#cli)).
 
 ```bash
-zigcconvert edit input.ifc --spec edits.json --output patched.ifc
-zigcconvert edit input.ifc --spec properties.csv --output patched.ifc
-zigcconvert edit input.ifc --spec edits.json --in-place
-zigcconvert create --schema IFC4 --spec author.json --output new.ifc
-zigcconvert session input.ifc --spec history.json
+slopifc edit input.ifc --spec edits.json --output patched.ifc
+slopifc edit input.ifc --spec properties.csv --output patched.ifc
+slopifc edit input.ifc --spec edits.json --in-place
+slopifc create --schema IFC4 --spec author.json --output new.ifc
+slopifc session input.ifc --spec history.json
 ```
 
 JSON v1 specs are `{"version": 1, "operations": [...]}`. Each operation is
@@ -230,9 +235,9 @@ for history, inspection and receipt workflows. For all-or-nothing output, use
 ## Compare
 
 ```sh
-zigcconvert compare before.ifc after.ifc --page products --rows 50 --all
-zigcconvert compare source.ifc --after-spec edits.json --page entries
-zigcconvert compare before.ifc after.ifc --value to 110 2 --offset 0 --length 4096
+slopifc compare before.ifc after.ifc --page products --rows 50 --all
+slopifc compare source.ifc --after-spec edits.json --page entries
+slopifc compare before.ifc after.ifc --value to 110 2 --offset 0 --length 4096
 ```
 
 `compare` writes the Compare v1 summary as one JSON line, followed by
@@ -269,10 +274,10 @@ views until the session ends or either source closes.
 ## IFC transforms
 
 ```sh
-zigcconvert extract input.ifc --product 726 --output selected.ifc
-zigcconvert extract input.ifc --spatial-branch 12 --output floor.ifc
-zigcconvert strip input.ifc --geometry --properties --output stripped.ifc
-zigcconvert merge target.ifc donor.ifc --output federation.ifc
+slopifc extract input.ifc --product 726 --output selected.ifc
+slopifc extract input.ifc --spatial-branch 12 --output floor.ifc
+slopifc strip input.ifc --geometry --properties --output stripped.ifc
+slopifc merge target.ifc donor.ifc --output federation.ifc
 ```
 
 Repeat `--product` and `--spatial-branch` to select multiple IDs. `--product`
@@ -424,7 +429,7 @@ work; listing every product adds selection lookup costs.
 ## GLB export
 
 ```bash
-./zig-out/bin/zigcconvert convert model.ifc --output model.glb
+./zig-out/bin/slopifc convert model.ifc --output model.glb
 ```
 
 GLB uses the shared render preparation and writes glTF 2.0 binary data in metres,
@@ -465,7 +470,7 @@ DXF output produces a CAD-compatible file with the following characteristics:
 - **Units**: No $INSUNITS in R12 format; output preserves IFC model coordinate values (typically millimetres for IFC4 projects). No unit conversion is performed.
 
 ```bash
-./zig-out/bin/zigcconvert convert model.ifc --output model.dxf
+./zig-out/bin/slopifc convert model.ifc --output model.dxf
 ```
 
 **Known limitations**: Layer table colors are class-scoped (one color per IFC class layer). Per-body-item entity colors mitigate this for most models, but products that only differ at the product-material level and share a body item style still share appearance on the layer. R12 DXF has no $INSUNITS header variable, so the file does not declare units explicitly; coordinates are in the original IFC model units.
