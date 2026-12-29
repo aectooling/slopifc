@@ -503,7 +503,7 @@ fn prepareAttachments(run: *Run) !void {
         else if (run.audit_base and i == 1)
             &run.sides[0].attachments
         else blk: {
-            try side.attachments.build(&side.evidence, side.attachment_slots.items);
+            try side.attachments.build(&side.evidence, side.attachment_slots.items, side.roots);
             break :blk &side.attachments;
         };
     }
@@ -956,9 +956,9 @@ fn prepare(run: *Run) !void {
             s.placements_ready = true;
         }
     }
-    // Without comparable geometry the entry reports the root attribute verbatim.
-    // Grouping can still use bounded, exact descent to locate a nested aggregate.
-    if (geometry or (c.contains(.attributes) and run.request.group == .same_change)) {
+    // Grouping and declared survey metadata can require exact descent even
+    // when the caller did not request geometry.
+    if (geometry or c.contains(.attributes)) {
         run.descent = initDescent(run, if (run.length_ok and run.angle_ok) result.tolerance else 0);
         run.descent_ready = true;
     }
@@ -1373,7 +1373,7 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
     const rinfo = run.sides[1].table.of(r.type_id);
     const exact = run.sides[0].table.flagsOf(l.type_id).pset_definition;
     const geometry = run.categories.contains(.representation) or run.categories.contains(.placement);
-    const verify = !exact and geometry and run.length_ok and run.angle_ok;
+    const verify_geometry = !exact and geometry and run.length_ok and run.angle_ok;
     const count = shared orelse @max(le.borrow.attributeCount(l), re.borrow.attributeCount(r));
     var index: u16 = 0;
     while (index < count) : (index += 1) {
@@ -1388,6 +1388,9 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
         // tolerance is equal, and an exhausted allowance is unresolved.
         // Property definitions stay exact, as the property category is.
         var witness = AttributePair.read(run, l, r, index);
+        const survey = info.flags.project and index == ev.project_contexts and (le.attachments.contains(l.slot) or re.attachments.contains(r.slot));
+        const verify = verify_geometry or survey;
+        var operation_records = false;
         var path: []const descent.Step = &.{};
         var aggregate_path: ?[]const descent.Step = null;
         // Direct aggregates are already available to grouping. Only paired
@@ -1404,7 +1407,12 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
             switch (outcome.verdict) {
                 .equal, .within => if (verify) continue,
                 .changed => {
-                    if (run.request.group == .same_change) aggregate_path = aggregatePath(outcome.path);
+                    if (outcome.operation_records) {
+                        operation_records = true;
+                        witness.before = outcome.before;
+                        witness.after = outcome.after;
+                    }
+                    if (run.request.group == .same_change and !survey) aggregate_path = aggregatePath(outcome.path);
                     // A nested attribute is a verifiable witness. Read its full
                     // text so previews and valueChunk share the same source.
                     if (verify and outcome.path.len > 1) {
@@ -1439,7 +1447,11 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
         // inside list-delta computation never leaves a raw-ID group behind.
         var group_ov: ?groups_mod.Override = null;
         if (run.request.group == .same_change) {
-            if (incomplete) {
+            if (survey) {
+                // The forward context SET alone cannot describe an inverse
+                // operation change. Keep its witness and the complete digests.
+                group_ov = .{ .canonical = .{ .before_digest = pair[0].bytes, .after_digest = pair[1].bytes, .path = path } };
+            } else if (incomplete) {
                 group_ov = .{ .canonical = .{
                     .before_digest = groups_mod.trimmedTextDigest(witness.before),
                     .after_digest = groups_mod.trimmedTextDigest(witness.after),
@@ -1457,13 +1469,13 @@ fn attributes(run: *Run, l: pin.Row, r: pin.Row, key: []const u8, method: types.
             .to = tl,
             .attribute = .{ .index = index, .name = name },
             .path = path,
-            .before = try result.value(witness.before, "", run.request.control),
-            .after = try result.value(witness.after, "", run.request.control),
+            .before = if (operation_records) try result.textValue(witness.before, run.request.control) else try result.value(witness.before, "", run.request.control),
+            .after = if (operation_records) try result.textValue(witness.after, run.request.control) else try result.value(witness.after, "", run.request.control),
             .reason = if (incomplete) reason else null,
             .detail = if (incomplete) incompleteDetail(mergedFlags(pair)) else "",
             .subkey = index,
             .products = if (product) |p| try result.arena().dupe(u32, &.{p}) else &.{},
-            .source = .{ .from = witness.l.id, .to = witness.r.id, .attribute = witness.index },
+            .source = if (operation_records) null else .{ .from = witness.l.id, .to = witness.r.id, .attribute = witness.index },
         };
         const e = try result.add(entry);
         if (group_ov) |ov| if (e) |entry_idx| try run.group_overrides.put(run.a, entry_idx, ov);
@@ -1824,6 +1836,17 @@ fn collectRoleKeys(run: *Run, lslot: u32, rslot: u32, role: routing.Role, keys: 
         for (state.routes().of(slot), 0..) |edge, i| {
             try control.check(.traversal, i);
             if (edge.role == role) try list.append(run.a, try routing.memberKey(&state.evidence, edge.target));
+        }
+        // Compare the effective material independently on each side. Even
+        // an unresolved direct assignment takes precedence over the type.
+        if (role == .material and list.items.len == 0) {
+            const type_slot = try typeOf(state, slot) orelse continue;
+            const row = state.borrow.rowAt(type_slot) orelse continue;
+            if (!state.table.flagsOf(row.type_id).type_object) continue;
+            for (state.routes().of(type_slot), 0..) |edge, i| {
+                try control.rows(.traversal, i);
+                if (edge.role == .material) try list.append(run.a, try routing.memberKey(&state.evidence, edge.target));
+            }
         }
         try control.sort(run.a, .traversal, routing.MemberKey, list.items, {}, routing.MemberKey.less);
     }

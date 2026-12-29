@@ -413,6 +413,19 @@ pub const Delta = struct {
         for (&self.routes, routes[1..]) |*route, new| {
             route.* = try routing.Routing.patch(a, &self.census.routing, &routes[0], &new, &self.affected_slots, self.control);
         }
+        // A material relationship can move between types without touching
+        // any IfcRelDefinesByType. Include both old and new owners so the
+        // ordinary reverse lookup and product check visit their occurrences.
+        if (relationships) {
+            for ([_]*const pin.Borrow{ &base, self.borrows[0], self.borrows[1] }, routes) |borrow, route| {
+                for (route.edges, 0..) |edge, i| {
+                    try self.control.rows(.traversal, i);
+                    if (edge.role != .material) continue;
+                    const member = borrow.rowAt(edge.member) orelse continue;
+                    if (self.table.flagsOf(member.type_id).type_object) try self.affected_slots.put(a, edge.member, {});
+                }
+            }
+        }
     }
 
     /// Select base products affected via routing in O(|affected_relationships|),

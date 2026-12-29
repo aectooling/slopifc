@@ -73,7 +73,7 @@ pub const Census = struct {
                 const flags = table.flagsOf(tid);
                 const c = store.type_counts[tid];
                 if (flags.root) root_cap += c;
-                if (flags.inverse_properties or flags.inverse_presentation) has_attachments = true;
+                if (flags.inverseAttachment()) has_attachments = true;
                 if (flags.product) has_products = true;
                 if (flags.local_placement) has_local_placements = true;
             }
@@ -82,7 +82,7 @@ pub const Census = struct {
                 try control.rows(.traversal, i);
                 const flags = table.flagsOf(tid);
                 if (flags.root) root_cap += 1;
-                if (flags.inverse_properties or flags.inverse_presentation) has_attachments = true;
+                if (flags.inverseAttachment()) has_attachments = true;
                 if (flags.product) has_products = true;
                 if (flags.local_placement) has_local_placements = true;
             }
@@ -108,7 +108,7 @@ pub const Census = struct {
             try control.rows(.traversal, slot);
             const tid = store.type_ids[slot];
             const flags = table.flagsOf(tid);
-            if (has_attachments and (flags.inverse_properties or flags.inverse_presentation)) {
+            if (has_attachments and flags.inverseAttachment()) {
                 try attachment_slots.append(a, @intCast(slot));
             }
             if (!flags.root) continue;
@@ -238,7 +238,7 @@ pub const Census = struct {
             }
             var att_ev = try ev.Evidence.init(a, base, table, &work, &dummy_dups, default_limits.memo_entries, default_limits.depth);
             defer att_ev.deinit();
-            try self.attachments.build(&att_ev, attachment_slots.items);
+            try self.attachments.build(&att_ev, attachment_slots.items, self.roots);
             for (self.attachments.edges, 0..) |edge, i| {
                 try control.rows(.traversal, i);
                 if (edge.payload.flags.incomplete()) {

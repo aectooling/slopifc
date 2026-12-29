@@ -138,7 +138,12 @@ pub const TypeFlags = packed struct(u32) {
     representation_context: bool = false,
     inverse_properties: bool = false,
     inverse_presentation: bool = false,
-    _: u9 = 0,
+    coordinate_operation: bool = false,
+    _: u8 = 0,
+
+    pub fn inverseAttachment(self: TypeFlags) bool {
+        return self.inverse_properties or self.inverse_presentation or self.coordinate_operation;
+    }
 };
 
 pub const TypeInfo = struct {
@@ -159,6 +164,8 @@ pub const TypeInfo = struct {
 };
 
 pub const none16: u16 = std.math.maxInt(u16);
+/// IfcProject.RepresentationContexts, including its inverse coordinate operations.
+pub const project_contexts = 7;
 
 pub const TypeTable = struct {
     schema: Schema,
@@ -268,6 +275,7 @@ pub const TypeTable = struct {
             .{ .name = "IFCPROFILEPROPERTIES", .field = "inverse_properties" },
             .{ .name = "IFCSTYLEDITEM", .field = "inverse_presentation" },
             .{ .name = "IFCPRESENTATIONLAYERASSIGNMENT", .field = "inverse_presentation" },
+            .{ .name = "IFCCOORDINATEOPERATION", .field = "coordinate_operation" },
             .{ .name = "IFCROOT", .field = "root" },
             .{ .name = "IFCPRODUCT", .field = "product" },
             .{ .name = "IFCTYPEOBJECT", .field = "type_object" },
@@ -290,9 +298,9 @@ pub const TypeTable = struct {
             .{ .name = "IFCREPRESENTATIONCONTEXT", .field = "representation_context" },
         };
         const context_families = [_][]const u8{
-            "IFCPROJECT",             "IFCCONTEXT",         "IFCUNITASSIGNMENT",       "IFCNAMEDUNIT",    "IFCDERIVEDUNIT",
-            "IFCDERIVEDUNITELEMENT",  "IFCMEASUREWITHUNIT", "IFCDIMENSIONALEXPONENTS", "IFCMONETARYUNIT", "IFCREPRESENTATIONCONTEXT",
-            "IFCCOORDINATEOPERATION", "IFCPROJECTEDCRS",
+            "IFCPROJECT",             "IFCCONTEXT",                   "IFCUNITASSIGNMENT",       "IFCNAMEDUNIT",    "IFCDERIVEDUNIT",
+            "IFCDERIVEDUNITELEMENT",  "IFCMEASUREWITHUNIT",           "IFCDIMENSIONALEXPONENTS", "IFCMONETARYUNIT", "IFCREPRESENTATIONCONTEXT",
+            "IFCCOORDINATEOPERATION", "IFCCOORDINATEREFERENCESYSTEM",
         };
         var family_ids: [families.len]?u16 = undefined;
         inline for (families, 0..) |family, i| family_ids[i] = s.entityIndex(family.name);
@@ -1140,6 +1148,7 @@ pub const Evidence = struct {
                         try self.encodeAttribute(h, raw, info, index, 0, &acc);
                     }
                 }
+                if (info.flags.project and bound > project_contexts) try self.encodeAttachments(h, row.slot, &acc);
             },
             .representation, .provenance => {
                 const index = if (part == .representation) info.representation else info.owner_history;
@@ -1182,7 +1191,9 @@ pub const Evidence = struct {
             try h.append("-");
             return .{ .bytes = try h.digest() };
         };
-        try self.encodeAttribute(h, raw, self.table.of(row.type_id), index, 0, &acc);
+        const info = self.table.of(row.type_id);
+        try self.encodeAttribute(h, raw, info, index, 0, &acc);
+        if (info.flags.project and index == project_contexts) try self.encodeAttachments(h, row.slot, &acc);
         return .{ .bytes = try h.digest(), .flags = acc.flags };
     }
 
