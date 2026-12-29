@@ -6,7 +6,7 @@ import { main as exportMain } from './export.ts'
 function usage(): string {
   return `Usage: bun run run.ts <parse|export|all> [options]
 
-CLI binding benches for zigcconvert.
+CLI binding benches for slopifc.
 
 examples:
   bun run parse -- --warmup --repeat 3 --limit 3

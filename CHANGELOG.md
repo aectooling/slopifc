@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking CLI change** — The executable is now `slopifc`. Replace `zigcconvert` in scripts and shell commands. Subcommands and flags are unchanged.
+
 ## 0.4.0
 
 ### Editing and authoring

@@ -213,13 +213,13 @@ function expandUser(path: string): string {
   return path
 }
 
-export function resolveZigcconvert(explicit: string | null = null): string {
+export function resolveSlopifc(explicit: string | null = null): string {
   const path = explicit
     ? resolve(expandUser(explicit))
-    : resolve(REPO_ROOT, 'zig-out/bin/zigcconvert')
+    : resolve(REPO_ROOT, 'zig-out/bin', process.platform === 'win32' ? 'slopifc.exe' : 'slopifc')
   if (!existsSync(path) || !statSync(path).isFile()) {
     throw new Error(
-      `zigcconvert not found: ${path}\n  build with: zig build -Doptimize=fast`,
+      `slopifc not found: ${path}\n  build with: zig build -Doptimize=fast`,
     )
   }
   return path
@@ -277,7 +277,7 @@ export type CliRunResult = {
   exitCode: number | null
 }
 
-/** Wall-time a zigcconvert subprocess (stdout/stderr captured). */
+/** Wall-time a slopifc subprocess (stdout/stderr captured). */
 export function timeCli(binary: string, args: string[], timeoutSec: number): CliRunResult {
   const started = performance.now()
   const proc = spawnSync(binary, args, {

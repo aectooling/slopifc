@@ -209,14 +209,14 @@ def write_json(path: Path, payload: Mapping[str, Any]) -> None:
         fh.write("\n")
 
 
-def resolve_zigcconvert(explicit: str | None = None) -> Path:
+def resolve_slopifc(explicit: str | None = None) -> Path:
     if explicit:
         path = Path(explicit).expanduser().resolve()
     else:
-        path = (REPO_ROOT / "zig-out" / "bin" / "zigcconvert").resolve()
+        path = (REPO_ROOT / "zig-out" / "bin" / ("slopifc.exe" if os.name == "nt" else "slopifc")).resolve()
     if not path.is_file():
         raise FileNotFoundError(
-            f"zigcconvert not found: {path}\n"
+            f"slopifc not found: {path}\n"
             "  build with: zig build -Doptimize=ReleaseFast"
         )
     return path

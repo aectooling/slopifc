@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-/** CLI parse benchmark — wall time of `zigcconvert parse FILE`. */
+/** CLI parse benchmark — wall time of `slopifc parse FILE`. */
 import { resolve } from 'node:path'
 import { statSync } from 'node:fs'
 import {
@@ -17,7 +17,7 @@ import {
   printRunBanner,
   resolveCorpus,
   resolveResultsDir,
-  resolveZigcconvert,
+  resolveSlopifc,
   timeCli,
   writeJson,
   type Row,
@@ -45,7 +45,7 @@ Options:
   --warmup             One untimed run on the first file
   --results-dir <dir>  Output root (default: bench/results)
   --build-mode <mode>  Caller-supplied Zig mode (default: unknown)
-  --binary <path>      zigcconvert path
+  --binary <path>      slopifc path
   --out <path>         Explicit JSON output path`
 }
 
@@ -110,7 +110,7 @@ export function main(argv: string[] = process.argv.slice(2)): number {
   let repeat: number
   try {
     repeat = parsePositiveInt(args.repeat, '--repeat')
-    binary = resolveZigcconvert(args.binary)
+    binary = resolveSlopifc(args.binary)
     corpusRoot = resolveCorpus(args.corpus)
     files = discoverIfcFiles(corpusRoot, args.limit)
     if (files.length === 0) throw new Error(`no .ifc files under ${corpusRoot}`)
@@ -125,7 +125,7 @@ export function main(argv: string[] = process.argv.slice(2)): number {
     title: 'parse.cli',
     corpusRoot,
     files,
-    surfaces: ['zigcconvert parse'],
+    surfaces: ['slopifc parse'],
     repeat,
     warmup: args.warmup,
     resultsDir,
@@ -179,7 +179,7 @@ export function main(argv: string[] = process.argv.slice(2)): number {
       repeat,
       warmup: args.warmup,
       limit: args.limit,
-      timer_boundary: 'subprocess wall time of zigcconvert parse FILE',
+      timer_boundary: 'subprocess wall time of slopifc parse FILE',
       binary,
       build_mode: args.buildMode,
     },

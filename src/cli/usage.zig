@@ -2,10 +2,10 @@ const std = @import("std");
 
 pub fn print(w: *std.Io.Writer) !void {
     try w.writeAll(
-        \\zigcconvert: IFC conversion tools written in Zig
+        \\slopifc: IFC conversion tools written in Zig
         \\
         \\USAGE:
-        \\  zigcconvert <command> [options]
+        \\  slopifc <command> [options]
         \\
         \\CORE COMMANDS:
         \\  convert <in.ifc> --output <out.{obj,json,step,dxf,glb}>
@@ -39,7 +39,7 @@ pub fn print(w: *std.Io.Writer) !void {
         \\                       Use --dry-run to print the plan instead.
         \\
         \\DEBUG / DEVELOPMENT COMMANDS:
-        \\  version              Print the zigcconvert version.
+        \\  version              Print the slopifc version.
         \\  schema-entities <file>
         \\                       Bind the exact declared schema and inspect only
         \\                       entity names and inheritance. This is not validation.

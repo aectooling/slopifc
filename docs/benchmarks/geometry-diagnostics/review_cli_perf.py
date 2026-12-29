@@ -15,7 +15,7 @@ BASE = Path(os.environ['SLOPIFC_BENCH_BASE'])
 CANDIDATE = Path(os.environ['SLOPIFC_BENCH_CANDIDATE'])
 WORK = Path(os.environ['SLOPIFC_BENCH_OUTPUT'])
 REPEATS = int(os.environ.get('SLOPIFC_REVIEW_REPEATS', '9'))
-BINARIES = {name: root / 'zig-out/bin/zigcconvert.exe'
+BINARIES = {name: root / 'zig-out/bin/slopifc.exe'
             for name, root in [('base', BASE), ('candidate', CANDIDATE)]}
 
 

@@ -26,7 +26,7 @@ import time
 from fuzz_inputs import ALPHABET, ROOT, Text, bits, guid, make
 
 OUT = ROOT / ".build/fuzz"
-CLI = ROOT / "zig-out/bin" / ("zigcconvert.exe" if os.name == "nt" else "zigcconvert")
+CLI = ROOT / "zig-out/bin" / ("slopifc.exe" if os.name == "nt" else "slopifc")
 WASM = ROOT / "packages/wasm/dist/index.js"
 SHARES = {"files": .35, "edit": .4, "wasm": .25}  # of the time
 STEPS, BATCH = 25, 24  # edits in a session, files in one WASM process
@@ -581,7 +581,7 @@ def main():
             print("wasm: SKIPPED, packages/wasm/dist is not built (tests/parity/README.md has the commands)")
             continue
         if check == "files" and not CLI.exists():
-            print("files: no exports, zigcconvert is not built (zig build)")
+            print("files: no exports, slopifc is not built (zig build)")
         # A WASM lane has a Python and a Node process.
         began, results, lanes = time.time(), [], max(1, options.jobs // (2 if check == "wasm" else 1))
         job.update(check=check, stride=lanes, models=[] if check == "wasm" else models,

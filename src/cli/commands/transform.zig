@@ -30,7 +30,7 @@ fn addID(a: std.mem.Allocator, list: *std.ArrayList(u64), value: []const u8) !vo
 pub fn run(ctx: Context, iter: *std.process.Args.Iterator, operation: Operation) !void {
     runInner(ctx, iter, operation) catch |err| {
         if (err == error.InvalidOptions or err == error.MissingArg or err == error.UnexpectedArg)
-            try ctx.err.print("usage: zigcconvert {s} {s} (--output OUT.ifc | --dry-run)\n", .{ @tagName(operation), switch (operation) {
+            try ctx.err.print("usage: slopifc {s} {s} (--output OUT.ifc | --dry-run)\n", .{ @tagName(operation), switch (operation) {
                 .extract => "INPUT.ifc [--product ID]... [--spatial-branch ID]...",
                 .strip => "INPUT.ifc [--geometry] [--properties]",
                 .merge => "TARGET.ifc DONOR.ifc [--join-spaces-and-zones] [--regenerate-donor-conflicts --entropy HEX]",

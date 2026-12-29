@@ -160,7 +160,7 @@ def main() -> int:
     if system not in {"Darwin", "Linux"}:
         parser.error("RSS collection requires macOS or Linux /usr/bin/time")
     repo, fixtures = args.repo.resolve(), args.fixture_root.resolve()
-    binary = repo / "zig-out/bin/zigcconvert"
+    binary = repo / "zig-out/bin/slopifc"
     env = {**os.environ, "SLOPIFC_OBJ_THREADS": str(args.threads), "LC_ALL": "C"}
     cases = []
     for case in args.case or DEFAULT_CASES:

@@ -975,7 +975,7 @@ to regenerate colliding donor GlobalIds.
 
 For discipline files that share rooms, pass
 `{ kind: 'merge', donor, joinSpacesAndZones: true }` or use
-`zigcconvert merge target.ifc donor.ifc --join-spaces-and-zones --output merged.ifc`.
+`slopifc merge target.ifc donor.ifc --join-spaces-and-zones --output merged.ifc`.
 This joins `IfcSpace` (IFC2X3, IFC4 and IFC4X3) and `IfcSpatialZone` (IFC4 and
 IFC4X3) before GlobalId regeneration. The class, GlobalId and corresponding
 `IfcRelAggregates` parent must match. Both placements must be omitted or

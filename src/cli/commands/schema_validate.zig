@@ -30,7 +30,7 @@ pub fn run(ctx: Context, iter: *ArgIterator) !void {
         }
     }
     if (!profile_seen or path == null) {
-        try ctx.err.writeAll("usage: zigcconvert schema-check --profile ifc-instance-v1 [--json] <file.ifc>\n");
+        try ctx.err.writeAll("usage: slopifc schema-check --profile ifc-instance-v1 [--json] <file.ifc>\n");
         return error.MissingArg;
     }
 

@@ -2188,7 +2188,7 @@ fn protectSpec(ctx: Context, args: Arguments) !void {
 }
 
 pub fn runEdit(ctx: Context, iter: *ArgIterator) !void {
-    const usage = "usage: zigcconvert edit <input.ifc> --spec <edits.json|edits.csv> (--output <out.ifc> | --in-place | --dry-run) [--no-replace] [--format json|csv]\n";
+    const usage = "usage: slopifc edit <input.ifc> --spec <edits.json|edits.csv> (--output <out.ifc> | --in-place | --dry-run) [--no-replace] [--format json|csv]\n";
     const args = try parseArguments(ctx, iter, "edit", true);
     if (args.input == null or args.spec == null or (!args.dry_run and args.output == null and !args.in_place) or (args.in_place and args.output != null)) {
         try ctx.err.writeAll(usage);
@@ -2238,7 +2238,7 @@ pub fn runEdit(ctx: Context, iter: *ArgIterator) !void {
 }
 
 pub fn runCreate(ctx: Context, iter: *ArgIterator) !void {
-    const usage = "usage: zigcconvert create --schema <IFC4|IFC2X3|IFC4X3_ADD2> --spec <author.json> (--output <new.ifc> | --dry-run) [--timestamp <ISO 8601>] [--no-replace]\n";
+    const usage = "usage: slopifc create --schema <IFC4|IFC2X3|IFC4X3_ADD2> --spec <author.json> (--output <new.ifc> | --dry-run) [--timestamp <ISO 8601>] [--no-replace]\n";
     const args = try parseArguments(ctx, iter, "create", false);
     if (args.schema == null or args.spec == null or (!args.dry_run and args.output == null) or args.in_place) {
         try ctx.err.writeAll(usage);
@@ -2283,7 +2283,7 @@ pub fn runCreate(ctx: Context, iter: *ArgIterator) !void {
 /// --keep-going; the exit status is the first failure's, and a stderr summary
 /// lists the outputs `save` steps installed. Reads JSON or CSV specs.
 pub fn runSession(ctx: Context, iter: *ArgIterator) !void {
-    const usage = "usage: zigcconvert session (<input.ifc> | --schema <IFC4|IFC2X3|IFC4X3_ADD2>) --spec <history.json|edits.csv> [--format json|csv] [--keep-going] [--timestamp <ISO 8601>]\n";
+    const usage = "usage: slopifc session (<input.ifc> | --schema <IFC4|IFC2X3|IFC4X3_ADD2>) --spec <history.json|edits.csv> [--format json|csv] [--keep-going] [--timestamp <ISO 8601>]\n";
     const args = try parseArguments(ctx, iter, "session", true);
     if (args.spec == null or (args.input == null) == (args.schema == null) or args.output != null or args.in_place or args.dry_run or args.no_replace) {
         try ctx.err.writeAll(usage);
@@ -2452,7 +2452,7 @@ const CompareCli = struct {
 
 pub fn runCompare(ctx: Context, iter: *ArgIterator) !void {
     const args = CompareCli.parse(iter) catch {
-        try ctx.err.writeAll("usage: zigcconvert compare <before.ifc> <after.ifc> [--request request.json] [--head] [--page entries|products --rows N --all] [--content] [--before-spec edits.json] [--after-spec edits.json]\n");
+        try ctx.err.writeAll("usage: slopifc compare <before.ifc> <after.ifc> [--request request.json] [--head] [--page entries|products --rows N --all] [--content] [--before-spec edits.json] [--after-spec edits.json]\n");
         return error.InvalidOptions;
     };
     var storage: std.heap.ArenaAllocator = .init(ctx.allocator);

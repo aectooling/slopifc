@@ -40,7 +40,7 @@ vendor/
 testdata/golden/
 testdata/output/
 
-# Conversion outputs (regenerate with `zigcconvert convert`)
+# Conversion outputs (regenerate with `slopifc convert`)
 *.obj
 *.mtl
 *.dxf

@@ -13,11 +13,11 @@ pub const ArgIterator = std.process.Args.Iterator;
 /// permits a file name that would otherwise look like an option.
 pub fn singleFileArg(ctx: Context, iter: *ArgIterator, command: []const u8, usage: []const u8) ![]const u8 {
     const first = iter.next() orelse {
-        try ctx.err.print("usage: zigcconvert {s} {s}\n", .{ command, usage });
+        try ctx.err.print("usage: slopifc {s} {s}\n", .{ command, usage });
         return error.MissingArg;
     };
     const path = if (std.mem.eql(u8, first, "--")) iter.next() orelse {
-        try ctx.err.print("usage: zigcconvert {s} {s}\n", .{ command, usage });
+        try ctx.err.print("usage: slopifc {s} {s}\n", .{ command, usage });
         return error.MissingArg;
     } else blk: {
         if (first.len > 1 and first[0] == '-') {
