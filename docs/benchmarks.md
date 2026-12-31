@@ -14,6 +14,7 @@ recorded with each result.
 
 | Evidence | Workload and limits |
 | --- | --- |
+| [Engine performance review](../bench/review/2027-01-01/README.md) | Paired CLI exports, complete clash findings and Python table allocations on Windows x64. Includes synthetic controls and reproduction commands. |
 | [Grasshopper audit](../bench/review/2026-10-08/grasshopper/README.md) | Managed/native crossing, Rhino mesh creation, preview and inspector controls, plus installed-host workflow comparisons; CPU timings are separate from viewport drawing. |
 | [CLI audit reference](../bench/review/2026-09-26/README.md) | Parse and OBJ, seven samples per control case, four export workers, first-output upper bounds and separate RSS runs; raw JSON and hashes preserved in git history. |
 | [Lazy semantic sessions](../bench/review/2026-09-21/lazy-semantic/README.md) | Render-first sessions and lazy element data; inspect the recorded timer boundaries separately from browser paint. |

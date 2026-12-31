@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Large material palettes export faster, especially when OBJ material names collide. Small OBJ files start with a smaller normal table.
+- Clash detection skips mesh indexing when conservative bounds rule out a finding. Repeated mapped geometry can reuse context precision.
+- STEP aggregate reads and multi-column queries skip redundant scans. Python tables use fewer temporary objects, and uncapped edit sessions can reuse GlobalId lookups.
 - **Breaking CLI change** — The executable is now `slopifc`. Replace `zigcconvert` in scripts and shell commands. Subcommands and flags are unchanged.
 
 ## 0.4.0

@@ -36,6 +36,9 @@ uv run --project bench/python python bench/python/run.py parse --limit 3 --repea
 
 Per-binding flags, timing boundaries, and suite details live in each README.
 
+The [2027-01-01 engine review](./review/2027-01-01/README.md) includes
+reproducible comparisons for CLI output, clash detection and Python tables.
+
 The [2026-09-05 roadmap review probes](./review/2026-09-05/README.md) preserve
 synthetic fixtures and baseline summaries for binding and parser bottlenecks.
 They document their own timing boundaries separately from the shared contract
