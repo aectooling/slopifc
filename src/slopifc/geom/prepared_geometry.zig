@@ -658,9 +658,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 opts.diagnostics = &item.report;
                 opts.internal_product_limit_flags = .{ &arena.last_failure_was_limit, &item.mesh.last_failure_was_limit, backing_limit, &scratch.masters.arena.last_failure_was_limit };
                 opts.internal_masters = &scratch.masters;
-                var precisions: geom.item_precision.Scope = .{ .allocator = self.shared, .file = self.file, .selector = opts.internal_representation };
-                precisions.enter();
-                defer precisions.leave();
                 item.result = geom.walkElementGroupedForRenderMeasured(self.prep, self.file, arena.allocator(), item.mesh.allocator(), self.file.instanceAt(row), opts, &item.markers, &item.measurements) catch |err| limited: {
                     if (err == error.OutOfMemory and opts.productLimitHit() and item.report.failure != .out_of_memory) {
                         item.report.fatal(.resource_limit);
@@ -673,6 +670,9 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             fn run(self: *Walker) void {
                 pure.extrude_cache = self.extrusions;
                 planar_boolean.cancellation = self.cancellation;
+                var precisions: geom.item_precision.Scope = .{ .allocator = self.shared, .file = self.file, .selector = self.options.internal_representation };
+                precisions.enter();
+                defer precisions.leave();
                 var arena = self.scratch.arena.sibling();
                 defer arena.deinit();
                 var scratch: Scratch = .init(self, &arena);
@@ -3783,7 +3783,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     // and reclaim their reservations before later products.
                     vertex_data.rewind(vertex_checkpoint);
                     indices.rewind(index_checkpoint);
-                    materials.list.shrinkRetainingCapacity(material_checkpoint);
+                    materials.rollback(material_checkpoint);
                     // Restore shared uploads' precision and the bounds reference
                     // so the excluded product cannot affect retained proofs.
                     var undo = product_precision_undo.items.len;
@@ -3822,6 +3822,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     try product_world_bounds.append(abi_allocator, .{ .entity_index = model.indexOfExpressId(product.id), .bounds = product_bounds, .primary = primary_frame });
                 }
             }
+            materials.finishInterning(abi_allocator);
             // A request during the last walk can have cut it short.
             if (cancellation) |token| if (token.load(.acquire) != 0) return sourceFailure(report, error.Cancelled);
             std.sort.pdq(TempInstance, temp_instances.items, {}, TempInstance.lessThan);

@@ -1139,22 +1139,7 @@ pub fn checkGroups(prepared: *const PreparedGeometry, scratch: std.mem.Allocator
     };
     var queue: ProductQueue = .{ .len = slots.items.len };
     const args = .{ prepared, slots.items, scale, &queue };
-    const n_threads = threadCount(slots.items.len);
-    if (comptime builtin.single_threaded) {
-        @call(.auto, Worker.run, args);
-    } else if (n_threads <= 1) {
-        @call(.auto, Worker.run, args);
-    } else {
-        const threads = try scratch.alloc(?std.Thread, n_threads);
-        defer scratch.free(threads);
-        var spawned: usize = 0;
-        for (threads) |*t| {
-            t.* = spawnBound(Worker.run, args) catch null;
-            if (t.* != null) spawned += 1;
-        }
-        if (spawned == 0) @call(.auto, Worker.run, args);
-        for (threads) |*t| if (t.*) |*joined| joined.join();
-    }
+    try runWorkers(&queue, scratch, Worker.run, args);
     for (slots.items) |slot| if (slot.result) |err| return err;
 }
 
@@ -1201,19 +1186,40 @@ pub fn tessellateParallel(
     std.debug.assert(exportable.len == outcomes.len and exportable.len == reports.len);
     var queue: ProductQueue = .{ .len = exportable.len };
     const worker_args = .{ context, source_context, file, opts, exportable, outcomes, want_analytic, reports, &queue };
-    if (comptime builtin.single_threaded) return @call(.auto, tessWorker, worker_args);
-    const n_threads = threadCount(exportable.len);
-    if (n_threads <= 1) return @call(.auto, tessWorker, worker_args);
-    const threads = scratch.alloc(?std.Thread, n_threads) catch return @call(.auto, tessWorker, worker_args);
-    defer scratch.free(threads);
+    runWorkers(&queue, scratch, tessWorker, worker_args) catch @call(.auto, tessWorker, worker_args);
+}
+
+/// Cheap products can drain the queue during thread startup. Stop launching
+/// workers once all work has been claimed. Keep deep geometry walks on the
+/// worker stacks when available, as the host may have only a 1 MiB stack.
+fn runWorkers(queue: *ProductQueue, scratch: std.mem.Allocator, comptime worker: anytype, args: anytype) std.mem.Allocator.Error!void {
+    if (comptime builtin.single_threaded) return @call(.auto, worker, args);
+    const count = threadCount(queue.len);
+    if (count <= 1) return @call(.auto, worker, args);
+    const helpers = try scratch.alloc(std.Thread, count);
+    defer scratch.free(helpers);
     var spawned: usize = 0;
-    for (threads) |*t| {
-        t.* = spawnBound(tessWorker, worker_args) catch null;
-        if (t.* != null) spawned += 1;
+    while (spawned < helpers.len and queue.next.load(.monotonic) < queue.len) : (spawned += 1) {
+        helpers[spawned] = spawnBound(worker, args) catch break;
     }
-    // Live workers drain the shared queue; with none, prepare on this thread.
-    if (spawned == 0) @call(.auto, tessWorker, worker_args);
-    for (threads) |*t| if (t.*) |*joined| joined.join();
+    if (spawned == 0) @call(.auto, worker, args);
+    for (helpers[0..spawned]) |thread| thread.join();
+}
+
+test "geometry workers finish every queued slot exactly once before returning" {
+    const Worker = struct {
+        fn visit(queue: *ProductQueue, counts: []std.atomic.Value(u32)) void {
+            while (queue.claim()) |i| _ = counts[i].fetchAdd(1, .monotonic);
+        }
+    };
+    var counts: [257]std.atomic.Value(u32) = @splat(.init(0));
+    for ([_]usize{ 0, 1, 2, counts.len }) |length| {
+        var queue = ProductQueue{ .len = length };
+        try runWorkers(&queue, std.testing.allocator, Worker.visit, .{ &queue, counts[0..] });
+        for (&counts, 0..) |*count, i| {
+            try std.testing.expectEqual(@as(u32, @intFromBool(i < length)), count.swap(0, .monotonic));
+        }
+    }
 }
 
 /// Chunked formatter: byte-identical to `{d}`, fewer vtable crossings.

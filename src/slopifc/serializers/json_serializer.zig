@@ -23,34 +23,41 @@ pub const Options = struct {
     format: Format = .legacy,
 };
 
-const ElementDecision = enum(u2) { unknown, reject, accept };
+// One byte per interned type. Scan just the dense type column for each
+// group, preserving file order even when several types match a predicate.
+const Groups = packed struct(u8) {
+    units: bool = false,
+    contexts: bool = false,
+    relationships: bool = false,
+    elements: bool = false,
+    check_instance: bool = false,
+    _: u3 = 0,
 
-/// Known schemas classify elements by type; unknown schemas depend on each
-/// instance. Reuse decisions between the group and entity passes, without
-/// allocating, and classify types beyond the bounded cache normally.
-const ElementFilter = struct {
-    file: *const IfcFile,
-    cache_by_type: bool,
-    decisions: [256]ElementDecision = @splat(.unknown),
-
-    fn init(file: *const IfcFile) ElementFilter {
-        const schema = file.header.schemaName() orelse return .{ .file = file, .cache_by_type = false };
-        return .{ .file = file, .cache_by_type = common.schemaIsAFor(schema) != null };
+    fn classify(file: *const IfcFile, groups: []Groups) void {
+        @memset(groups, .{});
+        const isA = common.schemaIsAFor(file.header.schemaName() orelse "");
+        var it = file.by_type.iterator();
+        while (it.next()) |entry| {
+            const rows = entry.value_ptr.items;
+            if (rows.len == 0) continue;
+            const inst = file.instanceAt(rows[0]);
+            const name = inst.type_name;
+            const units = common.isUnit(name, inst);
+            const contexts = common.isContext(name, inst);
+            const relationships = common.isRelationship(name, inst);
+            groups[entry.key_ptr.*] = .{
+                .units = units,
+                .contexts = contexts,
+                .relationships = relationships,
+                .elements = if (isA) |matches| matches(name, "IFCELEMENT") else !(units or contexts or relationships or common.isSpatial(name, inst)),
+                .check_instance = isA == null,
+            };
+        }
     }
 
-    fn matchesAt(self: *ElementFilter, index: usize, inst: EntityInstance) bool {
-        if (!self.cache_by_type) return common.isElementFor(self.file, inst.type_name, inst);
-        const type_id = self.file.typeIdAt(index);
-        if (type_id >= self.decisions.len) return common.isElementFor(self.file, inst.type_name, inst);
-        return switch (self.decisions[type_id]) {
-            .accept => true,
-            .reject => false,
-            .unknown => blk: {
-                const matches = common.isElementFor(self.file, inst.type_name, inst);
-                self.decisions[type_id] = if (matches) .accept else .reject;
-                break :blk matches;
-            },
-        };
+    fn isElement(self: Groups, inst: EntityInstance) bool {
+        // With no known schema, two instances of a type can disagree on GUID presence.
+        return self.elements and (!self.check_instance or common.hasGuid(inst));
     }
 };
 
@@ -63,7 +70,12 @@ pub fn write(file: *const IfcFile, w: *std.Io.Writer) !void {
 /// top-level `"formatVersion": 2` marker; the default adds no new fields.
 pub fn writeWithOptions(file: *const IfcFile, w: *std.Io.Writer, options: Options) !void {
     const format = options.format;
-    var element_filter = ElementFilter.init(file);
+    var small: [1024]Groups = undefined;
+    const count = file.types.count();
+    const heap = host.geom.targetAllocator();
+    const groups = if (count <= small.len) small[0..count] else try heap.alloc(Groups, count);
+    defer if (count > small.len) heap.free(groups);
+    Groups.classify(file, groups);
     try w.writeAll("{\n");
     if (format == .exact_integers_v2) try w.writeAll("  \"formatVersion\": 2,\n");
 
@@ -86,22 +98,30 @@ pub fn writeWithOptions(file: *const IfcFile, w: *std.Io.Writer, options: Option
     // ---- groups ----
     // Last group ("relationships") must not emit a trailing comma.
     try w.writeAll("  \"groups\": {\n");
-    const group_keys = [_][]const u8{ "projects", "sites", "buildings", "storeys", "units", "contexts", "elements", "relationships" };
-    for (group_keys, 0..) |gkey, i| {
-        const is_first = i == 0;
-        const is_last = i == group_keys.len - 1;
-        if (!is_first) try w.writeAll(",\n");
-        try writeGroupFor(file, w, gkey, format, &element_filter);
-        if (is_last) try w.writeByte('\n');
+    inline for (.{
+        .{ "projects", "IFCPROJECT" },
+        .{ "sites", "IFCSITE" },
+        .{ "buildings", "IFCBUILDING" },
+        .{ "storeys", "IFCBUILDINGSTOREY" },
+    }) |group| {
+        try w.writeAll("    \"" ++ group[0] ++ "\": [");
+        try writeGroupByType(file, w, group[1], format);
+        try w.writeAll("],\n");
     }
-    try w.writeAll("  },\n");
+    inline for (.{ "units", "contexts", "elements", "relationships" }, 0..) |key, i| {
+        if (i != 0) try w.writeAll(",\n");
+        try w.writeAll("    \"" ++ key ++ "\": [");
+        try writeGroupByFlag(file, w, groups, key, format);
+        try w.writeByte(']');
+    }
+    try w.writeAll("\n  },\n");
 
     // ---- typeCounts ----
     try writeTypeCounts(file, w);
     try w.writeAll(",\n");
 
     // ---- entities ----
-    try writeEntities(file, w, format, &element_filter);
+    try writeEntities(file, w, format, groups);
 
     try w.writeAll("}\n");
 }
@@ -116,41 +136,6 @@ fn writeOptHeaderString(w: *std.Io.Writer, key: []const u8, value: ?[]const u8) 
     try w.writeAll(",\n");
 }
 
-fn writeGroupFor(file: *const IfcFile, w: *std.Io.Writer, name: []const u8, format: Format, element_filter: *ElementFilter) !void {
-    try w.print("    \"{s}\": [", .{name});
-    if (std.mem.eql(u8, name, "projects")) {
-        try writeGroupByType(file, w, "IFCPROJECT", format);
-    } else if (std.mem.eql(u8, name, "sites")) {
-        try writeGroupByType(file, w, "IFCSITE", format);
-    } else if (std.mem.eql(u8, name, "buildings")) {
-        try writeGroupByType(file, w, "IFCBUILDING", format);
-    } else if (std.mem.eql(u8, name, "storeys")) {
-        try writeGroupByType(file, w, "IFCBUILDINGSTOREY", format);
-    } else if (std.mem.eql(u8, name, "units")) {
-        try writeGroupByPred(file, w, common.isUnit, format);
-    } else if (std.mem.eql(u8, name, "contexts")) {
-        try writeGroupByPred(file, w, common.isContext, format);
-    } else if (std.mem.eql(u8, name, "elements")) {
-        try writeElementGroup(file, w, format, element_filter);
-    } else if (std.mem.eql(u8, name, "relationships")) {
-        try writeGroupByPred(file, w, common.isRelationship, format);
-    } else {
-        unreachable;
-    }
-    try w.writeByte(']');
-}
-
-fn writeElementGroup(file: *const IfcFile, w: *std.Io.Writer, format: Format, element_filter: *ElementFilter) !void {
-    var first = true;
-    for (0..file.instanceCount()) |i| {
-        const inst = file.instanceAt(i);
-        if (!element_filter.matchesAt(i, inst)) continue;
-        if (!first) try w.writeByte(',');
-        first = false;
-        try writeGroupEntry(w, inst, format);
-    }
-}
-
 fn writeGroupByType(file: *const IfcFile, w: *std.Io.Writer, type_name: []const u8, format: Format) !void {
     var first = true;
     var it = file.byType(type_name);
@@ -161,16 +146,18 @@ fn writeGroupByType(file: *const IfcFile, w: *std.Io.Writer, type_name: []const 
     }
 }
 
-fn writeGroupByPred(
-    file: *const IfcFile,
-    w: *std.Io.Writer,
-    pred: *const fn (type_name: []const u8, inst: EntityInstance) bool,
-    format: Format,
-) !void {
+fn writeGroupByFlag(file: *const IfcFile, w: *std.Io.Writer, groups: []const Groups, comptime key: []const u8, format: Format) !void {
+    for (groups) |flags| {
+        if (@field(flags, key)) break;
+    } else return;
     var first = true;
-    for (0..file.instanceCount()) |i| {
+    for (file.type_ids.items, 0..) |id, i| {
+        const flags = groups[id];
+        if (!@field(flags, key)) continue;
         const inst = file.instanceAt(i);
-        if (!pred(inst.type_name, inst)) continue;
+        if (comptime std.mem.eql(u8, key, "elements")) {
+            if (!flags.isElement(inst)) continue;
+        }
         if (!first) try w.writeByte(',');
         first = false;
         try writeGroupEntry(w, inst, format);
@@ -213,12 +200,13 @@ fn writeTypeCounts(file: *const IfcFile, w: *std.Io.Writer) !void {
     try w.writeAll("}");
 }
 
-fn writeEntities(file: *const IfcFile, w: *std.Io.Writer, format: Format, element_filter: *ElementFilter) !void {
+fn writeEntities(file: *const IfcFile, w: *std.Io.Writer, format: Format, groups: []const Groups) !void {
     const color_mod = host.color;
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    const heap = host.geom.targetAllocator();
+    var arena = std.heap.ArenaAllocator.init(heap);
     defer arena.deinit();
     var color_index = try color_mod.ColorIndex.build(file, arena.allocator());
-    var row_args: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    var row_args: std.heap.ArenaAllocator = .init(heap);
     defer row_args.deinit();
 
     try w.writeAll("  \"entities\": [");
@@ -241,7 +229,7 @@ fn writeEntities(file: *const IfcFile, w: *std.Io.Writer, format: Format, elemen
 
         // Per-entity material for IfcElement descendants only.
         try w.writeAll(", \"material\": ");
-        if (element_filter.matchesAt(i, inst)) {
+        if (groups[file.typeIdAt(i)].isElement(inst)) {
             if (color_index.colorFor(file, inst.id)) |c| {
                 try w.writeAll("{\"name\":");
                 try common.writeJsonString(w, c.name);
@@ -431,4 +419,39 @@ test "JSON: v2 preserves wide IDs, nested references and integer arguments" {
     const inner = args[1].object.get("_typed_wrapper").?.object.get("inner").?.array.items;
     try std.testing.expectEqualStrings("18446744073709551615", inner[0].object.get("_ref").?.string);
     try std.testing.expectEqualStrings("9223372036854775807", inner[1].object.get("_integer").?.string);
+}
+
+test "JSON: groups retain row order and per-instance GUID checks beyond the stack cache" {
+    const a = std.testing.allocator;
+    var source: std.Io.Writer.Allocating = .init(a);
+    defer source.deinit();
+    const doc = host.step_fixture.document("UNKNOWN", &.{
+        "#501=IFCFOO($);",
+        "#502=IFCUNITCONTEXT('x');",
+        "#503=IFCBAR('b');",
+        "#504=ifcfoo('a');",
+        "#505=IFCRELTHING('y');",
+        "#506=IFCBAR($);",
+    });
+    const split = std.mem.indexOf(u8, doc, "#501=").?;
+    try source.writer.writeAll(doc[0..split]);
+    for (1000..2030) |i| try source.writer.print("#{d}=IFCEXTRA{d}($);\n", .{ i, i });
+    try source.writer.writeAll(doc[split..]);
+    var file = try parser.parseBytes(a, source.written(), "mixed");
+    defer file.deinit();
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    try write(&file, &aw.writer);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, aw.written(), .{});
+    defer parsed.deinit();
+    const groups = parsed.value.object.get("groups").?.object;
+    const elements = groups.get("elements").?.array.items;
+    try std.testing.expectEqual(2, elements.len);
+    try std.testing.expectEqual(503, elements[0].object.get("id").?.integer);
+    try std.testing.expectEqual(504, elements[1].object.get("id").?.integer);
+    for ([_][]const u8{ "units", "contexts", "relationships" }, [_]i64{ 502, 502, 505 }) |key, id| {
+        const rows = groups.get(key).?.array.items;
+        try std.testing.expectEqual(1, rows.len);
+        try std.testing.expectEqual(id, rows[0].object.get("id").?.integer);
+    }
 }

@@ -51,11 +51,12 @@ pub fn write(
         try w.print("\nmtllib {s}\n", .{mtl_basename.?});
     }
 
+    const heap = prepared.preparation.allocator;
     var mat_table: MaterialTable = .{ .colors = &color_index };
-    defer mat_table.deinit(a);
+    defer mat_table.deinit(heap);
     var material_names: MaterialNames = .{};
-    defer material_names.deinit(a);
-    var normals = NormalTable.init(prepared.preparation.allocator, max_cached_normals);
+    defer material_names.deinit(heap);
+    var normals = NormalTable.init(heap, max_cached_normals);
     defer normals.deinit();
 
     var v_off: u32 = 0;
@@ -87,8 +88,10 @@ pub fn write(
                 (std.fmt.bufPrint(&name_buf, "{s}_{d}_{d}", .{ inst.type_name, inst.id, g.item_id }) catch inst.type_name)
             else
                 (std.fmt.bufPrint(&name_buf, "{s}_{d}", .{ inst.type_name, inst.id }) catch inst.type_name);
-            const mat_idx = try mat_table.internItem(a, file, inst, g.mapped_style_id orelse g.item_id);
-            const material_name = if (w_mtl != null) try material_names.nameFor(a, mat_idx, mat_table.get(mat_idx).name) else "";
+            const material_name = if (w_mtl != null) blk: {
+                const mat_idx = try mat_table.internItem(heap, file, inst, g.mapped_style_id orelse g.item_id);
+                break :blk try material_names.nameFor(heap, mat_idx, mat_table.get(mat_idx).name);
+            } else "";
             if (prepared.isLocal(ordinal)) {
                 var expanded = try tess.expandedMesh(prepared.preparation.allocator, g.*);
                 defer expanded.deinit();
@@ -114,8 +117,10 @@ pub fn write(
         defer mesh.deinit();
         var name_buf: [64]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buf, "ExtrudedAreaSolid_{d}", .{solid.id}) catch "solid";
-        const mat_idx = try mat_table.intern(a, mat_table_mod.DEFAULT_MATERIAL);
-        const material_name = if (w_mtl != null) try material_names.nameFor(a, mat_idx, mat_table.get(mat_idx).name) else "";
+        const material_name = if (w_mtl != null) blk: {
+            const mat_idx = try mat_table.intern(heap, mat_table_mod.DEFAULT_MATERIAL);
+            break :blk try material_names.nameFor(heap, mat_idx, mat_table.get(mat_idx).name);
+        } else "";
         try writeObject(w, name, &mesh, &v_off, &normals, material_name, w_mtl != null);
         geom_objs += 1;
         total_v += mesh.nv;
@@ -158,7 +163,10 @@ pub fn write(
 /// not distinguish colors. Keep simple names and suffix any naming collision.
 const MaterialNames = struct {
     names: std.ArrayListUnmanaged([]u8) = .empty,
-    used: std.StringHashMapUnmanaged(void) = .empty,
+    // The value is the next suffix to try if this token becomes a base.
+    // Generated names also claim tokens, e.g. an authored "red_1" may
+    // collide with the second material named "red".
+    used: std.StringHashMapUnmanaged(usize) = .empty,
 
     fn deinit(self: *MaterialNames, a: std.mem.Allocator) void {
         self.used.deinit(a);
@@ -176,7 +184,7 @@ const MaterialNames = struct {
         for (base) |*byte| {
             if (!std.ascii.isAlphanumeric(byte.*) and byte.* != '_' and byte.* != '-' and byte.* != '.') byte.* = '_';
         }
-        var suffix: usize = 0;
+        var suffix = self.used.get(base) orelse 0;
         while (true) : (suffix += 1) {
             const candidate = if (suffix == 0)
                 try a.dupe(u8, base)
@@ -187,16 +195,19 @@ const MaterialNames = struct {
                 a.free(candidate);
                 continue;
             }
-            try self.used.put(a, candidate, {});
-            errdefer _ = self.used.remove(candidate);
-            try self.names.append(a, candidate);
+            try self.names.ensureUnusedCapacity(a, 1);
+            try self.used.putNoClobber(a, candidate, 1);
+            // Insertion can relocate the map. Commit the cursor only after
+            // both allocations succeed so a retry gets the same name.
+            if (suffix != 0) self.used.getPtr(base).?.* = suffix + 1;
+            self.names.appendAssumeCapacity(candidate);
             return candidate;
         }
     }
 };
 
 const ChunkWriter = tess.ChunkWriter;
-// A 2^19-slot table of 32-byte entries (16 MiB). Clear and refill at the limit
+// Up to 2^19 slots of 32 bytes (16 MiB). Clear and refill at the limit
 // so nearby duplicate normals still reuse an index without unbounded growth.
 const max_cached_normals = 262_144;
 
@@ -254,6 +265,23 @@ const NormalTable = struct {
         self.allocator.free(self.slots);
     }
 
+    // Start small for flat faces and rectangular profiles. Grow in powers
+    // of eight to limit rebuilds and temporary memory on curved meshes.
+    fn grow(self: *NormalTable) !void {
+        const old = self.slots;
+        const wanted = if (old.len == 0) 128 else old.len *| 8;
+        const capacity = try std.math.ceilPowerOfTwo(usize, @max(8, @min(wanted, self.max_cached *| 2)));
+        self.slots = try self.allocator.alloc(Slot, capacity);
+        @memset(self.slots, .{ .key = undefined, .index = 0 });
+        for (old) |entry| {
+            if (entry.index == 0) continue;
+            var slot = self.slotFor(entry.key);
+            while (self.slots[slot].index != 0) slot = (slot + 1) & (capacity - 1);
+            self.slots[slot] = entry;
+        }
+        self.allocator.free(old);
+    }
+
     fn slotFor(self: *const NormalTable, key: NormalKey) usize {
         var h = key.x *% 0x9E3779B97F4A7C15;
         h = (h ^ key.y) *% 0xC2B2AE3D27D4EB4F;
@@ -278,11 +306,7 @@ const NormalTable = struct {
         if (self.recent.index != 0 and std.meta.eql(self.recent.key, key)) {
             return .{ .index = self.recent.index, .inserted = false };
         }
-        if (self.slots.len == 0) {
-            const capacity = try std.math.ceilPowerOfTwo(usize, @max(8, try std.math.mul(usize, self.max_cached, 2)));
-            self.slots = try self.allocator.alloc(Slot, capacity);
-            @memset(self.slots, .{ .key = undefined, .index = 0 });
-        }
+        if (self.slots.len == 0) try self.grow();
         const mask = self.slots.len - 1;
         var slot = self.slotFor(key);
         while (self.slots[slot].index != 0) : (slot = (slot + 1) & mask) {
@@ -292,12 +316,16 @@ const NormalTable = struct {
             }
         }
         if (self.next_index == std.math.maxInt(u32)) return error.TooManyNormals;
-        self.next_index += 1;
         if (self.count >= self.max_cached) {
             @memset(self.slots, .{ .key = undefined, .index = 0 });
             self.count = 0;
             slot = self.slotFor(key);
+        } else if (self.count == self.slots.len / 2) {
+            try self.grow();
+            slot = self.slotFor(key);
+            while (self.slots[slot].index != 0) slot = (slot + 1) & (self.slots.len - 1);
         }
+        self.next_index += 1;
         self.slots[slot] = .{ .key = key, .index = self.next_index };
         self.count += 1;
         self.recent = self.slots[slot];
@@ -425,6 +453,56 @@ fn writeFace(cw: *ChunkWriter, mesh: anytype, ti: usize, normal_value: [3]f64, k
 }
 
 const parser = host.parser;
+
+test "OBJ: material suffixes skip authored tokens and can themselves become bases" {
+    const a = std.testing.allocator;
+    var names: MaterialNames = .{};
+    defer names.deinit(a);
+    const input = [_][]const u8{ "red!", "red__1", "red#", "red__2", "red__4", "red ", "red!", "", "material" };
+    const expected = [_][]const u8{ "red_", "red__1", "red__2", "red__2_1", "red__4", "red__3", "red__5", "material", "material_1" };
+    for (input, expected, 0..) |name, token, i| try std.testing.expectEqualStrings(token, try names.nameFor(a, i, name));
+    for (input, expected, 0..) |name, token, i| try std.testing.expectEqualStrings(token, try names.nameFor(a, i, name));
+}
+
+test "OBJ: failing to reserve a material name never consumes a suffix" {
+    const a = std.testing.allocator;
+    var names: MaterialNames = .{};
+    defer names.deinit(a);
+    _ = try names.nameFor(a, 0, "coat");
+    // Force the first candidate allocation after the sanitized base to fail.
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+    try std.testing.expectError(error.OutOfMemory, names.nameFor(failing.allocator(), 1, "coat"));
+    try std.testing.expectEqualStrings("coat_1", try names.nameFor(a, 1, "coat"));
+}
+
+test "OBJ: normal indices survive growth, hits at capacity and cache resets" {
+    var table = NormalTable.init(std.testing.allocator, 1025);
+    defer table.deinit();
+    for (0..1025) |i| {
+        const result = try table.getOrPut(.{ .x = i, .y = 0, .z = 0 });
+        try std.testing.expect(result.inserted);
+        try std.testing.expectEqual(i + 1, result.index);
+        if (i == 0) try std.testing.expectEqual(128, table.slots.len);
+    }
+    for (0..1025) |i| {
+        const result = try table.getOrPut(.{ .x = i, .y = 0, .z = 0 });
+        try std.testing.expect(!result.inserted);
+        try std.testing.expectEqual(i + 1, result.index);
+    }
+    try std.testing.expectEqual(1026, (try table.getOrPut(NormalKey.init(1, 0, 0))).index);
+    try std.testing.expectEqual(1027, (try table.getOrPut(NormalKey.init(0, 0, 0))).index);
+    try std.testing.expectEqual(1027, (try table.getOrPut(NormalKey.init(-0.0, 0, 0))).index);
+}
+
+test "OBJ: failed normal growth keeps existing indices and the next unused index" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var table = NormalTable.init(failing.allocator(), max_cached_normals);
+    defer table.deinit();
+    for (0..64) |i| _ = try table.getOrPut(.{ .x = i, .y = 0, .z = 0 });
+    try std.testing.expectError(error.OutOfMemory, table.getOrPut(NormalKey.init(1, 1, 1)));
+    try std.testing.expectEqual(64, table.next_index);
+    try std.testing.expectEqual(1, (try table.getOrPut(NormalKey.init(0, 0, 0))).index);
+}
 
 test "OBJ: ChunkWriter renders floats and ints byte-identically to {d}" {
     const a = std.testing.allocator;
