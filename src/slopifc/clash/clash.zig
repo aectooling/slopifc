@@ -117,7 +117,7 @@ pub noinline fn run(result: std.mem.Allocator, scratch: std.mem.Allocator, s: Sc
                     excluded_pairs += 1;
                     continue;
                 }
-                if (try envelope.reject(s.meshes, prod, other, origin, cylinders, c)) continue;
+                if (try envelope.reject(s.meshes, prod, other, boxes[i], boxes[j], origin, cylinders, c)) continue;
                 const swap = prod.model > other.model or (prod.model == other.model and prod.id > other.id);
                 const a = if (swap) other else prod;
                 const b = if (swap) prod else other;
