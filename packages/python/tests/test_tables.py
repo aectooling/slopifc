@@ -232,6 +232,20 @@ def test_table_gives_columns(model):
             model.table([1], bad)
 
 
+def test_mixed_column_values_outlive_native_table_and_file():
+    source = (HEADER + "#1=IFCUNKNOWN(-9223372036854775808,1.25,#18446744073709551615,"
+              "(IFCLABEL('kept'),.T.,(3,-5)));\n" + FOOTER).encode()
+    with slopifc.open_bytes(source) as model:
+        result = model.table([1], [3, 1, 2, 0])
+    assert result == {
+        "id": [1],
+        0: [-(2**63)],
+        1: [1.25],
+        2: [2**64 - 1],
+        3: [[TypedValue("IFCLABEL", ("kept",)), True, [3, -5]]],
+    }
+
+
 def test_edits_show_in_tables():
     with slopifc.open_for_edit_bytes(MODEL) as model:
         model.set_property(1, "Shared", "Name", "edited")

@@ -98,10 +98,12 @@ class _Text:
 def _values(data: _Data, text: _Text, symbols: list[str], plain: bool) -> list:
     """Every value row as a Python value. ``plain`` drops measure types."""
     count = data.value_count
-    signed = _rows(data.values, count, 24, "q")[::3].tolist()
-    reals = _rows(data.values, count, 24, "d")[::3].tolist()
+    # The owner stays open throughout this call. Strided views let us box
+    # just the fields each kind needs, avoiding six temporary Python lists.
+    signed = _rows(data.values, count, 24, "q")[::3]
+    reals = _rows(data.values, count, 24, "d")[::3]
     words = _rows(data.values, count, 24, "I")
-    offsets, lengths, measures, kinds = (words[i::6].tolist() for i in (2, 3, 4, 5))
+    offsets, lengths, measures, kinds = (words[i::6] for i in (2, 3, 4, 5))
     out: list = [None] * count
     # A list comes before its items, so going backwards finds them ready.
     for i in range(count - 1, -1, -1):

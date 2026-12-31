@@ -179,6 +179,10 @@ fn matchingParen(t: []const u8, open: usize) ?usize {
     while (scanner.nextTrusted()) |item| {
         if (item.byte == '(') {
             depth += 1;
+            if (depth == 1) {
+                scanner.skipNested(&depth);
+                if (depth == 0) return scanner.pos - 1;
+            }
         } else if (item.byte == ')') {
             depth -= 1;
             if (depth == 0) return item.offset;
@@ -205,6 +209,26 @@ pub const ElementIterator = struct {
         return .{ .text = trimmed, .done = tokens.position() == trimmed.len };
     }
 
+    fn skipNested(self: *ElementIterator, scanner: *Tokenizer_.StructuralScanner, depth: *usize) void {
+        scanner.skipNested(depth);
+        // Keep the cursor on the last structural byte even when a partial
+        // block is followed by an invalid string, binary or comment.
+        if (depth.* == 0) {
+            self.pos = scanner.pos;
+            return;
+        }
+        var end = scanner.pos;
+        while (end > self.pos) : (end -= 1) {
+            switch (self.text[end - 1]) {
+                '#', ';', ',', '(', ')' => {
+                    self.pos = end;
+                    break;
+                },
+                else => {},
+            }
+        }
+    }
+
     pub fn next(self: *ElementIterator) ?[]const u8 {
         if (self.done) return null;
         const start = self.pos;
@@ -213,7 +237,10 @@ pub const ElementIterator = struct {
         while (scanner.nextTrusted()) |item| {
             self.pos = item.offset + 1;
             switch (item.byte) {
-                '(' => depth += 1,
+                '(' => {
+                    depth += 1;
+                    if (depth == 1) self.skipNested(&scanner, &depth);
+                },
                 // A stray ')' means malformed input; clamp instead of trapping.
                 ')' => depth -|= 1,
                 ',' => if (depth == 0) {
@@ -236,7 +263,10 @@ pub const ElementIterator = struct {
         while (try scanner.next()) |item| {
             self.pos = item.offset + 1;
             switch (item.byte) {
-                '(' => depth += 1,
+                '(' => {
+                    depth += 1;
+                    if (depth == 1) self.skipNested(&scanner, &depth);
+                },
                 ')' => {
                     if (depth == 0) return error.MalformedToken;
                     depth -= 1;
@@ -314,4 +344,54 @@ test "commas and parens inside strings do not split elements" {
     try std.testing.expectEqual(@as(u32, 3), list.childCount());
     try std.testing.expectEqualStrings("a,b", list.child(0).?.payload);
     try std.testing.expectEqualStrings("c(d)", list.child(1).?.payload);
+}
+
+test "partial aggregate keeps the cursor at the last delimiter on scanner errors" {
+    const prefix = "(1.,2.,3.,4.,5.,6.,";
+    for ([_][]const u8{ "'bad", "/*bad" }) |bad| {
+        var buf: [64]u8 = undefined;
+        const input = try std.fmt.bufPrint(&buf, "{s}12345{s}", .{ prefix, bad });
+        var it = ElementIterator.init(input);
+        try std.testing.expectError(error.UnexpectedEof, it.nextChecked());
+        try std.testing.expectEqual(prefix.len, it.pos);
+    }
+}
+
+test "dense nested lists split at the same commas at every alignment" {
+    const rows = "(1.,2.,3.),(-4.5E-3,5.,6.),((7,8),(9)),";
+    const lasts = [_][]const u8{ "(1.,2.,3.)", "('a),(''b',2.)", "(/* ),( */3.)", "(\"0AF\",(1,2))", "IFCLABEL('x')", "(1.,2.,3.) /* ) */" };
+    const blanks: [40]u8 = @splat(' ');
+    var buffer: [512]u8 = undefined;
+    for (0..blanks.len) |padding| for (lasts) |last| {
+        const text = try std.fmt.bufPrint(&buffer, "({s}{s}{s}{s})", .{ rows, blanks[0..padding], rows, last });
+        const list = scan(text).?;
+        try std.testing.expectEqual(Kind.list, list.kind);
+        try std.testing.expectEqual(text.len - 2, list.inner.len);
+        try std.testing.expectEqual(@as(u32, 7), list.childCount());
+
+        var trusted = ElementIterator.init(list.inner);
+        var checked = ElementIterator.init(list.inner);
+        for (0..6) |i| {
+            const expected = ([_][]const u8{ "(1.,2.,3.)", "(-4.5E-3,5.,6.)", "((7,8),(9))" })[i % 3];
+            const element = trusted.next().?;
+            try std.testing.expectEqualStrings(expected, std.mem.trim(u8, element, " "));
+            try std.testing.expectEqualStrings(element, (try checked.nextChecked()).?);
+            try std.testing.expectEqual(checked.pos, trusted.pos);
+        }
+        try std.testing.expectEqualStrings(last, trusted.next().?);
+        try std.testing.expectEqualStrings(last, (try checked.nextChecked()).?);
+        try std.testing.expectEqual(null, trusted.next());
+        try std.testing.expectEqual(null, try checked.nextChecked());
+        try std.testing.expectEqual(list.inner.len, checked.scanned_bytes);
+
+        // One parenthesis too few or too many is still refused.
+        try std.testing.expectEqual(null, scan(text[0 .. text.len - 1]));
+        var open = ElementIterator.init(text[0 .. text.len - 1]);
+        try std.testing.expectError(error.UnexpectedEof, open.nextChecked());
+        const extra = try std.fmt.bufPrint(&buffer, "({s}{s}{s}))", .{ rows, blanks[0..padding], last });
+        try std.testing.expectEqual(null, scan(extra));
+        var stray = ElementIterator.init(extra[1..]);
+        for (0..3) |_| _ = (try stray.nextChecked()).?;
+        try std.testing.expectError(error.MalformedToken, stray.nextChecked());
+    };
 }

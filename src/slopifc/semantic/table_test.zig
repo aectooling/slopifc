@@ -369,6 +369,39 @@ fn editedSource(owner: *session.Owner, overlay: *reader.OverlaySource) reader.So
 }
 const cell_columns = [_]columns.Column{ .{ .name = "type" }, .{ .name = "Name" }, .{ .index = 0 }, .{ .name = "Coordinates" }, .{ .name = "HasProperties" }, .{ .name = "NominalValue" } };
 
+test "column reads preserve reordered, repeated, missing and wide positional attributes" {
+    const source = document("IFC4", &.{
+        "#1=IFCRELCONTAINEDINSPATIALSTRUCTURE('id',$,'quoted,)',/*,*/$, (#2,#3), #42);",
+        "#2=IFCUNKNOWN('other',$,'first', (4.,5.),$, #43,$,$,$,$,$,$,$,$,$,$,$,$,$,$,$,$,$,$,$,$,$,$,$,$,$,$,99);",
+        "#3=IFCRELCONTAINEDINSPATIALSTRUCTURE('short',$);",
+    });
+    const file = try NativeFile.openBytes(a, source);
+    defer file.close();
+    const input = file.records();
+    const ids = [_]u64{ 1, 2, 3, 1 };
+    const indices = [_]u16{ 5, 4, 2, 5, 32, 0, 3, 1, 4 };
+    var request: [indices.len]columns.Column = undefined;
+    for (indices, &request) |n, *column| column.* = .{ .index = n };
+    var table = try columns.build(a, .ifc4, input, &ids, &request, null);
+    defer table.deinit();
+
+    // Independent attrAt calls are the reference, including the exact order
+    // of the pooled strings and nested list values.
+    var expected = table_values.Writer.init(a);
+    defer expected.deinit();
+    defer expected.data.deinit();
+    _ = try expected.reserve(ids.len * indices.len);
+    for (ids, 0..) |id, i| {
+        const row = input.row(id).?;
+        for (indices, 0..) |slot, j| {
+            const value = input.attribute(row, slot);
+            if ((id == 2 and value == null) or (id != 2 and slot >= 6)) continue;
+            try expected.set(@intCast(j * ids.len + i), value);
+        }
+    }
+    try expectSameData(expected.data, table.data);
+}
+
 test "an edited model gives the tables of its saved file" {
     const extra = "#50=IFCCARTESIANPOINT((1.,2.));\n#51=IFCOPAQUETHING('x',(1,2));";
     const source = comptime fixture("IFC4", extra);

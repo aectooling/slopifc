@@ -312,6 +312,14 @@ fn TokenizerWithWhitespace(comptime extended: bool) type {
     };
 }
 
+/// Bytes that `StructuralScanner` returns, or that open a string, a binary or
+/// possibly a comment.
+const is_structural: [256]bool = blk: {
+    var table: [256]bool = @splat(false);
+    for ("#;,()'\"/") |byte| table[byte] = true;
+    break :blk table;
+};
+
 /// Walk bytes that are structurally meaningful outside strings and comments.
 /// Consumers use this for record, attribute, and section boundaries.
 pub const StructuralScanner = struct {
@@ -338,9 +346,13 @@ pub const StructuralScanner = struct {
     }
 
     fn nextInternal(self: *StructuralScanner, comptime validate_payloads: bool) Error!?Item {
-        while (self.pos < self.buf.len) {
-            const offset = self.pos;
-            const byte = self.buf[self.pos];
+        while (true) {
+            // Most bytes belong to numbers, references and keywords.
+            var offset = self.pos;
+            while (offset < self.buf.len and !is_structural[self.buf[offset]]) offset += 1;
+            self.pos = offset;
+            if (offset >= self.buf.len) return null;
+            const byte = self.buf[offset];
             if (byte == '\'') {
                 self.pos += 1;
                 if (comptime !validate_payloads) {
@@ -407,12 +419,40 @@ pub const StructuralScanner = struct {
                 continue;
             }
             self.pos += 1;
-            switch (byte) {
-                '#', ';', ',', '(', ')' => return .{ .byte = byte, .offset = offset },
-                else => continue,
+            // A slash that opens no comment is an ordinary byte.
+            if (byte != '/') return .{ .byte = byte, .offset = offset };
+        }
+    }
+
+    /// Inside an aggregate only parentheses affect its end. Dense coordinates,
+    /// normals and indices can span megabytes, so pass whole blocks of them.
+    /// Stops after the parenthesis that brings `depth` to zero. Leaves the
+    /// first block with a possible string, binary or comment, and a tail
+    /// shorter than a block, to `next` or `nextTrusted`, which continue as if
+    /// they had returned every item before it. `depth` must not be zero.
+    pub fn skipNested(self: *StructuralScanner, depth: *usize) void {
+        if (comptime std.simd.suggestVectorLength(u8) == null) return;
+        const Block = @Vector(16, u8);
+        while (self.buf.len - self.pos >= 16) : (self.pos += 16) {
+            const bytes: Block = self.buf[self.pos..][0..16].*;
+            if (@reduce(.Or, (bytes == @as(Block, @splat('\''))) |
+                (bytes == @as(Block, @splat('"'))) |
+                (bytes == @as(Block, @splat('/'))))) return;
+            var parens: u16 = @bitCast((bytes == @as(Block, @splat('('))) |
+                (bytes == @as(Block, @splat(')'))));
+            while (parens != 0) : (parens &= parens - 1) {
+                const pos = self.pos + @ctz(parens);
+                if (self.buf[pos] == '(') {
+                    depth.* += 1;
+                } else {
+                    depth.* -= 1;
+                    if (depth.* == 0) {
+                        self.pos = pos + 1;
+                        return;
+                    }
+                }
             }
         }
-        return null;
     }
 };
 
@@ -935,4 +975,118 @@ test "parseF64Fast and parseFiniteF64 match std.fmt.parseFloat bit-for-bit" {
     try std.testing.expectEqual(@as(?f64, null), parseFiniteF64("abc"));
     try std.testing.expectEqual(@as(?f64, null), parseFiniteF64("NaN"));
     try std.testing.expectEqual(@as(?f64, null), parseFiniteF64("inf"));
+}
+
+/// `StructuralScanner` one byte at a time, without payload checks.
+const ModelScanner = struct {
+    buf: []const u8,
+    pos: usize = 0,
+
+    fn next(self: *ModelScanner) Error!?StructuralScanner.Item {
+        while (self.pos < self.buf.len) {
+            const offset = self.pos;
+            const rest = self.buf[offset..];
+            self.pos += 1;
+            switch (rest[0]) {
+                '#', ';', ',', '(', ')' => return .{ .byte = rest[0], .offset = offset },
+                '\'' => while (true) {
+                    self.pos = 1 + (std.mem.indexOfScalarPos(u8, self.buf, self.pos, '\'') orelse {
+                        self.pos = self.buf.len;
+                        return Error.UnexpectedEof;
+                    });
+                    self.pos = doubledQuoteEnd(self.buf, self.pos - 1) orelse break;
+                },
+                '"' => while (true) : (self.pos += 1) {
+                    if (self.pos >= self.buf.len) return Error.UnexpectedEof;
+                    if (self.buf[self.pos] == '"') {
+                        self.pos += 1;
+                        break;
+                    }
+                    if (!isHex(self.buf[self.pos])) return Error.MalformedToken;
+                },
+                '/' => if (std.mem.startsWith(u8, rest, "/*")) {
+                    const end = std.mem.indexOf(u8, rest[2..], "*/") orelse return Error.UnexpectedEof;
+                    self.pos = offset + 2 + end + 2;
+                },
+                else => {},
+            }
+        }
+        return null;
+    }
+};
+
+test "structural scans match a byte-at-a-time model for every byte" {
+    // Each byte value alone, so that no ordinary byte is taken for an item.
+    for (0..256) |value| {
+        const text = [_]u8{ '1', @intCast(value), '2', ',' };
+        var scanner = StructuralScanner.init(&text, 0);
+        var model: ModelScanner = .{ .buf = &text };
+        while (true) {
+            const expected = model.next() catch null;
+            try std.testing.expectEqual(expected, scanner.nextTrusted());
+            if (expected == null) break;
+        }
+    }
+    const pieces = [_][]const u8{ "(", ")", ",", ",", "#12", "1.5E-3", " ", "\n", ";", "$", "/", "*", "/*(,'*/", "'a''b'", "'(,'", "'", "\"0F\"", "\"", "IFCLABEL(", "(1.,2.,3.),(4.,5.,6.)," };
+    var prng: std.Random.DefaultPrng = .init(0x57e9);
+    const random = prng.random();
+    var buffer: [512]u8 = undefined;
+    for (0..20_000) |_| {
+        var writer: std.Io.Writer = .fixed(&buffer);
+        for (0..random.uintLessThan(usize, 20)) |_| try writer.writeAll(pieces[random.uintLessThan(usize, pieces.len)]);
+        const text = writer.buffered();
+        errdefer std.debug.print("text: {s}\n", .{text});
+        var scanner = StructuralScanner.init(text, 0);
+        var model: ModelScanner = .{ .buf = text };
+        while (true) {
+            const expected = model.next() catch null;
+            try std.testing.expectEqual(expected, scanner.nextTrusted());
+            if (expected == null) break;
+            try std.testing.expectEqual(model.pos, scanner.pos);
+        }
+    }
+}
+
+test "passing nested blocks keeps the depth and every later item" {
+    const plain = [_][]const u8{ "(", ")", ")", ",", "#12,", " ", "0.123456789,", "(1.,2.,3.),(4.,5.,6.)," };
+    const special = [_][]const u8{ "'),('", "/*)(*/", "/", "\"0F\"", "'" };
+    var prng: std.Random.DefaultPrng = .init(0xb10c);
+    const random = prng.random();
+    var buffer: [1024]u8 = undefined;
+    var closed: usize = 0;
+    for (0..20_000) |_| {
+        var writer: std.Io.Writer = .fixed(&buffer);
+        try writer.writeByte('(');
+        for (0..random.uintLessThan(usize, 24)) |_| {
+            const pieces: []const []const u8 = if (random.uintLessThan(u8, 12) == 0) &special else &plain;
+            try writer.writeAll(pieces[random.uintLessThan(usize, pieces.len)]);
+        }
+        const text = writer.buffered();
+        errdefer std.debug.print("text: {s}\n", .{text});
+
+        var scanner = StructuralScanner.init(text, 1);
+        var depth: usize = 1;
+        scanner.skipNested(&depth);
+        // Only bytes outside strings and comments are passed.
+        var passed: ModelScanner = .{ .buf = text[0..scanner.pos], .pos = 1 };
+        var model_depth: usize = 1;
+        while (try passed.next()) |item| {
+            try std.testing.expect(model_depth != 0);
+            if (item.byte == '(') model_depth += 1;
+            if (item.byte == ')') model_depth -= 1;
+        }
+        try std.testing.expectEqual(model_depth, depth);
+        if (depth == 0) {
+            closed += 1;
+            try std.testing.expectEqual(')', text[scanner.pos - 1]);
+        }
+        var model: ModelScanner = .{ .buf = text, .pos = scanner.pos };
+        while (true) {
+            const expected = model.next() catch null;
+            try std.testing.expectEqual(expected, scanner.nextTrusted());
+            if (expected == null) break;
+        }
+    }
+    // Without vectors nothing is passed and the scan above does all the work.
+    if (std.simd.suggestVectorLength(u8) != null) try std.testing.expect(closed > 1000);
 }
