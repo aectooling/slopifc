@@ -572,28 +572,46 @@ fn mergeMeridianRows(
     base: []const f64,
     l: []const RevSample,
     r: []const RevSample,
+    column: f64,
 ) Error![]f64 {
     const v_span = v_end - v_start;
     const dir: f64 = if (v_span > 0) 1.0 else -1.0;
-    // Nearly coincident parallels can round onto each other in a mapped
-    // mesh. Keep the original knot tolerance at the rims and between
-    // profile samples. Only supplementary side rows use the wider margin
-    // (relative to this trim). stripByV still consumes every edge vertex.
+    // Keep the profile knots and adaptive subdivisions. Projecting every
+    // side sample across a whole parallel can put two rings almost on top
+    // of one another, even when both edges are well spaced. Only add a
+    // supplementary row if it clears a quarter of the finer local step.
+    // A densely sampled side can still refine a coarse profile interval.
+    // stripByV below always consumes all vertices of both shared edges.
     const same = 1e-9 * @abs(v_span);
     const eps = 1e-5 * @abs(v_span);
+    // A knot within rounding distance of a rim supplies no interior row.
+    // In that case the side samples alone may support a closed seam.
+    const has_profile_row = for (base) |v| {
+        if ((v - v_start) * dir > same and (v_end - v) * dir > same) break true;
+    } else false;
     var merged: std.ArrayListUnmanaged(f64) = .empty;
     try merged.ensureTotalCapacity(alloc, base.len + l.len + r.len);
-    var left = l[1 .. l.len - 1];
-    var right = r[1 .. r.len - 1];
+    var left: usize = 1;
+    var right: usize = 1;
     var previous = v_start;
     for (0..base.len + 1) |i| {
         const next = if (i == base.len) v_end else base[i];
-        while (left.len > 0 or right.len > 0) {
-            const side = if (right.len == 0 or (left.len > 0 and (left[0].v - right[0].v) * dir <= 0)) &left else &right;
-            const v = side.*[0].v;
+        const step = @abs(next - previous);
+        while (left < l.len - 1 or right < r.len - 1) {
+            const take_left = right == r.len - 1 or (left < l.len - 1 and (l[left].v - r[right].v) * dir <= 0);
+            const side = if (take_left) l else r;
+            const j = if (take_left) left else right;
+            const v = side[j].v;
             if ((v - next) * dir > 0) break;
-            side.* = side.*[1..];
-            if ((v - previous) * dir > eps and (next - v) * dir > eps) {
+            if (take_left) left += 1 else right += 1;
+            // A short pair alone should not force a dense grid. Compare
+            // the longer incident step with the local profile spacing.
+            // Keep sharp longitude changes so the side cannot cut across
+            // the first interior column when a parallel is omitted.
+            const spacing = @max(@abs(v - side[j - 1].v), @abs(side[j + 1].v - v));
+            const turn = @max(@abs(side[j].u - side[j - 1].u), @abs(side[j + 1].u - side[j].u));
+            const gap = if (has_profile_row and turn < 0.25 * column) @max(eps, @min(step, spacing) * 0.25) else eps;
+            if ((v - previous) * dir > gap and (next - v) * dir > gap) {
                 merged.appendAssumeCapacity(v);
                 previous = v;
             }
@@ -754,20 +772,33 @@ fn revolveBSpline(ctx: *Context, surface: Entity, same_sense: bool, edges: []con
     if (!(s_u * s_v * expected > 0)) return unsupported;
 
     // Verify longitude span stays strictly within (0, tau] at every side breakpoint.
+    var min_span = @abs(sweep);
     var lc_check: usize = 0;
     var rc_check: usize = 0;
     for (l) |pt| {
         const span = revLongitude(r, pt.v, &rc_check) - pt.u;
         if (!(span * sweep > 0 and @abs(span) <= std.math.tau + 1e-7)) return unsupported;
+        min_span = @min(min_span, @abs(span));
     }
     for (r) |pt| {
         const span = pt.u - revLongitude(l, pt.v, &lc_check);
         if (!(span * sweep > 0 and @abs(span) <= std.math.tau + 1e-7)) return unsupported;
+        min_span = @min(min_span, @abs(span));
     }
 
     var base_v: std.ArrayListUnmanaged(f64) = .empty;
     try revSampleInterval(ctx, rev.curve, v_start, v_end, &base_v);
-    const v_rows = try mergeMeridianRows(ctx.alloc, v_start, v_end, base_v.items, l, r);
+    const rim_segments = @max(min_rim_segments, @max(top.len, bottom.len) - 1);
+    // Bound the angular width of a column using the narrowest sweep and
+    // largest radius. This estimate must not consume a segment plan entry.
+    var columns = rim_segments;
+    if (ctx.quality) |quality| {
+        var q = quality;
+        q.plan = null;
+        columns = @max(columns, q.segments(rev.max_radius, min_span, 2) catch q.max_segments);
+    }
+    const column = min_span / @as(f64, @floatFromInt(columns));
+    const v_rows = try mergeMeridianRows(ctx.alloc, v_start, v_end, base_v.items, l, r, column);
     if (v_rows.len == 0) {
         if (left.len == 2 and right.len == 2 and top.len > 1) {
             return strip(ctx, top, bottom);
@@ -775,7 +806,6 @@ fn revolveBSpline(ctx: *Context, surface: Entity, same_sense: bool, edges: []con
         return unsupported;
     }
 
-    const rim_segments = @max(min_rim_segments, @max(top.len, bottom.len) - 1);
     const nv = v_rows.len + 1;
     if (ctx.quality) |q| if (nv > q.max_segments) return error.GeometryTooLarge;
     if (rim_segments < 2 or rim_segments > 65536 / nv) return error.GeometryTooLarge;
@@ -1360,13 +1390,38 @@ test "revolution merges nearly coincident side rows but keeps required profile k
     const a = arena.allocator();
     // A projected rim may land a few ulps on the other side of a knot.
     var base = [_]f64{ 1e-12, 0.5, 0.500002, 1 - 1e-12 };
-    const rows = try mergeMeridianRows(a, 0, 1, &base, &samples, &other);
+    const rows = try mergeMeridianRows(a, 0, 1, &base, &samples, &other, 0.1);
     try std.testing.expectEqualSlices(f64, &.{ 0.25, 0.5, 0.500002, 0.8 }, rows);
     var l = samples;
     var r = other;
     std.mem.reverse(RevSample, &l);
     std.mem.reverse(RevSample, &r);
     std.mem.reverse(f64, &base);
-    const back = try mergeMeridianRows(a, 1, 0, &base, &l, &r);
+    const back = try mergeMeridianRows(a, 1, 0, &base, &l, &r, 0.1);
     try std.testing.expectEqualSlices(f64, &.{ 0.8, 0.500002, 0.5, 0.250001 }, back);
+}
+
+test "revolution row spacing follows the finer local sampling on either seam" {
+    // Scaled to a 10 mm profile, the first seam pair is 0.2 micrometres
+    // apart. The second pair straddles an adaptive profile sample.
+    const left = [_]RevSample{
+        .{ .v = 0, .u = 0 }, .{ .v = 0.25, .u = 0 }, .{ .v = 0.4998, .u = 0 }, .{ .v = 1, .u = 0 },
+    };
+    const right = [_]RevSample{
+        .{ .v = 0, .u = 1 },   .{ .v = 0.25002, .u = 1 }, .{ .v = 0.5002, .u = 1 },
+        .{ .v = 0.8, .u = 1 }, .{ .v = 0.81, .u = 1 },    .{ .v = 1, .u = 1 },
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const rows = try mergeMeridianRows(arena.allocator(), 0, 1, &.{0.5}, &left, &right, 0.025);
+    try std.testing.expectEqualSlices(f64, &.{ 0.25, 0.5, 0.8 }, rows);
+    // A turn across several angular columns needs its own parallel.
+    var wavy = right;
+    wavy[4].u -= 0.08;
+    const kept = try mergeMeridianRows(arena.allocator(), 0, 1, &.{0.5}, &left, &wavy, 0.025);
+    try std.testing.expectEqualSlices(f64, &.{ 0.25, 0.5, 0.8, 0.81 }, kept);
+
+    const seam = [_]RevSample{ .{ .v = 0, .u = 0 }, .{ .v = 0.1, .u = 0 }, .{ .v = 1, .u = 0 } };
+    const rim = try mergeMeridianRows(arena.allocator(), 0, 1, &.{1e-12}, &seam, &seam, 0.025);
+    try std.testing.expectEqualSlices(f64, &.{0.1}, rim);
 }
