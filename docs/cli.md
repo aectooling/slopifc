@@ -440,6 +440,15 @@ from its host, just touches it or sits inside an existing void. The
 [opening audit](../bench/review/2027-01-01/OPENINGS.md) uses IfcOpenShell
 to check the host and its openings together without editing either file.
 
+- A warped indexed polygon can split into the same oriented triangles
+  used by the exporter. They reference the existing points and repeat the
+  original face colour. Shared faces, uncertain uses, holes in a warped
+  indexed face and conflicting diagonals can prevent the whole set from
+  being split.
+- A swept-disk rail whose final segment incorrectly claims a continuous
+  join to its start can be marked open. The trims must account for all
+  segments. The repair leaves the points, trims and sweep unchanged and
+  refuses shared segments and ambiguous near-closures.
 - For a warped face with holes or a hole touching the perimeter, the
   triangulation must preserve directed boundaries, hole orientation and
   the projected area. A contact may subdivide the neighbouring face.

@@ -792,7 +792,7 @@ fn scanReferences(
     var chunks: [max_workers]ChunkResult = @splat(.{});
     defer for (chunks[0..worker_count]) |*chunk| chunk.deinit(a);
     var threads: [max_workers]?std.Thread = @splat(null);
-    const chunk_len = (count + worker_count - 1) / worker_count;
+    const chunk_len = @divCeil(count, worker_count);
 
     const Worker = struct {
         fn run(

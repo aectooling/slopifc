@@ -1,10 +1,12 @@
 //! Binary glTF 2.0 from the shared render result. Binary payloads stream directly
 //! from the owned chunks; only JSON metadata is buffered for its chunk length.
 const std = @import("std");
+const builtin = @import("builtin");
 const host = @import("host.zig").serializer_dependencies;
 const common = host.common;
 const native = host.native_geometry;
 const prepared = host.prepared_geometry;
+const real = host.edit_real;
 const scope = host.scope;
 
 pub fn write(file: *common.IfcFile, writer: *std.Io.Writer, options: common.ConvertGeomOptions) !common.ExportStats {
@@ -26,16 +28,21 @@ pub fn prepareFlags(options: common.ConvertGeomOptions) u32 {
 
 pub fn writePrepared(file: *common.IfcFile, storage: anytype, writer: *std.Io.Writer, options: common.ConvertGeomOptions) !common.ExportStats {
     if (storage.instance_geometry_indices.len == 0) return error.NoGeometryToExport;
-    var selected: std.AutoHashMapUnmanaged(u64, void) = .empty;
-    defer selected.deinit(file.allocator);
-    if (options.express_ids) |ids| for (ids) |id| {
-        try selected.put(file.allocator, id, {});
-    };
     var filter = scope.ProductFilter.init(file, options);
     var stats: common.ExportStats = .{ .exported = storage.entity_express_ids.len };
-    for (0..file.instanceCount()) |row| {
-        if (options.express_ids != null and !selected.contains(file.ids.items[row])) continue;
-        if (filter.matchesAt(row)) stats.attempted += 1;
+    if (options.express_ids) |ids| {
+        var selected: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer selected.deinit(file.allocator);
+        try selected.ensureTotalCapacity(file.allocator, @intCast(ids.len));
+        for (ids) |id| selected.putAssumeCapacity(id, {});
+        for (0..file.instanceCount()) |row| {
+            if (!selected.contains(file.ids.items[row])) continue;
+            if (filter.matchesAt(row)) stats.attempted += 1;
+        }
+    } else {
+        for (0..file.instanceCount()) |row| {
+            if (filter.matchesAt(row)) stats.attempted += 1;
+        }
     }
     stats.skipped = stats.attempted -| stats.exported;
     try writeResult(file, storage, writer);
@@ -51,23 +58,116 @@ fn binaryLength(storage: anytype) !u32 {
     return @intCast(bytes);
 }
 
+fn allFiniteF32(values: []const f32) bool {
+    const bits: []const u32 = @as([*]const u32, @ptrCast(values.ptr))[0..values.len];
+    var i: usize = 0;
+    if (comptime std.simd.suggestVectorLength(u32)) |vec_len| {
+        const exp_mask: @Vector(vec_len, u32) = @splat(0x7f80_0000);
+        while (i + vec_len <= bits.len) : (i += vec_len) {
+            const v: @Vector(vec_len, u32) = bits[i..][0..vec_len].*;
+            if (@reduce(.Or, (v & exp_mask) == exp_mask)) {
+                @branchHint(.unlikely);
+                return false;
+            }
+        }
+    }
+    for (bits[i..]) |b| if ((b & 0x7f80_0000) == 0x7f80_0000) return false;
+    return true;
+}
+
+fn indicesInRange(indices: []const u32, vertex_offset: u32, vertex_count: u32) bool {
+    if (vertex_offset <= std.math.maxInt(u32) - vertex_count) {
+        @branchHint(.likely);
+        var i: usize = 0;
+        if (comptime std.simd.suggestVectorLength(u32)) |vec_len| {
+            const v_off: @Vector(vec_len, u32) = @splat(vertex_offset);
+            const v_cnt: @Vector(vec_len, u32) = @splat(vertex_count);
+            while (i + vec_len <= indices.len) : (i += vec_len) {
+                const v: @Vector(vec_len, u32) = indices[i..][0..vec_len].*;
+                if (@reduce(.Or, (v -% v_off) >= v_cnt)) {
+                    @branchHint(.unlikely);
+                    return false;
+                }
+            }
+        }
+        for (indices[i..]) |idx| if ((idx -% vertex_offset) >= vertex_count) return false;
+        return true;
+    }
+    for (indices) |idx| if (idx < vertex_offset or idx - vertex_offset >= vertex_count) return false;
+    return true;
+}
+
+fn rebaseIndicesToBytes(dst: []u8, src: []const u32, vertex_offset: u32) void {
+    const little = comptime builtin.cpu.arch.endian() == .little;
+    var k: usize = 0;
+    if (comptime std.simd.suggestVectorLength(u32)) |vec_len| {
+        const v_off: @Vector(vec_len, u32) = @splat(vertex_offset);
+        while (k + vec_len <= src.len) : (k += vec_len) {
+            const v: @Vector(vec_len, u32) = src[k..][0..vec_len].*;
+            var shifted = v -% v_off;
+            if (!little) shifted = @byteSwap(shifted);
+            const arr: [vec_len]u32 = shifted;
+            @memcpy(dst[k * 4 ..][0 .. vec_len * 4], std.mem.asBytes(&arr));
+        }
+    }
+    while (k < src.len) : (k += 1) {
+        const val = std.mem.nativeToLittle(u32, src[k] - vertex_offset);
+        @memcpy(dst[k * 4 ..][0..4], std.mem.asBytes(&val));
+    }
+}
+
+fn writeRebasedIndices(writer: *std.Io.Writer, indices: []const u32, vertex_offset: u32) !void {
+    const little = comptime builtin.cpu.arch.endian() == .little;
+    if (vertex_offset == 0 and little) {
+        try writer.writeAll(std.mem.sliceAsBytes(indices));
+        return;
+    }
+    var pos: usize = 0;
+    if (writer.buffer.len >= 64) {
+        while (pos < indices.len) {
+            const remaining: usize = indices.len - pos;
+            const min_count: usize = @min(remaining, 16);
+            const dst = try writer.writableSliceGreedy(min_count * 4);
+            const n: usize = @min(remaining, dst.len / 4);
+            rebaseIndicesToBytes(dst[0 .. n * 4], indices[pos..][0..n], vertex_offset);
+            writer.advance(n * 4);
+            pos += n;
+        }
+        return;
+    }
+    var batch: [1024]u32 = undefined;
+    while (pos < indices.len) {
+        const n: usize = @min(batch.len, indices.len - pos);
+        const bytes = std.mem.sliceAsBytes(batch[0..n]);
+        rebaseIndicesToBytes(bytes, indices[pos..][0..n], vertex_offset);
+        try writer.writeAll(bytes);
+        pos += n;
+    }
+}
+
 fn writeResult(file: *common.IfcFile, storage: anytype, writer: *std.Io.Writer) !void {
     const bin_len = try binaryLength(storage);
     // glTF forbids non-finite numbers. Reject them before publishing a header.
     for (storage.geometry_vertex_counts, storage.geometry_index_counts, 0..) |vertex_count, index_count, geometry| {
-        const vertex_offset: usize = storage.geometry_vertex_offsets[geometry];
+        const vertex_offset_u32 = storage.geometry_vertex_offsets[geometry];
+        const vertex_offset: usize = vertex_offset_u32;
         const vertices = storage.vertex_chunks.chunks[storage.geometry_vertex_chunk_indices[geometry]][vertex_offset * 6 ..][0 .. @as(usize, vertex_count) * 6];
-        for (vertices) |value| if (!std.math.isFinite(value)) return error.InvalidGeometry;
+        if (!allFiniteF32(vertices)) return error.InvalidGeometry;
         const indices = storage.index_chunks.chunks[storage.geometry_index_chunk_indices[geometry]][storage.geometry_index_offsets[geometry]..][0..index_count];
-        for (indices) |index| if (index < vertex_offset or index - vertex_offset >= vertex_count) return error.InvalidGeometry;
+        if (!indicesInRange(indices, vertex_offset_u32, vertex_count)) return error.InvalidGeometry;
     }
-    for (storage.instance_matrices) |value| if (!std.math.isFinite(value)) return error.InvalidGeometry;
+    if (!allFiniteF32(storage.instance_matrices)) return error.InvalidGeometry;
     for (storage.model_origin) |value| if (!std.math.isFinite(value)) return error.InvalidGeometry;
-    for (storage.geometry_bounds) |value| if (!std.math.isFinite(value)) return error.InvalidGeometry;
+    if (!allFiniteF32(storage.geometry_bounds)) return error.InvalidGeometry;
     for (storage.material_rgba) |value| if (!std.math.isFinite(value) or value < 0 or value > 1) return error.InvalidGeometry;
-    var json: std.Io.Writer.Allocating = .init(file.allocator);
+
+    // Pre-size JSON buffer from exact entity counts to avoid growth copies;
+    // fall back to empty init under tight memory limits.
+    const estimated = estimateJsonSize(storage);
+    var json: std.Io.Writer.Allocating = std.Io.Writer.Allocating.initCapacity(file.allocator, estimated) catch .init(file.allocator);
     defer json.deinit();
-    std.json.Stringify.value(Metadata(@TypeOf(storage.*)){ .file = file, .storage = storage, .bin_len = bin_len }, .{ .emit_null_optional_fields = false }, &json.writer) catch return error.OutOfMemory;
+    try writeMetadataJson(file, storage, bin_len, &json);
+
     const json_size = std.math.cast(u32, json.written().len) orelse return error.GeometryTooLarge;
     const json_len = (std.math.add(u32, json_size, 3) catch return error.GeometryTooLarge) & ~@as(u32, 3);
     const total_len = std.math.cast(u32, @as(u64, 28) + json_len + bin_len) orelse return error.GeometryTooLarge;
@@ -81,130 +181,305 @@ fn writeResult(file: *common.IfcFile, storage: anytype, writer: *std.Io.Writer) 
     try writer.writeInt(u32, bin_len, .little);
     try writer.writeAll("BIN\x00");
     for (storage.geometry_vertex_counts, storage.geometry_index_counts, 0..) |vertex_count, index_count, geometry| {
-        const vertex_offset: usize = storage.geometry_vertex_offsets[geometry];
+        const vertex_offset_u32 = storage.geometry_vertex_offsets[geometry];
+        const vertex_offset: usize = vertex_offset_u32;
         const vertices = storage.vertex_chunks.chunks[storage.geometry_vertex_chunk_indices[geometry]][vertex_offset * 6 ..][0 .. @as(usize, vertex_count) * 6];
         // GLB is little-endian regardless of the host architecture.
-        if (@import("builtin").cpu.arch.endian() == .little) {
+        if (comptime builtin.cpu.arch.endian() == .little) {
             try writer.writeAll(std.mem.sliceAsBytes(vertices));
         } else {
             for (vertices) |value| try writer.writeInt(u32, @bitCast(value), .little);
         }
         const index_offset: usize = storage.geometry_index_offsets[geometry];
         const indices = storage.index_chunks.chunks[storage.geometry_index_chunk_indices[geometry]][index_offset..][0..index_count];
-        if (vertex_offset == 0 and @import("builtin").cpu.arch.endian() == .little) {
-            try writer.writeAll(std.mem.sliceAsBytes(indices));
-        } else {
-            var batch: [1024]u32 = undefined;
-            var pos: usize = 0;
-            while (pos < indices.len) {
-                const n: usize = @min(batch.len, indices.len - pos);
-                for (indices[pos..][0..n], 0..) |index, k| {
-                    batch[k] = std.mem.nativeToLittle(u32, @intCast(index - vertex_offset));
-                }
-                try writer.writeAll(std.mem.sliceAsBytes(batch[0..n]));
-                pos += n;
-            }
-        }
+        try writeRebasedIndices(writer, indices, vertex_offset_u32);
     }
 }
 
-fn Metadata(comptime StorageType: type) type {
-    return struct {
-        file: *common.IfcFile,
-        storage: *const StorageType,
-        bin_len: u32,
+fn estimateJsonSize(storage: anytype) usize {
+    return @as(usize, 512) +|
+        (storage.instance_geometry_indices.len *| 320) +|
+        (storage.batch_geometry_indices.len *| 96) +|
+        (storage.geometry_vertex_counts.len *| 448) +|
+        ((storage.material_rgba.len / 4) *| 128);
+}
 
-        pub fn jsonStringify(self: @This(), json: *std.json.Stringify) !void {
-            const s = self.storage;
-            try json.beginObject();
-            try json.objectField("asset");
-            try json.write(.{ .version = "2.0", .generator = "slopifc" });
-            try json.objectField("scene");
-            try json.write(@as(u32, 0));
-            try json.objectField("scenes");
-            try json.write(.{.{ .nodes = [_]u32{0} }});
-            try json.objectField("nodes");
-            try json.beginArray();
-            try json.beginObject();
-            try json.objectField("name");
-            try json.write("IFC model (metres)");
-            // IFC +Z up -> glTF +Y up, with the rebased origin restored in f64.
-            try json.objectField("matrix");
-            try json.write([_]f64{ 1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, s.model_origin[0], s.model_origin[2], -s.model_origin[1], 1 });
-            try json.objectField("children");
-            try json.beginArray();
-            for (0..s.instance_geometry_indices.len) |index| try json.write(index + 1);
-            try json.endArray();
-            try json.endObject();
-            for (s.batch_instance_offsets, s.batch_instance_counts, 0..) |offset, count, batch| {
-                for (offset..@as(usize, offset) + count) |instance| {
-                    const entity_id = s.entity_express_ids[s.instance_entity_indices[instance]];
-                    const item_id = s.geometry_representation_item_ids[s.instance_geometry_indices[instance]];
-                    var id_buffer: [20]u8 = undefined;
-                    var item_buffer: [20]u8 = undefined;
-                    const entity = self.file.byId(entity_id);
-                    try json.write(.{
-                        .mesh = batch,
-                        .matrix = s.instance_matrices[instance * 16 ..][0..16],
-                        .name = if (entity) |e| common.nameOf(e) else null,
-                        .extras = .{
-                            .ifcExpressId = std.fmt.bufPrint(&id_buffer, "{d}", .{entity_id}) catch unreachable,
-                            .ifcRepresentationItemId = std.fmt.bufPrint(&item_buffer, "{d}", .{item_id}) catch unreachable,
-                            .ifcGlobalId = if (entity) |e| common.guidOf(e) else null,
-                        },
-                    });
-                }
-            }
-            try json.endArray();
-            try json.objectField("meshes");
-            try json.beginArray();
-            for (s.batch_geometry_indices, s.batch_material_indices) |geometry, material| {
-                try json.write(.{ .primitives = .{.{
-                    .attributes = .{ .POSITION = geometry * 3, .NORMAL = geometry * 3 + 1 },
-                    .indices = geometry * 3 + 2,
-                    .material = material,
-                }} });
-            }
-            try json.endArray();
-            try json.objectField("materials");
-            try json.beginArray();
-            for (0..s.material_rgba.len / 4) |index| {
-                const rgba = s.material_rgba[index * 4 ..][0..4];
-                const name_start = s.material_name_offsets[index];
-                const name_end = s.material_name_offsets[index + 1];
-                try json.write(.{
-                    .name = s.material_name_data[name_start..name_end],
-                    .pbrMetallicRoughness = .{ .baseColorFactor = rgba, .metallicFactor = @as(f32, 0), .roughnessFactor = @as(f32, 1) },
-                    .alphaMode = if (rgba[3] < 1) @as([]const u8, "BLEND") else "OPAQUE",
-                });
-            }
-            try json.endArray();
-            try json.objectField("buffers");
-            try json.write(.{.{ .byteLength = self.bin_len }});
-            try json.objectField("bufferViews");
-            try json.beginArray();
-            var byte_offset: u32 = 0;
-            for (s.geometry_vertex_counts, s.geometry_index_counts) |vertices, indices| {
-                const vertex_bytes = vertices * 24;
-                const index_bytes = indices * 4;
-                try json.write(.{ .buffer = @as(u32, 0), .byteOffset = byte_offset, .byteLength = vertex_bytes, .byteStride = @as(u32, 24), .target = @as(u32, 34962) });
-                byte_offset += vertex_bytes;
-                try json.write(.{ .buffer = @as(u32, 0), .byteOffset = byte_offset, .byteLength = index_bytes, .target = @as(u32, 34963) });
-                byte_offset += index_bytes;
-            }
-            try json.endArray();
-            try json.objectField("accessors");
-            try json.beginArray();
-            for (s.geometry_vertex_counts, s.geometry_index_counts, 0..) |vertices, indices, geometry| {
-                const bounds = s.geometry_bounds[geometry * 6 ..][0..6];
-                try json.write(.{ .bufferView = geometry * 2, .componentType = @as(u32, 5126), .count = vertices, .type = "VEC3", .min = bounds[0..3], .max = bounds[3..6] });
-                try json.write(.{ .bufferView = geometry * 2, .byteOffset = @as(u32, 12), .componentType = @as(u32, 5126), .count = vertices, .type = "VEC3" });
-                try json.write(.{ .bufferView = geometry * 2 + 1, .componentType = @as(u32, 5125), .count = indices, .type = "SCALAR" });
-            }
-            try json.endArray();
-            try json.endObject();
+const JsonBuf = struct {
+    allocating: *std.Io.Writer.Allocating,
+    const f64_max_len = std.fmt.float.bufferSize(.decimal, f64);
+
+    inline fn ensure(self: *JsonBuf, n: usize) error{OutOfMemory}!void {
+        const w = &self.allocating.writer;
+        if (w.buffer.len - w.end >= n) {
+            @branchHint(.likely);
+            return;
         }
-    };
+        try self.allocating.ensureUnusedCapacity(n);
+    }
+
+    inline fn bytes(self: *JsonBuf, s: []const u8) void {
+        const w = &self.allocating.writer;
+        @memcpy(w.buffer[w.end..][0..s.len], s);
+        w.end += s.len;
+    }
+
+    inline fn byte(self: *JsonBuf, b: u8) void {
+        const w = &self.allocating.writer;
+        w.buffer[w.end] = b;
+        w.end += 1;
+    }
+
+    inline fn uint32(self: *JsonBuf, v: u32) void {
+        const w = &self.allocating.writer;
+        w.end += real.formatU32(w.buffer[w.end..], v);
+    }
+
+    inline fn uint64(self: *JsonBuf, v: u64) void {
+        const w = &self.allocating.writer;
+        w.end += real.formatU64(w.buffer[w.end..], v);
+    }
+
+    inline fn float(self: *JsonBuf, value: anytype) void {
+        const x: f64 = @floatCast(value);
+        const bits: u64 = @bitCast(x);
+        const w = &self.allocating.writer;
+        if (bits == 0) {
+            w.buffer[w.end] = '0';
+            w.end += 1;
+            return;
+        }
+        if (bits == comptime @as(u64, @bitCast(@as(f64, 1.0)))) {
+            w.buffer[w.end] = '1';
+            w.end += 1;
+            return;
+        }
+        if (bits == comptime @as(u64, @bitCast(@as(f64, -1.0)))) {
+            w.buffer[w.end..][0..2].* = "-1".*;
+            w.end += 2;
+            return;
+        }
+        const dst = w.buffer[w.end..];
+        if (real.formatDecimalPlain(f64, x, dst)) |n| {
+            w.end += n;
+            return;
+        }
+        w.end += (std.fmt.float.render(dst, x, .{ .mode = .decimal }) catch unreachable).len;
+    }
+
+    inline fn floatSlice(self: *JsonBuf, comptime n: usize, values: *const [n]f32) void {
+        inline for (0..n) |i| {
+            if (i != 0) self.byte(',');
+            self.float(values[i]);
+        }
+    }
+
+    fn writeBytes(self: *JsonBuf, s: []const u8) error{OutOfMemory}!void {
+        try self.ensure(s.len);
+        self.bytes(s);
+    }
+
+    /// Matches `std.json.Stringify.write([]const u8)`: direct copy for plain
+    /// ASCII, JSON escaping for valid UTF-8, byte-array for invalid UTF-8.
+    fn jsonString(self: *JsonBuf, s: []const u8) error{OutOfMemory}!void {
+        if (isPlainAsciiJson(s)) {
+            @branchHint(.likely);
+            if (s.len > std.math.maxInt(usize) - 2) return error.OutOfMemory;
+            try self.ensure(s.len + 2);
+            self.byte('"');
+            self.bytes(s);
+            self.byte('"');
+            return;
+        }
+        return self.jsonStringSlow(s);
+    }
+
+    noinline fn jsonStringSlow(self: *JsonBuf, s: []const u8) error{OutOfMemory}!void {
+        @branchHint(.cold);
+        if (std.unicode.utf8ValidateSlice(s)) {
+            std.json.Stringify.encodeJsonString(s, .{}, &self.allocating.writer) catch return error.OutOfMemory;
+            return;
+        }
+        if (s.len > (std.math.maxInt(usize) - 2) / 4) return error.OutOfMemory;
+        try self.ensure(2 + s.len * 4);
+        self.byte('[');
+        for (s, 0..) |b, i| {
+            if (i != 0) self.byte(',');
+            self.uint32(b);
+        }
+        self.byte(']');
+    }
+};
+
+fn isPlainAsciiJson(s: []const u8) bool {
+    var i: usize = 0;
+    if (comptime std.simd.suggestVectorLength(u8)) |vec_len| {
+        const Vec = @Vector(vec_len, u8);
+        const low: Vec = @splat(0x20);
+        const high: Vec = @splat(0x7f);
+        const quote: Vec = @splat('"');
+        const slash: Vec = @splat('\\');
+        while (i + vec_len <= s.len) : (i += vec_len) {
+            const v: Vec = s[i..][0..vec_len].*;
+            if (@reduce(.Or, (v < low) | (v >= high) | (v == quote) | (v == slash))) return false;
+        }
+    }
+    for (s[i..]) |c| if (c < 0x20 or c >= 0x7f or c == '"' or c == '\\') return false;
+    return true;
+}
+
+fn writeChildren(jb: *JsonBuf, instance_count: usize) error{OutOfMemory}!void {
+    // One comma and up to ten decimal digits per u32 instance index.
+    var idx: usize = 0;
+    while (idx < instance_count) {
+        const chunk: usize = @min(1024, instance_count - idx);
+        try jb.ensure(chunk * 11);
+        for (idx..idx + chunk) |index| {
+            if (index != 0) jb.byte(',');
+            jb.uint64(index + 1);
+        }
+        idx += chunk;
+    }
+}
+
+test "GLB child indices span a full chunk and a one-element tail" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var jb: JsonBuf = .{ .allocating = &out };
+    try writeChildren(&jb, 0);
+    try std.testing.expectEqual(0, out.written().len);
+    try writeChildren(&jb, 1025);
+    var children = std.mem.splitScalar(u8, out.written(), ',');
+    for (1..1026) |i| {
+        const token = children.next() orelse return error.MissingChild;
+        try std.testing.expectEqual(i, try std.fmt.parseInt(usize, token, 10));
+    }
+    try std.testing.expect(children.next() == null);
+}
+
+/// Bit-identical direct serializer for glTF 2.0 metadata JSON.
+fn writeMetadataJson(file: *common.IfcFile, s: anytype, bin_len: u32, allocating: *std.Io.Writer.Allocating) error{OutOfMemory}!void {
+    var jb: JsonBuf = .{ .allocating = allocating };
+
+    // IFC +Z up -> glTF +Y up, with the rebased origin restored in f64.
+    try jb.ensure(192 + 3 * JsonBuf.f64_max_len);
+    jb.bytes("{\"asset\":{\"version\":\"2.0\",\"generator\":\"slopifc\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"IFC model (metres)\",\"matrix\":[1,0,0,0,0,0,-1,0,0,1,0,0,");
+    jb.float(s.model_origin[0]);
+    jb.byte(',');
+    jb.float(s.model_origin[2]);
+    jb.byte(',');
+    jb.float(-s.model_origin[1]);
+    jb.bytes(",1],\"children\":[");
+
+    try writeChildren(&jb, s.instance_geometry_indices.len);
+    try jb.writeBytes("]}");
+
+    for (s.batch_instance_offsets, s.batch_instance_counts, 0..) |offset, count, batch| {
+        for (offset..@as(usize, offset) + count) |instance| {
+            const entity_id = s.entity_express_ids[s.instance_entity_indices[instance]];
+            const item_id = s.geometry_representation_item_ids[s.instance_geometry_indices[instance]];
+            const entity = file.byId(entity_id);
+            try jb.ensure(32 + 16 * (JsonBuf.f64_max_len + 1));
+            jb.bytes(",{\"mesh\":");
+            jb.uint64(batch);
+            jb.bytes(",\"matrix\":[");
+            jb.floatSlice(16, s.instance_matrices[instance * 16 ..][0..16]);
+            jb.byte(']');
+            if (entity) |e| if (common.nameOf(e)) |name| {
+                try jb.writeBytes(",\"name\":");
+                try jb.jsonString(name);
+            };
+            try jb.ensure(112);
+            jb.bytes(",\"extras\":{\"ifcExpressId\":\"");
+            jb.uint64(entity_id);
+            jb.bytes("\",\"ifcRepresentationItemId\":\"");
+            jb.uint64(item_id);
+            jb.byte('"');
+            if (entity) |e| if (common.guidOf(e)) |guid| {
+                try jb.writeBytes(",\"ifcGlobalId\":");
+                try jb.jsonString(guid);
+            };
+            try jb.writeBytes("}}");
+        }
+    }
+
+    try jb.writeBytes("],\"meshes\":[");
+    for (s.batch_geometry_indices, s.batch_material_indices, 0..) |geometry, material, i| {
+        try jb.ensure(160);
+        if (i != 0) jb.byte(',');
+        const g3: u64 = @as(u64, geometry) * 3;
+        jb.bytes("{\"primitives\":[{\"attributes\":{\"POSITION\":");
+        jb.uint64(g3);
+        jb.bytes(",\"NORMAL\":");
+        jb.uint64(g3 + 1);
+        jb.bytes("},\"indices\":");
+        jb.uint64(g3 + 2);
+        jb.bytes(",\"material\":");
+        jb.uint32(material);
+        jb.bytes("}]}");
+    }
+
+    try jb.writeBytes("],\"materials\":[");
+    for (0..s.material_rgba.len / 4) |index| {
+        const rgba = s.material_rgba[index * 4 ..][0..4];
+        try jb.ensure(16);
+        if (index != 0) jb.byte(',');
+        jb.bytes("{\"name\":");
+        try jb.jsonString(s.material_name_data[s.material_name_offsets[index]..s.material_name_offsets[index + 1]]);
+        try jb.ensure(112 + 4 * (JsonBuf.f64_max_len + 1));
+        jb.bytes(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[");
+        jb.floatSlice(4, rgba);
+        jb.bytes("],\"metallicFactor\":0,\"roughnessFactor\":1},\"alphaMode\":\"");
+        jb.bytes(if (rgba[3] < 1) "BLEND\"}" else "OPAQUE\"}");
+    }
+
+    try jb.ensure(64);
+    jb.bytes("],\"buffers\":[{\"byteLength\":");
+    jb.uint32(bin_len);
+    jb.bytes("}],\"bufferViews\":[");
+    var byte_offset: u32 = 0;
+    for (s.geometry_vertex_counts, s.geometry_index_counts, 0..) |vertices, indices, i| {
+        const vertex_bytes = vertices * 24;
+        const index_bytes = indices * 4;
+        try jb.ensure(192);
+        if (i != 0) jb.byte(',');
+        jb.bytes("{\"buffer\":0,\"byteOffset\":");
+        jb.uint32(byte_offset);
+        jb.bytes(",\"byteLength\":");
+        jb.uint32(vertex_bytes);
+        jb.bytes(",\"byteStride\":24,\"target\":34962},{\"buffer\":0,\"byteOffset\":");
+        byte_offset += vertex_bytes;
+        jb.uint32(byte_offset);
+        jb.bytes(",\"byteLength\":");
+        jb.uint32(index_bytes);
+        jb.bytes(",\"target\":34963}");
+        byte_offset += index_bytes;
+    }
+
+    try jb.writeBytes("],\"accessors\":[");
+    for (s.geometry_vertex_counts, s.geometry_index_counts, 0..) |vertices, indices, geometry| {
+        const bounds = s.geometry_bounds[geometry * 6 ..][0..6];
+        const bv: u64 = @as(u64, geometry) * 2;
+        try jb.ensure(320 + 6 * (JsonBuf.f64_max_len + 1));
+        if (geometry != 0) jb.byte(',');
+        jb.bytes("{\"bufferView\":");
+        jb.uint64(bv);
+        jb.bytes(",\"componentType\":5126,\"count\":");
+        jb.uint32(vertices);
+        jb.bytes(",\"type\":\"VEC3\",\"min\":[");
+        jb.floatSlice(3, bounds[0..3]);
+        jb.bytes("],\"max\":[");
+        jb.floatSlice(3, bounds[3..6]);
+        jb.bytes("]},{\"bufferView\":");
+        jb.uint64(bv);
+        jb.bytes(",\"byteOffset\":12,\"componentType\":5126,\"count\":");
+        jb.uint32(vertices);
+        jb.bytes(",\"type\":\"VEC3\"},{\"bufferView\":");
+        jb.uint64(bv + 1);
+        jb.bytes(",\"componentType\":5125,\"count\":");
+        jb.uint32(indices);
+        jb.bytes(",\"type\":\"SCALAR\"}");
+    }
+    try jb.writeBytes("]}");
 }
 
 test "GLB preserves instances, identity, metre units, transparency and coordinate frame" {
@@ -253,6 +528,71 @@ test "GLB preserves instances, identity, metre units, transparency and coordinat
     const bin_header = bytes[20 + json_len ..][0..8];
     try std.testing.expectEqualStrings("BIN\x00", bin_header[4..8]);
     try std.testing.expectEqual(bytes.len - 28 - json_len, std.mem.readInt(u32, bin_header[0..4], .little));
+}
+
+test "GLB SIMD validation, JSON parity, and index rebasing" {
+    const a = std.testing.allocator;
+    var verts: [35]f32 = @splat(1.25);
+    try std.testing.expect(allFiniteF32(&verts));
+    for (0..verts.len) |pos| {
+        for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+            verts[pos] = bad;
+            try std.testing.expect(!allFiniteF32(&verts));
+            verts[pos] = 1.25;
+        }
+    }
+
+    var idxs: [35]u32 = undefined;
+    for (&idxs, 0..) |*slot, i| slot.* = @intCast(100 + (i % 12));
+    try std.testing.expect(indicesInRange(&idxs, 100, 12));
+    for (0..idxs.len) |pos| {
+        const saved = idxs[pos];
+        idxs[pos] = 99;
+        try std.testing.expect(!indicesInRange(&idxs, 100, 12));
+        idxs[pos] = 112;
+        try std.testing.expect(!indicesInRange(&idxs, 100, 12));
+        idxs[pos] = saved;
+    }
+    try std.testing.expect(indicesInRange(&.{ 0xffff_fffe, 0xffff_ffff }, 0xffff_fffe, 2));
+    try std.testing.expect(!indicesInRange(&.{ 0xffff_fffd, 0xffff_ffff }, 0xffff_fffe, 2));
+
+    for ([_]f32{ 0.0, -0.0, 1.0, -1.0, 0.5, 1.0 / 3.0, -12345.678, 1e-30, 1e30, std.math.floatTrueMin(f32), -std.math.floatMax(f32) }) |v| {
+        var expected: std.Io.Writer.Allocating = .init(a);
+        defer expected.deinit();
+        try std.json.Stringify.value(v, .{}, &expected.writer);
+        var actual: std.Io.Writer.Allocating = .init(a);
+        defer actual.deinit();
+        var jb: JsonBuf = .{ .allocating = &actual };
+        try jb.ensure(JsonBuf.f64_max_len);
+        jb.float(v);
+        try std.testing.expectEqualStrings(expected.written(), actual.written());
+    }
+    for ([_][]const u8{ "", "2O2Fr$t4X7Zf8NOew3FLOH", "quote\"slash\\ctrl\x01\n\t\r", "caf\xc3\xa9 \xf0\x9f\x8f\xa0", "invalid\xff\xfeutf8" }) |s| {
+        var expected: std.Io.Writer.Allocating = .init(a);
+        defer expected.deinit();
+        try std.json.Stringify.value(s, .{}, &expected.writer);
+        var actual: std.Io.Writer.Allocating = .init(a);
+        defer actual.deinit();
+        var jb: JsonBuf = .{ .allocating = &actual };
+        try jb.jsonString(s);
+        try std.testing.expectEqualStrings(expected.written(), actual.written());
+    }
+
+    var src: [67]u32 = undefined;
+    var expected_bin: [67 * 4]u8 = undefined;
+    for (&src, 0..) |*slot, i| {
+        slot.* = @intCast(500 + i * 3);
+        std.mem.writeInt(u32, expected_bin[i * 4 ..][0..4], slot.* - 500, .little);
+    }
+    var buffered_out: std.Io.Writer.Allocating = try .initCapacity(a, 128);
+    defer buffered_out.deinit();
+    try writeRebasedIndices(&buffered_out.writer, &src, 500);
+    try std.testing.expectEqualSlices(u8, &expected_bin, buffered_out.written());
+
+    var tiny_out: [67 * 4]u8 = undefined;
+    var fixed_w = std.Io.Writer.fixed(&tiny_out);
+    try writeRebasedIndices(&fixed_w, &src, 500);
+    try std.testing.expectEqualSlices(u8, &expected_bin, fixed_w.buffered());
 }
 
 fn jsonNumber(value: std.json.Value) f64 {

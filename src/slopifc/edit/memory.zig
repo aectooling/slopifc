@@ -284,7 +284,7 @@ pub const allocator: std.mem.Allocator = .{ .ptr = @ptrFromInt(1), .vtable = &.{
 /// touched bitset. No requested allocation is retained. Already-funded large
 /// classes need no second reservation when their block is in use by live edits.
 fn largeClasses(rows: usize) [2]usize {
-    const bitset = (rows + 31) / 32 * 4;
+    const bitset = @divCeil(rows, 32) * 4;
     const size = slot(bitset, .of(u32)) orelse return .{ 13, 28 };
     return .{ 13, class(size) };
 }

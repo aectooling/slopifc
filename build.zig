@@ -57,6 +57,16 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run slopifc");
     run_step.dependOn(&run_cmd.step);
 
+    // Resolve Python only for this optional, source-checkout-only step.
+    const corpus = std.Build.Step.Run.create(b, "compare IFC geometry, timing and memory");
+    corpus.addFileArg(b.findProgramLazy(.{ .names = &.{ "python", "python3" } }));
+    corpus.addFileArg(b.path("bench/corpus/corpus.py"));
+    corpus.addArgs(&.{ "check", "--candidate" });
+    corpus.addArtifactArg2(exe, .{ .make_absolute = true });
+    corpus.addPassthruArgs();
+    corpus.has_side_effects = true;
+    b.step("corpus-check", "Compare with an earlier CLI (-- BEFORE OUT [options])").dependOn(&corpus.step);
+
     // tests
     const test_mod = b.createModule(.{
         .target = target,

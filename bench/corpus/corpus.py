@@ -245,13 +245,49 @@ def products(path):
 
 # ----------------------------------------------------------------------- audit
 
-def audit_model(job):
+def public(text, *paths):
+    """The first line of an error, without local paths."""
+    for path in paths:
+        text = text.replace(str(path), "<path>")
+    text = re.sub(r"""(?:\b[A-Za-z]:[\\/]|(?<![\w<.])/)[^"'\n]*""", "<path>", text.strip())
+    return text.partition("\n")[0][:300]
+
+
+def repair(exe, source, cwd):
+    """Repair the source, then its output. Returns the record and any failures."""
+    row, failures, given = {}, [], source
+    for name in ("first", "second"):
+        output = cwd / f"{name}.ifc"
+        code = launch([exe, "repair-geometry", given, "-o", output.name], cwd)["exit"]
+        row[name] = {"exit": code}
+        if code != 0:
+            row[name]["error"] = public((cwd / "stderr").read_text("utf-8", "replace"), source, cwd)
+            return row, [f"{name} repair failed"]
+        if not output.is_file():
+            return row, [f"{name} repair wrote no output"]
+        row[name]["sha256"] = sha256(output)
+        given = output
+    if row["first"]["sha256"] != row["second"]["sha256"]:
+        failures.append("second repair changed the file")
+    (cwd / "second.ifc").unlink()
+    return row, failures
+
+
+def audit_model(job, *, repaired=False, reports=False):
     exe, model, source, out = job
     if sha256(source) != model["sha256"]:
         raise RuntimeError(f"{model['id']}: content does not match the manifest")
     row = {"id": model["id"], "sha256": model["sha256"]}
     with tempfile.TemporaryDirectory(dir=out) as directory:
         cwd = Path(directory)
+        if repaired:
+            result, failures = repair(exe, source, cwd)
+            if sha256(source) != model["sha256"]:
+                failures.append("source changed")
+            if failures:
+                raise RuntimeError(f"{model['id']}: {', '.join(failures)}")
+            row["repaired_sha256"] = result["first"]["sha256"]
+            source = cwd / "first.ifc"
         row["parse"] = invoke(exe, source, "parse", cwd)
         text = (cwd / "stdout").read_text("utf-8", "replace")
         for key in ("schema", "instances"):
@@ -274,6 +310,8 @@ def audit_model(job):
             }
             for r in data["records"]:
                 row["report"]["details"][f"{r['reason']}/{r['detail']}/{r['origin']}"] += r["occurrences"]
+            if reports:
+                report.replace(out / "reports" / f"{model['id']}.json")
         if "output" in row["glb"]:
             try:
                 ids, table = products(cwd / "m.glb")
@@ -295,16 +333,19 @@ def audit(args):
     if any(out.iterdir()):
         sys.exit(f"{out} is not empty")
     (out / "products").mkdir()
+    if args.reports:
+        (out / "reports").mkdir()
+    inspect = functools.partial(audit_model, repaired=args.repaired, reports=args.reports)
     exe = args.exe.resolve()
     start = time.time()
     models.sort(key=lambda m: -m[0]["bytes"])
     rows = []
     with ProcessPoolExecutor(args.jobs) as pool:
-        for row in pool.map(audit_model, [(exe, m, path, out) for m, path in models]):
+        for row in pool.map(inspect, [(exe, m, path, out) for m, path in models]):
             rows.append(row)
     rows.sort(key=lambda r: r["id"])
     head = {"exe_sha256": sha256(exe), "models": len(rows), "only": args.only, "jobs": args.jobs,
-            "manifest_sha256": manifest_hash(),
+            "manifest_sha256": manifest_hash(), "repaired": args.repaired,
             "seconds": round(time.time() - start, 1)}
     with open(out / "audit.jsonl", "w", encoding="utf-8", newline="\n") as f:
         for row in [head, *rows]:
@@ -350,7 +391,12 @@ def read_audit(directory):
     expected = {m["id"]: m["sha256"] for m in load_manifest(only)}
     if wrong := sorted(k for k in content.keys() | expected.keys() if content.get(k) != expected.get(k)):
         sys.exit(f"{directory}: {len(wrong)} models missing, unknown or changed: {' '.join(wrong[:20])}")
+    repaired = head.get("repaired", False)
     for row in rows:
+        digest = row.get("repaired_sha256")
+        if not isinstance(repaired, bool) or repaired != ("repaired_sha256" in row) or (
+                repaired and not (isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest))):
+            sys.exit(f"{directory}: {row['id']}: missing or inconsistent repair metadata")
         if "mesh" in row:
             try:
                 with np.load(directory / "products" / f"{row['id']}.npz") as data:
@@ -408,6 +454,8 @@ def compare_model(a, b, dir_a, dir_b):
     if a["sha256"] != b["sha256"]:
         yield "input changed", None, a["sha256"], b["sha256"]
         return
+    if a.get("repaired_sha256") != b.get("repaired_sha256"):
+        yield "~repair output changed", None, a.get("repaired_sha256"), b.get("repaired_sha256")
     for op in OPS:
         x, y = a[op]["exit"], b[op]["exit"]
         if x != y:
@@ -459,8 +507,31 @@ def same_glb(a, b):
     return a["exit"] == b["exit"] == 0 and a.get("output") is not None and a["output"] == b.get("output")
 
 
-def compare(args):
-    (_, a), (_, b) = read_audit(args.before), read_audit(args.after)
+def cross_parse(args, before, after):
+    """Check both parsers on each of two different, reproducible repairs."""
+    if (not before.get("repaired_sha256") or not after.get("repaired_sha256")
+            or before["repaired_sha256"] == after["repaired_sha256"]
+            or not before.get("schema") or before["schema"] != after.get("schema")):
+        return False
+    [(model, path)] = resolve(load_manifest("^" + re.escape(before["id"]) + "$"), args)
+    if sha256(path) != model["sha256"]:
+        raise RuntimeError(f"{before['id']}: input changed before parser cross-check")
+    for own, peer, row in ((args.before, args.after, before), (args.after, args.before, after)):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            repaired, errors = repair(own.resolve(), path, cwd)
+            if errors or repaired["first"]["sha256"] != row["repaired_sha256"] or sha256(path) != model["sha256"]:
+                raise RuntimeError(f"{before['id']}: repair changed during parser cross-check")
+            result = invoke(peer.resolve(), cwd / "first.ifc", "parse", cwd)
+            if result["exit"] != 0 or result["stdout"] != row["parse"]["stdout"]:
+                return False
+    return True
+
+
+def compare(args, *, check_args=None):
+    (old, a), (new, b) = read_audit(args.before), read_audit(args.after)
+    if old.get("repaired", False) != new.get("repaired", False):
+        sys.exit("cannot compare a raw audit with a repaired audit")
     if a.keys() != b.keys():
         sys.exit("the audits cover different corpora")
     found = {"": Counter(), "+": Counter(), "~": Counter()}
@@ -468,6 +539,9 @@ def compare(args):
     records = []
     for key in a:
         for kind, product, x, y in compare_model(a[key], b[key], args.before, args.after):
+            if kind == "parse summary changed" and check_args and cross_parse(check_args, a[key], b[key]):
+                kind = "~both parsers agree on each distinct repair"
+                x, y = a[key].get("instances"), b[key].get("instances")
             sign = kind[0] if kind[0] in "+~" else ""
             kind = kind.removeprefix(sign)
             found[sign][kind] += 1
@@ -610,6 +684,25 @@ def guard(rows, flags, args, confirm):
     return 1 if flags else 0
 
 
+def check(args):
+    """Audit both paths before measuring, and keep evidence even if comparison fails."""
+    args.out.mkdir(parents=True, exist_ok=True)
+    if any(args.out.iterdir()):
+        sys.exit(f"{args.out} is not empty")
+    failed = 0
+    for mode in ("raw", "repaired"):
+        pair = {}
+        for side in ("before", "after"):
+            pair[side] = args.out / f"{mode}-{side}"
+            audit(argparse.Namespace(exe=getattr(args, side), out=pair[side], repaired=mode == "repaired",
+                                     reports=args.reports, jobs=args.jobs, only=args.only,
+                                     corpora=args.corpora, gni=args.gni))
+        failed |= compare(argparse.Namespace(**pair, json=args.out / f"{mode}.jsonl"),
+                          check_args=args if mode == "repaired" else None)
+    args.json = args.out / "time.jsonl"
+    return failed | timing(args)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -627,27 +720,39 @@ def main():
     p.add_argument("exe", type=Path)
     p.add_argument("out", type=Path, help="new or empty directory")
     p.add_argument("--jobs", type=int, default=8)
+    p.add_argument("--repaired", action="store_true",
+                   help="require a byte-stable second repair and audit every repaired model")
+    p.add_argument("--reports", action="store_true", help="retain full diagnostic reports in the audit directory")
     p = command("compare", "fail on any regression between two audits", corpus=False)
     p.add_argument("before", type=Path)
     p.add_argument("after", type=Path)
     p.add_argument("--json", type=Path, help="write every change as JSON lines")
-    p = command("time", "paired serial timing and peak memory guardrails")
-    p.add_argument("before", type=Path)
-    p.add_argument("after", type=Path)
-    p.add_argument("--repeat", type=int, default=3)
-    p.add_argument("--sample", type=int, help="only this many models, evenly spaced by size")
-    p.add_argument("--json", type=Path)
-    p.add_argument("--time-each", type=float, default=0.10)
-    p.add_argument("--time-total", type=float, default=0.03)
-    p.add_argument("--cpu-total", type=float, default=0.05)
-    p.add_argument("--time-floor", type=float, default=5, help="ignore smaller changes, in ms")
-    p.add_argument("--memory-each", type=float, default=0.05)
-    p.add_argument("--memory-total", type=float, default=0.02)
+    for name, description in (("time", "paired serial timing and peak memory guardrails"),
+                              ("check", "compare raw and repaired geometry, then time both CLIs")):
+        p = command(name, description)
+        if name == "check":
+            p.add_argument("--candidate", dest="after", type=Path, required=True)
+            p.add_argument("before", type=Path)
+            p.add_argument("out", type=Path, help="new or empty directory")
+            p.add_argument("--jobs", type=int, default=4)
+            p.add_argument("--reports", action="store_true")
+        else:
+            p.add_argument("before", type=Path)
+            p.add_argument("after", type=Path)
+            p.add_argument("--json", type=Path)
+        p.add_argument("--repeat", type=int, default=3)
+        p.add_argument("--sample", type=int, help="only this many models, evenly spaced by size")
+        p.add_argument("--time-each", type=float, default=0.10)
+        p.add_argument("--time-total", type=float, default=0.03)
+        p.add_argument("--cpu-total", type=float, default=0.05)
+        p.add_argument("--time-floor", type=float, default=5, help="ignore smaller changes, in ms")
+        p.add_argument("--memory-each", type=float, default=0.05)
+        p.add_argument("--memory-total", type=float, default=0.02)
     args = parser.parse_args()
     for name in ("jobs", "repeat", "sample"):
         if getattr(args, name, None) is not None and getattr(args, name) < 1:
             parser.error(f"--{name} must be at least 1")
-    sys.exit({"audit": audit, "compare": compare, "time": timing}[args.command](args))
+    sys.exit({"audit": audit, "compare": compare, "time": timing, "check": check}[args.command](args))
 
 
 if __name__ == "__main__":

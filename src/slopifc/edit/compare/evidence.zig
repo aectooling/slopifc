@@ -520,7 +520,7 @@ pub const ScopeReuse = struct {
         const bits: u64 = self.multiple.bit_length;
         // The holder census allocates a second, equally sized "seen" bitset.
         // Each DynamicBitSet allocation includes one word for its length.
-        const census_bytes = if (bits == 0) 0 else 2 * ((bits + @bitSizeOf(usize) - 1) / @bitSizeOf(usize) + 1) * @sizeOf(usize);
+        const census_bytes = if (bits == 0) 0 else 2 * (@divCeil(bits, @bitSizeOf(usize)) + 1) * @sizeOf(usize);
         return census_bytes + self.entries.capacity() * (@sizeOf(u32) + @sizeOf(Entry) + 1);
     }
 };
@@ -824,7 +824,7 @@ const ScopeVisited = struct {
     fn seen(self: *ScopeVisited, a: std.mem.Allocator, bound: u32, slot: u32) !bool {
         const bits = @bitSizeOf(usize);
         if (self.words.len == 0) {
-            self.words = try a.alloc(usize, std.math.divCeil(usize, bound, bits) catch unreachable);
+            self.words = try a.alloc(usize, @divCeil(bound, bits));
             @memset(self.words, 0);
         }
         const index = slot / bits;

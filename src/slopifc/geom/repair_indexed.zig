@@ -19,11 +19,11 @@ const Face = struct {
 const thin_aspect = 1e-4;
 const min_aspect = 1e-3;
 
-const Limits = struct {
+pub const Limits = struct {
     seam: f64,
     height: f64,
 
-    fn resolve(file: *const File) ?Limits {
+    pub fn resolve(file: *const File) ?Limits {
         const unit = @import("../units.zig").resolveLengthStrict(file) orelse return null;
         if (!(unit > 0 and std.math.isFinite(unit))) return null;
         // The set can be reused by different representations. Respect
@@ -69,6 +69,23 @@ fn height(points: []const V, t: Tri) f64 {
     const p = rotate(t, longest(points, t));
     return vec.length(area(points, p)) / vec.distance(points[p[0]], points[p[1]]);
 }
+
+/// Longest edge, and the height over it.
+pub const Shape = struct {
+    span: f64,
+    height: f64,
+
+    pub fn of(points: []const V, t: Tri) Shape {
+        const r = rotate(t, longest(points, t));
+        const span = vec.distance(points[r[0]], points[r[1]]);
+        // A face collapsed to one position has no edge to repair across.
+        return .{ .span = span, .height = if (span == 0) 0 else vec.length(area(points, r)) / span };
+    }
+
+    pub fn thin(self: Shape, limits: Limits) bool {
+        return self.height <= @min(limits.height, thin_aspect * self.span);
+    }
+};
 
 fn near(p: V, q: V, tolerance: f64) bool {
     const v = vec.sub(p, q);
@@ -273,11 +290,11 @@ pub fn collect(file: *const File, allocator: std.mem.Allocator, incoming: []cons
     return stats;
 }
 
-const Shared = struct {
+pub const Shared = struct {
     a: std.mem.Allocator,
     lists: std.AutoHashMapUnmanaged(u64, ?[]const V) = .empty,
 
-    fn points(self: *Shared, file: *const File, id: u64, incoming: []const u32, scratch: std.mem.Allocator) !?[]const V {
+    pub fn points(self: *Shared, file: *const File, id: u64, incoming: []const u32, scratch: std.mem.Allocator) !?[]const V {
         const row = file.rowById(id) orelse return null;
         if (incoming[row] <= 1) return readPoints(file, id, scratch);
         if (self.lists.get(id)) |known| return known;
@@ -343,13 +360,10 @@ fn repairSet(file: *const File, set: Entity, incoming: []const u32, a: std.mem.A
             if (ix.value != .integer or ix.value.integer <= 0 or ix.value.integer > points.len) return .unchanged;
             p.* = @intCast(ix.value.integer - 1);
         }
-        const t = rotate(f.t, longest(points, f.t));
-        const span = vec.distance(points[t[0]], points[t[1]]);
-        // A face collapsed to one position has no edge to repair across.
-        const h = if (span == 0) 0 else vec.length(area(points, t)) / span;
-        if (!std.math.isFinite(span) or !std.math.isFinite(h)) return .unchanged;
-        if (span == 0) allowed = false;
-        if (h <= @min(limits.height, thin_aspect * span)) {
+        const shape = Shape.of(points, f.t);
+        if (!std.math.isFinite(shape.span) or !std.math.isFinite(shape.height)) return .unchanged;
+        if (shape.span == 0) allowed = false;
+        if (shape.thin(limits)) {
             if (candidates.items.len < capacity) try candidates.append(a, i) else allowed = false;
         }
     }

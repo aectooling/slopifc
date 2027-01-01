@@ -8,44 +8,16 @@ from concurrent.futures import ProcessPoolExecutor
 import json
 import os
 from pathlib import Path
-import re
 import sys
 import tempfile
 
 import corpus
+from corpus import public, repair
 
 # Lost output. Every other difference between repaired models needs a person to review it.
 LOST = {"lost product", "fewer attempted products", "fewer exported products", "parse exit", "glb exit",
         "mesh missing", "report missing", "report failure", "report truncated", "invalid mesh",
         "export succeeded without a report", "export succeeded without a mesh"}
-
-
-def public(text, *paths):
-    """The first line of an error, without local paths."""
-    for path in paths:
-        text = text.replace(str(path), "<path>")
-    text = re.sub(r"""(?:\b[A-Za-z]:[\\/]|(?<![\w<.])/)[^"'\n]*""", "<path>", text.strip())
-    return text.partition("\n")[0][:300]
-
-
-def repair(exe, source, cwd):
-    """Repair the source, then its output. Returns the record and any failures."""
-    row, failures, given = {}, [], source
-    for name in ("first", "second"):
-        output = cwd / f"{name}.ifc"
-        code = corpus.launch([exe, "repair-geometry", given, "-o", output.name], cwd)["exit"]
-        row[name] = {"exit": code}
-        if code != 0:
-            row[name]["error"] = public((cwd / "stderr").read_text("utf-8", "replace"), source, cwd)
-            return row, [f"{name} repair failed"]
-        if not output.is_file():
-            return row, [f"{name} repair wrote no output"]
-        row[name]["sha256"] = corpus.sha256(output)
-        given = output
-    if row["first"]["sha256"] != row["second"]["sha256"]:
-        failures.append("second repair changed the file")
-    (cwd / "second.ifc").unlink()
-    return row, failures
 
 
 def differences(model, exes, folders):

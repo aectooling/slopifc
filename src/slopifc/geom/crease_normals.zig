@@ -199,19 +199,20 @@ pub const Batch = struct {
         };
     }
 
-    pub fn prepare(self: *const Batch) !void {
-        return self.run(.prepare);
-    }
+    pub const Pass = enum { prepare, write };
 
-    pub fn write(self: *const Batch) !void {
-        return self.run(.write);
-    }
+    /// One team per shading operation. Helpers wait across the output layout
+    /// step and subsequent batches, but never outlive the caller's scratch.
+    /// The pool must stay at a fixed address from the first run to deinit.
+    pub const Pool = if (builtin.single_threaded) struct {} else struct {
+        const io = std.Io.Threaded.global_single_threaded.io();
 
-    const Pass = enum { prepare, write };
+        helpers: [max_workers - 1]Helper = @splat(.{}),
+        started: usize = 0,
 
-    fn run(self: *const Batch, comptime pass: Pass) error{ Cancelled, GeometryTooLarge }!void {
         const Worker = struct {
             batch: *const Batch,
+            pass: Pass,
             next_job: std.atomic.Value(usize) = .init(0),
             // The only two errors, so which mesh failed first does not matter.
             cancelled: std.atomic.Value(bool) = .init(false),
@@ -225,7 +226,7 @@ pub const Batch = struct {
                     const job = &batch.jobs[index];
                     const scratch = batch.scratch.part(job.first_corner, job.indices.len);
                     const fields = batch.positions[3 * @as(usize, job.base) ..][0 .. 3 * @as(usize, job.vertex_count)];
-                    (switch (pass) {
+                    (switch (worker.pass) {
                         .prepare => if (scratch.prepare(fields, job.base, job.indices)) |size| {
                             job.size = size;
                         } else |err| err,
@@ -237,17 +238,56 @@ pub const Batch = struct {
                 }
             }
         };
-        var worker: Worker = .{ .batch = self };
-        var threads: [max_workers - 1]std.Thread = undefined;
-        var started: usize = 0;
-        while (started < self.workers - 1) : (started += 1)
-            threads[started] = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, Worker.work, .{&worker}) catch break;
-        // This thread does all of the work if no other starts.
-        worker.work();
-        for (threads[0..started]) |thread| thread.join();
-        if (worker.cancelled.load(.monotonic)) return error.Cancelled;
-        if (worker.too_large.load(.monotonic)) return error.GeometryTooLarge;
-    }
+
+        const Helper = struct {
+            thread: std.Thread = undefined,
+            ready: std.Io.Event = .unset,
+            done: std.Io.Event = .unset,
+            task: ?*Worker = null,
+
+            fn loop(self: *Helper) void {
+                while (true) {
+                    self.ready.waitUncancelable(io);
+                    self.ready.reset();
+                    const task = self.task orelse return;
+                    task.work();
+                    self.done.set(io);
+                }
+            }
+        };
+
+        pub fn deinit(self: *Pool) void {
+            const active = self.helpers[0..self.started];
+            for (active) |*h| {
+                h.task = null;
+                h.ready.set(io);
+            }
+            for (active) |*h| h.thread.join();
+        }
+
+        pub fn run(self: *Pool, batch: *const Batch, pass: Pass) error{ Cancelled, GeometryTooLarge }!void {
+            const wanted = batch.workers - 1;
+            while (self.started < wanted) : (self.started += 1) {
+                const h = &self.helpers[self.started];
+                h.thread = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, Helper.loop, .{h}) catch break;
+            }
+            const active = self.helpers[0..@min(wanted, self.started)];
+            var worker: Worker = .{ .batch = batch, .pass = pass };
+            // Each event has a single waiter, which resets it. Even on error,
+            // wait for every helper to release its borrow of this stack frame.
+            for (active) |*h| {
+                h.task = &worker;
+                h.ready.set(io);
+            }
+            worker.work();
+            for (active) |*h| {
+                h.done.waitUncancelable(io);
+                h.done.reset();
+            }
+            if (worker.cancelled.load(.monotonic)) return error.Cancelled;
+            if (worker.too_large.load(.monotonic)) return error.GeometryTooLarge;
+        }
+    };
 };
 
 /// One set of arrays per input chunk, reused by all its meshes.
@@ -562,10 +602,19 @@ test "a batch declines small work, splits large work and stops when cancelled" {
     const batch: Batch = .init(&jobs, scratch, &positions, 8);
     try std.testing.expectEqual(2, batch.jobs.len);
     try std.testing.expectEqual(2, batch.workers);
-    try std.testing.expectError(error.Cancelled, batch.prepare());
+    var pool: Batch.Pool = .{};
+    defer pool.deinit();
+    try std.testing.expectError(error.Cancelled, pool.run(&batch, .prepare));
     cancel.store(0, .monotonic);
-    try batch.prepare();
+    try pool.run(&batch, .prepare);
     // Every edge has more than two uses, so no corner shares a vertex.
     for (batch.jobs) |job| try std.testing.expectEqual(6 * indices.len, job.size);
-    try std.testing.expectEqual(1, Batch.init(jobs[2..], scratch, &positions, 8).workers);
+    for (batch.jobs) |*job| job.out = try a.alloc(f32, job.size);
+    try pool.run(&batch, .write);
+    try std.testing.expectEqualSlices(f32, jobs[0].out, jobs[1].out);
+    try std.testing.expectEqualSlices(u32, jobs[0].indices, jobs[1].indices);
+    const tail = Batch.init(jobs[2..], scratch, &positions, 8);
+    try std.testing.expectEqual(1, tail.workers);
+    try pool.run(&tail, .prepare);
+    try std.testing.expectEqual(jobs[0].size, jobs[2].size);
 }

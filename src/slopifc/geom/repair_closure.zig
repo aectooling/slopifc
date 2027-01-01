@@ -51,7 +51,7 @@ fn planarPoint(file: *const IfcFile, id: u64) ?V2 {
 }
 
 /// The value of a trim stated only as a parameter.
-fn trimParameter(curve: EntityInstance, index: usize) ?f64 {
+pub fn trimParameter(curve: EntityInstance, index: usize) ?f64 {
     const trim = curve.listAt(index) orelse return null;
     if (trim.len != 1) return null;
     const wrapper = switch (trim[0].value) {
@@ -177,6 +177,10 @@ fn writeReal(w: *std.Io.Writer, value: f64) !void {
     try w.writeAll(text);
     // A STEP real needs a decimal point.
     if (std.mem.indexOfScalar(u8, text, '.') == null) try w.writeByte('.');
+}
+
+test {
+    _ = @import("repair_open_rail.zig");
 }
 
 const Fixture = struct {

@@ -67,6 +67,9 @@ const Purpose = enum {
 pub const Faces = enum {
     /// Each has material right behind it.
     exact,
+    /// As exact, but a single, consistently paired host shell can contain
+    /// a back-to-back fold. Never apply this to an opening or CSG operand.
+    folded_host,
     /// None of them lie on each other either, as evaluation leaves them.
     apart,
     /// They come from outlines. A cap may cover a part of its plane and take it
@@ -2015,7 +2018,21 @@ pub fn close(a: A, budget: *Budget, solid: Solid, faces: Faces) Error!Solid {
     // may carry overlapping reversed coplanar triangles that `.contact` does
     // not inspect; always reconstruct them via `.check`.
     const purpose: Purpose = if (joined and faces != .outlined) .contact else .check;
-    const closed = try settle(a, budget, tolerance, &.{solid}, &.{}, .join, purpose, faces) orelse return solid;
+    const boundary: Faces = if (faces == .folded_host) .exact else faces;
+    const exact = settle(a, budget, tolerance, &.{solid}, &.{}, .join, purpose, boundary);
+    const closed = (exact catch |err| blk: {
+        // Only a single closed, connected host shell qualifies. In
+        // particular, don't erase a free sheet or join separate components.
+        if (err != error.BooleanOperationFailed or faces != .folded_host) return err;
+        if (!joined and !try inspectEdges(budget, tolerance, solid, true)) return err;
+        const rebuilt = try settle(a, budget, tolerance, &.{solid}, &.{}, .join, .check, .outlined) orelse return err;
+        // Opposite coplanar layers have zero signed volume. Require the
+        // winding-checked reconstruction to preserve the original volume.
+        const before = volume6(solid);
+        const after = volume6(rebuilt);
+        if (!std.math.isFinite(before) or !(@abs(after - before) <= before * 1e-10)) return err;
+        break :blk rebuilt;
+    }) orelse return solid;
     return if (closed.tris.len > 0) closed else error.BooleanOperationFailed;
 }
 
@@ -2219,6 +2236,10 @@ fn middleWithin(corners: [3]V, box: Box) ?V {
 /// Whether the solid is one piece whose faces join edge to edge, two at each.
 /// One without volume inside is an error.
 fn inspect(budget: *Budget, tolerance: Tolerance, solid: Solid) Error!bool {
+    return inspectEdges(budget, tolerance, solid, false);
+}
+
+fn inspectEdges(budget: *Budget, tolerance: Tolerance, solid: Solid, comptime folded: bool) Error!bool {
     var arena: std.heap.ArenaAllocator = .init(budget.scratch);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2248,6 +2269,19 @@ fn inspect(budget: *Budget, tolerance: Tolerance, solid: Solid) Error!bool {
     var i: usize = 0;
     while (i < edges.len) : (i += 2) {
         const x = edges[i];
+        if (folded and i + 3 < edges.len and !Edge.undirected({}, x, edges[i + 3])) {
+            // A triangulation diagonal can coincide with the boundary of a
+            // folded-back face. Allow two pairs only, with opposite uses.
+            if (x.from == x.to or (i + 4 < edges.len and !Edge.undirected({}, x, edges[i + 4]))) return false;
+            var forward: usize = 1;
+            for (edges[i + 1 ..][0..3]) |other| {
+                forward += @intFromBool(other.from == x.from);
+                root[find(root, x.face)] = find(root, other.face);
+            }
+            if (forward != 2) return false;
+            i += 2;
+            continue;
+        }
         if (i + 1 == edges.len or x.from == x.to or x.from != edges[i + 1].to or x.to != edges[i + 1].from) return false;
         if (i + 2 < edges.len and !Edge.undirected({}, x, edges[i + 2])) return false;
         root[find(root, x.face)] = find(root, edges[i + 1].face);
@@ -4454,6 +4488,21 @@ test "an operand may touch itself but not overlap itself or turn inside out" {
         var budget: Budget = .{ .scratch = testing.allocator };
         for ([_]Faces{ .exact, .outlined }) |faces| try testing.expectError(error.BooleanOperationFailed, close(a, &budget, .{ .verts = verts, .tris = outside.tris }, faces));
     };
+}
+
+test "folded host admission cannot erase a disconnected two-sided sheet" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const block = try testBox(a, @splat(0), @splat(1));
+    const sheet = [_]V{ .{ 2, 0, 0 }, .{ 2, 1, 0 }, .{ 2, 1, 1 } };
+    const both = [_]Tri{ .{ 8, 9, 10 }, .{ 10, 9, 8 } };
+    const host: Solid = .{
+        .verts = try std.mem.concat(a, V, &.{ block.verts, &sheet }),
+        .tris = try std.mem.concat(a, Tri, &.{ block.tris, &both }),
+    };
+    var budget: Budget = .{ .scratch = testing.allocator };
+    try testing.expectError(error.BooleanOperationFailed, close(a, &budget, host, .folded_host));
 }
 
 test "faces closer than the tolerance merge and wider gaps survive" {

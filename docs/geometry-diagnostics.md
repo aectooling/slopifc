@@ -454,6 +454,14 @@ Ignore distances up to `e` times the larger of the tested point's maximum
 absolute coordinate and the largest absolute component of the reference
 points and edges multiplied by `max(1, L²/A)`.
 
+For a quad, a reference triangle must also have a shortest altitude above
+the same precision to prove a defect. A plane through its longest edge and
+the fourth corner fits all four points within that altitude. This rules out
+false positives from three almost collinear corners. The smallest such altitude
+bounds the quad's measured lift, including in the reported maximum. When the cap applies, allow four times binary64 machine
+epsilon times the largest reference vertex projection scale along the
+altitude for the comparison only.
+
 Subtracting rounded coordinates can put an exact lift at file precision just
 over the threshold, for example `100.00001 − 100`. For the comparison only,
 allow for this rounding along the plane's unit normal `n`. Define `S(p)`
@@ -509,6 +517,17 @@ Precision/CSG failures retain `unknown` when the observed evidence is ambiguous.
 excluded from `counts.origins`: an aggregate whose parts export is not a fault.
 An opening's disjoint-bounds evidence is reported only when the existing path
 actually falls back, so diagnostics do not change retry or strict decisions.
+
+A tessellated opening with an omitted `Closed` flag may cut the host if its
+faces prove a closed solid. An open sheet still fails. On an otherwise
+complete `IfcPolygonalFaceSet` host, a zero-thickness fold can obstruct
+the ordinary solid check. The opening operation can normalize opposing
+coplanar layers in a connected shell with paired directed edges, provided
+the rebuilt boundary passes winding checks and preserves signed volume to
+a relative tolerance of `1e-10`. This can remove a visible double-sided
+flap from a cut host. The normalization is confined to the host and does
+not edit the IFC source. The original uncut geometry remains in use when
+an opening misses the host.
 
 An item refused as incomplete reports the cause already recorded for one of its
 parts, such as `triangulation_failed` on a face of a Boolean operand. Otherwise

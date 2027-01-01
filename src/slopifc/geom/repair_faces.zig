@@ -20,6 +20,7 @@ pub const Result = struct {
     advanced_records: usize = 0,
     rebuilt_shells: usize = 0,
     conics: usize = 0,
+    open_rails: usize = 0,
     mirrors: usize = 0,
     islands: usize = 0,
     profile_closures: usize = 0,
@@ -30,6 +31,7 @@ pub const Result = struct {
     surface_records: usize = 0,
     surface: @import("repair_surface.zig").Stats = .{},
     indexed: indexed.Stats = .{},
+    indexed_warp: @import("repair_indexed_warp.zig").Stats = .{},
     brep_diagonals: usize = 0,
     precision: f64,
 };
@@ -589,6 +591,7 @@ pub fn rewrite(file: *const IfcFile, w: *Writer, extended: bool) !Result {
     var removed: indexed.Removed = .empty;
     if (extended) {
         plan.result.indexed = try indexed.collect(file, a, incoming, &plan.patches, &removed);
+        plan.result.indexed_warp = try @import("repair_indexed_warp.zig").collect(file, a, &plan.patches, &plan.last, incoming, plan.result.precision);
         var open = file.byType("IFCOPENSHELL");
         while (open.next()) |shell| try plan.dropLines(shell);
     }
@@ -613,6 +616,7 @@ pub fn rewrite(file: *const IfcFile, w: *Writer, extended: bool) !Result {
         start = changes.items.len;
         try @import("repair_closure.zig").collect(file, a, &changes, incoming);
         plan.result.conics = changes.items.len - start;
+        plan.result.open_rails = try @import("repair_open_rail.zig").collect(file, a, &changes, incoming);
         plan.result.islands = try @import("repair_indexed_disjoint.zig").collect(file, a, &changes, &plan.last, incoming);
         plan.result.mirrors = try @import("repair_mirror.zig").collect(file, a, &changes, &plan.last, incoming);
         start = changes.items.len;
@@ -676,6 +680,7 @@ pub fn rewrite(file: *const IfcFile, w: *Writer, extended: bool) !Result {
 test {
     _ = @import("repair_mirror.zig");
     _ = @import("repair_indexed_disjoint.zig");
+    _ = @import("repair_indexed_warp.zig");
     _ = @import("repair_shell_boundary.zig");
     _ = @import("repair_profile_closure.zig");
 }

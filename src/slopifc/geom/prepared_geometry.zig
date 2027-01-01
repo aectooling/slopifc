@@ -535,9 +535,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 masters: mesh_cache.Masters,
 
                 fn init(self: *const Walker, arena: *ReusableScratchAllocator) Scratch {
-                    var masters = arena.sibling();
-                    // Few need much, and every thread keeps its first chunk.
-                    masters.chunk_bytes = @max(masters.chunk_bytes / 4, 1);
+                    // Keep only a quarter of the usual first chunk per worker.
+                    const masters = arena.smallerSibling(arena.chunk_bytes / 4);
                     return .{ .arena = arena, .masters = .{ .arena = masters, .meshes = self.shared } };
                 }
             };
@@ -620,7 +619,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     if (filter.matchesAt(row)) try rows.append(a, @intCast(row));
                 }
                 if (context.execution.workers == 0) wanted = @min(wanted, rows.items.len / auto_products_per_thread);
-                const count = @min(wanted, std.math.divCeil(usize, rows.items.len, run_len) catch unreachable);
+                const count = @min(wanted, @divCeil(rows.items.len, run_len));
                 if (count < 2) return;
 
                 self.rows = try rows.toOwnedSlice(a);
@@ -988,8 +987,9 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         /// places with the same bits as `shadeCreases` does alone. Returns false
         /// with nothing changed if the chunk is small. The arena grows no more
         /// than it does for one mesh at a time.
-        fn shadeChunk(allocator: std.mem.Allocator, scratch: *ReusableScratchAllocator, vertices: *ChunkedRenderList(f32), output: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, src_chunks: []const u32, target: usize, instancing: bool, threads: usize, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError!bool {
-            const crease = @import("crease_normals.zig");
+        const crease = @import("crease_normals.zig");
+
+        fn shadeChunk(pool: *crease.Batch.Pool, allocator: std.mem.Allocator, scratch: *ReusableScratchAllocator, vertices: *ChunkedRenderList(f32), output: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, src_chunks: []const u32, target: usize, instancing: bool, threads: usize, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError!bool {
             var jobs: std.ArrayListUnmanaged(crease.Job) = .empty;
             defer jobs.deinit(allocator);
             const Row = struct { geometry: u32, job: u32 };
@@ -1017,21 +1017,23 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             // many meshes at once as fit beside the positions in the first.
             const position_bytes = vertices.used.items[target] / 2 * @sizeOf(f32);
             const alignment_slack = 64;
-            const spare = scratch.chunk_bytes -| position_bytes -| alignment_slack;
+            const spare = @min(scratch.chunk_bytes, scratch.limit_bytes) -| position_bytes -| alignment_slack;
             const corners = crease.Batch.capacity(jobs.items, threads, spare) orelse return false;
             const positions = try stagePositions(allocator, scratch, vertices, target, cancellation);
             const shading: crease.Scratch = try .init(scratch.allocator(), corners, cancellation);
+            jobs.lockPointers();
+            defer jobs.unlockPointers();
             var done: usize = 0;
             while (done < jobs.items.len) {
                 const batch: crease.Batch = .init(jobs.items[done..], shading, positions, threads);
-                try batch.prepare();
+                try pool.run(&batch, .prepare);
                 for (batch.jobs) |*job| {
                     const slot = try output.reserve(job.size);
                     job.out = slot.items;
                     job.out_chunk = slot.chunk_index;
                     job.out_vertex = slot.offset / 6;
                 }
-                try batch.write();
+                try pool.run(&batch, .write);
                 done += batch.jobs.len;
             }
             for (rows.items) |row| {
@@ -1054,7 +1056,9 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             @memset(max_indices, 0);
             for (columns.vertex_chunk_indices.items, columns.index_counts.items) |chunk, n|
                 max_indices[chunk] = @max(max_indices[chunk], n);
-            var shading: @import("crease_normals.zig").Scratch = undefined;
+            var pool: crease.Batch.Pool = .{};
+            defer if (threaded) pool.deinit();
+            var shading: crease.Scratch = undefined;
             defer scratch.reset();
             var masters: std.AutoHashMapUnmanaged([2]u32, usize) = .empty;
             defer masters.deinit(allocator);
@@ -1065,7 +1069,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             defer allocator.free(src_chunks);
             for (0..vertices.chunks.items.len) |target_chunk| {
                 if (vertices.chunks.items[target_chunk].len == 0) continue;
-                if (threaded and threads > 1 and try shadeChunk(allocator, scratch, vertices, &output, indices, columns, src_chunks, target_chunk, instancing, threads, cancellation)) continue;
+                if (threaded and threads > 1 and try shadeChunk(&pool, allocator, scratch, vertices, &output, indices, columns, src_chunks, target_chunk, instancing, threads, cancellation)) continue;
                 var staged = false;
                 var source: []const f32 = &.{};
                 for (src_chunks, 0..) |chunk, g| {

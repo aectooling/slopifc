@@ -288,6 +288,8 @@ const Tree = struct {
     nodes: *usize,
     /// Whether shells may enclose a solid without being declared closed.
     shells: bool = false,
+    /// Only the host itself may have back-to-back boundary folds.
+    folded_host: ?u64 = null,
     /// Whether an operand is bound to follow its source faces.
     faceted: bool = false,
     /// Whether any operand in this evaluation depends on `quality` and can be
@@ -536,11 +538,17 @@ const Tree = struct {
         if (tree.clip_box) |target| {
             var placed_box: planar.Box = .{};
             for (shape.verts) |p| placed_box.add(tree.transform.transformPoint(p));
-            if (!target.overlaps(placed_box)) return value;
+            const non_flat = placed_box.lo[0] < placed_box.hi[0] and placed_box.lo[1] < placed_box.hi[1] and placed_box.lo[2] < placed_box.hi[2];
+            if (Cutting.boxesDisjoint(target, placed_box, 0) or (non_flat and !target.overlaps(placed_box))) return value;
         }
         // A hole that could not be cut into its face is reported, and lies on
         // the whole face as one that is turned over.
-        const faces: planar.Faces = if (item.isType("IFCEXTRUDEDAREASOLID") or observed.has(.face_void_fallback)) .outlined else .exact;
+        const faces: planar.Faces = if (item.isType("IFCEXTRUDEDAREASOLID") or observed.has(.face_void_fallback))
+            .outlined
+        else if (tree.folded_host == item.id and item.isType("IFCPOLYGONALFACESET") and !observed.incomplete())
+            .folded_host
+        else
+            .exact;
         const admitted = blk: {
             tree.a = leaf_a;
             defer tree.a = saved_a;
@@ -1457,8 +1465,10 @@ const Cutting = struct {
             .quality = local_quality,
             .budget = self.budget,
             .nodes = nodes,
+            .shells = true,
         };
         if (tree.source(item, &ignored, &item_curved)) |bounds| {
+            if (ignored.incomplete()) return .hits;
             var there: planar.Box = .{};
             for (bounds.verts) |p| there.add(transform.transformPoint(p));
             const pad: f64 = if (item_curved) self.curvedBoundsPad(item, there, local_quality, transform) else 0.0;
@@ -1521,6 +1531,7 @@ const Cutting = struct {
             .budget = self.budget,
             .nodes = &nodes,
             .shells = true,
+            .folded_host = item.id,
         };
         return tree.whole(item) catch |err| {
             if (err == error.OutOfMemory or self.budget.work == 0) return err;
@@ -1789,6 +1800,7 @@ const Cutting = struct {
                     .quality = local_quality,
                     .budget = self.budget,
                     .nodes = &nodes,
+                    .shells = true,
                     .clip_box = if (is_boolean) null else box,
                 };
                 const solids = solve: {

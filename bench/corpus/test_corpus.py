@@ -95,6 +95,12 @@ class Compare(unittest.TestCase):
     def test_identical(self):
         self.assertEqual(self.changes(lambda m: None), set())
 
+    def test_repaired_hash_change_does_not_skip_a_regression(self):
+        before = {**model(), "repaired_sha256": "a" * 64}
+        kinds = self.changes(lambda m: m.update(repaired_sha256="b" * 64, glb={**m["glb"], "exit": 1}), before)
+        self.assertIn("~repair output changed", kinds)
+        self.assertIn("glb exit", kinds)
+
     def test_identical_output_requires_a_successful_export(self):
         self.assertTrue(corpus.same_glb(model()["glb"], model()["glb"]))
         for glb in ({"exit": 5}, {"exit": 0}, {"exit": 5, "output": "partial"}):
@@ -184,7 +190,7 @@ class Compare(unittest.TestCase):
 
 
 class AuditFile(unittest.TestCase):
-    def read(self, names, only=None, tables=True, stale=False, sha="s"):
+    def read(self, names, only=None, tables=True, stale=False, sha="s", repaired=False, digest=None):
         """Read an audit of these models against a manifest that pins a and b."""
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
@@ -195,13 +201,29 @@ class AuditFile(unittest.TestCase):
                     np.savez(d / "products" / f"{k}.npz", ids=[1], table=np.zeros((1, len(corpus.COLUMNS))))
             with mock.patch.object(corpus, "MANIFEST", d / "manifest.json"):
                 head = {"only": only, "manifest_sha256": "old" if stale else corpus.manifest_hash()}
+                if repaired:
+                    head["repaired"] = True
                 rows = [{**model(k), "sha256": sha} for k in names]
+                if digest is not None:
+                    for row in rows:
+                        row["repaired_sha256"] = digest
                 (d / "audit.jsonl").write_text("\n".join(map(json.dumps, [head, *rows])))
                 return list(corpus.read_audit(d)[1])
 
     def test_complete(self):
         self.assertEqual(self.read("ab"), ["a", "b"])
         self.assertEqual(self.read("a", only="^a"), ["a"])
+
+    def test_repaired_provenance(self):
+        self.assertEqual(self.read("ab", repaired=True, digest="a" * 64), ["a", "b"])
+        for flag, value in ((True, None), (True, "bad"), (False, "a" * 64)):
+            with self.assertRaisesRegex(SystemExit, "repair metadata"):
+                self.read("ab", repaired=flag, digest=value)
+
+    def test_cannot_mix_modes(self):
+        with mock.patch.object(corpus, "read_audit", side_effect=[({}, {}), ({"repaired": True}, {})]):
+            with self.assertRaisesRegex(SystemExit, "raw audit"):
+                corpus.compare(argparse.Namespace(before="old", after="new"))
 
     def test_refused(self):
         for message, names, options in (
@@ -228,6 +250,30 @@ class Repairs(unittest.TestCase):
             entry = {"id": "sample", "sha256": corpus.sha256(source)}
             return repairs.check((["old", "new"], entry, source, d))
 
+    def test_full_audit_exports_even_unchanged_repair(self):
+        def launch(command, cwd):
+            (cwd / command[-1]).write_bytes(b"same")
+            return {"exit": 0}
+
+        seen = []
+
+        def invoke(exe, source, op, cwd):
+            seen.append((op, source.name))
+            (cwd / "stdout").write_bytes(b"")
+            return {"exit": 0}
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(corpus, "launch", launch), \
+                mock.patch.object(corpus, "invoke", invoke):
+            source = Path(tmp) / "original.ifc"
+            source.write_bytes(b"same")
+            entry = {"id": "test", "sha256": corpus.sha256(source)}
+            row = corpus.audit_model(("cli", entry, source, Path(tmp)), repaired=True)
+            self.assertEqual(row["repaired_sha256"], entry["sha256"])
+            self.assertEqual(seen, [("parse", "first.ifc"), ("glb", "first.ifc")])
+            with mock.patch.object(corpus, "repair", return_value=({}, ["second repair changed the file"])):
+                with self.assertRaisesRegex(RuntimeError, "second repair changed"):
+                    corpus.audit_model(("cli", entry, source, Path(tmp)), repaired=True)
+
     def test_second_pass_required_for_both_builds(self):
         self.assertEqual(self.audit([b"x"] * 4)["status"], "identical")
         for index in (1, 3):
@@ -241,6 +287,45 @@ class Repairs(unittest.TestCase):
         row = self.audit(data, [{"kind": "lost product", "product": 4, "status": "failed"}])
         self.assertEqual(row["status"], "failed")
         self.assertIn("lost product", row["failures"])
+
+
+class Check(unittest.TestCase):
+    def test_parser_cross_check_requires_both_directions_and_exact_repairs(self):
+        args = argparse.Namespace(before=Path("old"), after=Path("new"))
+        old = dict(id="m", schema="IFC4", repaired_sha256="a", parse=dict(stdout="old"))
+        new = dict(old, repaired_sha256="b", parse=dict(stdout="new"))
+        self.assertFalse(corpus.cross_parse(args, old, old))
+        self.assertFalse(corpus.cross_parse(args, old, dict(new, schema="IFC2X3")))
+        with mock.patch.object(corpus, "load_manifest"), \
+                mock.patch.object(corpus, "resolve", return_value=[({"sha256": "s"}, Path("source"))]), \
+                mock.patch.object(corpus, "sha256", return_value="s"), \
+                mock.patch.object(corpus, "repair") as repair, mock.patch.object(corpus, "invoke") as invoke:
+            def run(first="old", second="new", digest="b", error=0):
+                repair.side_effect = [({"first": {"sha256": h}}, []) for h in ("a", digest)]
+                invoke.side_effect = [dict(stdout=first, exit=0), dict(stdout=second, exit=error)]
+                return corpus.cross_parse(args, old, new)
+
+            self.assertTrue(run())
+            self.assertEqual([call.args[0] for call in invoke.call_args_list],
+                             [args.after.resolve(), args.before.resolve()])
+            self.assertFalse(run(first="different"))
+            self.assertFalse(run(second="different"))
+            self.assertFalse(run(error=1))
+            with self.assertRaisesRegex(RuntimeError, "repair changed"):
+                run(digest="unstable")
+
+
+    def test_paired_paths_and_exit_status(self):
+        for comparison, timing in (([1, 0], 0), ([0, 1], 0), ([0, 0], 1), ([0, 0], 0)):
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(corpus, "audit") as audit, \
+                    mock.patch.object(corpus, "compare", side_effect=comparison), \
+                    mock.patch.object(corpus, "timing", return_value=timing) as timed:
+                args = argparse.Namespace(out=Path(tmp), before="base", after="head", jobs=1, reports=False,
+                                          only="scene", corpora=None, gni=None)
+                self.assertEqual(corpus.check(args), int(any(comparison) or timing))
+                self.assertEqual([(c.args[0].exe, c.args[0].repaired) for c in audit.call_args_list],
+                                 [("base", False), ("head", False), ("base", True), ("head", True)])
+                timed.assert_called_once()
 
 
 class Roots(unittest.TestCase):

@@ -1509,7 +1509,8 @@ fn recordDelimiter(source: []const u8, start: usize) usize {
                     (bytes == @as(Vector, @splat('/'))) |
                     (bytes == @as(Vector, @splat(';'))) |
                     (bytes == @as(Vector, @splat('=')));
-                if (std.simd.firstTrue(special)) |offset| return pos + offset;
+                const found: @Int(.unsigned, width) = @bitCast(special);
+                if (found != 0) return pos + @ctz(found);
             }
         } else {
             return recordDelimiterWords(source, pos);
@@ -1610,7 +1611,8 @@ fn stringDelimiter(source: []const u8, start: usize) usize {
                 const bytes: Vector = source[pos..][0..width].*;
                 const special = (bytes == @as(Vector, @splat('\''))) |
                     (bytes == @as(Vector, @splat('\\')));
-                if (std.simd.firstTrue(special)) |offset| return pos + offset;
+                const found: @Int(.unsigned, width) = @bitCast(special);
+                if (found != 0) return pos + @ctz(found);
             }
         } else {
             const ones: u64 = 0x0101010101010101;
@@ -1737,31 +1739,9 @@ pub fn argumentListStart(record: []const u8) ?usize {
     // Most record prefixes have no comments or quoted tokens. Find the first
     // opener in blocks, but defer to the structural scanner as soon as any
     // byte could change the meaning of a later parenthesis.
-    var pos: usize = 0;
-    if (@import("builtin").mode != .debug) {
-        if (comptime std.simd.suggestVectorLength(u8)) |width| {
-            const Vector = @Vector(width, u8);
-            while (record.len - pos >= width) : (pos += width) {
-                const bytes: Vector = record[pos..][0..width].*;
-                const special = (bytes == @as(Vector, @splat('('))) |
-                    (bytes == @as(Vector, @splat('\''))) |
-                    (bytes == @as(Vector, @splat('"'))) |
-                    (bytes == @as(Vector, @splat('/')));
-                if (std.simd.firstTrue(special)) |offset| {
-                    pos += offset;
-                    break;
-                }
-            }
-        }
-    }
-    while (pos < record.len) : (pos += 1) {
-        switch (record[pos]) {
-            '(' => return pos + 1,
-            '\'', '"', '/' => break,
-            else => {},
-        }
-    }
+    const pos = step_tokenizer.findAny(record, 0, "('\"/");
     if (pos == record.len) return null;
+    if (record[pos] == '(') return pos + 1;
 
     // No quote or comment opener preceded pos, so starting here is equivalent
     // to scanning the entire prefix, including for malformed trivia.
@@ -1794,15 +1774,17 @@ pub const AttrIterator = struct {
     pub fn next(self: *AttrIterator) ?[]const u8 {
         if (self.done or self.pos >= self.record.len) return null;
         const start = self.pos;
+        if (step_tokenizer.valueEnd(self.record, start, true)) |end| if (end < self.record.len) {
+            self.pos = end + 1;
+            self.done = self.record[end] == ')';
+            return self.record[start..end];
+        };
         var depth: usize = 0;
         var scanner = step_tokenizer.StructuralScanner.init(self.record, self.pos);
         while (scanner.nextTrusted()) |item| {
             self.pos = item.offset + 1;
             switch (item.byte) {
-                '(' => {
-                    depth += 1;
-                    if (depth == 1 and self.record.len >= 256) scanner.skipNested(&depth);
-                },
+                '(' => depth += 1,
                 ')' => {
                     if (depth == 0) {
                         self.done = true;

@@ -17,6 +17,46 @@ projects have 198 distinct `IfcProject` ids. Read results as 249 files, not 249
 independent buildings. By schema: 211 IFC4, 55 IFC2X3, 11 IFC4X3_ADD2, and one
 each of IFC4X2 and IFC4X3_RC2.
 
+## Run the complete comparison
+
+Build the base revision once with the same Zig compiler, target and
+`-Doptimize=fast`. From the candidate checkout, set the two roots below,
+then run the following with Python 3.11+ and NumPy on PATH.
+
+```sh
+zig build corpus-check -Doptimize=fast -- /path/to/base/slopifc .work/comparison --repeat 5 --sample 12
+```
+
+Use an empty or new output directory. The build step resolves Python only
+when requested. It builds the candidate and invokes the equivalent of
+`python bench/corpus/corpus.py check --candidate CANDIDATE BASE OUT`.
+Every model runs twice per CLI, first in its original state and then after
+`repair-geometry`. The repaired audit requires a byte-identical second
+repair and an unchanged source. It checks every repaired GLB, even when
+both CLIs wrote identical IFC files. Both audits pin the original input and
+the repaired audit also stores the repaired SHA-256. Comparisons reject mixed
+modes. Changed repair hashes are listed for review. If two different
+repairs yield different parse summaries, `check` reproduces each repair
+and runs the other parser on the same bytes. Both parsers must agree on
+each file and the schema must stay the same. Standalone `compare` has no
+executables to cross-check, so it flags all summary changes. This distinction
+only affects parser results. All geometry comparisons still run.
+
+`--sample` limits only the serial timing and memory comparison. Omit it to
+time every file. `--only REGEX` selects a subset for all checks. Add
+`--reports` to retain the full diagnostic reports locally. The runner
+saves both audits per mode, `raw.jsonl`, `repaired.jsonl` and `time.jsonl`.
+Any failed comparison or timing guardrail makes the step fail. Audit one CLI
+with `audit EXE OUT --repaired` to reuse the results in multiple comparisons.
+
+[The pull request workflow](../../.github/workflows/geometry.yml) uses the
+30 pinned public buildingSMART scenes and a read-only token. It compares
+the proposed merge with the base SHA on the same hosted runner. The hosted
+timing check uses seven pairs, a 10 ms floor, 25% per-file and 15% total
+wall-time limits, 15% total CPU and 10% per-file and 5% total memory limits.
+The stricter local defaults below are intended for a quiet machine. The full
+279-model run stays local and uses the separately downloaded sources.
+
 ## Use
 
 Needs Python 3.11+ and numpy. Set the source directories by environment variable

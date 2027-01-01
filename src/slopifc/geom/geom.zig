@@ -21,6 +21,7 @@ const spatial_holes_mod = @import("spatial_holes.zig");
 const preparation_context_mod = @import("preparation_context.zig");
 const mesh_mod = @import("mesh.zig");
 const pure_mesh_mod = @import("pure_mesh.zig");
+const coplanar_recut = @import("coplanar_recut.zig");
 const profile_curves_mod = @import("profile_curves.zig");
 const step_fixture = @import("../testing/step_fixture.zig");
 
@@ -75,6 +76,7 @@ pub const diagnostics = @import("diagnostics.zig");
 pub const curve_quality = @import("curve_quality.zig");
 test {
     _ = @import("diagnostics_test.zig");
+    _ = @import("coplanar_recut.zig");
     _ = @import("advanced_brep_test.zig");
     _ = @import("invalid_geometry_test.zig");
     _ = @import("profile_test.zig");
@@ -344,7 +346,7 @@ fn sourceRingResolvesRounding(alloc: std.mem.Allocator, points: []const taxonomy
 fn checkRingBlocks(scratch: []ProfileEdgeInterval, points: []const taxonomy_mod.Point3, axis: usize, sweep: taxonomy_mod.Vec3, normal: taxonomy_mod.Vec3, tolerance: f64) error{GeometryTooLarge}!bool {
     const Box = @import("planar_boolean.zig").Box;
     const width = 4;
-    const groups = scratch[0 .. (points.len + width - 1) / width];
+    const groups = scratch[0..@divCeil(points.len, width)];
     // A failed sweep has at least 1,415 intervals. Each run needs one
     // sort key and a box (two more interval slots on native and wasm32).
     const storage = std.mem.sliceAsBytes(scratch[groups.len..]);
@@ -1779,9 +1781,6 @@ fn buildMeshFromFaceted(
     f: taxonomy_mod.Faceted,
     error_out: ?*?absolute.Bound,
 ) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!?Mesh {
-    defer alloc.free(f.verts);
-    defer alloc.free(f.tris);
-    defer if (f.tri_faces.len != 0) alloc.free(f.tri_faces);
     if (f.verts_are_welded) return buildMeshFromIndexedFaceted(mesh_alloc, f, error_out);
     if (error_out) |out| out.* = .{ 0, 0, 0 };
     var valid: usize = 0;
@@ -4382,8 +4381,26 @@ fn mapBodyItemMeshWithBooleans(
             }
             return error.IncompleteGeometry;
         }
-        const ff = f orelse return null;
-        var mesh = (try buildMeshFromFaceted(mesh_alloc, alloc, ff, error_out)) orelse return null;
+        var mesh = build: {
+            const source = f orelse return null;
+            defer alloc.free(source.verts);
+            defer alloc.free(source.tris);
+            defer if (source.tri_faces.len != 0) alloc.free(source.tri_faces);
+
+            // The per-master bump arena keeps every temporary until reset.
+            // Its first spill reserves almost 100 MiB. Return the optional
+            // adjacency tables to the mesh allocator as soon as the cut is
+            // known, including on cancellation or allocation failure.
+            var scratch = @import("../limited_allocator.zig").LimitedAllocator.init(mesh_alloc, 32 * 1024 * 1024);
+            const recut = if (!isTriangulatedFaceSet(tn) and coplanar_recut.hasCandidateFaceted(source.verts, source.tris)) cut: {
+                const unit_scale = @import("../units.zig").resolveLengthStrict(file) orelse 1.0;
+                break :cut coplanar_recut.recutFaceted(scratch.allocator(), source.verts, source.tris, source.tri_faces, unit_scale, cancellation) catch null;
+            } else null;
+            defer if (recut) |tris| scratch.allocator().free(tris);
+            var faces = source;
+            if (recut) |tris| faces.tris = tris;
+            break :build (try buildMeshFromFaceted(mesh_alloc, alloc, faces, error_out)) orelse return null;
+        };
         if (affine.reflected) reverseMeshOrientation(&mesh);
         if (surface_model) if (cut_host) |h| return finishHostMesh(mesh_alloc, openings_index, file, h, item, accum, mesh, placement, issues, quality, error_out, reduced_surface);
         return mesh;
