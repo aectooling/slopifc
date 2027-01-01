@@ -12,10 +12,14 @@
 //! on a lobe go with it only if such faces enclose the whole lobe. Otherwise
 //! all parts stay, because other faces may be joined to them.
 //!
-//! Only faces with a true crossing are candidates. No authored point moves. A
+//! On otherwise unchanged faces, matching runs of collinear subdivisions
+//! can also be replaced by one straight edge on both sides of a seam.
+//! A resulting sub-precision strip tip may contract to one of its two
+//! endpoints if both vertex fans allow it. No point is repositioned. A
 //! face stays as authored, and stays reported, if an opening would vanish, if
 //! more than a sliver would go, or if anything else uses its records.
 const std = @import("std");
+const strip = @import("repair_strip.zig");
 const parser = @import("../parser/parser.zig");
 const units = @import("../units.zig");
 const mapping = @import("mapping.zig");
@@ -36,13 +40,16 @@ const max_edges = 4096;
 /// Orientations below this part of the squared extent are rounding of f128.
 const uncertain = 1e-30;
 
+pub const Stats = struct { samples: usize = 0, contracted: usize = 0 };
+
 /// Append one replacement for each changed record, followed by the records
 /// that it adds. They live in `allocator`, which is expected to be an arena.
 /// `next_id` is the next unused ID, before and after. Needs an eager file.
-pub fn collect(file: *const IfcFile, allocator: A, patches: *std.ArrayList(Patch), next_id: *u64, incoming: []const u32) !void {
+pub fn collect(file: *const IfcFile, allocator: A, patches: *std.ArrayList(Patch), next_id: *u64, incoming: []const u32) !Stats {
+    var stats: Stats = .{};
     if (file.record_store != null or file.sources.items.len != file.instanceCount()) return error.InvalidOptions;
-    const metres = units.resolveLengthStrict(file) orelse return;
-    if (!(metres > 0 and std.math.isFinite(metres))) return;
+    const metres = units.resolveLengthStrict(file) orelse return stats;
+    if (!(metres > 0 and std.math.isFinite(metres))) return stats;
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer seen.deinit(file.allocator);
     var models = file.byType("IFCFACEBASEDSURFACEMODEL");
@@ -65,9 +72,12 @@ pub fn collect(file: *const IfcFile, allocator: A, patches: *std.ArrayList(Patch
                     patches.appendAssumeCapacity(.{ .id = patch.id, .replacement = try allocator.dupe(u8, patch.replacement) });
                 }
                 next_id.* = job.next;
+                stats.samples += job.samples;
+                stats.contracted += job.removed.count();
             }
         }
     }
+    return stats;
 }
 
 const Key = [3]u64;
@@ -96,6 +106,8 @@ const Job = struct {
     patches: std.ArrayList(Patch) = .empty,
     trims: std.AutoHashMapUnmanaged([2]Key, Trim) = .empty,
     changed: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    removed: strip.Removed = .empty,
+    samples: usize = 0,
     /// How many unchanged four-sided faces stand on each edge.
     walls: std.AutoHashMapUnmanaged([2]Key, u32) = .empty,
 
@@ -109,24 +121,176 @@ const Job = struct {
         return id;
     }
 
+    // A planar strip can have hundreds of subdivisions along each
+    // straight side. Remove a run only when its neighbour has the same
+    // point IDs in reverse order and nobody else references the samples.
+    const Run = struct {
+        loop: u64,
+        refs: []const u64,
+        start: usize,
+        steps: usize,
+        forward: bool,
+
+        fn at(self: Run, i: usize) u64 {
+            return self.refs[(self.start + i) % self.refs.len];
+        }
+
+        fn matches(self: Run, other: Run) bool {
+            if (self.loop == other.loop or self.steps != other.steps) return false;
+            for (0..self.steps + 1) |i| {
+                const j = if (self.forward == other.forward) self.steps - i else i;
+                if (self.at(i) != other.at(j)) return false;
+            }
+            return true;
+        }
+    };
+
+    const Runs = struct {
+        pending: std.AutoHashMapUnmanaged(u64, Run) = .empty,
+        paired: std.ArrayList([2]Run) = .empty,
+
+        fn sample(p: V3, q: V3, r: V3, metres: f64) bool {
+            const axis = vec.sub(r, p);
+            const v = vec.sub(q, p);
+            const along = vec.dot(axis, v);
+            const length = vec.length(axis);
+            return along > 0 and along < vec.dot(axis, axis) and
+                vec.length(vec.cross(axis, v)) <= length * (1e-12 / metres);
+        }
+
+        fn gather(self: *Runs, job: *Job, face: *const Face) !void {
+            if (face.loops.len != 1) return;
+            const loop = face.loops[0];
+            const refs = job.file.polyLoopAt(loop) orelse return;
+            const n = refs.len;
+            if (n < 5 or n != face.nodes.items.len or !face.simple) return;
+            const bound = job.file.faceBoundRefsAt(face.id).?[0];
+            if (!job.private(face.id) or !job.private(bound) or !job.private(loop) or !job.file.byId(face.id).?.isType("IFCFACE")) return;
+            const nodes = face.nodes.items;
+            const keep = try job.a.alloc(bool, n);
+            var corners: usize = 0;
+            var start: usize = 0;
+            for (refs, 0..) |ref, i| {
+                keep[i] = job.incoming[job.file.rowById(ref).?] != 2 or
+                    !sample(nodes[(i + n - 1) % n].p, nodes[i].p, nodes[(i + 1) % n].p, job.metres);
+                if (keep[i]) {
+                    start = i;
+                    corners += 1;
+                }
+            }
+            if (corners < 3 or corners + 2 > n) return;
+            const forward = mapping.faceBoundAt(job.file, bound).?.forward;
+            var prev = start;
+            edges: for (start + 1..start + n + 1) |end| {
+                if (!keep[end % n]) continue;
+                defer prev = end;
+                if (end - prev < 3) continue;
+                // Check every sample against the full chord. Small local
+                // deviations alone cannot distinguish a line from an arc.
+                const p = nodes[prev % n].p;
+                const q = nodes[end % n].p;
+                var last: f64 = 0;
+                var short = false;
+                for (prev + 1..end) |j| {
+                    const v = nodes[j % n].p;
+                    const dist = vec.distance(p, v);
+                    if (!sample(p, v, q, job.metres) or !(dist > last)) continue :edges;
+                    if ((dist - last) * job.metres <= 1e-4) short = true;
+                    last = dist;
+                }
+                if (!short and (vec.distance(p, q) - last) * job.metres > 1e-4) continue;
+                const chain = Run{ .loop = loop, .refs = refs, .start = prev, .steps = end - prev, .forward = forward };
+                const slot = try self.pending.getOrPut(job.a, @min(chain.at(1), chain.at(chain.steps - 1)));
+                if (!slot.found_existing) {
+                    slot.value_ptr.* = chain;
+                } else if (chain.matches(slot.value_ptr.*)) {
+                    try self.paired.append(job.a, .{ slot.value_ptr.*, chain });
+                }
+            }
+        }
+
+        fn write(self: *Runs, job: *Job, faces: []const u64) !void {
+            if (self.paired.items.len == 0) return;
+            var chords: std.AutoHashMapUnmanaged([2]Key, void) = .empty;
+            var interior: std.AutoHashMapUnmanaged(Key, u64) = .empty;
+            for (self.paired.items) |pair| {
+                const chain = pair[0];
+                for (1..chain.steps) |i| {
+                    const ref = chain.at(i);
+                    const pos = job.file.cartesianPointAt(ref).?.c;
+                    const entry = try interior.getOrPut(job.a, key(pos));
+                    if (entry.found_existing) return;
+                    entry.value_ptr.* = ref;
+                }
+                const p = job.file.cartesianPointAt(chain.at(0)).?.c;
+                const q = job.file.cartesianPointAt(chain.at(chain.steps)).?.c;
+                if ((try chords.getOrPut(job.a, edgeKey(p, q))).found_existing) return;
+            }
+            // Never introduce a third use of an existing edge.
+            for (faces) |id| {
+                for (job.file.faceBoundRefsAt(id) orelse return) |bound| {
+                    const b = mapping.faceBoundAt(job.file, bound) orelse return;
+                    const refs = job.file.polyLoopAt(b.loop_id) orelse return;
+                    if (refs.len < 3) return;
+                    var prev = (job.file.cartesianPointAt(refs[refs.len - 1]) orelse return).c;
+                    for (refs) |ref| {
+                        const p = (job.file.cartesianPointAt(ref) orelse return).c;
+                        if (chords.contains(edgeKey(prev, p))) return;
+                        // Distinct IDs can still denote a shared vertex.
+                        if (interior.get(key(p))) |sample_id| if (sample_id != ref) return;
+                        prev = p;
+                    }
+                }
+            }
+            var loops: std.AutoArrayHashMapUnmanaged(u64, []const u64) = .empty;
+            var skip: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            for (self.paired.items) |pair| {
+                for (pair) |chain| try loops.put(job.a, chain.loop, chain.refs);
+                for (1..pair[0].steps) |i| try skip.put(job.a, pair[0].at(i), {});
+            }
+            var edits: strip.Edits = .empty;
+            for (loops.keys(), loops.values()) |id, refs| {
+                var kept: std.ArrayList(u64) = .empty;
+                for (refs) |ref| if (!skip.contains(ref)) {
+                    try kept.append(job.a, ref);
+                };
+                try edits.put(job.a, id, kept.items);
+            }
+            try strip.simplify(job.file, job.a, job.metres, job.incoming, faces, &edits, &job.removed);
+            for (edits.keys(), edits.values()) |id, refs| {
+                try job.patches.append(job.a, .{ .id = id, .replacement = try std.fmt.allocPrint(job.a, "#{d}=IFCPOLYLOOP(({s}));", .{ id, try job.list(refs) }) });
+            }
+            job.samples = skip.count();
+        }
+    };
+
     fn run(self: *Job, set: u64, faces: []const u64) !bool {
         const Change = struct { face: Face, rings: []const Ring };
         var changes: std.ArrayList(Change) = .empty;
+        var runs: Runs = .{};
         for (faces) |id| {
             var face = try Face.read(self, id) orelse continue;
-            const rings = try face.regularize() orelse continue;
+            const rings = try face.regularize() orelse {
+                try runs.gather(self, &face);
+                continue;
+            };
             if (!self.exclusive(&face, rings)) continue;
             try self.changed.put(self.a, id, {});
             try changes.append(self.a, .{ .face = face, .rings = rings });
         }
-        if (changes.items.len == 0) return false;
-        for (faces) |id| if (!self.changed.contains(id)) try self.countWall(id);
+        // Lobe trimming may create new chords. Do not plan against stale edges.
+        if (changes.items.len == 0 and self.private(set)) try runs.write(self, faces);
+        if (changes.items.len == 0 and self.removed.count() == 0) return self.patches.items.len != 0;
+        if (changes.items.len != 0) for (faces) |id| {
+            if (!self.changed.contains(id)) try self.countWall(id);
+        };
         for (changes.items) |*change| if (!try self.writeFace(&change.face, change.rings)) return false;
         var members: std.ArrayList(u64) = .empty;
         var added: std.ArrayList(u64) = .empty;
         var walls = std.Io.Writer.Allocating.init(self.a);
         for (faces) |id| {
-            if (self.changed.contains(id) or try self.trimWall(id, &added, &walls.writer) orelse return false) try members.append(self.a, id);
+            if (self.removed.contains(id)) continue;
+            if (changes.items.len == 0 or self.changed.contains(id) or try self.trimWall(id, &added, &walls.writer) orelse return false) try members.append(self.a, id);
         }
         if (members.items.len == faces.len and added.items.len == 0) return true;
         try members.appendSlice(self.a, added.items);
@@ -355,6 +519,7 @@ const Face = struct {
     width: f64,
     extent: f128,
     outer: usize,
+    simple: bool = false,
     nodes: std.ArrayList(Node) = .empty,
     edges: std.ArrayList(Edge) = .empty,
     /// Pieces that bound the remaining region, which lies on their left.
@@ -513,7 +678,11 @@ const Face = struct {
                 if (s[3] == 0) try self.touch(f, e.b);
             }
         }
-        if (self.nodes.items.len == original) return false;
+        if (self.nodes.items.len == original) {
+            for (edges) |e| if (e.cuts.items.len != 0) return false;
+            self.simple = true;
+            return false;
+        }
         for (original..self.nodes.items.len) |i| for (0..i) |j| {
             if (self.length(@intCast(i), @intCast(j)) <= self.tolerance) return false;
         };
@@ -774,7 +943,7 @@ fn repair(a: A, source: []const u8) !Outcome {
     defer file.deinit();
     var patches: std.ArrayList(Patch) = .empty;
     var next: u64 = 1000;
-    try collect(&file, a, &patches, &next, try @import("repair_patch.zig").references(&file, a, null));
+    _ = try collect(&file, a, &patches, &next, try @import("repair_patch.zig").references(&file, a, null));
     if (patches.items.len == 0) {
         try testing.expectEqual(1000, next);
         return .{ .patches = 0 };
@@ -798,7 +967,7 @@ fn repair(a: A, source: []const u8) !Outcome {
     defer fixed.deinit();
     for (fixed.ids.items) |id| try testing.expect(id < next);
     var again: std.ArrayList(Patch) = .empty;
-    try collect(&fixed, a, &again, &next, try @import("repair_patch.zig").references(&fixed, a, null));
+    _ = try collect(&fixed, a, &again, &next, try @import("repair_patch.zig").references(&fixed, a, null));
     try testing.expectEqual(0, again.items.len);
 
     var result = Outcome{ .patches = patches.items.len };

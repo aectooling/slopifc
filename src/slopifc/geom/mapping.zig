@@ -15,6 +15,7 @@ const void_match = @import("void_match.zig");
 const bridge_holes = @import("bridge_holes.zig");
 const faceted_vertex_maps = @import("faceted_vertex_maps.zig");
 const planarity = @import("face_planarity.zig");
+const flipCaps = @import("cap_flip.zig").flipCaps;
 const step_fixture = @import("../testing/step_fixture.zig");
 const diagnostics = @import("diagnostics.zig");
 const curve_quality = @import("curve_quality.zig");
@@ -4580,6 +4581,7 @@ pub fn splitWarpedRing(alloc: std.mem.Allocator, points: []const V3, precision: 
     defer tris.deinit(alloc);
     if (!try earclip2(alloc, p, &idx, &tris) or tris.items.len != p.len - 2) return null;
     if (p.len == 4) foldQuad(planarity.prefer02(points[0..4]), p[0..4], tris.items);
+    flipCaps(p, points, null, tris.items);
     for (tris.items) |t| {
         const area = orient2(p[t[0]], p[t[1]], p[t[2]]);
         if (!std.math.isFinite(area) or area <= face_orientation_epsilon) return null;
@@ -4612,6 +4614,7 @@ fn appendPolygonWithBudget(alloc: std.mem.Allocator, verts: *std.ArrayListUnmana
             noteFailedRings(issues, source, points, pts2_buf[0..points.len], points.len, &.{});
             return;
         }
+        flipCaps(pts2_buf[0..points.len], points, null, local_tris.items);
         const base: u32 = @intCast(verts.items.len);
         try verts.appendSlice(alloc, points);
         try tris.ensureUnusedCapacity(alloc, local_tris.items.len);
@@ -4644,6 +4647,7 @@ fn appendPolygonWithBudget(alloc: std.mem.Allocator, verts: *std.ArrayListUnmana
         noteFailedRings(issues, source, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens);
         return;
     }
+    flipCaps(proj.pts2, proj.pts3, null, local_tris.items);
 
     const base: u32 = @intCast(verts.items.len);
     try verts.appendSlice(alloc, proj.pts3);
@@ -4918,6 +4922,63 @@ test "faceted cuts preserve subdivided edges without clipping sliver ears" {
     }
 }
 
+// Every ring edge once, every diagonal twice, and no cap left behind.
+fn expectSoundCut(points: []const V3, tris: []const [3]u32) !void {
+    try std.testing.expectEqual(points.len - 2, tris.len);
+    var edges: [16][16]i8 = @splat(@splat(0));
+    for (tris) |t| {
+        var longest: f64 = 0;
+        for (t, 0..) |a, i| {
+            const b = t[(i + 1) % 3];
+            edges[a][b] += 1;
+            longest = @max(longest, vec.distance(points[a], points[b]));
+        }
+        const n = vec.cross(vec.sub(points[t[1]], points[t[0]]), vec.sub(points[t[2]], points[t[0]]));
+        try std.testing.expect(vec.length(n) > 1e-5 * longest * longest);
+    }
+    for (0..points.len) |a| for (0..points.len) |b| {
+        const ring = b == (a + 1) % points.len;
+        const reverse = a == (b + 1) % points.len;
+        try std.testing.expect(edges[a][b] <= 1);
+        if (ring) try std.testing.expectEqual(1, edges[a][b]) else if (reverse) try std.testing.expectEqual(0, edges[a][b]) else try std.testing.expectEqual(edges[a][b], edges[b][a]);
+    };
+}
+
+test "exported rings with almost straight corners leave no cap" {
+    const alloc = std.testing.allocator;
+    // schependomlaan #804065
+    var ring = [_]V3{
+        .{ 44.9999773423, 150.000301257, -52.0000054185 }, .{ 0, 150.000301257, -52.0000054185 },
+        .{ 0, 250.000301257, -52.0000054185 },             .{ 44.9999773423, 250.000301257, -52.0000054185 },
+        .{ 44.9999773423, 209.999454092, -52.0000054185 }, .{ 3999.99966548, 210.000099139, -52.0000054185 },
+        .{ 3999.99968114, 114.000450015, -52.0000054185 }, .{ 3951.99973297, 114.000450015, -52.0000054185 },
+        .{ 3951.99973297, 110.000091311, -52.0000054185 }, .{ 44.9999854972, 109.999454092, -52.0000054185 },
+    };
+    for (&ring) |*p| p.* = vec.scale(p.*, 1e-3);
+    // school #1058137, lifted off its plane by 0.4 nm
+    var quad = [_]V3{
+        .{ -250.119934170407, 0.00164004297671843, 90.2413681667432 }, .{ -242.556197547913, -58.6505261421204, 64.1716825962067 },
+        .{ -242.564318418503, -58.6504443883896, 73.2765183806419 },   .{ -242.57243853506, -58.6503620792763, 82.381356609572 },
+    };
+    for (&quad) |*p| p.* = vec.scale(p.*, 1e-3);
+    for ([_][]V3{ &ring, &quad }) |points| {
+        for (0..2) |_| {
+            for (0..points.len) |_| {
+                var tris: std.ArrayListUnmanaged([3]u32) = .empty;
+                defer tris.deinit(alloc);
+                const indices = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+                const fold: ?bool = if (points.len == 4) planarity.prefer02(points[0..4]) else null;
+                // The source is only read to explain a failed ring.
+                const failure = try appendIndexedPolygon(alloc, points, indices[0..points.len], &tris, true, false, undefined, 0, fold);
+                try std.testing.expectEqual(null, failure);
+                try expectSoundCut(points, tris.items);
+                std.mem.rotate(V3, points, 1);
+            }
+            std.mem.reverse(V3, points);
+        }
+    }
+}
+
 fn projectRings2d(
     alloc: std.mem.Allocator,
     outer: []const V3,
@@ -5058,6 +5119,7 @@ fn appendPolygonalIndexedRing(
         if (fold) {
             foldQuad(prefer_02, pts2_buf[0..4], local_tris.items);
         } else if (points.len == 4) stabilizePlanarQuad(pts2_buf[0..4], local_tris.items);
+        flipCaps(pts2_buf[0..points.len], points, null, local_tris.items);
         try tris.ensureUnusedCapacity(out_alloc, local_tris.items.len);
         for (local_tris.items) |t| {
             tris.appendAssumeCapacity(.{ outer_indices[t[0]], outer_indices[t[1]], outer_indices[t[2]] });
@@ -5077,6 +5139,7 @@ fn appendPolygonalIndexedRing(
         noteFailedRings(issues, source, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens);
         return;
     }
+    flipCaps(proj.pts2, proj.pts3, null, local_tris.items);
     try tris.ensureUnusedCapacity(out_alloc, local_tris.items.len);
     for (local_tris.items) |t| {
         tris.appendAssumeCapacity(.{ outer_indices[t[0]], outer_indices[t[1]], outer_indices[t[2]] });
@@ -5197,6 +5260,7 @@ fn appendPolygonalIndexedWithHoles(
         noteFailedRings(issues, source, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens);
         return;
     }
+    flipCaps(pts2_ring, proj.pts3, ring, local_tris.items);
 
     try tris.ensureUnusedCapacity(out_alloc, local_tris.items.len);
     for (local_tris.items) |t| {
@@ -5305,6 +5369,7 @@ fn appendPolygonWithHolesPolicy(alloc: std.mem.Allocator, verts: *std.ArrayListU
     }
 
     const base: u32 = @intCast(verts.items.len);
+    flipCaps(pts2_ring, proj.pts3, ring, local_tris.items);
     for (ring) |rid| try verts.append(alloc, proj.pts3[rid]);
     for (local_tris.items) |t| {
         try tris.append(alloc, .{ base + t[0], base + t[1], base + t[2] });
@@ -5584,6 +5649,7 @@ fn appendIndexedPolygon(
         if (fold) |prefer_02| {
             foldQuad(prefer_02, pts2_buf[0..4], local_tris.items);
         } else if (points.len == 4) stabilizePlanarQuad(pts2_buf[0..4], local_tris.items);
+        flipCaps(pts2_buf[0..points.len], points, null, local_tris.items);
         try tris.ensureUnusedCapacity(alloc, local_tris.items.len);
         for (local_tris.items) |t| {
             tris.appendAssumeCapacity(orientFacetedTriangle(.{
@@ -5613,6 +5679,7 @@ fn appendIndexedPolygon(
         if (report_issues) return sourceLoopFailure(source.file, loop_id, if (source.transform) |matrix| matrix.* else Mat4.identity(), points);
         return null;
     }
+    flipCaps(proj.pts2, proj.pts3, null, local_tris.items);
     for (local_tris.items) |t| {
         try tris.append(alloc, orientFacetedTriangle(.{
             vertex_indices[t[0]],

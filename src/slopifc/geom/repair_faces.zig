@@ -6,6 +6,7 @@ const parser = @import("../parser/parser.zig");
 const patching = @import("repair_patch.zig");
 const mapping = @import("mapping.zig");
 const IfcFile = parser.IfcFile;
+const indexed = @import("repair_indexed.zig");
 const rings = @import("repair_rings.zig");
 const Writer = std.Io.Writer;
 
@@ -19,8 +20,12 @@ pub const Result = struct {
     rebuilt_shells: usize = 0,
     conics: usize = 0,
     hosts: usize = 0,
+    cutters: usize = 0,
     openings: usize = 0,
     surface_records: usize = 0,
+    surface: @import("repair_surface.zig").Stats = .{},
+    indexed: indexed.Stats = .{},
+    brep_diagonals: usize = 0,
     precision: f64,
 };
 
@@ -564,7 +569,9 @@ pub fn rewrite(file: *const IfcFile, w: *Writer, extended: bool) !Result {
         .last = last,
         .result = .{ .precision = threshold(file) },
     };
+    var removed: indexed.Removed = .empty;
     if (extended) {
+        plan.result.indexed = try indexed.collect(file, a, incoming, &plan.patches, &removed);
         var open = file.byType("IFCOPENSHELL");
         while (open.next()) |shell| try plan.dropLines(shell);
     }
@@ -575,6 +582,7 @@ pub fn rewrite(file: *const IfcFile, w: *Writer, extended: bool) !Result {
     while (solids.next()) |solid| try plan.applyShell(solid.refIdAt(0) orelse continue);
     var expansions = plan.expanded.iterator();
     while (expansions.next()) |e| try plan.replaceList(e.key_ptr.*, e.value_ptr.*);
+    if (extended) plan.result.brep_diagonals = try @import("repair_brep_slivers.zig").collect(file, a, incoming, &plan.patches, &plan.result.seams);
     var records: std.AutoHashMapUnmanaged(u64, []const u8) = .empty;
     if (extended) {
         var changes: std.ArrayList(patching.Patch) = .empty;
@@ -590,11 +598,15 @@ pub fn rewrite(file: *const IfcFile, w: *Writer, extended: bool) !Result {
         try @import("repair_boolean.zig").collect(file, a, &changes, incoming);
         plan.result.hosts = changes.items.len - start;
         start = changes.items.len;
+        try @import("repair_notch.zig").collect(file, a, &changes, incoming);
+        // Each extended cutter has a new origin and sweep depth.
+        plan.result.cutters = (changes.items.len - start) / 2;
+        start = changes.items.len;
         try @import("repair_opening.zig").collect(file, a, &changes, incoming);
         plan.result.openings = changes.items.len - start;
         var next = std.math.add(u64, plan.last, 1) catch return error.ValueOutOfRange;
         start = changes.items.len;
-        try @import("repair_surface.zig").collect(file, a, &changes, &next, incoming);
+        plan.result.surface = try @import("repair_surface.zig").collect(file, a, &changes, &next, incoming);
         plan.result.surface_records = changes.items.len - start;
         for (changes.items) |patch| {
             const text = std.mem.trim(u8, patch.replacement, " \n\r\t");
@@ -608,12 +620,13 @@ pub fn rewrite(file: *const IfcFile, w: *Writer, extended: bool) !Result {
     var pos: usize = 0;
     for (file.ids.items, file.sources.items, 0..) |id, args, row| {
         const record = if (extended) records.get(id) else null;
-        const change = record orelse plan.patches.get(id) orelse continue;
+        const drop = removed.contains(id);
+        const change = if (drop) "" else record orelse plan.patches.get(id) orelse continue;
         const start = @intFromPtr(args.ptr) - @intFromPtr(file.source.ptr);
         // A correction may change the entity type. Find its label outside
         // comments, including when several records share one line.
         var begin = start;
-        if (record != null) {
+        if (record != null or drop) {
             const prev = if (row == 0) 0 else @intFromPtr(file.sources.items[row - 1].ptr) - @intFromPtr(file.source.ptr) + file.sources.items[row - 1].len;
             var scan = @import("../parser/step_tokenizer.zig").StructuralScanner.init(file.source[0..start], prev);
             while (scan.nextTrusted()) |token| if (token.byte == '#') {
@@ -624,6 +637,14 @@ pub fn rewrite(file: *const IfcFile, w: *Writer, extended: bool) !Result {
         try w.writeAll(file.source[pos..begin]);
         try w.writeAll(change);
         pos = start + args.len;
+        if (drop) {
+            // A private indexed face may not be left without its inverse
+            // face-set use. Consume its terminator, even after a comment.
+            var tail = @import("../parser/step_tokenizer.zig").StructuralScanner.init(file.source, pos);
+            const end = tail.nextTrusted() orelse return error.InvalidOptions;
+            if (end.byte != ';') return error.InvalidOptions;
+            pos = end.offset + 1;
+        }
     }
     try w.writeAll(file.source[pos..]);
     return plan.result;
@@ -853,5 +874,194 @@ test "repair-geometry accepts an already divided adjacent edge only once" {
         const stats = try rewrite(&file, &buf.writer, true);
         try std.testing.expectEqual(1, stats.faces_split);
         try std.testing.expectEqual(1, std.mem.count(u8, buf.written(), "#15=IFCPOLYLOOP((#2,#7,#1,#13,#14))"));
+    }
+}
+
+fn indexedFixture(comptime coords: []const u8, comptime more: []const u8, comptime members: []const u8, comptime extra: []const u8) []const u8 {
+    return @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-4,#2,$);",
+        "#2=IFCAXIS2PLACEMENT3D(#3,$,$);#3=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#4=IFCSHAPEREPRESENTATION(#1,'Body','Tessellation',(#5));",
+        "#5=IFCPOLYGONALFACESET(#6,$,(#7,#8" ++ members ++ "),$);",
+        "#6=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.)," ++ coords ++ "));",
+        "#7=IFCINDEXEDPOLYGONALFACE((1,2,3))/* ; #100 */;#8=IFCINDEXEDPOLYGONALFACE((2,1,4));",
+        more,
+        extra,
+    });
+}
+
+fn checkIndexed(source: []const u8, fins: usize, diagonals: usize) !void {
+    const a = std.testing.allocator;
+    var file = try parser.parseBytes(a, source, "indexed");
+    defer file.deinit();
+    var out = Writer.Allocating.init(a);
+    defer out.deinit();
+    _ = try write(&file, &out.writer);
+    try std.testing.expectEqualStrings(source, out.written());
+    var first = Writer.Allocating.init(a);
+    defer first.deinit();
+    const stats = try rewrite(&file, &first.writer, true);
+    try std.testing.expectEqual(fins, stats.indexed.fins);
+    try std.testing.expectEqual(diagonals, stats.indexed.diagonals);
+    if (fins + diagonals == 0) return std.testing.expectEqualStrings(source, first.written());
+    var fixed = try parser.parseBytes(a, first.written(), "fixed");
+    defer fixed.deinit();
+    try std.testing.expectEqual(2, fixed.byId(5).?.listAt(2).?.len);
+    if (fins != 0) try std.testing.expect(fixed.byId(7) == null);
+    if (diagonals != 0) {
+        try std.testing.expectEqualStrings("((1,4,3))", fixed.sources.items[fixed.rowById(7).?]);
+        try std.testing.expectEqualStrings("((4,2,3))", fixed.sources.items[fixed.rowById(8).?]);
+    }
+    var second = Writer.Allocating.init(a);
+    defer second.deinit();
+    _ = try rewrite(&fixed, &second.writer, true);
+    try std.testing.expectEqualStrings(first.written(), second.written());
+}
+
+test "repair-geometry removes a private collinear fin only over a paired edge" {
+    const xyz = "(0.5,0.,1.E-15),(0.,-1.,0.),(0.,0.,1.)";
+    const third = "#9=IFCINDEXEDPOLYGONALFACE((1,2,5));";
+    try checkIndexed(comptime indexedFixture(xyz, third, ",#9", ""), 1, 0);
+    try checkIndexed(comptime indexedFixture(xyz, third, ",#9", "#10=IFCSTYLEDITEM(#7,(),$);"), 0, 0);
+    try checkIndexed(comptime indexedFixture(xyz, third, ",#9", "#10=IFCINDEXEDCOLOURMAP(#5,$,#99,(1,1,1));"), 0, 0);
+    try checkIndexed(comptime indexedFixture(xyz, third ++ "#11=IFCINDEXEDPOLYGONALFACE((3,4,5));", ",#9,#11", ""), 0, 0);
+    try checkIndexed(comptime indexedFixture("(0.5,0.000002,0.),(0.,-1.,0.),(0.,0.,1.)", third, ",#9", ""), 0, 0);
+}
+
+test "repair-geometry preserves the perimeter and avoids duplicate diagonals, shared records and creases" {
+    const flat = "(0.5,0.000003,0.),(0.5,-1.,0.)";
+    try checkIndexed(comptime indexedFixture(flat, "", "", "#9=IFCSTYLEDITEM(#5,(),$);"), 0, 1);
+    try checkIndexed(comptime indexedFixture(flat, "", "", "#9=IFCPOLYGONALFACESET(#6,$,(#7),$);"), 0, 0);
+    try checkIndexed(comptime indexedFixture(flat, "#9=IFCINDEXEDPOLYGONALFACE((3,4,1));", ",#9", ""), 0, 0);
+    try checkIndexed(comptime indexedFixture("(0.5,0.,0.000003),(0.5,-1.,0.)", "", "", ""), 0, 0);
+    try checkIndexed(comptime indexedFixture("(0.5,0.00003,0.),(0.5,-1.,0.)", "", "", ""), 0, 0);
+}
+
+const StripCase = struct {
+    adjacent: []const u8 = "#7,#4,#3,#2,#1",
+    orientation: []const u8 = ".T.",
+    members: []const u8 = "#12,#15,#18,#21",
+    sample: []const u8 = "-0.00002",
+    precision: []const u8 = "1.E-5",
+    extra: []const u8 = "",
+};
+
+fn stripFixture(comptime case: StripCase) []const u8 {
+    return @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((-0.00012,-0.00003,0.));",
+        "#2=IFCCARTESIANPOINT((-0.00008," ++ case.sample ++ ",0.));",
+        "#3=IFCCARTESIANPOINT((-0.00004,-0.00001,0.));",
+        "#4=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#5=IFCCARTESIANPOINT((0.,5.E-8,0.));",
+        "#6=IFCCARTESIANPOINT((-0.00012,0.0001,0.));",
+        "#7=IFCCARTESIANPOINT((0.0002,-0.00002,0.));",
+        "#8=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3," ++ case.precision ++ ",#9,$);",
+        "#9=IFCAXIS2PLACEMENT3D(#7,$,$);",
+        "#10=IFCPOLYLOOP((#1,#2,#3,#4,#5,#6));",
+        "#11=IFCFACEOUTERBOUND(#10,.T.);#12=IFCFACE((#11));",
+        "#13=IFCPOLYLOOP((" ++ case.adjacent ++ "));",
+        "#14=IFCFACEOUTERBOUND(#13," ++ case.orientation ++ ");#15=IFCFACE((#14));",
+        "#16=IFCPOLYLOOP((#5,#4,#7));",
+        "#17=IFCFACEOUTERBOUND(#16,.T.);#18=IFCFACE((#17));",
+        "#19=IFCPOLYLOOP((#6,#5,#7));",
+        "#20=IFCFACEOUTERBOUND(#19,.T.);#21=IFCFACE((#20));",
+        "#22=IFCCONNECTEDFACESET((" ++ case.members ++ "));",
+        "#23=IFCFACEBASEDSURFACEMODEL((#22));",
+        "#24=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);#25=IFCUNITASSIGNMENT((#24));",
+        "#26=IFCPROJECT('p',$,$,$,$,$,$,(#8),#25);",
+        case.extra,
+    });
+}
+
+fn checkStrip(comptime case: StripCase, samples: usize, tips: usize) !void {
+    const source = comptime stripFixture(case);
+    const a = std.testing.allocator;
+    var file = try parser.parseBytes(a, source, "strip");
+    defer file.deinit();
+    var out = Writer.Allocating.init(a);
+    defer out.deinit();
+    const stats = try rewrite(&file, &out.writer, true);
+    try std.testing.expectEqual(samples, stats.surface.samples);
+    try std.testing.expectEqual(tips, stats.surface.contracted);
+    if (samples == 0) return std.testing.expectEqualStrings(source, out.written());
+    var fixed = try parser.parseBytes(a, out.written(), "repaired strip");
+    defer fixed.deinit();
+    try std.testing.expectEqual(4 - tips, fixed.polyLoopAt(10).?.len);
+    try std.testing.expectEqual(3, fixed.polyLoopAt(13).?.len);
+    if (tips != 0) try std.testing.expectEqual(3, fixed.byId(22).?.listAt(0).?.len);
+    var second = Writer.Allocating.init(a);
+    defer second.deinit();
+    _ = try rewrite(&fixed, &second.writer, true);
+    try std.testing.expectEqualStrings(out.written(), second.written());
+}
+
+test "repair-geometry contracts only a closed strip tip within the declared precision" {
+    try checkStrip(.{}, 2, 1);
+    try checkStrip(.{ .adjacent = "#1,#2,#3,#4,#7", .orientation = ".F." }, 2, 1);
+    try checkStrip(.{ .members = "#12,#15,#18" }, 2, 0);
+    try checkStrip(.{ .precision = "1.E-7" }, 2, 0);
+    try checkStrip(.{ .extra = "#27=IFCVERTEXPOINT(#5);" }, 2, 0);
+}
+
+test "repair-geometry keeps unmatched, curved and multiply used subdivisions" {
+    try checkStrip(.{ .orientation = ".F." }, 0, 0);
+    try checkStrip(.{ .members = "#12,#18,#21" }, 0, 0);
+    try checkStrip(.{ .sample = "-0.000020000008" }, 0, 0);
+    try checkStrip(.{ .extra = "#27=IFCVERTEXPOINT(#2);" }, 0, 0);
+    const extra = "#27=IFCCARTESIANPOINT((-0.00008,-0.00002,0.));" ++
+        "#28=IFCFACEOUTERBOUND(#29,.T.);#30=IFCFACE((#28));";
+    try checkStrip(.{ .extra = extra ++ "#29=IFCPOLYLOOP((#27,#6,#7));", .members = "#12,#15,#18,#21,#30" }, 0, 0);
+    try checkStrip(.{ .extra = extra ++ "#29=IFCPOLYLOOP((#1,#4,#7));", .members = "#12,#15,#18,#21,#30" }, 0, 0);
+}
+
+fn seamFixture(comptime middle: []const u8, comptime extra: []const u8, comptime orientation: []const u8, comptime reverse: bool) []const u8 {
+    const wall = if (reverse) "#8,#3,#4,#5,#6" else "#6,#5,#4,#3,#8";
+    return @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,100.,0.));#2=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#3=IFCCARTESIANPOINT((0.002,0.015,0.));",
+        "#4=IFCCARTESIANPOINT((" ++ middle ++ ",0.03,0.));",
+        "#5=IFCCARTESIANPOINT((0.008,0.06,0.));#6=IFCCARTESIANPOINT((0.016,0.12,0.));",
+        "#7=IFCCARTESIANPOINT((1.,5.,0.));#8=IFCCARTESIANPOINT((0.,0.,0.02));",
+        "#10=IFCPOLYLOOP((#1,#2,#3));#11=IFCFACEOUTERBOUND(#10,.T.);#12=IFCFACE((#11));",
+        "#13=IFCPOLYLOOP((#3,#2,#8));#14=IFCFACEOUTERBOUND(#13,.T.);#15=IFCFACE((#14));",
+        "#16=IFCPOLYLOOP((#1,#3,#4,#5,#6,#7));#17=IFCFACEOUTERBOUND(#16,.T.);#18=IFCFACE((#17));",
+        "#19=IFCPOLYLOOP((" ++ wall ++ "));#20=IFCFACEOUTERBOUND(#19," ++ orientation ++ ");#21=IFCFACE((#20));",
+        "#22=IFCCLOSEDSHELL((#12,#15,#18,#21));#23=IFCFACETEDBREP(#22);",
+        "#24=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);#25=IFCUNITASSIGNMENT((#24));",
+        "#26=IFCPROJECT('p',$,$,$,$,$,$,(#27),#25);#27=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,0.01,$,$);",
+        extra,
+    });
+}
+
+test "repair-geometry extends both sides of a straight crease, leaving authored boundaries alone" {
+    const a = std.testing.allocator;
+    inline for (.{
+        .{ "0.004", "", ".T.", false, true },
+        .{ "0.004", "", ".F.", true, true },
+        .{ "0.0041", "", ".T.", false, false },
+        .{ "0.004", "#28=IFCVERTEXPOINT(#4);", ".T.", false, false },
+        .{ "0.004", "", ".F.", false, false },
+    }) |case| {
+        const source = comptime seamFixture(case[0], case[1], case[2], case[3]);
+        var file = try parser.parseBytes(a, source, "crease");
+        defer file.deinit();
+        var out = Writer.Allocating.init(a);
+        defer out.deinit();
+        const stats = try rewrite(&file, &out.writer, true);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case[4])), stats.seams);
+        if (!case[4]) {
+            try std.testing.expectEqualStrings(source, out.written());
+        } else {
+            var fixed = try parser.parseBytes(a, out.written(), "fixed crease");
+            defer fixed.deinit();
+            try std.testing.expectEqualSlices(u64, &.{ 1, 2, 5 }, fixed.polyLoopAt(10).?);
+            try std.testing.expectEqualSlices(u64, &.{ 5, 2, 8 }, fixed.polyLoopAt(13).?);
+            try std.testing.expectEqualSlices(u64, &.{ 5, 6, 7, 1 }, fixed.polyLoopAt(16).?);
+            try std.testing.expectEqualSlices(u64, if (case[3]) &.{ 5, 6, 8 } else &.{ 8, 6, 5 }, fixed.polyLoopAt(19).?);
+            var again = Writer.Allocating.init(a);
+            defer again.deinit();
+            _ = try rewrite(&fixed, &again.writer, true);
+            try std.testing.expectEqualStrings(out.written(), again.written());
+        }
     }
 }

@@ -448,6 +448,22 @@ on the result.
   after conversion. It skips a curve if another record uses one of its arcs.
 - A rectangular opening and its filling, or a swept host cut by other
   sweeps, can move to an adjacent plane within the local rounding limit.
+  An axis-aligned rectangular cutter that already opens through another
+  side can extend to the host surface by at most 100 nm. Its far end
+  stays fixed. Inspect these notches if thin covers are intentional.
+- A thin triangle and its neighbour can exchange their diagonal in a
+  faceted B-rep or triangulated polygonal face set. The two sides of a
+  finely divided crease can extend to the same existing sample. A redundant
+  indexed triangle can be removed when its tip is private and its base
+  already joins two sound faces. Indexed colours, textures or shared face
+  records can prevent a correction. The skipped-set count covers eligible
+  triangulated sets where a thin face could not be corrected safely.
+- On a surface model, two neighbouring polygons can shed matching
+  collinear samples along a common edge. If the resulting strip ends in
+  a tiny edge shared with a triangle, the repair can contract the edge
+  to one endpoint and remove the triangle from the face set. Both vertex
+  neighbourhoods must form closed fans. The edge must be at most 0.2 µm
+  and at most one thirty-second of the declared precision.
 - For an invalid advanced B-rep, the repair can separate merged points,
   adjust vertices and spline trims against their supporting surfaces,
   or realign lines. A rounded extrusion with a collapsed thin end can
@@ -468,6 +484,11 @@ on the result.
   repair limit of 1 mm. Shared records can prevent a correction, including
   when another item references a parent face. The reported advanced B-rep
   record count includes these changes.
+
+Ordinary conversion can also choose better diagonals within one polygon
+or extrusion cap while keeping its outline. A `render_sliver` diagnostic
+means a thin triangle still collapsed or reversed during float32 export
+or placement. Check the product IDs in the report before delivery.
 
 A successful rewrite can still contain unsupported geometry, open shells,
 or diagnostics. An input with no eligible changes is copied unchanged.

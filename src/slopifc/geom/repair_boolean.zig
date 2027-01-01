@@ -6,6 +6,7 @@
 //! The cutters give the coordinate the host should have. Only the origin of the
 //! host moves, by less than f32 resolves at its size, and only when every plane
 //! of a cutter close to one of its ends asks for the same move.
+//! `repair_notch.zig` has the opposite case, of a cutter that misses a side.
 const std = @import("std");
 const parser = @import("../parser/parser.zig");
 const toleranceOf = @import("poly_csg.zig").toleranceOf;

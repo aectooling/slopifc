@@ -184,7 +184,7 @@ pub fn tessellateExtrude(
     direction: Vec3,
     depth: f64,
 ) !Mesh {
-    if (extrude_cache) |cache| if (base_loop.len <= 64) {
+    if (extrude_cache) |cache| if (base_loop.len <= 128) {
         const sweep = [4]f64{ direction[0], direction[1], direction[2], depth };
         const points = std.mem.sliceAsBytes(base_loop);
         const hash = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, std.mem.asBytes(&sweep)), points);
@@ -270,6 +270,8 @@ pub fn tessellateExtrudePolicy(
         try triangulateLoopPolicy(scratch, loop, loop_normal, true);
     defer scratch.free(cap_tris);
     if (cap_tris.len == 0) return error.InvalidExtrude;
+
+    try widenCaps(scratch, loop, loop_normal, sweep, cap_tris);
 
     var builder: MeshBuilder = .{ .allocator = allocator };
     errdefer builder.deinit();
@@ -1223,6 +1225,242 @@ fn insideCircle(a: Point2, b: Point2, c: Point2, d: Point2) bool {
         size = @max(size, row[2]);
     }
     return vec.dot(m[0], vec.cross(m[1], m[2])) > 1e-9 * size * size;
+}
+
+/// Squared height of a triangle over its longest side, and that side squared.
+fn lowestHeight(p: Point3, q: Point3, r: Point3) [2]f64 {
+    const pq = vec.sub(q, p);
+    const pr = vec.sub(r, p);
+    const qr = vec.sub(r, q);
+    const normal = vec.cross(pq, pr);
+    const longest = @max(vec.dot(pq, pq), vec.dot(pr, pr), vec.dot(qr, qr));
+    return .{ vec.dot(normal, normal) / longest, longest };
+}
+
+/// Ears along a fine arc or a long tangent edge can be too low to survive a
+/// placement far from the origin. Recut such a cap inside the same outline so
+/// that its lowest triangle is as high as possible, or better proportioned
+/// for extreme needles. Require at least a twofold gain in the chosen score.
+///
+/// A cut of a simple outline into triangles that all keep its winding
+/// cannot overlap. Check simplicity and winding in the same projection.
+fn widenCaps(scratch: std.mem.Allocator, loop: []const Point3, normal: Vec3, sweep: Vec3, tris: [][3]u32) !void {
+    const n = loop.len;
+    // The search is cubic.
+    if (n < 4 or n > 128 or tris.len != n - 2) return;
+    var extent: f64 = 0;
+    for (loop) |p| {
+        const d = vec.sub(p, loop[0]);
+        extent = @max(extent, vec.dot(d, d));
+    }
+    var lowest = std.math.inf(f64);
+    var needle = false;
+    var aspect = std.math.inf(f64);
+    for (tris) |t| {
+        const height, const longest = lowestHeight(loop[t[0]], loop[t[1]], loop[t[2]]);
+        lowest = @min(lowest, height);
+        aspect = @min(aspect, height / longest);
+        needle = needle or height < 0x1p-24 * extent or height < 0x1p-20 * longest;
+    }
+    if (!needle) return;
+    // Two small fillets on a long edge can force a low ear in every cut.
+    // For extreme aspect ratios, keep the height (up to rounding of the
+    // arc samples) and instead maximize the worst height-to-edge ratio.
+    const allow_shape = aspect < 0x1p-30;
+    // Every triangulation includes an ear on three consecutive corners.
+    // Regular circles often cannot improve on their existing ears.
+    for (0..n - 2) |i| {
+        const h, const length = lowestHeight(loop[i], loop[i + 1], loop[i + 2]);
+        if (h > 4 * lowest or (allow_shape and h >= 0.999999 * lowest and h > 4 * aspect * length)) break;
+    } else return;
+
+    const stored = try scratch.alloc(Point3, 2 * n);
+    defer scratch.free(stored);
+    for (loop, stored[0..n], stored[n..]) |p, *b, *t| for (0..3) |k| {
+        b[k] = @as(f32, @floatCast(p[k]));
+        t[k] = @as(f32, @floatCast(p[k] + sweep[k]));
+        if (!std.math.isFinite(b[k]) or !std.math.isFinite(t[k])) return;
+    };
+    const caps: RoundedCaps = .{ .source = loop, .base = stored[0..n], .top = stored[n..], .normal = normal, .drop = dominantAxis(normal) };
+
+    if (!simpleCaps(caps)) return;
+
+    // For the part of the outline from i to j, the best minimum score and the
+    // apex on edge i-j that gives it. Zero means no acceptable cut.
+    const Part = struct { score: f64, apex: u32 };
+    const parts = try scratch.alloc(Part, n * n);
+    defer scratch.free(parts);
+    for (0..n - 1) |i| parts[i * n + i + 1] = .{ .score = std.math.inf(f64), .apex = 0 };
+    // Prefer added height. Only pay for a second search when the
+    // smallest ear cannot be doubled and the current cut has a needle.
+    for ([_]bool{ false, true }) |by_shape| {
+        if (by_shape and !allow_shape) return;
+        const floor = if (by_shape) 4 * aspect else 4 * lowest;
+        for (2..n) |span| for (0..n - span) |i| {
+            const j = i + span;
+            var best: Part = .{ .score = 0, .apex = 0 };
+            for (i + 1..j) |k| {
+                var score = @min(parts[i * n + k].score, parts[k * n + j].score);
+                // Every triangle has to clear the bar.
+                if (!(score > @max(best.score, floor))) continue;
+                const h, const length = lowestHeight(loop[i], loop[k], loop[j]);
+                if (by_shape and !(h >= 0.999999 * lowest)) continue;
+                score = @min(score, if (by_shape) h / length else h);
+                if (!(score > @max(best.score, floor))) continue;
+                if (caps.supports(@intCast(i), @intCast(k), @intCast(j))) best = .{ .score = score, .apex = @intCast(k) };
+            }
+            parts[i * n + j] = best;
+        };
+        if (parts[n - 1].score != 0) break;
+    } else return;
+
+    var open: [128][2]u32 = undefined;
+    open[0] = .{ 0, @intCast(n - 1) };
+    var count: usize = 1;
+    for (tris) |*t| {
+        count -= 1;
+        const i, const j = open[count];
+        const k = parts[i * n + j].apex;
+        t.* = .{ i, k, j };
+        for ([_][2]u32{ .{ i, k }, .{ k, j } }) |part| if (part[1] - part[0] > 1) {
+            open[count] = part;
+            count += 1;
+        };
+    }
+}
+
+fn simpleCaps(caps: RoundedCaps) bool {
+    var points: [128]Point2 = undefined;
+    for ([_][]const Point3{ caps.source, caps.base, caps.top }) |ring| {
+        for (ring, 0..) |p, i| points[i] = .{ p[(caps.drop + 1) % 3], p[(caps.drop + 2) % 3] };
+        var work = bridge_holes.max_work;
+        bridge_holes.validateSimple(0, points[0..ring.len], false, &work) catch return false;
+    }
+    return true;
+}
+
+/// Append a quarter circle, both ends included, in `steps` equal parts.
+fn testArc(out: *std.ArrayListUnmanaged(Point3), center: Point2, radius: f64, from: f64, turn: f64, steps: usize) !void {
+    for (0..steps + 1) |i| {
+        const angle = std.math.degreesToRadians(from + turn * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps)));
+        try out.append(std.testing.allocator, .{ center[0] + radius * @cos(angle), center[1] + radius * @sin(angle), 0 });
+    }
+}
+
+/// Lowest cap height after checking that the cut still covers the outline:
+/// every outline edge once, every other edge in both directions, same area.
+fn testCut(loop: []const Point3, tris: []const [3]u32) !f64 {
+    const a = std.testing.allocator;
+    var edges: std.AutoHashMapUnmanaged([2]u32, void) = .empty;
+    defer edges.deinit(a);
+    var lowest = std.math.inf(f64);
+    var area: f64 = 0;
+    for (tris) |t| {
+        lowest = @min(lowest, lowestHeight(loop[t[0]], loop[t[1]], loop[t[2]])[0]);
+        const twice = vec.cross(vec.sub(loop[t[1]], loop[t[0]]), vec.sub(loop[t[2]], loop[t[0]]))[2];
+        try std.testing.expect(twice > 0);
+        area += twice / 2;
+        for (0..3) |k| try std.testing.expect(!(try edges.getOrPut(a, .{ t[k], t[(k + 1) % 3] })).found_existing);
+    }
+    var outline: usize = 0;
+    var it = edges.keyIterator();
+    while (it.next()) |e| {
+        if (edges.contains(.{ e[1], e[0] })) continue;
+        try std.testing.expectEqual((e[0] + 1) % loop.len, e[1]);
+        outline += 1;
+    }
+    try std.testing.expectEqual(loop.len, outline);
+    var expected: f64 = 0;
+    for (loop, 0..) |p, i| {
+        const q = loop[(i + 1) % loop.len];
+        expected += (p[0] * q[1] - q[0] * p[1]) / 2;
+    }
+    try std.testing.expectApproxEqRel(expected, area, 1e-9);
+    return @sqrt(lowest);
+}
+
+test "caps with fine fillets are recut without needles" {
+    const a = std.testing.allocator;
+    var loop: std.ArrayListUnmanaged(Point3) = .empty;
+    defer loop.deinit(a);
+    // A concave door rail: two 1.5 mm fillets tangent to 73.5 mm edges.
+    try loop.append(a, .{ -50.7, -12.5, 0 });
+    try testArc(&loop, .{ 22.8, -11 }, 1.5, -90, 90, 16);
+    try loop.appendSlice(a, &.{ .{ 24.3, -7, 0 }, .{ -20.7, -7, 0 }, .{ -20.7, 7, 0 }, .{ 24.3, 7, 0 } });
+    try testArc(&loop, .{ 22.8, 11 }, 1.5, 0, 90, 16);
+    try loop.append(a, .{ -50.7, 12.5, 0 });
+    for ([_]bool{ false, true }) |rounded| {
+        const tris = if (rounded)
+            try triangulateRenderedLoop(a, loop.items, .{ 0, 0, 1 }, .{ 0, 0, 713 })
+        else
+            try triangulateLoopPolicy(a, loop.items, .{ 0, 0, 1 }, true);
+        defer a.free(tris);
+        try std.testing.expect(try testCut(loop.items, tris) < 0.01);
+        try widenCaps(a, loop.items, .{ 0, 0, 1 }, .{ 0, 0, 713 }, tris);
+        try std.testing.expect(try testCut(loop.items, tris) > 0.02);
+    }
+}
+
+test "a filleted cap far from the origin keeps its winding in metres" {
+    const a = std.testing.allocator;
+    // An I section in millimetres, 211 m out, with 12 mm root fillets.
+    var loop: std.ArrayListUnmanaged(Point3) = .empty;
+    defer loop.deinit(a);
+    try loop.appendSlice(a, &.{ .{ -70, -66.5, 0 }, .{ 70, -66.5, 0 }, .{ 70, -58, 0 } });
+    try testArc(&loop, .{ 14.75, -46 }, 12, 270, -90, 16);
+    try testArc(&loop, .{ 14.75, 46 }, 12, 180, -90, 16);
+    try loop.appendSlice(a, &.{ .{ 70, 58, 0 }, .{ 70, 66.5, 0 }, .{ -70, 66.5, 0 }, .{ -70, 58, 0 } });
+    try testArc(&loop, .{ -14.75, 46 }, 12, 90, -90, 16);
+    try testArc(&loop, .{ -14.75, -46 }, 12, 0, -90, 16);
+    try loop.append(a, .{ -70, -58, 0 });
+    for (loop.items) |*p| p.* = .{ 211035.666016787 + p[0], 2638.50515013915 + p[1], 176700.388907153 };
+    var mesh = try tessellateExtrude(a, a, loop.items, .{ 0, 0, 1 }, 20900);
+    defer mesh.deinit();
+    try expectClosed(mesh);
+    for (0..mesh.nt) |t| {
+        var metres: [3]Point3 = undefined;
+        var local: [3]Point3 = undefined;
+        for (&metres, &local, mesh.tris[3 * t ..][0..3]) |*m, *l, index| {
+            l.* = meshPoint(mesh, index);
+            for (0..3) |k| m[k] = @as(f32, @floatCast(l[k] * 0.001));
+        }
+        const before = vec.cross(vec.sub(local[1], local[0]), vec.sub(local[2], local[0]));
+        const after = vec.cross(vec.sub(metres[1], metres[0]), vec.sub(metres[2], metres[0]));
+        try std.testing.expect(vec.dot(before, after) > 0);
+    }
+}
+
+test "caps keep their cut when no needle can be avoided" {
+    const a = std.testing.allocator;
+    // Sound caps, and a real spike whose own corners are the needle.
+    for ([_][]const Point3{
+        &.{ .{ 0, 0, 0 }, .{ 4, 0, 0 }, .{ 4, 1, 0 }, .{ 1, 1, 0 }, .{ 1, 3, 0 }, .{ 0, 3, 0 } },
+        &.{ .{ 0, 0, 0 }, .{ 100, 0, 0 }, .{ 100, 50, 0 }, .{ 200, 50.001, 0 }, .{ 100, 50.002, 0 }, .{ 100, 100, 0 }, .{ 0, 100, 0 } },
+    }) |loop| {
+        const tris = try triangulateLoopPolicy(a, loop, .{ 0, 0, 1 }, true);
+        defer a.free(tris);
+        const before = try a.dupe([3]u32, tris);
+        defer a.free(before);
+        try widenCaps(a, loop, .{ 0, 0, 1 }, .{ 0, 0, 3 }, tris);
+        try std.testing.expectEqualSlices([3]u32, before, tris);
+        _ = try testCut(loop, tris);
+    }
+    // Two 0.5 mm fillets on one 216 mm side. Whatever the cut, some triangle
+    // is as low as an ear between two arc steps.
+    var loop: std.ArrayListUnmanaged(Point3) = .empty;
+    defer loop.deinit(a);
+    try loop.appendSlice(a, &.{ .{ -108, -13.8, 0 }, .{ 108, -13.8, 0 } });
+    try testArc(&loop, .{ 107.5, 6.7 }, 0.5, 0, 90, 16);
+    try testArc(&loop, .{ -107.5, 6.7 }, 0.5, 90, 90, 16);
+    const tris = try triangulateLoopPolicy(a, loop.items, .{ 0, 0, 1 }, true);
+    defer a.free(tris);
+    const lowest = try testCut(loop.items, tris);
+    try widenCaps(a, loop.items, .{ 0, 0, 1 }, .{ 0, 0, 6.5 }, tris);
+    try std.testing.expect(try testCut(loop.items, tris) >= lowest * 0.999999);
+    for (tris) |tri| {
+        const h, const length = lowestHeight(loop.items[tri[0]], loop.items[tri[1]], loop.items[tri[2]]);
+        try std.testing.expect(h > 0.01 * 0.01 * length);
+    }
 }
 
 /// A closed triangle index buffer alone cannot prove that a rounded ring
