@@ -47,9 +47,7 @@ const DirEdge = struct {
     edge: u32,
 
     fn less(_: void, a: DirEdge, b: DirEdge) bool {
-        if (a.u != b.u) return a.u < b.u;
-        if (a.v != b.v) return a.v < b.v;
-        return a.edge < b.edge;
+        return undirKey(a.u, a.v) < undirKey(b.u, b.v);
     }
 };
 
@@ -263,8 +261,6 @@ pub fn recutFaceted(
     errdefer alloc.free(tris);
     var total_flips: usize = 0;
 
-    const has_face_ids = tri_faces.len == nt;
-
     // Map each referenced vertex to its exact binary32 position ID so we never
     // introduce a diagonal that becomes duplicate or zero-length after welding.
     const pos_ids = try alloc.alloc(u32, verts.len);
@@ -330,26 +326,7 @@ pub fn recutFaceted(
     defer alloc.free(twins);
     @memset(twins, none);
 
-    const active_edges = dir_edges[0..dir_len];
-    std.mem.sortUnstable(DirEdge, active_edges, {}, DirEdge.less);
-
-    var idx: usize = 0;
-    while (idx < active_edges.len) {
-        const u = active_edges[idx].u;
-        const v = active_edges[idx].v;
-        var end = idx + 1;
-        while (end < active_edges.len and active_edges[end].u == u and active_edges[end].v == v) : (end += 1) {}
-        defer idx = end;
-        if (end - idx != 1 or u >= v) continue;
-        const opp = findUniqueEdge(active_edges, v, u) orelse continue;
-        const e = active_edges[idx].edge;
-        const ti = e / 3;
-        const tj = opp / 3;
-        if (ti == tj) continue;
-        if (has_face_ids and tri_faces[ti] != tri_faces[tj]) continue;
-        twins[e] = opp;
-        twins[opp] = e;
-    }
+    buildTwins(dir_edges[0..dir_len], twins, if (tri_faces.len == nt) tri_faces else &.{});
 
     const visited = try alloc.alloc(bool, nt);
     defer alloc.free(visited);
@@ -630,21 +607,38 @@ pub fn recutFaceted(
     return tris;
 }
 
-fn findUniqueEdge(edges: []const DirEdge, u: u32, v: u32) ?u32 {
-    var lo: usize = 0;
-    var hi: usize = edges.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const e = edges[mid];
-        if (e.u < u or (e.u == u and e.v < v)) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
+/// Group both directions in one sort. Count every incident triangle before
+/// applying face restrictions: a third user on another face still forbids a
+/// flip. Equal keys need no tie-break since only opposite pairs can match.
+fn buildTwins(edges: []DirEdge, twins: []u32, faces: []const u32) void {
+    std.mem.sortUnstable(DirEdge, edges, {}, DirEdge.less);
+    var i: usize = 0;
+    while (i < edges.len) {
+        const a = edges[i];
+        const key = undirKey(a.u, a.v);
+        var end = i + 1;
+        while (end < edges.len and undirKey(edges[end].u, edges[end].v) == key) end += 1;
+        defer i = end;
+        if (end - i != 2) continue;
+        const b = edges[i + 1];
+        if (a.u == a.v or a.u != b.v or a.v != b.u or a.edge / 3 == b.edge / 3) continue;
+        if (faces.len != 0 and faces[a.edge / 3] != faces[b.edge / 3]) continue;
+        twins[a.edge] = b.edge;
+        twins[b.edge] = a.edge;
     }
-    if (lo >= edges.len or edges[lo].u != u or edges[lo].v != v) return null;
-    if (lo + 1 < edges.len and edges[lo + 1].u == u and edges[lo + 1].v == v) return null;
-    return edges[lo].edge;
+}
+
+test "a third user on another face rules out a twin" {
+    var edges = [_]DirEdge{
+        .{ .u = 0, .v = 1, .edge = 0 },
+        .{ .u = 2, .v = 3, .edge = 1 },
+        .{ .u = 1, .v = 0, .edge = 3 },
+        .{ .u = 3, .v = 2, .edge = 4 },
+        .{ .u = 0, .v = 1, .edge = 6 },
+    };
+    var twins: [9]u32 = @splat(none);
+    buildTwins(&edges, &twins, &.{ 0, 0, 1 });
+    try std.testing.expectEqualSlices(u32, &.{ none, 4, none, none, 1, none, none, none, none }, &twins);
 }
 
 /// Recut cap diagonals of a large simple extrusion (`loop.len > 128`, beyond
@@ -727,21 +721,7 @@ pub fn recutLargeCap(
     defer alloc.free(twins);
     @memset(twins, none);
 
-    std.mem.sortUnstable(DirEdge, dir_edges, {}, DirEdge.less);
-    var idx: usize = 0;
-    while (idx < dir_edges.len) {
-        const u = dir_edges[idx].u;
-        const v = dir_edges[idx].v;
-        var end = idx + 1;
-        while (end < dir_edges.len and dir_edges[end].u == u and dir_edges[end].v == v) : (end += 1) {}
-        defer idx = end;
-        if (end - idx != 1 or u >= v) continue;
-        const opp = findUniqueEdge(dir_edges, v, u) orelse continue;
-        const e = dir_edges[idx].edge;
-        if (e / 3 == opp / 3) continue;
-        twins[e] = opp;
-        twins[opp] = e;
-    }
+    buildTwins(dir_edges, twins, &.{});
 
     const in_queue = try alloc.alloc(bool, edge_count);
     defer alloc.free(in_queue);
