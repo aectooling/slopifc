@@ -201,50 +201,122 @@ fn writeTypeCounts(file: *const IfcFile, w: *std.Io.Writer) !void {
 }
 
 fn writeEntities(file: *const IfcFile, w: *std.Io.Writer, format: Format, groups: []const Groups) !void {
-    const color_mod = host.color;
-    const heap = host.geom.targetAllocator();
-    var arena = std.heap.ArenaAllocator.init(heap);
+    var arena = std.heap.ArenaAllocator.init(host.geom.targetAllocator());
     defer arena.deinit();
-    var color_index = try color_mod.ColorIndex.build(file, arena.allocator());
-    var row_args: std.heap.ArenaAllocator = .init(heap);
-    defer row_args.deinit();
-
+    const colors = try host.color.ColorIndex.build(file, arena.allocator());
+    const rows = Rows{ .file = file, .format = format, .groups = groups, .colors = &colors };
     try w.writeAll("  \"entities\": [");
-    for (0..file.instanceCount()) |i| {
-        const inst = file.instanceAt(i);
-        if (i != 0) try w.writeByte(',');
-        try w.writeAll("\n    {");
-        switch (format) {
-            .legacy => try w.print("\"id\": {d}, \"type\": ", .{inst.id}),
-            .exact_integers_v2 => try w.print("\"id\": \"{d}\", \"type\": ", .{inst.id}),
-        }
-        try common.writeJsonString(w, inst.type_name);
-        try w.writeAll(", \"args\": ");
-        // Typed mesh types have empty `.args`; materialize before writing.
-        const args = if (inst.args.len == 0) blk: {
-            _ = row_args.reset(.retain_capacity);
-            break :blk (try file.materializeTypedArgsAt(row_args.allocator(), i)) orelse inst.args;
-        } else inst.args;
-        try writeArgList(w, args, format);
-
-        // Per-entity material for IfcElement descendants only.
-        try w.writeAll(", \"material\": ");
-        if (groups[file.typeIdAt(i)].isElement(inst)) {
-            if (color_index.colorFor(file, inst.id)) |c| {
-                try w.writeAll("{\"name\":");
-                try common.writeJsonString(w, c.name);
-                try w.print(",\"color\":[{d},{d},{d},{d}]", .{ c.r, c.g, c.b, c.a });
-                try w.writeByte('}');
-            } else {
-                try w.writeAll("null");
-            }
-        } else {
-            try w.writeAll("null");
-        }
-        try w.writeByte('}');
-    }
+    if (!try rows.writeParallel(w)) try rows.writeRange(w, 0, file.instanceCount());
     if (file.instanceCount() != 0) try w.writeByte('\n');
     try w.writeAll("  ]\n");
+}
+
+const Rows = struct {
+    file: *const IfcFile,
+    format: Format,
+    groups: []const Groups,
+    colors: *const host.color.ColorIndex,
+
+    fn writeRange(self: Rows, w: *std.Io.Writer, first: usize, end: usize) !void {
+        for (first..end) |i| {
+            const inst = self.file.instanceAt(i);
+            if (i != 0) try w.writeByte(',');
+            try w.writeAll("\n    {");
+            switch (self.format) {
+                .legacy => try w.print("\"id\": {d}, \"type\": ", .{inst.id}),
+                .exact_integers_v2 => try w.print("\"id\": \"{d}\", \"type\": ", .{inst.id}),
+            }
+            try common.writeJsonString(w, inst.type_name);
+            try w.writeAll(", \"args\": ");
+            try self.writeRowArgs(w, i, inst.args);
+
+            try w.writeAll(", \"material\": ");
+            if (self.groups[self.file.typeIdAt(i)].isElement(inst)) {
+                if (self.colors.colorFor(self.file, inst.id)) |c| {
+                    try w.writeAll("{\"name\":");
+                    try common.writeJsonString(w, c.name);
+                    try w.print(",\"color\":[{d},{d},{d},{d}]", .{ c.r, c.g, c.b, c.a });
+                    try w.writeAll("}}");
+                    continue;
+                }
+            }
+            try w.writeAll("null}");
+        }
+    }
+
+    fn writeRowArgs(self: Rows, w: *std.Io.Writer, row: usize, args: []const Argument) !void {
+        const file = self.file;
+        if (args.len != 0 or file.record_store != null or row >= file.typed_slots.items.len)
+            return writeArgList(w, args, self.format);
+        const slot = file.typed_slots.items[row];
+        switch (slot.kind) {
+            .none => try w.writeAll("[]"),
+            .polyloop, .face => {
+                // Stream the original columns. A face can have arbitrarily many
+                // bounds, so don't expand its references into temporary Arguments.
+                const offsets = if (slot.kind == .face) file.face_off.items else file.poly_loop_off.items;
+                const refs = if (slot.kind == .face) file.face_refs.items else file.poly_loop_refs.items;
+                try w.writeAll("[[");
+                for (refs[offsets[slot.idx]..offsets[slot.idx + 1]], 0..) |id, i| {
+                    if (i != 0) try w.writeAll(", ");
+                    try writeRef(w, id, self.format);
+                }
+                try w.writeAll("]]");
+            },
+            .point, .face_outer_bound => {
+                // At most three coordinates and their list, or two bound
+                // arguments. Reuse the reader's exact integer reconstruction.
+                var storage: [4]Argument = undefined;
+                var scratch = std.heap.FixedBufferAllocator.init(std.mem.asBytes(&storage));
+                const typed = try file.materializeTypedArgsAt(scratch.allocator(), row);
+                try writeArgList(w, typed orelse args, self.format);
+            },
+        }
+    }
+
+    const batch = 2048;
+    const ordered = @import("ordered_writer.zig");
+    const Batch = struct {
+        rows: Rows,
+        first: usize,
+        end: usize,
+
+        pub fn write(self: *const Batch, w: *std.Io.Writer) !void {
+            try self.rows.writeRange(w, self.first, self.end);
+        }
+    };
+
+    fn writeParallel(self: Rows, w: *std.Io.Writer) !bool {
+        if (comptime @import("builtin").single_threaded) return false;
+        // Only fully parsed files and indexed material reads are independent.
+        if (self.file.record_store != null or !self.colors.use_index or host.ifc_file.currentLive() != null) return false;
+        const limit = @min(ordered.max_workers, self.file.instanceCount() / (8 * batch));
+        if (limit < 2) return false;
+        return self.writeBatches(w, @import("tess.zig").threadCount(limit));
+    }
+
+    fn writeBatches(self: Rows, w: *std.Io.Writer, workers: usize) !bool {
+        var output = ordered.OrderedWriter(Batch).init(w, host.geom.targetAllocator(), workers) orelse return false;
+        defer output.deinit();
+        const count = self.file.instanceCount();
+        var first: usize = 0;
+        while (first < count) {
+            const job = try output.acquire();
+            const end = first + @min(count - first, batch);
+            job.* = .{ .rows = self, .first = first, .end = end };
+            output.submit();
+            first = end;
+        }
+        try output.flush();
+        return true;
+    }
+};
+
+fn writeRef(w: *std.Io.Writer, id: u64, format: Format) !void {
+    switch (format) {
+        .legacy => try w.print("{{\"_ref\":{d}}}", .{id}),
+        .exact_integers_v2 => try w.print("{{\"_ref\":\"{d}\"}}", .{id}),
+    }
 }
 
 fn writeArgList(w: *std.Io.Writer, args: []const Argument, format: Format) !void {
@@ -271,10 +343,7 @@ fn writeArg(w: *std.Io.Writer, v: *const ArgumentValue, format: Format) !void {
             try common.writeJsonString(w, e);
             try w.writeByte('}');
         },
-        .ref_ => |r| switch (format) {
-            .legacy => try w.print("{{\"_ref\":{d}}}", .{r}),
-            .exact_integers_v2 => try w.print("{{\"_ref\":\"{d}\"}}", .{r}),
-        },
+        .ref_ => |r| try writeRef(w, r, format),
         .binary => |b| {
             try w.writeAll("{\"_binary\":{\"hex\":\"");
             for (b.data) |byte| try w.print("{X:0>2}", .{byte});
@@ -301,7 +370,7 @@ fn writeArg(w: *std.Io.Writer, v: *const ArgumentValue, format: Format) !void {
     }
 }
 
-/// NaN/Inf → null (invalid JSON numbers).
+/// Non-finite values are not JSON numbers.
 fn writeReal(w: *std.Io.Writer, r: f64) !void {
     if (std.math.isNan(r) or std.math.isInf(r)) {
         try w.writeAll("null");
@@ -336,6 +405,69 @@ fn serializeSample(a: std.mem.Allocator) ![]u8 {
     defer aw.deinit();
     try write(&file, &aw.writer);
     return try aw.toOwnedSlice();
+}
+
+test "JSON: bounded row scratch and streamed references match materialized typed arguments" {
+    const a = std.testing.allocator;
+    const doc = host.step_fixture.document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((9007199254740993,-9223372036854775808,3.0));",
+        "#2=IFCFACEOUTERBOUND(#3,.T.);",
+        "#3=IFCPOLYLOOP((#1,#2,#3,#18446744073709551615));",
+        "#4=IFCFACE((#2,#3,#1,#2,#18446744073709551615));",
+    });
+    var file = try parser.parseBytes(a, doc, "typed");
+    defer file.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_]Format{ .legacy, .exact_integers_v2 }) |format| {
+        const rows = Rows{ .file = &file, .format = format, .groups = &.{}, .colors = &.{} };
+        for (0..file.instanceCount()) |i| {
+            const args = (try file.materializeTypedArgsAt(arena.allocator(), i)) orelse return error.ExpectedTypedRow;
+            var reference = std.Io.Writer.Allocating.init(a);
+            defer reference.deinit();
+            try writeArgList(&reference.writer, args, format);
+            var actual = std.Io.Writer.Allocating.init(a);
+            defer actual.deinit();
+            try rows.writeRowArgs(&actual.writer, i, file.instanceAt(i).args);
+            try std.testing.expectEqualStrings(reference.written(), actual.written());
+        }
+    }
+}
+
+test "JSON: ordered batches stream oversized rows once and stop workers on writer failure" {
+    if (comptime @import("builtin").single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const doc = host.step_fixture.document("IFC4", &.{"#1=IFCFOO($);"});
+    const split = std.mem.indexOf(u8, doc, "#1=").?;
+    var source = std.Io.Writer.Allocating.init(a);
+    defer source.deinit();
+    try source.writer.writeAll(doc[0..split]);
+    for (2..Rows.batch * 16 + 2) |id| {
+        if (id == Rows.batch + 3) {
+            try source.writer.print("#{d}=IFCFOO('", .{id});
+            try source.writer.splatByteAll('x', Rows.ordered.buffer_size + 1);
+            try source.writer.writeAll("');\n");
+        } else try source.writer.print("#{d}=IFCCARTESIANPOINT(({d},2.,3.));\n", .{ id, id });
+    }
+    try source.writer.writeAll(doc[split..]);
+    var file = try parser.parseBytes(a, source.written(), "batches");
+    defer file.deinit();
+    const groups = try a.alloc(Groups, file.types.count());
+    defer a.free(groups);
+    Groups.classify(&file, groups);
+    for ([_]Format{ .legacy, .exact_integers_v2 }) |format| {
+        const rows = Rows{ .file = &file, .format = format, .groups = groups, .colors = &.{} };
+        var reference = std.Io.Writer.Allocating.init(a);
+        defer reference.deinit();
+        try rows.writeRange(&reference.writer, 0, file.instanceCount());
+        var result = std.Io.Writer.Allocating.init(a);
+        defer result.deinit();
+        try std.testing.expect(try rows.writeBatches(&result.writer, 2));
+        try std.testing.expectEqualStrings(reference.written(), result.written());
+        var tiny: [16]u8 = undefined;
+        var failing = std.Io.Writer.fixed(&tiny);
+        try std.testing.expectError(error.WriteFailed, rows.writeBatches(&failing, 2));
+    }
 }
 
 test "JSON: entity count and types survive decoding" {
