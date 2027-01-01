@@ -31,6 +31,28 @@ describe('WASM package smoke', () => {
     } finally { model.close() }
   })
 
+  it('converts IFC4X2 mesh files without changing the schema of live reads', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const input = (schema: string) => new TextEncoder().encode(wall.toString('utf8').replace("'IFC4'", "'" + schema + "'"))
+    const model = await runtime.open(input('IFC4X2'))
+    try {
+      const opaque = model.getOpenDiagnostics().opaqueCount
+      expect(opaque).toBeGreaterThan(0)
+      for (const format of ['obj', 'glb'] as const) {
+        const result = await model.convert({ format, geometry: { diagnostics: 'best_effort' } })
+        expect(result.stats?.exported).toBe(1)
+        expect(result.report?.counts.products.failed).toBe(0)
+        expect(result.output.byteLength).toBeGreaterThan(0)
+      }
+      expect(model.getSchema()).toBe('IFC4X2')
+      expect(model.getOpenDiagnostics().opaqueCount).toBe(opaque)
+      expect(model.getEntities().get(20)?.getString(2)).toBe('Wall')
+      await expect(model.prepare({ render: {} })).rejects.toThrow(/unsupported IFC schema/)
+    } finally { model.close() }
+    await expect(runtime.convert(input('IFC4X2'), { format: 'json' })).rejects.toThrow(/unsupported IFC schema/)
+    await expect(runtime.convert(input('IFC4X3_RC2'), { format: 'glb' })).rejects.toThrow(/unsupported IFC schema/)
+  })
+
   it('converts to GLB and round-trips IFC output', async () => {
     const runtime = await createSlopIfc({ wasmBinary })
     const glb = await runtime.convert(wall, { format: 'glb' })
