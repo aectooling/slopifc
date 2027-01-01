@@ -967,9 +967,85 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             item_ids: *std.ArrayListUnmanaged(u64),
         };
 
+        /// Replace an interleaved input chunk by its positions, in `scratch`.
+        fn stagePositions(allocator: std.mem.Allocator, scratch: *ReusableScratchAllocator, vertices: *ChunkedRenderList(f32), chunk: usize, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError![]const f32 {
+            const original = vertices.chunks.items[chunk];
+            scratch.restart();
+            // Original normals are discarded. Only stage xyz, so even a
+            // million disjoint triangles fit in the 96 MiB arena.
+            const positions = try scratch.allocator().alloc(f32, vertices.used.items[chunk] / 2);
+            for (0..positions.len / 3) |i| {
+                if (i % 1024 == 0) if (cancellation) |token| if (token.load(.monotonic) != 0) return error.Cancelled;
+                @memcpy(positions[3 * i ..][0..3], original[6 * i ..][0..3]);
+            }
+            vertices.budget.release(original.len * @sizeOf(f32));
+            allocator.free(original);
+            vertices.chunks.items[chunk] = &.{};
+            return positions;
+        }
+
+        /// Shade the meshes of one input chunk on several threads, into the same
+        /// places with the same bits as `shadeCreases` does alone. Returns false
+        /// with nothing changed if the chunk is small. The arena grows no more
+        /// than it does for one mesh at a time.
+        fn shadeChunk(allocator: std.mem.Allocator, scratch: *ReusableScratchAllocator, vertices: *ChunkedRenderList(f32), output: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, src_chunks: []const u32, target: usize, instancing: bool, threads: usize, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError!bool {
+            const crease = @import("crease_normals.zig");
+            var jobs: std.ArrayListUnmanaged(crease.Job) = .empty;
+            defer jobs.deinit(allocator);
+            const Row = struct { geometry: u32, job: u32 };
+            var rows: std.ArrayListUnmanaged(Row) = .empty;
+            defer rows.deinit(allocator);
+            var masters: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+            defer masters.deinit(allocator);
+            for (src_chunks, 0..) |chunk, g| {
+                if (chunk != target) continue;
+                if (cancellation) |token| if (token.load(.monotonic) != 0) return error.Cancelled;
+                const base = columns.vertex_offsets.items[g];
+                var job: u32 = @intCast(jobs.items.len);
+                if (instancing) {
+                    const entry = masters.getOrPut(allocator, base) catch return false;
+                    if (entry.found_existing) job = entry.value_ptr.* else entry.value_ptr.* = job;
+                }
+                rows.append(allocator, .{ .geometry = @intCast(g), .job = job }) catch return false;
+                if (job == jobs.items.len) jobs.append(allocator, .{
+                    .base = base,
+                    .vertex_count = columns.vertex_counts.items[g],
+                    .indices = indices.chunks.items[columns.index_chunk_indices.items[g]][columns.index_offsets.items[g]..][0..columns.index_counts.items[g]],
+                }) catch return false;
+            }
+            // A second arena chunk reserves all that its limit leaves. So shade as
+            // many meshes at once as fit beside the positions in the first.
+            const position_bytes = vertices.used.items[target] / 2 * @sizeOf(f32);
+            const alignment_slack = 64;
+            const spare = scratch.chunk_bytes -| position_bytes -| alignment_slack;
+            const corners = crease.Batch.capacity(jobs.items, threads, spare) orelse return false;
+            const positions = try stagePositions(allocator, scratch, vertices, target, cancellation);
+            const shading: crease.Scratch = try .init(scratch.allocator(), corners, cancellation);
+            var done: usize = 0;
+            while (done < jobs.items.len) {
+                const batch: crease.Batch = .init(jobs.items[done..], shading, positions, threads);
+                try batch.prepare();
+                for (batch.jobs) |*job| {
+                    const slot = try output.reserve(job.size);
+                    job.out = slot.items;
+                    job.out_chunk = slot.chunk_index;
+                    job.out_vertex = slot.offset / 6;
+                }
+                try batch.write();
+                done += batch.jobs.len;
+            }
+            for (rows.items) |row| {
+                const job = jobs.items[row.job];
+                columns.vertex_chunk_indices.items[row.geometry] = job.out_chunk;
+                columns.vertex_offsets.items[row.geometry] = job.out_vertex;
+                columns.vertex_counts.items[row.geometry] = @intCast(job.size / 6);
+            }
+            return true;
+        }
+
         // Creases belong to shading, not the source topology. Run only after
         // the final geometry proofs and alias compacted masters just once.
-        fn shadeCreases(allocator: std.mem.Allocator, scratch: *ReusableScratchAllocator, vertices: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, instancing: bool, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError!void {
+        fn shadeCreases(allocator: std.mem.Allocator, scratch: *ReusableScratchAllocator, vertices: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, instancing: bool, threads: usize, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError!void {
             var output = ChunkedRenderList(f32).init(allocator, vertices.budget);
             errdefer output.deinit();
             output.chunk_bytes = vertices.chunk_bytes;
@@ -988,8 +1064,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             const src_chunks = try allocator.dupe(u32, columns.vertex_chunk_indices.items);
             defer allocator.free(src_chunks);
             for (0..vertices.chunks.items.len) |target_chunk| {
-                const original = vertices.chunks.items[target_chunk];
-                if (original.len == 0) continue;
+                if (vertices.chunks.items[target_chunk].len == 0) continue;
+                if (threaded and threads > 1 and try shadeChunk(allocator, scratch, vertices, &output, indices, columns, src_chunks, target_chunk, instancing, threads, cancellation)) continue;
                 var staged = false;
                 var source: []const f32 = &.{};
                 for (src_chunks, 0..) |chunk, g| {
@@ -1008,18 +1084,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     }
                     if (!staged) {
                         staged = true;
-                        scratch.restart();
-                        // Original normals are discarded. Only stage xyz, so even a
-                        // million disjoint triangles fit in the 96 MiB arena.
-                        const positions = try scratch.allocator().alloc(f32, vertices.used.items[target_chunk] / 2);
-                        for (0..positions.len / 3) |i| {
-                            if (i % 1024 == 0) if (cancellation) |token| if (token.load(.monotonic) != 0) return error.Cancelled;
-                            @memcpy(positions[3 * i ..][0..3], original[6 * i ..][0..3]);
-                        }
-                        source = positions;
-                        vertices.budget.release(original.len * @sizeOf(f32));
-                        allocator.free(original);
-                        vertices.chunks.items[target_chunk] = &.{};
+                        source = try stagePositions(allocator, scratch, vertices, target_chunk, cancellation);
                         shading = try .init(scratch.allocator(), max_indices[target_chunk], cancellation);
                     }
                     const fields = source[3 * @as(usize, base) ..][0 .. 3 * @as(usize, columns.vertex_counts.items[g])];
@@ -2234,6 +2299,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             representation_map_id: u64,
             item_id: u64,
             sampling_level: u8,
+            anchored: bool,
         };
 
         fn appendChecked(comptime T: type, abi_allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged(T), value: T) RenderBuildError!void {
@@ -3417,6 +3483,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                         .representation_map_id = reference_map orelse group.representation_map_id orelse 0,
                         .item_id = group.item_id,
                         .sampling_level = group.map_sampling_level orelse 0,
+                        .anchored = group.map_anchored,
                     };
                     const sharing = if (reference_map != null) &reference_geometry else &shared_geometry;
                     const cached_geometry = if (can_share_structural)
@@ -4213,7 +4280,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             if (compact_geometry) try compactMaterials(abi_allocator, temp_instances.items, &materials);
             if (compact_geometry or instancing) try compactGeometry(abi_allocator, temp_instances.items, vertex_stride, &vertex_data, &indices, geometry_columns, instancing);
             if (include_normals and flags & prepare_flag_crease_normals != 0) {
-                shadeCreases(abi_allocator, product_scratch, &vertex_data, &indices, geometry_columns, instancing, cancellation) catch |err| {
+                const threads: usize = if (!threaded) 1 else if (context.execution.workers != 0) context.execution.workers else std.Thread.getCpuCount() catch 1;
+                shadeCreases(abi_allocator, product_scratch, &vertex_data, &indices, geometry_columns, instancing, threads, cancellation) catch |err| {
                     const limited = product_scratch.last_failure_was_limit or (if (backing_limit) |flag| flag.* else false);
                     if (err == error.GeometryTooLarge or (err == error.OutOfMemory and limited)) {
                         if (report) |observed| observed.fatal(.resource_limit);
@@ -4518,11 +4586,83 @@ test "shadeCreases does not revisit geometries spilled into later output chunks"
         .bounds = &bounds,
         .item_ids = &item_ids,
     };
-    try render.shadeCreases(a, &scratch, &vertices, &indices, cols, false, null);
+    try render.shadeCreases(a, &scratch, &vertices, &indices, cols, false, 1, null);
     for (v_counts.items, 0..) |vc, g| {
         try std.testing.expectEqual(@as(u32, 6), vc);
         const chunk = vertices.chunks.items[v_chunks.items[g]];
         try std.testing.expect(@as(usize, v_offsets.items[g] + vc) * 6 <= chunk.len);
+    }
+}
+
+test "shadeCreases places the same bits on one thread and on several" {
+    if (!threaded) return error.SkipZigTest;
+    const render = Implementation(struct {}, struct {});
+    const a = std.testing.allocator;
+    const Model = struct {
+        budget: render.RenderByteBudget = .{ .limit_bytes = 64 * 1024 * 1024 },
+        vertices: render.ChunkedRenderList(f32) = undefined,
+        indices: render.ChunkedRenderList(u32) = undefined,
+        columns: [6]std.ArrayListUnmanaged(u32) = @splat(.empty),
+
+        fn shade(self: *@This(), arena: std.mem.Allocator, instancing: bool, threads: usize) !void {
+            self.vertices = .init(a, &self.budget);
+            self.vertices.chunk_bytes = 1024 * 1024;
+            self.indices = .init(a, &self.budget);
+            self.indices.chunk_bytes = 1024 * 1024;
+            var prng = std.Random.DefaultPrng.init(17);
+            const random = prng.random();
+            for (0..120) |m| {
+                // Every third mesh repeats the one before it.
+                if (instancing and m % 3 == 2) {
+                    for (&self.columns) |*column| try column.append(arena, column.getLast());
+                    continue;
+                }
+                const side: u32 = 20 + random.uintLessThan(u32, 30);
+                const slot = try self.vertices.reserve(6 * side * side);
+                const base = slot.offset / 6;
+                for (0..side * side) |i| slot.items[6 * i ..][0..6].* = .{ @floatFromInt(i % side), @floatFromInt(i / side), random.float(f32), 0, 0, 1 };
+                const tris = try self.indices.reserve(6 * (side - 1) * (side - 1));
+                for (0..(side - 1) * (side - 1)) |cell| {
+                    const i: u32 = @intCast(base + cell / (side - 1) * side + cell % (side - 1));
+                    tris.items[6 * cell ..][0..6].* = .{ i, i + 1, i + side, i + side, i + 1, i + side + 1 };
+                }
+                for (&self.columns, [_]u32{ slot.chunk_index, base, side * side, tris.chunk_index, tris.offset, @intCast(tris.items.len) }) |*column, value| try column.append(arena, value);
+            }
+            const first_bytes = 2 * 1024 * 1024;
+            var scratch = ReusableScratchAllocator.initInTwo(a, 32 * 1024 * 1024, first_bytes);
+            defer scratch.deinit();
+            // Several threads must not reserve the second chunk either.
+            defer std.debug.assert(scratch.high_water_bytes == first_bytes);
+            try render.shadeCreases(a, &scratch, &self.vertices, &self.indices, .{
+                .vertex_chunk_indices = &self.columns[0],
+                .vertex_offsets = &self.columns[1],
+                .vertex_counts = &self.columns[2],
+                .index_chunk_indices = &self.columns[3],
+                .index_offsets = &self.columns[4],
+                .index_counts = &self.columns[5],
+                .bounds = undefined,
+                .item_ids = undefined,
+            }, instancing, threads, null);
+        }
+    };
+    for ([_]bool{ false, true }) |instancing| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var one: Model = .{};
+        defer one.vertices.deinit();
+        defer one.indices.deinit();
+        try one.shade(arena.allocator(), instancing, 1);
+        var several: Model = .{};
+        defer several.vertices.deinit();
+        defer several.indices.deinit();
+        try several.shade(arena.allocator(), instancing, 5);
+        for (one.columns, several.columns) |x, y| try std.testing.expectEqualSlices(u32, x.items, y.items);
+        try std.testing.expect(one.vertices.chunks.items.len > 2);
+        try std.testing.expectEqualSlices(u32, one.vertices.used.items, several.vertices.used.items);
+        for (one.vertices.chunks.items, several.vertices.chunks.items, one.vertices.used.items) |x, y, used|
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(x[0..used]), std.mem.sliceAsBytes(y[0..used]));
+        for (one.indices.chunks.items, several.indices.chunks.items, one.indices.used.items) |x, y, used|
+            try std.testing.expectEqualSlices(u32, x[0..used], y[0..used]);
     }
 }
 
@@ -4672,9 +4812,9 @@ test "crease shading replaces a shared upload within a one-chunk output budget" 
         .item_ids = undefined,
     };
     var cancel = std.atomic.Value(u32).init(1);
-    try std.testing.expectError(error.Cancelled, render.shadeCreases(a, &scratch, &vertices, &indices, columns, true, &cancel));
+    try std.testing.expectError(error.Cancelled, render.shadeCreases(a, &scratch, &vertices, &indices, columns, true, 1, &cancel));
     cancel.store(0, .monotonic);
-    try render.shadeCreases(a, &scratch, &vertices, &indices, columns, true, &cancel);
+    try render.shadeCreases(a, &scratch, &vertices, &indices, columns, true, 1, &cancel);
     try std.testing.expectEqual([_]u32{ 6, 6 }, counts);
     try std.testing.expectEqual(1, vertices.chunks.items.len);
     try std.testing.expectEqual(budget.limit_bytes, budget.high_water_bytes);

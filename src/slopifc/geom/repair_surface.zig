@@ -6,7 +6,9 @@
 //! - a hole with a corner just outside the outer bound.
 //!
 //! The face keeps the region that its bounds wind around once. The lobe goes,
-//! and the hole becomes a notch. Edges that run back over themselves cancel.
+//! and the hole becomes a notch. A hole that passes through the outer bound in
+//! several places can leave several pieces, and each one becomes a face.
+//! Edges that run back over themselves cancel.
 //! Four-sided faces that stand on a changed edge, between two changed faces,
 //! are cut at the same points, so that they still meet. The parts that stand
 //! on a lobe go with it only if such faces enclose the whole lobe. Otherwise
@@ -18,6 +20,9 @@
 //! endpoints if both vertex fans allow it. No point is repositioned. A
 //! face stays as authored, and stays reported, if an opening would vanish, if
 //! more than a sliver would go, or if anything else uses its records.
+//!
+//! An outline that encloses two real parts is not an overshoot. See
+//! repair_surface_pinch.zig.
 const std = @import("std");
 const strip = @import("repair_strip.zig");
 const parser = @import("../parser/parser.zig");
@@ -30,17 +35,17 @@ const A = std.mem.Allocator;
 const V3 = [3]f64;
 
 /// Greatest mean width of everything that one face loses, in metres.
-const max_width_metres = 1e-3;
+pub const max_width_metres = 1e-3;
 /// Greatest part of the smallest changed bound that a face loses.
 const max_area_part = 0.01;
 /// Points of a face lie within this distance of its plane, and a new point
 /// keeps this distance from every other. In metres.
-const tolerance_metres = 1e-5;
+pub const tolerance_metres = 1e-5;
 const max_edges = 4096;
 /// Orientations below this part of the squared extent are rounding of f128.
 const uncertain = 1e-30;
 
-pub const Stats = struct { samples: usize = 0, contracted: usize = 0 };
+pub const Stats = struct { samples: usize = 0, contracted: usize = 0, pinched: usize = 0, pieces: usize = 0 };
 
 /// Append one replacement for each changed record, followed by the records
 /// that it adds. They live in `allocator`, which is expected to be an arena.
@@ -50,8 +55,10 @@ pub fn collect(file: *const IfcFile, allocator: A, patches: *std.ArrayList(Patch
     if (file.record_store != null or file.sources.items.len != file.instanceCount()) return error.InvalidOptions;
     const metres = units.resolveLengthStrict(file) orelse return stats;
     if (!(metres > 0 and std.math.isFinite(metres))) return stats;
+    // Each set once. A divided prism is complete, and has its patches.
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer seen.deinit(file.allocator);
+    stats.pinched = try @import("repair_surface_pinch.zig").collect(file, allocator, patches, next_id, incoming, metres, &seen);
     var models = file.byType("IFCFACEBASEDSURFACEMODEL");
     while (models.next()) |model| {
         for (model.listAt(0) orelse continue) |member| {
@@ -73,6 +80,7 @@ pub fn collect(file: *const IfcFile, allocator: A, patches: *std.ArrayList(Patch
                 }
                 next_id.* = job.next;
                 stats.samples += job.samples;
+                stats.pieces += job.pieces.items.len;
                 stats.contracted += job.removed.count();
             }
         }
@@ -97,7 +105,7 @@ const Span = [2]?u64;
 const Trim = struct { from: Key, spans: []const Span };
 
 /// One face set. Its patches are used together or not at all.
-const Job = struct {
+pub const Job = struct {
     file: *const IfcFile,
     a: A,
     incoming: []const u32,
@@ -108,14 +116,17 @@ const Job = struct {
     changed: std.AutoHashMapUnmanaged(u64, void) = .empty,
     removed: strip.Removed = .empty,
     samples: usize = 0,
+    /// Faces for further pieces of the changed ones, and their records.
+    pieces: std.ArrayList(u64) = .empty,
+    records: std.ArrayList(u8) = .empty,
     /// How many unchanged four-sided faces stand on each edge.
     walls: std.AutoHashMapUnmanaged([2]Key, u32) = .empty,
 
-    fn private(self: *const Job, id: u64) bool {
+    pub fn private(self: *const Job, id: u64) bool {
         return self.incoming[self.file.rowById(id) orelse return false] == 1;
     }
 
-    fn newId(self: *Job) !u64 {
+    pub fn newId(self: *Job) !u64 {
         const id = self.next;
         self.next = std.math.add(u64, id, 1) catch return error.ValueOutOfRange;
         return id;
@@ -265,6 +276,8 @@ const Job = struct {
     };
 
     fn run(self: *Job, set: u64, faces: []const u64) !bool {
+        // Another user of the set sees all of its faces.
+        if (!self.private(set)) return false;
         const Change = struct { face: Face, rings: []const Ring };
         var changes: std.ArrayList(Change) = .empty;
         var runs: Runs = .{};
@@ -279,7 +292,7 @@ const Job = struct {
             try changes.append(self.a, .{ .face = face, .rings = rings });
         }
         // Lobe trimming may create new chords. Do not plan against stale edges.
-        if (changes.items.len == 0 and self.private(set)) try runs.write(self, faces);
+        if (changes.items.len == 0) try runs.write(self, faces);
         if (changes.items.len == 0 and self.removed.count() == 0) return self.patches.items.len != 0;
         if (changes.items.len != 0) for (faces) |id| {
             if (!self.changed.contains(id)) try self.countWall(id);
@@ -292,9 +305,10 @@ const Job = struct {
             if (self.removed.contains(id)) continue;
             if (changes.items.len == 0 or self.changed.contains(id) or try self.trimWall(id, &added, &walls.writer) orelse return false) try members.append(self.a, id);
         }
-        if (members.items.len == faces.len and added.items.len == 0) return true;
+        if (members.items.len == faces.len and added.items.len + self.pieces.items.len == 0) return true;
+        try members.appendSlice(self.a, self.pieces.items);
         try members.appendSlice(self.a, added.items);
-        try self.patches.append(self.a, .{ .id = set, .replacement = try std.fmt.allocPrint(self.a, "#{d}=IFCCONNECTEDFACESET(({s}));{s}", .{ set, try self.list(members.items), walls.written() }) });
+        try self.patches.append(self.a, .{ .id = set, .replacement = try std.fmt.allocPrint(self.a, "#{d}=IFCCONNECTEDFACESET(({s}));{s}{s}", .{ set, try self.list(members.items), self.records.items, walls.written() }) });
         return true;
     }
 
@@ -318,7 +332,7 @@ const Job = struct {
         return self.private(face.id) and self.file.byId(face.id).?.isType("IFCFACE");
     }
 
-    fn list(self: *const Job, ids: []const u64) ![]const u8 {
+    pub fn list(self: *const Job, ids: []const u64) ![]const u8 {
         var out = std.Io.Writer.Allocating.init(self.a);
         for (ids, 0..) |id, i| try out.writer.print("{s}#{d}", .{ if (i == 0) "" else ",", id });
         return out.written();
@@ -337,23 +351,21 @@ const Job = struct {
                 const node = &face.nodes.items[n];
                 if (node.id == 0) {
                     node.id = try self.newId();
-                    try points.writer.print("\n#{d}=IFCCARTESIANPOINT((", .{node.id});
-                    for (node.p, 0..) |v, j| {
-                        if (j > 0) try points.writer.writeByte(',');
-                        var buffer: [std.fmt.float.bufferSize(.decimal, f64)]u8 = undefined;
-                        const text = try std.fmt.float.render(&buffer, v, .{ .mode = .decimal });
-                        // A STEP real needs a decimal point.
-                        try points.writer.print("{s}{s}", .{ text, if (std.mem.indexOfScalar(u8, text, '.') == null) "." else "" });
-                    }
-                    try points.writer.writeAll("));");
+                    try writePoint(&points.writer, node.id, node.p);
                 }
                 ids[i] = node.id;
             }
             if (face.reversed[ring.source]) std.mem.reverse(u64, ids[1..]);
+            if (ring.extra) {
+                const bound = mapping.faceBoundAt(self.file, bounds[ring.source]).?;
+                try self.pieces.append(self.a, try self.writeFaceRecords(&points.writer, ids, bound.outer, bound.forward));
+                try self.records.appendSlice(self.a, points.written());
+                continue;
+            }
             const loop = face.loops[ring.source];
             try self.patches.append(self.a, .{ .id = loop, .replacement = try std.fmt.allocPrint(self.a, "#{d}=IFCPOLYLOOP(({s}));{s}", .{ loop, try self.list(ids), points.written() }) });
         }
-        if (rings.len != bounds.len) {
+        if (std.mem.indexOfScalar(bool, kept, false) != null) {
             var left: std.ArrayList(u64) = .empty;
             for (bounds, kept) |bound, keep| if (keep) try left.append(self.a, bound);
             try self.patches.append(self.a, .{ .id = face.id, .replacement = try std.fmt.allocPrint(self.a, "#{d}=IFCFACE(({s}));", .{ face.id, try self.list(left.items) }) });
@@ -388,6 +400,20 @@ const Job = struct {
             try self.trims.put(self.a, edgeKey(from, to), .{ .from = key(from), .spans = spans.items });
         }
         return true;
+    }
+
+    /// Write a new face with one bound, and return its ID.
+    pub fn writeFaceRecords(self: *Job, w: *std.Io.Writer, refs: []const u64, outer: bool, forward: bool) !u64 {
+        const loop_id = try self.newId();
+        const bound_id = try self.newId();
+        const face_id = try self.newId();
+        try w.print("\n#{d}=IFCPOLYLOOP(({s}));\n#{d}={s}(#{d},{s});\n#{d}=IFCFACE((#{d}));", .{
+            loop_id,  try self.list(refs),
+            bound_id, if (outer) "IFCFACEOUTERBOUND" else "IFCFACEBOUND",
+            loop_id,  if (forward) ".T." else ".F.",
+            face_id,  bound_id,
+        });
+        return face_id;
     }
 
     /// For each node, whether it is on a lobe that walls do not enclose.
@@ -475,16 +501,7 @@ const Job = struct {
                 try self.patches.append(self.a, .{ .id = bound.loop_id, .replacement = try std.fmt.allocPrint(self.a, "#{d}=IFCPOLYLOOP(({s}));", .{ bound.loop_id, text }) });
                 continue;
             }
-            const loop_id = try self.newId();
-            const bound_id = try self.newId();
-            const face_id = try self.newId();
-            try w.print("\n#{d}=IFCPOLYLOOP(({s}));\n#{d}={s}(#{d},{s});\n#{d}=IFCFACE((#{d}));", .{
-                loop_id,  text,
-                bound_id, if (bound.outer) "IFCFACEOUTERBOUND" else "IFCFACEBOUND",
-                loop_id,  if (bound.forward) ".T." else ".F.",
-                face_id,  bound_id,
-            });
-            try added.append(self.a, face_id);
+            try added.append(self.a, try self.writeFaceRecords(w, &loop, bound.outer, bound.forward));
         }
         return near.len > 0;
     }
@@ -499,9 +516,22 @@ const Cut = struct {
     }
 };
 const Edge = struct { ring: usize, a: u32, b: u32, cuts: std.ArrayList(Cut) = .empty };
-const Ring = struct { source: usize, same: bool, nodes: []const u32 };
+/// An extra ring bounds a further piece of the face.
+const Ring = struct { source: usize, same: bool, extra: bool = false, nodes: []const u32 };
 /// An undivided piece of the boundary, and how often the bounds follow it.
 const Atom = struct { a: u32, b: u32, count: i32 };
+
+pub fn writePoint(w: *std.Io.Writer, id: u64, p: V3) !void {
+    try w.print("\n#{d}=IFCCARTESIANPOINT((", .{id});
+    for (p, 0..) |v, j| {
+        if (j > 0) try w.writeByte(',');
+        var buffer: [std.fmt.float.bufferSize(.decimal, f64)]u8 = undefined;
+        const text = try std.fmt.float.render(&buffer, v, .{ .mode = .decimal });
+        // A STEP real needs a decimal point.
+        try w.print("{s}{s}", .{ text, if (std.mem.indexOfScalar(u8, text, '.') == null) "." else "" });
+    }
+    try w.writeAll("));");
+}
 
 fn orient(a: Node, b: Node, c: Node) f128 {
     return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
@@ -509,7 +539,7 @@ fn orient(a: Node, b: Node, c: Node) f128 {
 
 /// One planar face, seen along the main axis of its normal. The bounds turn
 /// so that the outer one runs counterclockwise and the holes clockwise.
-const Face = struct {
+pub const Face = struct {
     id: u64,
     a: A,
     loops: []u64,
@@ -525,7 +555,7 @@ const Face = struct {
     /// Pieces that bound the remaining region, which lies on their left.
     kept: std.AutoArrayHashMapUnmanaged([2]u32, void) = .empty,
 
-    fn read(job: *const Job, id: u64) !?Face {
+    pub fn read(job: *const Job, id: u64) !?Face {
         const file = job.file;
         const a = job.a;
         const bounds = file.faceBoundRefsAt(id) orelse return null;
@@ -643,7 +673,7 @@ const Face = struct {
 
     /// Divide all edges where they touch or cross. False without a crossing,
     /// or if one is too close to call.
-    fn divide(self: *Face) !bool {
+    pub fn divide(self: *Face) !bool {
         const edges = self.edges.items;
         const boxes = try self.a.alloc(Box, edges.len);
         for (edges, boxes, 0..) |*e, *box, i| {
@@ -818,6 +848,7 @@ const Face = struct {
         const taken = try self.a.alloc(bool, self.loops.len);
         @memset(taken, false);
         var rings: std.ArrayList(Ring) = .empty;
+        var pieces: usize = 0;
         // Start each ring at the first authored point that it keeps.
         for (self.edges.items) |e| {
             const start = free: {
@@ -859,11 +890,15 @@ const Face = struct {
                 at = best orelse return null;
             }
             const owner = source.?;
-            if (ring.items.len < 3 or taken[owner] or (area > 0) != (owner == self.outer)) return null;
+            const extra = taken[owner];
+            if (ring.items.len < 3 or (extra and owner != self.outer) or (area > 0) != (owner == self.outer)) return null;
             taken[owner] = true;
-            try rings.append(self.a, .{ .source = owner, .same = self.unchanged(owner, ring.items), .nodes = ring.items });
+            if (owner == self.outer) pieces += 1;
+            try rings.append(self.a, .{ .source = owner, .same = !extra and self.unchanged(owner, ring.items), .extra = extra, .nodes = ring.items });
         }
         if (!taken[self.outer]) return null;
+        // Do not guess which piece a remaining hole belongs to.
+        if (pieces > 1 and rings.items.len != pieces) return null;
         for (used) |u| if (!u) return null;
         return rings.items;
     }
@@ -880,6 +915,10 @@ const Face = struct {
         return n == nodes.len;
     }
 };
+
+test {
+    _ = @import("repair_surface_pinch.zig");
+}
 
 const testing = std.testing;
 const P2 = [2]f64;
@@ -1065,6 +1104,27 @@ test "repair-surface turns a hole through the outer bound into a notch" {
     try testing.expectApproxEqAbs(12 - 1 - (1.0005 * 1 / 2.0 - outside), result.volume, 1e-6);
 }
 
+// A hole as wide as the face, and half a millimetre wider at its corners.
+const across = [_]P2{ .{ -0.0005, 1 }, .{ 2, 1.1 }, .{ 4.0005, 1 }, .{ 4.0005, 2 }, .{ 2, 1.9 }, .{ -0.0005, 2 } };
+
+test "repair-surface writes each piece that a hole leaves as a face" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var clockwise = across;
+    std.mem.reverse(P2, &clockwise);
+    const result = try repair(a, try prism(a, .{ .rings = &.{ &square, &clockwise }, .walls = false }));
+    try testing.expectEqual([2]usize{ 1, 1 }, result.bounds);
+    try testing.expectEqual(4, result.faces);
+    // Two pieces of five edges on each side.
+    try testing.expectEqual(4 * 5, result.loose);
+    // A remaining hole could belong to either piece.
+    const small = [_]P2{ .{ 1, 2.4 }, .{ 1, 2.6 }, .{ 2, 2.6 }, .{ 2, 2.4 } };
+    try expectUntouched(.{ .rings = &.{ &square, &clockwise, &small }, .walls = false });
+    // Something else uses the set, which would gain the pieces.
+    try expectUntouched(.{ .rings = &.{ &square, &clockwise }, .walls = false, .extra = "#99=IFCFOO(#3);" });
+}
+
 test "repair-surface keeps all parts of walls that do not enclose a lobe" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1133,6 +1193,6 @@ test "repair-surface leaves other models, shared records and walls it cannot cut
     var straight = lobe;
     straight[2][1] = 3;
     try expectUntouched(.{ .rings = &.{&lobe}, .top = &.{&straight} });
-    for ([_][]const u8{ "#5=IFCSTYLEDITEM(#10,(),$);", "#5=IFCFOO(#350);", "#5=IFCFOO(#300);" }) |extra|
+    for ([_][]const u8{ "#5=IFCSTYLEDITEM(#10,(),$);", "#5=IFCFOO(#350);", "#5=IFCFOO(#300);", "#5=IFCFOO(#3);" }) |extra|
         try expectUntouched(.{ .rings = &.{&lobe}, .extra = extra });
 }

@@ -424,7 +424,7 @@
     },
     "opening_fallback:opening_no_intersection": {
       "happened": "The opening removes nothing from any Body item of its host.",
-      "check": "Move/resize the opening to cut its intended host and check the host relationship."
+      "check": "Check the host relationship, placement and depth. Verify whether the host already has a void before moving the opening."
     },
     "unsupported_boolean:unspecified": {
       "happened": "The {host} does not support this solid cut or Boolean operation.",

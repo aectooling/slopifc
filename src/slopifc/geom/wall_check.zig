@@ -32,6 +32,10 @@ pub noinline fn cross(arena: std.mem.Allocator, points: []const V, walls: []cons
     }
     // Far less than any wall thickness that survives storage as float32.
     const tolerance = 64 * std.math.floatEps(f64) * largest;
+    // A wall usually comes up in many pairs.
+    const faces = try arena.alloc(?Face, walls.len);
+    defer arena.free(faces);
+    for (faces, walls) |*face, wall| face.* = .of(points, wall, tolerance);
     // Sweep along the axis on which the walls overlap least.
     const main: usize = if (widths[0] <= widths[1]) 0 else 1;
     std.mem.sortUnstable(Box, boxes, main, struct {
@@ -45,7 +49,9 @@ pub noinline fn cross(arena: std.mem.Allocator, points: []const V, walls: []cons
         pairs += 1;
         if (pairs > max_pairs) return error.UnsupportedEntity;
         if (q.low[1 - main] > p.high[1 - main] + tolerance or p.low[1 - main] > q.high[1 - main] + tolerance) continue;
-        if (meet(points, walls[p.wall], walls[q.wall], tolerance)) return true;
+        const f = faces[p.wall] orelse continue;
+        const g = faces[q.wall] orelse continue;
+        if (meet(points, walls[p.wall], walls[q.wall], f, g, tolerance)) return true;
     };
     return false;
 }
@@ -99,9 +105,8 @@ fn shares(wall: [3]u32, id: u32) bool {
     return std.mem.findScalar(u32, &wall, id) != null;
 }
 
-fn meet(points: []const V, wall: [3]u32, other: [3]u32, tolerance: f64) bool {
-    const f = Face.of(points, wall, tolerance) orelse return false;
-    const g = Face.of(points, other, tolerance) orelse return false;
+/// Whether `wall`, with face `f`, and `other`, with face `g`, touch.
+fn meet(points: []const V, wall: [3]u32, other: [3]u32, f: Face, g: Face, tolerance: f64) bool {
     for (wall) |id| {
         if (@abs(g.height(points[id])) > tolerance) break;
     } else return overlap(points, g, wall, other, tolerance);
