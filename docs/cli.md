@@ -415,6 +415,52 @@ have kind `pruned` and target ID 0. Successful
 delivery writes a new file atomically and prints its byte count and
 BLAKE2s-256 digest. An existing destination causes exit 9.
 
+## Repairing geometry in a separate IFC file
+
+```sh
+slopifc repair-geometry model.ifc -o repaired.ifc
+slopifc convert repaired.ifc -o checked.glb --geometry-report checked.json
+slopifc convert repaired.ifc -o delivery.glb
+```
+
+Use this opt-in pass when the geometry diagnostics point to an exporter
+defect. Start with the original IFC. Keep it for comparison. The command
+requires a new destination, writes atomically and prints the kinds of edits
+it made. It refuses the input path (exit 1) and existing files (exit 9).
+The report command allows best-effort geometry. The final command above
+checks ordinary conversion without that option. For a stricter check use
+`--geometry-mode strict`.
+
+This pass includes the face splitting below and can change the modeled
+shape. Review the affected solids, openings, and quantities before relying
+on the result.
+
+- For a warped face with holes or a hole touching the perimeter, the
+  triangulation must preserve directed boundaries, hole orientation and
+  the projected area. A contact may subdivide the neighbouring face.
+  A folded tip can be trimmed within a micrometre when the edge counts
+  confirm the fold. An open shell can lose a fully collinear face.
+- A crossed face boundary can lose a narrow reversed lobe, or a hole
+  crossing the perimeter can become a notch. The area change is limited
+  to 1% of the smallest changed bound and the mean width to 1 mm.
+- A composite curve can have circular or elliptical radii left in feet.
+  The repair requires a line as a reference and a match at every join
+  after conversion. It skips a curve if another record uses one of its arcs.
+- A rectangular opening and its filling, or a swept host cut by other
+  sweeps, can move to an adjacent plane within the local rounding limit.
+- For an invalid advanced B-rep, the repair can separate merged points,
+  adjust vertices and spline trims against their supporting surfaces,
+  or realign lines. A rounded extrusion with a collapsed thin end can
+  regain the missing face using its cap planes and cylindrical sides.
+  The replacement keeps the representation item ID and its styles.
+  The original shell records remain in the file. The geometry reader
+  checks the candidate at default and finer sampling before it is written.
+
+A successful rewrite can still contain unsupported geometry, open shells,
+or diagnostics. An input with no eligible changes is copied unchanged.
+For a narrower operation that retains all point coordinates, use
+`repair-faces`.
+
 ## Repairing warped faces
 
 ```sh

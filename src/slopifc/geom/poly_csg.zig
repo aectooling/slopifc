@@ -955,7 +955,11 @@ fn store(mesh_alloc: A, a: A, budget: *Budget, exact: PolySolid, issues: ?*Issue
     var solid = exact;
     var exact_bound: Bound = @splat(0);
     var was_collapsed = false;
-    if (!try planar.storable(a, budget, solid)) {
+    if (!try planar.storable(a, budget, solid)) lost: {
+        if (try planar.settled(a, budget, solid)) |rest| {
+            solid = rest;
+            break :lost;
+        }
         geom.diagnostic.noteDetail(issues, .invalid_geometry, .precision_loss, id);
         if (issues == null) return error.IncompleteGeometry;
         for (exact.verts) |p| {

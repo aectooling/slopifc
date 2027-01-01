@@ -27,6 +27,7 @@ const Subcommand = enum {
     parse,
     step_roundtrip,
     repair_faces,
+    repair_geometry,
     convert,
     schema_entities,
     schema_check,
@@ -46,6 +47,7 @@ const Subcommand = enum {
             .{ .name = "version", .cmd = .version },
             .{ .name = "parse", .cmd = .parse },
             .{ .name = "step-roundtrip", .cmd = .step_roundtrip },
+            .{ .name = "repair-geometry", .cmd = .repair_geometry },
             .{ .name = "repair-faces", .cmd = .repair_faces },
             .{ .name = "convert", .cmd = .convert },
             .{ .name = "schema-entities", .cmd = .schema_entities },
@@ -107,8 +109,8 @@ fn mainFallible(io: Io, args: std.process.Args) !void {
         },
         .parse => try parse_cmd.run(ctx, &iter),
         .step_roundtrip => try step_roundtrip_cmd.run(ctx, &iter),
-        .repair_faces => @import("commands/repair_faces.zig").run(ctx, &iter) catch |e| {
-            try err.print("repair-faces: {s}\n", .{@errorName(e)});
+        .repair_faces, .repair_geometry => |cmd| @import("commands/repair_faces.zig").run(ctx, &iter, cmd == .repair_geometry) catch |e| {
+            try err.print("{s}: {s}\n", .{ sub, @errorName(e) });
             return e;
         },
         .convert => try convert_cmd.run(ctx, &iter),

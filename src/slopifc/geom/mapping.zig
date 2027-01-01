@@ -867,6 +867,9 @@ const closure_tolerance = 1e-7;
 const Boundary = struct {
     /// Largest gap that still counts as the same point.
     tolerance: f64 = closure_tolerance,
+    /// For half-spaces only, distinguish a join already snapped by the
+    /// curve reader within file precision from a gap bridged by a line.
+    accept_snapped: bool = false,
     /// A gap that the reader bridges with a straight line.
     open: bool = false,
     /// A point that is not two-dimensional, or segments that break the schema.
@@ -874,6 +877,11 @@ const Boundary = struct {
 
     fn join(self: *Boundary, distance: f64) void {
         if (!(distance <= self.tolerance)) self.open = true;
+    }
+
+    fn compositeJoin(self: *Boundary, gap: f64, snapped: bool, declared: f64) void {
+        if (self.accept_snapped and snapped and std.math.isFinite(declared) and gap <= declared) return;
+        self.join(gap);
     }
 
     fn reject(self: *Boundary, detail: diagnostics.Detail, id: u64) void {
@@ -1241,16 +1249,18 @@ fn compositeCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, cc: Enti
         if (out.items.len != 0) {
             const last = out.items[out.items.len - 1];
             const gap = vec.distance2(tmp.items[0], last);
-            if (boundary) |b| b.join(gap);
-            if (gap < closure_tolerance or gap <= segmentTolerance(precision, tmp.items)) tmp.items[0] = last;
+            const snapped = gap < closure_tolerance or gap <= segmentTolerance(precision, tmp.items);
+            if (boundary) |b| b.compositeJoin(gap, snapped, precision);
+            if (snapped) tmp.items[0] = last;
         }
         for (tmp.items) |p| try appendPointDedup(alloc, out, p);
     }
     if (out.items.len > 1) {
         const last = &out.items[out.items.len - 1];
         const gap = vec.distance2(out.items[0], last.*);
-        if (boundary) |b| b.join(gap);
-        if (gap <= segmentTolerance(precision, out.items)) last.* = out.items[0];
+        const snapped = gap <= segmentTolerance(precision, out.items);
+        if (boundary) |b| b.compositeJoin(gap, snapped, precision);
+        if (snapped) last.* = out.items[0];
     }
 }
 
@@ -1634,7 +1644,7 @@ pub fn mapHalfSpaceBoundary(file: *const IfcFile, alloc: std.mem.Allocator, inst
     const frame = strictAxisPlacementTransform(file, position.id) orelse return error.MalformedGeometry;
     var curve_issues: diagnostics.Issues = .{};
     defer if (issues) |observed| observed.merge(curve_issues);
-    var boundary: Boundary = .{};
+    var boundary: Boundary = .{ .accept_snapped = true };
     const points = (try closedCurveLoop2D(file, alloc, curve, &curve_issues, quality, &boundary)) orelse
         return if (curve_issues.has(.unsupported_item)) error.UnsupportedEntity else error.MalformedGeometry;
     errdefer alloc.free(points);
@@ -4678,6 +4688,10 @@ fn earclip2Budgeted(
 }
 
 fn earclip2WithPolicy(alloc: std.mem.Allocator, pts2: []const V2, idx: *std.ArrayListUnmanaged(u32), out_tris: *std.ArrayListUnmanaged([3]u32), work_left: ?*usize) !bool {
+    return earclipPass(alloc, pts2, idx, out_tris, work_left, work_left == null);
+}
+
+fn earclipPass(alloc: std.mem.Allocator, pts2: []const V2, idx: *std.ArrayListUnmanaged(u32), out_tris: *std.ArrayListUnmanaged([3]u32), work_left: ?*usize, prefer_robust: bool) !bool {
     const tri_start = out_tris.items.len;
     // Ensure CCW so ear tips have positive orientation. Area is taken in
     // current `idx` order (pts2 itself may be a larger pool).
@@ -4707,8 +4721,8 @@ fn earclip2WithPolicy(alloc: std.mem.Allocator, pts2: []const V2, idx: *std.Arra
     // On subdivided straight sides, a rotation can make collinear points
     // appear to form an ear, or put one just outside a proposed diagonal.
     // Prefer robust ears without moving or removing perimeter vertices.
-    // Leave budgeted cuts (including hole bridges) on their original policy.
-    var edge_slack = if (work_left == null) @abs(signed_area) * 1e-10 else 0;
+    // Budgeted hole cuts first try the historical order, then retry with slack.
+    var edge_slack = if (prefer_robust) @abs(signed_area) * 1e-10 else 0;
     var guard: usize = 0;
     const guard_max = idx.items.len * idx.items.len + 8;
     while (idx.items.len > 3 and guard < guard_max) : (guard += 1) {
@@ -5203,6 +5217,28 @@ pub fn appendPolygonWithHoles(
     return appendPolygonWithHolesPolicy(alloc, verts, tris, outer, holes, issues, source);
 }
 
+// A nearly collinear ear can strand an entire straight side. On failure
+// discard the partial cut and prefer robust ears, charging both attempts
+// to the original budget. Already successful cuts keep their exact order.
+fn clipBridged(alloc: std.mem.Allocator, points: []const V2, indices: *std.ArrayList(u32), tris: *std.ArrayList([3]u32), left: *usize) !bool {
+    if (try earclip2WithPolicy(alloc, points, indices, tris, left)) return true;
+    tris.clearRetainingCapacity();
+    try indices.resize(alloc, points.len);
+    for (indices.items, 0..) |*index, i| index.* = @intCast(i);
+    if (!try earclipPass(alloc, points, indices, tris, left, true)) return false;
+    // A retry is only a recovery if even its final ear is a real,
+    // forward triangle and the bridges cancel in the signed area.
+    var target: f64 = 0;
+    for (points, 0..) |p, i| target += orient2(points[0], p, points[(i + 1) % points.len]);
+    var area: f64 = 0;
+    for (tris.items) |t| {
+        const twice = orient2(points[t[0]], points[t[1]], points[t[2]]);
+        if (!(twice > face_orientation_epsilon)) return false;
+        area += twice;
+    }
+    return std.math.isFinite(area) and @abs(area - @abs(target)) <= area * 1e-10;
+}
+
 fn appendPolygonWithHolesPolicy(alloc: std.mem.Allocator, verts: *std.ArrayListUnmanaged(tax.Point3), tris: *std.ArrayListUnmanaged([3]u32), outer: []const V3, holes: []const []const V3, issues: ?*diagnostics.Issues, source: ?*const FailureSource) !void {
     if (outer.len < 3) {
         diagnostics.noteDetail(issues, .dropped_topology, .too_few_points, 0);
@@ -5256,7 +5292,7 @@ fn appendPolygonWithHolesPolicy(alloc: std.mem.Allocator, verts: *std.ArrayListU
         try local_idx.append(alloc, @intCast(li));
     }
     var work_left: usize = bridge_holes.max_work;
-    const complete = earclip2WithPolicy(alloc, pts2_ring, &local_idx, &local_tris, &work_left) catch |err| {
+    const complete = clipBridged(alloc, pts2_ring, &local_idx, &local_tris, &work_left) catch |err| {
         if (err != error.GeometryTooLarge) return err;
         if (holes.len == 1 and try appendCertifiedPair(alloc, verts, tris, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens, issues, source)) return;
         return appendManyHoles(alloc, verts, tris, outer, holes, proj.pts3, proj.pts2, proj.hole_lens, issues, source);
@@ -8777,4 +8813,49 @@ test "a mapped FootPrint curve is no missing body item, but a mapped Body curve 
     var observer = diagnostics.Product{ .report = &report, .id = 65 };
     try std.testing.expect(try resolveProductItemsReportedSelected(&file, a, file.byId(65).?, &observer, false, null, .{}) == null);
     try std.testing.expectEqual(1, observer.counts.unsupported_items);
+}
+
+test "bridged windows keep the hole when collinear sill vertices strand the first clip" {
+    const a = std.testing.allocator;
+    const y = 0.100000000000001;
+    const outer = [_]V3{
+        .{ 32.0522188983279, 0.1, 3.19999999999994 }, .{ 32.0522188983279, 0.1, 1.14999999999994 },
+        .{ 32.0522188983279, 0.1, 0 },                .{ 26.2522188983278, y, 0 },
+        .{ 26.2522188983278, y, 3.19999999999994 },   .{ 28.0522188983563, 0.1, 3.19999999999994 },
+        .{ 29.2522188983563, 0.1, 3.19999999999994 }, .{ 31.6522188983278, y, 3.19999999999994 },
+    };
+    const opening = [_]V3{
+        .{ 27.2522188983279, 0.1, 1.64999999999994 }, .{ 27.2522188983279, 0.1, 2.84999999999994 },
+        .{ 26.4522188983279, 0.1, 2.84999999999994 }, .{ 26.4522188983279, 0.1, 1.64999999999994 },
+    };
+    var v: std.ArrayList(V3) = .empty;
+    defer v.deinit(a);
+    var tris: std.ArrayList([3]u32) = .empty;
+    defer tris.deinit(a);
+    var observed: diagnostics.Issues = .{};
+    try appendPolygonWithHoles(a, &v, &tris, &outer, &.{&opening}, &observed, null);
+    try std.testing.expect(!observed.incomplete());
+    try std.testing.expectEqual(12, tris.items.len);
+    var area: f64 = 0;
+    for (tris.items) |t| {
+        const x = v.items[t[0]];
+        const twice = vec.cross(vec.sub(v.items[t[1]], x), vec.sub(v.items[t[2]], x))[1];
+        try std.testing.expect(twice > 0);
+        area += 0.5 * twice;
+    }
+    try std.testing.expectApproxEqAbs(5.8 * 3.2 - 0.8 * 1.2, area, 1e-10);
+}
+
+test "only snapped half-space joins within declared precision are coincident" {
+    var half: Boundary = .{ .accept_snapped = true };
+    half.compositeJoin(2e-6, true, 1e-5);
+    try std.testing.expect(!half.open);
+    half.compositeJoin(2e-6, false, 1e-5);
+    try std.testing.expect(half.open);
+    var fine: Boundary = .{ .accept_snapped = true };
+    fine.compositeJoin(2e-6, true, 1e-6);
+    try std.testing.expect(fine.open);
+    var profile: Boundary = .{};
+    profile.compositeJoin(2e-6, true, 1e-5);
+    try std.testing.expect(profile.open);
 }

@@ -8,6 +8,7 @@ pub fn print(w: *std.Io.Writer) !void {
         \\  slopifc <command> [options]
         \\
         \\CORE COMMANDS:
+        \\  repair-geometry <in.ifc> -o <new.ifc>
         \\  repair-faces <in.ifc> -o <new.ifc>
         \\                       Split simple warped IfcFacetedBrep faces in a new file. Holes are skipped.
         \\  convert <in.ifc> --output <out.{obj,json,step,dxf,glb}>

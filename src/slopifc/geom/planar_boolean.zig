@@ -2047,6 +2047,18 @@ pub fn storable(a: A, budget: *Budget, solid: Solid) Error!bool {
     return true;
 }
 
+/// The solid without what the declared precision cannot tell apart, if f32 can
+/// store that. An operand that nothing cuts never went through an arrangement,
+/// so an outline whose points lie on a line but for their rounding still has
+/// triangles along it that lose their area. Anything the model does tell apart
+/// stays, so a part that only f32 loses leaves nothing to return here.
+pub fn settled(a: A, budget: *Budget, solid: Solid) Error!?Solid {
+    const tolerance = toleranceOf(budget, &.{&.{solid}});
+    const rest = (arrange(a, budget, tolerance, &.{solid}, &.{}, .join, .result, .outlined, null) catch |err| return if (err == error.BooleanOperationFailed) null else err) orelse return null;
+    if (rest.tris.len == 0 or !try storable(a, budget, rest)) return null;
+    return rest;
+}
+
 /// Volume of a 1-ULP f32 boundary shell around `solid`, scaled by 6.
 fn f32FilmVolume6(solid: Solid) f64 {
     var film6: f64 = 0;

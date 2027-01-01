@@ -78,6 +78,21 @@ fn radiusOf(e: Entity) Error!f64 {
 }
 
 pub noinline fn recover(file: *const File, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?Quality, work: *Work) Error!tax.Faceted {
+    return reconstruct(file, alloc, item, transform, quality, work, null);
+}
+
+/// Exact sections used by the opt-in STEP writer. Only read this after a
+/// successful reconstruction, including the closed-shell and depth checks.
+pub const Sections = struct {
+    base: [8]V,
+    centres: [8]?V,
+    normal: V,
+    top_origin: V,
+    top_normal: V,
+    radius: f64,
+};
+
+pub fn reconstruct(file: *const File, alloc: A, item: Entity, transform: mapping.Mat4, quality: ?Quality, work: *Work, sections: ?*Sections) Error!tax.Faceted {
     const shell = file.refAt(item, 0) orelse return invalid;
     if (!shell.isType("IFCCLOSEDSHELL")) return invalid;
     const faces = shell.listAt(0) orelse return invalid;
@@ -148,10 +163,10 @@ pub noinline fn recover(file: *const File, alloc: A, item: Entity, transform: ma
     }
     if (count != paired.len or collapsed != 2 or side_count != sides.len) return invalid;
     for (&paired) |slot| if (!slot.used) return invalid;
-    return loft(file, alloc, base orelse return invalid, top orelse return invalid, &sides, transform, quality, work);
+    return loft(file, alloc, base orelse return invalid, top orelse return invalid, &sides, transform, quality, work, sections);
 }
 
-fn loft(file: *const File, alloc: A, base: Cap, top: Cap, sides: *const [7]Side, transform: mapping.Mat4, quality: ?Quality, work: *Work) Error!tax.Faceted {
+fn loft(file: *const File, alloc: A, base: Cap, top: Cap, sides: *const [7]Side, transform: mapping.Mat4, quality: ?Quality, work: *Work, sections: ?*Sections) Error!tax.Faceted {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -170,11 +185,20 @@ fn loft(file: *const File, alloc: A, base: Cap, top: Cap, sides: *const [7]Side,
     }
     const seam = shared orelse return invalid;
     const tolerance = fillet * 1e-6;
+    if (sections) |out| out.* = .{
+        .base = undefined,
+        .centres = @splat(null),
+        .normal = base.plane.normal,
+        .top_origin = top.plane.origin,
+        .top_normal = top.plane.normal,
+        .radius = fillet,
+    };
     var seen: u8 = 0;
     for (base.edges, 0..) |e, i| {
         const p = base.plane.project(e.point);
         const end = base.plane.project(base.edges[(i + 1) % 8].point);
         if (!(@abs(base.plane.distance(e.point)) <= fillet * 0.2)) return invalid;
+        if (sections) |out| out.base[i] = p;
         try ctx.verts.append(a, p);
         if ((i % 2 != seam % 2) != e.curve.isType("IFCCIRCLE")) return invalid;
         if (i == seam) {
@@ -215,6 +239,7 @@ fn loft(file: *const File, alloc: A, base: Cap, top: Cap, sides: *const [7]Side,
         if (!e.curve.isType("IFCCIRCLE") or !other.curve.isType("IFCBSPLINECURVEWITHKNOTS")) return invalid;
         const circle = try Plane.from(file, e.curve);
         const centre = base.plane.project(frame.origin);
+        if (sections) |out| out.centres[i] = centre;
         if (!(vec.distance(centre, circle.origin) <= tolerance and @abs(vec.dot(axis, frame.normal)) > 1 - 1e-10 and
             @abs(try radiusOf(e.curve) - fillet) <= tolerance and @abs(try radiusOf(side.surface) - fillet) <= tolerance)) return invalid;
         // Require an exterior quarter turn tangent to both straight sides.
