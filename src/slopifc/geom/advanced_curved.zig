@@ -575,32 +575,34 @@ fn mergeMeridianRows(
 ) Error![]f64 {
     const v_span = v_end - v_start;
     const dir: f64 = if (v_span > 0) 1.0 else -1.0;
-    const eps = 1e-9 * @abs(v_span);
+    // Nearly coincident parallels can round onto each other in a mapped
+    // mesh. Keep the original knot tolerance at the rims and between
+    // profile samples. Only supplementary side rows use the wider margin
+    // (relative to this trim). stripByV still consumes every edge vertex.
+    const same = 1e-9 * @abs(v_span);
+    const eps = 1e-5 * @abs(v_span);
     var merged: std.ArrayListUnmanaged(f64) = .empty;
     try merged.ensureTotalCapacity(alloc, base.len + l.len + r.len);
-    for (base) |v| {
-        if ((v - v_start) * dir > eps and (v_end - v) * dir > eps) merged.appendAssumeCapacity(v);
-    }
-    for (l[1 .. l.len - 1]) |pt| {
-        if ((pt.v - v_start) * dir > eps and (v_end - pt.v) * dir > eps) merged.appendAssumeCapacity(pt.v);
-    }
-    for (r[1 .. r.len - 1]) |pt| {
-        if ((pt.v - v_start) * dir > eps and (v_end - pt.v) * dir > eps) merged.appendAssumeCapacity(pt.v);
-    }
-    if (merged.items.len <= 1) return merged.items;
-    std.mem.sort(f64, merged.items, dir, struct {
-        fn less(d: f64, a: f64, b: f64) bool {
-            return a * d < b * d;
+    var left = l[1 .. l.len - 1];
+    var right = r[1 .. r.len - 1];
+    var previous = v_start;
+    for (0..base.len + 1) |i| {
+        const next = if (i == base.len) v_end else base[i];
+        while (left.len > 0 or right.len > 0) {
+            const side = if (right.len == 0 or (left.len > 0 and (left[0].v - right[0].v) * dir <= 0)) &left else &right;
+            const v = side.*[0].v;
+            if ((v - next) * dir > 0) break;
+            side.* = side.*[1..];
+            if ((v - previous) * dir > eps and (next - v) * dir > eps) {
+                merged.appendAssumeCapacity(v);
+                previous = v;
+            }
         }
-    }.less);
-    var write: usize = 0;
-    for (merged.items) |v| {
-        if (write == 0 or @abs(v - merged.items[write - 1]) > eps) {
-            merged.items[write] = v;
-            write += 1;
+        if (i < base.len and (next - previous) * dir > same and (v_end - next) * dir > same) {
+            merged.appendAssumeCapacity(next);
+            previous = next;
         }
     }
-    merged.items.len = write;
     return merged.items;
 }
 
@@ -1344,4 +1346,27 @@ test "high-degree stationary endpoints and far-coordinate rational splines sampl
             }
         }
     }
+}
+
+test "revolution merges nearly coincident side rows but keeps required profile knots in either direction" {
+    const samples = [_]RevSample{
+        .{ .v = 0, .u = 0 }, .{ .v = 0.25, .u = 0 }, .{ .v = 0.500001, .u = 0 }, .{ .v = 1, .u = 0 },
+    };
+    const other = [_]RevSample{
+        .{ .v = 0, .u = 1 }, .{ .v = 0.250001, .u = 1 }, .{ .v = 0.499999, .u = 1 }, .{ .v = 0.8, .u = 1 }, .{ .v = 1, .u = 1 },
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A projected rim may land a few ulps on the other side of a knot.
+    var base = [_]f64{ 1e-12, 0.5, 0.500002, 1 - 1e-12 };
+    const rows = try mergeMeridianRows(a, 0, 1, &base, &samples, &other);
+    try std.testing.expectEqualSlices(f64, &.{ 0.25, 0.5, 0.500002, 0.8 }, rows);
+    var l = samples;
+    var r = other;
+    std.mem.reverse(RevSample, &l);
+    std.mem.reverse(RevSample, &r);
+    std.mem.reverse(f64, &base);
+    const back = try mergeMeridianRows(a, 1, 0, &base, &l, &r);
+    try std.testing.expectEqualSlices(f64, &.{ 0.8, 0.500002, 0.5, 0.250001 }, back);
 }

@@ -127,7 +127,7 @@ test "a lone elliptical face is drawn open and never passes as a solid" {
 /// exporters split such a wall into two face records on the same surface: the
 /// window comes first, marked as the outer bound, and the real outer boundary
 /// follows as a reversed inner bound.
-fn windowedPipe(w: *Writer, split: bool) !u64 {
+pub fn windowedPipe(w: *Writer, split: bool) !u64 {
     const base = try w.frame(@splat(0), up, ahead);
     const radii = [2]f64{ 1, 2 };
     const angles = [2]f64{ -0.4, 0.4 };

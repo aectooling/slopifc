@@ -62,7 +62,13 @@ pub const End = struct {
     }
 };
 
+/// A group verified by the strict reader. Indices are in file order, with
+/// the bounds of all faces in the group concatenated.
+pub const Join = struct { first: u64, count: usize, outer: usize };
+pub const Joins = struct { allocator: A, groups: std.ArrayList(Join) = .empty };
+
 pub const Context = struct {
+    joins: ?*Joins = null,
     file: *const IfcFile,
     alloc: A,
     /// The surface or edge curve at hand. A failure names it.
@@ -543,7 +549,7 @@ pub const Context = struct {
                 const sense = try flag(first, 2);
                 const signed_area = if (planar) try planeArea(ctx, surface, sense, indices) else try trimmed.signedArea(ctx, surface, sense, indices);
                 if (signed_area >= 0) {
-                    if (planar) try plane(ctx, surface, sense, &.{indices}, 0, false) else try cylinder(ctx, surface, sense, &.{indices});
+                    if (planar) try plane(ctx, surface, sense, &.{indices}, 0, null) else try cylinder(ctx, surface, sense, &.{indices});
                     return 0;
                 }
                 try loops.append(ctx.alloc, indices);
@@ -561,16 +567,19 @@ pub const Context = struct {
         if (extra == 0) return null;
         const surface = ctx.file.byId(surface_id).?;
         const sense = try flag(first, 2);
+        var outer: usize = undefined;
         if (surface.isType("IFCPLANE")) {
-            try plane(ctx, surface, sense, loops.items, null, true);
+            try plane(ctx, surface, sense, loops.items, null, &outer);
         } else {
             var outward: usize = 0;
-            for (loops.items) |loop| if (try trimmed.signedArea(ctx, surface, sense, loop) > 0) {
+            for (loops.items, 0..) |loop, i| if (try trimmed.signedArea(ctx, surface, sense, loop) > 0) {
+                outer = i;
                 outward += 1;
             };
             if (outward != 1) return malformed;
             try trimmed.append(ctx, surface, sense, loops.items);
         }
+        if (ctx.joins) |out| try out.groups.append(out.allocator, .{ .first = first.id, .count = extra + 1, .outer = outer });
         return extra;
     }
 
@@ -597,7 +606,7 @@ pub const Context = struct {
             // A lone vertex bounds nothing: the face is the whole sphere.
             loops[i] = if (spherical and try ctx.isVertexLoop(bound, surface)) &.{} else try ctx.ring(bound, if (planar or cylindrical) null else &sizes);
         }
-        if (planar) return plane(ctx, surface, sense, loops, outer, false);
+        if (planar) return plane(ctx, surface, sense, loops, outer, null);
         if (cylindrical) return cylinder(ctx, surface, sense, loops);
         const round = spherical or surface.isType("IFCTOROIDALSURFACE");
         const before = .{ ctx.verts.items.len, ctx.tris.items.len };
@@ -679,7 +688,7 @@ fn planeArea(ctx: *Context, surface: Entity, sense: bool, loop: []const u32) Err
     return signed_area;
 }
 
-fn plane(ctx: *Context, surface: Entity, sense: bool, loops: []const []const u32, outer: ?usize, split: bool) Error!void {
+fn plane(ctx: *Context, surface: Entity, sense: bool, loops: []const []const u32, outer: ?usize, split: ?*usize) Error!void {
     if (loops.len == 1) ctx.rulings.noteCap(loops[0]);
     const frame = try placement(ctx.file, surface);
     const origin = frame.transformPoint(@splat(0));
@@ -703,7 +712,7 @@ fn plane(ctx: *Context, surface: Entity, sense: bool, loops: []const []const u32
         }
         rings[i] = points;
         const signed_area = vec.dot(vec.newellNormal(points), n);
-        if (split and signed_area > 0) {
+        if (split != null and signed_area > 0) {
             if (outward != null or i == 0) return malformed;
             outward = i;
         }
@@ -714,7 +723,10 @@ fn plane(ctx: *Context, surface: Entity, sense: bool, loops: []const []const u32
             biggest = i;
         }
     }
-    if (split and outward != biggest) return malformed;
+    if (split) |index| {
+        if (outward != biggest) return malformed;
+        index.* = biggest;
+    }
     if (outer != null and biggest != outer.?) return malformed;
     std.mem.swap([]const V, &rings[0], &rings[biggest]);
     // Reuse the faceted triangulator, including its bounded hole bridging.
@@ -796,6 +808,12 @@ pub fn collect(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
     return collectImpl(file, alloc, item, transform, quality, work, .{});
 }
 
+/// Record only the joins that the exact reading already makes. Discard
+/// the list on failure, including a failure of the final shell checks.
+pub fn collectForRepair(file: *const IfcFile, alloc: A, item: Entity, quality: ?curve_quality.Resolved, work: *Work, joins: ?*Joins) Error!?tax.Faceted {
+    return collectImpl(file, alloc, item, .identity(), quality, work, .{ .joins = joins });
+}
+
 /// Only display meshes can trade chord error for a complete solid. Boolean
 /// operands, opening cutters and repair paths retain their requested quality.
 /// A solid that exceeds its limits starts again with four times the chord
@@ -828,6 +846,7 @@ pub fn collectOpen(file: *const IfcFile, alloc: A, item: Entity, transform: mapp
 
 /// What a retry changes. The defaults are the exact reading.
 const Retry = struct {
+    joins: ?*Joins = null,
     /// Set for a display mesh.
     culprit: ?*?u64 = null,
     corrections: ?*const Corrections = null,
@@ -979,7 +998,7 @@ fn collectImpl(file: *const IfcFile, alloc: A, item: Entity, transform: mapping.
     if (faces.len > max_samples) return error.GeometryTooLarge;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    var ctx = Context{ .file = file, .alloc = arena.allocator(), .work = work, .quality = quality, .corrections = retry.corrections, .planar_precision = retry.planar_precision, .approximate = retry.approximate, .display = retry.culprit != null };
+    var ctx = Context{ .file = file, .alloc = arena.allocator(), .work = work, .quality = quality, .joins = retry.joins, .corrections = retry.corrections, .planar_precision = retry.planar_precision, .approximate = retry.approximate, .display = retry.culprit != null };
     errdefer if (retry.culprit) |id| {
         id.* = if (ctx.at != 0) ctx.at else null;
     };
@@ -1066,10 +1085,12 @@ test "advanced shell split plane needs one opposite enclosing boundary" {
     const outer = &[_]u32{ 4, 5, 6, 7 };
     const hole = &[_]u32{ 0, 1, 2, 3 };
     const surface = file.byId(3).?;
-    try std.testing.expectError(malformed, plane(&ctx, surface, true, &.{ &.{ 3, 2, 1, 0 }, outer }, null, true));
-    try std.testing.expectError(malformed, plane(&ctx, surface, true, &.{ hole, outer, &.{ 8, 9, 10, 11 } }, null, true));
+    var index: usize = undefined;
+    try std.testing.expectError(malformed, plane(&ctx, surface, true, &.{ &.{ 3, 2, 1, 0 }, outer }, null, &index));
+    try std.testing.expectError(malformed, plane(&ctx, surface, true, &.{ hole, outer, &.{ 8, 9, 10, 11 } }, null, &index));
     try std.testing.expectEqual(0, ctx.tris.items.len);
-    try plane(&ctx, surface, true, &.{ hole, outer }, null, true);
+    try plane(&ctx, surface, true, &.{ hole, outer }, null, &index);
+    try std.testing.expectEqual(1, index);
     try std.testing.expectEqual(8, ctx.tris.items.len);
     var area: f64 = 0;
     for (ctx.tris.items) |tri| {
@@ -1173,8 +1194,8 @@ test "planar face accepts shared edge samples only within source precision" {
     var ctx = Context{ .alloc = arena.allocator(), .work = &work, .file = &file, .quality = null };
     try ctx.verts.appendSlice(ctx.alloc, &.{ .{ 0, 0, 5e-6 }, .{ 1, 0, 5e-6 }, .{ 0, 1, 5e-6 } });
     const loops: []const []const u32 = &.{&.{ 0, 1, 2 }};
-    try plane(&ctx, file.byId(3).?, true, loops, 0, false);
+    try plane(&ctx, file.byId(3).?, true, loops, 0, null);
     try std.testing.expectEqual(1, ctx.tris.items.len);
     ctx.verts.items[0][2] = 2e-5;
-    try std.testing.expectError(malformed, plane(&ctx, file.byId(3).?, true, loops, 0, false));
+    try std.testing.expectError(malformed, plane(&ctx, file.byId(3).?, true, loops, 0, null));
 }

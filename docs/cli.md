@@ -455,6 +455,19 @@ on the result.
   The replacement keeps the representation item ID and its styles.
   The original shell records remain in the file. The geometry reader
   checks the candidate at default and finer sampling before it is written.
+- The command also rewrites some advanced solids that slopifc can already
+  read. Other readers can miss holes when an exporter splits the loops of
+  a plane or cylinder across adjacent faces. The repair writes the single
+  face and outer boundary identified by the strict reader. The closed shell
+  stops referencing the extra faces, whose records remain in the file.
+- On a bend, the command can express a trimmed circle as a bounded rational
+  spline and insert knots in a transition edge without changing its path.
+  A reader can generate more triangles from this representation. On joined
+  faces, a cubic intersection with repeated controls can be refitted to
+  both cylinders with more even spacing. This can move the trim within the
+  repair limit of 1 mm. Shared records can prevent a correction, including
+  when another item references a parent face. The reported advanced B-rep
+  record count includes these changes.
 
 A successful rewrite can still contain unsupported geometry, open shells,
 or diagnostics. An input with no eligible changes is copied unchanged.

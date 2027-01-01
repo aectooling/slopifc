@@ -1,5 +1,5 @@
-//! Opt-in source corrections for IfcAdvancedBrep solids that the strict reader
-//! rejects because the coordinates of their trims contradict their surfaces:
+//! Opt-in source corrections for IfcAdvancedBrep solids. First correct
+//! coordinates of trims that contradict their surfaces:
 //!
 //! - a vertex stored off the planes and cylinders of its own faces moves to
 //!   the nearest point that all of them share;
@@ -8,7 +8,8 @@
 //! - a conic that misses the rim of a B-spline surface becomes that rim;
 //! - a line that then misses its own vertices is joined to them.
 //!
-//! Surfaces, topology, products and IDs never change. A solid is rewritten
+//! Then make inferred face joins explicit and express circular revolution
+//! profiles as bounded rational arcs for other readers. A solid is rewritten
 //! only if the unchanged strict reader accepts the result, at default and finer qualities.
 //! Everything else stays as authored, and stays reported.
 const std = @import("std");
@@ -17,6 +18,8 @@ const Entity = @import("../parser/entity_instance.zig").EntityInstance;
 const Scanner = @import("../edit/ref_scan.zig").Scanner;
 const units = @import("../units.zig");
 const mapping = @import("mapping.zig");
+const advanced = mapping.advanced_brep;
+const revolution = @import("repair_revolution.zig");
 const nurbs = @import("nurbs.zig");
 const vec = @import("vec.zig");
 const Work = @import("work.zig").Work;
@@ -52,18 +55,51 @@ pub fn collect(file: *const IfcFile, allocator: A, patches: *std.ArrayList(Patch
     if (!(metres > 0 and std.math.isFinite(metres))) return;
     var solids = file.byType("IFCADVANCEDBREP");
     while (solids.next()) |solid| {
-        if (try readable(file, solid.id, metres) != .malformed) continue;
         var arena = std.heap.ArenaAllocator.init(file.allocator);
         defer arena.deinit();
         var job = Job{ .source = file, .a = arena.allocator(), .solid = solid.id, .limit = max_shift_metres / metres, .metres = metres };
-        if (!try job.load()) continue;
+        var joins = advanced.Joins{ .allocator = job.a };
+        const reading = try readable(file, solid.id, metres, &joins);
+        if (reading == .other) continue;
+        const shell = file.refAt(solid, 0) orelse continue;
+        const faces = shell.listAt(0) orelse continue;
+        if (faces.len > max_faces) continue;
+        const profiles = last != null and revolution.hasProfiles(file, faces);
+        if (reading == .valid and joins.groups.items.len == 0 and !profiles) continue;
+        if (!try job.load(incoming)) continue;
         // From the least change to the source to the greatest.
-        for (0..8) |i| {
+        const attempts: usize = if (reading == .valid) 1 else 8;
+        for (0..attempts) |i| {
             const steps = Steps{ .corners = i & 1 != 0, .rims = i & 2 != 0, .untie = i & 4 != 0 };
             if (steps.untie and last == null) break;
             job.last = if (last) |id| id.* else null;
-            const texts = try job.run(steps) orelse continue;
-            if (!job.exclusive(texts, incoming)) continue;
+            var texts: Texts = .empty;
+            if (reading == .malformed) {
+                joins.groups.clearRetainingCapacity();
+                texts = try job.run(steps, &joins) orelse continue;
+                if (!job.exclusive(texts)) continue;
+            }
+            // The optional rewrites are independent. Discard an unsuccessful
+            // attempt together with any IDs it reserved.
+            for ([_]Rewrite{ .joins, .profiles, .smooth }) |mode| {
+                if (mode == .profiles and !profiles) continue;
+                if (mode != .profiles and joins.groups.items.len == 0) continue;
+                if (mode == .smooth and (job.last == null or !texts.contains(shell.id))) continue;
+                const saved = job.last;
+                if (try job.canonical(texts, joins.groups.items, mode, 4)) |revised| {
+                    texts = revised;
+                } else {
+                    job.last = saved;
+                    // Fewer spans reduce the native mesher's work on tight
+                    // bends. The coarser arc is still an exact representation.
+                    if (mode == .profiles) {
+                        if (try job.canonical(texts, joins.groups.items, mode, 2)) |coarse| {
+                            texts = coarse;
+                        } else job.last = saved;
+                    }
+                }
+            }
+            if (texts.count() == 0) continue;
             try patches.ensureUnusedCapacity(allocator, texts.count());
             for (texts.keys(), texts.values()) |id, text| {
                 patches.appendAssumeCapacity(.{ .id = id, .replacement = try allocator.dupe(u8, text) });
@@ -74,18 +110,19 @@ pub fn collect(file: *const IfcFile, allocator: A, patches: *std.ArrayList(Patch
     }
 }
 
+const Rewrite = enum { joins, profiles, smooth };
 const Reading = enum { valid, malformed, other };
 
 /// The strict reading, with the default sampling and with finer ones that
 /// inspect many more points of every trim. The finest may exceed the limits on
 /// the size of a mesh, which says nothing against the source.
-fn readable(file: *const IfcFile, id: u64, metres: f64) !Reading {
+fn readable(file: *const IfcFile, id: u64, metres: f64, joins: ?*advanced.Joins) !Reading {
     for ([_]?f64{ null, 1e-4, 1e-5 }, 0..) |chord, round| {
         var arena = std.heap.ArenaAllocator.init(file.allocator);
         defer arena.deinit();
         var work: Work = .{};
         const quality: ?Quality = if (chord) |c| .{ .chord_error = c / metres, .max_angle = 0.1, .max_segments = 4096 } else null;
-        const solid = mapping.advanced_brep.collect(file, arena.allocator(), file.byId(id) orelse return .other, .identity(), quality, &work) catch |err| switch (err) {
+        const solid = advanced.collectForRepair(file, arena.allocator(), file.byId(id) orelse return .other, quality, &work, if (round == 0) joins else null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.MalformedGeometry => return .malformed,
             error.GeometryTooLarge => if (round == 2) continue else return .other,
@@ -112,8 +149,16 @@ const Job = struct {
     /// The units and precision that the strict reader consults.
     context: std.AutoArrayHashMapUnmanaged(u64, u32) = .empty,
 
-    fn load(self: *Job) !bool {
+    shared: std.AutoArrayHashMapUnmanaged(u64, u32) = .empty,
+
+    fn load(self: *Job, incoming: []const u32) !bool {
         if (!try self.close(&self.records, self.solid)) return false;
+        // A single reference to a profile or control point is no guarantee
+        // of ownership. Its parent surface or edge may belong to other solids.
+        for (self.records.keys(), self.records.values()) |id, inside| {
+            if (id == self.solid) continue;
+            if (incoming[self.source.rowById(id).?] != inside and !try self.close(&self.shared, id)) return false;
+        }
         for ([_][]const u8{ "IFCPROJECT", "IFCGEOMETRICREPRESENTATIONCONTEXT" }) |name| {
             var items = self.source.byType(name);
             while (items.next()) |item| if (!try self.close(&self.context, item.id)) return false;
@@ -138,11 +183,8 @@ const Job = struct {
     }
 
     /// Nothing outside the solid may use a changed record.
-    fn exclusive(self: *const Job, texts: Texts, incoming: []const u32) bool {
-        for (texts.keys()) |id| {
-            const inside = self.records.get(id) orelse return false;
-            if (incoming[self.source.rowById(id) orelse return false] != inside) return false;
-        }
+    fn exclusive(self: *const Job, texts: Texts) bool {
+        for (texts.keys()) |id| if (!self.records.contains(id) or self.shared.contains(id)) return false;
         return true;
     }
 
@@ -164,7 +206,7 @@ const Job = struct {
         return out.written();
     }
 
-    fn run(self: *Job, steps: Steps) !?Texts {
+    fn run(self: *Job, steps: Steps, joins: *advanced.Joins) !?Texts {
         var texts: Texts = .empty;
         // Curves follow the vertices that the first step has settled.
         for ([_]bool{ true, false }) |vertices| {
@@ -178,7 +220,98 @@ const Job = struct {
         if (texts.count() == 0) return null;
         var file = try self.parse(texts) orelse return null;
         defer file.deinit();
-        return if (try readable(&file, self.solid, self.metres) == .valid) texts else null;
+        return if (try readable(&file, self.solid, self.metres, joins) == .valid) texts else null;
+    }
+
+    fn private(self: *const Job, id: u64) bool {
+        return self.records.get(id) == 1 and !self.shared.contains(id);
+    }
+
+    fn canonical(self: *Job, base: Texts, joins: []const advanced.Join, mode: Rewrite, spans_per_half: usize) !?Texts {
+        const shell = self.source.refAt(self.source.byId(self.solid).?, 0).?;
+        if (!self.private(shell.id)) return null;
+        const saved = self.last;
+        var texts = try base.clone(self.a);
+        if (mode == .joins) {
+            if (!try self.joinFaces(&texts, shell, joins)) return null;
+        } else {
+            // Work on the accepted coordinates, including any corrected
+            // endpoints shared with the profile of a revolved face.
+            var current = try self.parse(base) orelse return null;
+            defer current.deinit();
+            if (mode == .profiles) {
+                const faces = current.byId(shell.id).?.listAt(0).?;
+                for (faces) |ref| {
+                    const face = current.byId(ref.value.asRef().?).?;
+                    const trim = revolution.circleProfile(&current, face) orelse continue;
+                    if (!self.private(trim.id) or texts.contains(trim.id)) continue;
+                    const text = try revolution.arc(self.a, &current, trim, &self.last.?, self.metres, spans_per_half) orelse continue;
+                    try texts.put(self.a, trim.id, text);
+                    if (revolution.seam(&current, face)) |curve| {
+                        if (!self.private(curve.id) or texts.contains(curve.id)) continue;
+                        if (try revolution.subdivide(self.a, &current, curve, &self.last.?)) |sub| try texts.put(self.a, curve.id, sub);
+                    }
+                }
+            } else {
+                var shape = try Shape.read(&current, self.a, self.solid) orelse return null;
+                var step = Step{ .file = &current, .a = self.a, .shape = &shape, .limit = self.limit, .records = &self.records, .texts = &texts, .last = &self.last };
+                for (shape.edges.values()) |edge| {
+                    const curve = current.byId(edge.curve) orelse return null;
+                    if (edge.geometry == edge.curve and curve.isType("IFCBSPLINECURVEWITHKNOTS") and stalled(edge, curve)) {
+                        if (!try step.spline(edge, curve, false, true)) return null;
+                    }
+                }
+            }
+        }
+        if ((texts.count() == base.count() and saved == self.last) or !self.exclusive(texts)) return null;
+        var revised = try self.parse(texts) orelse return null;
+        defer revised.deinit();
+        return if (try readable(&revised, self.solid, self.metres, null) == .valid) texts else null;
+    }
+
+    /// Write only groups already proven by the strict reader. Retain all
+    /// original IDs but omit the redundant face records from the closed shell.
+    fn joinFaces(self: *const Job, texts: *Texts, shell: Entity, joins: []const advanced.Join) !bool {
+        const faces = shell.listAt(0).?;
+        var out = std.Io.Writer.Allocating.init(self.a);
+        try out.writer.print("#{d}=IFCCLOSEDSHELL((", .{shell.id});
+        var i: usize = 0;
+        var next: usize = 0;
+        while (i < faces.len) {
+            const first = self.source.byId(faces[i].value.asRef().?).?;
+            try out.writer.print("{s}#{d}", .{ if (i == 0) "" else ",", first.id });
+            if (next == joins.len or joins[next].first != first.id) {
+                i += 1;
+                continue;
+            }
+            const group = joins[next];
+            if (group.count > faces.len - i) return false;
+            var ids: std.ArrayList(u64) = .empty;
+            for (faces[i..][0..group.count]) |ref| {
+                const face = self.source.byId(ref.value.asRef().?).?;
+                if (!self.private(face.id)) return false;
+                for (face.listAt(0).?) |arg| {
+                    const id = arg.value.asRef() orelse return false;
+                    const bound = mapping.faceBoundAt(self.source, id) orelse return false;
+                    if (!self.private(id)) return false;
+                    const kind: []const u8 = if (ids.items.len == group.outer) "IFCFACEOUTERBOUND" else "IFCFACEBOUND";
+                    try texts.put(self.a, id, try std.fmt.allocPrint(self.a, "#{d}={s}(#{d},.T.);", .{ id, kind, bound.loop_id }));
+                    try ids.append(self.a, id);
+                }
+            }
+            std.mem.swap(u64, &ids.items[0], &ids.items[group.outer]);
+            var text = std.Io.Writer.Allocating.init(self.a);
+            try text.writer.print("#{d}=IFCADVANCEDFACE((", .{first.id});
+            for (ids.items, 0..) |id, j| try text.writer.print("{s}#{d}", .{ if (j == 0) "" else ",", id });
+            try text.writer.print("),#{d},{s});", .{ first.refIdAt(1).?, first.enumAt(2).? });
+            try texts.put(self.a, first.id, text.written());
+            i += group.count;
+            next += 1;
+        }
+        if (next != joins.len) return false;
+        try out.writer.writeAll("));");
+        try texts.put(self.a, shell.id, out.written());
+        return true;
     }
 
     fn parse(self: *const Job, texts: Texts) !?IfcFile {
@@ -188,6 +321,19 @@ const Job = struct {
         };
     }
 };
+
+/// A run of identical controls can nearly stop a cubic on the intersection
+/// of two cylinders. Independent surface meshers then disagree on its trim.
+fn stalled(edge: Edge, curve: Entity) bool {
+    const surfaces = edge.beside.surfaces.items;
+    if (surfaces.len != 2 or surfaces[0].radius == null or surfaces[1].radius == null) return false;
+    const degree = curve.valueAt(0) orelse return false;
+    if (degree != .integer or degree.integer != 3) return false;
+    const refs = curve.listAt(1) orelse return false;
+    if (refs.len < 4) return false;
+    for (refs[1 .. refs.len - 2], refs[2 .. refs.len - 1]) |a, b| if (a.value.asRef() == b.value.asRef()) return true;
+    return false;
+}
 
 /// A plane, or a cylinder around the placement's z axis.
 const Surface = struct {
@@ -361,7 +507,7 @@ fn vertexPoint(file: *const IfcFile, id: u64) ?V {
     return mapping.strictCurvePoint(file, vertex.valueAt(0).?) catch null;
 }
 
-fn flag(e: Entity, index: usize) ?bool {
+pub fn flag(e: Entity, index: usize) ?bool {
     const text = e.enumAt(index) orelse return null;
     if (std.ascii.eqlIgnoreCase(text, ".T.")) return true;
     if (std.ascii.eqlIgnoreCase(text, ".F.")) return false;
@@ -447,7 +593,7 @@ const Step = struct {
             if (curve.isType("IFCLINE")) {
                 if (!try self.line(edge, curve)) return false;
             } else if (curve.isType("IFCBSPLINECURVEWITHKNOTS") and edge.geometry == edge.curve) {
-                if (!try self.spline(edge, curve, steps.untie)) return false;
+                if (!try self.spline(edge, curve, steps.untie, false)) return false;
             } else if (steps.rims and (curve.isType("IFCCIRCLE") or curve.isType("IFCELLIPSE"))) {
                 for (edge.splines) |surface| if (surface != 0) {
                     if (try self.rim(edge, curve, surface)) break;
@@ -512,7 +658,7 @@ const Step = struct {
     /// authored one. Only if that is not enough, space the knots to suit it.
     /// To `untie` also gives a point of its own to each control that an exporter
     /// stored on the point of another, which otherwise moves both together.
-    fn spline(self: *Step, edge: Edge, entity: Entity, untie: bool) !bool {
+    fn spline(self: *Step, edge: Edge, entity: Entity, untie: bool, smooth: bool) !bool {
         if (edge.beside.surfaces.items.len == 0 or edge.vertices[0] == edge.vertices[1]) return true;
         const refs = entity.listAt(1) orelse return false;
         if (refs.len < 3 or refs.len > max_controls) return true;
@@ -544,7 +690,7 @@ const Step = struct {
         const separated = vec.distance(curve.cartesian.?[0], end_points[0]) > endTolerance(edge) or
             vec.distance(curve.cartesian.?[refs.len - 1], end_points[1]) > endTolerance(edge);
         // Leave half of the strict allowance for the samples between these.
-        if (worst <= 0.5 * tolerance and !separated) return true;
+        if (worst <= 0.5 * tolerance and !separated and !smooth) return true;
 
         // One variable for each private point. A point may occur repeatedly.
         const controls = try self.a.dupe(V, curve.cartesian.?);
@@ -567,13 +713,19 @@ const Step = struct {
         const target = 0.4 * tolerance;
         var best = Fit{ .a = self.a, .curve = curve, .authored = places, .meeting = edge.beside, .variable = variable, .controls = controls, .knots = authored, .n = ids.count(), .tolerance = 0.01 * tolerance };
         const tied = best.n < refs.len - 2;
-        if (best.n == 0) {
+        if (smooth) {
+            if (!simple or !tied or best.n == 0) return true;
+            // Reparametrizing one trim must not drag controls used by
+            // another curve or repurpose an anchored point.
+            for (ids.keys(), 0..) |id, i| if (self.uses(id) != std.mem.countScalar(usize, variable, i)) return true;
+        }
+        if (smooth or best.n == 0) {
             best.left = worst;
         } else if (!try best.refine(target, simple)) return false;
         // The points that the new controls take, in place of the shared ones.
         const names = try self.a.alloc(?u64, refs.len);
         @memset(names, null);
-        if (untie and tied and best.left > target and self.last.* != null and self.uses(entity.id) == 1) {
+        if ((smooth or (untie and best.left > target)) and tied and self.last.* != null and self.uses(entity.id) == 1) {
             const loose = try self.a.alloc(usize, refs.len);
             for (loose, 0..) |*v, i| v.* = if (i == 0 or i + 1 == refs.len) Fit.fixed else i - 1;
             var fit = best;
@@ -581,6 +733,12 @@ const Step = struct {
             fit.even = true;
             fit.controls = try self.a.dupe(V, controls);
             fit.knots = authored;
+            if (smooth) {
+                const uniform = try self.a.dupe(f64, authored);
+                for (p + 1..uniform.len - p - 1) |i| uniform[i] = range[0] + (range[1] - range[0]) * @as(f64, @floatFromInt(i - p)) / @as(f64, @floatFromInt(uniform.len - 2 * p - 1));
+                fit.knots = uniform;
+                fit.tolerance = 1e-5 * tolerance;
+            }
             fit.n = refs.len - 2;
             if (try fit.refine(target, simple) and fit.left < best.left) {
                 best = fit;
@@ -591,6 +749,7 @@ const Step = struct {
                 }
             }
         }
+        if (smooth and best.variable.ptr == variable.ptr) return true;
         if (best.n == 0) return true;
         const allowed = if (edge.beside.radius()) |r| @min(self.limit, max_radius_part * r) else self.limit;
         // The authored ends may have moved with their vertices, so the first
@@ -848,11 +1007,15 @@ const Fit = struct {
         const normal = try self.a.alloc(f64, n * n);
         @memset(normal, 0);
         const range = basis.domain();
+        var walk = Walk{};
+        if (self.even) for (self.authored[0 .. self.authored.len - 1], self.authored[1..]) |a, b| {
+            walk.total += vec.distance(a, b);
+        };
         for (params.items, rows, firsts, targets) |u, *row, *first, *target| {
             const span = basis.find(u);
             first.* = span - p;
             blend(self.knots, p, span, u, row);
-            target.* = self.meeting.settle(if (self.even) self.along((u - range[0]) / (range[1] - range[0])) else self.curve.at(u).point, self.tolerance) orelse return false;
+            target.* = self.meeting.settle(if (self.even) walk.along(self.authored, (u - range[0]) / (range[1] - range[0])) else self.curve.at(u).point, self.tolerance) orelse return false;
             for (row[0 .. p + 1], self.variable[first.*..][0 .. p + 1]) |x, i| if (i != fixed) {
                 for (row[0 .. p + 1], self.variable[first.*..][0 .. p + 1]) |y, j| if (j != fixed) {
                     normal[i * n + j] += x * y;
@@ -894,18 +1057,25 @@ const Fit = struct {
         return std.math.isFinite(self.shift) and std.math.isFinite(self.left);
     }
 
-    /// The point at a part of the length of the authored curve.
-    fn along(self: *const Fit, part: f64) V {
-        var total: f64 = 0;
-        for (self.authored[0 .. self.authored.len - 1], self.authored[1..]) |a, b| total += vec.distance(a, b);
-        var rest = part * total;
-        for (self.authored[0 .. self.authored.len - 1], self.authored[1..]) |a, b| {
-            const length = vec.distance(a, b);
-            if (rest < length) return vec.add(a, vec.scale(vec.sub(b, a), rest / length));
-            rest -= length;
+    /// Parameters arrive in order. Walk the source polyline once per
+    /// solve, skipping coincident samples without dividing by zero.
+    const Walk = struct {
+        total: f64 = 0,
+        offset: f64 = 0,
+        index: usize = 0,
+
+        fn along(self: *Walk, points: []const V, part: f64) V {
+            const distance = part * self.total;
+            while (self.index + 1 < points.len) : (self.index += 1) {
+                const a = points[self.index];
+                const b = points[self.index + 1];
+                const length = vec.distance(a, b);
+                if (distance < self.offset + length) return vec.add(a, vec.scale(vec.sub(b, a), (distance - self.offset) / length));
+                self.offset += length;
+            }
+            return points[points.len - 1];
         }
-        return self.authored[self.authored.len - 1];
-    }
+    };
 
     /// Distance to the authored curve, as a dense polyline.
     fn nearest(self: *const Fit, p: V) f64 {
@@ -953,7 +1123,7 @@ fn cell(rows: anytype, r: usize, c: usize) ?@TypeOf(rows[0].value) {
 }
 
 /// A STEP real: always a decimal point, and every digit of the value.
-fn real(w: *std.Io.Writer, x: f64) !void {
+pub fn real(w: *std.Io.Writer, x: f64) !void {
     var buffer: [512]u8 = undefined;
     const text = std.fmt.bufPrint(&buffer, "{d}", .{if (x == 0) 0 else x}) catch return error.WriteFailed;
     try w.writeAll(text);
@@ -1299,4 +1469,61 @@ test "repair-geometry gives a misaligned line a private direction" {
     try std.testing.expectEqual(1, texts.count());
     try std.testing.expectEqual(952, last.?);
     try std.testing.expect(std.mem.startsWith(u8, texts.get(7).?, "#7=IFCLINE(#3,#952);\n#952=IFCVECTOR(#951,0.3048);\n#951=IFCDIRECTION(("));
+}
+
+test "repair makes verified window loops explicit and leaves referenced faces intact" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var w = @import("../testing/brep_writer.zig").Writer{ .a = arena.allocator() };
+    const solid = try @import("advanced_brep_test.zig").windowedPipe(&w, true);
+    const unit = try w.put("IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.)", .{});
+    const units_id = try w.put("IFCUNITASSIGNMENT((#{d}))", .{unit});
+    _ = try w.put("IFCPROJECT('0000000000000000000001',$,$,$,$,$,$,$,#{d})", .{units_id});
+    var file = try w.parse();
+    defer file.deinit();
+    const shell = file.refAt(file.byId(solid).?, 0).?;
+    try std.testing.expectEqual(10, shell.listAt(0).?.len);
+    const extra = shell.listAt(0).?[1].value.asRef().?;
+    var fixed = try TestRepair.run(file.source, false);
+    defer fixed.arena.deinit();
+    try std.testing.expectEqual(7, fixed.patches.items.len);
+    try std.testing.expectApproxEqAbs(12 * std.math.pi - 2.4, try fixed.volume(solid), 0.02);
+    var after = try parser.parseBytes(w.a, fixed.source, "joined.ifc");
+    defer after.deinit();
+    const faces = after.byId(shell.id).?.listAt(0).?;
+    try std.testing.expectEqual(8, faces.len);
+    for (faces[0..2]) |ref| {
+        const bounds = after.byId(ref.value.asRef().?).?.listAt(0).?;
+        try std.testing.expectEqual(2, bounds.len);
+        for (bounds, 0..) |arg, i| {
+            const b = mapping.faceBoundAt(&after, arg.value.asRef().?).?;
+            try std.testing.expect(b.forward and b.outer == (i == 0));
+        }
+    }
+    _ = try w.put("IFCSTYLEDITEM(#{d},(),$)", .{extra});
+    var shared = try w.parse();
+    defer shared.deinit();
+    var skipped = try TestRepair.run(shared.source, true);
+    defer skipped.arena.deinit();
+    try std.testing.expectEqual(0, skipped.patches.items.len);
+}
+
+test "repair leaves descendants of a shared shell alone through the full writer" {
+    const src = comptime testDocument(".MICRO.", &.{ annulus, "#110=IFCADVANCEDBREP(#108);" });
+    var file = try parser.parseBytes(std.testing.allocator, src, "shared.ifc");
+    defer file.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    const result = try @import("repair_faces.zig").rewrite(&file, &out.writer, true);
+    try std.testing.expectEqual(0, result.advanced_records);
+    try std.testing.expectEqualStrings(src, out.written());
+}
+
+test "repair walks across stationary sections of a trim" {
+    const pts = [_]V{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 1, 0 }, .{ 0, 1, 3 }, .{ 0, 1, 3 } };
+    var walk = Fit.Walk{ .total = 4 };
+    try std.testing.expectEqual(pts[0], walk.along(&pts, 0));
+    try std.testing.expectEqual(pts[2], walk.along(&pts, 0.25));
+    try std.testing.expectEqual(V{ 0, 1, 1 }, walk.along(&pts, 0.5));
+    try std.testing.expectEqual(pts[5], walk.along(&pts, 1));
 }

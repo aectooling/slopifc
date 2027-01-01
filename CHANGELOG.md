@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The opt-in `repair-geometry` command writes a separate IFC copy. It can recover incomplete exports, join split face boundaries, and improve how other readers mesh bends and spline intersections. Review the changed geometry before using it for quantities or fabrication.
+
 - Large material palettes export faster, especially when OBJ material names collide. Small OBJ files start with a smaller normal table.
 - Clash detection skips mesh indexing when conservative bounds rule out a finding. Repeated mapped geometry can reuse context precision.
 - STEP aggregate reads and multi-column queries skip redundant scans. Python tables use fewer temporary objects, and uncapped edit sessions can reuse GlobalId lookups.
