@@ -188,6 +188,82 @@ fn TokenizerWithWhitespace(comptime extended: bool) type {
             }
         }
 
+        // The `take` functions read a token that starts at the current byte,
+        // decoding it in the same pass. They leave the tokenizer as `next`
+        // would. Without such a token, or with one that is unusual in any way,
+        // they return null and change nothing; `next` then decides.
+
+        /// Any one-byte token except the slash, which can open a comment.
+        pub inline fn take(self: *Self, comptime byte: u8) bool {
+            comptime std.debug.assert(std.mem.indexOfScalar(u8, ";,()=$*", byte) != null);
+            if (self.pos >= self.buf.len or self.buf[self.pos] != byte) return false;
+            self.diagnostic_pos = self.pos;
+            self.pos += 1;
+            return true;
+        }
+
+        /// `#N` with at most 18 digits, which cannot exceed a u64.
+        pub inline fn takeRef(self: *Self) ?u64 {
+            if (self.pos >= self.buf.len or self.buf[self.pos] != '#') return null;
+            const rest = self.buf[self.pos + 1 ..];
+            var value: u64 = 0;
+            for (rest[0..@min(rest.len, 19)], 0..) |c, len| {
+                const digit = c -% '0';
+                if (digit > 9) {
+                    if (len == 0) return null;
+                    self.diagnostic_pos = self.pos;
+                    self.pos += 1 + len;
+                    return value;
+                }
+                value = value * 10 + digit;
+            }
+            return null;
+        }
+
+        pub const Number = struct { value: f64, is_real: bool };
+
+        /// A number that converts exactly; see `parseF64ExactPrefix`.
+        pub inline fn takeNumber(self: *Self) ?Number {
+            var first = self.pos;
+            if (first < self.buf.len and (self.buf[first] == '-' or self.buf[first] == '+')) first += 1;
+            if (first >= self.buf.len or !isDigit(self.buf[first])) return null;
+            var end = self.pos;
+            var is_real = false;
+            const value = parseExactPrefix(self.buf, &end, &is_real) orelse return null;
+            self.diagnostic_pos = self.pos;
+            self.pos = end;
+            // The integer `-0` is zero, without a sign.
+            return .{ .value = if (is_real) value else value + 0.0, .is_real = is_real };
+        }
+
+        /// The payload of a string that reads as it is written.
+        pub inline fn takePlainString(self: *Self) ?[]const u8 {
+            if (self.validate_value_payloads) return null;
+            if (self.pos >= self.buf.len or self.buf[self.pos] != '\'') return null;
+            const start = self.pos + 1;
+            const end = plainStringEnd(self.buf, start);
+            // A quote or a line break here may continue the string.
+            if (end + 1 >= self.buf.len or self.buf[end] != '\'') return null;
+            switch (self.buf[end + 1]) {
+                '\'', '\r', '\n' => return null,
+                else => {},
+            }
+            self.diagnostic_pos = self.pos;
+            self.pos = end + 1;
+            return self.buf[start..end];
+        }
+
+        /// A keyword directly before its `(`, so never an exchange marker.
+        pub inline fn takeTypeName(self: *Self) ?[]const u8 {
+            if (self.pos >= self.buf.len or !isIdentStart(self.buf[self.pos])) return null;
+            const start = self.pos;
+            const end = start + identRunLen(self.buf, start);
+            if (end >= self.buf.len or self.buf[end] != '(') return null;
+            self.diagnostic_pos = start;
+            self.pos = end;
+            return self.buf[start..end];
+        }
+
         /// Position at the next token without consuming it.
         pub inline fn skipTrivia(self: *Self) Error!void {
             while (self.pos < self.buf.len) {
@@ -572,6 +648,28 @@ pub fn identRunLen(buf: []const u8, pos: usize) usize {
         identRunLenScalar(buf, pos);
 }
 
+/// Offset of the first byte from `pos` that ends a STEP string or needs
+/// decoding, or `buf.len`.
+fn plainStringEnd(buf: []const u8, pos: usize) usize {
+    var i = pos;
+    if (use_simd) {
+        const Block = @Vector(16, u8);
+        while (buf.len - i >= 16) : (i += 16) {
+            const bytes: Block = buf[i..][0..16].*;
+            const stops: u16 = @bitCast((bytes == @as(Block, @splat('\''))) |
+                (bytes == @as(Block, @splat('\\'))) |
+                (bytes == @as(Block, @splat('\r'))) |
+                (bytes == @as(Block, @splat('\n'))));
+            if (stops != 0) return i + @ctz(stops);
+        }
+    }
+    while (i < buf.len) : (i += 1) switch (buf[i]) {
+        '\'', '\\', '\r', '\n' => break,
+        else => {},
+    };
+    return i;
+}
+
 /// Scalar digit run length from `pos`.
 pub fn digitRunLenScalar(buf: []const u8, pos: usize) usize {
     var j = pos;
@@ -679,6 +777,12 @@ const exact_pow10 = [23]f64{
 /// exact round-to-nearest-even conversion. Advances `pos` past the parsed
 /// prefix on success, or returns null when fallback to `std.fmt.parseFloat` is needed.
 pub inline fn parseF64ExactPrefix(text: []const u8, pos: *usize) ?f64 {
+    var is_real = false;
+    return parseExactPrefix(text, pos, &is_real);
+}
+
+/// `is_real` is set when the number has a decimal point or an exponent.
+inline fn parseExactPrefix(text: []const u8, pos: *usize, is_real: *bool) ?f64 {
     var i = pos.*;
     if (i >= text.len) return null;
     var neg = false;
@@ -718,6 +822,7 @@ pub inline fn parseF64ExactPrefix(text: []const u8, pos: *usize) ?f64 {
     var exp10: i32 = 0;
 
     if (i < text.len and text[i] == '.') {
+        is_real.* = true;
         i += 1;
         const frac_start = i;
         if (!wide) {
@@ -751,6 +856,7 @@ pub inline fn parseF64ExactPrefix(text: []const u8, pos: *usize) ?f64 {
     if ((int_digits | frac_digits) == 0) return null;
 
     if (i < text.len and (text[i] == 'e' or text[i] == 'E')) {
+        is_real.* = true;
         i += 1;
         var exp_neg = false;
         if (i < text.len) {
@@ -841,6 +947,84 @@ pub fn unescapeString(allocator: std.mem.Allocator, quoted: []const u8) Error![]
         out = try allocator.realloc(out, oi);
     }
     return out;
+}
+
+test "take functions read what next reads, or leave the tokenizer alone" {
+    const texts = [_][]const u8{
+        "",                        "#",                      "#1",                     "#12,",          "#007)",         "#x",
+        "#999999999999999999,",    "#1234567890123456789,",  "#99999999999999999999,", "0,",            "-0,",           "+5)",
+        "-12,",                    "1.,",                    "1.5)",                   "-1.E5,",        "1.5e-3)",       "1E,",
+        "1.5E+,",                  ".5,",                    "-.5,",                   "-,",            "1..2",          "9007199254740991,",
+        "9007199254740993,",       "0.1234567890123456789,", "1.E400,",                "1.E-400,",      "0.E999,",       "1.5",
+        "12",                      "'',",                    "'a',",                   "'a'",           "'a",            "''''",
+        "'a''b',",                 "'a'\n'b',",              "'a'\r\n,",               "'a\nb',",       "'a\\S\\b',",    "'0123456789abcdefghijk',",
+        "'0123456789abcde\\\\f',", "'\xC3\xA9',",            ";",                      ",",             "(",             ")",
+        "=",                       "$",                      "*",                      "/",             "/* */#1,",      " #1,",
+        "IFCWALL(",                "IFCWALL (",              "ifcWall_2(",             "ISO-10303-21;", "ISO-10303-21(", "END-ISO-10303-21(",
+        "ISO(",                    ".T.,",                   "\"0AB\",",               "1E5,",          "-2e3)",
+    };
+    for (texts) |text| {
+        var model = Tokenizer.init(text);
+        const token: ?Token = model.next() catch null;
+        inline for (.{ "takeRef", "takeNumber", "takePlainString", "takeTypeName" }) |name| {
+            var tk = Tokenizer.init(text);
+            if (@field(Tokenizer, name)(&tk)) |value| {
+                const want = token.?;
+                if (comptime std.mem.eql(u8, name, "takeRef")) {
+                    try std.testing.expectEqual(parseU64Decimal(want.ref_).?, value);
+                } else if (comptime std.mem.eql(u8, name, "takeNumber")) {
+                    if (value.is_real) {
+                        try std.testing.expectEqual(@as(u64, @bitCast(parseFiniteF64(want.real).?)), @as(u64, @bitCast(value.value)));
+                    } else {
+                        const integer: f64 = @floatFromInt(parseI64Decimal(want.integer).?);
+                        try std.testing.expectEqual(@as(u64, @bitCast(integer)), @as(u64, @bitCast(value.value)));
+                    }
+                } else if (comptime std.mem.eql(u8, name, "takePlainString")) {
+                    try std.testing.expectEqualStrings(want.string[1 .. want.string.len - 1], value);
+                    try std.testing.expect(!step_string.needsDecoding(value));
+                } else {
+                    try std.testing.expectEqualStrings(want.keyword, value);
+                    try std.testing.expect(!isExchangeMarker(value));
+                }
+                try std.testing.expectEqual(model.pos, tk.pos);
+                try std.testing.expectEqual(model.diagnostic_pos, tk.diagnostic_pos);
+            } else {
+                try std.testing.expectEqual(0, tk.pos);
+                try std.testing.expectEqual(0, tk.diagnostic_pos);
+            }
+        }
+        inline for (";,()=$*") |byte| {
+            var tk = Tokenizer.init(text);
+            const taken = tk.take(byte);
+            try std.testing.expectEqual(text.len != 0 and text[0] == byte, taken);
+            try std.testing.expectEqual(@intFromBool(taken), tk.pos);
+        }
+    }
+    // The usual forms take the short way.
+    var tk = Tokenizer.init("#12,-1.5,7,'a',IFCWALL(");
+    try std.testing.expectEqual(12, tk.takeRef().?);
+    try std.testing.expect(tk.take(','));
+    try std.testing.expectEqual(Tokenizer.Number{ .value = -1.5, .is_real = true }, tk.takeNumber().?);
+    try std.testing.expect(tk.take(','));
+    try std.testing.expectEqual(Tokenizer.Number{ .value = 7, .is_real = false }, tk.takeNumber().?);
+    try std.testing.expect(tk.take(','));
+    try std.testing.expectEqualStrings("a", tk.takePlainString().?);
+    try std.testing.expect(tk.take(','));
+    try std.testing.expectEqualStrings("IFCWALL", tk.takeTypeName().?);
+}
+
+test "a plain string ends at the same byte at every length and alignment" {
+    var buffer: [80]u8 = @splat('x');
+    for ("'\\\r\n") |stop| {
+        for (0..buffer.len) |at| {
+            buffer[at] = stop;
+            defer buffer[at] = 'x';
+            for (0..at + 1) |start| {
+                try std.testing.expectEqual(at, plainStringEnd(&buffer, start));
+                try std.testing.expectEqual(at, plainStringEnd(buffer[0..at], start));
+            }
+        }
+    }
 }
 
 test "tokens: strings with embedded quotes" {

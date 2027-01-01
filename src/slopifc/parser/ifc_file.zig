@@ -837,7 +837,10 @@ pub const IfcFile = struct {
         while (try rows.next()) |record| {
             var tk = Tokenizer.init(record);
             switch (try tk.next()) {
-                .ref_ => |s| try self.parseRecord(&tk, s, false, &type_rows, .live),
+                .ref_ => |s| {
+                    const id = Tokenizer_.parseU64Decimal(s) orelse return Error.ValueOutOfRange;
+                    try self.parseRecord(&tk, id, false, &type_rows, .live);
+                },
                 else => return Error.MalformedToken,
             }
             if (try tk.next() != .eof) return Error.MalformedToken;
@@ -1070,7 +1073,7 @@ pub const IfcFile = struct {
     fn parseProjected(self: *IfcFile, text: []const u8) Error![]const u8 {
         var tk = Tokenizer.init(text);
         const source = try entity.parseArgsInto(&tk, self.arena.allocator(), &self.args_data, &self.nested_args_data);
-        if (try tk.next() != .semicolon) return Error.MalformedToken;
+        if (!tk.take(';') and try tk.next() != .semicolon) return Error.MalformedToken;
         return source;
     }
 
@@ -1402,11 +1405,21 @@ pub const IfcFile = struct {
         try self.face_refs.ensureTotalCapacityPrecise(self.arena.allocator(), ref_hint);
 
         var type_rows = TypeRowCache.init(self);
+        // Growing this map reads every key again, all over the source.
+        if (type_rows.schema != null) try self.by_guid.ensureTotalCapacity(self.allocator, try capacity32(counts.guids));
         while (true) {
+            try tk.skipTrivia();
+            if (tk.takeRef()) |id| {
+                try self.parseRecord(tk, id, preserve_duplicate_ids, &type_rows, .eager);
+                continue;
+            }
             const tok = try tk.next();
             switch (tok) {
                 .eof => return Error.UnexpectedEof,
-                .ref_ => |s| try self.parseRecord(tk, s, preserve_duplicate_ids, &type_rows, .eager),
+                .ref_ => |s| {
+                    const id = Tokenizer_.parseU64Decimal(s) orelse return Error.ValueOutOfRange;
+                    try self.parseRecord(tk, id, preserve_duplicate_ids, &type_rows, .eager);
+                },
                 .keyword => |kw| {
                     if (std.ascii.eqlIgnoreCase(kw, "ENDSEC")) {
                         if (try tk.next() != .semicolon) return Error.MalformedToken;
@@ -1424,16 +1437,16 @@ pub const IfcFile = struct {
     /// `loadFullFromLiveRows`; inlined so the eager loop keeps its shape. The
     /// live site inlines each helper (`siteCall`), so the eager helpers keep
     /// their single call site and the eager parser's generated code.
-    inline fn parseRecord(self: *IfcFile, tk: *Tokenizer, s: []const u8, preserve_duplicate_ids: bool, type_rows: *TypeRowCache, comptime site: Site) Error!void {
-        const id = Tokenizer_.parseU64Decimal(s) orelse return Error.ValueOutOfRange;
+    inline fn parseRecord(self: *IfcFile, tk: *Tokenizer, id: u64, preserve_duplicate_ids: bool, type_rows: *TypeRowCache, comptime site: Site) Error!void {
         errdefer self.diagnostic_id = id;
         const duplicate_id = self.containsId(id);
         if (duplicate_id and !preserve_duplicate_ids) return Error.DuplicateId;
-        if (try tk.next() != .equals) return Error.MalformedToken;
-        const type_tok = try tk.next();
+        if (!tk.take('=') and try tk.next() != .equals) return Error.MalformedToken;
+        const plain_type = tk.takeTypeName();
+        const type_tok: Tokenizer_.Token = if (plain_type) |name| .{ .keyword = name } else try tk.next();
         const is_complex = type_tok == .l_paren;
         if (type_tok != .keyword and !is_complex) return Error.MalformedToken;
-        if (!is_complex and siteCall(site, Tokenizer_.isExchangeMarker, .{type_tok.keyword})) {
+        if (plain_type == null and !is_complex and siteCall(site, Tokenizer_.isExchangeMarker, .{type_tok.keyword})) {
             return Error.MalformedToken;
         }
         // Complex instances retain their complete parenthesized
@@ -1469,7 +1482,7 @@ pub const IfcFile = struct {
             else
                 try entity.parseArgsInto(tk, self.arena.allocator(), &self.args_data, &self.nested_args_data);
         };
-        if (try tk.next() != .semicolon) return Error.MalformedToken;
+        if (!tk.take(';') and try tk.next() != .semicolon) return Error.MalformedToken;
 
         try sitePush(site, &self.ids, self.allocator, id);
         try sitePush(site, &self.type_ids, self.allocator, type_id);
@@ -1541,14 +1554,17 @@ pub const IfcFile = struct {
     }
 
     fn decodeCartesianPointInner(self: *IfcFile, tk: *Tokenizer, comptime site: Site) Error!bool {
-        if (try tk.next() != .l_paren) return error.MalformedToken;
-        if (try tk.next() != .l_paren) return error.MalformedToken;
+        if (!tk.take('(') and try tk.next() != .l_paren) return error.MalformedToken;
+        if (!tk.take('(') and try tk.next() != .l_paren) return error.MalformedToken;
         var p: CartesianPoint = .{ .c = .{ 0, 0, 0 }, .n = 0 };
         var has_integer = false;
         if (tk.peek() == ')') return error.MalformedToken;
         while (true) {
             if (p.n >= 3) return error.MalformedToken;
-            const v: f64 = switch (try tk.next()) {
+            const v: f64 = if (tk.takeNumber()) |number| exact: {
+                if (!number.is_real) has_integer = true;
+                break :exact number.value;
+            } else switch (try tk.next()) {
                 .real => |s| Tokenizer_.parseFiniteF64(s) orelse return error.ValueOutOfRange,
                 .integer => |s| blk: {
                     has_integer = true;
@@ -1558,13 +1574,15 @@ pub const IfcFile = struct {
             };
             p.c[p.n] = v;
             p.n += 1;
+            if (tk.take(',')) continue;
+            if (tk.take(')')) break;
             switch (try tk.next()) {
                 .comma => continue,
                 .r_paren => break,
                 else => return error.MalformedToken,
             }
         }
-        if (try tk.next() != .r_paren) return error.MalformedToken;
+        if (!tk.take(')') and try tk.next() != .r_paren) return error.MalformedToken;
         try sitePush(site, &self.cartesian_points, self.arena.allocator(), p);
         return has_integer;
     }
@@ -1582,17 +1600,17 @@ pub const IfcFile = struct {
     }
 
     fn decodeFaceOuterBoundInner(self: *IfcFile, tk: *Tokenizer, comptime site: Site) Error!void {
-        if (try tk.next() != .l_paren) return error.MalformedToken;
-        const loop_ref: u64 = switch (try tk.next()) {
+        if (!tk.take('(') and try tk.next() != .l_paren) return error.MalformedToken;
+        const loop_ref: u64 = tk.takeRef() orelse switch (try tk.next()) {
             .ref_ => |s| Tokenizer_.parseU64Decimal(s) orelse return error.ValueOutOfRange,
             else => return error.MalformedToken,
         };
-        if (try tk.next() != .comma) return error.MalformedToken;
+        if (!tk.take(',') and try tk.next() != .comma) return error.MalformedToken;
         const orientation: []const u8 = switch (try tk.next()) {
             .enum_ => |e| e,
             else => return error.MalformedToken,
         };
-        if (try tk.next() != .r_paren) return error.MalformedToken;
+        if (!tk.take(')') and try tk.next() != .r_paren) return error.MalformedToken;
         const bound: FaceOuterBound = .{ .loop_ref = loop_ref, .orientation = orientation };
         try sitePush(site, &self.face_outer_bounds, self.arena.allocator(), bound);
     }
@@ -1625,15 +1643,17 @@ pub const IfcFile = struct {
 
     /// Parse `((#ref,...))` into `slab`. Shared by IFCPOLYLOOP and IFCFACE.
     fn decodeRefListInner(self: *IfcFile, tk: *Tokenizer, slab: *std.ArrayListUnmanaged(u64), comptime site: Site) Error!void {
-        if (try tk.next() != .l_paren) return error.MalformedToken;
-        if (try tk.next() != .l_paren) return error.MalformedToken;
+        if (!tk.take('(') and try tk.next() != .l_paren) return error.MalformedToken;
+        if (!tk.take('(') and try tk.next() != .l_paren) return error.MalformedToken;
         if (tk.peek() != ')') {
             while (true) {
-                const ref: u64 = switch (try tk.next()) {
+                const ref: u64 = tk.takeRef() orelse switch (try tk.next()) {
                     .ref_ => |s| Tokenizer_.parseU64Decimal(s) orelse return error.ValueOutOfRange,
                     else => return error.MalformedToken,
                 };
                 try sitePush(site, slab, self.arena.allocator(), ref);
+                if (tk.take(',')) continue;
+                if (tk.take(')')) break;
                 switch (try tk.next()) {
                     .comma => continue,
                     .r_paren => break,
@@ -1643,7 +1663,7 @@ pub const IfcFile = struct {
         } else {
             _ = try tk.next();
         }
-        if (try tk.next() != .r_paren) return error.MalformedToken;
+        if (!tk.take(')') and try tk.next() != .r_paren) return error.MalformedToken;
     }
 };
 
@@ -1738,6 +1758,8 @@ const RecordCounts = struct {
     faces: usize = 0,
     face_outer_bounds: usize = 0,
     polyloops: usize = 0,
+    /// Records whose first argument looks like a GlobalId.
+    guids: usize = 0,
     /// Id of the final counted record, which selects the id index layout.
     last_id: ?u64 = null,
 
@@ -1762,6 +1784,7 @@ const RecordCounts = struct {
         bounded.faces = @min(self.faces, bounded.total);
         bounded.face_outer_bounds = @min(self.face_outer_bounds, bounded.total);
         bounded.polyloops = @min(self.polyloops, bounded.total);
+        bounded.guids = @min(self.guids, bounded.total);
         return bounded;
     }
 };
@@ -1776,14 +1799,15 @@ const min_reference_bytes = 3;
 const _CountVec32 = @Vector(32, u8);
 const count_use_simd = builtin.mode != .debug and std.simd.suggestVectorLength(u8) != null;
 
-/// Finds `#` and `/` bytes outside STEP strings. A doubled apostrophe inside a
+/// Finds `=` and `/` bytes outside STEP strings. `=` occurs once per record,
+/// unlike the `#` of its references. A doubled apostrophe inside a
 /// string toggles the state twice with no byte between, so quote parity alone
 /// tracks strings; an unterminated string runs to the end.
 /// SIMD only in optimized builds with vector support; Debug and baseline wasm use scalar.
 const CountScanner = struct {
     src: []const u8,
-    /// Start of the last 32-byte block that produced an event. References
-    /// are dense, so later events in the same block reuse its mask.
+    /// Start of the last 32-byte block that produced an event. Later events
+    /// in the same block reuse its mask.
     block: usize = 0,
     /// Events outside strings in `block`.
     events: u32 = 0,
@@ -1811,7 +1835,7 @@ const CountScanner = struct {
                 // Logical bitCast order gives source lane zero the low bit on
                 // every target, matching the following ctz position scan.
                 const quotes: u32 = @bitCast(chunk == @as(_CountVec32, @splat('\'')));
-                const events = @as(u32, @bitCast(chunk == @as(_CountVec32, @splat('#')))) |
+                const events = @as(u32, @bitCast(chunk == @as(_CountVec32, @splat('=')))) |
                     @as(u32, @bitCast(chunk == @as(_CountVec32, @splat('/'))));
                 // Bit k is set when byte k lies inside a string.
                 var inside = prefixXor(quotes);
@@ -1834,7 +1858,7 @@ const CountScanner = struct {
         while (i < src.len) : (i += 1) {
             switch (src[i]) {
                 '\'' => in_string = !in_string,
-                '#', '/' => if (!in_string) return i,
+                '=', '/' => if (!in_string) return i,
                 else => {},
             }
         }
@@ -1887,45 +1911,55 @@ fn countRecordsAndTypes(src: []const u8) RecordCounts {
             else => {},
         }
 
-        var j = i + 1;
-        while (j < len and src[j] >= '0' and src[j] <= '9') j += 1;
-        if (!(j > i + 1 and j < len and src[j] == '=')) {
-            i = if (j > i) j else i + 1;
+        // A string ends in an apostrophe and a comment in a slash, so digits
+        // and a `#` directly before the `=` are outside both.
+        var digits = i;
+        while (digits > 0 and Tokenizer_.isDigit(src[digits - 1])) digits -= 1;
+        if (digits == i or digits == 0 or src[digits - 1] != '#') {
+            i += 1;
             continue;
         }
         r.total += 1;
-        last_digits = src[i + 1 .. j];
+        last_digits = src[digits..i];
 
-        var k = j + 1;
+        var k = i + 1;
         while (k < len and (src[k] == ' ' or src[k] == '\t')) k += 1;
         const kw_start = k;
         if (k < len and Tokenizer_.isIdentStart(src[k])) {
-            k += 1;
+            k += Tokenizer_.identRunLen(src, k);
             while (k < len and (Tokenizer_.isIdentChar(src[k]) or src[k] == '-')) k += 1;
         }
         const kw = src[kw_start..k];
         if (kw.len == 7) {
-            if (std.ascii.eqlIgnoreCase(kw, "IFCFACE")) r.faces += 1;
+            if (isTypeName(kw, "IFCFACE")) r.faces += 1;
         } else if (kw.len == 11) {
-            if (std.ascii.eqlIgnoreCase(kw, "IFCPOLYLOOP")) r.polyloops += 1;
+            if (isTypeName(kw, "IFCPOLYLOOP")) r.polyloops += 1;
         } else if (kw.len == 17) {
-            if (std.ascii.eqlIgnoreCase(kw, "IFCCARTESIANPOINT")) {
+            if (isTypeName(kw, "IFCCARTESIANPOINT")) {
                 r.points += 1;
-            } else if (std.ascii.eqlIgnoreCase(kw, "IFCFACEOUTERBOUND")) {
+            } else if (isTypeName(kw, "IFCFACEOUTERBOUND")) {
                 r.face_outer_bounds += 1;
             }
         }
-        i = if (k > j) k else j + 1;
+        // A GlobalId has 22 characters and its first is at most 3.
+        if (len - k > 25 and src[k] == '(' and src[k + 1] == '\'' and src[k + 24] == '\'' and
+            src[k + 2] -% '0' <= 3) r.guids += 1;
+        i = k;
     }
     return r.finish(last_digits);
+}
+
+/// Nearly every file writes type names in upper case.
+inline fn isTypeName(text: []const u8, comptime upper: []const u8) bool {
+    return std.mem.eql(u8, text, upper) or std.ascii.eqlIgnoreCase(text, upper);
 }
 
 /// Map type name to typed kind via length switch (7/11/17/17).
 fn typedKindOf(type_slice: []const u8) TypedKind {
     return switch (type_slice.len) {
-        7 => if (std.ascii.eqlIgnoreCase(type_slice, "IFCFACE")) .face else .none,
-        11 => if (std.ascii.eqlIgnoreCase(type_slice, "IFCPOLYLOOP")) .polyloop else .none,
-        17 => if (std.ascii.eqlIgnoreCase(type_slice, "IFCCARTESIANPOINT")) .point else if (std.ascii.eqlIgnoreCase(type_slice, "IFCFACEOUTERBOUND")) .face_outer_bound else .none,
+        7 => if (isTypeName(type_slice, "IFCFACE")) .face else .none,
+        11 => if (isTypeName(type_slice, "IFCPOLYLOOP")) .polyloop else .none,
+        17 => if (isTypeName(type_slice, "IFCCARTESIANPOINT")) .point else if (isTypeName(type_slice, "IFCFACEOUTERBOUND")) .face_outer_bound else .none,
         else => .none,
     };
 }
@@ -2188,7 +2222,7 @@ test "IfcFile: materializeTypedArgsAt reproduces the generic arg shape" {
 }
 
 /// Byte-at-a-time model of the tokenizer's string and comment rules.
-fn referenceRecordCount(src: []const u8) usize {
+fn referenceRecordCount(src: []const u8, last_id: *?u64) usize {
     var count: usize = 0;
     var i: usize = 0;
     while (i < src.len) {
@@ -2213,7 +2247,10 @@ fn referenceRecordCount(src: []const u8) usize {
             '#' => {
                 var j = i + 1;
                 while (j < src.len and std.ascii.isDigit(src[j])) j += 1;
-                if (j > i + 1 and j < src.len and src[j] == '=') count += 1;
+                if (j > i + 1 and j < src.len and src[j] == '=') {
+                    count += 1;
+                    last_id.* = Tokenizer_.parseU64Decimal(src[i + 1 .. j]);
+                }
                 i = @max(j, i + 1);
             },
             else => i += 1,
@@ -2231,8 +2268,48 @@ test "record prescan matches a byte-at-a-time model on random input" {
         const len = random.uintLessThan(usize, buffer.len);
         for (buffer[0..len]) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
         const data = buffer[0..len];
-        try std.testing.expectEqual(referenceRecordCount(data), countRecordsAndTypes(data).total);
+        var last_id: ?u64 = null;
+        const counts = countRecordsAndTypes(data);
+        try std.testing.expectEqual(referenceRecordCount(data, &last_id), counts.total);
+        try std.testing.expectEqual(last_id, counts.last_id);
     }
+}
+
+test "record prescan hints count types and GlobalIds" {
+    const counts = countRecordsAndTypes("#1=IFCWALL('0123456789abcdefghijkl',$);#2= ifcface((#9));#3=IFCPOLYLOOP((#9));" ++
+        "#4=IFCCARTESIANPOINT((0.,0.));#5=IFCFACEOUTERBOUND(#3,.T.);#6=IFCLABEL('0123456789');#7=IFCMATERIAL('Concrete, cast in place');" ++
+        "/*#8=IFCFACE((#9));*/#9=IFC-FACE('#10=IFCFACE');#11=IFCDOOR('0123456789abcdefghijkl'");
+    try std.testing.expectEqual(RecordCounts{
+        .total = 9,
+        .points = 1,
+        .faces = 1,
+        .face_outer_bounds = 1,
+        .polyloops = 1,
+        .guids = 1,
+        .last_id = 11,
+    }, counts);
+}
+
+test "values between unusual separators read as they do in compact records" {
+    const head = "ISO-10303-21;HEADER;FILE_SCHEMA(('IFC4'));ENDSEC;DATA;";
+    const tail = "ENDSEC;END-ISO-10303-21;";
+    const compact = head ++ "#1=IFCCARTESIANPOINT((1.,-2,3.5E1));#2=IFCPOLYLOOP((#1,#1));#3=IFCFACEOUTERBOUND(#2,.T.);#4=IFCFACE((#3));" ++
+        "#5=IFCWALL('0123456789abcdefghijkl',$,'a',*,#1,(1,2.,(#1,'b')),IFCREAL(-0.),7);" ++ tail;
+    const spaced = head ++ "\n#1 = IFCCARTESIANPOINT ( ( 1. , -2 , 3.5E1 ) ) ;\n#2 =ifcpolyloop( (#1 ,/* c */ #1) );#3= IFCFACEOUTERBOUND( #2 , .T. );\r\n#4=IFCFACE(( #3 ));" ++
+        "#5=IFCWALL( '0123456789abcdefghijkl'\n,$ , 'a' , * , #1 , ( 1 , 2. , ( #1 , 'b' ) ) , IFCREAL( -0. ) , 7 ) ; " ++ tail;
+    var files: [2]IfcFile = .{ .init(std.testing.allocator, ""), .init(std.testing.allocator, "") };
+    defer for (&files) |*file| file.deinit();
+    for (&files, [_][]const u8{ compact, spaced }) |*file, text| {
+        try file.loadFromBytes(text);
+        try std.testing.expectEqual(5, file.instanceCount());
+        try std.testing.expectEqual(CartesianPoint{ .c = .{ 1, -2, 35 }, .n = 3 }, file.cartesianPointAt(1).?);
+        try std.testing.expect(file.typed_slots.items[0].point_has_integer);
+        try std.testing.expectEqualSlices(u64, &.{ 1, 1 }, file.polyLoopAt(2).?);
+        try std.testing.expectEqual(2, file.faceOuterBoundAt(3).?.loop_ref);
+        try std.testing.expectEqualSlices(u64, &.{3}, file.faceBoundRefsAt(4).?);
+        try std.testing.expectEqual(5, file.byGuid("0123456789abcdefghijkl").?.id);
+    }
+    try std.testing.expectEqualDeep(files[0].byId(5).?.args, files[1].byId(5).?.args);
 }
 
 test "a point with more than three coordinates is its first three, parsed or in the source" {
