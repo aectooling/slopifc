@@ -489,6 +489,22 @@ pair faces or guarantee thickness for unrelated polygons. Failed cuts keep
 their existing diagnostics. The check applies to these representation items,
 excluding Boolean operands, surface models and advanced surface definitions.
 
+## Indexed faces with a point contact
+
+On an indexed face with holes, an outer boundary may trace an additional
+cutout and return to the same vertex. When ordinary bridging fails, the
+exporter can recover a single such contact among at most 512 corners.
+Both visits must have exactly the same 3D coordinates. The two cycles
+must be simple, run in opposite directions and enclose a cutout that
+touches the perimeter only at that point. The other holes must stay
+inside the material and apart from the cutout.
+
+The checks run on the projected source and again after rounding to local
+binary32 coordinates. The triangles must preserve winding and the net
+projected area. True crossings, ambiguous contacts and overlaps still
+follow the existing failure path. Successful triangulation leaves the
+IFC records unchanged.
+
 ## Reason/detail attribution reference
 
 This is the complete supported pair catalog in `geom/diagnostics.zig`.

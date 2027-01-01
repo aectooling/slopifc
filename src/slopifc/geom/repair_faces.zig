@@ -591,7 +591,7 @@ pub fn rewrite(file: *const IfcFile, w: *Writer, extended: bool) !Result {
     var removed: indexed.Removed = .empty;
     if (extended) {
         plan.result.indexed = try indexed.collect(file, a, incoming, &plan.patches, &removed);
-        plan.result.indexed_warp = try @import("repair_indexed_warp.zig").collect(file, a, &plan.patches, &plan.last, incoming, plan.result.precision);
+        plan.result.indexed_warp = try @import("repair_indexed_warp.zig").collectRemoving(file, a, &plan.patches, &removed, &plan.last, incoming, plan.result.precision);
         var open = file.byType("IFCOPENSHELL");
         while (open.next()) |shell| try plan.dropLines(shell);
     }
