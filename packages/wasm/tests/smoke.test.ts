@@ -39,10 +39,12 @@ describe('WASM package smoke', () => {
       const opaque = model.getOpenDiagnostics().opaqueCount
       expect(opaque).toBeGreaterThan(0)
       for (const format of ['obj', 'glb'] as const) {
-        const result = await model.convert({ format, geometry: { diagnostics: 'best_effort' } })
-        expect(result.stats?.exported).toBe(1)
-        expect(result.report?.counts.products.failed).toBe(0)
-        expect(result.output.byteLength).toBeGreaterThan(0)
+        for (const diagnostics of ['strict', 'best_effort'] as const) {
+          const result = await model.convert({ format, geometry: { diagnostics } })
+          expect(result.stats?.exported).toBe(1)
+          expect(result.report?.counts.products.failed).toBe(0)
+          expect(result.output.byteLength).toBeGreaterThan(0)
+        }
       }
       expect(model.getSchema()).toBe('IFC4X2')
       expect(model.getOpenDiagnostics().opaqueCount).toBe(opaque)
@@ -51,6 +53,19 @@ describe('WASM package smoke', () => {
     } finally { model.close() }
     await expect(runtime.convert(input('IFC4X2'), { format: 'json' })).rejects.toThrow(/unsupported IFC schema/)
     await expect(runtime.convert(input('IFC4X3_RC2'), { format: 'glb' })).rejects.toThrow(/unsupported IFC schema/)
+  })
+
+  it('rejects malformed IFC4X2 coordinates even in best-effort mesh conversions', async () => {
+    const runtime = await createSlopIfc({ wasmBinary })
+    const text = wall.toString('utf8').replace("'IFC4'", "'IFC4X2'").replace('(0.,0.,0.)', '(nan,0.,0.)')
+    const bytes = new TextEncoder().encode(text)
+    for (const format of ['obj', 'glb'] as const) {
+      for (const diagnostics of ['strict', 'best_effort'] as const) {
+        await expect(runtime.convert(bytes, { format, geometry: { diagnostics } })).rejects.toMatchObject({
+          message: expect.stringMatching(/MalformedToken.*#3:/),
+        })
+      }
+    }
   })
 
   it('converts to GLB and round-trips IFC output', async () => {
