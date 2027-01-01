@@ -1,5 +1,8 @@
 # All nine remaining ordinary exports recovered
 
+The [thin triangle follow-up](SLIVERS.md) measures the next revision
+against the repaired files and GLB diagnostics recorded here.
+
 ## DigitalHub placement follow-up
 
 The [previous export audit](recovery-closed.jsonl) recorded 14 additional
