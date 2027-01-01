@@ -1,0 +1,55 @@
+name: IFC geometry and performance
+
+on: pull_request
+
+permissions:
+  contents: read
+
+concurrency:
+  group: geometry-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: buildingSMART/Certification-datasets
+          ref: 5030f652e85d3e679b392fcb38bfa3328d6d9f79
+          path: corpus/buildingsmart-samples
+          persist-credentials: false
+      - name: Install Zig and NumPy
+        run: |
+          curl -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o zig.tar.xz
+          echo '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig.tar.xz' | sha256sum -c -
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          python3 -m venv env
+          env/bin/python -m pip install --only-binary=:all: numpy==2.2.6
+          echo "$PWD/env/bin" >> "$GITHUB_PATH"
+      - name: Test the comparison tools
+        working-directory: candidate
+        run: python -m unittest discover -s bench/corpus
+      - name: Build the base CLI
+        working-directory: base
+        run: zig build -Doptimize=fast
+      - name: Compare all 30 buildingSMART scenes
+        working-directory: candidate
+        env:
+          IFC_CORPORA: ${{ github.workspace }}/corpus
+        run: |
+          zig build corpus-check -Doptimize=fast -- ../base/zig-out/bin/slopifc ../results \
+            --only '^scene-' --jobs 2 --repeat 7 \
+            --time-floor 10 --time-each 0.25 --time-total 0.15 --cpu-total 0.15 \
+            --memory-each 0.10 --memory-total 0.05

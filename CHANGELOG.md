@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Indexed polygons with subdivided edges and holes get a second triangulation attempt when ear clipping stalls. Nearly collinear corners no longer exaggerate a quad's measured warp. Thin triangles on planar faces and extrusion caps can use better interior diagonals.
+- Opening cuts can use a watertight cutter without an explicit closed flag. Faceted hosts with back-to-back flaps can retry closure after removing zero-volume layers.
+- The opt-in geometry repair can split warped indexed faces with their colours and correct open swept-disk rails with a false closing transition.
+- STEP scans and GLB writing use explicit SIMD where available. Shading workers are reused across batches.
+
 - The opt-in `repair-geometry` command writes a separate IFC copy. It can recover incomplete exports, join split face boundaries, and improve how other readers mesh bends and spline intersections. Review the changed geometry before using it for quantities or fabrication.
 - Geometry repair can also recover mirrored placements, separate crossed prisms and ceiling regions, and remove duplicate profile closures. It keeps separate pieces when a hole cuts a face in two.
 - Native rendering batches crease normals across meshes. Strict GLB export can preserve fine detail on distant extrusions by storing vertices relative to the solid's position.
