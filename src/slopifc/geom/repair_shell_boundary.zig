@@ -871,7 +871,7 @@ test "repair-boundary joins both sides of a slit for the neighbours" {
 }
 
 // As in ISSUE_126_model.ifc: a strip whose end reaches into its own cap. The
-// two also touch at #15. The crossing is at (6, 8).
+// two also touch at #15. The crossing is at (9, 8).
 const capped = "#10,#11,#12,#15,#16,#17,#18,#15";
 const capped_points = "#14=IFCCARTESIANPOINT((0.,9.,1.));\n#15=IFCCARTESIANPOINT((0.,8.,0.));\n#16=IFCCARTESIANPOINT((0.,12.,0.));\n" ++
     "#17=IFCCARTESIANPOINT((12.,12.,0.));\n#18=IFCCARTESIANPOINT((12.,8.,0.));\n";
@@ -915,7 +915,7 @@ test "repair-boundary cuts a crossed face of an open shell in two" {
 test "repair-boundary leaves crossings with an uncertain region" {
     // An adjacent face would visit the new corner twice.
     try expectUntouched(comptime sheet("#10,#12,#11,#13", "", "#13,#11,#12,#10"));
-    try expectUntouched(comptime sheet(capped, capped_points ++ "#19=IFCCARTESIANPOINT((6.,8.,0.));\n", "#12,#11,#14,#19"));
+    try expectUntouched(comptime sheet(capped, capped_points ++ "#19=IFCCARTESIANPOINT((9.,8.,0.));\n#24=IFCCARTESIANPOINT((9.,0.,2.));\n#25=IFCCARTESIANPOINT((9.,9.,2.));\n", "#12,#11,#24,#19,#25"));
     const points = "#14=IFCCARTESIANPOINT((3.,9.,0.));\n#15=IFCCARTESIANPOINT((3.,3.,0.));\n#16=IFCCARTESIANPOINT((6.,3.,0.));\n" ++
         "#17=IFCCARTESIANPOINT((6.,6.,0.));\n#18=IFCCARTESIANPOINT((0.,6.,0.));\n#19=IFCCARTESIANPOINT((6.,6.,1.));\n";
     // A loop inside a loop, with equal winding.
