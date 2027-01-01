@@ -1,5 +1,8 @@
 # Geometry recovery on the 23-model corpus
 
+The [next pass](RECOVERY.md) covers all nine remaining default-mode failures
+and adds the broader opt-in repair-geometry command.
+
 This follow-up uses the [same inputs and machine](REAL-MODELS.md) and the
 same compiler. The CLI comparison runs from `59a8fcc` to `331595b`.
 The earlier byte-for-byte parity results apply through `59a8fcc`.
