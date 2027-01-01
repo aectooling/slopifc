@@ -20,6 +20,10 @@ pub const Result = struct {
     advanced_records: usize = 0,
     rebuilt_shells: usize = 0,
     conics: usize = 0,
+    mirrors: usize = 0,
+    islands: usize = 0,
+    profile_closures: usize = 0,
+    boundary: @import("repair_shell_boundary.zig").Stats = .{},
     hosts: usize = 0,
     cutters: usize = 0,
     openings: usize = 0,
@@ -609,6 +613,8 @@ pub fn rewrite(file: *const IfcFile, w: *Writer, extended: bool) !Result {
         start = changes.items.len;
         try @import("repair_closure.zig").collect(file, a, &changes, incoming);
         plan.result.conics = changes.items.len - start;
+        plan.result.islands = try @import("repair_indexed_disjoint.zig").collect(file, a, &changes, &plan.last, incoming);
+        plan.result.mirrors = try @import("repair_mirror.zig").collect(file, a, &changes, &plan.last, incoming);
         start = changes.items.len;
         try @import("repair_boolean.zig").collect(file, a, &changes, incoming);
         plan.result.hosts = changes.items.len - start;
@@ -623,6 +629,8 @@ pub fn rewrite(file: *const IfcFile, w: *Writer, extended: bool) !Result {
         start = changes.items.len;
         plan.result.surface = try @import("repair_surface.zig").collect(file, a, &changes, &next, incoming);
         plan.result.surface_records = changes.items.len - start;
+        plan.result.profile_closures = try @import("repair_profile_closure.zig").collect(file, a, &changes, incoming);
+        plan.result.boundary = try @import("repair_shell_boundary.zig").collect(file, a, &plan.patches, changes.items, &next, incoming);
         for (changes.items) |patch| {
             const text = std.mem.trim(u8, patch.replacement, " \n\r\t");
             if (!std.mem.endsWith(u8, text, ";") or file.rowById(patch.id) == null or plan.patches.contains(patch.id)) return error.InvalidOptions;
@@ -663,6 +671,13 @@ pub fn rewrite(file: *const IfcFile, w: *Writer, extended: bool) !Result {
     }
     try w.writeAll(file.source[pos..]);
     return plan.result;
+}
+
+test {
+    _ = @import("repair_mirror.zig");
+    _ = @import("repair_indexed_disjoint.zig");
+    _ = @import("repair_shell_boundary.zig");
+    _ = @import("repair_profile_closure.zig");
 }
 
 fn fixture(comptime extra: []const u8) []const u8 {
