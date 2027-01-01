@@ -1,0 +1,58 @@
+{"id":"gni-2025-132","change":"improvement","kind":"fewer detail dropped_topology/self_intersecting_loop/model","product":null,"before":3,"after":0}
+{"id":"gni-2025-132","change":"improvement","kind":"fewer items not complete","product":null,"before":4,"after":1}
+{"id":"gni-2025-132","change":"improvement","kind":"fewer products not complete","product":null,"before":2,"after":1}
+{"id":"gni-2025-132","change":"improvement","kind":"fewer reason dropped_topology","product":null,"before":4,"after":1}
+{"id":"gni-2025-132","change":"regression","kind":"area (m2)","product":109077,"before":684.1913864801348,"after":1641.1160575261006}
+{"id":"gni-2025-132","change":"improvement","kind":"fewer open edges","product":109077,"before":382.0,"after":0.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer detail dropped_topology/self_intersecting_loop/model","product":null,"before":27,"after":0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer items not complete","product":null,"before":27,"after":5}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer products not complete","product":null,"before":56,"after":34}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer reason dropped_topology","product":null,"before":63,"after":36}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":88460,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":88510,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":88549,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":88588,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":88627,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":88666,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":88705,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":88744,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":88783,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":88822,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":88861,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":88900,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":91567,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":91606,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":91645,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":91684,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":91723,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":91762,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":91801,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":91840,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":91879,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":91918,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":91957,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":91996,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":92035,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":92074,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-204","change":"improvement","kind":"fewer open edges","product":92113,"before":30175.0,"after":30075.0}
+{"id":"gni-2025-44","change":"note","kind":"repair output changed","product":null,"before":"ac29be19c334ad0e24d3890f25193a58bb619d686420ff27beb4ffedfd401d83","after":"09909de0141cef8c8f6db7124ff67665a2ffca0499117383f764fc8ddd5ecc88"}
+{"id":"gni-2025-44","change":"regression","kind":"parse summary changed","product":null,"before":null,"after":null}
+{"id":"gni-2025-44","change":"improvement","kind":"fewer detail invalid_geometry/non_planar_face/model","product":null,"before":1,"after":0}
+{"id":"gni-2025-44","change":"improvement","kind":"fewer items not complete","product":null,"before":1,"after":0}
+{"id":"gni-2025-44","change":"improvement","kind":"fewer reason invalid_geometry","product":null,"before":1,"after":0}
+{"id":"gni-2025-55","change":"improvement","kind":"fewer detail dropped_topology/self_intersecting_loop/model","product":null,"before":7,"after":1}
+{"id":"gni-2025-55","change":"improvement","kind":"fewer items not complete","product":null,"before":7,"after":1}
+{"id":"gni-2025-55","change":"improvement","kind":"fewer products not complete","product":null,"before":92,"after":90}
+{"id":"gni-2025-55","change":"improvement","kind":"fewer reason dropped_topology","product":null,"before":7,"after":1}
+{"id":"gni-2025-55","change":"regression","kind":"area (m2)","product":133376,"before":112.41956439819008,"after":114.20086094443343}
+{"id":"gni-2025-55","change":"regression","kind":"area (m2)","product":133463,"before":112.41956439819008,"after":114.20086094443343}
+{"id":"gni-2025-55","change":"regression","kind":"area (m2)","product":162096,"before":111.53907633650564,"after":113.60632656749146}
+{"id":"gni-2025-55","change":"improvement","kind":"fewer open edges","product":133376,"before":216.0,"after":0.0}
+{"id":"gni-2025-55","change":"improvement","kind":"fewer open edges","product":133463,"before":216.0,"after":0.0}
+{"id":"gni-2025-55","change":"improvement","kind":"fewer open edges","product":162096,"before":409.0,"after":129.0}
+{"id":"gni-2025-6","change":"improvement","kind":"fewer detail dropped_topology/self_intersecting_loop/model","product":null,"before":1,"after":0}
+{"id":"gni-2025-6","change":"improvement","kind":"fewer items not complete","product":null,"before":1,"after":0}
+{"id":"gni-2025-6","change":"improvement","kind":"fewer products not complete","product":null,"before":1,"after":0}
+{"id":"gni-2025-6","change":"improvement","kind":"fewer reason dropped_topology","product":null,"before":1,"after":0}
+{"id":"gni-2025-6","change":"regression","kind":"area (m2)","product":618943,"before":714.0375751300427,"after":793.1327594107676}
+{"id":"gni-2025-6","change":"improvement","kind":"fewer open edges","product":618943,"before":154.0,"after":0.0}

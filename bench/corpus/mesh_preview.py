@@ -110,6 +110,7 @@ def pair(exe, path, runs, reference=None):
             check(signatures[0][1] == signatures[2][1], "reference report changed")
             inspect([paths[2], paths[0]], lossless=True)
         result = inspect(paths[:2])
+        result["full_sha256"] = signatures[0][0]
         result["bytes"] = [p.stat().st_size for p in paths]
         for key in ("ms", "cpu_ms", "peak_rss"):
             result[key] = [median(r[key] for r in group) for group in stats]
