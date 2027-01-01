@@ -3,6 +3,11 @@
 const std = @import("std");
 const host = @import("host.zig").serializer_dependencies;
 const common = host.common;
+const real = host.edit_real;
+const ordered = @import("ordered_writer.zig");
+
+/// Rows per worker job. Typical rows fill well under one lane buffer.
+const batch = 2048;
 const IfcFile = common.IfcFile;
 const EntityInstance = common.EntityInstance;
 const Argument = common.Argument;
@@ -76,6 +81,13 @@ pub fn writeWithOptions(file: *const IfcFile, w: *std.Io.Writer, options: Option
     const groups = if (count <= small.len) small[0..count] else try heap.alloc(Groups, count);
     defer if (count > small.len) heap.free(groups);
     Groups.classify(file, groups);
+    // A failed drain can leave entity jobs reading the colour index.
+    // Keep both it and its backing storage alive until all lanes have joined.
+    var arena = std.heap.ArenaAllocator.init(heap);
+    defer arena.deinit();
+    var colors: host.color.ColorIndex = undefined;
+    var pool = openPool(file, w);
+    defer if (pool) |*p| p.deinit();
     try w.writeAll("{\n");
     if (format == .exact_integers_v2) try w.writeAll("  \"formatVersion\": 2,\n");
 
@@ -111,7 +123,7 @@ pub fn writeWithOptions(file: *const IfcFile, w: *std.Io.Writer, options: Option
     inline for (.{ "units", "contexts", "elements", "relationships" }, 0..) |key, i| {
         if (i != 0) try w.writeAll(",\n");
         try w.writeAll("    \"" ++ key ++ "\": [");
-        try writeGroupByFlag(file, w, groups, key, format);
+        try writeGroupByFlag(file, w, groups, key, format, if (pool) |*p| p else null);
         try w.writeByte(']');
     }
     try w.writeAll("\n  },\n");
@@ -121,7 +133,13 @@ pub fn writeWithOptions(file: *const IfcFile, w: *std.Io.Writer, options: Option
     try w.writeAll(",\n");
 
     // ---- entities ----
-    try writeEntities(file, w, format, groups);
+    colors = try host.color.ColorIndex.build(file, arena.allocator());
+    const rows = Rows{ .file = file, .format = format, .groups = groups, .colors = &colors };
+    try w.writeAll("  \"entities\": [");
+    // Indexed material reads are independent. The linear fallback is not.
+    if (pool != null and colors.use_index) try rows.writeBatches(&pool.?) else try rows.writeRange(w, 0, file.instanceCount());
+    if (file.instanceCount() != 0) try w.writeByte('\n');
+    try w.writeAll("  ]\n");
 
     try w.writeAll("}\n");
 }
@@ -146,22 +164,97 @@ fn writeGroupByType(file: *const IfcFile, w: *std.Io.Writer, type_name: []const 
     }
 }
 
-fn writeGroupByFlag(file: *const IfcFile, w: *std.Io.Writer, groups: []const Groups, comptime key: []const u8, format: Format) !void {
-    for (groups) |flags| {
-        if (@field(flags, key)) break;
-    } else return;
-    var first = true;
-    for (file.type_ids.items, 0..) |id, i| {
-        const flags = groups[id];
-        if (!@field(flags, key)) continue;
-        const inst = file.instanceAt(i);
-        if (comptime std.mem.eql(u8, key, "elements")) {
-            if (!flags.isElement(inst)) continue;
+const Pool = ordered.OrderedWriter(Job);
+
+/// A contiguous run of rows, either full entities or the members of one group.
+const Job = struct {
+    source: union(enum) { entities: Rows, members: Members },
+    first: usize,
+    end: usize,
+
+    pub fn write(self: *const Job, w: *std.Io.Writer) !void {
+        switch (self.source) {
+            inline else => |source| try source.writeRange(w, self.first, self.end),
         }
-        if (!first) try w.writeByte(',');
-        first = false;
-        try writeGroupEntry(w, inst, format);
     }
+};
+
+/// Worker lanes shared by every large section, or null to write serially.
+fn openPool(file: *const IfcFile, w: *std.Io.Writer) ?Pool {
+    if (comptime @import("builtin").single_threaded) return null;
+    // Only fully parsed files can be read independently.
+    if (file.record_store != null or host.ifc_file.currentLive() != null) return null;
+    const limit = @min(ordered.max_workers, file.instanceCount() / (8 * batch));
+    if (limit < 2) return null;
+    return Pool.init(w, host.geom.targetAllocator(), @import("tess.zig").threadCount(limit));
+}
+
+const Members = struct {
+    file: *const IfcFile,
+    groups: []const Groups,
+    format: Format,
+    /// The single `Groups` bit that selects this group.
+    mask: u8,
+    /// Row of the first member, the only one without a leading comma.
+    leader: usize,
+
+    inline fn flagged(self: Members, row: usize) bool {
+        return @as(u8, @bitCast(self.groups[self.file.type_ids.items[row]])) & self.mask != 0;
+    }
+
+    inline fn contains(self: Members, row: usize) bool {
+        if (!self.flagged(row)) return false;
+        const flags = self.groups[self.file.type_ids.items[row]];
+        return self.mask != (comptime maskOf("elements")) or flags.isElement(self.file.instanceAt(row));
+    }
+
+    fn maskOf(comptime key: []const u8) u8 {
+        var flags: Groups = .{};
+        @field(flags, key) = true;
+        return @bitCast(flags);
+    }
+
+    fn writeRange(self: Members, w: *std.Io.Writer, first: usize, end: usize) !void {
+        for (first..end) |row| {
+            if (!self.contains(row)) continue;
+            if (row != self.leader) try w.writeByte(',');
+            try writeGroupEntry(w, self.file.instanceAt(row), self.format);
+        }
+    }
+
+    /// End of the run starting at `first` that holds at most `batch` candidates.
+    fn runEnd(self: Members, first: usize, count: usize) usize {
+        var found: usize = 0;
+        for (first..count) |row| {
+            found += @intFromBool(self.flagged(row));
+            if (found == batch) return row + 1;
+        }
+        return count;
+    }
+};
+
+fn writeGroupByFlag(file: *const IfcFile, w: *std.Io.Writer, groups: []const Groups, comptime key: []const u8, format: Format, pool: ?*Pool) !void {
+    var candidates: usize = 0;
+    var types = file.by_type.iterator();
+    while (types.next()) |entry| {
+        if (@field(groups[entry.key_ptr.*], key)) candidates += entry.value_ptr.items.len;
+    }
+    if (candidates == 0) return;
+    const count = file.type_ids.items.len;
+    var members = Members{ .file = file, .groups = groups, .format = format, .mask = comptime Members.maskOf(key), .leader = 0 };
+    while (members.leader < count and !members.contains(members.leader)) members.leader += 1;
+    var first = members.leader;
+    // One run gains nothing from a worker.
+    const lanes = if (candidates > batch) pool else null;
+    if (lanes == null) return members.writeRange(w, first, count);
+    while (first < count) {
+        const end = members.runEnd(first, count);
+        const job = try lanes.?.acquire();
+        job.* = .{ .source = .{ .members = members }, .first = first, .end = end };
+        lanes.?.submit();
+        first = end;
+    }
+    try lanes.?.flush();
 }
 
 fn writeGroupEntry(w: *std.Io.Writer, inst: EntityInstance, format: Format) !void {
@@ -200,17 +293,6 @@ fn writeTypeCounts(file: *const IfcFile, w: *std.Io.Writer) !void {
     try w.writeAll("}");
 }
 
-fn writeEntities(file: *const IfcFile, w: *std.Io.Writer, format: Format, groups: []const Groups) !void {
-    var arena = std.heap.ArenaAllocator.init(host.geom.targetAllocator());
-    defer arena.deinit();
-    const colors = try host.color.ColorIndex.build(file, arena.allocator());
-    const rows = Rows{ .file = file, .format = format, .groups = groups, .colors = &colors };
-    try w.writeAll("  \"entities\": [");
-    if (!try rows.writeParallel(w)) try rows.writeRange(w, 0, file.instanceCount());
-    if (file.instanceCount() != 0) try w.writeByte('\n');
-    try w.writeAll("  ]\n");
-}
-
 const Rows = struct {
     file: *const IfcFile,
     format: Format,
@@ -221,10 +303,9 @@ const Rows = struct {
         for (first..end) |i| {
             const inst = self.file.instanceAt(i);
             if (i != 0) try w.writeByte(',');
-            try w.writeAll("\n    {");
             switch (self.format) {
-                .legacy => try w.print("\"id\": {d}, \"type\": ", .{inst.id}),
-                .exact_integers_v2 => try w.print("\"id\": \"{d}\", \"type\": ", .{inst.id}),
+                .legacy => try writeInteger(w, "\n    {\"id\": ", inst.id, ", \"type\": "),
+                .exact_integers_v2 => try writeInteger(w, "\n    {\"id\": \"", inst.id, "\", \"type\": "),
             }
             try common.writeJsonString(w, inst.type_name);
             try w.writeAll(", \"args\": ");
@@ -274,48 +355,57 @@ const Rows = struct {
         }
     }
 
-    const batch = 2048;
-    const ordered = @import("ordered_writer.zig");
-    const Batch = struct {
-        rows: Rows,
-        first: usize,
-        end: usize,
-
-        pub fn write(self: *const Batch, w: *std.Io.Writer) !void {
-            try self.rows.writeRange(w, self.first, self.end);
-        }
-    };
-
-    fn writeParallel(self: Rows, w: *std.Io.Writer) !bool {
-        if (comptime @import("builtin").single_threaded) return false;
-        // Only fully parsed files and indexed material reads are independent.
-        if (self.file.record_store != null or !self.colors.use_index or host.ifc_file.currentLive() != null) return false;
-        const limit = @min(ordered.max_workers, self.file.instanceCount() / (8 * batch));
-        if (limit < 2) return false;
-        return self.writeBatches(w, @import("tess.zig").threadCount(limit));
-    }
-
-    fn writeBatches(self: Rows, w: *std.Io.Writer, workers: usize) !bool {
-        var output = ordered.OrderedWriter(Batch).init(w, host.geom.targetAllocator(), workers) orelse return false;
-        defer output.deinit();
+    fn writeBatches(self: Rows, pool: *Pool) !void {
         const count = self.file.instanceCount();
         var first: usize = 0;
         while (first < count) {
-            const job = try output.acquire();
+            const job = try pool.acquire();
             const end = first + @min(count - first, batch);
-            job.* = .{ .rows = self, .first = first, .end = end };
-            output.submit();
+            job.* = .{ .source = .{ .entities = self }, .first = first, .end = end };
+            pool.submit();
             first = end;
         }
-        try output.flush();
-        return true;
+        try pool.flush();
     }
 };
 
+/// Longest text a `Token` holds: a plain decimal within 24 places of the point.
+const token_max = 64;
+
+/// Short text assembled in place when the writer has room, otherwise in `local`.
+const Token = struct {
+    local: [token_max]u8 = undefined,
+
+    inline fn begin(self: *Token, w: *std.Io.Writer) []u8 {
+        const free = w.unusedCapacitySlice();
+        return if (free.len >= token_max) free[0..token_max] else &self.local;
+    }
+
+    inline fn end(self: *const Token, w: *std.Io.Writer, out: []const u8, len: usize) !void {
+        if (out.ptr == @as([*]const u8, &self.local)) try w.writeAll(out[0..len]) else w.advance(len);
+    }
+};
+
+/// `prefix`, the decimal integer, then `suffix`.
+inline fn writeInteger(w: *std.Io.Writer, comptime prefix: []const u8, value: anytype, comptime suffix: []const u8) !void {
+    comptime std.debug.assert(prefix.len + 20 + suffix.len <= token_max);
+    var token: Token = .{};
+    const out = token.begin(w);
+    out[0..prefix.len].* = prefix[0..prefix.len].*;
+    var n: usize = prefix.len;
+    if (value < 0) {
+        out[n] = '-';
+        n += 1;
+    }
+    n += real.formatU64(out[n..], @abs(value));
+    out[n..][0..suffix.len].* = suffix[0..suffix.len].*;
+    try token.end(w, out, n + suffix.len);
+}
+
 fn writeRef(w: *std.Io.Writer, id: u64, format: Format) !void {
     switch (format) {
-        .legacy => try w.print("{{\"_ref\":{d}}}", .{id}),
-        .exact_integers_v2 => try w.print("{{\"_ref\":\"{d}\"}}", .{id}),
+        .legacy => try writeInteger(w, "{\"_ref\":", id, "}"),
+        .exact_integers_v2 => try writeInteger(w, "{\"_ref\":\"", id, "\"}"),
     }
 }
 
@@ -333,8 +423,8 @@ fn writeArg(w: *std.Io.Writer, v: *const ArgumentValue, format: Format) !void {
         .omitted => try w.writeAll("null"),
         .derived => try w.writeAll("{\"_derived\":true}"),
         .integer => |i| switch (format) {
-            .legacy => try w.print("{d}", .{i}),
-            .exact_integers_v2 => try w.print("{{\"_integer\":\"{d}\"}}", .{i}),
+            .legacy => try writeInteger(w, "", i, ""),
+            .exact_integers_v2 => try writeInteger(w, "{\"_integer\":\"", i, "\"}"),
         },
         .real => |r| try writeReal(w, r),
         .string => |s| try common.writeJsonString(w, s),
@@ -375,6 +465,9 @@ fn writeReal(w: *std.Io.Writer, r: f64) !void {
     if (std.math.isNan(r) or std.math.isInf(r)) {
         try w.writeAll("null");
     } else {
+        var token: Token = .{};
+        const out = token.begin(w);
+        if (real.formatDecimalPlain(f64, r, out)) |len| return token.end(w, out, len);
         try w.print("{d}", .{r});
     }
 }
@@ -442,11 +535,15 @@ test "JSON: ordered batches stream oversized rows once and stop workers on write
     var source = std.Io.Writer.Allocating.init(a);
     defer source.deinit();
     try source.writer.writeAll(doc[0..split]);
-    for (2..Rows.batch * 16 + 2) |id| {
-        if (id == Rows.batch + 3) {
+    for (2..batch * 16 + 2) |id| {
+        if (id == batch + 3) {
             try source.writer.print("#{d}=IFCFOO('", .{id});
-            try source.writer.splatByteAll('x', Rows.ordered.buffer_size + 1);
+            try source.writer.splatByteAll('x', ordered.buffer_size + 1);
             try source.writer.writeAll("');\n");
+        } else if (id % 4 == 1) {
+            try source.writer.print("#{d}=IFCWALL('wall{d}',$,$,$,$,$,$,$,$);\n", .{ id, id });
+        } else if (id % 4 == 0) {
+            try source.writer.print("#{d}=IFCRELAGGREGATES('guid{d}',$,'name{d}');\n", .{ id, id, id });
         } else try source.writer.print("#{d}=IFCCARTESIANPOINT(({d},2.,3.));\n", .{ id, id });
     }
     try source.writer.writeAll(doc[split..]);
@@ -462,11 +559,66 @@ test "JSON: ordered batches stream oversized rows once and stop workers on write
         try rows.writeRange(&reference.writer, 0, file.instanceCount());
         var result = std.Io.Writer.Allocating.init(a);
         defer result.deinit();
-        try std.testing.expect(try rows.writeBatches(&result.writer, 2));
-        try std.testing.expectEqualStrings(reference.written(), result.written());
+        {
+            var pool = Pool.init(&result.writer, a, 2) orelse return error.SkipZigTest;
+            defer pool.deinit();
+            try rows.writeBatches(&pool);
+            try std.testing.expectEqualStrings(reference.written(), result.written());
+            // The same lanes then serve a group spanning several runs.
+            reference.clearRetainingCapacity();
+            result.clearRetainingCapacity();
+            try writeGroupByFlag(&file, &reference.writer, groups, "relationships", format, null);
+            try writeGroupByFlag(&file, &result.writer, groups, "relationships", format, &pool);
+            try std.testing.expectEqual(4 * batch, std.mem.count(u8, result.written(), "\"guid\": \"guid"));
+            try std.testing.expectEqualStrings(reference.written(), result.written());
+        }
+        // Fail after the group phase, with full-document entity jobs in flight.
+        result.clearRetainingCapacity();
+        try writeWithOptions(&file, &result.writer, .{ .format = format });
+        const start = std.mem.indexOf(u8, result.written(), "\"entities\": [").?;
+        var short = std.Io.Writer.fixed(result.written()[0 .. start + 256]);
+        try std.testing.expectError(error.WriteFailed, writeWithOptions(&file, &short, .{ .format = format }));
         var tiny: [16]u8 = undefined;
         var failing = std.Io.Writer.fixed(&tiny);
-        try std.testing.expectError(error.WriteFailed, rows.writeBatches(&failing, 2));
+        {
+            var pool = Pool.init(&failing, a, 2) orelse return error.SkipZigTest;
+            defer pool.deinit();
+            try std.testing.expectError(error.WriteFailed, rows.writeBatches(&pool));
+        }
+        failing = std.Io.Writer.fixed(&tiny);
+        var pool = Pool.init(&failing, a, 2) orelse return error.SkipZigTest;
+        defer pool.deinit();
+        try std.testing.expectError(error.WriteFailed, writeGroupByFlag(&file, &failing, groups, "relationships", format, &pool));
+    }
+}
+
+test "JSON: numbers match the generic formatter in roomy and nearly full writers" {
+    const a = std.testing.allocator;
+    var random = std.Random.DefaultPrng.init(7);
+    const edges = [_]f64{ 0, -0.0, 1, -1, 0.1, 1.5, 999999, 1e6, 1e21, 1e24, 1e25, 1.7976931348623157e308, 5e-324, 1e-24, 1e-25, -1.2345678901234567e-23, 123456789.125 };
+    var roomy: [1024]u8 = undefined;
+    for (0..20_000) |i| {
+        const bits = random.random().int(u64);
+        const r: f64 = if (i < edges.len) edges[i] else if (i % 2 == 0) @bitCast(bits) else @as(f64, @floatFromInt(@as(i64, @bitCast(bits)) >> 20)) / 1000;
+        const n: i64 = if (i == 0) std.math.minInt(i64) else @as(i64, @bitCast(bits)) >> @intCast(i % 64);
+        const id = bits >> @intCast(i % 64);
+        const expected = if (std.math.isFinite(r))
+            try std.fmt.allocPrint(a, "{d} {d} {{\"_ref\":{d}}}", .{ r, n, id })
+        else
+            try std.fmt.allocPrint(a, "null {d} {{\"_ref\":{d}}}", .{ n, id });
+        defer a.free(expected);
+        // The exact-size buffer makes every token take the local path.
+        const exact = try a.alloc(u8, expected.len);
+        defer a.free(exact);
+        for ([_][]u8{ &roomy, exact }) |buffer| {
+            var w = std.Io.Writer.fixed(buffer);
+            try writeReal(&w, r);
+            try w.writeByte(' ');
+            try writeArg(&w, &.{ .integer = n }, .legacy);
+            try w.writeByte(' ');
+            try writeRef(&w, id, .legacy);
+            try std.testing.expectEqualStrings(expected, w.buffered());
+        }
     }
 }
 
