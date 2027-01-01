@@ -3,7 +3,8 @@
 ## Unreleased
 
 - The opt-in `repair-geometry` command writes a separate IFC copy. It can recover incomplete exports, join split face boundaries, and improve how other readers mesh bends and spline intersections. Review the changed geometry before using it for quantities or fabrication.
-
+- Geometry repair can also recover mirrored placements, separate crossed prisms and ceiling regions, and remove duplicate profile closures. It keeps separate pieces when a hole cuts a face in two.
+- Native rendering batches crease normals across meshes. Strict GLB export can preserve fine detail on distant extrusions by storing vertices relative to the solid's position.
 - Large material palettes export faster, especially when OBJ material names collide. Small OBJ files start with a smaller normal table.
 - Clash detection skips mesh indexing when conservative bounds rule out a finding. Repeated mapped geometry can reuse context precision.
 - STEP aggregate reads and multi-column queries skip redundant scans. Python tables use fewer temporary objects, and uncapped edit sessions can reuse GlobalId lookups.

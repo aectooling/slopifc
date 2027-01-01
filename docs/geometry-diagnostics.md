@@ -301,6 +301,15 @@ compose the map with the local shift before storage. Profile voids and openings
 use the same frame as the outer ring. Final render positions must still meet
 the displacement and facet checks above.
 
+When strict GLB or render preparation rebases the render origin, it can also
+store a plain extrusion without opening cuts relative to its Position when
+the binary32 spacing there exceeds a quarter of `P`. Mapped instances share
+vertices only when they use the same storage frame. The precision tests still
+apply. An item too large to store at `P` is refused.
+
+This earlier shift can avoid a rounding problem even when the default
+conversion loses a thin extrusion. Check the report for the mode you export.
+
 When sampling an extruded conic or indexed arc, the change in height of an
 interior sample over the chord between its neighbours may be bounded by the
 sampling tolerance. Rounding must preserve the turn. Authored corners and
@@ -608,7 +617,7 @@ places it, and refuses a failure as `render_precision`.
 | `opening_fallback` | `alternate_representation` | unknown | A non-preferred representation was used; attribution alone cannot establish fault. | — |
 | `opening_fallback` | `non_reference_member` | model | An aggregate or reference attribute contains a non-reference value. | Rebuild the owning topology/representation and re-export valid entity references. |
 | `opening_fallback` | `empty_representation` | model | A present representation has no usable item aggregate. | Regenerate the element/type Body representation with its intended items. |
-| `opening_fallback` | `opening_no_intersection` | model | The opening removes nothing from any Body item of its host. | Move/resize the opening to cut its intended host and check the host relationship. |
+| `opening_fallback` | `opening_no_intersection` | model | The opening removes nothing from any Body item of its host. | Check the host relationship, placement and depth. Verify whether the host already has a void before moving the opening. |
 | `unsupported_boolean` | `unspecified` | engine | No more precise cause was observable at this site. | — |
 | `unsupported_boolean` | `unsupported_type` | engine | The engine does not implement the supplied entity/operator type. | — |
 | `unsupported_boolean` | `unsupported_operator` | engine | The Boolean operator is valid IFC but not implemented by this engine path. | — |

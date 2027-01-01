@@ -435,14 +435,42 @@ This pass includes the face splitting below and can change the modeled
 shape. Review the affected solids, openings, and quantities before relying
 on the result.
 
+For `opening_no_intersection`, check whether the opening is separated
+from its host, just touches it or sits inside an existing void. The
+[opening audit](../bench/review/2027-01-01/OPENINGS.md) uses IfcOpenShell
+to check the host and its openings together without editing either file.
+
 - For a warped face with holes or a hole touching the perimeter, the
   triangulation must preserve directed boundaries, hole orientation and
   the projected area. A contact may subdivide the neighbouring face.
   A folded tip can be trimmed within a micrometre when the edge counts
   confirm the fold. An open shell can lose a fully collinear face.
+- A loop can lose repeated corners or a stretch that doubles back on
+  itself. A closed shell can drop a face reduced to two points when
+  distinct point records coincide in the shell's collapsed faces and
+  both uses of the surviving edge still pair up. In an open shell, a
+  planar face that crosses itself once can split into two faces. The
+  same crossing point is inserted into adjoining faces.
+- For a mirror written with a negative uniform scale and three explicit
+  right-handed orthonormal axes, the repair negates all three axes and
+  makes the scale positive. The transform stays the same. It copies any
+  direction another record uses.
 - A crossed face boundary can lose a narrow reversed lobe, or a hole
   crossing the perimeter can become a notch. The area change is limited
   to 1% of the smallest changed bound and the mean width to 1 mm.
+  Where the opening cuts the face into separate pieces, the repair
+  keeps each piece.
+- When both ends of a prism have the same figure-eight outline, the
+  repair can split the prism into two parts along the crossing. Check
+  that both parts belong in the model. The repair skips ambiguous
+  crossings, equally sized lobes and narrow overshoots.
+- An open, single-face ceiling can contain two disjoint regions written
+  as one face with a hole. The repair can separate them if both loops
+  face the same way and the declared net area confirms their sum. It
+  keeps the indexed colour on both faces.
+- If a simple extrusion profile ends with several exact copies of its
+  first point, the repair closes it once using the original point ID.
+  It skips shared curves and profiles used by tapered solids or lofts.
 - A composite curve can have circular or elliptical radii left in feet.
   The repair requires a line as a reference and a match at every join
   after conversion. It skips a curve if another record uses one of its arcs.
