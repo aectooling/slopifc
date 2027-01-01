@@ -1,5 +1,9 @@
 # IFC engine performance review
 
+The [geometry and performance follow-up](FOLLOWUP.md) compares the merged
+changes in `1a9de55` with the next round of repairs and native export work.
+The [expanded corpus](../../corpus/README.md) has 279 pinned files.
+
 The [real-model follow-up](REAL-MODELS.md) compares the next round of parser,
 JSON, OBJ and GLB changes on 23 IFC files. The generated controls below
 describe the earlier pass.
