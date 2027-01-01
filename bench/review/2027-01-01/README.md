@@ -1,5 +1,9 @@
 # IFC engine performance review
 
+The [real-model follow-up](REAL-MODELS.md) compares the next round of parser,
+JSON, OBJ and GLB changes on 23 IFC files. The generated controls below
+describe the earlier pass.
+
 These measurements compare main at `7a79b54` with `92f7dd0`. Both used Zig
 0.17.1 in fast mode on the same Windows x64 Ryzen AI Max+ 395 machine with
 32 logical CPUs. The generated inputs isolate specific costs. Background
