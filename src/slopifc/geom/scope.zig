@@ -33,6 +33,8 @@ pub const ConvertGeomOptions = struct {
     /// Emitted products only; dependencies still use the complete file.
     /// Null selects all scoped products, an empty slice selects none.
     express_ids: ?[]const u64 = null,
+    /// GLB display only. Allow short edge collapses in dense primitives.
+    mesh_preview: bool = false,
     /// Optional physical-unit sampling control for geometry exporters.
     curve_quality: ?@import("curve_quality.zig").Options = null,
     /// Internal to render preparation: when no origin will be applied, check

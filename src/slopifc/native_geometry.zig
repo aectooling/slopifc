@@ -205,7 +205,8 @@ pub fn prepare(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, options
 }
 
 fn prepareInternal(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, options: Options, glb: bool) !Result {
-    if (flags & ~allowed_flags != 0 or flags & (prepared.prepare_flag_scope_building |
+    const allowed = if (glb) allowed_flags | prepared.glb_mesh_preview else allowed_flags;
+    if (flags & ~allowed != 0 or flags & (prepared.prepare_flag_scope_building |
         prepared.prepare_flag_scope_analytical | prepared.prepare_flag_scope_void) == 0)
         return error.InvalidOptions;
     // GLB serializes Express IDs and original names, never the ABI schema

@@ -43,6 +43,8 @@ pub const prepare_flag_include_bounds: u32 = 0x80;
 pub const prepare_flag_include_normals: u32 = 0x100;
 pub const prepare_flag_scope_void: u32 = 0x400;
 pub const prepare_flag_crease_normals: u32 = 0x1000;
+/// Private to GLB conversion. Never accepted by the public prepare APIs.
+pub const glb_mesh_preview: u32 = 0x80000000;
 
 /// Scene frame of a rebased preparation (M6 B1 product refresh). The frame
 /// is the bounds reference, in source length units, and the rebase origin, in
@@ -315,6 +317,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             geometry_index_counts: []u32 = &.{},
             geometry_bounds: []f32 = &.{},
             geometry_representation_item_ids: []u64 = &.{},
+            /// GLB only, one entry per geometry when a preview was requested.
+            preview_source_triangles: []u32 = &.{},
             instance_geometry_indices: []u32 = &.{},
             instance_material_indices: []u32 = &.{},
             instance_entity_indices: []u32 = &.{},
@@ -1043,6 +1047,67 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 columns.vertex_counts.items[row.geometry] = @intCast(job.size / 6);
             }
             return true;
+        }
+
+        // A vertex offset of at most r changes the two edge vectors by
+        // at most 2r each. For longest edge L, the cross product changes
+        // by at most 4rL + 4r². An altitude above 6r keeps its sign, even
+        // allowing for rounding of the instance matrix. Convert the bound
+        // to local metres using the least possible stretch of this instance.
+        fn previewAltitude(linear: mapping.Mat4, serialized: []const f32, bounds: [6]f32) f64 {
+            const sv = singularBounds(linear) orelse return std.math.inf(f64);
+            const delta = allOrdersRowErrors(serializedToRounded(serialized), linear, bounds) orelse return std.math.inf(f64);
+            return 6 * vec.length(delta) / sv.sigma_min;
+        }
+
+        // Work on final material primitives, once per shared index range. The
+        // following crease pass packs only the vertices still referenced.
+        fn previewMeshes(allocator: std.mem.Allocator, scratch: *ReusableScratchAllocator, vertices: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, instances: []const TempInstance, matrices: []const f32, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError![]u32 {
+            const preview = @import("mesh_preview.zig");
+            const counts = columns.index_counts.items;
+            const Range = struct {
+                occurrences: u32 = 0,
+                min_altitude: f64 = 0,
+                kept: ?u32 = null,
+
+                fn key(cols: GeometryColumns, g: usize) [2]u32 {
+                    return .{ cols.index_chunk_indices.items[g], cols.index_offsets.items[g] };
+                }
+            };
+            var ranges: std.AutoHashMapUnmanaged([2]u32, Range) = .empty;
+            defer ranges.deinit(allocator);
+            for (instances, 0..) |instance, i| {
+                const g = instance.geometry_index;
+                if (counts[g] < preview.minimum * 3) continue;
+                const entry = try ranges.getOrPut(allocator, Range.key(columns, g));
+                if (!entry.found_existing) entry.value_ptr.* = .{};
+                entry.value_ptr.occurrences += 1;
+                const bound = previewAltitude(instance.matrix, matrices[16 * i ..][0..16], columns.bounds.items[6 * @as(usize, g) ..][0..6].*);
+                entry.value_ptr.min_altitude = @max(entry.value_ptr.min_altitude, bound);
+            }
+            if (ranges.count() == 0) return &.{};
+            const source = try allocator.alloc(u32, counts.len);
+            errdefer allocator.free(source);
+            var changed = false;
+            for (counts, 0..) |*count, g| {
+                source[g] = count.* / 3;
+                if (source[g] < preview.minimum) continue;
+                const key = Range.key(columns, g);
+                const range = ranges.getPtr(key) orelse continue;
+                if (!preview.eligible(source[g], range.occurrences)) continue;
+                if (range.kept == null) {
+                    scratch.restart();
+                    const base = columns.vertex_offsets.items[g];
+                    const fields = vertices.chunks.items[columns.vertex_chunk_indices.items[g]][6 * @as(usize, base) ..][0 .. 6 * @as(usize, columns.vertex_counts.items[g])];
+                    const tris = indices.chunks.items[key[0]][key[1]..][0..count.*];
+                    range.kept = try preview.simplify(scratch.allocator(), fields, base, tris, range.min_altitude, cancellation);
+                }
+                if (count.* != range.kept.?) changed = true;
+                count.* = range.kept.?;
+            }
+            if (changed) return source;
+            allocator.free(source);
+            return &.{};
         }
 
         // Creases belong to shading, not the source topology. Run only after
@@ -3126,6 +3191,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
 
         fn buildEntities(abi_allocator: std.mem.Allocator, geom_file: *parser.IfcFile, model: EntityIndex, flags: u32, cancellation: ?*const std.atomic.Value(u32), caller_report: ?*geom.diagnostics.Report, context: BuildContext, batch: ?*BatchControl, bake_scaled: bool, replay_end: ?usize) (RenderBuildError || error{RetryScaled})!Result {
             if (context.auto_glb_frame and batch != null) return error.InvalidOptions;
+            if (flags & glb_mesh_preview != 0) {
+                const required = prepare_flag_crease_normals | prepare_flag_include_normals;
+                if (!context.auto_glb_frame or flags & required != required or context.execution.clash_translations or
+                    (caller_report != null and caller_report.?.mode == .strict)) return error.InvalidOptions;
+            }
             // Diagnostics off prepares exactly as best effort, without returning
             // the report: it is never stricter, and failed products are excluded.
             var internal_report: geom.diagnostics.Report = .{ .capture_details = false };
@@ -4283,6 +4353,10 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             // Final-stage exclusions can leave materials only they referenced.
             if (compact_geometry) try compactMaterials(abi_allocator, temp_instances.items, &materials);
             if (compact_geometry or instancing) try compactGeometry(abi_allocator, temp_instances.items, vertex_stride, &vertex_data, &indices, geometry_columns, instancing);
+            var storage: RenderStorage = .{};
+            errdefer storage.deinit(abi_allocator);
+            if (flags & glb_mesh_preview != 0)
+                storage.preview_source_triangles = try previewMeshes(abi_allocator, product_scratch, &vertex_data, &indices, geometry_columns, temp_instances.items, instance_matrices.items, cancellation);
             if (include_normals and flags & prepare_flag_crease_normals != 0) {
                 const threads: usize = if (!threaded) 1 else if (context.execution.workers != 0) context.execution.workers else std.Thread.getCpuCount() catch 1;
                 shadeCreases(abi_allocator, product_scratch, &vertex_data, &indices, geometry_columns, instancing, threads, cancellation) catch |err| {
@@ -4294,8 +4368,6 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     return err;
                 };
             }
-            var storage: RenderStorage = .{};
-            errdefer storage.deinit(abi_allocator);
             // Only final rows survive filtering and face-color splitting. Use the
             // same frame as appendMatrix, before its binary32 conversion.
             if (context.execution.clash_translations) {

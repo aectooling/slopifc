@@ -171,6 +171,23 @@ pub fn main(init: std.process.Init) !void {
     try dir.writeFile(io, .{ .sub_path = "empty.ifc", .data = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCPERSON($,'Name',$,$,$,$,$,$);\nENDSEC;\nEND-ISO-10303-21;\n" });
     try check(allocator, io, exe, wd, &.{ "convert", "empty.ifc", "--output", "good.glb" }, 3, null, "glb export failed");
     try expectBytes(io, allocator, dir, "good.glb", "old glb");
+    try check(allocator, io, exe, wd, &.{ "convert", "fixture.ifc", "-o", "good.glb", "--geometry-mode", "strict", "--mesh-preview", "--geometry-report", "report.json" }, 1, null, "--mesh-preview requires");
+    try expectBytes(io, allocator, dir, "good.glb", "old glb");
+    try check(allocator, io, exe, wd, &.{ "convert", "fixture.ifc", "-o", "out.obj", "--mesh-preview" }, 1, null, "--mesh-preview requires");
+    try check(allocator, io, exe, wd, &.{ "convert", "fixture.ifc", "-o", "plain.glb" }, 0, null, null);
+    try check(allocator, io, exe, wd, &.{ "convert", "fixture.ifc", "-o", "small.glb", "--mesh-preview" }, 0, null, null);
+    const plain = try dir.readFileAlloc(io, "plain.glb", allocator, .unlimited);
+    defer allocator.free(plain);
+    try expectBytes(io, allocator, dir, "small.glb", plain);
+
+    try writeDenseGrid(io, allocator, dir);
+    try check(allocator, io, exe, wd, &.{ "convert", "grid.ifc", "-o", "full.glb" }, 0, null, null);
+    try expectOccurrences(io, allocator, dir, "full.glb", "slopifcMeshPreview", 0);
+    try check(allocator, io, exe, wd, &.{ "convert", "grid.ifc", "-o", "preview.glb", "--mesh-preview" }, 0, "Display preview simplified", null);
+    try expectContains(io, allocator, dir, "preview.glb", "\"slopifcMeshPreview\":true,\"originalTriangles\":8192");
+    const full = try dir.statFile(io, "full.glb", .{});
+    const preview = try dir.statFile(io, "preview.glb", .{});
+    try std.testing.expect(preview.size < full.size);
     // Output appends to a file the shell opened for that, not over its start.
     try dir.writeFile(io, .{ .sub_path = "log.txt", .data = "earlier line, longer than the version text that follows it\n" });
     const append = try allocator.print("@\"{s}\" version >> log.txt\r\n", .{exe});
@@ -238,6 +255,43 @@ pub fn main(init: std.process.Init) !void {
     try expectContains(io, allocator, dir, "created.ifc", "'Meeting room',.ELEMENT.");
     try expectContains(io, allocator, dir, "created.ifc", "#24,(#46));");
     try expectContains(io, allocator, dir, "created.ifc", "(#47),#24);");
+}
+
+// A long, densely sampled strip. Its short edges fall inside the preview
+// distance bound, and exactly 8192 faces exercise the eligibility threshold.
+fn writeDenseGrid(io: Io, allocator: std.mem.Allocator, dir: Io.Dir) !void {
+    var bytes: Io.Writer.Allocating = .init(allocator);
+    defer bytes.deinit();
+    const w = &bytes.writer;
+    try w.writeAll(
+        \\ISO-10303-21;
+        \\HEADER;FILE_DESCRIPTION((''),'2;1');
+        \\FILE_NAME('t','2026',('a'),('a'),'a','a','');FILE_SCHEMA(('IFC4'));
+        \\ENDSEC;DATA;
+        \\#1=IFCCARTESIANPOINTLIST3D((
+    );
+    for (0..17) |y| {
+        for (0..257) |x| {
+            if (x + y != 0) try w.writeByte(',');
+            try w.print("({d}.E-3,{d}.E-3,0.)", .{ x, y });
+        }
+    }
+    try w.writeAll("));\n#2=IFCTRIANGULATEDFACESET(#1,$,.F.,(");
+    for (0..16) |y| {
+        for (0..256) |x| {
+            const i = 1 + y * 257 + x;
+            if (i != 1) try w.writeByte(',');
+            try w.print("({d},{d},{d}),({d},{d},{d})", .{ i, i + 1, i + 257, i + 257, i + 1, i + 258 });
+        }
+    }
+    try w.writeAll(
+        \\),$);
+        \\#3=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#2));
+        \\#4=IFCPRODUCTDEFINITIONSHAPE($,$,(#3));
+        \\#5=IFCBUILDINGELEMENTPROXY('grid',$,$,$,$,$,#4,$,$);
+        \\ENDSEC;END-ISO-10303-21;
+    );
+    try dir.writeFile(io, .{ .sub_path = "grid.ifc", .data = bytes.written() });
 }
 
 fn expectBytes(io: Io, allocator: std.mem.Allocator, dir: Io.Dir, name: []const u8, expected: []const u8) !void {

@@ -27,6 +27,8 @@ pub const ExportStats = struct {
     exported: usize = 0,
     skipped: usize = 0,
     skips: SkipSummary = .{},
+    preview_meshes: usize = 0,
+    preview_removed_triangles: u64 = 0,
 };
 
 /// Called only after a text file is complete. Coordinate refusals are already

@@ -13,6 +13,7 @@ const ConvertFlag = enum {
     geometry_report,
     diagnostic_capacity,
     product_ids,
+    mesh_preview,
     curve_chord_error,
     curve_max_angle,
     curve_max_segments,
@@ -24,6 +25,7 @@ const ConvertFlag = enum {
         if (std.mem.eql(u8, s, "--geometry-mode")) return .geometry_mode;
         if (std.mem.eql(u8, s, "--geometry-report")) return .geometry_report;
         if (std.mem.eql(u8, s, "--diagnostic-capacity")) return .diagnostic_capacity;
+        if (std.mem.eql(u8, s, "--mesh-preview")) return .mesh_preview;
         if (std.mem.eql(u8, s, "--product-ids")) return .product_ids;
         if (std.mem.eql(u8, s, "--curve-chord-error-metres")) return .curve_chord_error;
         if (std.mem.eql(u8, s, "--curve-max-angle-radians")) return .curve_max_angle;
@@ -84,6 +86,7 @@ pub fn run(ctx: Context, iter: *ArgIterator) !void {
             },
             .geometry_report => report_path = iter.next() orelse return error.MissingArg,
             .diagnostic_capacity => capacity = std.fmt.parseInt(usize, iter.next() orelse return error.MissingArg, 10) catch return error.InvalidOptions,
+            .mesh_preview => geom_opts.mesh_preview = true,
             .product_ids => {
                 const value = iter.next() orelse return error.MissingArg;
                 var ids = std.mem.splitScalar(u8, value, ',');
@@ -121,6 +124,10 @@ pub fn run(ctx: Context, iter: *ArgIterator) !void {
     };
     defer allocator.free(effective_out_path);
 
+    if (geom_opts.mesh_preview and (mode == .strict or !std.ascii.eqlIgnoreCase(std.fs.path.extension(effective_out_path), ".glb"))) {
+        try err.print("convert: --mesh-preview requires best-effort GLB output\n", .{});
+        return error.InvalidOptions;
+    }
     if (chord_error) |value| {
         const quality: slopifc.geom.curve_quality.Options = .{
             .chord_error_metres = value,
@@ -484,6 +491,7 @@ fn mtlSidecarPath(allocator: std.mem.Allocator, obj_path: []const u8) ![]u8 {
 }
 
 fn printExportStats(w: *std.Io.Writer, stats: slopifc.serializers.common.ExportStats) !void {
+    if (stats.preview_meshes != 0) try w.print("  Display preview simplified {d} meshes, removing {d} triangles before packing\n", .{ stats.preview_meshes, stats.preview_removed_triangles });
     if (stats.attempted == 0) return;
     if (stats.skips.total() != stats.skipped) {
         // Some formats use render preparation, which currently reports product
