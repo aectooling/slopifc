@@ -91,7 +91,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
     parser.add_argument("--web", type=Path, required=True)
-    parser.add_argument("--previous", type=Path, help="optional CLI at 037033d for the prior repair")
+    parser.add_argument("--previous", type=Path, help="optional CLI for the prior repair")
     args = parser.parse_args()
     settings = ifcopenshell.geom.settings()
     settings.set("weld-vertices", True)

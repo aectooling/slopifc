@@ -1,6 +1,105 @@
 # All nine remaining ordinary exports recovered
 
-## Follow-up on the six open solids
+## DigitalHub placement follow-up
+
+The [previous export audit](recovery-closed.jsonl) recorded 14 additional
+partial products in the DigitalHub GLB. In total 15 products had render
+loss. The 13 charging stations lost 14 triangles each after float32
+placement and the two bike instances lost two each. All 186 triangles
+had zero area after placement. The triangles were present in the GLB.
+
+The [placement check](placed_check.py) starts with the original IFC for
+each CLI. It decodes the GLB and applies each child transform with separate
+float32 multiplies and adds in the engine's evaluation order. It compares
+the resulting triangle normals with full precision transforms of the
+same stored positions. The scene root changes the up axis and restores
+the world origin separately. This check does not cover renderers that bake
+the world origin into float32 vertex positions or reorder the arithmetic.
+
+| DigitalHub GLB | Triangles | Collapsed | Reversed | Partial products |
+| --- | ---: | ---: | ---: | ---: |
+| `f8d3b16` default | 470,446 | 186 | 0 | 23 |
+| New default | 427,056 | 0 | 0 | 8 |
+| 0.1 mm chord error | 1,336,438 | 0 | 0 | 8 |
+| 0.01 mm chord error | 7,644,054 | 0 | 0 | 10 |
+
+[All four exports](placed.jsonl) contain the same 705 products. In each
+new export, five solids across 21 placements have exactly one edge in
+each direction after welding by rendered position, no self-edges and
+positive signed volume. At default quality, minimum triangle altitude
+after placement is 68.17 µm on #121421 and 12.39 µm on #130735.
+The largest relative change in local signed volume among the five solids
+at default quality is below 0.027%. Volume is a useful check but cannot
+establish surface accuracy.
+
+- The revolved surface grid keeps every required profile subdivision
+  and knot. Supplementary rows now depend on local parameter spacing
+  and the longitude change relative to column width. Sharp turns retain
+  their rows. The side strips still use every shared boundary vertex.
+- A ruled spline whose entire end coincides at one point can use a fan
+  when the opposite rail is complete and monotone. Chord, normal and
+  float32 checks guard that path. This avoids following a fictitious
+  diagonal in parameter space to an apex with no unique parameter.
+- The angular check for shared edges can remove a common offset to the
+  incident surface after the absolute chord check succeeds. This avoids
+  exhausting the subdivision budget on an offset that persists at all
+  scales. The exported edge stays in place.
+
+The eight remaining partial products have non-intersecting openings.
+At 0.01 mm two cylinder faces (#170739 and #172689) also trigger coarser
+sampling. The two invalid occurrences of #135371 at both finer settings
+and the two retries on #126597 at 0.01 mm are resolved.
+
+The new row spacing allows the repair's first choice of four rational
+spans per semicircle on #130735. The previous copy used two. This changes
+the IFC encoding while preserving the circle. In the [independent reader
+check](readers-placed.jsonl) that solid grew from 177,788 to 181,150
+triangles. All 2,089 advanced solids still have balanced, unique directed
+edges and positive signed volume. Neither model had failed OBJ items at
+either finer setting. The checks compare to `f8d3b16`. The earlier results
+below refer to their own revisions.
+
+The [23-model audit](recovery-placed.jsonl) at `4ef0820` completed all
+46 ordinary exports after repair. Each format retained all 81,490 product
+IDs with triangles. Compared with `f8d3b16`, each used 47,998 fewer
+triangles across DigitalHub and kleine Wohnung. The other 21 repaired
+models produced unchanged meshes. Every OBJ material file matched.
+Repeated repair was byte-identical on all 23 files.
+
+| Repaired corpus | OBJ | GLB |
+| --- | ---: | ---: |
+| Triangles | 21,087,077 | 21,087,681 |
+| Partial products | 563 | 848 |
+| Failed items | 0 | 0 |
+| Strict refusals | 17 | 19 |
+
+The GLB count fell from 863 partial products to 848. There are still 335
+`render_sliver` records across seven other models. No diagnostic threshold
+changed. Before repair, only DigitalHub's mesh hashes changed. Comparing
+the GLB position triples after cyclic rotation of triangle indices showed
+the same oriented triangles on the two affected #135371 instances.
+
+The debug and optimized builds produced identical DigitalHub GLB hashes
+at all three settings. The independent reader used the debug CLI for the
+new repairs. The optimized CLI reproduced both IFC hashes. Sixty additional
+control models stayed byte-identical through repair and retained their
+original conversion exit codes.
+
+Nine alternating timed pairs after one warm-up pair per format gave
+[median conversion times](placed-times.json) of 212.6 and 204.3 ms
+for DigitalHub GLB, and 213.4 and 214.9 ms for OBJ. Each optimized CLI
+used its own repaired file. These are wall times including process start
+and output, excluding repair. Run-to-run variation exceeds the difference
+between medians. GLB shrank from 6,956,320 to 6,686,360 bytes. The OBJ
+itself shrank from 37,360,467 to 33,483,733 bytes.
+
+Zig 0.17.1 passed 1,325 native tests and the CLI process checks.
+Wasmtime passed 802 tests with ten skips. The WebAssembly package passed
+all 428 tests with one worker and the optional Python validators. A
+two-worker run during concurrent builds took 176.7 ms on the shared
+property edit test against a 150 ms limit. The limit was unchanged.
+
+## Earlier follow-up on the six open solids
 
 The previous repair at `037033d` left six of 13 sampled advanced solids
 with unbalanced directed edges in IfcOpenShell 0.9.0.post1. They now pass.
@@ -206,7 +305,7 @@ earlier comparable set. Compiles and tests overlapped the run. Treat these
 is additional and depends on the file.
 
 Build the CLIs with `zig build -Doptimize=fast`. From this directory set
-`BEFORE` to the executable at `da3d82e`, `AFTER` to the current executable,
+`BEFORE` to the executable at `da3d82e`, `AFTER` to the executable at `f8d3b16`,
 `PREVIOUS` to the executable at `037033d`, and `WEB` and `GNI` to the
 directories used in the previous report.
 
@@ -216,8 +315,18 @@ python geometry.py "$BEFORE" "$AFTER" --web "$WEB" --gni "$GNI" --time-only 4 > 
 python reader_check.py "$AFTER" --previous "$PREVIOUS" --web "$WEB" > readers-closed.jsonl
 ```
 
-Only the last command requires IfcOpenShell and NumPy. The coverage script
-checks original hashes, repeated repair, ordinary exit codes, untruncated
+To reproduce the placement follow-up, set `AFTER`
+to the current build and `PREVIOUS` to the CLI at `f8d3b16`. Keep the
+same `BEFORE`, `WEB` and `GNI`.
+
+```sh
+python recovery.py "$BEFORE" "$AFTER" --web "$WEB" --gni "$GNI" > recovery-placed.jsonl
+python reader_check.py "$AFTER" --previous "$PREVIOUS" --web "$WEB" > readers-placed.jsonl
+python placed_check.py "$AFTER" --previous "$PREVIOUS" --web "$WEB" > placed.jsonl
+```
+
+The reader check requires IfcOpenShell and NumPy. The placement check
+requires NumPy. The coverage script checks original hashes, repeated repair, ordinary exit codes, untruncated
 reports, non-empty meshes, product IDs, GLB indices, material hashes and
 preservation of previous files on strict refusals. It runs ordinary
 conversion separately because requesting a report enables best-effort
