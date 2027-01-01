@@ -141,6 +141,14 @@ pub fn main(init: std.process.Init) !void {
     try check(allocator, io, exe, wd, &.{ "parse", "fixture.ifc", "--typo" }, 1, null, "unexpected argument '--typo'");
     try check(allocator, io, exe, wd, &.{ "parse", "missing.ifc" }, 4, null, null);
     try check(allocator, io, exe, wd, &.{ "parse", "duplicate.ifc" }, 2, null, "parse error: DuplicateId");
+    try check(allocator, io, exe, wd, &.{ "repair-faces", "fixture.ifc", "-o", "fixture.ifc" }, 1, null, "InvalidOptions");
+    try check(allocator, io, exe, wd, &.{ "repair-faces", "edit.ifc", "-o", "copy.ifc" }, 0, "Split 0", null);
+    try check(allocator, io, exe, wd, &.{ "repair-faces", "fixture.ifc", "-o", "copy.ifc" }, 9, null, "NotInstalled");
+    try expectContains(io, allocator, dir, "copy.ifc", edit_model);
+    try check(allocator, io, exe, wd, &.{ "repair-geometry", "edit.ifc", "-o", "edit.ifc" }, 1, null, "InvalidOptions");
+    try check(allocator, io, exe, wd, &.{ "repair-geometry", "edit.ifc", "-o", "fixed.ifc" }, 0, "Split 0", null);
+    try check(allocator, io, exe, wd, &.{ "repair-geometry", "fixture.ifc", "-o", "fixed.ifc" }, 9, null, "NotInstalled");
+    try expectContains(io, allocator, dir, "fixed.ifc", edit_model);
     for ([_][]const u8{ "parse", "step-roundtrip", "schema-entities", "corpus-compare" }) |command|
         try check(allocator, io, exe, wd, &.{ command, "fixture.ifc" }, 0, null, null);
     try check(allocator, io, exe, wd, &.{ "schema-check", "--profile", "ifc-instance-v1", "fixture.ifc" }, 6, null, "schema-check: invalid");

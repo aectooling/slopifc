@@ -211,6 +211,23 @@ pub fn validateParameter(
     }
 }
 
+/// A value that needs no allocation and follows its separator directly.
+inline fn takeValue(tk: *Tokenizer) ?ArgumentValue {
+    switch (tk.peek()) {
+        '#' => return .{ .ref_ = tk.takeRef() orelse return null },
+        '$' => return if (tk.take('$')) .omitted else null,
+        '*' => return if (tk.take('*')) .derived else null,
+        '\'' => return .{ .string = tk.takePlainString() orelse return null },
+        '0'...'9', '-', '+' => {
+            const number = tk.takeNumber() orelse return null;
+            if (number.is_real) return .{ .real = number.value };
+            // An exact conversion is below 2^53.
+            return .{ .integer = @intFromFloat(number.value) };
+        },
+        else => return null,
+    }
+}
+
 /// Parse `(args...)` into `top_slab`; `scratch` collects nested aggregates.
 pub fn parseArgsInto(
     tk: *Tokenizer,
@@ -218,8 +235,7 @@ pub fn parseArgsInto(
     top_slab: *std.ArrayListUnmanaged(Argument),
     scratch: *std.ArrayListUnmanaged(Argument),
 ) Error![]const u8 {
-    const open = try tk.next();
-    if (open != .l_paren) return Error.MalformedToken;
+    if (!tk.take('(') and try tk.next() != .l_paren) return Error.MalformedToken;
 
     const open_offset = tk.position() - 1;
 
@@ -230,8 +246,7 @@ pub fn parseArgsInto(
     }
 
     while (true) {
-        const tok = try tk.next();
-        const arg: Argument = switch (tok) {
+        const arg: Argument = if (takeValue(tk)) |value| .{ .value = value } else switch (try tk.next()) {
             .omitted => .{ .value = .omitted },
             .asterisk => .{ .value = .derived },
             .integer => |s| .{ .value = .{ .integer = Tokenizer_.parseI64Decimal(s) orelse return Error.ValueOutOfRange } },
@@ -246,6 +261,8 @@ pub fn parseArgsInto(
         };
         try top_slab.append(arena, arg);
 
+        if (tk.take(',')) continue;
+        if (tk.take(')')) return tk.bufferSlice(open_offset, tk.position());
         const sep = try tk.next();
         switch (sep) {
             .comma => continue,
@@ -337,6 +354,8 @@ fn parseListElements(
         while (true) {
             const a = try parseOneArgDepth(tk, arena, scratch, depth);
             try scratch.append(arena, a);
+            if (tk.take(',')) continue;
+            if (tk.take(')')) break;
             const sep = try tk.next();
             switch (sep) {
                 .comma => continue,
@@ -396,6 +415,7 @@ fn parseOneArgDepth(
     depth: usize,
 ) Error!Argument {
     if (depth > max_aggregate_nesting) return Error.NestingLimit;
+    if (takeValue(tk)) |value| return .{ .value = value };
     const tok = try tk.next();
     switch (tok) {
         .omitted => return .{ .value = .omitted },

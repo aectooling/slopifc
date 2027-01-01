@@ -264,6 +264,10 @@ pub const EditOverlay = struct {
     complete_delete_refusal: bool = false,
     reference_index: ?reference.Index = null,
     guid_index: @import("guid_index.zig").Index = .{},
+    /// Keep the GlobalId map after edits, not only after appends. Only an
+    /// owner without a memory cap may set this: under a cap the retained map
+    /// takes headroom that pins and reads had after an edit dropped it.
+    keep_guid_index: bool = false,
     /// Optional complete base index for delete checks, built on request or
     /// after repeated full scans.
     delete_cache: ?delete_index.Cache = null,
@@ -1480,7 +1484,7 @@ pub const EditOverlay = struct {
         const delta = self.prepareDeleteDelta(pending.changes.items, .forward);
         // No fallible operations below this line. Log branch storage is retained.
         self.publishDeleteDelta(delta, pending.changes.items, .forward);
-        self.guid_index.publish(self.allocator, revision, pending.changes.items.len);
+        self.guid_index.publish(self, base, revision, pending.changes.items);
         counts = per_type.iterator();
         while (counts.next()) |item| {
             const result = self.per_type_appended.getOrPutAssumeCapacity(item.key_ptr.*);

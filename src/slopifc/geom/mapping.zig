@@ -15,6 +15,7 @@ const void_match = @import("void_match.zig");
 const bridge_holes = @import("bridge_holes.zig");
 const faceted_vertex_maps = @import("faceted_vertex_maps.zig");
 const planarity = @import("face_planarity.zig");
+const flipCaps = @import("cap_flip.zig").flipCaps;
 const step_fixture = @import("../testing/step_fixture.zig");
 const diagnostics = @import("diagnostics.zig");
 const curve_quality = @import("curve_quality.zig");
@@ -867,6 +868,9 @@ const closure_tolerance = 1e-7;
 const Boundary = struct {
     /// Largest gap that still counts as the same point.
     tolerance: f64 = closure_tolerance,
+    /// For half-spaces only, distinguish a join already snapped by the
+    /// curve reader within file precision from a gap bridged by a line.
+    accept_snapped: bool = false,
     /// A gap that the reader bridges with a straight line.
     open: bool = false,
     /// A point that is not two-dimensional, or segments that break the schema.
@@ -874,6 +878,11 @@ const Boundary = struct {
 
     fn join(self: *Boundary, distance: f64) void {
         if (!(distance <= self.tolerance)) self.open = true;
+    }
+
+    fn compositeJoin(self: *Boundary, gap: f64, snapped: bool, declared: f64) void {
+        if (self.accept_snapped and snapped and std.math.isFinite(declared) and gap <= declared) return;
+        self.join(gap);
     }
 
     fn reject(self: *Boundary, detail: diagnostics.Detail, id: u64) void {
@@ -1241,16 +1250,18 @@ fn compositeCurveLoop2D(file: *const IfcFile, alloc: std.mem.Allocator, cc: Enti
         if (out.items.len != 0) {
             const last = out.items[out.items.len - 1];
             const gap = vec.distance2(tmp.items[0], last);
-            if (boundary) |b| b.join(gap);
-            if (gap < closure_tolerance or gap <= segmentTolerance(precision, tmp.items)) tmp.items[0] = last;
+            const snapped = gap < closure_tolerance or gap <= segmentTolerance(precision, tmp.items);
+            if (boundary) |b| b.compositeJoin(gap, snapped, precision);
+            if (snapped) tmp.items[0] = last;
         }
         for (tmp.items) |p| try appendPointDedup(alloc, out, p);
     }
     if (out.items.len > 1) {
         const last = &out.items[out.items.len - 1];
         const gap = vec.distance2(out.items[0], last.*);
-        if (boundary) |b| b.join(gap);
-        if (gap <= segmentTolerance(precision, out.items)) last.* = out.items[0];
+        const snapped = gap <= segmentTolerance(precision, out.items);
+        if (boundary) |b| b.compositeJoin(gap, snapped, precision);
+        if (snapped) last.* = out.items[0];
     }
 }
 
@@ -1634,7 +1645,7 @@ pub fn mapHalfSpaceBoundary(file: *const IfcFile, alloc: std.mem.Allocator, inst
     const frame = strictAxisPlacementTransform(file, position.id) orelse return error.MalformedGeometry;
     var curve_issues: diagnostics.Issues = .{};
     defer if (issues) |observed| observed.merge(curve_issues);
-    var boundary: Boundary = .{};
+    var boundary: Boundary = .{ .accept_snapped = true };
     const points = (try closedCurveLoop2D(file, alloc, curve, &curve_issues, quality, &boundary)) orelse
         return if (curve_issues.has(.unsupported_item)) error.UnsupportedEntity else error.MalformedGeometry;
     errdefer alloc.free(points);
@@ -3725,6 +3736,23 @@ const RepresentationWalker = struct {
         return false;
     }
 
+    /// Whether the item just returned comes from a map that the file itself
+    /// declares as curves outside the body, such as a door's FootPrint. Roots
+    /// of that kind are never selected, so a mapped one is not missing either.
+    fn atMappedCurves(self: *const RepresentationWalker, preferred: []const u8, item: EntityInstance) bool {
+        const frame = self.frames[self.frame_count - 1];
+        if (frame.map_depth == 0) return false;
+        const source = self.file.byId(frame.representation_id) orelse return false;
+        if (selectsRepresentation(source, null) or selectsRepresentation(source, preferred)) return false;
+        const isA = @import("../serializers/common.zig").schemaIsAFor(self.file.header.schemaName() orelse "") orelse return false;
+        if (!isA(item.type_name, "IFCCURVE")) return false;
+        const kind = source.stringAt(2) orelse return false;
+        for ([_][]const u8{ "Curve", "Curve2D", "Curve3D" }) |name| {
+            if (std.ascii.eqlIgnoreCase(kind, name)) return true;
+        }
+        return false;
+    }
+
     fn next(self: *RepresentationWalker) ?BodyItem {
         while (self.frame_count > 0) {
             const frame = &self.frames[self.frame_count - 1];
@@ -4170,6 +4198,10 @@ pub fn resolveProductItemsReportedSelected(file: *const IfcFile, alloc: std.mem.
         observer.item(0, .failed, issues);
         return null;
     }
+    // A mapped annotation can accompany a body. If it is all we found,
+    // keep every unsupported occurrence and its original map provenance.
+    var curves: std.ArrayListUnmanaged(UnsupportedItem) = .empty;
+    defer curves.deinit(alloc);
     const preferred = preferredRepresentation(file, reps, analytical);
     const passes: usize = if (selector.isDefault()) 2 else 1;
     for (0..passes) |pass| {
@@ -4201,11 +4233,14 @@ pub fn resolveProductItemsReportedSelected(file: *const IfcFile, alloc: std.mem.
                 if (isGeometryItem(walked.item)) {
                     try out.append(alloc, walked);
                 } else {
-                    var issues: diagnostics.Issues = .{};
-                    issues.addDetail(.unsupported_item, .unsupported_type, walked.item.id);
-                    observer.beginSource(walked.first_item_id, walked.representation_map_id orelse walked.item.id);
-                    observer.item(walked.item.id, .unsupported, issues);
-                    observer.begin(0);
+                    const item = UnsupportedItem{
+                        .id = walked.item.id,
+                        .first = walked.first_item_id,
+                        .source = walked.representation_map_id orelse walked.item.id,
+                    };
+                    if (selector.isDefault() and walker.atMappedCurves(preferred, walked.item)) {
+                        try curves.append(alloc, item);
+                    } else item.report(observer);
                 }
             }
         }
@@ -4218,8 +4253,23 @@ pub fn resolveProductItemsReportedSelected(file: *const IfcFile, alloc: std.mem.
             return try out.toOwnedSlice(alloc);
         }
     }
+    for (curves.items) |item| item.report(observer);
     return null;
 }
+
+const UnsupportedItem = struct {
+    id: u64,
+    first: u64,
+    source: u64,
+
+    fn report(self: UnsupportedItem, observer: *diagnostics.Product) void {
+        var issues: diagnostics.Issues = .{};
+        issues.addDetail(.unsupported_item, .unsupported_type, self.id);
+        observer.beginSource(self.first, self.source);
+        observer.item(self.id, .unsupported, issues);
+        observer.begin(0);
+    }
+};
 
 const failure_classifier = @import("failure_classifier.zig");
 const FailureSource = struct {
@@ -4465,6 +4515,86 @@ fn foldQuad(prefer_02: bool, flat: *const [4]V2, triangles: [][3]u32) void {
     triangles[1] = if (prefer_02) .{ 0, 2, 3 } else .{ 1, 2, 3 };
 }
 
+// On a plane, either interior diagonal describes the same surface. If one
+// cut strands less than one f32 relative step of the face area in a corner,
+// world placement can destroy that triangle's normal. Keep the clipper's
+// choice unless the other diagonal avoids the sliver on both sides.
+fn stabilizePlanarQuad(p: *const [4]V2, tris: [][3]u32) void {
+    if (tris.len != 2) return;
+    const a = orient2(p[0], p[1], p[2]);
+    const b = orient2(p[0], p[2], p[3]);
+    const limit = (a + b) * std.math.floatEps(f32);
+    const c = orient2(p[3], p[0], p[1]);
+    const d = orient2(p[1], p[2], p[3]);
+    if (@min(a, b, c, d) <= face_orientation_epsilon) return;
+    const chosen = tris[0];
+    const first = orient2(p[chosen[0]], p[chosen[1]], p[chosen[2]]);
+    if (@min(first, a + b - first) > limit) return;
+    if (@min(a, b) <= limit and @min(c, d) > limit) {
+        foldQuad(false, p, tris);
+    } else if (@min(c, d) <= limit and @min(a, b) > limit) {
+        foldQuad(true, p, tris);
+    }
+}
+
+test "a planar quad with a nearly subdivided edge retains four corners without a sliver" {
+    const p = [4]V2{ .{ 0, 100 }, .{ 0, 0 }, .{ 0.5, -1e-6 }, .{ 1, 0 } };
+    var cut = [2][3]u32{ .{ 3, 0, 1 }, .{ 1, 2, 3 } };
+    stabilizePlanarQuad(&p, &cut);
+    try std.testing.expectEqual([2][3]u32{ .{ 0, 1, 2 }, .{ 0, 2, 3 } }, cut);
+    const concave = [4]V2{ .{ 0, 100 }, .{ 0, 0 }, .{ 0.5, 1e-6 }, .{ 1, 0 } };
+    stabilizePlanarQuad(&concave, &cut);
+    try std.testing.expectEqual([2][3]u32{ .{ 0, 1, 2 }, .{ 0, 2, 3 } }, cut);
+}
+
+/// Explicit source repair must retain every corner and the original winding.
+/// Use the same projection, clipper and diagonal rule as faceted export, but
+/// refuse touching or crossing edges instead of attempting a best-effort mesh.
+pub fn splitWarpedRing(alloc: std.mem.Allocator, points: []const V3, precision: f64) !?[][3]u32 {
+    if (points.len < 4 or points.len > 512) return null;
+    const lift = planarity.deviation(points, &.{});
+    if (lift.lower_bound <= precision * (1 + 1e-10)) return null;
+    _ = vec.newellUnitNormal(points) orelse return null;
+    const projection = try projectRings2d(alloc, points, &.{});
+    defer alloc.free(projection.pts3);
+    defer alloc.free(projection.pts2);
+    defer alloc.free(projection.hole_lens);
+    const p = projection.pts2;
+    for (p, 0..) |a, i| {
+        const b = p[(i + 1) % p.len];
+        if (i + 2 >= p.len) break;
+        for (i + 2..p.len) |j| {
+            if (i == 0 and j + 1 == p.len) continue;
+            const c = p[j];
+            const d = p[(j + 1) % p.len];
+            if (@min(a[0], b[0]) > @max(c[0], d[0]) or @min(c[0], d[0]) > @max(a[0], b[0]) or
+                @min(a[1], b[1]) > @max(c[1], d[1]) or @min(c[1], d[1]) > @max(a[1], b[1])) continue;
+            if (sameSide(a, b, c, d) or sameSide(c, d, a, b)) continue;
+            return null;
+        }
+    }
+    var idx: std.ArrayListUnmanaged(u32) = .empty;
+    defer idx.deinit(alloc);
+    try idx.resize(alloc, p.len);
+    for (idx.items, 0..) |*index, i| index.* = @intCast(i);
+    var tris: std.ArrayListUnmanaged([3]u32) = .empty;
+    defer tris.deinit(alloc);
+    if (!try earclip2(alloc, p, &idx, &tris) or tris.items.len != p.len - 2) return null;
+    if (p.len == 4) foldQuad(planarity.prefer02(points[0..4]), p[0..4], tris.items);
+    flipCaps(p, points, null, tris.items);
+    for (tris.items) |t| {
+        const area = orient2(p[t[0]], p[t[1]], p[t[2]]);
+        if (!std.math.isFinite(area) or area <= face_orientation_epsilon) return null;
+    }
+    return try tris.toOwnedSlice(alloc);
+}
+
+fn sameSide(a: V2, b: V2, c: V2, d: V2) bool {
+    const x = orient2(a, b, c);
+    const y = orient2(a, b, d);
+    return (x < 0 and y < 0) or (x > 0 and y > 0);
+}
+
 fn appendPolygonWithBudget(alloc: std.mem.Allocator, verts: *std.ArrayListUnmanaged(tax.Point3), tris: *std.ArrayListUnmanaged([3]u32), points: []const V3, issues: ?*diagnostics.Issues, budget: ?*usize, source: ?*const FailureSource) !void {
     if (points.len < 3) {
         diagnostics.noteDetail(issues, .dropped_topology, .too_few_points, 0);
@@ -4484,6 +4614,7 @@ fn appendPolygonWithBudget(alloc: std.mem.Allocator, verts: *std.ArrayListUnmana
             noteFailedRings(issues, source, points, pts2_buf[0..points.len], points.len, &.{});
             return;
         }
+        flipCaps(pts2_buf[0..points.len], points, null, local_tris.items);
         const base: u32 = @intCast(verts.items.len);
         try verts.appendSlice(alloc, points);
         try tris.ensureUnusedCapacity(alloc, local_tris.items.len);
@@ -4516,6 +4647,7 @@ fn appendPolygonWithBudget(alloc: std.mem.Allocator, verts: *std.ArrayListUnmana
         noteFailedRings(issues, source, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens);
         return;
     }
+    flipCaps(proj.pts2, proj.pts3, null, local_tris.items);
 
     const base: u32 = @intCast(verts.items.len);
     try verts.appendSlice(alloc, proj.pts3);
@@ -4560,6 +4692,10 @@ fn earclip2Budgeted(
 }
 
 fn earclip2WithPolicy(alloc: std.mem.Allocator, pts2: []const V2, idx: *std.ArrayListUnmanaged(u32), out_tris: *std.ArrayListUnmanaged([3]u32), work_left: ?*usize) !bool {
+    return earclipPass(alloc, pts2, idx, out_tris, work_left, work_left == null);
+}
+
+fn earclipPass(alloc: std.mem.Allocator, pts2: []const V2, idx: *std.ArrayListUnmanaged(u32), out_tris: *std.ArrayListUnmanaged([3]u32), work_left: ?*usize, prefer_robust: bool) !bool {
     const tri_start = out_tris.items.len;
     // Ensure CCW so ear tips have positive orientation. Area is taken in
     // current `idx` order (pts2 itself may be a larger pool).
@@ -4589,8 +4725,8 @@ fn earclip2WithPolicy(alloc: std.mem.Allocator, pts2: []const V2, idx: *std.Arra
     // On subdivided straight sides, a rotation can make collinear points
     // appear to form an ear, or put one just outside a proposed diagonal.
     // Prefer robust ears without moving or removing perimeter vertices.
-    // Leave budgeted cuts (including hole bridges) on their original policy.
-    var edge_slack = if (work_left == null) @abs(signed_area) * 1e-10 else 0;
+    // Budgeted hole cuts first try the historical order, then retry with slack.
+    var edge_slack = if (prefer_robust) @abs(signed_area) * 1e-10 else 0;
     var guard: usize = 0;
     const guard_max = idx.items.len * idx.items.len + 8;
     while (idx.items.len > 3 and guard < guard_max) : (guard += 1) {
@@ -4786,6 +4922,63 @@ test "faceted cuts preserve subdivided edges without clipping sliver ears" {
     }
 }
 
+// Every ring edge once, every diagonal twice, and no cap left behind.
+fn expectSoundCut(points: []const V3, tris: []const [3]u32) !void {
+    try std.testing.expectEqual(points.len - 2, tris.len);
+    var edges: [16][16]i8 = @splat(@splat(0));
+    for (tris) |t| {
+        var longest: f64 = 0;
+        for (t, 0..) |a, i| {
+            const b = t[(i + 1) % 3];
+            edges[a][b] += 1;
+            longest = @max(longest, vec.distance(points[a], points[b]));
+        }
+        const n = vec.cross(vec.sub(points[t[1]], points[t[0]]), vec.sub(points[t[2]], points[t[0]]));
+        try std.testing.expect(vec.length(n) > 1e-5 * longest * longest);
+    }
+    for (0..points.len) |a| for (0..points.len) |b| {
+        const ring = b == (a + 1) % points.len;
+        const reverse = a == (b + 1) % points.len;
+        try std.testing.expect(edges[a][b] <= 1);
+        if (ring) try std.testing.expectEqual(1, edges[a][b]) else if (reverse) try std.testing.expectEqual(0, edges[a][b]) else try std.testing.expectEqual(edges[a][b], edges[b][a]);
+    };
+}
+
+test "exported rings with almost straight corners leave no cap" {
+    const alloc = std.testing.allocator;
+    // schependomlaan #804065
+    var ring = [_]V3{
+        .{ 44.9999773423, 150.000301257, -52.0000054185 }, .{ 0, 150.000301257, -52.0000054185 },
+        .{ 0, 250.000301257, -52.0000054185 },             .{ 44.9999773423, 250.000301257, -52.0000054185 },
+        .{ 44.9999773423, 209.999454092, -52.0000054185 }, .{ 3999.99966548, 210.000099139, -52.0000054185 },
+        .{ 3999.99968114, 114.000450015, -52.0000054185 }, .{ 3951.99973297, 114.000450015, -52.0000054185 },
+        .{ 3951.99973297, 110.000091311, -52.0000054185 }, .{ 44.9999854972, 109.999454092, -52.0000054185 },
+    };
+    for (&ring) |*p| p.* = vec.scale(p.*, 1e-3);
+    // school #1058137, lifted off its plane by 0.4 nm
+    var quad = [_]V3{
+        .{ -250.119934170407, 0.00164004297671843, 90.2413681667432 }, .{ -242.556197547913, -58.6505261421204, 64.1716825962067 },
+        .{ -242.564318418503, -58.6504443883896, 73.2765183806419 },   .{ -242.57243853506, -58.6503620792763, 82.381356609572 },
+    };
+    for (&quad) |*p| p.* = vec.scale(p.*, 1e-3);
+    for ([_][]V3{ &ring, &quad }) |points| {
+        for (0..2) |_| {
+            for (0..points.len) |_| {
+                var tris: std.ArrayListUnmanaged([3]u32) = .empty;
+                defer tris.deinit(alloc);
+                const indices = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+                const fold: ?bool = if (points.len == 4) planarity.prefer02(points[0..4]) else null;
+                // The source is only read to explain a failed ring.
+                const failure = try appendIndexedPolygon(alloc, points, indices[0..points.len], &tris, true, false, undefined, 0, fold);
+                try std.testing.expectEqual(null, failure);
+                try expectSoundCut(points, tris.items);
+                std.mem.rotate(V3, points, 1);
+            }
+            std.mem.reverse(V3, points);
+        }
+    }
+}
+
 fn projectRings2d(
     alloc: std.mem.Allocator,
     outer: []const V3,
@@ -4923,7 +5116,10 @@ fn appendPolygonalIndexedRing(
             noteFailedRings(issues, source, points, pts2_buf[0..points.len], points.len, &.{});
             return;
         }
-        if (fold) foldQuad(prefer_02, pts2_buf[0..4], local_tris.items);
+        if (fold) {
+            foldQuad(prefer_02, pts2_buf[0..4], local_tris.items);
+        } else if (points.len == 4) stabilizePlanarQuad(pts2_buf[0..4], local_tris.items);
+        flipCaps(pts2_buf[0..points.len], points, null, local_tris.items);
         try tris.ensureUnusedCapacity(out_alloc, local_tris.items.len);
         for (local_tris.items) |t| {
             tris.appendAssumeCapacity(.{ outer_indices[t[0]], outer_indices[t[1]], outer_indices[t[2]] });
@@ -4943,6 +5139,7 @@ fn appendPolygonalIndexedRing(
         noteFailedRings(issues, source, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens);
         return;
     }
+    flipCaps(proj.pts2, proj.pts3, null, local_tris.items);
     try tris.ensureUnusedCapacity(out_alloc, local_tris.items.len);
     for (local_tris.items) |t| {
         tris.appendAssumeCapacity(.{ outer_indices[t[0]], outer_indices[t[1]], outer_indices[t[2]] });
@@ -5063,6 +5260,7 @@ fn appendPolygonalIndexedWithHoles(
         noteFailedRings(issues, source, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens);
         return;
     }
+    flipCaps(pts2_ring, proj.pts3, ring, local_tris.items);
 
     try tris.ensureUnusedCapacity(out_alloc, local_tris.items.len);
     for (local_tris.items) |t| {
@@ -5081,6 +5279,28 @@ pub fn appendPolygonWithHoles(
     source: ?*const FailureSource,
 ) !void {
     return appendPolygonWithHolesPolicy(alloc, verts, tris, outer, holes, issues, source);
+}
+
+// A nearly collinear ear can strand an entire straight side. On failure
+// discard the partial cut and prefer robust ears, charging both attempts
+// to the original budget. Already successful cuts keep their exact order.
+fn clipBridged(alloc: std.mem.Allocator, points: []const V2, indices: *std.ArrayList(u32), tris: *std.ArrayList([3]u32), left: *usize) !bool {
+    if (try earclip2WithPolicy(alloc, points, indices, tris, left)) return true;
+    tris.clearRetainingCapacity();
+    try indices.resize(alloc, points.len);
+    for (indices.items, 0..) |*index, i| index.* = @intCast(i);
+    if (!try earclipPass(alloc, points, indices, tris, left, true)) return false;
+    // A retry is only a recovery if even its final ear is a real,
+    // forward triangle and the bridges cancel in the signed area.
+    var target: f64 = 0;
+    for (points, 0..) |p, i| target += orient2(points[0], p, points[(i + 1) % points.len]);
+    var area: f64 = 0;
+    for (tris.items) |t| {
+        const twice = orient2(points[t[0]], points[t[1]], points[t[2]]);
+        if (!(twice > face_orientation_epsilon)) return false;
+        area += twice;
+    }
+    return std.math.isFinite(area) and @abs(area - @abs(target)) <= area * 1e-10;
 }
 
 fn appendPolygonWithHolesPolicy(alloc: std.mem.Allocator, verts: *std.ArrayListUnmanaged(tax.Point3), tris: *std.ArrayListUnmanaged([3]u32), outer: []const V3, holes: []const []const V3, issues: ?*diagnostics.Issues, source: ?*const FailureSource) !void {
@@ -5136,7 +5356,7 @@ fn appendPolygonWithHolesPolicy(alloc: std.mem.Allocator, verts: *std.ArrayListU
         try local_idx.append(alloc, @intCast(li));
     }
     var work_left: usize = bridge_holes.max_work;
-    const complete = earclip2WithPolicy(alloc, pts2_ring, &local_idx, &local_tris, &work_left) catch |err| {
+    const complete = clipBridged(alloc, pts2_ring, &local_idx, &local_tris, &work_left) catch |err| {
         if (err != error.GeometryTooLarge) return err;
         if (holes.len == 1 and try appendCertifiedPair(alloc, verts, tris, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens, issues, source)) return;
         return appendManyHoles(alloc, verts, tris, outer, holes, proj.pts3, proj.pts2, proj.hole_lens, issues, source);
@@ -5149,6 +5369,7 @@ fn appendPolygonWithHolesPolicy(alloc: std.mem.Allocator, verts: *std.ArrayListU
     }
 
     const base: u32 = @intCast(verts.items.len);
+    flipCaps(pts2_ring, proj.pts3, ring, local_tris.items);
     for (ring) |rid| try verts.append(alloc, proj.pts3[rid]);
     for (local_tris.items) |t| {
         try tris.append(alloc, .{ base + t[0], base + t[1], base + t[2] });
@@ -5425,7 +5646,10 @@ fn appendIndexedPolygon(
             if (report_issues) return sourceLoopFailure(source.file, loop_id, if (source.transform) |matrix| matrix.* else Mat4.identity(), points);
             return null;
         }
-        if (fold) |prefer_02| foldQuad(prefer_02, pts2_buf[0..4], local_tris.items);
+        if (fold) |prefer_02| {
+            foldQuad(prefer_02, pts2_buf[0..4], local_tris.items);
+        } else if (points.len == 4) stabilizePlanarQuad(pts2_buf[0..4], local_tris.items);
+        flipCaps(pts2_buf[0..points.len], points, null, local_tris.items);
         try tris.ensureUnusedCapacity(alloc, local_tris.items.len);
         for (local_tris.items) |t| {
             tris.appendAssumeCapacity(orientFacetedTriangle(.{
@@ -5455,6 +5679,7 @@ fn appendIndexedPolygon(
         if (report_issues) return sourceLoopFailure(source.file, loop_id, if (source.transform) |matrix| matrix.* else Mat4.identity(), points);
         return null;
     }
+    flipCaps(proj.pts2, proj.pts3, null, local_tris.items);
     for (local_tris.items) |t| {
         try tris.append(alloc, orientFacetedTriangle(.{
             vertex_indices[t[0]],
@@ -8592,4 +8817,112 @@ test "shell face cuts inner bounds" {
             try std.testing.expectEqual(variant.fallback, issues.has(.face_void_fallback));
         }
     }
+}
+
+test "a mapped FootPrint curve is no missing body item, but a mapped Body curve is" {
+    const src = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCDIRECTION((0.,0.,1.));",
+        "#4=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,3.);",
+        "#5=IFCEXTRUDEDAREASOLID(#4,$,#3,4.);",
+        "#6=IFCCARTESIANPOINT((0.,0.));",
+        "#7=IFCCARTESIANPOINT((1.,0.));",
+        "#8=IFCPOLYLINE((#6,#7));",
+        "#9=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,1.,$);",
+        "#10=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#5));",
+        "#11=IFCSHAPEREPRESENTATION($,'FootPrint','Curve2D',(#8));",
+        "#12=IFCSHAPEREPRESENTATION($,'Body','Curve2D',(#8));",
+        "#13=IFCSHAPEREPRESENTATION($,'FootPrint','SweptSolid',(#8));",
+        "#14=IFCSHAPEREPRESENTATION($,'FootPrint','Curve2D',(#1));",
+        "#24=IFCREPRESENTATIONMAP(#2,#14);",
+        "#34=IFCMAPPEDITEM(#24,#9);",
+        "#44=IFCSHAPEREPRESENTATION($,'Body','MappedRepresentation',(#34));",
+        "#54=IFCPRODUCTDEFINITIONSHAPE($,$,(#10,#44));",
+        "#55=IFCPRODUCTDEFINITIONSHAPE($,$,(#41));",
+        "#64=IFCPLATE('wrong-item',$,$,$,$,$,#54,$,$);",
+        "#65=IFCPLATE('no-body',$,$,$,$,$,#55,$,$);",
+        "#21=IFCREPRESENTATIONMAP(#2,#11);",
+        "#22=IFCREPRESENTATIONMAP(#2,#12);",
+        "#23=IFCREPRESENTATIONMAP(#2,#13);",
+        "#31=IFCMAPPEDITEM(#21,#9);",
+        "#32=IFCMAPPEDITEM(#22,#9);",
+        "#33=IFCMAPPEDITEM(#23,#9);",
+        "#41=IFCSHAPEREPRESENTATION($,'Body','MappedRepresentation',(#31));",
+        "#42=IFCSHAPEREPRESENTATION($,'Body','MappedRepresentation',(#32));",
+        "#43=IFCSHAPEREPRESENTATION($,'Body','MappedRepresentation',(#33));",
+        "#51=IFCPRODUCTDEFINITIONSHAPE($,$,(#10,#41));",
+        "#52=IFCPRODUCTDEFINITIONSHAPE($,$,(#10,#42));",
+        "#53=IFCPRODUCTDEFINITIONSHAPE($,$,(#10,#43));",
+        "#61=IFCPLATE('footprint',$,$,$,$,$,#51,$,$);",
+        "#62=IFCPLATE('body',$,$,$,$,$,#52,$,$);",
+        "#63=IFCPLATE('mislabelled',$,$,$,$,$,#53,$,$);",
+    });
+    const a = std.testing.allocator;
+    var file = try @import("../parser/parser.zig").parseBytes(a, src, "mapped-footprint.ifc");
+    defer file.deinit();
+    for ([_]struct { id: u64, selector: representation_mod.Selector = .{}, unsupported: u64 }{
+        .{ .id = 61, .unsupported = 0 },
+        .{ .id = 61, .selector = .{ .identifier = "Body" }, .unsupported = 1 },
+        .{ .id = 62, .unsupported = 1 },
+        .{ .id = 63, .unsupported = 1 },
+        .{ .id = 64, .unsupported = 1 },
+    }) |case| {
+        var report: diagnostics.Report = .{ .mode = .best_effort };
+        var observer = diagnostics.Product{ .report = &report, .id = case.id };
+        const items = (try resolveProductItemsReportedSelected(&file, a, file.byId(case.id).?, &observer, false, null, case.selector)).?;
+        defer a.free(items);
+        try std.testing.expectEqual(1, items.len);
+        try std.testing.expectEqual(5, items[0].item.id);
+        try std.testing.expectEqual(case.unsupported, observer.counts.unsupported_items);
+    }
+    var report: diagnostics.Report = .{ .mode = .best_effort };
+    var observer = diagnostics.Product{ .report = &report, .id = 65 };
+    try std.testing.expect(try resolveProductItemsReportedSelected(&file, a, file.byId(65).?, &observer, false, null, .{}) == null);
+    try std.testing.expectEqual(1, observer.counts.unsupported_items);
+}
+
+test "bridged windows keep the hole when collinear sill vertices strand the first clip" {
+    const a = std.testing.allocator;
+    const y = 0.100000000000001;
+    const outer = [_]V3{
+        .{ 32.0522188983279, 0.1, 3.19999999999994 }, .{ 32.0522188983279, 0.1, 1.14999999999994 },
+        .{ 32.0522188983279, 0.1, 0 },                .{ 26.2522188983278, y, 0 },
+        .{ 26.2522188983278, y, 3.19999999999994 },   .{ 28.0522188983563, 0.1, 3.19999999999994 },
+        .{ 29.2522188983563, 0.1, 3.19999999999994 }, .{ 31.6522188983278, y, 3.19999999999994 },
+    };
+    const opening = [_]V3{
+        .{ 27.2522188983279, 0.1, 1.64999999999994 }, .{ 27.2522188983279, 0.1, 2.84999999999994 },
+        .{ 26.4522188983279, 0.1, 2.84999999999994 }, .{ 26.4522188983279, 0.1, 1.64999999999994 },
+    };
+    var v: std.ArrayList(V3) = .empty;
+    defer v.deinit(a);
+    var tris: std.ArrayList([3]u32) = .empty;
+    defer tris.deinit(a);
+    var observed: diagnostics.Issues = .{};
+    try appendPolygonWithHoles(a, &v, &tris, &outer, &.{&opening}, &observed, null);
+    try std.testing.expect(!observed.incomplete());
+    try std.testing.expectEqual(12, tris.items.len);
+    var area: f64 = 0;
+    for (tris.items) |t| {
+        const x = v.items[t[0]];
+        const twice = vec.cross(vec.sub(v.items[t[1]], x), vec.sub(v.items[t[2]], x))[1];
+        try std.testing.expect(twice > 0);
+        area += 0.5 * twice;
+    }
+    try std.testing.expectApproxEqAbs(5.8 * 3.2 - 0.8 * 1.2, area, 1e-10);
+}
+
+test "only snapped half-space joins within declared precision are coincident" {
+    var half: Boundary = .{ .accept_snapped = true };
+    half.compositeJoin(2e-6, true, 1e-5);
+    try std.testing.expect(!half.open);
+    half.compositeJoin(2e-6, false, 1e-5);
+    try std.testing.expect(half.open);
+    var fine: Boundary = .{ .accept_snapped = true };
+    fine.compositeJoin(2e-6, true, 1e-6);
+    try std.testing.expect(fine.open);
+    var profile: Boundary = .{};
+    profile.compositeJoin(2e-6, true, 1e-5);
+    try std.testing.expect(profile.open);
 }

@@ -21,6 +21,11 @@ types without `includeSubtypes` instead). `getOpenDiagnostics()` reports all
 their records as opaque. GlobalId lookups return `undefined` because opaque
 types have no known `GlobalId` attribute.
 Named attributes, editing and geometry preparation require a supported schema.
+For IFC4X2 only, `model.convert` can still write OBJ and GLB meshes. These
+two operations parse the original argument lists for the duration of the call.
+They leave records opaque for other operations and do not enable `prepare()`.
+A malformed record that fails this full parse stops conversion even in
+best-effort mode.
 
 ## Editing
 

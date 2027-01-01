@@ -1801,8 +1801,7 @@ pub const AttrIterator = struct {
             switch (item.byte) {
                 '(' => {
                     depth += 1;
-                    if (depth == 1 and self.record.len >= 256)
-                        skipAggregateBlocks(&scanner, &depth);
+                    if (depth == 1 and self.record.len >= 256) scanner.skipNested(&depth);
                 },
                 ')' => {
                     if (depth == 0) {
@@ -1821,34 +1820,6 @@ pub const AttrIterator = struct {
         return null;
     }
 };
-
-/// Inside an aggregate only parentheses affect the next attribute boundary.
-/// Dense normals and indices can span megabytes. Leave the first block with
-/// a possible string, binary or comment to the regular structural scanner.
-fn skipAggregateBlocks(scanner: *step_tokenizer.StructuralScanner, depth: *usize) void {
-    if (comptime std.simd.suggestVectorLength(u8) == null) return;
-    const Block = @Vector(16, u8);
-    while (scanner.buf.len - scanner.pos >= 16) : (scanner.pos += 16) {
-        const bytes: Block = scanner.buf[scanner.pos..][0..16].*;
-        if (@reduce(.Or, (bytes == @as(Block, @splat('\''))) |
-            (bytes == @as(Block, @splat('"'))) |
-            (bytes == @as(Block, @splat('/'))))) return;
-        var parens: u16 = @bitCast((bytes == @as(Block, @splat('('))) |
-            (bytes == @as(Block, @splat(')'))));
-        while (parens != 0) : (parens &= parens - 1) {
-            const pos = scanner.pos + @ctz(parens);
-            if (scanner.buf[pos] == '(') {
-                depth.* += 1;
-            } else {
-                depth.* -= 1;
-                if (depth.* == 0) {
-                    scanner.pos = pos + 1;
-                    return;
-                }
-            }
-        }
-    }
-}
 
 test "dense aggregate boundaries survive nested tuples, trivia and quoted delimiters" {
     var buffer: [1024]u8 = undefined;

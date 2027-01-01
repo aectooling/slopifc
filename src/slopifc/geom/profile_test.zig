@@ -340,6 +340,65 @@ test "a revolved void outside its outline is refused" {
     }
 }
 
+// A 0.1 x 1 rectangle whose lower edge is at y = -0.5, turned about a line along X.
+fn halfDisc(comptime y: []const u8) []const u8 {
+    return "#40=IFCCARTESIANPOINT((-0.05,0.));\n#41=IFCAXIS2PLACEMENT2D(#40,$);\n#20=IFCRECTANGLEPROFILEDEF(.AREA.,$,#41,0.1,1.);\n" ++
+        "#42=IFCCARTESIANPOINT((0.," ++ y ++ ",0.));\n#43=IFCDIRECTION((1.,0.,0.));\n#44=IFCAXIS1PLACEMENT(#42,#43);\n" ++
+        "#45=IFCDIRECTION((0.,0.,1.));\n#46=IFCAXIS2PLACEMENT3D(#2,#43,#45);\n#50=IFCREVOLVEDAREASOLID(#20,#46,#44,3.141592653589793);\n";
+}
+
+test "an outline edge on the axis up to coordinate rounding makes the solid of exact contact" {
+    var exact = try Groups.init("IFC2X3", halfDisc("-0.5"), "#50");
+    defer exact.deinit();
+    try std.testing.expectApproxEqRel(pi * 0.05, exact.volume(), 1e-2);
+    // Archicad writes all of these for the same half disc. Some cross the
+    // outline, others leave a bore of 1e-15.
+    inline for (.{ "-0.499999999999988", "-0.499999999999994", "-0.499999999999996", "-0.499999999999997", "-0.499999999999999", "-0.500000000000001", "-0.500000000000012" }) |y| {
+        errdefer std.debug.print("axis: {s}\n", .{y});
+        var near = try Groups.init("IFC2X3", halfDisc(y), "#50");
+        defer near.deinit();
+        try std.testing.expectEqual(1, near.items.len);
+        try std.testing.expectEqual(exact.items[0].mesh.nv, near.items[0].mesh.nv);
+        try std.testing.expectEqualSlices(u32, exact.items[0].mesh.tris, near.items[0].mesh.tris);
+        for (exact.items[0].mesh.verts, near.items[0].mesh.verts) |want, got| try std.testing.expectApproxEqAbs(want, got, 2 * std.math.floatEps(f32));
+    }
+}
+
+test "an oblique outline edge meets the axis within coordinate rounding" {
+    // The edge from (3,4) to (6,8) lies on the axis. Move the axis across it.
+    inline for (.{ "3.00000000000001", "2.99999999999999" }) |x| {
+        const volume = try productVolume("IFC4", "#40=IFCCARTESIANPOINTLIST2D(((3.,4.),(6.,8.),(2.,11.),(-1.,7.)),$);\n" ++
+            "#41=IFCINDEXEDPOLYCURVE(#40,(IFCLINEINDEX((1,2,3,4,1))),$);\n#20=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#41);\n" ++
+            "#42=IFCCARTESIANPOINT((" ++ x ++ ",4.,0.));\n#43=IFCDIRECTION((3.,4.,0.));\n#44=IFCAXIS1PLACEMENT(#42,#43);\n" ++
+            "#50=IFCREVOLVEDAREASOLID(#20,$,#44,1.5707963267948966);\n", "#50");
+        // Area 25, centroid at radius 2.5.
+        try std.testing.expectApproxEqRel(25 * 2.5 * pi / 2.0, volume, 1e-2);
+    }
+}
+
+test "real bores and crossings beyond coordinate rounding are not contact" {
+    const Case = struct { []const u8, usize, u64 };
+    var contact: usize = 0;
+    // Rounded contact, two bores, then crossings.
+    inline for ([_]Case{
+        .{ "-0.499999999999988", 1, 0 }, .{ "-0.5000001", 1, 0 },   .{ "-0.500001", 1, 0 },
+        .{ "-0.4999999999999", 0, 1 },   .{ "-0.499999999", 0, 1 }, .{ "-0.49", 0, 1 },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("axis: {s}\n", .{case[0]});
+        var file = try parser.parseBytes(a, product("IFC2X3", halfDisc(case[0]), "#50"), "contact.ifc");
+        defer file.deinit();
+        var report: diag.Report = .{};
+        var result = try native.buildReported(a, &file, scope, null, &report);
+        defer result.render_storage.deinit(a);
+        try std.testing.expectEqual(case[1], result.render.instance_count);
+        try std.testing.expectEqual(case[2], report.counts.failed_items);
+        if (case[1] == 0) continue;
+        const triangles = try preparedTriangles(result.render_storage, result.render.vertex_stride);
+        defer a.free(triangles);
+        if (i == 0) contact = triangles.len else try std.testing.expect(triangles.len > contact);
+    }
+}
+
 test "tapers sample sloped sections whose corners turn by different angles" {
     const Case = struct { []const u8, []const u8, f64, f64 };
     const flat = 0.56 + l_corner * (0.25 * 0.25 - 2 * 0.1 * 0.1);

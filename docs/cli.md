@@ -415,6 +415,115 @@ have kind `pruned` and target ID 0. Successful
 delivery writes a new file atomically and prints its byte count and
 BLAKE2s-256 digest. An existing destination causes exit 9.
 
+## Repairing geometry in a separate IFC file
+
+```sh
+slopifc repair-geometry model.ifc -o repaired.ifc
+slopifc convert repaired.ifc -o checked.glb --geometry-report checked.json
+slopifc convert repaired.ifc -o delivery.glb
+```
+
+Use this opt-in pass when the geometry diagnostics point to an exporter
+defect. Start with the original IFC. Keep it for comparison. The command
+requires a new destination, writes atomically and prints the kinds of edits
+it made. It refuses the input path (exit 1) and existing files (exit 9).
+The report command allows best-effort geometry. The final command above
+checks ordinary conversion without that option. For a stricter check use
+`--geometry-mode strict`.
+
+This pass includes the face splitting below and can change the modeled
+shape. Review the affected solids, openings, and quantities before relying
+on the result.
+
+- For a warped face with holes or a hole touching the perimeter, the
+  triangulation must preserve directed boundaries, hole orientation and
+  the projected area. A contact may subdivide the neighbouring face.
+  A folded tip can be trimmed within a micrometre when the edge counts
+  confirm the fold. An open shell can lose a fully collinear face.
+- A crossed face boundary can lose a narrow reversed lobe, or a hole
+  crossing the perimeter can become a notch. The area change is limited
+  to 1% of the smallest changed bound and the mean width to 1 mm.
+- A composite curve can have circular or elliptical radii left in feet.
+  The repair requires a line as a reference and a match at every join
+  after conversion. It skips a curve if another record uses one of its arcs.
+- A rectangular opening and its filling, or a swept host cut by other
+  sweeps, can move to an adjacent plane within the local rounding limit.
+  An axis-aligned rectangular cutter that already opens through another
+  side can extend to the host surface by at most 100 nm. Its far end
+  stays fixed. Inspect these notches if thin covers are intentional.
+- A thin triangle and its neighbour can exchange their diagonal in a
+  faceted B-rep or triangulated polygonal face set. The two sides of a
+  finely divided crease can extend to the same existing sample. A redundant
+  indexed triangle can be removed when its tip is private and its base
+  already joins two sound faces. Indexed colours, textures or shared face
+  records can prevent a correction. The skipped-set count covers eligible
+  triangulated sets where a thin face could not be corrected safely.
+- On a surface model, two neighbouring polygons can shed matching
+  collinear samples along a common edge. If the resulting strip ends in
+  a tiny edge shared with a triangle, the repair can contract the edge
+  to one endpoint and remove the triangle from the face set. Both vertex
+  neighbourhoods must form closed fans. The edge must be at most 0.2 µm
+  and at most one thirty-second of the declared precision.
+- For an invalid advanced B-rep, the repair can separate merged points,
+  adjust vertices and spline trims against their supporting surfaces,
+  or realign lines. A rounded extrusion with a collapsed thin end can
+  regain the missing face using its cap planes and cylindrical sides.
+  The replacement keeps the representation item ID and its styles.
+  The original shell records remain in the file. The geometry reader
+  checks the candidate at default and finer sampling before it is written.
+- The command also rewrites some advanced solids that slopifc can already
+  read. Other readers can miss holes when an exporter splits the loops of
+  a plane or cylinder across adjacent faces. The repair writes the single
+  face and outer boundary identified by the strict reader. The closed shell
+  stops referencing the extra faces, whose records remain in the file.
+- On a bend, the command can express a trimmed circle as a bounded rational
+  spline and insert knots in a transition edge without changing its path.
+  A reader can generate more triangles from this representation. On joined
+  faces, a cubic intersection with repeated controls can be refitted to
+  both cylinders with more even spacing. This can move the trim within the
+  repair limit of 1 mm. Shared records can prevent a correction, including
+  when another item references a parent face. The reported advanced B-rep
+  record count includes these changes.
+
+Ordinary conversion can also choose better diagonals within one polygon
+or extrusion cap while keeping its outline. A `render_sliver` diagnostic
+means a thin triangle still collapsed or reversed during float32 export
+or placement. Check the product IDs in the report before delivery.
+
+A successful rewrite can still contain unsupported geometry, open shells,
+or diagnostics. An input with no eligible changes is copied unchanged.
+For a narrower operation that retains all point coordinates, use
+`repair-faces`.
+
+## Repairing warped faces
+
+```sh
+slopifc repair-faces model.ifc -o triangulated.ifc
+slopifc convert triangulated.ifc -o checked.glb --geometry-report checked.json
+```
+
+Use this opt-in command when a fold is intentional and should be represented
+by triangles. Choose a new output path. The CLI refuses the input path (exit 1)
+and an existing destination (exit 9). It writes a complete file even when it
+finds no eligible faces. The split count describes edits, not model validity.
+Check the remaining geometry diagnostics separately.
+
+The repair targets single-bound `IfcFace` polygons in closed shells of
+`IfcFacetedBrep`. It retains original point coordinates, winding and existing
+IDs. A split edits the original loop, adds new triangles with fresh IDs and
+updates each participating shell. Bytes outside the edited argument lists
+are copied unchanged. The procedure skips faces with holes, crossed or
+touching edges, more than 512 corners, styles on the face, shared loops or
+bounds, and diagonals that would duplicate an edge. A shared face is eligible
+only if every reference comes from a checked shell. Polygonal face sets and
+B-reps with voids are outside this command's scope.
+
+To avoid rewriting a face based on an unrelated fine context, the threshold
+is the coarsest positive precision declared in a 3D context, or `1e-5` project
+units if none is available. This can leave a face that exceeds its own
+context's finer precision. See [warped polygon faces](geometry-diagnostics.md#warped-polygon-faces)
+for how conversion reports those cases.
+
 ## `convert` flags
 
 `convert <in.ifc> --output <out.<ext>> [flags]` parses an IFC/STEP file and
@@ -426,6 +535,11 @@ writes it in the format implied by the `--output` extension. Flags:
 | `--geometry-scope <scope>` | OBJ / STEP / DXF / GLB | Choose `building` (default), `analytical` (`IfcSpace`, `IfcSpatialZone` and `IfcExternalSpatialElement`, preferring footprints), or `void` (`IfcOpeningElement` debug geometry). Comma-separated combos are allowed, e.g. `building,void`. A non-default scope is appended to the output stem (e.g. `wall.obj` + `--geometry-scope void` → `wall.void.obj`). |
 
 ## Product selection
+
+For IFC4X2, geometry selection recognizes bridge products and bearings and
+excludes type templates. GLB uses the original Express IDs and names.
+This limited geometry support does not register IFC4X2 for schema validation,
+typed queries or public native geometry descriptors.
 
 Geometry exports accept `--product-ids 100,4294967396` to emit only those scoped
 products. Repeated flags combine their IDs. Omit the flag for full output; an

@@ -404,6 +404,10 @@ coordinates are accepted when the final local buffers and matrices are finite.
 
 ## Warped polygon faces
 
+The CLI can [split eligible warped faces](cli.md#repairing-warped-faces)
+into planar triangles in a separate IFC file. Conversion alone leaves the
+input untouched and applies the checks below.
+
 For an emitted `IfcPolygonalFaceSet` or `IfcFacetedBrep` (including the subtype
 with voids), `invalid_geometry` / `non_planar_face` identifies a model defect.
 Best effort keeps the mesh and counts the item and product as partial. Strict

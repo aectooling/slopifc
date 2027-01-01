@@ -1,0 +1,4 @@
+{"model": "model_1_arc.ifc", "format": "parse", "peak_bytes": {"before": [677158912, 676970496, 677040128], "after": [676982784, 677138432, 677167104]}}
+{"model": "model_1_arc.ifc", "format": "json", "peak_bytes": {"before": [685203456, 685129728, 684990464], "after": [689307648, 689360896, 689565696]}}
+{"model": "model_1_arc.ifc", "format": "obj", "peak_bytes": {"before": [997343232, 1000898560, 992821248], "after": [1003089920, 1000046592, 1003384832]}}
+{"model": "model_1_arc.ifc", "format": "glb", "peak_bytes": {"before": [766021632, 766128128, 769052672], "after": [768860160, 769241088, 766857216]}}

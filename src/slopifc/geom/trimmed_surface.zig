@@ -1231,8 +1231,24 @@ pub const Surface = union(enum) {
 
                 const seg_len = vec.distance(p0, p1);
                 const bow_uv = try st.surf.segmentUvBow(st.ctx.alloc, st.ctx.work, uv0, p0, uv1, p1, p_mid);
-                const gentle_ok = bow_uv <= st.face_diam * 1e-5 or 4.0 * std.math.atan2(bow_uv, seg_len * 0.5) <= st.turn_tol;
-                if (bow_uv <= st.chord_tol and gentle_ok) return;
+                if (bow_uv <= st.chord_tol) {
+                    // A shared edge can run slightly off either incident
+                    // surface. Subdivision cannot remove a common offset,
+                    // and treating it as sagitta makes the inferred turn
+                    // grow as the segment gets shorter. Keep the absolute
+                    // chord check above. For the angle alone, try the same
+                    // edge translated by the mean endpoint residual.
+                    const allowed = @max(st.face_diam * 1e-5, seg_len * 0.5 * @tan(st.turn_tol * 0.25));
+                    if (bow_uv <= allowed) return;
+                    try st.ctx.work.spend(2 * st.surf.evalCost());
+                    const d0 = vec.sub(st.surf.at(uv0), p0);
+                    const d1 = vec.sub(st.surf.at(uv1), p1);
+                    const shift = vec.scale(vec.add(d0, d1), 0.5);
+                    if (vec.length(shift) >= bow_uv - allowed) {
+                        const bend = try st.surf.segmentUvBow(st.ctx.alloc, st.ctx.work, uv0, vec.add(p0, shift), uv1, vec.add(p1, shift), vec.add(p_mid, shift));
+                        if (bend <= allowed) return;
+                    }
+                }
                 if (st.total_segs >= st.max_segs) return error.GeometryTooLarge;
                 if (depth >= 12) return;
                 if (vec.distance(p_mid, p0) <= 1e-12 * st.face_diam or vec.distance(p_mid, p1) <= 1e-12 * st.face_diam) return;
@@ -1967,6 +1983,7 @@ pub fn append(ctx: *Context, e: Entity, same_sense: bool, authored: []const []co
     };
     if (ctx.spare) |spare| face.reuse(spare);
     defer ctx.spare = face;
+    if (surface == .spline and rings.len == 1 and cut_at == null and try face.ruledFan(ctx, rings[0], same_sense)) return;
     if (cut_at) |corner| try sampleCut(ctx, &face, &rings[0], corner);
     const flat = try ctx.alloc.alloc([]V, rings.len);
     for (rings, flat) |ring, *points| {
@@ -2188,6 +2205,78 @@ pub const Face = struct {
             .uv = .{ (uv[0] - self.origin[0]) * self.scale[0], (uv[1] - self.origin[1]) * self.scale[1] },
             .point = self.surface.at(uv),
         };
+    }
+
+    // On a two-column net with one column collapsed to a point, each
+    // constant-u ruling is a straight segment to the same apex. It has
+    // no unique u there. Refining diagonals to an arbitrary apex UV can
+    // chase a fictitious bend indefinitely. For a complete, sampled rail
+    // check its chords and use its own u at the apex of each triangle.
+    fn ruledFan(self: *Face, ctx: *Context, ring: Ring, same_sense: bool) Error!bool {
+        const s = self.surface.spline;
+        if (ring.ids.len < 3 or s.closed[0] or s.closed[1] or s.net.v.degree != 1 or s.net.v.knots.len != 4) return false;
+        const controls = s.net.net;
+        const col: usize = for (0..2) |k| {
+            var i = k + 2;
+            while (i < controls.len) : (i += 2) {
+                if (!std.mem.eql(f64, &controls[k], &controls[i])) break;
+            } else break k;
+        } else return false;
+
+        const u = s.limits[0];
+        const v = s.limits[1];
+        const box = ctx.corners(ring.ids);
+        const tolerance = @min(self.chord, mapping.sourceTolerance(ctx.file, &box, vec.distance(box[0], box[1])));
+        const n = ring.ids.len;
+        try self.charge(1);
+        const tip = s.at(.{ u[0], v[col] }).point;
+        const pole = for (ring.ids, 0..) |id, i| {
+            if (vec.distance(ctx.verts.items[id], tip) <= tolerance) break i;
+        } else return false;
+        const apex = ctx.verts.items[ring.ids[pole]];
+        const forward = (col == 1) == same_sense;
+        const rail = v[1 - col];
+        const min_cos = @max(0, @cos(@min(self.turn, std.math.pi)));
+        var last: Vertex = undefined;
+        var last_u: f64 = undefined;
+        for (1..n) |j| {
+            const i = (pole + j) % n;
+            // Test the full rail in length units. An inward rounding of
+            // a shared vertex may displace its projected v from the end.
+            const at = if (j == 1) u[@intFromBool(!forward)] else if (j == n - 1) u[@intFromBool(forward)] else ring.uv[i][0];
+            try self.charge(1);
+            const curr = self.vertex(.{ at, rail });
+            const b = ctx.verts.items[ring.ids[i]];
+            if (!(vec.distance(curr.point, b) <= tolerance)) return false;
+            if (j > 1) {
+                if (!(if (forward) at > last_u else at < last_u)) return false;
+                if (try self.split(last, curr) != null) return false;
+                const a = ctx.verts.items[ring.ids[(pole + j - 1) % n]];
+                if (std.math.isFinite(self.chord)) {
+                    var actual_a = last;
+                    var actual_b = curr;
+                    actual_a.point = a;
+                    actual_b.point = b;
+                    if ((try self.bow(actual_a, actual_b)).off > self.chord) return false;
+                }
+                // A tangent running nearly along a ruling can turn the
+                // normal sharply even when the rail passes its chord test.
+                const normal = vec.normalize(vec.cross(vec.sub(a, apex), vec.sub(b, apex))) orelse return false;
+                const rounded = vec.normalize(vec.cross(vec.sub(stored(a), stored(apex)), vec.sub(stored(b), stored(apex)))) orelse return false;
+                if (vec.dot(normal, rounded) < 0.85) return false;
+                try self.charge(3);
+                for ([_]f64{ last_u, 0.5 * (last_u + at), at }) |sample| {
+                    const hit = s.at(.{ sample, rail });
+                    const up = if (same_sense) vec.cross(hit.du, hit.dv) else vec.cross(hit.dv, hit.du);
+                    if (!(vec.dot(normal, up) > min_cos * vec.length(up) and vec.dot(rounded, up) > 0)) return false;
+                }
+            }
+            last = curr;
+            last_u = at;
+        }
+        try ctx.tris.ensureUnusedCapacity(ctx.alloc, n - 2);
+        for (2..n) |j| ctx.tris.appendAssumeCapacity(.{ ring.ids[pole], ring.ids[(pole + j - 1) % n], ring.ids[(pole + j) % n] });
+        return true;
     }
 
     fn between(self: Face, a: Vertex, b: Vertex, t: f64) Vertex {
@@ -4395,4 +4484,68 @@ test "triangulateConvexStrip declines narrow self-intersecting UV rings and cyli
     try std.testing.expectEqual(@as(f64, 0.0), orient(f64_tie_ring[0], f64_tie_ring[1], f64_tie_ring[2]));
     try std.testing.expect(orientExact(f64_tie_ring[0], f64_tie_ring[1], f64_tie_ring[2]) < 0);
     try std.testing.expectEqual(@as(?[][3]u32, null), try triangulateConvexStrip(a, &tie_verts));
+}
+
+test "collapsed spline rail uses one shared apex in both orientations" {
+    const text = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((0.,1.,0.));",
+        "#3=IFCCARTESIANPOINT((0.5,1.,0.1));#4=IFCCARTESIANPOINT((1.,1.,0.));",
+        "#7=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,0.00001,#8,$);#8=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#5=IFCRATIONALBSPLINESURFACEWITHKNOTS(2,1,((#1,#2),(#1,#3),(#1,#4)),.RULED_SURF.,.F.,.F.,.U.,(3,3),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.,((1.,1.),(1.,1.),(1.,1.)));",
+        "#6=IFCBSPLINESURFACEWITHKNOTS(2,1,((#2,#1),(#3,#1),(#4,#1)),.RULED_SURF.,.F.,.F.,.U.,(3,3),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+    });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var file = try @import("../parser/parser.zig").parseBytes(a, text, "fan.ifc");
+    defer file.deinit();
+    var work: Work = .{};
+    var ctx = Context{ .alloc = a, .file = &file, .work = &work, .quality = .{ .chord_error = 0.001, .max_angle = 0.1, .max_segments = 64 } };
+    try ctx.verts.append(a, @splat(0));
+    for (0..9) |j| {
+        const u = ratio(j, 8);
+        try ctx.verts.append(a, .{ u, 1, 0.2 * u * (1 - u) });
+    }
+    // One point is a few nanometres inside the rail. It must stay put.
+    ctx.verts.items[5][1] -= 1e-8;
+    for ([_]u64{ 5, 6 }) |id| {
+        for ([_]bool{ true, false }) |sense| {
+            ctx.tris.clearRetainingCapacity();
+            var ring = [_]u32{ 3, 4, 5, 6, 7, 8, 9, 0, 1, 2 };
+            const forward = (id == 6) == sense;
+            if (!forward) std.mem.reverse(u32, &ring);
+            try append(&ctx, file.byId(id).?, sense, &.{&ring});
+            try std.testing.expectEqual(10, ctx.verts.items.len);
+            try std.testing.expectEqual(@as(f64, 1 - 1e-8), ctx.verts.items[5][1]);
+            try std.testing.expectEqual(8, ctx.tris.items.len);
+            for (ctx.tris.items, 0..) |t, j| {
+                const k: u32 = @intCast(if (forward) j + 1 else 8 - j);
+                try std.testing.expectEqual(if (forward) [3]u32{ 0, k, k + 1 } else [3]u32{ 0, k + 1, k }, t);
+            }
+        }
+    }
+}
+
+test "a constant edge offset is not a turn and still counts toward chord error" {
+    const text = @import("../testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCCARTESIANPOINT((0.,1.,0.));",
+        "#3=IFCCARTESIANPOINT((1.,0.,0.));#4=IFCCARTESIANPOINT((1.,1.,0.));",
+        "#5=IFCBSPLINESURFACEWITHKNOTS(1,1,((#1,#2),(#3,#4)),.UNSPECIFIED.,.F.,.F.,.U.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+        "#6=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,0.00001,#7,$);#7=IFCAXIS2PLACEMENT3D(#1,$,$);",
+    });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var file = try @import("../parser/parser.zig").parseBytes(a, text, "offset.ifc");
+    defer file.deinit();
+    var work: Work = .{};
+    var ctx = Context{ .alloc = a, .file = &file, .work = &work, .quality = .{ .chord_error = 1e-5, .max_angle = 0.1, .max_segments = 4 } };
+    const surf = try Surface.read(&ctx, file.byId(5).?);
+    const edge = [_]V{ .{ 0, 0, 5e-6 }, .{ 1e-4, 0, 5e-6 } };
+    const box = [2]V{ .{ 0, 0, 0 }, .{ 0.2, 0.2, 5e-6 } };
+    var pts: std.ArrayList(V) = .empty;
+    var params: std.ArrayList(f64) = .empty;
+    try std.testing.expect(!try surf.refineEdge(&ctx, .linear, &edge, null, box, &pts, &params));
+    ctx.quality.?.chord_error = 1e-6;
+    try std.testing.expectError(error.GeometryTooLarge, surf.refineEdge(&ctx, .linear, &edge, null, box, &pts, &params));
 }

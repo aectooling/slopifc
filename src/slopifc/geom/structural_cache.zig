@@ -465,14 +465,14 @@ fn extractExtrudedImpl(file: *const IfcFile, solid: EntityInstance, key_buf: []u
     if (prof.isType("IFCCIRCLEPROFILEDEF")) {
         const r = realArg(prof, 3) orelse return error.Invalid;
         if (r <= 0) return error.Invalid;
-        try w.putU8(@intFromEnum(ProfileTag.circle));
+        try w.putU8(@backingInt(ProfileTag.circle));
         try writeProfilePos2D(file, prof, &w);
         try w.putF64(r);
     } else if (prof.isType("IFCRECTANGLEPROFILEDEF")) {
         const x = realArg(prof, 3) orelse return error.Invalid;
         const y = realArg(prof, 4) orelse return error.Invalid;
         if (x <= 0 or y <= 0) return error.Invalid;
-        try w.putU8(@intFromEnum(ProfileTag.rectangle));
+        try w.putU8(@backingInt(ProfileTag.rectangle));
         try writeProfilePos2D(file, prof, &w);
         try w.putF64(x);
         try w.putF64(y);
@@ -480,7 +480,7 @@ fn extractExtrudedImpl(file: *const IfcFile, solid: EntityInstance, key_buf: []u
         const rx = realArg(prof, 3) orelse return error.Invalid;
         const ry = realArg(prof, 4) orelse return error.Invalid;
         if (rx <= 0 or ry <= 0) return error.Invalid;
-        try w.putU8(@intFromEnum(ProfileTag.ellipse));
+        try w.putU8(@backingInt(ProfileTag.ellipse));
         try writeProfilePos2D(file, prof, &w);
         try w.putF64(rx);
         try w.putF64(ry);
@@ -489,24 +489,24 @@ fn extractExtrudedImpl(file: *const IfcFile, solid: EntityInstance, key_buf: []u
         const y = realArg(prof, 4) orelse return error.Invalid;
         const r = realArg(prof, 5) orelse return error.Invalid;
         if (x <= 0 or y <= 0 or r < 0) return error.Invalid;
-        try w.putU8(@intFromEnum(ProfileTag.rounded_rectangle));
+        try w.putU8(@backingInt(ProfileTag.rounded_rectangle));
         try writeProfilePos2D(file, prof, &w);
         try w.putF64(x);
         try w.putF64(y);
         try w.putF64(r);
     } else if (prof.isType("IFCTRAPEZIUMPROFILEDEF")) {
-        try w.putU8(@intFromEnum(ProfileTag.trapezium));
+        try w.putU8(@backingInt(ProfileTag.trapezium));
         try writeProfilePos2D(file, prof, &w);
         for (3..7) |i| try w.putF64(realArg(prof, i) orelse return error.Invalid);
     } else if (prof.isType("IFCISHAPEPROFILEDEF")) {
-        try w.putU8(@intFromEnum(ProfileTag.i_shape));
+        try w.putU8(@backingInt(ProfileTag.i_shape));
         try writeProfilePos2D(file, prof, &w);
         for (3..7) |i| try w.putF64(realArg(prof, i) orelse return error.Invalid);
         try w.putF64(optionalReal(prof, 7, 0) orelse return error.Invalid);
         try w.putF64(if (legacy_2x3) 0 else optionalReal(prof, 8, 0) orelse return error.Invalid);
         try w.putF64(if (legacy_2x3) 0 else optionalReal(prof, 9, 0) orelse return error.Invalid);
     } else if (prof.isType("IFCLSHAPEPROFILEDEF")) {
-        try w.putU8(@intFromEnum(ProfileTag.l_shape));
+        try w.putU8(@backingInt(ProfileTag.l_shape));
         try writeProfilePos2D(file, prof, &w);
         const d = realArg(prof, 3) orelse return error.Invalid;
         try w.putF64(d);
@@ -516,22 +516,22 @@ fn extractExtrudedImpl(file: *const IfcFile, solid: EntityInstance, key_buf: []u
         try w.putF64(optionalReal(prof, 7, 0) orelse return error.Invalid);
         try w.putF64(optionalReal(prof, 8, 0) orelse return error.Invalid);
     } else if (prof.isType("IFCTSHAPEPROFILEDEF")) {
-        try w.putU8(@intFromEnum(ProfileTag.t_shape));
+        try w.putU8(@backingInt(ProfileTag.t_shape));
         try writeProfilePos2D(file, prof, &w);
         for (3..7) |i| try w.putF64(realArg(prof, i) orelse return error.Invalid);
         for (7..12) |i| try w.putF64(optionalReal(prof, i, 0) orelse return error.Invalid);
     } else if (prof.isType("IFCUSHAPEPROFILEDEF")) {
-        try w.putU8(@intFromEnum(ProfileTag.u_shape));
+        try w.putU8(@backingInt(ProfileTag.u_shape));
         try writeProfilePos2D(file, prof, &w);
         for (3..7) |i| try w.putF64(realArg(prof, i) orelse return error.Invalid);
         for (7..10) |i| try w.putF64(optionalReal(prof, i, 0) orelse return error.Invalid);
     } else if (prof.isType("IFCZSHAPEPROFILEDEF")) {
-        try w.putU8(@intFromEnum(ProfileTag.z_shape));
+        try w.putU8(@backingInt(ProfileTag.z_shape));
         try writeProfilePos2D(file, prof, &w);
         for (3..7) |i| try w.putF64(realArg(prof, i) orelse return error.Invalid);
         for (7..9) |i| try w.putF64(optionalReal(prof, i, 0) orelse return error.Invalid);
     } else if (prof.isType("IFCCSHAPEPROFILEDEF")) {
-        try w.putU8(@intFromEnum(ProfileTag.c_shape));
+        try w.putU8(@backingInt(ProfileTag.c_shape));
         try writeProfilePos2D(file, prof, &w);
         for (3..7) |i| try w.putF64(realArg(prof, i) orelse return error.Invalid);
         try w.putF64(optionalReal(prof, 7, 0) orelse return error.Invalid);
@@ -540,7 +540,7 @@ fn extractExtrudedImpl(file: *const IfcFile, solid: EntityInstance, key_buf: []u
         if (curve.isType("IFCPOLYLINE")) {
             const pts = curve.listAt(0) orelse return error.Invalid;
             if (pts.len < 4 or pts.len > 200) return error.Invalid;
-            try w.putU8(@intFromEnum(ProfileTag.arbitrary_polyline));
+            try w.putU8(@backingInt(ProfileTag.arbitrary_polyline));
             try w.putU32(@intCast(pts.len));
             var first: [2]f64 = undefined;
             var last: [2]f64 = undefined;
@@ -562,7 +562,7 @@ fn extractExtrudedImpl(file: *const IfcFile, solid: EntityInstance, key_buf: []u
             if (!list_ent.isType("IFCCARTESIANPOINTLIST2D")) return error.Invalid;
             const coord_list = list_ent.listAt(0) orelse return error.Invalid;
             if (coord_list.len < 4 or coord_list.len > 200) return error.Invalid;
-            try w.putU8(@intFromEnum(ProfileTag.arbitrary_polyline));
+            try w.putU8(@backingInt(ProfileTag.arbitrary_polyline));
             try w.putU32(@intCast(coord_list.len));
             var first: [2]f64 = undefined;
             var last: [2]f64 = undefined;
@@ -681,9 +681,9 @@ test "structural instancing: styled items, openings, distant solid Position, pro
     try std.testing.expectEqual(@as(u64, 10), res.products.emitted);
     try std.testing.expectEqual(@as(u32, 10), res.render.instance_count);
 
-    // Every occurrence preserves its own source item ID while the 9 unvoided
-    // columns share a single vertex/index buffer slice (2 unique ranges total:
-    // 1 shared unvoided column + 1 voided column #4).
+    // Every occurrence preserves its own source item ID. Threaded builds
+    // share the nine unvoided columns. Single-threaded builds (including
+    // WASM) deliberately omit this cache and upload all ten separately.
     const s = &res.render_storage;
     var unique_ranges: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer unique_ranges.deinit(a);
@@ -701,7 +701,7 @@ test "structural instancing: styled items, openings, distant solid Position, pro
         const b = s.material_rgba[m * 4 + 2];
         if (r > 0.5 and b < 0.5) red_count += 1 else if (b > 0.5 and r < 0.5) blue_count += 1;
     }
-    try std.testing.expectEqual(@as(usize, 2), unique_ranges.count());
+    try std.testing.expectEqual(@as(usize, if (builtin.single_threaded) 10 else 2), unique_ranges.count());
     try std.testing.expectEqual(@as(usize, 10), unique_item_ids.count());
     try std.testing.expectEqual(@as(usize, 5), red_count);
     try std.testing.expectEqual(@as(usize, 5), blue_count);
@@ -861,7 +861,8 @@ test "structural instancing: exact key equality resists hash collisions and hand
         try std.testing.expect(r0 != r1);
     }
 
-    // With subtract_openings = false: c0 and c1 DO share one vertex range while keeping distinct item IDs.
+    // With subtraction disabled only the threaded implementation shares
+    // a vertex range. Both paths must retain distinct source item IDs.
     var rep_nosub: diagnostics.Report = .{ .mode = .strict };
     var res_nosub = try native.prepare(a, &file, base_flags, .{
         .report = &rep_nosub,
@@ -874,7 +875,11 @@ test "structural instancing: exact key equality resists hash collisions and hand
         const g1 = s.instance_geometry_indices[1];
         const r0 = (@as(u64, s.geometry_vertex_chunk_indices[g0]) << 32) | s.geometry_vertex_offsets[g0];
         const r1 = (@as(u64, s.geometry_vertex_chunk_indices[g1]) << 32) | s.geometry_vertex_offsets[g1];
-        try std.testing.expectEqual(r0, r1);
+        if (builtin.single_threaded) {
+            try std.testing.expect(r0 != r1);
+        } else {
+            try std.testing.expectEqual(r0, r1);
+        }
         try std.testing.expect(s.geometry_representation_item_ids[g0] != s.geometry_representation_item_ids[g1]);
     }
 }

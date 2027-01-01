@@ -474,6 +474,7 @@ pub const Owner = struct {
         errdefer allocator.free(self.order);
         try Cancellation.check(token);
         self.overlay = edit.EditOverlay.init(allocator, count);
+        self.overlay.keep_guid_index = self.budget.cap == 0;
         self.reader = read.Reader.init(self.base(), if (self.order.len == 0) null else self.order);
     }
     /// A new overlay over `frozen_base`'s source and record columns, with
@@ -488,6 +489,7 @@ pub const Owner = struct {
         self.order = frozen_base.order;
         const count: u32 = @intCast(self.store.count());
         self.overlay = edit.EditOverlay.init(self.budget.allocator(), count);
+        self.overlay.keep_guid_index = self.budget.cap == 0;
         self.overlay.shared_reference = &frozen_base.reference_shared;
         self.overlay.shared_reference_headroom = .{ .ctx = &self.budget, .get = budgetHeadroom };
         self.reader = read.Reader.init(self.base(), if (self.order.len == 0) null else self.order);

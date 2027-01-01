@@ -51,11 +51,12 @@ pub fn write(
         try w.print("\nmtllib {s}\n", .{mtl_basename.?});
     }
 
+    const heap = prepared.preparation.allocator;
     var mat_table: MaterialTable = .{ .colors = &color_index };
-    defer mat_table.deinit(a);
+    defer mat_table.deinit(heap);
     var material_names: MaterialNames = .{};
-    defer material_names.deinit(a);
-    var normals = NormalTable.init(prepared.preparation.allocator, max_cached_normals);
+    defer material_names.deinit(heap);
+    var normals = NormalTable.init(heap, max_cached_normals);
     defer normals.deinit();
 
     var v_off: u32 = 0;
@@ -68,6 +69,8 @@ pub fn write(
     defer skips.deinit();
     var skipped_total: usize = 0;
 
+    var output = ObjWriter.init(w, heap, &prepared);
+    defer output.deinit();
     for (prepared.exportable, 0..) |i, ordinal| {
         const inst = file.instanceAt(i);
         const groups = prepared.productGroups(ordinal) orelse {
@@ -87,13 +90,15 @@ pub fn write(
                 (std.fmt.bufPrint(&name_buf, "{s}_{d}_{d}", .{ inst.type_name, inst.id, g.item_id }) catch inst.type_name)
             else
                 (std.fmt.bufPrint(&name_buf, "{s}_{d}", .{ inst.type_name, inst.id }) catch inst.type_name);
-            const mat_idx = try mat_table.internItem(a, file, inst, g.mapped_style_id orelse g.item_id);
-            const material_name = if (w_mtl != null) try material_names.nameFor(a, mat_idx, mat_table.get(mat_idx).name) else "";
+            const material_name = if (w_mtl != null) blk: {
+                const mat_idx = try mat_table.internItem(heap, file, inst, g.mapped_style_id orelse g.item_id);
+                break :blk try material_names.nameFor(heap, mat_idx, mat_table.get(mat_idx).name);
+            } else "";
             if (prepared.isLocal(ordinal)) {
                 var expanded = try tess.expandedMesh(prepared.preparation.allocator, g.*);
                 defer expanded.deinit();
-                try writeObject(w, name, &expanded, &v_off, &normals, material_name, w_mtl != null);
-            } else try writeObject(w, name, &g.mesh, &v_off, &normals, material_name, w_mtl != null);
+                try writeObject(&output, name, &expanded, &v_off, &normals, material_name, w_mtl != null);
+            } else try writeObject(&output, name, &g.mesh, &v_off, &normals, material_name, w_mtl != null);
             geom_objs += 1;
             total_v += g.mesh.nv;
             total_f += g.mesh.nt;
@@ -114,14 +119,17 @@ pub fn write(
         defer mesh.deinit();
         var name_buf: [64]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buf, "ExtrudedAreaSolid_{d}", .{solid.id}) catch "solid";
-        const mat_idx = try mat_table.intern(a, mat_table_mod.DEFAULT_MATERIAL);
-        const material_name = if (w_mtl != null) try material_names.nameFor(a, mat_idx, mat_table.get(mat_idx).name) else "";
-        try writeObject(w, name, &mesh, &v_off, &normals, material_name, w_mtl != null);
+        const material_name = if (w_mtl != null) blk: {
+            const mat_idx = try mat_table.intern(heap, mat_table_mod.DEFAULT_MATERIAL);
+            break :blk try material_names.nameFor(heap, mat_idx, mat_table.get(mat_idx).name);
+        } else "";
+        try writeObject(&output, name, &mesh, &v_off, &normals, material_name, w_mtl != null);
         geom_objs += 1;
         total_v += mesh.nv;
         total_f += mesh.nt;
     }
 
+    try output.flush();
     try w.print("# geometry totals: {d} object(s), {d} vertices, {d} triangles\n", .{ geom_objs, total_v, total_f });
     // Cache admission and online bailout depend on worker completion order.
     // Runtime telemetry is not part of the serialized model: including it here
@@ -158,7 +166,10 @@ pub fn write(
 /// not distinguish colors. Keep simple names and suffix any naming collision.
 const MaterialNames = struct {
     names: std.ArrayListUnmanaged([]u8) = .empty,
-    used: std.StringHashMapUnmanaged(void) = .empty,
+    // The value is the next suffix to try if this token becomes a base.
+    // Generated names also claim tokens, e.g. an authored "red_1" may
+    // collide with the second material named "red".
+    used: std.StringHashMapUnmanaged(usize) = .empty,
 
     fn deinit(self: *MaterialNames, a: std.mem.Allocator) void {
         self.used.deinit(a);
@@ -176,7 +187,7 @@ const MaterialNames = struct {
         for (base) |*byte| {
             if (!std.ascii.isAlphanumeric(byte.*) and byte.* != '_' and byte.* != '-' and byte.* != '.') byte.* = '_';
         }
-        var suffix: usize = 0;
+        var suffix = self.used.get(base) orelse 0;
         while (true) : (suffix += 1) {
             const candidate = if (suffix == 0)
                 try a.dupe(u8, base)
@@ -187,16 +198,19 @@ const MaterialNames = struct {
                 a.free(candidate);
                 continue;
             }
-            try self.used.put(a, candidate, {});
-            errdefer _ = self.used.remove(candidate);
-            try self.names.append(a, candidate);
+            try self.names.ensureUnusedCapacity(a, 1);
+            try self.used.putNoClobber(a, candidate, 1);
+            // Insertion can relocate the map. Commit the cursor only after
+            // both allocations succeed so a retry gets the same name.
+            if (suffix != 0) self.used.getPtr(base).?.* = suffix + 1;
+            self.names.appendAssumeCapacity(candidate);
             return candidate;
         }
     }
 };
 
 const ChunkWriter = tess.ChunkWriter;
-// A 2^19-slot table of 32-byte entries (16 MiB). Clear and refill at the limit
+// Up to 2^19 slots of 32 bytes (16 MiB). Clear and refill at the limit
 // so nearby duplicate normals still reuse an index without unbounded growth.
 const max_cached_normals = 262_144;
 
@@ -254,6 +268,23 @@ const NormalTable = struct {
         self.allocator.free(self.slots);
     }
 
+    // Start small for flat faces and rectangular profiles. Grow in powers
+    // of eight to limit rebuilds and temporary memory on curved meshes.
+    fn grow(self: *NormalTable) !void {
+        const old = self.slots;
+        const wanted = if (old.len == 0) 128 else old.len *| 8;
+        const capacity = try std.math.ceilPowerOfTwo(usize, @max(8, @min(wanted, self.max_cached *| 2)));
+        self.slots = try self.allocator.alloc(Slot, capacity);
+        @memset(self.slots, .{ .key = undefined, .index = 0 });
+        for (old) |entry| {
+            if (entry.index == 0) continue;
+            var slot = self.slotFor(entry.key);
+            while (self.slots[slot].index != 0) slot = (slot + 1) & (capacity - 1);
+            self.slots[slot] = entry;
+        }
+        self.allocator.free(old);
+    }
+
     fn slotFor(self: *const NormalTable, key: NormalKey) usize {
         var h = key.x *% 0x9E3779B97F4A7C15;
         h = (h ^ key.y) *% 0xC2B2AE3D27D4EB4F;
@@ -278,11 +309,7 @@ const NormalTable = struct {
         if (self.recent.index != 0 and std.meta.eql(self.recent.key, key)) {
             return .{ .index = self.recent.index, .inserted = false };
         }
-        if (self.slots.len == 0) {
-            const capacity = try std.math.ceilPowerOfTwo(usize, @max(8, try std.math.mul(usize, self.max_cached, 2)));
-            self.slots = try self.allocator.alloc(Slot, capacity);
-            @memset(self.slots, .{ .key = undefined, .index = 0 });
-        }
+        if (self.slots.len == 0) try self.grow();
         const mask = self.slots.len - 1;
         var slot = self.slotFor(key);
         while (self.slots[slot].index != 0) : (slot = (slot + 1) & mask) {
@@ -292,12 +319,16 @@ const NormalTable = struct {
             }
         }
         if (self.next_index == std.math.maxInt(u32)) return error.TooManyNormals;
-        self.next_index += 1;
         if (self.count >= self.max_cached) {
             @memset(self.slots, .{ .key = undefined, .index = 0 });
             self.count = 0;
             slot = self.slotFor(key);
+        } else if (self.count == self.slots.len / 2) {
+            try self.grow();
+            slot = self.slotFor(key);
+            while (self.slots[slot].index != 0) slot = (slot + 1) & (self.slots.len - 1);
         }
+        self.next_index += 1;
         self.slots[slot] = .{ .key = key, .index = self.next_index };
         self.count += 1;
         self.recent = self.slots[slot];
@@ -305,8 +336,147 @@ const NormalTable = struct {
     }
 };
 
+const ordered = @import("ordered_writer.zig");
+
+// Copy numeric values before temporary meshes are released. Only the caller
+// assigns indices and interns normals, so job boundaries never affect the OBJ.
+const Line = union(enum) {
+    vertex: [3]f64,
+    normal: [3]f64,
+    face: [4]u32,
+    header: []const u8,
+
+    fn append(self: Line, cw: *ChunkWriter) !void {
+        switch (self) {
+            .header => |bytes| {
+                try cw.flush();
+                try cw.w.writeAll(bytes);
+            },
+            inline .vertex, .normal => |xyz, tag| {
+                try cw.ensure(3 + 3 * ChunkWriter.f64_max_len + 3);
+                cw.appendBytes(if (tag == .vertex) "v " else "vn ");
+                inline for (xyz, 0..) |value, i| {
+                    if (tag == .vertex) cw.appendCoordinate(value) else cw.appendFloat(value);
+                    cw.appendByte(if (i == 2) '\n' else ' ');
+                }
+            },
+            .face => |indices| {
+                const va, const vb, const vc, const ni = indices;
+                const f_line_max = 2 + 3 * (2 * ChunkWriter.u32_max_len + 2) + 3;
+                var ni_buf: [ChunkWriter.u32_max_len]u8 = undefined;
+                const ni_s = ni_buf[0..ChunkWriter.formatU32(&ni_buf, ni)];
+
+                try cw.ensure(f_line_max);
+                cw.appendBytes("f ");
+                cw.appendU32(va);
+                cw.appendBytes("//");
+                cw.appendBytes(ni_s);
+                cw.appendByte(' ');
+                cw.appendU32(vb);
+                cw.appendBytes("//");
+                cw.appendBytes(ni_s);
+                cw.appendByte(' ');
+                cw.appendU32(vc);
+                cw.appendBytes("//");
+                cw.appendBytes(ni_s);
+                cw.appendByte('\n');
+            },
+        }
+    }
+};
+
+const ObjBatch = struct {
+    lines: [8192]Line,
+    len: usize,
+    headers: [16 * 1024]u8,
+    used: usize,
+
+    pub fn write(self: *const ObjBatch, w: *std.Io.Writer) !void {
+        var cw: ChunkWriter = .{ .w = w };
+        for (self.lines[0..self.len]) |line| try line.append(&cw);
+        try cw.flush();
+    }
+};
+
+const ObjWriter = struct {
+    const Pool = ordered.OrderedWriter(ObjBatch);
+    cw: ChunkWriter,
+    pool: ?Pool = null,
+    current: ?*ObjBatch = null,
+
+    fn init(w: *std.Io.Writer, a: std.mem.Allocator, prepared: *tess.PreparedGeometry) ObjWriter {
+        var self = ObjWriter{ .cw = .{ .w = w } };
+        if (comptime @import("builtin").single_threaded) return self;
+        const per_worker = 32768;
+        var lines: usize = 0;
+        count: for (prepared.exportable, 0..) |_, ordinal| {
+            for (prepared.productGroups(ordinal) orelse continue) |g| {
+                lines +|= @as(usize, g.mesh.nv) +| g.mesh.nt;
+                if (lines >= per_worker * ordered.max_workers) break :count;
+            }
+        }
+        self.pool = Pool.init(w, a, tess.threadCount(@min(ordered.max_workers, lines / per_worker)));
+        return self;
+    }
+
+    fn deinit(self: *ObjWriter) void {
+        if (self.pool) |*pool| pool.deinit();
+    }
+
+    fn batch(self: *ObjWriter) !*ObjBatch {
+        if (self.current) |job| return job;
+        const job = try self.pool.?.acquire();
+        job.len = 0;
+        job.used = 0;
+        self.current = job;
+        return job;
+    }
+
+    fn emit(self: *ObjWriter, line: Line) !void {
+        if (self.pool == null) return line.append(&self.cw);
+        const job = try self.batch();
+        job.lines[job.len] = line;
+        job.len += 1;
+        if (job.len == job.lines.len) {
+            self.pool.?.submit();
+            self.current = null;
+        }
+    }
+
+    fn flush(self: *ObjWriter) !void {
+        if (self.pool) |*pool| {
+            if (self.current != null) {
+                pool.submit();
+                self.current = null;
+            }
+            try pool.flush();
+        } else try self.cw.flush();
+    }
+
+    fn header(self: *ObjWriter, name: []const u8, material: ?[]const u8) !void {
+        if (self.pool != null) {
+            // Object names often point into a reused stack buffer.
+            const job = try self.batch();
+            const size = name.len + 3 + if (material) |mat| mat.len + 8 else 0;
+            if (size <= job.headers.len - job.used) {
+                var local = std.Io.Writer.fixed(job.headers[job.used..]);
+                try writeHeader(&local, name, material);
+                job.used += local.end;
+                return self.emit(.{ .header = local.buffered() });
+            }
+        }
+        try self.flush();
+        try writeHeader(self.cw.w, name, material);
+    }
+
+    fn writeHeader(w: *std.Io.Writer, name: []const u8, material: ?[]const u8) !void {
+        if (material) |mat| try w.print("usemtl {s}\n", .{mat});
+        try w.print("o {s}\n", .{name});
+    }
+};
+
 fn writeObject(
-    w: *std.Io.Writer,
+    output: *ObjWriter,
     name: []const u8,
     mesh: anytype,
     v_off: *u32,
@@ -314,25 +484,10 @@ fn writeObject(
     material_name: []const u8,
     emit_usemtl: bool,
 ) !void {
-    if (emit_usemtl) {
-        try w.print("usemtl {s}\n", .{material_name});
-    }
-    try w.print("o {s}\n", .{name});
-
-    var cw: ChunkWriter = .{ .w = w };
-
-    const v_line_max = 2 + 3 * ChunkWriter.f64_max_len + 3;
-
+    try output.header(name, if (emit_usemtl) material_name else null);
     var vi: usize = 0;
     while (vi < mesh.nv) : (vi += 1) {
-        try cw.ensure(v_line_max);
-        cw.appendBytes("v ");
-        cw.appendCoordinate(mesh.verts[3 * vi + 0]);
-        cw.appendByte(' ');
-        cw.appendCoordinate(mesh.verts[3 * vi + 2]);
-        cw.appendByte(' ');
-        cw.appendCoordinate(-mesh.verts[3 * vi + 1]);
-        cw.appendByte('\n');
+        try output.emit(.{ .vertex = .{ mesh.verts[3 * vi], mesh.verts[3 * vi + 2], -mesh.verts[3 * vi + 1] } });
     }
 
     // Normal interning is bound by memory latency on large models. Compute a
@@ -348,10 +503,9 @@ fn writeObject(
             face.key = NormalKey.init(face.normal[0], face.normal[1], face.normal[2]);
             normals.prefetch(face.key);
         }
-        for (faces[0..count], first..) |face, ti| try writeFace(&cw, mesh, ti, face.normal, face.key, v_off.*, normals);
+        for (faces[0..count], first..) |face, ti| try writeFace(output, mesh, ti, face.normal, face.key, v_off.*, normals);
     }
 
-    try cw.flush();
     v_off.* += mesh.nv;
 }
 
@@ -382,49 +536,71 @@ fn objFaceNormal(mesh: anytype, ti: usize) [3]f64 {
     return .{ nx, nz, -ny };
 }
 
-fn writeFace(cw: *ChunkWriter, mesh: anytype, ti: usize, normal_value: [3]f64, key: NormalKey, v_off: u32, normals: *NormalTable) !void {
-    const vn_line_max = 3 + 3 * ChunkWriter.f64_max_len + 3;
-    const f_line_max = 2 + 3 * (2 * ChunkWriter.u32_max_len + 2) + 3;
+fn writeFace(output: *ObjWriter, mesh: anytype, ti: usize, normal_value: [3]f64, key: NormalKey, v_off: u32, normals: *NormalTable) !void {
     const va_i: usize = mesh.tris[3 * ti + 0];
     const vb_i: usize = mesh.tris[3 * ti + 1];
     const vc_i: usize = mesh.tris[3 * ti + 2];
     const normal = try normals.getOrPut(key);
-    if (normal.inserted) {
-        try cw.ensure(vn_line_max);
-        cw.appendBytes("vn ");
-        cw.appendFloat(normal_value[0]);
-        cw.appendByte(' ');
-        cw.appendFloat(normal_value[1]);
-        cw.appendByte(' ');
-        cw.appendFloat(normal_value[2]);
-        cw.appendByte('\n');
-    }
-
+    if (normal.inserted) try output.emit(.{ .normal = normal_value });
     const ni = normal.index;
     const va = v_off + @as(u32, @intCast(va_i)) + 1;
     const vb = v_off + @as(u32, @intCast(vb_i)) + 1;
     const vc = v_off + @as(u32, @intCast(vc_i)) + 1;
 
-    var ni_buf: [ChunkWriter.u32_max_len]u8 = undefined;
-    const ni_s = ni_buf[0..ChunkWriter.formatU32(&ni_buf, ni)];
-
-    try cw.ensure(f_line_max);
-    cw.appendBytes("f ");
-    cw.appendU32(va);
-    cw.appendBytes("//");
-    cw.appendBytes(ni_s);
-    cw.appendByte(' ');
-    cw.appendU32(vb);
-    cw.appendBytes("//");
-    cw.appendBytes(ni_s);
-    cw.appendByte(' ');
-    cw.appendU32(vc);
-    cw.appendBytes("//");
-    cw.appendBytes(ni_s);
-    cw.appendByte('\n');
+    try output.emit(.{ .face = .{ va, vb, vc, ni } });
 }
 
 const parser = host.parser;
+
+test "OBJ: material suffixes skip authored tokens and can themselves become bases" {
+    const a = std.testing.allocator;
+    var names: MaterialNames = .{};
+    defer names.deinit(a);
+    const input = [_][]const u8{ "red!", "red__1", "red#", "red__2", "red__4", "red ", "red!", "", "material" };
+    const expected = [_][]const u8{ "red_", "red__1", "red__2", "red__2_1", "red__4", "red__3", "red__5", "material", "material_1" };
+    for (input, expected, 0..) |name, token, i| try std.testing.expectEqualStrings(token, try names.nameFor(a, i, name));
+    for (input, expected, 0..) |name, token, i| try std.testing.expectEqualStrings(token, try names.nameFor(a, i, name));
+}
+
+test "OBJ: failing to reserve a material name never consumes a suffix" {
+    const a = std.testing.allocator;
+    var names: MaterialNames = .{};
+    defer names.deinit(a);
+    _ = try names.nameFor(a, 0, "coat");
+    // Force the first candidate allocation after the sanitized base to fail.
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+    try std.testing.expectError(error.OutOfMemory, names.nameFor(failing.allocator(), 1, "coat"));
+    try std.testing.expectEqualStrings("coat_1", try names.nameFor(a, 1, "coat"));
+}
+
+test "OBJ: normal indices survive growth, hits at capacity and cache resets" {
+    var table = NormalTable.init(std.testing.allocator, 1025);
+    defer table.deinit();
+    for (0..1025) |i| {
+        const result = try table.getOrPut(.{ .x = i, .y = 0, .z = 0 });
+        try std.testing.expect(result.inserted);
+        try std.testing.expectEqual(i + 1, result.index);
+        if (i == 0) try std.testing.expectEqual(128, table.slots.len);
+    }
+    for (0..1025) |i| {
+        const result = try table.getOrPut(.{ .x = i, .y = 0, .z = 0 });
+        try std.testing.expect(!result.inserted);
+        try std.testing.expectEqual(i + 1, result.index);
+    }
+    try std.testing.expectEqual(1026, (try table.getOrPut(NormalKey.init(1, 0, 0))).index);
+    try std.testing.expectEqual(1027, (try table.getOrPut(NormalKey.init(0, 0, 0))).index);
+    try std.testing.expectEqual(1027, (try table.getOrPut(NormalKey.init(-0.0, 0, 0))).index);
+}
+
+test "OBJ: failed normal growth keeps existing indices and the next unused index" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var table = NormalTable.init(failing.allocator(), max_cached_normals);
+    defer table.deinit();
+    for (0..64) |i| _ = try table.getOrPut(.{ .x = i, .y = 0, .z = 0 });
+    try std.testing.expectError(error.OutOfMemory, table.getOrPut(NormalKey.init(1, 1, 1)));
+    try std.testing.expectEqual(64, table.next_index);
+    try std.testing.expectEqual(1, (try table.getOrPut(NormalKey.init(0, 0, 0))).index);
+}
 
 test "OBJ: ChunkWriter renders floats and ints byte-identically to {d}" {
     const a = std.testing.allocator;
@@ -481,6 +657,67 @@ test "OBJ: ChunkWriter renders floats and ints byte-identically to {d}" {
     try std.testing.expectEqualStrings(expected.writer.buffered(), aw.writer.buffered());
 }
 
+test "OBJ: ordered formatting owns names and preserves batches across oversized headers" {
+    if (comptime @import("builtin").single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var reference = std.Io.Writer.Allocating.init(a);
+    defer reference.deinit();
+    var actual = std.Io.Writer.Allocating.init(a);
+    defer actual.deinit();
+    var serial = ObjWriter{ .cw = .{ .w = &reference.writer } };
+    var parallel = ObjWriter{
+        .cw = .{ .w = &actual.writer },
+        .pool = ObjWriter.Pool.init(&actual.writer, a, 2) orelse return error.WorkerUnavailable,
+    };
+    defer parallel.deinit();
+    const long: [17 * 1024]u8 = @splat('x');
+    var name_buf: [32]u8 = undefined;
+    for (0..80) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "object_{d}", .{i});
+        for ([_]*ObjWriter{ &serial, &parallel }) |out| {
+            try out.header(name, if (i == 39) &long else "surface");
+            for (0..350) |j| {
+                try out.emit(.{ .vertex = .{ @floatFromInt(j), 0.0125, -0.0 } });
+                try out.emit(.{ .normal = .{ 0, 0, 1 } });
+                try out.emit(.{ .face = .{ 1, 2, 3, @intCast(i + 1) } });
+            }
+        }
+    }
+    try serial.flush();
+    try parallel.flush();
+    try std.testing.expectEqualStrings(reference.written(), actual.written());
+}
+
+test "OBJ: oversized numeric batch streams once and propagates destination failure" {
+    if (comptime @import("builtin").single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var actual = std.Io.Writer.Allocating.init(a);
+    defer actual.deinit();
+    var tiny: [32]u8 = undefined;
+    var failing = std.Io.Writer.fixed(&tiny);
+    const line = Line{ .normal = @splat(-0.0005773502691896257) };
+    var reference = std.Io.Writer.Allocating.init(a);
+    defer reference.deinit();
+    var cw = ChunkWriter{ .w = &reference.writer };
+    for (0..8192) |_| try line.append(&cw);
+    try cw.flush();
+    try std.testing.expect(reference.written().len > ordered.buffer_size);
+    for ([_]*std.Io.Writer{ &actual.writer, &failing }) |dest| {
+        var out = ObjWriter{
+            .cw = .{ .w = dest },
+            .pool = ObjWriter.Pool.init(dest, a, 2) orelse return error.WorkerUnavailable,
+        };
+        defer out.deinit();
+        for (0..8192) |_| try out.emit(line);
+        if (dest == &failing) {
+            try std.testing.expectError(error.WriteFailed, out.flush());
+        } else {
+            try out.flush();
+            try std.testing.expectEqualStrings(reference.written(), actual.written());
+        }
+    }
+}
+
 test "OBJ: writes IFC Z-up coordinates as right-handed Y-up" {
     const a = std.testing.allocator;
     const verts = [_]f32{
@@ -498,7 +735,9 @@ test "OBJ: writes IFC Z-up coordinates as right-handed Y-up" {
     var v_off: u32 = 0;
     var normals = NormalTable.init(a, max_cached_normals);
     defer normals.deinit();
-    try writeObject(&aw.writer, "axes", &mesh, &v_off, &normals, "default", false);
+    var output = ObjWriter{ .cw = .{ .w = &aw.writer } };
+    try writeObject(&output, "axes", &mesh, &v_off, &normals, "default", false);
+    try output.flush();
     const out = aw.writer.buffered();
 
     try std.testing.expect(std.mem.indexOf(u8, out, "v 1 3 -2\n") != null);

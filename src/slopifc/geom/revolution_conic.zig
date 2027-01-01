@@ -1,5 +1,6 @@
-//! Analytic support of conics in IfcRevolvedAreaSolid. The inscribed
-//! polygon alone can hide a crossing or leave a bore at tangency.
+//! Axis contact of profiles in IfcRevolvedAreaSolid. A conic needs its
+//! analytic support: the inscribed polygon alone can hide a crossing or leave
+//! a bore at tangency. Any other outline meets the axis at its own points.
 const std = @import("std");
 const mapping = @import("mapping.zig");
 const vec = @import("vec.zig");
@@ -57,8 +58,43 @@ fn isConic(curve: Entity) bool {
     return curve.isType("IFCCIRCLE") or curve.isType("IFCELLIPSE");
 }
 
+/// Put outline points on the axis when their distance from it is only the
+/// coordinate rounding of the two points it is measured between. An exporter
+/// that computes both can leave an edge a few ulps across the axis, or a bore
+/// too thin for any triangle. Only coordinates across the axis count, so the
+/// length of the profile along it never widens the contact.
+fn alignOutline(outer: []V2, origin: [3]f64, direction: [3]f64) void {
+    const normal = vec.normalize2(.{ direction[1], -direction[0] }) orelse return;
+    const foot: V2 = origin[0..2].*;
+    var reach: f64 = 0;
+    for (outer) |p| reach = @max(reach, @abs(distance(p, foot, normal)));
+    for (outer) |*p| {
+        const gap = distance(p.*, foot, normal);
+        const rounding = coordinateRounding(p.*, normal) + coordinateRounding(foot, normal);
+        // A distant axis whose rounding the output could resolve proves nothing.
+        if (gap == 0 or !(@abs(gap) <= rounding) or rounding > std.math.floatEps(f32) * reach) continue;
+        // A component can round to one on a slightly tilted axis.
+        if (normal[0] == 0) {
+            p[1] = foot[1];
+        } else if (normal[1] == 0) {
+            p[0] = foot[0];
+        } else {
+            for (p, normal) |*x, n| x.* -= n * gap;
+        }
+    }
+}
+
+fn distance(p: V2, origin: V2, normal: V2) f64 {
+    return normal[0] * (p[0] - origin[0]) + normal[1] * (p[1] - origin[1]);
+}
+
+fn coordinateRounding(p: V2, normal: V2) f64 {
+    const across = @abs(normal[0] * p[0]) + @abs(normal[1] * p[1]);
+    return @import("../analytic/curves.zig").lengthTolerance(&.{.{ across, 0, 0 }}, 0);
+}
+
 /// Reuse the mapper's placement readers and allocated loops. Leave
-/// unrelated profiles and positively separated conics unchanged.
+/// positively separated profiles unchanged.
 pub fn alignContact(
     alloc: std.mem.Allocator,
     file: *const File,
@@ -77,9 +113,11 @@ pub fn alignContact(
     const arbitrary = base.isType("IFCARBITRARYCLOSEDPROFILEDEF") or base.isType("IFCARBITRARYPROFILEDEFWITHVOIDS");
     const ellipse = base.isType("IFCELLIPSEPROFILEDEF");
     const shape = if (arbitrary) file.refAt(base, 2) orelse return false else base;
-    if (arbitrary) {
-        if (!isConic(shape)) return true;
-    } else if (!ellipse and !hollow and !base.isType("IFCCIRCLEPROFILEDEF")) return true;
+    const conical = if (arbitrary) isConic(shape) else ellipse or hollow or base.isType("IFCCIRCLEPROFILEDEF");
+    if (!conical) {
+        alignOutline(outer, origin, direction);
+        return true;
+    }
     const normal = vec.normalize2(.{ direction[1], -direction[0] }) orelse return false;
     const meridian = if (arbitrary) curve: {
         const conic = readConic(file, shape) catch return false;
@@ -132,4 +170,13 @@ pub fn alignContact(
         }
     }
     return true;
+}
+
+test "a nearly horizontal revolution axis retains both signs of tilt" {
+    for ([_]f64{ 1e-9, -1e-9 }) |tilt| {
+        const y = 0.5 + 3000 * tilt;
+        var points = [_]V2{ .{ 0, 0.5 }, .{ 3000, y }, .{ 3000, 100.5 }, .{ 0, 100.5 } };
+        alignOutline(&points, .{ 0, 0.5, 0 }, .{ 1, tilt, 0 });
+        try std.testing.expectApproxEqAbs(y, points[1][1], 1e-15);
+    }
 }

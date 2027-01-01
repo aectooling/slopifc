@@ -120,26 +120,8 @@ const ifc2x3_mod = @import("../schema/ifc2x3.zig");
 const schema_registry = @import("../schema/registry.zig");
 
 pub fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
-    try w.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            0x08 => try w.writeAll("\\b"),
-            0x0C => try w.writeAll("\\f"),
-            else => {
-                if (c < 0x20) {
-                    try w.print("\\u{x:0>4}", .{c});
-                } else {
-                    try w.writeByte(c);
-                }
-            },
-        }
-    }
-    try w.writeByte('"');
+    // Zig's encoder writes runs of unescaped bytes directly to the writer.
+    try std.json.Stringify.encodeJsonString(s, .{}, w);
 }
 
 /// Write a complete ISO 10303-21 string literal.

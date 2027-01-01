@@ -86,6 +86,12 @@ const Product = struct {
 
 threadlocal var active: ?*Scope = null;
 
+const CachedContext = union(enum) {
+    absent,
+    invalid,
+    valid: f64,
+};
+
 /// Keeps what was read about products for later questions of this thread. The
 /// file must not change meanwhile. Without a scope every question reads the
 /// product again.
@@ -97,6 +103,11 @@ pub const Scope = struct {
     last: Product = .{},
     /// Products that share mapped items take turns.
     kept: std.AutoHashMapUnmanaged(Key, Product) = .empty,
+    /// Per-context cached precision so repeated representations sharing a
+    /// geometric context avoid re-validating its WCS placement every call.
+    context_precisions: std.AutoHashMapUnmanaged(u64, CachedContext) = .empty,
+    mapped_type_ready: bool = false,
+    mapped_type: ?u16 = null,
     representations: std.AutoArrayHashMapUnmanaged(u64, Representation) = .empty,
     links: std.ArrayList(Link) = .empty,
     /// Each representation after those it leads to.
@@ -117,9 +128,100 @@ pub const Scope = struct {
         var kept = self.kept.valueIterator();
         while (kept.next()) |product| product.deinit(self.allocator);
         self.kept.deinit(self.allocator);
+        self.context_precisions.deinit(self.allocator);
         self.representations.deinit(self.allocator);
         self.links.deinit(self.allocator);
         self.order.deinit(self.allocator);
+    }
+
+    fn mappedTypeId(self: *Scope) ?u16 {
+        if (!self.mapped_type_ready) {
+            self.mapped_type = self.file.types.findId("IFCMAPPEDITEM");
+            self.mapped_type_ready = true;
+        }
+        return self.mapped_type;
+    }
+
+    fn contextPrecisionCached(self: *Scope, representation: EntityInstance) error{OutOfMemory}!CachedContext {
+        const context = representation.valueAt(0) orelse return .invalid;
+        if (context == .omitted) return .absent;
+        const context_id = representation.refIdAt(0) orelse return .invalid;
+        if (self.context_precisions.get(context_id)) |cached| return cached;
+        const computed: CachedContext = if (contextPrecision(self.file, representation)) |precision|
+            if (precision) |value| .{ .valid = value } else .absent
+        else |_|
+            .invalid;
+        try self.context_precisions.put(self.allocator, context_id, computed);
+        return computed;
+    }
+
+    fn contextItem(result: CachedContext) Item {
+        return switch (result) {
+            .valid => |value| .{ .precision = value },
+            .absent => .{ .absent = true },
+            .invalid => .{ .invalid = true },
+        };
+    }
+
+    /// Fast path for the common case of a product with a single matching
+    /// preferred `IfcShapeRepresentation` holding one leaf item either directly
+    /// or via one `IfcMappedItem` -> `IfcRepresentationMap` hop.
+    /// The first lookup of an unseen context may allocate when caching its
+    /// precision in `context_precisions`; subsequent lookups reuse the cache
+    /// without allocating. Any malformed, cyclic, multi-root, or multi-item
+    /// graph returns null and falls through to the general `graphOf` traversal.
+    fn findSimple(self: *Scope, product: EntityInstance, item_id: u64, analytical: bool) error{OutOfMemory}!?Item {
+        const file = self.file;
+        const shape = file.refAt(product, 6) orelse return null;
+        const roots = shape.listAt(2) orelse return null;
+        if (roots.len == 0 or roots.len > 4) return null;
+        const name = if (analytical and hasFootPrint(file, roots)) "FootPrint" else "Body";
+        var matched: ?EntityInstance = null;
+        for (roots) |arg| {
+            const root_id = arg.value.asRef() orelse return null;
+            const root = file.byId(root_id) orelse return null;
+            if (!self.selector.matches(file, root, name)) continue;
+            if (matched != null) return null;
+            matched = root;
+        }
+        const root = matched orelse return null;
+        if (!root.isType("IFCSHAPEREPRESENTATION")) return null;
+        const items = root.listAt(3) orelse return null;
+        if (items.len != 1) return null;
+        const first_id = items[0].value.asRef() orelse return null;
+        const mapped_type = self.mappedTypeId();
+        const first_row = file.rowById(first_id);
+        const is_mapped = first_row != null and mapped_type != null and file.type_ids.items[first_row.?] == mapped_type.?;
+        if (!is_mapped) {
+            if (first_id != item_id) return null;
+            if (first_row == null and file.byId(first_id) == null) return null;
+            var root_reached = contextItem(try self.contextPrecisionCached(root));
+            root_reached.merge(.{ .root_representation_id = root.id, .paths = 1 });
+            var out: Item = .{};
+            out.merge(root_reached);
+            out.representation_id = root.id;
+            return out;
+        }
+        const map = file.refAt(file.instanceAt(first_row.?), 0) orelse return null;
+        if (!map.isType("IFCREPRESENTATIONMAP")) return null;
+        const target = file.refAt(map, 1) orelse return null;
+        if (!target.isType("IFCSHAPEREPRESENTATION") or target.id == root.id) return null;
+        const target_items = target.listAt(3) orelse return null;
+        if (target_items.len != 1) return null;
+        const leaf_id = target_items[0].value.asRef() orelse return null;
+        if (leaf_id != item_id) return null;
+        const leaf_row = file.rowById(leaf_id);
+        if (leaf_row) |row| {
+            if (mapped_type != null and file.type_ids.items[row] == mapped_type.?) return null;
+        } else if (file.byId(leaf_id) == null) return null;
+        var root_reached = contextItem(try self.contextPrecisionCached(root));
+        root_reached.merge(.{ .root_representation_id = root.id, .paths = 1 });
+        var target_reached = contextItem(try self.contextPrecisionCached(target));
+        target_reached.merge(root_reached);
+        var out: Item = .{};
+        out.merge(target_reached);
+        out.representation_id = target.id;
+        return out;
     }
 
     fn productOf(self: *Scope, key: Key) error{OutOfMemory}!*Product {
@@ -215,16 +317,13 @@ pub const Scope = struct {
             return if (depth + entry.value_ptr.height > max_depth) error.TooDeep else index;
         }
         entry.value_ptr.* = .{ .first_link = self.links.items.len };
-        if (contextPrecision(file, representation)) |precision| {
-            entry.value_ptr.reached.precision = precision;
-            entry.value_ptr.reached.absent = precision == null;
-        } else |_| entry.value_ptr.reached.invalid = true;
+        entry.value_ptr.reached = contextItem(try self.contextPrecisionCached(representation));
 
         const items = representation.listAt(3) orelse missing: {
             graph.malformed = true;
             break :missing &.{};
         };
-        const mapped_type = file.types.findId("IFCMAPPEDITEM");
+        const mapped_type = self.mappedTypeId();
         try self.links.ensureUnusedCapacity(self.allocator, items.len);
         for (items) |arg| {
             const link: ?Link = link: {
@@ -310,6 +409,7 @@ pub fn find(allocator: std.mem.Allocator, file: *const IfcFile, product: EntityI
     var own: Scope = .{ .allocator = allocator, .file = file };
     defer own.deinit();
     const scope = scopeFor(file) orelse &own;
+    if (try scope.findSimple(product, item_id, analytical)) |item| return item;
     for ([_]bool{ true, false }) |preferred| {
         const graph = try scope.graphOf(product, analytical, preferred);
         if (graph.too_deep or (reading == .strict and graph.malformed)) return error.Unreadable;
@@ -445,4 +545,50 @@ test "a scope reads a product once" {
         try testing.expectEqual(1, (try find(testing.failing_allocator, &file, file.byId(id).?, 100 + i, false, .strict)).?.paths);
     };
     try testing.expectEqual(allocations, counting.alloc_index);
+}
+
+test "fast single-item lookup matches general graph and caches context precision" {
+    var file = try testFile(
+        "#8=IFCPRODUCTDEFINITIONSHAPE($,$,(#20,#30));" ++
+            "#20=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#21));" ++
+            "#21=IFCMAPPEDITEM(#22,$);#22=IFCREPRESENTATIONMAP(#2,#23);" ++
+            "#23=IFCSHAPEREPRESENTATION(#4,'Body','SweptSolid',(#6));" ++
+            "#30=IFCSHAPEREPRESENTATION(#5,'Axis','Curve2D',(#1));" ++
+            "#40=IFCPRODUCTDEFINITIONSHAPE($,$,(#41));" ++
+            "#41=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#42));" ++
+            "#42=IFCMAPPEDITEM(#22,$);" ++
+            "#43=IFCWALL('w2',$,$,$,$,$,#40,$,$);" ++
+            "#50=IFCPRODUCTDEFINITIONSHAPE($,$,(#51));" ++
+            "#51=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#7));" ++
+            "#52=IFCWALL('w3',$,$,$,$,$,#50,$,$);" ++
+            "#60=IFCPRODUCTDEFINITIONSHAPE($,$,(#61));" ++
+            "#61=IFCSHAPEREPRESENTATION(#999,'Body','SweptSolid',(#7));" ++
+            "#62=IFCWALL('w4',$,$,$,$,$,#60,$,$);",
+    );
+    defer file.deinit();
+
+    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var scope: Scope = .{ .allocator = counting.allocator(), .file = &file };
+    scope.enter();
+    defer scope.leave();
+
+    // First mapped product populates the context precision cache (#3 and #4).
+    const first = (try find(testing.failing_allocator, &file, file.byId(9).?, 6, false, .strict)).?;
+    try testing.expectEqual(Item{ .representation_id = 23, .root_representation_id = 20, .paths = 1, .precision = 1e-5 }, first);
+
+    // A second mapped product sharing contexts #3 and #4 performs no allocations.
+    const allocs_after_first = counting.alloc_index;
+    const second = (try find(testing.failing_allocator, &file, file.byId(43).?, 6, false, .strict)).?;
+    try testing.expectEqual(Item{ .representation_id = 23, .root_representation_id = 41, .paths = 1, .precision = 1e-5 }, second);
+    try testing.expectEqual(allocs_after_first, counting.alloc_index);
+
+    // Direct single-item representation with absent precision (#5) and invalid context (#999).
+    const absent = (try find(testing.failing_allocator, &file, file.byId(52).?, 7, false, .strict)).?;
+    try testing.expectEqual(Item{ .representation_id = 51, .root_representation_id = 51, .paths = 1, .absent = true }, absent);
+    const invalid = (try find(testing.failing_allocator, &file, file.byId(62).?, 7, false, .strict)).?;
+    try testing.expectEqual(Item{ .representation_id = 61, .root_representation_id = 61, .paths = 1, .invalid = true }, invalid);
+
+    // Non-matching item falls back cleanly to general traversal and finds Axis item #1.
+    const axis_item = (try find(testing.allocator, &file, file.byId(9).?, 1, false, .strict)).?;
+    try testing.expectEqual(Item{ .representation_id = 30, .root_representation_id = 30, .paths = 1, .absent = true }, axis_item);
 }

@@ -1306,3 +1306,32 @@ test "a pending raw create blocks typed creation, an abort frees its GlobalId" {
     _ = try o.commit(base);
     try eq(id, try findGuid(owner, key));
 }
+
+test "an edit keeps the GUID index only for an owner without a memory cap" {
+    const source = @import("testing/step_fixture.zig").document("IFC4", &.{
+        "#1=IFCGROUP('0000000000000000000001',$,'a',$,$);",
+        "#2=IFCGROUP('0000000000000000000002',$,'b',$,$);",
+    });
+    for ([_]u64{ 0, 64 * 1024 * 1024 }) |cap| {
+        var handle: ?*Owner = null;
+        try eq(Status.ok, native.slopifc_native_edit_open_bytes(source.ptr, source.len, &.{ .memory_cap_bytes = cap }, &handle, null));
+        const owner = handle.?;
+        defer close(owner);
+        const o = &owner.overlay;
+        try eq(1, try findGuid(owner, "0000000000000000000001"));
+        const bytes = o.guid_index.rows.capacity();
+        try expect(bytes != 0);
+        try o.begin();
+        try o.setAttribute(owner.base(), 1, 2, .{ .string = "edited" });
+        _ = try o.commit(owner.base());
+        try eq(if (cap == 0) bytes else 0, o.guid_index.rows.capacity());
+        // A capped pin sees the headroom it had before the lookup existed.
+        if (cap != 0) {
+            const host = owner.pinHost();
+            owner.budget.cap = owner.budget.live + @import("edit/pin.zig").estimateBytes(host);
+        }
+        const pinned = try owner.acquirePin(null);
+        pinned.release();
+        try eq(1, try findGuid(owner, "0000000000000000000001"));
+    }
+}

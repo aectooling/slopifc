@@ -120,6 +120,9 @@ const GlbConversionWriter = struct {
 
     pub fn write(self: @This(), file: *parser.IfcFile, writer: *std.Io.Writer, options: geom_scope.ConvertGeomOptions) !@import("../serializers/common.zig").ExportStats {
         const glb = @import("../serializers/serializers.zig").glb;
+        // A geometry-only file has no registered ABI type indices. Use the
+        // same Express ID lookup as native file conversion in that case.
+        if (self.model.schema.bound == null) return glb.write(file, writer, options);
         var result = try render_impl.buildSelectedForGlb(abi_allocator, file, self.model, glb.prepareFlags(options), null, options.express_ids, options.diagnostics, options.curve_quality, .{});
         defer result.render_storage.deinit(abi_allocator);
         return glb.writePrepared(file, &result.render_storage, writer, options);
@@ -480,7 +483,15 @@ fn convertSelected(
         return status;
     }
     out.* = .{};
-    const model = switch (requireModel(handle, &.{.open})) {
+    // IFC4X2 has a geometry hierarchy but no schema binding. Admit it
+    // only for the two mesh writers, never for prepared views or edits.
+    const models = @import("model.zig");
+    const mesh = format_raw == @backingInt(conversion.Format.obj) or format_raw == @backingInt(conversion.Format.glb);
+    const bridge = if (models.resolve(handle)) |m|
+        mesh and m.schema.bound == null and m.overlay == null and std.ascii.eqlIgnoreCase(m.file.schema(), "IFC4X2")
+    else
+        false;
+    const model = switch (if (bridge) models.requireRawModel(handle, &.{.open}) else requireModel(handle, &.{.open})) {
         .status => |s| return s,
         .model => |m| m,
     };
@@ -526,7 +537,12 @@ fn convertSelected(
 
     var temporary = parser.IfcFile.init(abi_allocator, source_name);
     defer temporary.deinit();
-    const file = model.operationProjection(!format.isGeometry(), &temporary) catch |err| return conversionFailure(err);
+    // Unbound store rows are opaque. Parse the original argument lists
+    // for this call without changing the model's cached typed projection.
+    const file = if (bridge) raw: {
+        temporary.loadFullFromRecordStore(&model.file) catch |err| return conversionFailure(err);
+        break :raw &temporary;
+    } else model.operationProjection(!format.isGeometry(), &temporary) catch |err| return conversionFailure(err);
     file.usable(if (report) |r| r.mode == .best_effort else false) catch return @import("model.zig").unreadableRecord(file);
     // Conversion names are call-scoped borrowed input, never cache them.
     // A header stamp never reaches here for IFC/JSON (`convertsLive`).

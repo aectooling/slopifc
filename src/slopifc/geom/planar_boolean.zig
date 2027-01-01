@@ -2047,6 +2047,18 @@ pub fn storable(a: A, budget: *Budget, solid: Solid) Error!bool {
     return true;
 }
 
+/// The solid without what the declared precision cannot tell apart, if f32 can
+/// store that. An operand that nothing cuts never went through an arrangement,
+/// so an outline whose points lie on a line but for their rounding still has
+/// triangles along it that lose their area. Anything the model does tell apart
+/// stays, so a part that only f32 loses leaves nothing to return here.
+pub fn settled(a: A, budget: *Budget, solid: Solid) Error!?Solid {
+    const tolerance = toleranceOf(budget, &.{&.{solid}});
+    const rest = (arrange(a, budget, tolerance, &.{solid}, &.{}, .join, .result, .outlined, null) catch |err| return if (err == error.BooleanOperationFailed) null else err) orelse return null;
+    if (rest.tris.len == 0 or !try storable(a, budget, rest)) return null;
+    return rest;
+}
+
 /// Volume of a 1-ULP f32 boundary shell around `solid`, scaled by 6.
 fn f32FilmVolume6(solid: Solid) f64 {
     var film6: f64 = 0;
@@ -2318,6 +2330,24 @@ const Plane = struct {
 
     fn distance(p: *const Plane, q: V) f64 {
         return vec.dot(vec.sub(q, p.origin), p.normal);
+    }
+
+    /// Conservative `[lo, hi]` signed-distance interval of `box` to `p`, plus
+    /// a rounding margin covering `Plane.distance` evaluation at any point in `box`.
+    fn boxDistanceRange(p: *const Plane, box: Box) struct { lo: f64, hi: f64, err: f64 } {
+        var lo: f64 = 0;
+        var hi: f64 = 0;
+        var mag: f64 = 0;
+        for (0..3) |k| {
+            const n = p.normal[k];
+            const o = p.origin[k];
+            const a = (box.lo[k] - o) * n;
+            const b = (box.hi[k] - o) * n;
+            lo += if (n >= 0) a else b;
+            hi += if (n >= 0) b else a;
+            mag += @abs(n) * (greater(@abs(box.lo[k]), @abs(box.hi[k])) + @abs(o));
+        }
+        return .{ .lo = lo, .hi = hi, .err = mag * 0x1p-48 };
     }
 
     /// Whether `q` could land on the plane or behind it once it and the corners
@@ -4147,13 +4177,32 @@ const Tracer = struct {
         const planes = s.planes.items;
         const line = vec.cross(planes[p].normal, planes[q].normal);
         const sine = vec.length(line);
-        const dir = vec.scale(line, 1 / @max(sine, 1e-12));
+        if (!(sine > 1e-12)) return;
+        const dir = vec.scale(line, 1 / sine);
         self.events.clearRetainingCapacity();
-        var reached = sine > 1e-12;
+        var reached = true;
         // Of a plane with many segments only those matter that lie beside the
         // part of the line that the other one covers.
         const sizes = [2]usize{ s.usesOf(p).len, s.usesOf(q).len };
-        const large: ?usize = if (reached and @max(sizes[0], sizes[1]) > 4 * batch) @intFromBool(sizes[1] > sizes[0]) else null;
+        const large: ?usize = if (@max(sizes[0], sizes[1]) > 4 * batch) @intFromBool(sizes[1] > sizes[0]) else null;
+        // Each box covers both endpoints of every use. An unfiltered side
+        // strictly separated from the opposite plane cannot emit any events.
+        // A filtered side can cover its entire window without an event.
+        try s.budget.charge(2);
+        var one_sided = true;
+        for ([_][2]u32{ .{ p, q }, .{ q, p } }, 0..) |pair, side| {
+            const box = planes[pair[0]].box;
+            const range = planes[pair[1]].boxDistanceRange(box);
+            if (side != large) {
+                const tol = greater(s.tolerance.at(box.lo), s.tolerance.at(box.hi)) + range.err;
+                if (range.lo > tol or range.hi < -tol) return;
+            }
+            const min_tol = s.tolerance.everywhere - range.err;
+            if (range.lo < -min_tol and range.hi > min_tol) one_sided = false;
+        }
+        // Contact detection needs an interior crossing. When recording
+        // intersections, touching outlines must still produce events.
+        if (!self.record and one_sided) return;
         const window: Window = if (large) |l| try self.windowOf(if (l == 0) q else p, &planes[if (l == 0) p else q], planes[p].origin, dir) orelse return else .{};
         // Beyond the outline of either plane nothing covers the line.
         var from = -std.math.inf(f64);
@@ -5281,4 +5330,35 @@ test "probe292 flat vertex row" {
     const plane: Plane = .{ .origin = solid.verts[0], .normal = .{ 0, 0, 1 }, .box = box };
     const tree = try VertexTree.init(arena.allocator(), &budget, solid.verts[3..]);
     try testing.expect(try tree.blursAny(&budget, tolerance, &plane, tolerance.grow(box, 0x1p-23)));
+}
+
+test "overlapping cutters preserve their intersection across plane screening" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget: Budget = .{ .scratch = testing.allocator, .precision = test_precision };
+    const host = try testBox(a, .{ 0, 0, 0 }, .{ 10, 4, 3 });
+    // Two overlapping cutters carving a T-shaped slot through the host.
+    const c1 = try testBox(a, .{ 2, -1, 0.5 }, .{ 6, 5, 2.5 });
+    const c2 = try testBox(a, .{ 4, -1, 1.0 }, .{ 8, 5, 2.0 });
+    const combined = (try subtract(a, &budget, host, &.{ c1, c2 })).?;
+    var seq_budget: Budget = .{ .scratch = testing.allocator, .precision = test_precision };
+    const step1 = (try subtract(a, &seq_budget, host, &.{c1})).?;
+    const sequential = (try subtract(a, &seq_budget, step1, &.{c2})).?;
+    try testing.expectApproxEqAbs(testVolume(sequential), testVolume(combined), 1e-6);
+    // Expected volume: 10*4*3 - 4*4*2 - 2*4*1 = 120 - 32 - 8 = 80.
+    try testing.expectApproxEqAbs(@as(f64, 80.0), testVolume(combined), 1e-6);
+}
+
+test "contact screening accepts a non-convex closed solid" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Non-convex L-shaped closed prism built by subtracting a corner box.
+    var budget: Budget = .{ .scratch = testing.allocator, .precision = test_precision };
+    const base = try testBox(a, .{ 0, 0, 0 }, .{ 4, 4, 2 });
+    const notch = try testBox(a, .{ 2, 2, -1 }, .{ 5, 5, 3 });
+    const l_shape = (try subtract(a, &budget, base, &.{notch})).?;
+    const closed = try close(a, &budget, l_shape, .exact);
+    try testing.expectApproxEqAbs(@as(f64, 24.0), testVolume(closed), 1e-6);
 }

@@ -420,3 +420,53 @@ test "a product keeps its items when there are many" {
         try testing.expectEqual(20_000, outcome.instances);
     }
 }
+
+test "a long waved rail keeps its chord error instead of losing its product" {
+    // Seven 10 mm beads on a rail along 640 m of a 400 m bend. Dividing the beads
+    // by angle alone needs more vertices than one solid may have.
+    var model = try Model.init();
+    defer model.deinit();
+    const schema = std.mem.indexOf(u8, model.out.written(), "'IFC4'").?;
+    try testing.expectEqual(schema, std.mem.lastIndexOf(u8, model.out.written(), "'IFC4'").?);
+    const body = try gpa.dupe(u8, model.out.written()[schema + "'IFC4'".len ..]);
+    defer gpa.free(body);
+    model.out.shrinkRetainingCapacity(schema);
+    try model.add("'IFC4X3_ADD2'{s}", .{body});
+    try model.add(
+        \\#30=IFCCARTESIANPOINT((0.,0.));#31=IFCAXIS2PLACEMENT2D(#30,$);#32=IFCCIRCLE(#31,400.);
+        \\#33=IFCCURVESEGMENT(.CONTINUOUS.,#31,IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(640.),#32);
+        \\#34=IFCCOMPOSITECURVE((#33),.F.);
+        \\#35=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(0.),$,$,$,#34);#36=IFCAXIS2PLACEMENTLINEAR(#35,$,$);
+        \\#37=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(640.),$,$,$,#34);#38=IFCAXIS2PLACEMENTLINEAR(#37,$,$);
+        \\#40=IFCCARTESIANPOINTLIST2D(((-0.1,0.),(0.1,0.),(0.1,0.1)
+    , .{});
+    for (0..7) |i| {
+        const x = 0.1 - 0.02 * @as(f64, @floatFromInt(i));
+        try model.add(",({d:.3},0.11),({d:.3},0.1)", .{ x - 0.01, x - 0.02 });
+    }
+    try model.add(",(-0.1,0.1)),$);#41=IFCINDEXEDPOLYCURVE(#40,(IFCLINEINDEX((1,2,3))", .{});
+    for (0..7) |i| try model.add(",IFCARCINDEX(({d},{d},{d}))", .{ 3 + 2 * i, 4 + 2 * i, 5 + 2 * i });
+    try model.add(
+        \\,IFCLINEINDEX((17,18,1))),$);#42=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#41);
+        \\#43=IFCSECTIONEDSOLIDHORIZONTAL(#34,(#42,#42),(#36,#38));
+        \\#44=IFCSHAPEREPRESENTATION(#4,'Body','AdvancedSweptSolid',(#43));#45=IFCPRODUCTDEFINITIONSHAPE($,$,(#44));
+        \\#46=IFCRAILING('rail',$,$,$,$,$,#45,$,$);
+        \\
+    , .{});
+    var file = try model.load();
+    defer file.deinit();
+    var records: [4]diagnostics.Record = undefined;
+    var report: diagnostics.Report = .{ .records = &records };
+    try testing.expectEqual(1, (try prepare(&file, &report)).emitted);
+    try testing.expectEqual(0, report.stored_count);
+    const area = 0.2 * 0.1 + 7 * 0.5 * std.math.pi * 0.01 * 0.01;
+    try testing.expectApproxEqRel(640 * area, try closedVolume(&file), 2e-3);
+
+    // A requested quality is never relaxed: the limit stays visible.
+    report = .{ .records = &records };
+    var strict = try native.prepare(gpa, &file, flags, .{ .report = &report, .quality = .{ .chord_error_metres = 0.0005, .max_angle_radians = 0.1 } });
+    defer strict.render_storage.deinit(gpa);
+    try testing.expectEqual(0, strict.products.emitted);
+    try testing.expectEqual(1, report.stored_count);
+    try testing.expectEqual(.resource_limit, records[0].reason);
+}

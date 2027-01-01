@@ -56,8 +56,12 @@ pub const Model = struct {
 
     /// Declares metres and the precision of the shapes that follow.
     pub fn declare(m: *Model, precision: f64) !void {
+        try m.declareLength(precision, "$");
+    }
+
+    pub fn declareLength(m: *Model, precision: f64, prefix: []const u8) !void {
         m.context = try m.add("IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,{d:.12},#3,$)", .{precision});
-        const units = try m.add("IFCUNITASSIGNMENT((#{d}))", .{try m.add("IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.)", .{})});
+        const units = try m.add("IFCUNITASSIGNMENT((#{d}))", .{try m.add("IFCSIUNIT(*,.LENGTHUNIT.,{s},.METRE.)", .{prefix})});
         _ = try m.add("IFCPROJECT('project',$,$,$,$,$,$,(#{d}),#{d})", .{ m.context.?, units });
     }
 

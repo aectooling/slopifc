@@ -2960,6 +2960,30 @@ test "scratch memory is reclaimed across stacked touching plates and OOM-safe (#
         prods[i].matrix.offset = .{ 0, 0, @as(f64, @floatFromInt(i)) * 0.05 };
     }
 
+    // 1. Flush-touching stack (0.05 m spacing): O(1) OBB/slab pre-rejection prunes all
+    //    adjacent pairs before building per-mesh BVHs or components, keeping peak tiny.
+    {
+        var flush_counter = Counter{ .child = std.testing.allocator };
+        {
+            var result_arena = std.heap.ArenaAllocator.init(flush_counter.interface());
+            defer result_arena.deinit();
+            var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.001 } };
+            const res = try engine.run(result_arena.allocator(), flush_counter.interface(), .{
+                .meshes = meshes,
+                .products = prods,
+                .excluded = .{},
+            }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+        }
+        try std.testing.expectEqual(@as(u64, 0), flush_counter.live);
+        try std.testing.expect(flush_counter.peak < 512 * 1024);
+    }
+
+    // 2. Slightly overlapping stack (0.048 m spacing -> 2 mm overlap > 1 mm tolerance) so
+    //    every distinct plate genuinely builds a BVH, components, and narrow-phase scratch.
+    for (0..n_plates) |i| {
+        prods[i].matrix.offset = .{ 0, 0, @as(f64, @floatFromInt(i)) * 0.048 };
+    }
     // Measure peak bytes when scratch is a real freeing allocator (Counter) vs arena-trapped scratch.
     var free_counter = Counter{ .child = std.testing.allocator };
     {
@@ -2971,7 +2995,7 @@ test "scratch memory is reclaimed across stacked touching plates and OOM-safe (#
             .products = prods,
             .excluded = .{},
         }, &ctrl);
-        try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+        try std.testing.expectEqual(n_plates - 1, res.rows.len);
     }
     try std.testing.expectEqual(@as(u64, 0), free_counter.live);
 
@@ -2985,7 +3009,7 @@ test "scratch memory is reclaimed across stacked touching plates and OOM-safe (#
             .products = prods,
             .excluded = .{},
         }, &ctrl);
-        try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+        try std.testing.expectEqual(n_plates - 1, res.rows.len);
     }
     try std.testing.expectEqual(@as(u64, 0), arena_counter.live);
     // Reclaiming scratch per pair + freeing temporary BVH build boxes/excess nodes must cut peak
@@ -4989,4 +5013,253 @@ test "shared Clearance preparation tests distinct arms once and honors family ex
     const excluded = try engine.run(arena.allocator(), std.testing.allocator, scene, &control);
     try std.testing.expectEqual(0, excluded.rows.len);
     try std.testing.expectEqual(1, excluded.excluded_pairs);
+}
+
+test "OBB slab-bounds pre-rejection prunes flush and rotated scenes while preserving exactness" {
+    const Counter = @import("../edit/compare/counter.zig").Counter;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const ident = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+    const ang: f64 = 0.64577; // ~37 deg
+    const ca = @cos(ang);
+    const sa = @sin(ang);
+    const rot37 = t.Transform{ .cols = .{ .{ ca, sa, 0 }, .{ -sa, ca, 0 }, .{ 0, 0, 1 } }, .offset = @splat(0) };
+
+    const makeSubdivBox = struct {
+        fn run(al: std.mem.Allocator, sx: f64, sy: f64, sz: f64, steps: u32) !t.Mesh {
+            var b = MeshBuilder{ .a = al };
+            const addFace = struct {
+                fn f(mb: *MeshBuilder, orig: [3]f64, u: [3]f64, v: [3]f64, n: u32) !void {
+                    const base: u32 = @intCast(mb.vertices.items.len / 3);
+                    const nf: f64 = @floatFromInt(n);
+                    for (0..n + 1) |j| {
+                        const fv = @as(f64, @floatFromInt(j)) / nf;
+                        for (0..n + 1) |i| {
+                            const fu = @as(f64, @floatFromInt(i)) / nf;
+                            try mb.vertex(.{ orig[0] + u[0] * fu + v[0] * fv, orig[1] + u[1] * fu + v[1] * fv, orig[2] + u[2] * fu + v[2] * fv });
+                        }
+                    }
+                    const row = n + 1;
+                    for (0..n) |j| {
+                        for (0..n) |i| {
+                            const p0: u32 = base + @as(u32, @intCast(j * row + i));
+                            try mb.quad(p0, p0 + 1, p0 + row + 1, p0 + row);
+                        }
+                    }
+                }
+            }.f;
+            try addFace(&b, .{ 0, 0, 0 }, .{ 0, sy, 0 }, .{ sx, 0, 0 }, steps);
+            try addFace(&b, .{ 0, 0, sz }, .{ sx, 0, 0 }, .{ 0, sy, 0 }, steps);
+            try addFace(&b, .{ 0, 0, 0 }, .{ sx, 0, 0 }, .{ 0, 0, sz }, steps);
+            try addFace(&b, .{ 0, sy, 0 }, .{ 0, 0, sz }, .{ sx, 0, 0 }, steps);
+            try addFace(&b, .{ 0, 0, 0 }, .{ 0, 0, sz }, .{ 0, sy, 0 }, steps);
+            try addFace(&b, .{ sx, 0, 0 }, .{ 0, sy, 0 }, .{ 0, 0, sz }, steps);
+            return b.mesh();
+        }
+    }.run;
+
+    // 1. Large flush-touching unique-mesh grid (250 boxes x 108 tris): 0 clashes at both
+    //    hard_tolerance_m = 0.001 and 0.0, tiny work & peak memory (no SBVH/component builds).
+    {
+        const box108 = try makeSubdivBox(a, 1.0, 1.0, 1.0, 3);
+        const total: usize = 250; // 10 x 5 x 5
+        const meshes = try a.alloc(t.Mesh, total);
+        const prods = try a.alloc(t.Product, total);
+        var idx: usize = 0;
+        for (0..5) |z| {
+            for (0..5) |y| {
+                for (0..10) |x| {
+                    meshes[idx] = box108;
+                    prods[idx] = .{
+                        .geometry = @intCast(idx),
+                        .model = 0,
+                        .id = idx + 1,
+                        .set = 3,
+                        .origin = @splat(0),
+                        .matrix = .{ .cols = ident.cols, .offset = .{ @floatFromInt(x), @floatFromInt(y), @floatFromInt(z) } },
+                    };
+                    idx += 1;
+                }
+            }
+        }
+        for ([_]f64{ 0.001, 0.0 }) |tol| {
+            var counter = Counter{ .child = std.testing.allocator };
+            {
+                var res_arena = std.heap.ArenaAllocator.init(counter.interface());
+                defer res_arena.deinit();
+                var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = tol } };
+                const res = try engine.run(res_arena.allocator(), counter.interface(), .{ .meshes = meshes, .products = prods, .excluded = .{} }, &ctrl);
+                try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+                try std.testing.expect(res.work < 25_000);
+            }
+            try std.testing.expectEqual(@as(u64, 0), counter.live);
+            try std.testing.expect(counter.peak < 512 * 1024);
+        }
+    }
+
+    // 2. Rotated 37 deg parallel thin walls (4m x 0.2m x 3m, 108 tris, unique meshes) with 0.3 m gap:
+    //    world AABBs AND PCA cylinders (r > 1.5 m) overlap heavily, yet OBB slab bounds prune all
+    //    non-clashing pairs in O(1) for both hard-only and clearance (0.1 m) modes, while still
+    //    detecting exact clearance when clearance_m = 0.35 m.
+    {
+        const wall108 = try makeSubdivBox(a, 4.0, 0.2, 3.0, 3);
+        const total: usize = 60;
+        const meshes = try a.alloc(t.Mesh, total);
+        const prods = try a.alloc(t.Product, total);
+        for (0..total) |k| {
+            meshes[k] = wall108;
+            const ly: f64 = @as(f64, @floatFromInt(k)) * 0.5;
+            prods[k] = .{
+                .geometry = @intCast(k),
+                .model = 0,
+                .id = k + 1,
+                .set = 3,
+                .origin = @splat(0),
+                .matrix = .{ .cols = rot37.cols, .offset = rot37.linear(.{ 0, ly, 0 }) },
+            };
+        }
+        for ([_]t.Request{
+            .{ .flags = 33, .hard_tolerance_m = 0.001 },
+            .{ .flags = 35, .hard_tolerance_m = 0.001, .clearance_m = 0.1 },
+        }) |req| {
+            var counter = Counter{ .child = std.testing.allocator };
+            {
+                var res_arena = std.heap.ArenaAllocator.init(counter.interface());
+                defer res_arena.deinit();
+                var ctrl = t.Control{ .req = req };
+                const res = try engine.run(res_arena.allocator(), counter.interface(), .{ .meshes = meshes, .products = prods, .excluded = .{} }, &ctrl);
+                try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+                try std.testing.expect(res.work < 5_000);
+            }
+            try std.testing.expectEqual(@as(u64, 0), counter.live);
+            try std.testing.expect(counter.peak < 256 * 1024);
+        }
+        // Clearance threshold above the 0.3 m gap must find all 59 adjacent clearance pairs.
+        var c_hit = t.Control{ .req = .{ .flags = 35, .hard_tolerance_m = 0.001, .clearance_m = 0.35 } };
+        const r_hit = try engine.run(a, std.testing.allocator, .{ .meshes = meshes[0..6], .products = prods[0..6], .excluded = .{} }, &c_hit);
+        try std.testing.expectEqual(@as(usize, 5), r_hit.rows.len);
+        for (r_hit.rows) |row| {
+            try std.testing.expectEqual(engine.report.Kind.clearance, row.kind);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.3), row.clearance_distance_m, 1e-6);
+        }
+    }
+
+    // 3. Large >4,096-triangle (> envelope.max_indices) rotated walls separated by 0.2 m
+    //    must still be pruned in O(1) before SBVH/component construction.
+    {
+        const huge_wall = try makeSubdivBox(a, 4.0, 0.2, 3.0, 20); // 4,800 tris = 14,400 indices > 12,288
+        try std.testing.expect(huge_wall.indices.len > 12288);
+        const p0 = t.Product{ .geometry = 0, .model = 0, .id = 1, .set = 3, .origin = @splat(0), .matrix = rot37 };
+        const p1 = t.Product{ .geometry = 1, .model = 0, .id = 2, .set = 3, .origin = @splat(0), .matrix = .{ .cols = rot37.cols, .offset = rot37.linear(.{ 0, 0.4, 0 }) } };
+        for ([_]t.Request{
+            .{ .flags = 33, .hard_tolerance_m = 0.001 },
+            .{ .flags = 35, .hard_tolerance_m = 0.001, .clearance_m = 0.1 },
+        }) |req| {
+            var ctrl = t.Control{ .req = req };
+            const res = try engine.run(a, std.testing.allocator, .{ .meshes = &.{ huge_wall, huge_wall }, .products = &.{ p0, p1 }, .excluded = .{} }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+            try std.testing.expect(res.work < 50);
+        }
+    }
+
+    // 4. Soundness boundaries: zero-thickness open sheet inside solid, flush open sheet,
+    //    exact hard_tolerance boundary, clearance boundary within eps, affine transforms
+    //    (reflection, shear, near-singular), large offset cancellation, excluded_pairs,
+    //    and direct narrow.inspect component-skip verification.
+    {
+        // 4a. Zero-thickness open sheet strictly inside rotated solid must NOT be rejected.
+        const sheet_v = [_]f32{ -0.2, -0.2, 0.5, 1.2, -0.2, 0.5, 1.2, 1.2, 0.5, -0.2, 1.2, 0.5 };
+        const sheet_i = [_]u32{ 0, 1, 2, 0, 2, 3 };
+        const sheet_m = t.Mesh{ .vertices = &sheet_v, .indices = &sheet_i, .stride = 3, .bounds = .{ .lo = .{ -0.2, -0.2, 0.5 }, .hi = .{ 1.2, 1.2, 0.5 } } };
+        for ([_]t.Transform{ ident, rot37 }) |xf| {
+            const pa = t.Product{ .geometry = 0, .model = 0, .id = 1, .set = 3, .origin = @splat(0), .matrix = xf };
+            const pb = t.Product{ .geometry = 1, .model = 0, .id = 2, .set = 3, .origin = @splat(0), .matrix = xf };
+            var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.001 } };
+            const res = try engine.run(a, std.testing.allocator, .{ .meshes = &.{ mesh, sheet_m }, .products = &.{ pa, pb }, .excluded = .{} }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+            try std.testing.expect(res.rows[0].penetration_depth_m >= 0.49);
+        }
+
+        // 4b. Rotated boxes at exact hard_tolerance and clearance boundaries (including reflection & shear).
+        // Use exact dyadic width (0.25 m) so f32 vertex storage has zero representation drift.
+        const wall = try makeSubdivBox(a, 4.0, 0.25, 3.0, 2);
+        var refl37 = rot37;
+        refl37.cols[0] = -refl37.cols[0];
+        const shear = t.Transform{ .cols = .{ .{ 1.5, 0.4, 0 }, .{ 0.2, 1.0, 0 }, .{ 0, 0, 1.0 } }, .offset = @splat(0) };
+        const ov_exact: f64 = 0.001953125; // 1/512 m (exact in f32 & f64)
+        for ([_]t.Transform{ ident, rot37, refl37 }) |xf| {
+            // Overlap = 1/512 m along local Y
+            const pa = t.Product{ .geometry = 0, .model = 0, .id = 1, .set = 3, .origin = @splat(0), .matrix = xf };
+            const pb_ov = t.Product{ .geometry = 0, .model = 0, .id = 2, .set = 3, .origin = @splat(0), .matrix = .{ .cols = xf.cols, .offset = xf.linear(.{ 0, 0.25 - ov_exact, 0 }) } };
+            for ([_]struct { tol: f64, expect_hard: bool }{
+                .{ .tol = ov_exact - 1e-12, .expect_hard = true },
+                .{ .tol = ov_exact - 1e-9, .expect_hard = true },
+                .{ .tol = ov_exact + 1e-9, .expect_hard = false },
+            }) |case| {
+                var c_h = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = case.tol } };
+                const r_h = try engine.run(a, std.testing.allocator, .{ .meshes = &.{wall}, .products = &.{ pa, pb_ov }, .excluded = .{} }, &c_h);
+                try std.testing.expectEqual(@as(usize, @intFromBool(case.expect_hard)), r_h.rows.len);
+                var c_comb = t.Control{ .req = .{ .flags = 35, .hard_tolerance_m = case.tol, .clearance_m = 0.05 } };
+                const r_comb = try engine.run(a, std.testing.allocator, .{ .meshes = &.{wall}, .products = &.{ pa, pb_ov }, .excluded = .{} }, &c_comb);
+                try std.testing.expectEqual(@as(usize, 1), r_comb.rows.len);
+                try std.testing.expectEqual(if (case.expect_hard) engine.report.Kind.hard else engine.report.Kind.clearance, r_comb.rows[0].kind);
+            }
+
+            // Clearance gap = 0.1 m along local Y
+            const pb_gap = t.Product{ .geometry = 0, .model = 0, .id = 2, .set = 3, .origin = @splat(0), .matrix = .{ .cols = xf.cols, .offset = xf.linear(.{ 0, 0.35, 0 }) } };
+            var c_miss = t.Control{ .req = .{ .flags = 35, .hard_tolerance_m = 0.001, .clearance_m = 0.1 - 1e-6 } };
+            try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .meshes = &.{wall}, .products = &.{ pa, pb_gap }, .excluded = .{} }, &c_miss)).rows.len);
+            for ([_]f64{ 0.1 + 1e-11, 0.1 + 1e-6 }) |clr| {
+                var c_clr = t.Control{ .req = .{ .flags = 35, .hard_tolerance_m = 0.001, .clearance_m = clr } };
+                const r_clr = try engine.run(a, std.testing.allocator, .{ .meshes = &.{wall}, .products = &.{ pa, pb_gap }, .excluded = .{} }, &c_clr);
+                try std.testing.expectEqual(@as(usize, 1), r_clr.rows.len);
+                try std.testing.expectEqual(engine.report.Kind.clearance, r_clr.rows[0].kind);
+                try std.testing.expectApproxEqAbs(@as(f64, 0.1), r_clr.rows[0].clearance_distance_m, 1e-6);
+            }
+        }
+        // Sheared overlapping and separated pairs
+        {
+            const pa = t.Product{ .geometry = 0, .model = 0, .id = 1, .set = 3, .origin = @splat(0), .matrix = shear };
+            const pb_ov = t.Product{ .geometry = 0, .model = 0, .id = 2, .set = 3, .origin = @splat(0), .matrix = .{ .cols = shear.cols, .offset = shear.linear(.{ 0, 0.22, 0 }) } };
+            var c_sh = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.001 } };
+            const r_sh = try engine.run(a, std.testing.allocator, .{ .meshes = &.{wall}, .products = &.{ pa, pb_ov }, .excluded = .{} }, &c_sh);
+            try std.testing.expectEqual(@as(usize, 1), r_sh.rows.len);
+            const pb_sep = t.Product{ .geometry = 0, .model = 0, .id = 2, .set = 3, .origin = @splat(0), .matrix = .{ .cols = shear.cols, .offset = shear.linear(.{ 0, 0.55, 0 }) } };
+            var c_sh_sep = t.Control{ .req = .{ .flags = 35, .hard_tolerance_m = 0.001, .clearance_m = 0.05 } };
+            try std.testing.expectEqual(@as(usize, 0), (try engine.run(a, std.testing.allocator, .{ .meshes = &.{wall}, .products = &.{ pa, pb_sep }, .excluded = .{} }, &c_sh_sep)).rows.len);
+        }
+
+        // 4c. Singular transform (Z=0) never falsely rejects a valid clearance hit.
+        {
+            const flat = t.Transform{ .cols = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 0 } }, .offset = @splat(0) };
+            const pa = t.Product{ .geometry = 0, .model = 0, .id = 1, .set = 3, .origin = @splat(0), .matrix = flat };
+            const pb = t.Product{ .geometry = 0, .model = 0, .id = 2, .set = 3, .origin = @splat(0), .matrix = .{ .cols = flat.cols, .offset = .{ 1.02, 0, 0 } } };
+            var ctrl = t.Control{ .req = .{ .flags = 35, .hard_tolerance_m = 0.001, .clearance_m = 0.05 } };
+            const res = try engine.run(a, std.testing.allocator, .{ .meshes = &.{mesh}, .products = &.{ pa, pb }, .excluded = .{} }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.02), res.rows[0].clearance_distance_m, 1e-6);
+        }
+
+        // 4d. Excluded flush-touching pair still increments excluded_pairs identically.
+        {
+            var excl = engine.exclusions.Index{};
+            try excl.add(a, 0, 1, 2, 2);
+            var ctrl = t.Control{ .req = .{ .flags = 33, .exclusion_flags = 2, .hard_tolerance_m = 0.001 } };
+            const res = try engine.run(a, std.testing.allocator, .{ .meshes = &.{mesh}, .products = &.{ product(1, 0), product(2, 1.0) }, .excluded = excl }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 0), res.rows.len);
+            try std.testing.expectEqual(@as(u64, 1), res.excluded_pairs);
+        }
+
+        // 4e. Large coordinate cancellation (1e9 origin) never drops valid clashes.
+        {
+            const pa = t.Product{ .geometry = 0, .model = 0, .id = 1, .set = 3, .origin = .{ 1e9, -1e9, 0 }, .matrix = rot37 };
+            const pb = t.Product{ .geometry = 0, .model = 0, .id = 2, .set = 3, .origin = .{ 1e9, -1e9, 0 }, .matrix = .{ .cols = rot37.cols, .offset = rot37.linear(.{ 0, 0.24, 0 }) } };
+            var ctrl = t.Control{ .req = .{ .flags = 33, .hard_tolerance_m = 0.005 } };
+            const res = try engine.run(a, std.testing.allocator, .{ .meshes = &.{wall}, .products = &.{ pa, pb }, .excluded = .{} }, &ctrl);
+            try std.testing.expectEqual(@as(usize, 1), res.rows.len);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.01), res.rows[0].penetration_depth_m, 1e-6);
+        }
+    }
 }

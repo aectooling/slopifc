@@ -448,6 +448,30 @@ test "a part too thin for the stored mesh takes nothing else with it" {
     }
 }
 
+test "a half-space that only touches a wall keeps no rounding of its outline" {
+    // The side at y = -0.1 has corners that leave it by a few 1e-15, so a
+    // triangle between them has an area in f64 and none in f32.
+    for ([_]f64{ 0, -1 }) |z| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const corners = [_][2]f64{ .{ 6.29461735605502, -0.0999999999999727 }, .{ 6.5259393608926, 0.100000000000022 }, .{ 6.40586996750854, 0.10000000000001 }, .{ 0, 0.100000000000024 }, .{ 0, -0.0999999999999679 }, .{ 2.97591431099089, -0.0999999999999863 }, .{ 3.10591431099088, -0.0999999999999853 }, .{ 5.87509256269459, -0.099999999999967 }, .{ 6.13948058394283, -0.0999999999999691 } };
+        var ids: [corners.len]u32 = undefined;
+        for (corners, &ids) |c, *id| id.* = try m.add("IFCCARTESIANPOINT(({d:.16},{d:.16}))", .{ c[0], c[1] });
+        const line = try m.add("IFCPOLYLINE((#{d},#{d},#{d},#{d},#{d},#{d},#{d},#{d},#{d},#{d}))", .{ ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7], ids[8], ids[0] });
+        const profile = try m.add("IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#{d})", .{line});
+        const at = try m.placement(.{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 1, 0, 0 });
+        const body = try m.add("IFCEXTRUDEDAREASOLID(#{d},#{d},#{d},3.61)", .{ profile, at, try m.direction(.{ 0, 0, 1 }) });
+        const plane = try m.add("IFCPLANE(#{d})", .{try m.placement(.{ 0, 0, z }, .{ 0, 0, 1 }, .{ 1, 0, 0 })});
+        const wall = try m.wall(try m.boolean(.subtract, body, try m.add("IFCHALFSPACESOLID(#{d},.T.)", .{plane})), &.{});
+        const volume = (6.29461735605502 + 6.5259393608926) / 2.0 * 0.2 * 3.61;
+        try expectExported(&m, volume, 1e-5);
+        const result = try m.prepare(wall, .best_effort);
+        try testing.expectEqual(null, result.detail);
+        try testing.expectEqual(12, result.triangles);
+    }
+}
+
 test "a part too thin for the stored mesh is refused and reported" {
     // At a height of one kilometre f32 has steps of 61 micrometres.
     const host = [2]V{ .{ -100, -100, 1000 }, .{ 100, 100, 1002 } };
@@ -2673,4 +2697,8 @@ test "adaptive coarsening records chord_error_metres in diagnostics and JSON (#3
         const full_small = (4.0 / 3.0) * std.math.pi * r_small * r_small * r_small;
         try testing.expect(res.volume > 0.3 * full_small and res.volume <= 1.01 * full_small);
     }
+}
+
+test {
+    _ = @import("repair_boolean.zig");
 }
