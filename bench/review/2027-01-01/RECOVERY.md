@@ -1,5 +1,102 @@
 # All nine remaining ordinary exports recovered
 
+## Follow-up on the six open solids
+
+The previous repair at `037033d` left six of 13 sampled advanced solids
+with unbalanced directed edges in IfcOpenShell 0.9.0.post1. They now pass.
+Expanding the same check to **every IfcAdvancedBrep** in those two files
+found 102 additional failures in the previous copies. All 2,089 solids in
+the new copies passed the expanded check. Both runs use welded vertices,
+0.00001 linear deflection and 0.1 angular deflection.
+
+| Model | Solids | Previous failures | New failures | Previous triangles | New triangles |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| kleine Wohnung | 775 | 64 | 0 | 278,398 | 286,108 |
+| DigitalHub | 1,314 | 44 | 0 | 1,525,976 | 1,718,658 |
+
+[The independent reader check](reader_check.py) requires exactly one edge
+in each direction, no self-edges, finite coordinates, valid indices and
+positive signed volume per solid. It checks the complete set of solid IDs
+against the input. [Results](readers-closed.jsonl) include all previous
+failure IDs, the 13 original probes and two extra bends. These checks
+cannot rule out every self-intersection or prove that a repair matches the
+designer's intent.
+
+| Solid | Previous unbalanced directions | New | New signed volume (m³) |
+| --- | ---: | ---: | ---: |
+| Wohnung #164868 | 630 | 0 | 3.31276e-5 |
+| Wohnung #172368 | 126 | 0 | 2.22882e-7 |
+| DigitalHub #130735 | 282 | 0 | 1.33502e-5 |
+| DigitalHub #170814 | 474 | 0 | 8.14596e-4 |
+| DigitalHub #171347 | 202 | 0 | 8.14600e-4 |
+| DigitalHub #172762 | 241 | 0 | 8.14596e-4 |
+
+The optional repair now writes the same joins that the native strict
+reader verifies for split plane and cylinder faces. A separate pass
+refits stalled intersection splines between cylinders. On the eight
+affected curves of #170814 and #172762 the largest sampled displacement
+from the previous repair was 6.55 µm, and from the original 85.14 µm.
+These are bidirectional nearest-sample estimates, using 8,193 evenly
+spaced parameter samples against 131,073 on the other curve.
+
+Revolved circular profiles become bounded rational arcs. A transition
+edge on #134348 keeps its original path through knot insertion. The
+changes increased the independent reader's triangle count by 11.1%
+overall. In particular #130735 went from 70,970 to 177,788 triangles.
+Those are IfcOpenShell counts. The native conversion uses a different
+mesher. Each optional stage requires a successful native re-read and can
+be skipped independently, including when another record shares a parent
+of the geometry being changed.
+
+On a mapped charging station, two almost coincident rows of the revolved
+mesh rounded together on all 13 occurrences. The native mesher now merges
+the three ordered lists of profile and boundary parameters in a single
+pass. Profile samples keep priority. The stitch to the sides still uses
+every boundary vertex. The reader check also exercises placed OBJ exports
+at 0.1 mm and 0.01 mm chord errors and compares failed items and invalid
+occurrences against the previous repair.
+
+Both finer settings still report two failed DigitalHub instances of
+#135371 (products #135409 and #135450), unchanged from the previous
+repair. At 0.01 mm, the native mesher hits its resource limit and retries
+at coarser sampling four times, up from two. The added retries are for
+surface #126597 on the same two products. Neither issue occurs at default
+quality. Wohnung had zero failed items at both finer settings.
+
+The implementation is in `526dceb`. The [new export audit](recovery-closed.jsonl)
+uses the same original files and previous face-only baseline as the
+original recovery audit below. The debug CLI used for the independent
+checks and the fast CLI used for the export audit produced identical
+SHA-256 hashes for both repaired models.
+
+| 23 repaired files | Previous OBJ | Current OBJ | Previous GLB | Current GLB |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary exports completed | 23 | 23 | 23 | 23 |
+| Product IDs with triangles | 81,490 | 81,490 | 81,490 | 81,490 |
+| Failed products or items | 0 | 0 | 0 | 0 |
+| Partial products | 563 | 563 | 849 | 863 |
+| Triangles | 21,031,149 | 21,135,075 | 21,031,753 | 21,135,679 |
+| Strict refusals | 17 | 17 | 19 | 19 |
+
+Only the two target files changed relative to the previous repair. The
+additional 103,926 triangles per format amount to 0.49% over the corpus.
+DigitalHub alone grew from 374,440 to 470,446 triangles per format. Its
+GLB report marked 14 more products partial because of thin triangles
+during render placement (`render_sliver`). Across all 23 models there
+were 350 such records, up from 336. The ordinary and strict exit codes
+were unchanged. Original-input results were identical. The second repair
+preserved all 23 files byte for byte. Another 60 local control files
+were unchanged.
+
+Zig 0.17.1 passed 1,198 core tests, four CLI tests, 119 native ABI tests
+and the root API test. The CLI process checks passed. Wasmtime passed 799
+tests with ten skips. All 428 browser package tests passed with two
+workers and the optional Python validators enabled. An earlier parallel
+run during compilation exceeded the two query timing thresholds. Neither
+threshold was changed.
+
+## Original recovery audit
+
 The [previous audit](GEOMETRY.md) had nine files that returned
 `IncompleteGeometry` in each format after `repair-faces`. Starting with the
 original files, `repair-geometry` produced copies that completed all 46
@@ -82,7 +179,7 @@ volume. An [independent triangulation](readers.jsonl) with IfcOpenShell
 0.9.0.post1 also produced meshes for all 13 sampled solids. With welded
 vertices and linear and angular deflections of 0.00001 and 0.1, the number
 of meshes with unbalanced directed edge counts fell from eight to six.
-The rebuilt end and one other solid gained balanced edges. Three DigitalHub
+The rebuilt end and one other solid gained balanced edges. In this earlier check three DigitalHub
 solids still had more unbalanced directions than before. This check counts
 directions whose reverse occurs a different number of times. It does not
 establish that every third-party mesh is watertight.
@@ -108,14 +205,15 @@ earlier comparable set. Compiles and tests overlapped the run. Treat these
 [measurements](recovery-times.jsonl) as essentially flat. The repair time
 is additional and depends on the file.
 
-Build both CLIs with `zig build -Doptimize=fast`. From this directory set
+Build the CLIs with `zig build -Doptimize=fast`. From this directory set
 `BEFORE` to the executable at `da3d82e`, `AFTER` to the current executable,
-and `WEB` and `GNI` to the directories used in the previous report.
+`PREVIOUS` to the executable at `037033d`, and `WEB` and `GNI` to the
+directories used in the previous report.
 
 ```sh
-python recovery.py "$BEFORE" "$AFTER" --web "$WEB" --gni "$GNI" > recovery.jsonl
+python recovery.py "$BEFORE" "$AFTER" --web "$WEB" --gni "$GNI" > recovery-closed.jsonl
 python geometry.py "$BEFORE" "$AFTER" --web "$WEB" --gni "$GNI" --time-only 4 > recovery-times.jsonl
-python reader_check.py "$AFTER" --web "$WEB" > readers.jsonl
+python reader_check.py "$AFTER" --previous "$PREVIOUS" --web "$WEB" > readers-closed.jsonl
 ```
 
 Only the last command requires IfcOpenShell and NumPy. The coverage script
