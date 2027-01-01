@@ -36,6 +36,19 @@ The exact identifiers, aliases, release names, paths, sources, checksums, and
 schema inventory counts are also compiled into
 `src/slopifc/schema/registry.zig` so schema-dependent code uses one registry.
 
+## Arc tangent
+
+The vectorised arc tangent in `src/slopifc/geom/crease_normals.zig` is derived
+from `s_atan.c` and `e_atan2.c` of FreeBSD's msun, by way of
+[musl](https://git.musl-libc.org/cgit/musl/tree/src/math/atan.c) and the Zig
+standard library:
+
+> Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+>
+> Developed at SunPro, a Sun Microsystems, Inc. business. Permission to use,
+> copy, modify, and distribute this software is freely granted, provided that
+> this notice is preserved.
+
 ## IFC model files
 
 The optional [GNI BIM Dataset](https://doi.org/10.5281/zenodo.19722012)

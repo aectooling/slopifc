@@ -3692,7 +3692,8 @@ fn anchoredMesh(
 /// A solid's Position belongs to the product frame. Its profile and axis
 /// belong to the solid frame, so walking the first profile point instead can
 /// miss the entire translation. For a difference, follow the host operand.
-fn distantSolidOrigin(file: *const IfcFile, root: EntityInstance, strict_unit_scale: ?f64, allow_faceted: bool) ?taxonomy_mod.Point3 {
+/// `limit` is the binary32 spacing in metres beyond which a position is distant.
+fn distantSolidOrigin(file: *const IfcFile, root: EntityInstance, strict_unit_scale: ?f64, allow_faceted: bool, limit: f64) ?taxonomy_mod.Point3 {
     const tolerance = @import("render_tolerance.zig");
     var solid = root;
     if (solid.isType("IFCCSGSOLID")) solid = file.refAt(solid, 0) orelse return null;
@@ -3716,7 +3717,7 @@ fn distantSolidOrigin(file: *const IfcFile, root: EntityInstance, strict_unit_sc
     const magnitude = @max(@abs(point[0]), @abs(point[1]), @abs(point[2]));
     if (!std.math.isFinite(magnitude) or magnitude == 0) return null;
     const scale = strict_unit_scale orelse return null;
-    if (!(tolerance.step(magnitude) * scale > tolerance.displacement_metres)) return null;
+    if (!(tolerance.step(magnitude) * scale > limit)) return null;
     if (!solid.isType("IFCREVOLVEDAREASOLID")) return point;
 
     // A remote Position can cancel a large profile offset. Project onto the
@@ -4894,6 +4895,9 @@ pub const ItemMesh = struct {
     representation_map_id: ?u64 = null,
     /// Only retained, certified map masters can carry a sampling level.
     map_sampling_level: ?u8 = null,
+    /// The map's mesh is stored about its solid's Position. Products of one map
+    /// can differ in this when their contexts declare different precisions.
+    map_anchored: bool = false,
     /// Remaining render map transform. An isolated affine mesh may retain
     /// just its translation while its linear part is baked into `mesh`.
     map_transform: mapping_mod.Mat4 = mapping_mod.Mat4.identity(),
@@ -5663,10 +5667,23 @@ fn walkElementGroupedCore(
         var master_meta: mesh_cache_mod.MasterMeta = .{};
         const anchorable = ordinary_faceted and measurements != null and !bake_product_placement and !want_analytic and
             if (ordinaryProductPrecision(alloc, file, inst, bi.item, analytical)) |_| true else |err| if (err == error.OutOfMemory) return error.OutOfMemory else false;
+        // Strict holds stored positions to the declared precision. Do not let
+        // an extrusion's distance from its origin use up that precision: one
+        // binary32 bin may take a quarter of it. Openings keep their own frame.
+        // Without a render origin, the placed coordinates hold that distance.
+        const spacing_limit = limit: {
+            const displacement = @import("render_tolerance.zig").displacement_metres;
+            const observed = observer orelse break :limit displacement;
+            if (observed.report.mode != .strict or unrebased_unit_scale != null or opts.internal_text_output or measurements == null or bake_product_placement or want_analytic or
+                !bi.item.isType("IFCEXTRUDEDAREASOLID") or
+                (subtract_voids and openings_index.contains(inst.id))) break :limit displacement;
+            const declared = ordinaryProductPrecision(alloc, file, inst, bi.item, analytical) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else null;
+            break :limit @min(displacement, (declared orelse break :limit displacement) * (context.strict_unit_scale orelse break :limit displacement) / 4);
+        };
         // Use the source position as a common origin for retained occurrences.
         // The occurrence carries its transformed origin in f64.
         const solid_origin = if (measurements != null and !bake_product_placement and !want_analytic and !placement_issues.incomplete())
-            distantSolidOrigin(file, bi.item, context.strict_unit_scale, anchorable and (!opts.internal_text_output or (subtract_voids and openings_index.contains(inst.id))))
+            distantSolidOrigin(file, bi.item, context.strict_unit_scale, anchorable and (!opts.internal_text_output or (subtract_voids and openings_index.contains(inst.id))), spacing_limit)
         else
             null;
         if (markers != null and !bake_product_placement and !want_analytic and bi.via_map and
@@ -5867,8 +5884,11 @@ fn walkElementGroupedCore(
             errdefer if (mapped) |*mesh| mesh.deinit();
             var opening_only: diagnostics.Issues = .{};
             opening_only.add(.opening_fallback);
-            // Only this leaf's unchanged profile may use its reference.
-            if (mapped != null and anchor == null and mapped_source == null and !axis_voided_retry and markers != null and
+            // Only this leaf's unchanged profile may use its reference. It comes
+            // before a frame chosen only for the declared precision.
+            const strict_frame = spacing_limit < @import("render_tolerance.zig").displacement_metres and
+                distantSolidOrigin(file, bi.item, context.strict_unit_scale, false, @import("render_tolerance.zig").displacement_metres) == null;
+            if (mapped != null and (anchor == null or strict_frame) and mapped_source == null and !axis_voided_retry and markers != null and
                 !bake_product_placement and !want_analytic and item_transform.isIdentity() and
                 hasVoidedProfile(file, bi.item) and !placement_issues.incomplete() and
                 (item_issues.bits == 0 or item_issues.bits == opening_only.bits) and !progress.cut)
@@ -5907,6 +5927,7 @@ fn walkElementGroupedCore(
                 mapped.?.deinit();
                 mapped = candidate;
                 measured = null;
+                anchor = null;
                 adopted = true;
                 preserve_map_transform = true;
                 defer_map_translation = false;
@@ -6231,6 +6252,7 @@ fn walkElementGroupedCore(
                 .diagnostic_location = .{ .item_id = if (bi.first_item_id == 0) bi.item.id else bi.first_item_id, .source_id = bi.representation_map_id orelse bi.item.id },
                 .representation_map_id = if (isolated_render_mesh or mapped_source != null) null else bi.representation_map_id,
                 .map_sampling_level = if (preserve_map_transform and sampling != null) sampling.?.level else null,
+                .map_anchored = preserve_map_transform and anchor != null and solid_origin != null,
                 .map_transform = remaining_map,
                 .map_transform_baked = anchor == null and (bake_product_placement or (!preserve_map_transform and !defer_map_translation)),
                 .placement_transform = placement,

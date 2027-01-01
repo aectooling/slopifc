@@ -2331,10 +2331,12 @@ test "large-coordinate IfcPolygonalFaceSet wall with opening renders across pars
             (dist + 4.0) * scale, (dist + 0.0) * scale,
             (dist + 4.0) * scale, (dist + 0.2) * scale,
             (dist + 0.0) * scale, (dist + 0.2) * scale,
-            (dist + 0.0) * scale, (dist + 0.0) * scale, 3.0 * scale,
-            (dist + 4.0) * scale, (dist + 0.0) * scale, 3.0 * scale,
-            (dist + 4.0) * scale, (dist + 0.2) * scale, 3.0 * scale,
-            (dist + 0.0) * scale, (dist + 0.2) * scale, 3.0 * scale,
+            (dist + 0.0) * scale, (dist + 0.0) * scale,
+            3.0 * scale,          (dist + 4.0) * scale,
+            (dist + 0.0) * scale, 3.0 * scale,
+            (dist + 4.0) * scale, (dist + 0.2) * scale,
+            3.0 * scale,          (dist + 0.0) * scale,
+            (dist + 0.2) * scale, 3.0 * scale,
         });
         try w.writeAll(
             "#31=IFCINDEXEDPOLYGONALFACE((4,3,2,1));\n#32=IFCINDEXEDPOLYGONALFACE((5,6,7,8));\n" ++
@@ -2494,4 +2496,126 @@ test "omitted IfcProject.UnitsInContext agrees across resolvers with unused or l
     defer bad_file.deinit();
     var strict: diag.Report = .{ .mode = .strict };
     try std.testing.expectError(error.IncompleteGeometry, native.buildReported(a, &bad_file, render_flags, null, &strict));
+}
+/// Three plates 156 m from the origin of their source: two share a map and the
+/// last has a hole. A post nearer to it puts the
+/// render origin where placement rounding adds to that of storage.
+fn distantPlates(comptime precision: []const u8) []const u8 {
+    return step.document("IFC4", &.{
+        metres,
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3," ++ precision ++ ",#2,$);",
+        "#4=IFCDIRECTION((0.,0.,1.));#5=IFCDIRECTION((0.835088045850147,-0.550116311045385,0.));",
+        "#6=IFCCARTESIANPOINT((156.287618985928,12.2591534850505,13.4126084908072));",
+        "#7=IFCLOCALPLACEMENT($,#2);#8=IFCAXIS2PLACEMENT3D(#6,#4,#5);",
+        "#20=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.04,0.44);",
+        "#21=IFCEXTRUDEDAREASOLID(#20,#8,#4,1.17);#70=IFCCARTESIANPOINT((38.2,9.5,3.2));#71=IFCAXIS2PLACEMENT3D(#70,$,$);#22=IFCEXTRUDEDAREASOLID(#20,#71,#4,1.17);",
+        "#23=IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,$,0.04,0.44,0.01,$,$);#24=IFCEXTRUDEDAREASOLID(#23,#8,#4,1.17);",
+        "#30=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#21));#31=IFCREPRESENTATIONMAP(#2,#30);",
+        "#32=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,$,$);#33=IFCMAPPEDITEM(#31,#32);",
+        "#40=IFCSHAPEREPRESENTATION(#3,'Body','MappedRepresentation',(#33));",
+        "#41=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#22));#42=IFCSHAPEREPRESENTATION(#3,'Body','SweptSolid',(#24));",
+        "#50=IFCPRODUCTDEFINITIONSHAPE($,$,(#40));#51=IFCPRODUCTDEFINITIONSHAPE($,$,(#40));",
+        "#52=IFCPRODUCTDEFINITIONSHAPE($,$,(#41));#53=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));",
+        "#60=IFCPLATE('a',$,$,$,$,#7,#50,$,$);#61=IFCPLATE('b',$,$,$,$,#7,#51,$,$);",
+        "#62=IFCPLATE('c',$,$,$,$,#7,#52,$,$);#63=IFCPLATE('d',$,$,$,$,#7,#53,$,$);",
+    });
+}
+
+test "strict keeps an extrusion's distance from its origin out of the declared precision" {
+    const prep = @import("prepared_geometry.zig");
+    const render_flags = prep.prepare_flag_scope_building | prep.prepare_flag_coordinate_to_origin | prep.prepare_flag_include_bounds;
+    var file = try parser.parseBytes(a, distantPlates("1.E-5"), "distant-plates.ifc");
+    defer file.deinit();
+    for ([_]diag.Mode{ .strict, .best_effort }) |mode| {
+        errdefer std.debug.print("{any}\n", .{mode});
+        var report: diag.Report = .{ .mode = mode };
+        var result = try native.buildReported(a, &file, render_flags, null, &report);
+        defer result.render_storage.deinit(a);
+        const s = result.render_storage;
+        try std.testing.expectEqual(0, report.observed_count);
+        try std.testing.expectEqual(4, s.instance_geometry_indices.len);
+        var shared: [2]?u32 = @splat(null);
+        for (s.instance_geometry_indices, s.instance_entity_indices, 0..) |g, entity, i| {
+            const id = s.entity_express_ids[entity];
+            if (id == 60 or id == 61) shared[@intCast(id - 60)] = g;
+            if (id == 62) continue;
+            const m = s.instance_matrices[16 * i ..][0..16];
+            const vertices = s.vertex_chunks.chunks[s.geometry_vertex_chunk_indices[g]][3 * s.geometry_vertex_offsets[g] ..][0 .. 3 * s.geometry_vertex_counts[g]];
+            var v: usize = 0;
+            while (v < vertices.len) : (v += 3) {
+                const p = vertices[v..][0..3];
+                // Best effort keeps the frame of the source.
+                try std.testing.expectEqual(mode == .best_effort, @abs(p[0]) > 2);
+                // Evaluated in binary32, as a renderer does.
+                var q: [3]f64 = undefined;
+                for (0..3) |axis| {
+                    const at: f32 = m[axis] * p[0] + m[4 + axis] * p[1] + m[8 + axis] * p[2] + m[12 + axis];
+                    q[axis] = @as(f64, at) + s.model_origin[axis];
+                }
+                if (mode == .best_effort) continue;
+                // Every vertex is an authored corner.
+                const x = [3]f64{ q[0] - 156.287618985928, q[1] - 12.2591534850505, q[2] - 13.4126084908072 };
+                const local = [3]f64{
+                    0.835088045850147 * x[0] - 0.550116311045385 * x[1],
+                    0.550116311045385 * x[0] + 0.835088045850147 * x[1],
+                    x[2],
+                };
+                const wall: f64 = if (@abs(local[0]) < 0.015) 0.01 else 0;
+                try std.testing.expect(wall == 0 or id == 63);
+                const error_bound = [3]f64{ @abs(@abs(local[0]) - (0.02 - wall)), @abs(@abs(local[1]) - (0.22 - wall)), @min(@abs(local[2]), @abs(local[2] - 1.17)) };
+                try std.testing.expect(@sqrt(error_bound[0] * error_bound[0] + error_bound[1] * error_bound[1] + error_bound[2] * error_bound[2]) < 1e-5);
+            }
+        }
+        // Occurrences of one map still share one upload.
+        try std.testing.expect(shared[0] != null and shared[0].? == shared[1].?);
+    }
+}
+
+test "strict still refuses a declared precision that binary32 cannot store" {
+    const prep = @import("prepared_geometry.zig");
+    var file = try parser.parseBytes(a, distantPlates("1.E-9"), "distant-plates-fine.ifc");
+    defer file.deinit();
+    var report: diag.Report = .{ .mode = .strict };
+    try std.testing.expectError(error.IncompleteGeometry, native.buildReported(a, &file, prep.prepare_flag_scope_building | prep.prepare_flag_coordinate_to_origin, null, &report));
+    try std.testing.expectEqual(diag.Reason.invalid_geometry, report.failure.?);
+}
+
+test "products of one map keep their own stored frame when their precisions differ" {
+    const prep = @import("prepared_geometry.zig");
+    // The product read first decides neither frame. Its precision is 1e-5 or 1e-2.
+    inline for (.{ .{ "#3", "#9" }, .{ "#9", "#3" } }) |order| {
+        const source = comptime step.document("IFC4", &.{
+            metres,
+            "#1=IFCCARTESIANPOINT((0.,0.,0.));#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+            "#3=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);#9=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-2,#2,$);",
+            "#4=IFCDIRECTION((0.,0.,1.));#5=IFCDIRECTION((0.835088045850147,-0.550116311045385,0.));",
+            "#6=IFCCARTESIANPOINT((156.287618985928,12.2591534850505,13.4126084908072));",
+            "#7=IFCLOCALPLACEMENT($,#2);#8=IFCAXIS2PLACEMENT3D(#6,#4,#5);",
+            "#20=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.04,0.44);#21=IFCEXTRUDEDAREASOLID(#20,#8,#4,1.17);",
+            "#30=IFCSHAPEREPRESENTATION(#9,'Body','SweptSolid',(#21));#31=IFCREPRESENTATIONMAP(#2,#30);",
+            "#32=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#1,$,$);#33=IFCMAPPEDITEM(#31,#32);",
+            "#40=IFCSHAPEREPRESENTATION(" ++ order[0] ++ ",'Body','MappedRepresentation',(#33));",
+            "#41=IFCSHAPEREPRESENTATION(" ++ order[1] ++ ",'Body','MappedRepresentation',(#33));",
+            "#50=IFCPRODUCTDEFINITIONSHAPE($,$,(#40));#51=IFCPRODUCTDEFINITIONSHAPE($,$,(#41));",
+            "#60=IFCPLATE('a',$,$,$,$,#7,#50,$,$);#61=IFCPLATE('b',$,$,$,$,#7,#51,$,$);",
+        });
+        var file = try parser.parseBytes(a, source, "two-precisions.ifc");
+        defer file.deinit();
+        var report: diag.Report = .{ .mode = .strict };
+        var result = try native.buildReported(a, &file, prep.prepare_flag_scope_building | prep.prepare_flag_coordinate_to_origin | prep.prepare_flag_include_bounds, null, &report);
+        defer result.render_storage.deinit(a);
+        const s = result.render_storage;
+        try std.testing.expectEqual(2, s.instance_geometry_indices.len);
+        try std.testing.expect(s.instance_geometry_indices[0] != s.instance_geometry_indices[1]);
+        // Both are placed where they were authored.
+        for (s.instance_geometry_indices, 0..) |g, i| {
+            const bounds = s.geometry_bounds[6 * g ..][0..6];
+            const centre = [3]f64{ 156.287618985928, 12.2591534850505, 13.4126084908072 + 0.585 };
+            for (centre, 0..) |x, axis| {
+                const local = (@as(f64, bounds[axis]) + bounds[axis + 3]) / 2;
+                try std.testing.expectApproxEqAbs(x, local + s.instance_matrices[16 * i + 12 + axis] + s.model_origin[axis], 2e-5);
+            }
+        }
+    }
 }
