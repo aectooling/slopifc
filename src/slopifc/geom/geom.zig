@@ -1781,9 +1781,6 @@ fn buildMeshFromFaceted(
     f: taxonomy_mod.Faceted,
     error_out: ?*?absolute.Bound,
 ) error{ OutOfMemory, GeometryTooLarge, IncompleteGeometry }!?Mesh {
-    defer alloc.free(f.verts);
-    defer alloc.free(f.tris);
-    defer if (f.tri_faces.len != 0) alloc.free(f.tri_faces);
     if (f.verts_are_welded) return buildMeshFromIndexedFaceted(mesh_alloc, f, error_out);
     if (error_out) |out| out.* = .{ 0, 0, 0 };
     var valid: usize = 0;
@@ -4384,15 +4381,26 @@ fn mapBodyItemMeshWithBooleans(
             }
             return error.IncompleteGeometry;
         }
-        var ff = f orelse return null;
-        if (!isTriangulatedFaceSet(tn) and coplanar_recut.hasCandidateFaceted(ff.verts, ff.tris)) {
-            const unit_scale = @import("../units.zig").resolveLengthStrict(file) orelse 1.0;
-            if (coplanar_recut.recutFaceted(alloc, ff.verts, ff.tris, ff.tri_faces, unit_scale, cancellation) catch null) |recut| {
-                alloc.free(ff.tris);
-                ff.tris = recut;
-            }
-        }
-        var mesh = (try buildMeshFromFaceted(mesh_alloc, alloc, ff, error_out)) orelse return null;
+        var mesh = build: {
+            const source = f orelse return null;
+            defer alloc.free(source.verts);
+            defer alloc.free(source.tris);
+            defer if (source.tri_faces.len != 0) alloc.free(source.tri_faces);
+
+            // The per-master bump arena keeps every temporary until reset.
+            // Its first spill reserves almost 100 MiB. Return the optional
+            // adjacency tables to the mesh allocator as soon as the cut is
+            // known, including on cancellation or allocation failure.
+            var scratch = @import("../limited_allocator.zig").LimitedAllocator.init(mesh_alloc, 32 * 1024 * 1024);
+            const recut = if (!isTriangulatedFaceSet(tn) and coplanar_recut.hasCandidateFaceted(source.verts, source.tris)) cut: {
+                const unit_scale = @import("../units.zig").resolveLengthStrict(file) orelse 1.0;
+                break :cut coplanar_recut.recutFaceted(scratch.allocator(), source.verts, source.tris, source.tri_faces, unit_scale, cancellation) catch null;
+            } else null;
+            defer if (recut) |tris| scratch.allocator().free(tris);
+            var faces = source;
+            if (recut) |tris| faces.tris = tris;
+            break :build (try buildMeshFromFaceted(mesh_alloc, alloc, faces, error_out)) orelse return null;
+        };
         if (affine.reflected) reverseMeshOrientation(&mesh);
         if (surface_model) if (cut_host) |h| return finishHostMesh(mesh_alloc, openings_index, file, h, item, accum, mesh, placement, issues, quality, error_out, reduced_surface);
         return mesh;

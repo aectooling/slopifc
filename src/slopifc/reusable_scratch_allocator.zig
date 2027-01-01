@@ -11,8 +11,9 @@ pub const ReusableScratchAllocator = struct {
     child: std.mem.Allocator,
     limit_bytes: usize,
     chunk_bytes: usize,
-    /// The second chunk takes all that the limit leaves.
+    /// After the small working space, reserve the remaining limit in one block.
     rest_in_one: bool = false,
+    spill_bytes: usize = 0,
     chunks: std.ArrayListUnmanaged(Chunk) = .empty,
     current_chunk: usize = 0,
     retained_bytes: usize = 0,
@@ -40,7 +41,16 @@ pub const ReusableScratchAllocator = struct {
 
     /// An empty one with the same limits.
     pub fn sibling(self: *const ReusableScratchAllocator) ReusableScratchAllocator {
-        return .{ .child = self.child, .limit_bytes = self.limit_bytes, .chunk_bytes = self.chunk_bytes, .rest_in_one = self.rest_in_one };
+        return .{ .child = self.child, .limit_bytes = self.limit_bytes, .chunk_bytes = self.chunk_bytes, .rest_in_one = self.rest_in_one, .spill_bytes = self.spill_bytes };
+    }
+
+    /// Keep a smaller first chunk between products. The rest of its original
+    /// budget is available for a short spill before using the large block.
+    pub fn smallerSibling(self: *const ReusableScratchAllocator, first: usize) ReusableScratchAllocator {
+        var result = self.sibling();
+        result.chunk_bytes = std.math.clamp(first, 1, self.chunk_bytes);
+        if (self.rest_in_one) result.spill_bytes += self.chunk_bytes - result.chunk_bytes;
+        return result;
     }
 
     pub fn deinit(self: *ReusableScratchAllocator) void {
@@ -119,7 +129,12 @@ pub const ReusableScratchAllocator = struct {
         // Large allocations get a dedicated right-sized chunk. This prevents a
         // run of allocations just over half a standard chunk from wasting most
         // of the retained-byte budget on unusable tails.
-        const preferred_capacity = if (self.rest_in_one and self.chunks.items.len != 0)
+        // Only split the original prefix. A large request still has one
+        // contiguous block of the full work budget, even after a small spill.
+        const preferred_capacity = if (self.chunks.items.len == 1 and
+            self.retained_bytes == self.chunk_bytes and required <= self.spill_bytes)
+            self.spill_bytes
+        else if (self.rest_in_one and self.chunks.items.len != 0)
             remaining
         else if (required > self.chunk_bytes / 2)
             required
@@ -266,4 +281,24 @@ test "reusable scratch allocator resets without releasing chunks" {
     const reused = try allocator.alloc(u8, 24);
     try std.testing.expectEqual(first.ptr, reused.ptr);
     try std.testing.expectEqual(@as(usize, 48), scratch.high_water_bytes);
+}
+
+test "smaller siblings spend only the original prefix on short spills" {
+    const parent = ReusableScratchAllocator.initInTwo(std.testing.allocator, 1024, 64);
+    var scratch = parent.smallerSibling(16);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    scratch.restart();
+    _ = try a.alloc(u8, 16);
+    _ = try a.alloc(u8, 17);
+    try std.testing.expectEqual(@as(usize, 64), scratch.retained_bytes);
+    _ = try a.alloc(u8, 1024);
+    try std.testing.expectEqual(parent.limit_bytes, scratch.retained_bytes);
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 1));
+
+    scratch.restart();
+    try std.testing.expectEqual(@as(usize, 16), scratch.retained_bytes);
+    _ = try a.alloc(u8, 1024);
+    try std.testing.expectEqual(@as(usize, 2), scratch.chunks.items.len);
 }

@@ -535,9 +535,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 masters: mesh_cache.Masters,
 
                 fn init(self: *const Walker, arena: *ReusableScratchAllocator) Scratch {
-                    var masters = arena.sibling();
-                    // Few need much, and every thread keeps its first chunk.
-                    masters.chunk_bytes = @max(masters.chunk_bytes / 4, 1);
+                    // Keep only a quarter of the usual first chunk per worker.
+                    const masters = arena.smallerSibling(arena.chunk_bytes / 4);
                     return .{ .arena = arena, .masters = .{ .arena = masters, .meshes = self.shared } };
                 }
             };
