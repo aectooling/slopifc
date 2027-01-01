@@ -499,38 +499,110 @@ pub const StructuralScanner = struct {
             if (byte != '/') return .{ .byte = byte, .offset = offset };
         }
     }
+};
 
-    /// Inside an aggregate only parentheses affect its end. Dense coordinates,
-    /// normals and indices can span megabytes, so pass whole blocks of them.
-    /// Stops after the parenthesis that brings `depth` to zero. Leaves the
-    /// first block with a possible string, binary or comment, and a tail
-    /// shorter than a block, to `next` or `nextTrusted`, which continue as if
-    /// they had returned every item before it. `depth` must not be zero.
-    pub fn skipNested(self: *StructuralScanner, depth: *usize) void {
-        if (comptime std.simd.suggestVectorLength(u8) == null) return;
-        const Block = @Vector(16, u8);
-        while (self.buf.len - self.pos >= 16) : (self.pos += 16) {
-            const bytes: Block = self.buf[self.pos..][0..16].*;
-            if (@reduce(.Or, (bytes == @as(Block, @splat('\''))) |
-                (bytes == @as(Block, @splat('"'))) |
-                (bytes == @as(Block, @splat('/'))))) return;
-            var parens: u16 = @bitCast((bytes == @as(Block, @splat('('))) |
-                (bytes == @as(Block, @splat(')'))));
-            while (parens != 0) : (parens &= parens - 1) {
-                const pos = self.pos + @ctz(parens);
-                if (self.buf[pos] == '(') {
-                    depth.* += 1;
-                } else {
-                    depth.* -= 1;
-                    if (depth.* == 0) {
-                        self.pos = pos + 1;
-                        return;
-                    }
-                }
+const use_blocks = std.simd.suggestVectorLength(u8) != null;
+
+/// One bit for each of the 16 bytes of `text` from `pos` that is in `set`, the
+/// first byte in bit zero on every target. `text` has at least 16 bytes: near
+/// its end the load starts earlier, so it never leaves `text`.
+inline fn blockMask(text: []const u8, pos: usize, comptime set: []const u8) u16 {
+    const Block = @Vector(16, u8);
+    const whole = text.len - pos >= 16;
+    const bytes: Block = text[if (whole) pos else text.len - 16..][0..16].*;
+    var found: @Vector(16, bool) = @splat(false);
+    inline for (set) |byte| found |= bytes == @as(Block, @splat(byte));
+    const bits: u16 = @bitCast(found);
+    return if (whole) bits else bits >> @intCast(16 - (text.len - pos));
+}
+
+/// Where the value at `start` ends: at the comma after it, at the parenthesis
+/// that closes the list around it, or at `text.len`. Null leaves the decision
+/// to `StructuralScanner`: for a short text, a binary, a comment, anything
+/// unterminated, and for a string unless the text is `trusted`.
+pub fn valueEnd(text: []const u8, start: usize, comptime trusted: bool) ?usize {
+    if (!use_blocks or text.len < 16) return null;
+    var pos = start;
+    scan: while (pos < text.len) {
+        var found = blockMask(text, pos, ",()'\"/");
+        while (found != 0) : (found &= found - 1) {
+            const at = pos + @ctz(found);
+            switch (text[at]) {
+                ',', ')' => return at,
+                '(' => pos = (listEnd(text, at + 1, trusted) orelse return null) + 1,
+                '\'' => pos = if (trusted) stringEnd(text, at) orelse return null else return null,
+                '/' => {
+                    if (at + 1 < text.len and text[at + 1] == '*') return null;
+                    continue;
+                },
+                else => return null,
             }
+            continue :scan;
+        }
+        pos += 16;
+    }
+    return text.len;
+}
+
+/// The parenthesis that closes the list whose first byte is at `start`. Dense
+/// coordinates and indices can span megabytes, so only parentheses count here.
+/// Null as for `valueEnd`, and when the list does not end.
+pub fn listEnd(text: []const u8, start: usize, comptime trusted: bool) ?usize {
+    if (!use_blocks or text.len < 16) return null;
+    var pos = start;
+    var depth: usize = 1;
+    // Numbers and references, until the first other byte or the last stretch.
+    const Long = @Vector(64, u8);
+    while (pos < text.len and text.len - pos >= 64) : (pos += 64) {
+        const bytes: Long = text[pos..][0..64].*;
+        if (@reduce(.Or, (bytes == @as(Long, @splat('\''))) |
+            (bytes == @as(Long, @splat('"'))) |
+            (bytes == @as(Long, @splat('/'))))) break;
+        var parens: u64 = @bitCast((bytes == @as(Long, @splat('('))) |
+            (bytes == @as(Long, @splat(')'))));
+        while (parens != 0) : (parens &= parens - 1) {
+            const at = pos + @ctz(parens);
+            if (text[at] == '(') depth += 1 else depth -= 1;
+            if (depth == 0) return at;
         }
     }
-};
+    scan: while (pos < text.len) {
+        var found = blockMask(text, pos, "()'\"/");
+        while (found != 0) : (found &= found - 1) {
+            const at = pos + @ctz(found);
+            switch (text[at]) {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if (depth == 0) return at;
+                },
+                '\'' => {
+                    pos = if (trusted) stringEnd(text, at) orelse return null else return null;
+                    continue :scan;
+                },
+                '/' => if (at + 1 < text.len and text[at + 1] == '*') return null,
+                else => return null,
+            }
+        }
+        pos += 16;
+    }
+    return null;
+}
+
+/// The offset after the string that opens at `quote`. `text` has a block.
+inline fn stringEnd(text: []const u8, quote: usize) ?usize {
+    var pos = quote + 1;
+    while (pos < text.len) {
+        const found = blockMask(text, pos, "'");
+        if (found == 0) {
+            pos += 16;
+            continue;
+        }
+        const at = pos + @ctz(found);
+        pos = doubledQuoteEnd(text, at) orelse return at + 1;
+    }
+    return null;
+}
 
 /// Given `quote` at `'\''` inside a STEP string, returns the offset right after
 /// a doubled apostrophe (`''`, skipping any raw CR/LF octets between the two
@@ -650,24 +722,24 @@ pub fn identRunLen(buf: []const u8, pos: usize) usize {
 
 /// Offset of the first byte from `pos` that ends a STEP string or needs
 /// decoding, or `buf.len`.
-fn plainStringEnd(buf: []const u8, pos: usize) usize {
+pub fn plainStringEnd(buf: []const u8, pos: usize) usize {
+    return findAny(buf, pos, "'\\\r\n");
+}
+
+/// Offset of the first byte from `pos` that is in `set`, or `text.len`.
+pub inline fn findAny(text: []const u8, pos: usize, comptime set: []const u8) usize {
     var i = pos;
-    if (use_simd) {
-        const Block = @Vector(16, u8);
-        while (buf.len - i >= 16) : (i += 16) {
-            const bytes: Block = buf[i..][0..16].*;
-            const stops: u16 = @bitCast((bytes == @as(Block, @splat('\''))) |
-                (bytes == @as(Block, @splat('\\'))) |
-                (bytes == @as(Block, @splat('\r'))) |
-                (bytes == @as(Block, @splat('\n'))));
-            if (stops != 0) return i + @ctz(stops);
+    if (use_blocks and text.len >= 16) {
+        while (i < text.len) : (i += 16) {
+            const found = blockMask(text, i, set);
+            if (found != 0) return i + @ctz(found);
         }
+        return text.len;
     }
-    while (i < buf.len) : (i += 1) switch (buf[i]) {
-        '\'', '\\', '\r', '\n' => break,
-        else => {},
-    };
-    return i;
+    while (i < text.len) : (i += 1) {
+        inline for (set) |byte| if (text[i] == byte) return i;
+    }
+    return text.len;
 }
 
 /// Scalar digit run length from `pos`.
@@ -774,7 +846,8 @@ const exact_pow10 = [23]f64{
 /// integer significand fits in 53 bits and whose effective base-10 exponent is
 /// within [-22, 22]. Because both the significand and 10^|exp| are represented
 /// exactly in f64, a single IEEE-754 mul or div is guaranteed bit-identical to
-/// exact round-to-nearest-even conversion. Advances `pos` past the parsed
+/// exact round-to-nearest-even conversion. Coordinates often have 17 to 19 digits;
+/// `divPow10` rounds those as exactly. Advances `pos` past the parsed
 /// prefix on success, or returns null when fallback to `std.fmt.parseFloat` is needed.
 pub inline fn parseF64ExactPrefix(text: []const u8, pos: *usize) ?f64 {
     var is_real = false;
@@ -785,75 +858,24 @@ pub inline fn parseF64ExactPrefix(text: []const u8, pos: *usize) ?f64 {
 inline fn parseExactPrefix(text: []const u8, pos: *usize, is_real: *bool) ?f64 {
     var i = pos.*;
     if (i >= text.len) return null;
-    var neg = false;
-    if (text[i] == '-') {
-        neg = true;
-        i += 1;
-    } else if (text[i] == '+') {
-        i += 1;
-    }
+    const neg = text[i] == '-';
+    if (neg or text[i] == '+') i += 1;
 
+    var significand: u64 = 0;
     const int_start = i;
-    const int_limit = @min(text.len, i + 9);
-    var m32: u32 = 0;
-    while (i < int_limit) : (i += 1) {
-        const d = text[i] -% '0';
-        if (d > 9) break;
-        m32 = m32 * 10 + d;
-    }
-    var wide = false;
-    var m64: u64 = 0;
-    const max_exact_mantissa: u64 = (1 << 53) - 1;
-    const safe_mul10_limit: u64 = max_exact_mantissa / 10;
-    if (i == int_limit and i < text.len and (text[i] -% '0') <= 9) {
-        wide = true;
-        m64 = m32;
-        while (i < text.len) : (i += 1) {
-            const d = text[i] -% '0';
-            if (d > 9) break;
-            if (m64 > safe_mul10_limit) return null;
-            const next_m = m64 * 10 + d;
-            if (next_m > max_exact_mantissa) return null;
-            m64 = next_m;
-        }
-    }
-    const int_digits = i - int_start;
-    var frac_digits: usize = 0;
+    i = addDigits(text, i, &significand) orelse return null;
+    var digits = i - int_start;
     var exp10: i32 = 0;
-
     if (i < text.len and text[i] == '.') {
         is_real.* = true;
-        i += 1;
-        const frac_start = i;
-        if (!wide) {
-            const rem = 9 - int_digits;
-            const frac_limit = @min(text.len, i + rem);
-            while (i < frac_limit) : (i += 1) {
-                const d = text[i] -% '0';
-                if (d > 9) break;
-                m32 = m32 * 10 + d;
-            }
-            if (i == frac_limit and i < text.len and (text[i] -% '0') <= 9) {
-                wide = true;
-                m64 = m32;
-            }
-        }
-        if (wide) {
-            while (i < text.len) : (i += 1) {
-                const d = text[i] -% '0';
-                if (d > 9) break;
-                if (m64 > safe_mul10_limit) return null;
-                const next_m = m64 * 10 + d;
-                if (next_m > max_exact_mantissa) return null;
-                m64 = next_m;
-            }
-        }
-        frac_digits = i - frac_start;
+        const frac_start = i + 1;
+        i = addDigits(text, frac_start, &significand) orelse return null;
+        const frac_digits = i - frac_start;
         if (frac_digits > 1000) return null;
+        digits += frac_digits;
         exp10 = -@as(i32, @intCast(frac_digits));
     }
-
-    if ((int_digits | frac_digits) == 0) return null;
+    if (digits == 0) return null;
 
     if (i < text.len and (text[i] == 'e' or text[i] == 'E')) {
         is_real.* = true;
@@ -878,22 +900,107 @@ inline fn parseExactPrefix(text: []const u8, pos: *usize, is_real: *bool) ?f64 {
         exp10 += if (exp_neg) -parsed_exp else parsed_exp;
     }
 
-    const is_zero = if (wide) m64 == 0 else m32 == 0;
-    if (is_zero) {
-        pos.* = i;
-        return if (neg) -@as(f64, 0.0) else @as(f64, 0.0);
-    }
-    if (exp10 < -22 or exp10 > 22) return null;
-
-    const f: f64 = if (wide) @floatFromInt(m64) else @floatFromInt(m32);
-    const val = if (exp10 == 0)
-        f
-    else if (exp10 > 0)
-        f * exact_pow10[@intCast(exp10)]
+    const value: f64 = if (significand == 0)
+        0
+    else if (significand < 1 << 53 and exp10 >= -22 and exp10 <= 22) exact: {
+        const f: f64 = @floatFromInt(@as(i64, @intCast(significand)));
+        break :exact if (exp10 > 0)
+            f * exact_pow10[@intCast(exp10)]
+        else
+            f / exact_pow10[@intCast(-exp10)];
+    } else if (is_real.* and exp10 < 0 and exp10 >= -max_scale)
+        divPow10(significand, @intCast(-exp10)) orelse return null
     else
-        f / exact_pow10[@intCast(-exp10)];
+        return null;
     pos.* = i;
-    return if (neg) -val else val;
+    return if (neg) -value else value;
+}
+
+/// Append the decimal digits at `start` to `value` and return their end.
+/// Null when the result may not fit.
+inline fn addDigits(text: []const u8, start: usize, value: *u64) ?usize {
+    var i = start;
+    while (true) {
+        const run = leadingDigits(loadEight(text, i));
+        if (value.* > append_limit[run.len]) return null;
+        value.* = value.* * append_scale[run.len] + run.value;
+        i += run.len;
+        if (run.len < 8) return i;
+    }
+}
+
+const append_scale = [9]u64{ 1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8 };
+/// The largest value to which that many digits can be appended.
+const append_limit: [9]u64 = blk: {
+    var limits: [9]u64 = undefined;
+    for (&limits, append_scale) |*limit, scale| limit.* = (std.math.maxInt(u64) - (scale - 1)) / scale;
+    break :blk limits;
+};
+
+/// Eight bytes at `i`, the first one lowest, with zeros after the text.
+inline fn loadEight(text: []const u8, i: usize) u64 {
+    if (text.len - i >= 8) return std.mem.readInt(u64, text[i..][0..8], .little);
+    return loadTail(text, i);
+}
+
+fn loadTail(text: []const u8, i: usize) u64 {
+    var bytes: u64 = 0;
+    for (text[i..], 0..) |c, n| bytes |= @as(u64, c) << @intCast(n * 8);
+    return bytes;
+}
+
+/// The digits that eight bytes start with, without a branch on their number.
+inline fn leadingDigits(bytes: u64) struct { len: usize, value: u64 } {
+    const ones: u64 = 0x0101_0101_0101_0101;
+    const x = bytes ^ (ones * '0');
+    // The top bit of each byte above nine. A carry can only reach bytes after
+    // the first of them, and only that first one counts.
+    const others = ((x +% ones * 0x76) | x) & (ones * 0x80);
+    const len: usize = @ctz(others) / 8;
+    // Shift the digits to the end, behind zeros. In two halves, as the whole
+    // shift is 64 without digits.
+    const half: u6 = @intCast(32 - len * 4);
+    var v = x << half << half;
+    v = v *% 10 +% (v >> 8);
+    const pairs: u64 = 0x0000_00ff_0000_00ff;
+    v = ((v & pairs) *% (100 + (1_000_000 << 32)) +% ((v >> 16) & pairs) *% (1 + (10_000 << 32))) >> 32;
+    return .{ .len = len, .value = v };
+}
+
+const max_scale = 27;
+const Reciprocal = struct { factor: u64, bits: u8 };
+/// For 10^1 and up, where the power has `bits` bits: 2^(63 + bits) divided by
+/// it and rounded down. Every factor has its top bit set.
+const reciprocals: [max_scale]Reciprocal = blk: {
+    var table: [max_scale]Reciprocal = undefined;
+    var power = 10;
+    var bits = 1;
+    for (&table) |*entry| {
+        while (power >= 1 << bits) bits += 1;
+        entry.* = .{ .factor = (1 << (63 + bits)) / power, .bits = bits };
+        power *= 10;
+    }
+    break :blk table;
+};
+
+/// `significand` / 10^n rounded to the nearest float. Null for the one value
+/// in about a thousand that is too near the middle of two floats to tell.
+inline fn divPow10(significand: u64, n: usize) ?f64 {
+    const reciprocal = reciprocals[n - 1];
+    const shift: u6 = @intCast(@clz(significand));
+    const product = @as(u128, significand << shift) * reciprocal.factor;
+    // Both factors have their top bit set, so this is at least 2^62. Rounding
+    // the reciprocal and dropping the low half each lose less than one: the
+    // exact quotient is in [high, high + 2).
+    const high: u64 = @intCast(product >> 64);
+    const drop: u6 = @intCast(11 - @clz(high));
+    const half = @as(u64, 1) << (drop - 1);
+    const rest = high & (2 * half - 1);
+    if (rest == half or rest == half - 1) return null;
+    const mantissa: i64 = @intCast((high >> drop) + @intFromBool(rest > half));
+    const exponent = @as(i32, drop) + 1 - shift - reciprocal.bits;
+    const scale: f64 = @bitCast(@as(u64, @intCast(1023 + exponent)) << 52);
+    return @as(f64, @floatFromInt(mantissa)) * scale;
 }
 
 pub fn parseF64ExactFast(s: []const u8) ?f64 {
@@ -1231,46 +1338,114 @@ test "structural scans match a byte-at-a-time model for every byte" {
     }
 }
 
-test "passing nested blocks keeps the depth and every later item" {
-    const plain = [_][]const u8{ "(", ")", ")", ",", "#12,", " ", "0.123456789,", "(1.,2.,3.),(4.,5.,6.)," };
-    const special = [_][]const u8{ "'),('", "/*)(*/", "/", "\"0F\"", "'" };
+fn modelEnd(text: []const u8, is_list: bool) ?usize {
+    var model: ModelScanner = .{ .buf = text };
+    var depth: usize = 0;
+    while (model.next() catch return null) |item| switch (item.byte) {
+        '(' => depth += 1,
+        ')' => {
+            if (depth == 0) return item.offset;
+            depth -= 1;
+        },
+        ',' => if (depth == 0 and !is_list) return item.offset,
+        else => {},
+    };
+    return if (depth == 0 and !is_list) text.len else null;
+}
+
+test "value and list ends are where the scanner finds them" {
+    const plain = [_][]const u8{ "(", ")", "),", ",", "#12,", " ", "0.123456789,", "(1.,2.,3.),(4.,5.,6.)," };
+    const special = [_][]const u8{ "'),('", "'a''b'", "'(\n'", "/*)(*/", "/", "\"0F\"", "'" };
     var prng: std.Random.DefaultPrng = .init(0xb10c);
     const random = prng.random();
     var buffer: [1024]u8 = undefined;
-    var closed: usize = 0;
-    for (0..20_000) |_| {
+    var found: usize = 0;
+    for (0..40_000) |_| {
         var writer: std.Io.Writer = .fixed(&buffer);
-        try writer.writeByte('(');
         for (0..random.uintLessThan(usize, 24)) |_| {
             const pieces: []const []const u8 = if (random.uintLessThan(u8, 12) == 0) &special else &plain;
             try writer.writeAll(pieces[random.uintLessThan(usize, pieces.len)]);
         }
         const text = writer.buffered();
         errdefer std.debug.print("text: {s}\n", .{text});
-
-        var scanner = StructuralScanner.init(text, 1);
-        var depth: usize = 1;
-        scanner.skipNested(&depth);
-        // Only bytes outside strings and comments are passed.
-        var passed: ModelScanner = .{ .buf = text[0..scanner.pos], .pos = 1 };
-        var model_depth: usize = 1;
-        while (try passed.next()) |item| {
-            try std.testing.expect(model_depth != 0);
-            if (item.byte == '(') model_depth += 1;
-            if (item.byte == ')') model_depth -= 1;
-        }
-        try std.testing.expectEqual(model_depth, depth);
-        if (depth == 0) {
-            closed += 1;
-            try std.testing.expectEqual(')', text[scanner.pos - 1]);
-        }
-        var model: ModelScanner = .{ .buf = text, .pos = scanner.pos };
-        while (true) {
-            const expected = model.next() catch null;
-            try std.testing.expectEqual(expected, scanner.nextTrusted());
-            if (expected == null) break;
+        inline for (.{ false, true }) |is_list| {
+            const expected = modelEnd(text, is_list);
+            const end = if (is_list) listEnd else valueEnd;
+            if (end(text, 0, true)) |at| {
+                try std.testing.expectEqual(expected, at);
+                found += 1;
+                const quoted = std.mem.indexOfScalar(u8, text[0..at], '\'') != null;
+                try std.testing.expectEqual(if (quoted) null else expected, end(text, 0, false));
+            } else if (use_blocks and text.len >= 16 and std.mem.indexOfAny(u8, text, "/\"") == null) {
+                // Only an unusual value is left to the scanner.
+                try std.testing.expectEqual(null, expected);
+            }
         }
     }
-    // Without vectors nothing is passed and the scan above does all the work.
-    if (std.simd.suggestVectorLength(u8) != null) try std.testing.expect(closed > 1000);
+    if (use_blocks) try std.testing.expect(found > 20_000);
+}
+
+/// Digits for a u64 but not for a float, with a fraction and no exponent.
+fn isWide(number: []const u8) bool {
+    const digits = std.mem.trimStart(u8, number, "+-");
+    const point = std.mem.indexOfScalar(u8, digits, '.') orelse return false;
+    return digits.len >= 18 and digits.len <= 20 and point + 1 < digits.len and
+        std.mem.indexOfScalar(u8, digits, 'E') == null;
+}
+
+test "the exact number prefix is what std.fmt.parseFloat reads" {
+    var prng: std.Random.DefaultPrng = .init(0xf10a7);
+    const random = prng.random();
+    var buffer: [96]u8 = undefined;
+    var wide: usize = 0;
+    var total: usize = 0;
+    for (0..200_000) |round| {
+        var writer: std.Io.Writer = .fixed(&buffer);
+        if (random.boolean()) try writer.writeByte(if (random.boolean()) '-' else '+');
+        if (round % 8 == 0) {
+            // Exactly between two floats, which rounds to the even one.
+            const middle = (@as(u64, 1) << 53) + 2 * random.uintLessThan(u64, 1 << 40) + 1;
+            try writer.print("{d}.{s}", .{ middle, ([_][]const u8{ "0", "00", "000", "001" })[random.uintLessThan(usize, 4)] });
+        } else {
+            for (0..random.intRangeAtMost(usize, 1, if (round % 3 == 0) 20 else 6)) |_| try writer.writeByte(random.intRangeAtMost(u8, '0', '9'));
+            if (random.uintLessThan(u8, 8) != 0) {
+                try writer.writeByte('.');
+                const zeros = if (round % 5 == 0) random.uintLessThan(usize, 12) else 0;
+                try writer.splatByteAll('0', zeros);
+                for (0..random.uintLessThan(usize, 20)) |_| try writer.writeByte(random.intRangeAtMost(u8, '0', '9'));
+                if (random.uintLessThan(u8, 4) == 0) try writer.print("E{d}", .{random.intRangeAtMost(i32, -30, 30)});
+            }
+        }
+        const number = writer.buffered();
+        // With nothing, a delimiter or more than a block after the number.
+        const tails = [_][]const u8{ "", ",", ")", ",1.,2.);\n#9=" };
+        const tail = tails[random.uintLessThan(usize, tails.len)];
+        try writer.writeAll(tail);
+        errdefer std.debug.print("number: {s} tail: {s}\n", .{ number, tail });
+        if (round % 8 != 0) total += @intFromBool(isWide(number));
+        var pos: usize = 0;
+        const value = parseF64ExactPrefix(writer.buffered(), &pos) orelse {
+            try std.testing.expectEqual(0, pos);
+            continue;
+        };
+        try std.testing.expectEqual(number.len, pos);
+        const expected = try std.fmt.parseFloat(f64, number);
+        try std.testing.expectEqual(@as(u64, @bitCast(expected)), @as(u64, @bitCast(value)));
+        if (round % 8 != 0) wide += @intFromBool(isWide(number));
+    }
+    // Nearly every number with more digits than a float holds converts here.
+    try std.testing.expect(total > 10_000 and total - wide < total / 200);
+}
+
+test "leading digits of every length before every kind of byte" {
+    const after = [_]u8{ 0, ' ', ',', ')', '.', '/', ':', 'E', 0x7f, 0x80, 0x8a, 0xb0, 0xff };
+    for (0..9) |len| for (after) |c| {
+        var bytes: [8]u8 = @splat('7');
+        for (bytes[0..len], 1..) |*digit, n| digit.* = '0' + @as(u8, @intCast(n));
+        if (len < 8) bytes[len] = c;
+        const run = leadingDigits(std.mem.readInt(u64, &bytes, .little));
+        try std.testing.expectEqual(len, run.len);
+        try std.testing.expectEqual(parseU64Decimal(bytes[0..len]) orelse 0, run.value);
+        try std.testing.expectEqual(run, leadingDigits(loadEight(bytes[0..len], 0)));
+    };
 }

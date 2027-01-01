@@ -94,7 +94,7 @@ pub const Attachments = struct {
     }
 
     pub fn bytes(self: *const Attachments) usize {
-        return self.edges.len * @sizeOf(Edge) + (self.targets.bit_length + 7) / 8;
+        return self.edges.len * @sizeOf(Edge) + @divCeil(self.targets.bit_length, 8);
     }
 
     pub fn contains(self: *const Attachments, slot: u32) bool {

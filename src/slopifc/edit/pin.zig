@@ -293,7 +293,7 @@ pub fn estimateBytes(host: Host) u64 {
     const o = host.overlay orelse return total;
     const chunks = o.arena.chunks.items.len;
     total += chunks * @sizeOf(storage.Chunk);
-    if (o.touched.bit_length != 0) total += (std.math.divCeil(usize, o.touched.bit_length, @bitSizeOf(usize)) catch unreachable) * @sizeOf(usize) + @sizeOf(usize);
+    if (o.touched.bit_length != 0) total += @divCeil(o.touched.bit_length, @bitSizeOf(usize)) * @sizeOf(usize) + @sizeOf(usize);
     total += mapBytes(u32, edit.State, &o.touched_map);
     total += mapBytes(u32, edit.State, &o.bulk_overrides);
     total += o.appended.items.len * @sizeOf(edit.State);

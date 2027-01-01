@@ -238,7 +238,7 @@ pub const Index = struct {
         const n = base.store.count();
         const by_id = base.store.max_express_id <= @as(u64, n) * 2 + 1024;
         const keys: usize = if (by_id) @intCast(base.store.max_express_id + 1) else n;
-        const words = (keys + 31) / 32;
+        const words = @divCeil(keys, 32);
         const blocks = words;
         const Schema = @import("../schema/metadata.zig").Schema;
         const kind_capacity = comptime @max(Schema.ifc2x3.entityCount(), Schema.ifc4.entityCount(), Schema.ifc4x3_add2.entityCount());
@@ -363,7 +363,7 @@ pub const Index = struct {
             self.ranks[w] = rank;
             rank += @popCount(word);
         }
-        const has_edge = try a.alloc(u32, (n + 31) / 32);
+        const has_edge = try a.alloc(u32, @divCeil(n, 32));
         defer a.free(has_edge);
         @memset(has_edge, 0);
         var highest: u64 = base.store.max_express_id;

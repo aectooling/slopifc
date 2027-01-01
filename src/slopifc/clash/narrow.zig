@@ -845,7 +845,7 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
     var tri_closed_bits: []u8 = &.{};
     errdefer if (tri_closed_bits.len != 0) cache_alloc.free(tri_closed_bits);
     if (any_closed and (!all_closed or any_dropped_cancelled)) {
-        tri_closed_bits = try cache_alloc.alloc(u8, (tri_count + 7) / 8);
+        tri_closed_bits = try cache_alloc.alloc(u8, @divCeil(tri_count, 8));
         @memset(tri_closed_bits, 0);
         for (0..tri_count) |ti| {
             if (!tri_valid[ti]) continue;
@@ -857,7 +857,7 @@ noinline fn buildComponentsOpts(cache_alloc: std.mem.Allocator, scratch: std.mem
     var tri_cancelled_bits: []u8 = &.{};
     errdefer if (tri_cancelled_bits.len != 0) cache_alloc.free(tri_cancelled_bits);
     if (any_dropped_cancelled) {
-        tri_cancelled_bits = try cache_alloc.alloc(u8, (tri_count + 7) / 8);
+        tri_cancelled_bits = try cache_alloc.alloc(u8, @divCeil(tri_count, 8));
         @memset(tri_cancelled_bits, 0);
         for (0..tri_count) |ti| {
             if (tri_cancelled[ti]) {

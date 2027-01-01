@@ -174,15 +174,12 @@ fn scanNumber(t: []const u8) ?Value {
 
 /// Index of the `)` closing the `(` at `open`, ignoring parens inside strings.
 fn matchingParen(t: []const u8, open: usize) ?usize {
+    if (Tokenizer_.listEnd(t, open + 1, true)) |close| return close;
     var depth: usize = 0;
     var scanner = Tokenizer_.StructuralScanner.init(t, open);
     while (scanner.nextTrusted()) |item| {
         if (item.byte == '(') {
             depth += 1;
-            if (depth == 1) {
-                scanner.skipNested(&depth);
-                if (depth == 0) return scanner.pos - 1;
-            }
         } else if (item.byte == ')') {
             depth -= 1;
             if (depth == 0) return item.offset;
@@ -209,38 +206,26 @@ pub const ElementIterator = struct {
         return .{ .text = trimmed, .done = tokens.position() == trimmed.len };
     }
 
-    fn skipNested(self: *ElementIterator, scanner: *Tokenizer_.StructuralScanner, depth: *usize) void {
-        scanner.skipNested(depth);
-        // Keep the cursor on the last structural byte even when a partial
-        // block is followed by an invalid string, binary or comment.
-        if (depth.* == 0) {
-            self.pos = scanner.pos;
-            return;
-        }
-        var end = scanner.pos;
-        while (end > self.pos) : (end -= 1) {
-            switch (self.text[end - 1]) {
-                '#', ';', ',', '(', ')' => {
-                    self.pos = end;
-                    break;
-                },
-                else => {},
-            }
-        }
+    /// The element that ends at `end`, at a comma or the end of the text.
+    fn take(self: *ElementIterator, end: usize) []const u8 {
+        const element = self.text[self.pos..end];
+        self.done = end == self.text.len;
+        self.pos = if (self.done) end else end + 1;
+        return element;
     }
 
     pub fn next(self: *ElementIterator) ?[]const u8 {
         if (self.done) return null;
         const start = self.pos;
+        if (Tokenizer_.valueEnd(self.text, start, true)) |end| {
+            if (end == self.text.len or self.text[end] == ',') return self.take(end);
+        }
         var depth: usize = 0;
         var scanner = Tokenizer_.StructuralScanner.init(self.text, self.pos);
         while (scanner.nextTrusted()) |item| {
             self.pos = item.offset + 1;
             switch (item.byte) {
-                '(' => {
-                    depth += 1;
-                    if (depth == 1) self.skipNested(&scanner, &depth);
-                },
+                '(' => depth += 1,
                 // A stray ')' means malformed input; clamp instead of trapping.
                 ')' => depth -|= 1,
                 ',' => if (depth == 0) {
@@ -258,15 +243,19 @@ pub const ElementIterator = struct {
     pub fn nextChecked(self: *ElementIterator) !?[]const u8 {
         if (self.done) return null;
         const start = self.pos;
+        if (Tokenizer_.valueEnd(self.text, start, false)) |end| {
+            if (end == self.text.len or self.text[end] == ',') {
+                const element = self.take(end);
+                self.scanned_bytes += self.pos - start;
+                return element;
+            }
+        }
         var depth: usize = 0;
         var scanner = Tokenizer_.StructuralScanner.init(self.text, self.pos);
         while (try scanner.next()) |item| {
             self.pos = item.offset + 1;
             switch (item.byte) {
-                '(' => {
-                    depth += 1;
-                    if (depth == 1) self.skipNested(&scanner, &depth);
-                },
+                '(' => depth += 1,
                 ')' => {
                     if (depth == 0) return error.MalformedToken;
                     depth -= 1;
