@@ -2699,6 +2699,146 @@ test "adaptive coarsening records chord_error_metres in diagnostics and JSON (#3
     }
 }
 
+test "IfcTriangulatedFaceSet opening with omitted Closed cuts when watertight and refuses open sheets" {
+    const full = @import("geom.zig");
+    // 1) Watertight TFS opening with Closed=$ cuts exact volume in strict mode.
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const wall = try m.box(.{ 0, 0, 0 }, .{ 4, 0.2, 3 });
+        const pts = try m.add("IFCCARTESIANPOINTLIST3D(((1.,-0.5,1.),(2.,-0.5,1.),(2.,0.7,1.),(1.,0.7,1.),(1.,-0.5,2.),(2.,-0.5,2.),(2.,0.7,2.),(1.,0.7,2.)))", .{});
+        const cutter = try m.add("IFCTRIANGULATEDFACESET(#{d},$,$,((4,3,2),(4,2,1),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)),$)", .{pts});
+        const host = try m.wall(wall, &.{cutter});
+        const res = try m.prepare(host, .strict);
+        try testing.expectEqual(@as(?Detail, null), res.detail);
+        try testing.expectApproxEqAbs(@as(f64, 4.0 * 0.2 * 3.0 - 1.0 * 0.2 * 1.0), res.volume, 1e-5);
+    }
+    // 2) Disjoint watertight TFS opening with Closed=$ reports opening_no_intersection.
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const wall = try m.box(.{ 0, 0, 0 }, .{ 4, 0.2, 3 });
+        const pts = try m.add("IFCCARTESIANPOINTLIST3D(((10.,-0.5,1.),(11.,-0.5,1.),(11.,0.7,1.),(10.,0.7,1.),(10.,-0.5,2.),(11.,-0.5,2.),(11.,0.7,2.),(10.,0.7,2.)))", .{});
+        const cutter = try m.add("IFCTRIANGULATEDFACESET(#{d},$,$,((4,3,2),(4,2,1),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)),$)", .{pts});
+        const host = try m.wall(wall, &.{cutter});
+        const res = try m.prepare(host, .best_effort);
+        try testing.expectEqual(@as(?Detail, .opening_no_intersection), res.detail);
+        try testing.expectApproxEqAbs(@as(f64, 4.0 * 0.2 * 3.0), res.volume, 1e-5);
+    }
+    // 3) Open single-triangle TFS opening with Closed=$ still reports unsupported_opening
+    //    when intersecting and opening_no_intersection when disjoint.
+    for ([_]bool{ false, true }) |disjoint| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const wall = try m.box(.{ 0, 0, 0 }, .{ 4, 0.2, 3 });
+        const pts = if (disjoint)
+            try m.add("IFCCARTESIANPOINTLIST3D(((10.,0.,1.),(11.,0.,1.),(10.,0.,2.)))", .{})
+        else
+            try m.add("IFCCARTESIANPOINTLIST3D(((1.,0.1,1.),(2.,0.1,1.),(1.,0.1,2.)))", .{});
+        const sheet = try m.add("IFCTRIANGULATEDFACESET(#{d},$,$,((1,2,3)),$)", .{pts});
+        const host = try m.wall(wall, &.{sheet});
+        var file = try m.parse();
+        defer file.deinit();
+        var ctx = try full.PreparationContext.init(testing.allocator, &file);
+        defer ctx.deinit();
+        var records: [8]geom.diagnostic.Record = undefined;
+        var report: geom.diagnostic.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+        const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+        defer {
+            for (groups) |*g| g.mesh.deinit();
+            testing.allocator.free(groups);
+        }
+        try testing.expectEqual(@as(usize, 1), report.details().len);
+        try testing.expectEqual(if (disjoint) Detail.opening_no_intersection else Detail.unsupported_opening, report.details()[0].detail);
+    }
+}
+
+test "faceted host with zero-thickness coplanar flap cuts openings while inverted pinch host stays unsupported" {
+    const full = @import("geom.zig");
+    // 1) Box [0.4, 3.2] x [0, 0.1] x [0, 4] with a zero-thickness back-to-back coplanar
+    //    flap on z = 4 extending across [0, 0.4] (Revit/Archicad wall overhang pattern).
+    for ([_]bool{ false, true }) |disjoint| {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        const pts = try m.add(
+            "IFCCARTESIANPOINTLIST3D((" ++
+                "(0.4,0.1,0.),(3.2,0.1,0.),(3.2,0.,0.),(0.4,0.,0.)," ++
+                "(0.,0.1,4.),(0.4,0.1,4.),(0.4,0.,4.),(0.,0.,4.)," ++
+                "(3.2,0.1,4.),(3.2,0.,4.)))",
+            .{},
+        );
+        const f0 = try m.add("IFCINDEXEDPOLYGONALFACE((1,2,3,4))", .{});
+        const f1 = try m.add("IFCINDEXEDPOLYGONALFACE((5,6,7,8))", .{});
+        const f2 = try m.add("IFCINDEXEDPOLYGONALFACE((9,6,5,8,7,10))", .{});
+        const f3 = try m.add("IFCINDEXEDPOLYGONALFACE((1,6,9,2))", .{});
+        const f4 = try m.add("IFCINDEXEDPOLYGONALFACE((6,1,4,7))", .{});
+        const f5 = try m.add("IFCINDEXEDPOLYGONALFACE((4,3,10,7))", .{});
+        const f6 = try m.add("IFCINDEXEDPOLYGONALFACE((2,9,10,3))", .{});
+        const pfs = try m.add("IFCPOLYGONALFACESET(#{d},.T.,(#{d},#{d},#{d},#{d},#{d},#{d},#{d}),$)", .{ pts, f0, f1, f2, f3, f4, f5, f6 });
+        const cutter = if (disjoint)
+            try m.box(.{ 10, -0.5, 1 }, .{ 11, 0.5, 3 })
+        else
+            try m.box(.{ 1.0, -0.5, 1.0 }, .{ 2.0, 0.5, 3.0 });
+        const host = try m.wall(pfs, &.{cutter});
+        if (!disjoint) {
+            const res = try m.prepare(host, .strict);
+            try testing.expectEqual(@as(?Detail, null), res.detail);
+            try testing.expectApproxEqAbs(@as(f64, 2.8 * 0.1 * 4.0 - 1.0 * 0.1 * 2.0), res.volume, 1e-5);
+        } else {
+            const res = try m.prepare(host, .best_effort);
+            try testing.expectEqual(@as(?Detail, .opening_no_intersection), res.detail);
+            try testing.expectApproxEqAbs(@as(f64, 2.8 * 0.1 * 4.0), res.volume, 1e-5);
+        }
+    }
+
+    // 2) Host with two boxes meeting along a pinch edge where one box is inside-out
+    //    (negative winding) must still be refused with unsupported_opening.
+    {
+        var m = try Model.init(testing.allocator);
+        defer m.text.deinit();
+        try m.declare(1e-5);
+        // Box A: [1, 3] x [0, 0.2] x [0, 2] (outward); Box B: [0, 1] x [0, 0.2] x [2, 3] (inside-out)
+        // sharing pinch edge (1, 0, 2)-(1, 0.2, 2) via merged crossing faces on z=2 and x=1.
+        const pts = try m.add(
+            "IFCCARTESIANPOINTLIST3D((" ++
+                "(1.,0.,0.),(3.,0.,0.),(3.,0.2,0.),(1.,0.2,0.)," ++
+                "(1.,0.,2.),(3.,0.,2.),(3.,0.2,2.),(1.,0.2,2.)," ++
+                "(0.,0.,2.),(0.,0.2,2.),(0.,0.,3.),(0.,0.2,3.),(1.,0.,3.),(1.,0.2,3.)))",
+            .{},
+        );
+        const f0 = try m.add("IFCINDEXEDPOLYGONALFACE((1,4,3,2))", .{});
+        const f1 = try m.add("IFCINDEXEDPOLYGONALFACE((2,3,7,6))", .{});
+        const f2 = try m.add("IFCINDEXEDPOLYGONALFACE((1,2,6,5))", .{});
+        const f3 = try m.add("IFCINDEXEDPOLYGONALFACE((3,4,8,7))", .{});
+        const f4 = try m.add("IFCINDEXEDPOLYGONALFACE((5,6,7,8,10,9))", .{});
+        const f5 = try m.add("IFCINDEXEDPOLYGONALFACE((1,5,13,14,8,4))", .{});
+        const f6 = try m.add("IFCINDEXEDPOLYGONALFACE((11,9,10,12))", .{});
+        const f7 = try m.add("IFCINDEXEDPOLYGONALFACE((13,11,12,14))", .{});
+        const f8 = try m.add("IFCINDEXEDPOLYGONALFACE((5,9,11,13))", .{});
+        const f9 = try m.add("IFCINDEXEDPOLYGONALFACE((8,14,12,10))", .{});
+        const pfs = try m.add("IFCPOLYGONALFACESET(#{d},.T.,(#{d},#{d},#{d},#{d},#{d},#{d},#{d},#{d},#{d},#{d}),$)", .{ pts, f0, f1, f2, f3, f4, f5, f6, f7, f8, f9 });
+        const cutter = try m.box(.{ 1.5, -0.5, 0.5 }, .{ 2.5, 0.5, 1.5 });
+        const host = try m.wall(pfs, &.{cutter});
+        var file = try m.parse();
+        defer file.deinit();
+        var ctx = try full.PreparationContext.init(testing.allocator, &file);
+        defer ctx.deinit();
+        var records: [8]geom.diagnostic.Record = undefined;
+        var report: geom.diagnostic.Report = .{ .mode = .best_effort, .capture_details = true, .records = &records };
+        const groups = (try full.walkElementGrouped(&ctx, &file, testing.allocator, file.byId(host).?, .{ .diagnostics = &report }, true)) orelse return error.TestUnexpectedResult;
+        defer {
+            for (groups) |*g| g.mesh.deinit();
+            testing.allocator.free(groups);
+        }
+        try testing.expectEqual(@as(usize, 1), report.details().len);
+        try testing.expectEqual(Detail.unsupported_opening, report.details()[0].detail);
+    }
+}
+
 test {
     _ = @import("repair_boolean.zig");
 }

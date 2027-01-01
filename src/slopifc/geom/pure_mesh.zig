@@ -272,6 +272,9 @@ pub fn tessellateExtrudePolicy(
     if (cap_tris.len == 0) return error.InvalidExtrude;
 
     try widenCaps(scratch, loop, loop_normal, sweep, cap_tris);
+    if (loop.len > 128) {
+        @import("coplanar_recut.zig").recutLargeCap(scratch, loop, loop_normal, sweep, cap_tris) catch {};
+    }
 
     var builder: MeshBuilder = .{ .allocator = allocator };
     errdefer builder.deinit();
@@ -1683,7 +1686,7 @@ const EarIndex = struct {
     }
 
     fn clipWithBudgetRounded(allocator: std.mem.Allocator, points: []const Point2, ring: []const u32, budget: *Budget, rounded: ?*const RoundedCaps, prefer_clearance: bool) ![][3]u32 {
-        const leaves = std.math.ceilPowerOfTwo(usize, (ring.len + block - 1) / block) catch return error.MeshTooLarge;
+        const leaves = std.math.ceilPowerOfTwo(usize, @divCeil(ring.len, block)) catch return error.MeshTooLarge;
         const levels = std.math.log2_int(usize, leaves) + 1;
         const nodes = try allocator.alloc(Bounds, 2 * leaves);
         defer allocator.free(nodes);

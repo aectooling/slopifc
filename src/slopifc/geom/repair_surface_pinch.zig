@@ -196,15 +196,19 @@ fn examine(job: *Job, a: A, shell_id: u64, brep: bool) !?Split {
     const n = faces.len - 2;
     // Almost every shell ends here: two ends of n corners, and n walls.
     var ends: usize = 0;
+    var end: []const u64 = &.{};
     for (faces) |face| {
         const bounds = file.faceBoundRefsAt(face.value.asRef() orelse return null) orelse return null;
         if (bounds.len != 1) return null;
         const bound = mapping.faceBoundAt(file, bounds[0]) orelse return null;
         const refs = file.polyLoopAt(bound.loop_id) orelse return null;
-        if (refs.len == n) ends += 1 else if (refs.len != 4) return null;
+        if (refs.len == n) {
+            if (ends == 0) end = refs;
+            ends += 1;
+        } else if (refs.len != 4) return null;
         if (ends > 2) return null;
     }
-    if (ends != 2 or !job.private(shell_id)) return null;
+    if (ends != 2 or !job.private(shell_id) or !mayCross(file, end)) return null;
 
     var caps: [2]Ring = undefined;
     const rings = try a.alloc(Ring, n);
@@ -348,6 +352,55 @@ fn flat(file: *const IfcFile, a: A, rings: []const Ring) !bool {
         if (!(planarity.deviation(points, &.{}).lower_bound <= limit)) return false;
     }
     return true;
+}
+
+/// Whether two edges of a ring may pass through each other. Rules out sound
+/// prisms in f64 before `crossing` arranges their ends in f128, and only when
+/// rounding cannot have changed the answer. Uses the projection of Face.read.
+fn mayCross(file: *const IfcFile, refs: []const u64) bool {
+    var ring: [max_corners][3]f64 = undefined;
+    const n = refs.len;
+    for (refs, ring[0..n]) |ref, *p| {
+        const point = file.cartesianPointAt(ref) orelse return false;
+        if (point.n != 3) return false;
+        p.* = point.c;
+    }
+    const normal = vec.newellUnitNormal(ring[0..n]) orelse return false;
+    var drop: usize = 0;
+    for (1..3) |i| if (@abs(normal[i]) > @abs(normal[drop])) {
+        drop = i;
+    };
+    var flattened: [max_corners][2]f64 = undefined;
+    for (ring[0..n], flattened[0..n]) |p, *q| q.* = .{ p[(drop + 1) % 3], p[(drop + 2) % 3] };
+    for (0..n - 2) |i| {
+        const a = flattened[i];
+        const b = flattened[i + 1];
+        for (i + 2..n) |j| {
+            if (i == 0 and j == n - 1) continue;
+            const c = flattened[j];
+            const d = flattened[(j + 1) % n];
+            if (@max(a[0], b[0]) < @min(c[0], d[0]) or @max(c[0], d[0]) < @min(a[0], b[0]) or
+                @max(a[1], b[1]) < @min(c[1], d[1]) or @max(c[1], d[1]) < @min(a[1], b[1])) continue;
+            if (!oneSide(a, b, c, d) and !oneSide(c, d, a, b)) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether p and q are certainly on the same side of the line through a and b.
+fn oneSide(a: [2]f64, b: [2]f64, p: [2]f64, q: [2]f64) bool {
+    return certainSide(a, b, p) * certainSide(a, b, q) > 0;
+}
+
+/// The sign of the orientation, or 0 if rounding could have changed it.
+fn certainSide(a: [2]f64, b: [2]f64, c: [2]f64) i8 {
+    const left = (b[0] - a[0]) * (c[1] - a[1]);
+    const right = (b[1] - a[1]) * (c[0] - a[0]);
+    const value = left - right;
+    // Twice the static bound of Shewchuk's orientation test, and a floor
+    // for products that underflow.
+    const bound = 4 * std.math.floatEps(f64) * (@abs(left) + @abs(right)) + 1e-290;
+    return if (value > bound) 1 else if (value < -bound) -1 else 0;
 }
 
 const Crossing = struct { edges: [2]usize, at: V3 };
@@ -670,4 +723,48 @@ test "repair-pinch leaves other outlines, open or tapered shells and shared reco
         const text = try document(a, shape);
         try testing.expectEqualStrings(text, try rewritten(a, text));
     }
+}
+
+test "repair-pinch rules out an end only if the exact arrangement finds no crossing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(449);
+    const random = prng.random();
+    var out = std.Io.Writer.Allocating.init(a);
+    const w = &out.writer;
+    try w.writeAll("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','',(''),(''),'','','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n");
+    // A coarse grid gives many touching, collinear and repeated corners.
+    const count = 2000;
+    for (1..count + 1) |face| {
+        const id = face * 100;
+        const n = random.intRangeAtMost(usize, 5, 8);
+        try w.print("#{d}=IFCPOLYLOOP((", .{id});
+        for (0..n) |k| try w.print("{s}#{d}", .{ if (k == 0) "" else ",", id + 10 + k });
+        try w.print("));\n#{d}=IFCFACEOUTERBOUND(#{d},.T.);\n#{d}=IFCFACE((#{d}));\n", .{ id + 1, id, id + 2, id + 1 });
+        for (0..n) |k| {
+            const x = @as(f64, @floatFromInt(random.uintLessThan(u32, 7))) * 0.1;
+            const y = @as(f64, @floatFromInt(random.uintLessThan(u32, 7))) * 0.3 + 1000;
+            try w.print("#{d}=IFCCARTESIANPOINT(({d:.6},{d:.6},{d:.6}));\n", .{ id + 10 + k, x, y, if (face % 2 == 0) x + y else 0 });
+        }
+    }
+    try w.writeAll("ENDSEC;\nEND-ISO-10303-21;\n");
+    var file = try parser.parseBytes(testing.allocator, out.written(), "ends");
+    defer file.deinit();
+    var job = Job{ .file = &file, .a = a, .incoming = &.{}, .metres = 1, .next = 0 };
+    var ruled_out: usize = 0;
+    var crossed: usize = 0;
+    for (1..count + 1) |face| {
+        const id = face * 100;
+        const refs = file.polyLoopAt(id).?;
+        const ring = Ring{ .face = id + 2, .bound = id + 1, .outer = true, .forward = true, .loop = id, .refs = try a.dupe(u64, refs) };
+        const found = try crossing(&job, a, ring) != null;
+        if (mayCross(&file, refs)) {
+            if (found) crossed += 1;
+        } else {
+            try testing.expect(!found);
+            ruled_out += 1;
+        }
+    }
+    try testing.expect(crossed > 50 and ruled_out > 50);
 }

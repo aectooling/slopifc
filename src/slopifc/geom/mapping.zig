@@ -5074,6 +5074,28 @@ fn appendManyHoles(alloc: std.mem.Allocator, verts: *std.ArrayListUnmanaged(tax.
     for (cut) |t| try tris.append(alloc, .{ base + t[0], base + t[1], base + t[2] });
 }
 
+/// Cut rings on which ear clipping got stuck. Rounding in the projection can
+/// give the corners along a subdivided straight side signs that contradict each
+/// other, until no ear is left. The exact cut reads the signs from stored
+/// coordinates. False means that the rings do not bound an area.
+fn appendStuckRings(
+    out_alloc: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    outer: []const V3,
+    holes: []const []const V3,
+    indices: []const u32,
+    tris: *std.ArrayListUnmanaged([3]u32),
+) error{OutOfMemory}!bool {
+    const normal = vec.newellUnitNormal(outer) orelse return false;
+    const cut = @import("face_triangulation.zig").triangulateRings(scratch, outer, holes, outer[0], normal) catch |err| switch (err) {
+        error.InvalidPolygon, error.MeshTooLarge => return false,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    try tris.ensureUnusedCapacity(out_alloc, cut.len);
+    for (cut) |t| tris.appendAssumeCapacity(.{ indices[t[0]], indices[t[1]], indices[t[2]] });
+    return true;
+}
+
 /// Triangulate an already-indexed polygonal ring (no holes) directly into `tris`
 /// without duplicating vertices in `verts`. Uses stack buffers for <=32 vertices
 /// and a resettable per-face scratch arena for larger rings.
@@ -5113,7 +5135,9 @@ fn appendPolygonalIndexedRing(
         var tris_buf: [32][3]u32 = undefined;
         var local_tris: std.ArrayListUnmanaged([3]u32) = undefined;
         if (!try earclipSmallPolygon(face_scratch.allocator(), points, &pts2_buf, &tris_buf, &local_tris, null)) {
-            noteFailedRings(issues, source, points, pts2_buf[0..points.len], points.len, &.{});
+            defer _ = face_scratch.reset(.retain_capacity);
+            if (!try appendStuckRings(out_alloc, face_scratch.allocator(), points, &.{}, outer_indices, tris))
+                noteFailedRings(issues, source, points, pts2_buf[0..points.len], points.len, &.{});
             return;
         }
         if (fold) {
@@ -5136,7 +5160,8 @@ fn appendPolygonalIndexedRing(
     var local_tris: std.ArrayListUnmanaged([3]u32) = .empty;
     const complete = try earclip2Budgeted(scratch, proj.pts2, &local_idx, &local_tris, null);
     if (!complete) {
-        noteFailedRings(issues, source, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens);
+        if (!try appendStuckRings(out_alloc, scratch, points, &.{}, outer_indices, tris))
+            noteFailedRings(issues, source, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens);
         return;
     }
     flipCaps(proj.pts2, proj.pts3, null, local_tris.items);
@@ -5257,7 +5282,8 @@ fn appendPolygonalIndexedWithHoles(
         return emitMany(out_alloc, scratch, tris, outer_points, hole_points, proj.pts3, proj.pts2, proj.hole_lens, all_indices, issues, source);
     };
     if (!complete) {
-        noteFailedRings(issues, source, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens);
+        if (!try appendStuckRings(out_alloc, scratch, outer_points, hole_points, all_indices, tris))
+            noteFailedRings(issues, source, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens);
         return;
     }
     flipCaps(pts2_ring, proj.pts3, ring, local_tris.items);
@@ -8670,6 +8696,95 @@ test "IfcIndexedPolygonalFaceWithVoids: window-frame hole is not filled" {
     }
     // Expect ~6 (frame), not ~12 (filled outer). Allow generous float slop.
     try std.testing.expect(area > 5.0 and area < 7.5);
+}
+
+/// Cut one indexed face and check that its triangles cover exactly the area
+/// between the rings, which hold the points in source order.
+fn expectFaceCut(comptime points: []const u8, comptime face: []const u8, ring_lens: []const usize) !void {
+    const a = std.testing.allocator;
+    const source = comptime step_fixture.document("IFC4", &.{ "#1=IFCCARTESIANPOINTLIST3D((" ++ points ++ "));", face, "#3=IFCPOLYGONALFACESET(#1,$,(#2),$);" });
+    var file = try parser.parseBytes(a, source, "stuck.ifc");
+    defer file.deinit();
+    var issues: diagnostics.Issues = .{};
+    const faceted = (try collectFacetedReported(&file, a, file.byId(3).?, Mat4.identity(), &issues)) orelse return error.TestUnexpectedResult;
+    defer {
+        a.free(faceted.verts);
+        a.free(faceted.tris);
+    }
+    try std.testing.expect(!issues.has(.dropped_topology));
+    var edges: [64][64]i8 = @splat(@splat(0));
+    var area: f64 = 0;
+    for (faceted.tris) |t| {
+        const twice = vec.length(vec.cross(vec.sub(faceted.verts[t[1]], faceted.verts[t[0]]), vec.sub(faceted.verts[t[2]], faceted.verts[t[0]])));
+        try std.testing.expect(twice > 0);
+        area += twice / 2;
+        for (t, 0..) |from, i| {
+            edges[from][t[(i + 1) % 3]] += 1;
+            edges[t[(i + 1) % 3]][from] -= 1;
+        }
+    }
+    var expected: f64 = 0;
+    var first: usize = 0;
+    for (ring_lens, 0..) |len, r| {
+        const ring = faceted.verts[first..][0..len];
+        var sum: V3 = .{ 0, 0, 0 };
+        for (ring, 0..) |p, i| {
+            sum = vec.add(sum, vec.cross(vec.sub(p, ring[0]), vec.sub(ring[(i + 1) % len], ring[0])));
+            // Each boundary edge is used once. What remains must cancel.
+            const from = first + i;
+            const to = first + (i + 1) % len;
+            try std.testing.expectEqual(1, @abs(edges[from][to]));
+            edges[from][to] = 0;
+            edges[to][from] = 0;
+        }
+        expected += if (r == 0) vec.length(sum) / 2 else -vec.length(sum) / 2;
+        first += len;
+    }
+    try std.testing.expectEqual(first, faceted.verts.len);
+    try std.testing.expectEqual(first + 2 * (ring_lens.len - 1) - 2, faceted.tris.len);
+    for (edges[0..first]) |row| for (row[0..first]) |count| try std.testing.expectEqual(0, count);
+    try std.testing.expectApproxEqRel(expected, area, 1e-9);
+}
+
+test "indexed faces with subdivided straight sides are cut when ear clipping gets stuck" {
+    // gni-2025-168 #32499, a thin triangle
+    try expectFaceCut(
+        "(-0.443795878053677,8.60724225592449,0.101599999999994),(-0.451986612360705,8.59746585394735,0.101599999999994)," ++
+            "(-0.450343786649527,8.59630884854983,0.101824883934885),(-0.449971289806012,8.59604650735792,0.1018758744683)," ++
+            "(-0.449598792962497,8.59578416616601,0.101926865001715),(-0.449226296118981,8.5955218249741,0.10197785553513)," ++
+            "(-0.448853799275466,8.59525948378219,0.102028846068545),(-0.448108805588436,8.59473480139837,0.102130827135376)," ++
+            "(-0.447363811901405,8.59421011901455,0.102232808202206)",
+        "#2=IFCINDEXEDPOLYGONALFACE((1,2,3,4,5,6,7,8,9));",
+        &.{9},
+    );
+    // gni-2025-194 #21572, a wall with an opening
+    try expectFaceCut(
+        "(3.24191226027392E-15,0.150000000000001,0.),(1.07617800167714E-15,0.150000000000001,3.69),(0.300000000000002,0.150000000000003,3.69)," ++
+            "(13.,0.150000000000001,3.69),(13.3,0.150000000000003,3.69),(13.3,0.150000000000003,0.),(13.,0.150000000000001,0.)," ++
+            "(9.36999999999998,0.150000000000003,0.),(9.16999999999998,0.150000000000003,0.),(0.300000000000001,0.150000000000003,0.)," ++
+            "(12.4100000000004,0.150000000000003,2.16),(10.5000000000004,0.150000000000003,2.16),(10.5000000000004,0.150000000000003,1.2),(12.4100000000004,0.150000000000003,1.2)",
+        "#2=IFCINDEXEDPOLYGONALFACEWITHVOIDS((1,2,3,4,5,6,7,8,9,10),((11,12,13,14)));",
+        &.{ 10, 4 },
+    );
+}
+
+test "rings that do not bound an area are refused after ear clipping got stuck" {
+    const a = std.testing.allocator;
+    const square = [_]V3{ .{ 0, 0, 0 }, .{ 4, 0, 0 }, .{ 4, 4, 0 }, .{ 0, 4, 0 } };
+    const crossing = [_]V3{ .{ 0, 0, 0 }, .{ 4, 4, 0 }, .{ 4, 0, 0 }, .{ 0, 3, 0 } };
+    const outside = [_]V3{ .{ 5, 1, 0 }, .{ 6, 1, 0 }, .{ 6, 2, 0 } };
+    const across = [_]V3{ .{ 3, 1, 0 }, .{ 6, 1, 0 }, .{ 6, 2, 0 } };
+    const line = [_]V3{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 2, 0, 0 } };
+    const indices = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    var tris: std.ArrayListUnmanaged([3]u32) = .empty;
+    defer tris.deinit(a);
+    for ([_][]const V3{ &crossing, &line }) |outer| {
+        try std.testing.expect(!try appendStuckRings(a, a, outer, &.{}, &indices, &tris));
+    }
+    for ([_][]const V3{ &crossing, &outside, &across, &line }) |hole| {
+        try std.testing.expect(!try appendStuckRings(a, a, &square, &.{hole}, &indices, &tris));
+    }
+    try std.testing.expectEqual(0, tris.items.len);
 }
 
 test "multi-hole face: greedy bridge order triangulates far-listed holes" {

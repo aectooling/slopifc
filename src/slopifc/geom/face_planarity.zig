@@ -32,6 +32,7 @@ const Plane = struct {
     normal: V,
     noise: f64,
     roundoff: f64,
+    area: f64,
 
     // Only coordinate errors along the normal affect the lift to first
     // order. A distant X origin alone must not relax a Z height check.
@@ -53,6 +54,7 @@ const Plane = struct {
         return .{
             .anchor = a,
             .normal = normal,
+            .area = area,
             .noise = eps * size * condition,
             .roundoff = 4 * std.math.floatEps(f64) * projected * condition,
         };
@@ -77,11 +79,40 @@ pub fn quad(points: *const [4]V) Deviation {
         while (j > 0 and before(p[j], p[j - 1])) : (j -= 1) std.mem.swap(V, &p[j], &p[j - 1]);
     }
     var result: Deviation = .{};
+    var cap: Deviation = .{ .maximum = std.math.inf(f64), .lower_bound = std.math.inf(f64) };
     for (0..4) |i| {
         const plane = Plane.init(p[(i + 1) % 4], p[(i + 2) % 4], p[(i + 3) % 4]) orelse continue;
-        plane.measure(p[i], &result);
+        var lift: Deviation = .{};
+        plane.measure(p[i], &lift);
+        if (lift.maximum == 0) continue;
+        // A triple within precision of a line cannot establish a plane at
+        // that precision. The plane through its longest edge and the fourth
+        // corner contains the whole quad within the triple's shortest altitude.
+        // This bounds the whole quad, including lifts of other corners.
+        // Bound both the reported value (also for mixed solids) and the
+        // proof. Rounding along this altitude differs from plane-normal noise.
+        const a = plane.anchor;
+        const b = p[(i + 2) % 4];
+        const c = p[(i + 3) % 4];
+        const edges = [_]V{ vec.sub(b, a), vec.sub(c, a), vec.sub(b, c) };
+        var longest = edges[0];
+        for (edges[1..]) |edge| {
+            if (vec.dot(edge, edge) > vec.dot(longest, longest)) longest = edge;
+        }
+        const length = vec.length(longest);
+        const altitude = plane.area / length;
+        if (altitude < cap.maximum) {
+            const n = vec.cross(plane.normal, vec.scale(longest, 1 / length));
+            const scale = @max(Plane.projectedScale(n, a), Plane.projectedScale(n, b), Plane.projectedScale(n, c));
+            cap.maximum = altitude;
+            cap.lower_bound = @max(0, altitude - 4 * std.math.floatEps(f64) * scale);
+        }
+        result.merge(lift);
     }
-    return result;
+    return .{
+        .maximum = @min(result.maximum, cap.maximum),
+        .lower_bound = @min(result.lower_bound, cap.lower_bound),
+    };
 }
 
 /// Choose three well-separated outer corners in linear time. The holes must
@@ -167,4 +198,36 @@ test "translated quad chooses the shorter diagonal just outside the tie toleranc
             try std.testing.expectEqual(tie == (start % 2 == 0), prefer02(&ring));
         };
     }
+}
+
+test "a nearly subdivided edge cannot prove a fold greater than its offset" {
+    const p = [4]V{
+        .{ 0, 0, 0 }, .{ 0.5, 0, 1e-9 }, .{ 1, 0, 0 }, .{ 0, 1, 0 },
+    };
+    for (0..4) |start| for ([_]usize{ 1, 3 }) |step| {
+        var ring: [4]V = undefined;
+        for (&ring, 0..) |*point, i| point.* = p[(start + step * i) % 4];
+        const lift = quad(&ring);
+        // The three near-collinear corners define a vertical plane.
+        try std.testing.expect(lift.maximum >= 1e-9 and lift.maximum < 1e-8);
+        try std.testing.expect(lift.lower_bound > 1e-10 and lift.lower_bound < 1e-8);
+    };
+}
+
+test "a slanted quad still detects a resolved displacement on a narrow edge" {
+    const ring = [4]V{
+        .{ 0, 0, 0 }, .{ 0.5, -0.001, 0.5001 }, .{ 1, 0, 1 }, .{ 0, 1, 0 },
+    };
+    try std.testing.expect(quad(&ring).lower_bound > 1e-5);
+}
+
+test "a rounded altitude at precision cannot mask a resolved warp on another face" {
+    const points = [4]V{
+        .{ 0, 0, 100 }, .{ 0.5, 0, 100.00001 }, .{ 1, 0, 100 }, .{ 0, 1, 100 },
+    };
+    var result = quad(&points);
+    try std.testing.expectApproxEqAbs(1e-5, result.maximum, 1e-13);
+    try std.testing.expect(result.lower_bound <= 1e-5);
+    result.merge(.{ .maximum = 0.002, .lower_bound = 0.00199 });
+    try std.testing.expectEqual(@as(f64, 0.002), result.maximum);
 }

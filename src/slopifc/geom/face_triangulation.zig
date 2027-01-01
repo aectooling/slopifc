@@ -277,7 +277,7 @@ const Triangulator = struct {
     fn indexSplice(self: *Triangulator, at: usize, start: usize, len: usize) Error!void {
         const ring = self.ring.items;
         const block = 32;
-        const count = (len + block - 1) / block;
+        const count = @divCeil(len, block);
         try self.budget.charge(len + self.spans.items.len - at);
         if (count > 1) _ = try self.spans.addManyAt(self.a, at, count - 1);
         for (self.spans.items[at..][0..count], 0..) |*span, j| {

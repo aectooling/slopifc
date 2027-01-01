@@ -21,6 +21,7 @@ const spatial_holes_mod = @import("spatial_holes.zig");
 const preparation_context_mod = @import("preparation_context.zig");
 const mesh_mod = @import("mesh.zig");
 const pure_mesh_mod = @import("pure_mesh.zig");
+const coplanar_recut = @import("coplanar_recut.zig");
 const profile_curves_mod = @import("profile_curves.zig");
 const step_fixture = @import("../testing/step_fixture.zig");
 
@@ -75,6 +76,7 @@ pub const diagnostics = @import("diagnostics.zig");
 pub const curve_quality = @import("curve_quality.zig");
 test {
     _ = @import("diagnostics_test.zig");
+    _ = @import("coplanar_recut.zig");
     _ = @import("advanced_brep_test.zig");
     _ = @import("invalid_geometry_test.zig");
     _ = @import("profile_test.zig");
@@ -344,7 +346,7 @@ fn sourceRingResolvesRounding(alloc: std.mem.Allocator, points: []const taxonomy
 fn checkRingBlocks(scratch: []ProfileEdgeInterval, points: []const taxonomy_mod.Point3, axis: usize, sweep: taxonomy_mod.Vec3, normal: taxonomy_mod.Vec3, tolerance: f64) error{GeometryTooLarge}!bool {
     const Box = @import("planar_boolean.zig").Box;
     const width = 4;
-    const groups = scratch[0 .. (points.len + width - 1) / width];
+    const groups = scratch[0..@divCeil(points.len, width)];
     // A failed sweep has at least 1,415 intervals. Each run needs one
     // sort key and a box (two more interval slots on native and wasm32).
     const storage = std.mem.sliceAsBytes(scratch[groups.len..]);
@@ -4382,7 +4384,14 @@ fn mapBodyItemMeshWithBooleans(
             }
             return error.IncompleteGeometry;
         }
-        const ff = f orelse return null;
+        var ff = f orelse return null;
+        if (!isTriangulatedFaceSet(tn) and coplanar_recut.hasCandidateFaceted(ff.verts, ff.tris)) {
+            const unit_scale = @import("../units.zig").resolveLengthStrict(file) orelse 1.0;
+            if (coplanar_recut.recutFaceted(alloc, ff.verts, ff.tris, ff.tri_faces, unit_scale, cancellation) catch null) |recut| {
+                alloc.free(ff.tris);
+                ff.tris = recut;
+            }
+        }
         var mesh = (try buildMeshFromFaceted(mesh_alloc, alloc, ff, error_out)) orelse return null;
         if (affine.reflected) reverseMeshOrientation(&mesh);
         if (surface_model) if (cut_host) |h| return finishHostMesh(mesh_alloc, openings_index, file, h, item, accum, mesh, placement, issues, quality, error_out, reduced_surface);

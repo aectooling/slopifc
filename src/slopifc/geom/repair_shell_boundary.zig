@@ -98,24 +98,32 @@ const Job = struct {
     fn repeats(self: *const Job, shell: EntityInstance) bool {
         const faces = shell.listAt(0) orelse return false;
         const open = shell.isType("IFCOPENSHELL");
+        var points: [max_crossed]V = undefined;
         for (faces) |arg| {
             const bounds = self.file.faceBoundRefsAt(arg.value.asRef() orelse return false) orelse return false;
             for (bounds) |id| {
                 const bound = mapping.faceBoundAt(self.file, id) orelse return false;
                 const refs = self.file.polyLoopAt(bound.loop_id) orelse return false;
                 if (refs.len < 3) return false;
-                var a = position(self.file, refs[refs.len - 2]) orelse return false;
-                var b = position(self.file, refs[refs.len - 1]) orelse return false;
-                for (refs) |ref| {
+                const corners = bounds.len == 1 and refs.len > 3;
+                const crossable = open and corners and refs.len <= max_crossed;
+                // Most of the time goes into finding points. Look each up once.
+                const first = position(self.file, refs[0]) orelse return false;
+                const second = position(self.file, refs[1]) orelse return false;
+                if (same(first, second)) return true;
+                points[0..2].* = .{ first, second };
+                var a = first;
+                var b = second;
+                for (refs[2..], 2..) |ref, i| {
                     const c = position(self.file, ref) orelse return false;
-                    if (same(b, c) or (bounds.len == 1 and refs.len > 3 and folded(a, b, c, self.eps))) return true;
+                    if (same(b, c) or (corners and folded(a, b, c, self.eps))) return true;
+                    if (crossable) points[i] = c;
                     a = b;
                     b = c;
                 }
-                if (!open or bounds.len != 1 or refs.len < 4 or refs.len > max_crossed) continue;
-                var points: [max_crossed]V = undefined;
-                for (refs, points[0..refs.len]) |ref, *p| p.* = position(self.file, ref).?;
-                if (crossing(points[0..refs.len], self.eps) != null) return true;
+                if (same(b, first)) return true;
+                if (corners and (folded(a, b, first, self.eps) or folded(b, first, second, self.eps))) return true;
+                if (crossable and crossing(points[0..refs.len], self.eps) != null) return true;
             }
         }
         return false;
@@ -171,6 +179,9 @@ const Job = struct {
         const a = scratch.allocator();
         const rings = try self.load(a, shell) orelse return;
         var uses: Uses = .empty;
+        var corners: u32 = 0;
+        for (rings) |ring| corners +|= @intCast(ring.points.len);
+        try uses.ensureTotalCapacity(a, corners);
         for (rings) |ring| try count(&uses, a, ring.points, 1);
 
         // First drop exact repeats. Faces left with two corners are removed
@@ -367,7 +378,8 @@ fn position(file: *const IfcFile, id: u64) ?V {
 }
 
 fn same(a: V, b: V) bool {
-    return a[0] == b[0] and a[1] == b[1] and a[2] == b[2];
+    // Neighbours often share some coordinates, which makes early exits slow.
+    return @reduce(.And, @as(@Vector(3, f64), a) == @as(@Vector(3, f64), b));
 }
 
 /// Adding zero gives both signed zeros one key.
@@ -408,7 +420,11 @@ fn distinct(a: Allocator, points: []const V) ![]usize {
 fn folded(a: V, b: V, c: V, eps: f64) bool {
     const u = vec.sub(a, b);
     const v = vec.sub(c, b);
-    if (!(vec.dot(u, v) > 0)) return false;
+    const along = vec.dot(u, v);
+    // Turns of more than 45 degrees, decided in one branch. The sign alone is
+    // rounding noise at a right angle. Values that overflow go on.
+    if (@intFromBool(along <= 0) | @intFromBool(along * along < 0.5 * vec.dot(u, u) * vec.dot(v, v)) != 0) return false;
+    if (!(along > 0)) return false;
     const lu = vec.length(u);
     const lv = vec.length(v);
     const area = vec.length(vec.cross(u, v));
@@ -935,4 +951,35 @@ test "repair-boundary rejects lobes that overlap between two shared corners" {
         .{ 8, 4, 0 },  .{ 6, 7, 0 },  .{ -5, 7, 0 }, .{ -5, -2, 0 }, .{ -2, -2, 0 },
     };
     try std.testing.expect(crossing(&outline, 1e-9) == null);
+}
+
+test "repair-boundary finds the same folds without the early exit" {
+    var prng = std.Random.DefaultPrng.init(449);
+    const random = prng.random();
+    const eps = 1e-5;
+    var found: usize = 0;
+    for (0..20000) |_| {
+        var b: V = undefined;
+        var u: V = undefined;
+        var v: V = undefined;
+        for (&b, &u, &v) |*p, *q, *r| {
+            p.* = random.float(f64) * 1000;
+            q.* = random.float(f64) - 0.5;
+            r.* = random.float(f64) - 0.5;
+        }
+        // From a plain corner to an exact fold.
+        const blend = std.math.pow(f64, 10, -random.float(f64) * 12);
+        const size = std.math.pow(f64, 10, random.float(f64) * 8 - 4);
+        const a = vec.add(b, vec.scale(u, size));
+        const c = vec.add(b, vec.add(vec.scale(u, size / 2), vec.scale(v, size * blend)));
+        const p = vec.sub(a, b);
+        const q = vec.sub(c, b);
+        const area = vec.length(vec.cross(p, q));
+        const lp = vec.length(p);
+        const lq = vec.length(q);
+        const expected = vec.dot(p, q) > 0 and area <= eps * @max(lp, lq) and area <= 1e-6 * lp * lq;
+        try std.testing.expectEqual(expected, folded(a, b, c, eps));
+        found += @intFromBool(expected);
+    }
+    try std.testing.expect(found > 1000 and found < 19000);
 }
