@@ -63,6 +63,23 @@ def malformed(model):
     return model.validate(max_diagnostics=1)["phase"] == "parse"
 
 
+def read_failure_reported(model):
+    report = model.validate(max_diagnostics=1)
+    # Binding can stop before any value is checked. Only the explicit
+    # unsupported-schema verdict excuses an unreadable value at this stage.
+    return report["phase"] == "parse" or (
+        report["phase"] == "bind" and any(d["name"] == "unsupported_schema" for d in report["diagnostics"])
+    )
+
+
+def assigned_properties(text, target):
+    """Projects and groups can own sets outside the product-only query."""
+    return [text.argument(prop, 2)
+            for relation in text.of(PROPERTIES) if target in text.refs(relation, 4)
+            for pset in text.refs(relation, 5)
+            for prop in text.refs(pset, 4)]
+
+
 def saved_bytes(model):
     saved = model.save_buffered()
     saved.receipt.release()
@@ -101,7 +118,7 @@ def check_files(data, case, steps, say, count):
             require(len(ids) == len(model), f"{len(ids)} entities, but len() says {len(model)}")
             for i in r.sample(ids, min(len(ids), 500)):
                 info = allowed([RuntimeError], model.by_id(i).get_info)
-                require(info or malformed(model), f"#{i} cannot be read, and validate() does not say so")
+                require(info or read_failure_reported(model), f"#{i} cannot be read, and validate() does not say so")
             products = [product.id for product in allowed([ValueError], model.by_type, "IfcProduct") or []]
             some = r.sample(products, min(len(products), 4)) + ids[:1]
             automatic = None if inspect.signature(model.prepare_geometry).parameters["workers"].default is None else 4
@@ -189,7 +206,15 @@ class Session:
         model = self.e if model is None else model
         try:
             # One at a time: elements that share a set of thousands of properties make a long answer.
-            return {i: keep(str(model.query_semantics([i])["products"])) for i in ids if i in model}
+            result = {}
+            for i in ids:
+                if i not in model:
+                    continue
+                products = model.query_semantics([i])["products"]
+                if products and products[0].get("status") == "wrong_type" and not model.by_id(i).is_a("IfcProduct"):
+                    products = assigned_properties(Text(self.data), i)
+                result[i] = keep(str(products))
+            return result
         except slopifc.IfcEditError:
             return None
 
