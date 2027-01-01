@@ -415,6 +415,35 @@ have kind `pruned` and target ID 0. Successful
 delivery writes a new file atomically and prints its byte count and
 BLAKE2s-256 digest. An existing destination causes exit 9.
 
+## Repairing warped faces
+
+```sh
+slopifc repair-faces model.ifc -o triangulated.ifc
+slopifc convert triangulated.ifc -o checked.glb --geometry-report checked.json
+```
+
+Use this opt-in command when a fold is intentional and should be represented
+by triangles. Choose a new output path. The CLI refuses the input path (exit 1)
+and an existing destination (exit 9). It writes a complete file even when it
+finds no eligible faces. The split count describes edits, not model validity.
+Check the remaining geometry diagnostics separately.
+
+The repair targets single-bound `IfcFace` polygons in closed shells of
+`IfcFacetedBrep`. It retains original point coordinates, winding and existing
+IDs. A split edits the original loop, adds new triangles with fresh IDs and
+updates each participating shell. Bytes outside the edited argument lists
+are copied unchanged. The procedure skips faces with holes, crossed or
+touching edges, more than 512 corners, styles on the face, shared loops or
+bounds, and diagonals that would duplicate an edge. A shared face is eligible
+only if every reference comes from a checked shell. Polygonal face sets and
+B-reps with voids are outside this command's scope.
+
+To avoid rewriting a face based on an unrelated fine context, the threshold
+is the coarsest positive precision declared in a 3D context, or `1e-5` project
+units if none is available. This can leave a face that exceeds its own
+context's finer precision. See [warped polygon faces](geometry-diagnostics.md#warped-polygon-faces)
+for how conversion reports those cases.
+
 ## `convert` flags
 
 `convert <in.ifc> --output <out.<ext>> [flags]` parses an IFC/STEP file and
@@ -426,6 +455,11 @@ writes it in the format implied by the `--output` extension. Flags:
 | `--geometry-scope <scope>` | OBJ / STEP / DXF / GLB | Choose `building` (default), `analytical` (`IfcSpace`, `IfcSpatialZone` and `IfcExternalSpatialElement`, preferring footprints), or `void` (`IfcOpeningElement` debug geometry). Comma-separated combos are allowed, e.g. `building,void`. A non-default scope is appended to the output stem (e.g. `wall.obj` + `--geometry-scope void` → `wall.void.obj`). |
 
 ## Product selection
+
+For IFC4X2, geometry selection recognizes bridge products and bearings and
+excludes type templates. GLB uses the original Express IDs and names.
+This limited geometry support does not register IFC4X2 for schema validation,
+typed queries or public native geometry descriptors.
 
 Geometry exports accept `--product-ids 100,4294967396` to emit only those scoped
 products. Repeated flags combine their IDs. Omit the flag for full output; an

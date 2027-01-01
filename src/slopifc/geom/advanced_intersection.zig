@@ -188,3 +188,47 @@ test "concentric shells recover a missing radius only with matching arcs and an 
     try std.testing.expectApproxEqAbs(@as(f64, 49 * std.math.pi), volume, 0.03);
     try std.testing.expectEqual(2 * solid.verts.len, solid.tris.len);
 }
+
+test "a generator authored through a merged vertex follows it to the radius of its correct end" {
+    const a = std.testing.allocator;
+    const quality: curve_quality.Resolved = .{ .chord_error = 0.001, .max_angle = 0.03, .max_segments = 4096 };
+    // The bore keeps its own radius at the bottom of one generator. The line of
+    // that generator still starts at the top vertex, stored on the outer rim.
+    for ([_]bool{ true, false }) |anchored| {
+        var src: []u8 = try a.dupe(u8, @import("../testing/step_fixture.zig").document("IFC4", &.{
+            @embedFile("../testing/advanced_annulus.ifc.txt"),
+            "#110=IFCCARTESIANPOINT((3.,0.,0.));",
+            "#111=IFCCARTESIANPOINT((3.5,0.,7.));",
+        }));
+        defer a.free(src);
+        for ([_][2][]const u8{
+            .{ "#37=IFCVERTEXPOINT(#28)", "#37=IFCVERTEXPOINT(#110)" },
+            .{ "#40=IFCTRIMMEDCURVE(#39,(#28),(#29)", "#40=IFCTRIMMEDCURVE(#39,(#110),(#29)" },
+            .{ "#42=IFCTRIMMEDCURVE(#39,(#29),(#28)", "#42=IFCTRIMMEDCURVE(#39,(#29),(#110)" },
+            .{ "#54=IFCTRIMMEDCURVE(#53,(#8),(#28)", "#54=IFCTRIMMEDCURVE(#53,(#8),(#110)" },
+            .{ "#53=IFCLINE(#8,", if (anchored) "#53=IFCLINE(#8," else "#53=IFCLINE(#111," },
+        }) |change| {
+            try std.testing.expectEqual(1, std.mem.count(u8, src, change[0]));
+            const next = try std.mem.replaceOwned(u8, a, src, change[0], change[1]);
+            a.free(src);
+            src = next;
+        }
+        var file = try @import("../parser/parser.zig").parseBytes(a, src, "annulus-generator.ifc");
+        defer file.deinit();
+        const item = file.byId(109).?;
+        var work: Work = .{};
+        try std.testing.expectError(invalid, @import("advanced_brep.zig").collect(&file, a, item, .identity(), quality, &work));
+        if (!anchored) {
+            // A line through neither place of the vertex belongs to neither.
+            try std.testing.expectError(invalid, recover(&file, a, item, .identity(), quality, &work));
+            continue;
+        }
+        const solid = try recover(&file, a, item, .identity(), quality, &work);
+        defer a.free(solid.verts);
+        defer a.free(solid.tris);
+        var volume: f64 = 0;
+        for (solid.tris) |tri| volume += vec.dot(solid.verts[tri[0]], vec.cross(solid.verts[tri[1]], solid.verts[tri[2]])) / 6;
+        try std.testing.expectApproxEqAbs(@as(f64, 49 * std.math.pi), volume, 0.03);
+        try std.testing.expectEqual(2 * solid.verts.len, solid.tris.len);
+    }
+}

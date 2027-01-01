@@ -131,7 +131,7 @@ pub const ProductFilter = struct {
         return .{
             .file = file,
             .opts = opts,
-            .cache_by_type = common.schemaIsAFor(schema_name) != null,
+            .cache_by_type = productHierarchy(schema_name) != null,
         };
     }
 
@@ -155,9 +155,34 @@ pub const ProductFilter = struct {
     }
 };
 
+// Geometry selection only. These are the complete differences in the
+// IfcProduct and IfcElement descendant sets between buildingSMART IFC4
+// ADD2 TC1 and IFC4X2 EXPRESS (buildingSMART International Limited, 1996-2020).
+// The subtraction and analytical sets are unchanged. Never use this to
+// resolve attributes, entity indices or queries for an unregistered schema.
+fn productHierarchy(schema: []const u8) ?*const fn ([]const u8, []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(schema, "IFC4X2")) return &productHierarchy42;
+    return common.schemaIsAFor(schema);
+}
+
+fn productHierarchy42(name: []const u8, ancestor: []const u8) bool {
+    const product = std.mem.eql(u8, ancestor, "IFCPRODUCT");
+    if (product or std.mem.eql(u8, ancestor, "IFCELEMENT")) {
+        for ([_][]const u8{ "IFCBEARING", "IFCCAISSONFOUNDATION", "IFCDEEPFOUNDATION", "IFCTENDONCONDUIT", "IFCVIBRATIONDAMPER" }) |kind| {
+            if (std.ascii.eqlIgnoreCase(name, kind)) return true;
+        }
+    }
+    if (product) {
+        for ([_][]const u8{ "IFCALIGNMENT", "IFCBRIDGE", "IFCBRIDGEPART", "IFCFACILITY", "IFCFACILITYPART", "IFCLINEARPOSITIONINGELEMENT", "IFCPOSITIONINGELEMENT", "IFCREFERENT" }) |kind| {
+            if (std.ascii.eqlIgnoreCase(name, kind)) return true;
+        }
+    }
+    return @import("../schema/ifc4.zig").isA(name, ancestor);
+}
+
 fn schemaIsA(file: *const IfcFile, type_name: []const u8, ancestor: []const u8) bool {
     const schema = file.header.schemaName() orelse return false;
-    const isA = common.schemaIsAFor(schema) orelse return false;
+    const isA = productHierarchy(schema) orelse return false;
     return isA(type_name, ancestor);
 }
 
@@ -172,7 +197,7 @@ pub fn isFeatureSubtraction(file: *const IfcFile, type_name: []const u8) bool {
 pub const analytical_types = [_][]const u8{ "IFCSPACE", "IFCSPATIALZONE", "IFCEXTERNALSPATIALELEMENT" };
 
 pub fn isSpace(file: *const IfcFile, type_name: []const u8) bool {
-    const isA = common.schemaIsAFor(file.header.schemaName() orelse return false) orelse return false;
+    const isA = productHierarchy(file.header.schemaName() orelse return false) orelse return false;
     for (analytical_types) |root| if (isA(type_name, root)) return true;
     return false;
 }
@@ -187,8 +212,11 @@ fn classify(file: *const IfcFile, type_name: []const u8, inst: EntityInstance, o
     if (isSpace(file, type_name)) return if (opts.scopes.analytical) .accept else .reject;
     if (!opts.scopes.building) return .reject;
     if (std.ascii.eqlIgnoreCase(type_name, "IFCSITE")) return .inspect_representation;
-    if (common.isElementFor(file, type_name, inst)) return .accept;
-    return if (schemaIsA(file, type_name, "IFCPRODUCT")) .inspect_representation else .reject;
+    if (productHierarchy(file.header.schemaName() orelse "")) |isA| {
+        if (isA(type_name, "IFCELEMENT")) return .accept;
+        return if (isA(type_name, "IFCPRODUCT")) .inspect_representation else .reject;
+    }
+    return if (common.isElement(type_name, inst)) .accept else .reject;
 }
 
 /// Products admitted only on the strength of an explicit Body representation.

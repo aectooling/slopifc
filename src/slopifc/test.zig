@@ -56,6 +56,7 @@ test {
         @import("geom/faceted_vertex_maps.zig"),
         @import("geom/geom.zig"),
         @import("geom/mapping.zig"),
+        @import("geom/repair_faces.zig"),
         @import("geom/mesh.zig"),
         @import("geom/mesh_cache.zig"),
         @import("geom/mesh_faces.zig"),

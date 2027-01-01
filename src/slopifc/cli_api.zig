@@ -7,6 +7,7 @@ const root = @import("root.zig");
 pub const analytic = root.analytic;
 pub const conversion = root.conversion;
 pub const geom = root.geom;
+pub const repair_faces = @import("geom/repair_faces.zig");
 pub const geometry_report = root.geometry_report;
 pub const geometry_batches = root.geometry_batches;
 pub const georeferencing = root.georeferencing;

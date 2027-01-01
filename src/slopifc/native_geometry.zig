@@ -132,7 +132,7 @@ pub fn bodies(allocator: std.mem.Allocator, d: *const RenderDescriptor, closed: 
 
 const EntityLookup = struct {
     file: *IfcFile,
-    schema: Schema,
+    schema: ?Schema,
 
     pub fn indexOfExpressId(self: EntityLookup, id: u64) u32 {
         return self.file.rowById(id) orelse std.math.maxInt(u32);
@@ -143,7 +143,8 @@ const EntityLookup = struct {
     }
 
     pub fn typeIdAt(self: EntityLookup, row: u32) u16 {
-        return self.schema.entityIndex(self.file.instanceAt(row).type_name) orelse std.math.maxInt(u16);
+        const schema = self.schema orelse return std.math.maxInt(u16);
+        return schema.entityIndex(self.file.instanceAt(row).type_name) orelse std.math.maxInt(u16);
     }
 };
 
@@ -196,14 +197,22 @@ pub fn buildSelectedReportedQuality(allocator: std.mem.Allocator, file: *IfcFile
 
 /// Internal conversion entry: direct prepare calls retain their requested frame.
 pub fn buildSelectedForGlb(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, cancellation: ?*const std.atomic.Value(u32), express_ids: ?[]const u64, report: ?*@import("geom/diagnostics.zig").Report, quality: ?@import("geom/curve_quality.zig").Options) !Result {
-    return prepare(allocator, file, flags, .{ .express_ids = express_ids, .report = report, .quality = quality, .cancellation = cancellation, .auto_glb_frame = true });
+    return prepareInternal(allocator, file, flags, .{ .express_ids = express_ids, .report = report, .quality = quality, .cancellation = cancellation, .auto_glb_frame = true }, true);
 }
 
 pub fn prepare(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, options: Options) !Result {
+    return prepareInternal(allocator, file, flags, options, false);
+}
+
+fn prepareInternal(allocator: std.mem.Allocator, file: *IfcFile, flags: u32, options: Options, glb: bool) !Result {
     if (flags & ~allowed_flags != 0 or flags & (prepared.prepare_flag_scope_building |
         prepared.prepare_flag_scope_analytical | prepared.prepare_flag_scope_void) == 0)
         return error.InvalidOptions;
-    const schema = Schema.forName(file.header.schemaName() orelse "") orelse return error.UnsupportedSchema;
+    // GLB serializes Express IDs and original names, never the ABI schema
+    // indices. Only this writer can use the geometry-only IFC4X2 hierarchy.
+    const name = file.header.schemaName() orelse "";
+    const schema = Schema.forName(name);
+    if (schema == null and !(glb and std.ascii.eqlIgnoreCase(name, "IFC4X2"))) return error.UnsupportedSchema;
     const lookup = EntityLookup{ .file = file, .schema = schema };
     return implementation.buildSelectedWithFrame(allocator, file, lookup, flags, options.cancellation, options.express_ids, options.report, options.quality, options.execution, options.auto_glb_frame, options.representation) catch |err| {
         if (options.report) |r| switch (err) {
@@ -223,6 +232,35 @@ comptime {
         std.debug.assert(@offsetOf(RenderDescriptor, "geometry_vertex_offsets") == 40);
         std.debug.assert(@sizeOf(RenderDescriptor) == 512);
     }
+}
+
+test "IFC4X2 GLB conversion selects occurrences without assigning another schema's ABI indices" {
+    const a = std.testing.allocator;
+    const source = comptime @import("testing/step_fixture.zig").document("Ifc4x2", &.{
+        "#1=IFCDIRECTION((0.,0.,1.));",
+        "#2=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,3.);",
+        "#3=IFCEXTRUDEDAREASOLID(#2,$,#1,4.);",
+        "#4=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#3));",
+        "#5=IFCPRODUCTDEFINITIONSHAPE($,$,(#4));",
+        "#6=IFCBUILDINGELEMENTPROXYTYPE('type',$,$,$,$,$,(#7),$,$,.NOTDEFINED.);",
+        "#7=IFCREPRESENTATIONMAP($,#4);",
+        "#8=IFCPROPERTYSET('pset',$,$,$,());",
+        "#9=IFCBEARING('bearing',$,$,$,$,$,#5,$,.NOTDEFINED.);",
+        "#10=IFCBRIDGEPART('part',$,$,$,$,$,#5,$,$,$);",
+        "#11=IFCSPACE('space',$,$,$,$,$,#5,$,$,$,$);",
+        "#12=IFCUNITARYEQUIPMENT('equipment',$,$,$,$,$,#5,$,$);",
+    });
+    var file = IfcFile.init(a, "bridge.ifc");
+    defer file.deinit();
+    try file.loadFromBytes(source);
+    const flags = prepared.prepare_flag_scope_building;
+    try std.testing.expectError(error.UnsupportedSchema, build(a, &file, flags));
+    var report: @import("geom/diagnostics.zig").Report = .{};
+    var result = try buildSelectedForGlb(a, &file, flags, null, null, &report, null);
+    defer result.render_storage.deinit(a);
+    try std.testing.expectEqualSlices(u64, &.{ 9, 10, 12 }, result.render_storage.entity_express_ids);
+    try std.testing.expectEqual(3, report.counts.attempted_products);
+    for (result.render_storage.entity_type_ids) |id| try std.testing.expectEqual(std.math.maxInt(u16), id);
 }
 
 test "building scope selects non-element bodies per instance and reports unsupported placements" {

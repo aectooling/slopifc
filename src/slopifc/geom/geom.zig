@@ -4442,7 +4442,23 @@ fn mapBodyItemMeshWithBooleans(
         const built = if (surface)
             @import("swept_surface.zig").build(file, scratch, item, local_quality)
         else if (sectioned)
-            @import("sectioned_solid.zig").build(file, scratch, item, local_quality, &work)
+            @import("sectioned_solid.zig").build(file, scratch, item, local_quality, &work) catch |err| retry: {
+                // Default sampling divides even millimetre fillets by angle.
+                // Along a long alignment that alone can exhaust the vertex
+                // limit. Keep the same 0.5 mm chord error with fewer points on
+                // small arcs. An explicit quality is a contract: never relax it.
+                if (err != error.GeometryTooLarge or quality != null or work.cancelled()) break :retry err;
+                const chordal = curve_quality.Resolved.init(file, .{
+                    .chord_error_metres = 0.0005,
+                    .max_angle_radians = 0.35,
+                    .max_segments = 4096,
+                }) catch break :retry err;
+                // Without a trusted unit there is no chord error to keep.
+                if (chordal.chord_error == null) break :retry err;
+                const mapped = (transformedQuality(chordal, placement, accum, null) catch break :retry err).?;
+                _ = arena.reset(.retain_capacity);
+                break :retry @import("sectioned_solid.zig").build(file, scratch, item, mapped, &work);
+            }
         else
             swept_area_solid.build(file, scratch, item, local_quality, &work);
         const solid = built catch |err| {

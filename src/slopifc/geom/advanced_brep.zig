@@ -55,6 +55,11 @@ pub const End = struct {
         }
         return null;
     }
+
+    /// The line was authored through a vertex that a correction has moved.
+    fn anchors(self: End, origin: V, direction: V, tolerance: f64) bool {
+        return self.corrected() and vec.length(vec.cross(vec.sub(self.authored, origin), direction)) <= tolerance;
+    }
 };
 
 pub const Context = struct {
@@ -226,8 +231,11 @@ pub const Context = struct {
                     vec.length(vec.cross(vec.sub(end, origin), u)) <= ctx.planar_precision)) return malformed;
                 return;
             }
-            const p = from_end.onLine(origin, u, tol) orelse return malformed;
-            if (to_end.onLine(p, u, tol) == null) return malformed;
+            if (from_end.onLine(origin, u, tol)) |p| if (to_end.onLine(p, u, tol) != null) return;
+            // A line through the authored place of a moved vertex moves with
+            // it. Its direction must still join both corrected vertices.
+            if (!from_end.anchors(origin, u, tol) and !to_end.anchors(origin, u, tol)) return malformed;
+            if (!(vec.length(vec.cross(delta, u)) <= tol)) return malformed;
             return;
         }
         if (ctx.planar_precision > 0) return malformed;
