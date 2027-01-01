@@ -68,6 +68,58 @@ pub const Scratch = struct {
         if (index % 1024 == 0) if (self.cancellation) |token| if (token.load(.monotonic) != 0) return error.Cancelled;
     }
 
+    // Reuse the union-find array as a counting-sort directory before any
+    // joins. Most meshes use far fewer vertices than triangle corners.
+    fn orderEdges(self: Scratch, base: u32, vertex_count: usize, indices: []const u32) !void {
+        const edges = self.edges[0..indices.len];
+        const sort = @import("../wasm_sort.zig").sortUnstable;
+        if (vertex_count > indices.len or indices.len < 24) {
+            for (indices, 0..) |a, k| {
+                try self.poll(k);
+                const i: u32 = @intCast(k);
+                edges[i] = .{ .low = @min(a, indices[next(i)]), .corner = i };
+            }
+            sort(Edge, edges, indices, Edge.less);
+            return;
+        }
+
+        const ends = self.parents[0..vertex_count];
+        @memset(ends, 0);
+        for (indices, 0..) |a, k| {
+            try self.poll(k);
+            const low = @min(a, indices[next(@intCast(k))]);
+            ends[low - base] += 1;
+        }
+        var total: u32 = 0;
+        for (ends, 0..) |*slot, i| {
+            try self.poll(i);
+            const n = slot.*;
+            slot.* = total;
+            total += n;
+        }
+        for (indices, 0..) |a, k| {
+            try self.poll(k);
+            const i: u32 = @intCast(k);
+            const low = @min(a, indices[next(i)]);
+            const slot = &ends[low - base];
+            edges[slot.*] = .{ .low = low, .corner = i };
+            slot.* += 1;
+        }
+        // Few edges normally share a low endpoint. Keep a bounded sort
+        // for high-valence fans and non-manifold inputs.
+        var first: usize = 0;
+        for (ends, 0..) |end, i| {
+            try self.poll(i);
+            const group = edges[first..end];
+            if (group.len > 16) {
+                sort(Edge, group, indices, Edge.less);
+            } else if (group.len > 1) {
+                std.sort.insertion(Edge, group, indices, Edge.less);
+            }
+            first = end;
+        }
+    }
+
     /// Each smooth fan has one output vertex. Only manifold edges with opposite
     /// directed uses can join two fans. Sharing just a point is not sufficient.
     pub fn prepare(self: Scratch, fields: []const f32, base: u32, indices: []const u32) !usize {
@@ -82,14 +134,8 @@ pub const Scratch = struct {
             const c = position(fields, t[2] - base);
             n.* = unit(vec.cross(vec.sub(b, a), vec.sub(c, a)));
         }
-        for (indices, 0..) |a, k| {
-            try self.poll(k);
-            const i: u32 = @intCast(k);
-            const b = indices[next(i)];
-            edges[i] = .{ .low = @min(a, b), .corner = i };
-            parents[i] = i;
-        }
-        @import("../wasm_sort.zig").sortUnstable(Edge, edges, indices, Edge.less);
+        try self.orderEdges(base, fields.len / 3, indices);
+        for (parents, 0..) |*p, i| p.* = @intCast(i);
         var first: usize = 0;
         while (first < edges.len) {
             const e = edges[first];
@@ -156,3 +202,35 @@ pub const Scratch = struct {
         }
     }
 };
+
+test "crease edges match the unordered endpoint pairs of a full sort" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const scratch = try Scratch.init(arena.allocator(), 768, null);
+    var prng = std.Random.DefaultPrng.init(73);
+    const random = prng.random();
+    var data: [768]u32 = undefined;
+    var reference: [768]Edge = undefined;
+    const base = 129;
+    // Include high-valence vertices, repeated/degenerate triangles and
+    // sparse geometry with more vertices than referenced corners.
+    for ([_]u32{ 1, 2, 3, 8, 53, 256, 1024 }) |n| {
+        for ([_]usize{ 0, 3, 21, 24, 27, 285, 768 }) |count| {
+            const indices = data[0..count];
+            for (indices) |*index| index.* = base + random.uintLessThan(u32, n);
+            for (indices, 0..) |a, k| {
+                const i: u32 = @intCast(k);
+                reference[k] = .{ .low = @min(a, indices[next(i)]), .corner = i };
+            }
+            std.mem.sortUnstable(Edge, reference[0..count], indices, Edge.less);
+            try scratch.orderEdges(base, n, indices);
+            var seen: [768]bool = @splat(false);
+            for (reference[0..count], scratch.edges[0..count]) |expected, actual| {
+                try std.testing.expect(!seen[actual.corner]);
+                seen[actual.corner] = true;
+                try std.testing.expectEqual(expected.low, actual.low);
+                try std.testing.expectEqual(expected.high(indices), actual.high(indices));
+            }
+        }
+    }
+}
