@@ -17,6 +17,28 @@ projects have 198 distinct `IfcProject` ids. Read results as 249 files, not 249
 independent buildings. By schema: 211 IFC4, 55 IFC2X3, 11 IFC4X3_ADD2, and one
 each of IFC4X2 and IFC4X3_RC2.
 
+## Compare display geometry
+
+```bash
+python bench/corpus/mesh_preview.py path/to/slopifc --jobs 4 > preview.jsonl
+python bench/review/2027-01-02-preview/placed.py path/to/slopifc preview.jsonl > placed.jsonl
+```
+
+The first command exports each file with full detail and with
+`--mesh-preview`. It checks node identity, transforms, materials, local
+bounds, index ranges on simplified meshes, unchanged primitives, topology
+defect counts, area change below 1% and matching coverage reports. Files
+without any simplification must have identical bytes. Each JSON row includes
+sizes, times and resident memory in full/preview order. Review any nonzero
+`exit` values. The second command replays the stored transforms of every
+changed placement and lists increases in flat or reversed triangles.
+
+Use `--reference other/slopifc` to verify an equivalent full-detail build.
+Its measurements appear third. The comparison checks decoded mesh arrays,
+so identical geometry can share storage. Use `--runs 5` with one job for
+alternating serial timings and repeated hash checks. `--only` takes a
+regular expression over model IDs.
+
 ## Run the complete comparison
 
 Build the base revision once with the same Zig compiler, target and
