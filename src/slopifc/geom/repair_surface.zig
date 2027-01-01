@@ -530,6 +530,14 @@ const Face = struct {
         const a = job.a;
         const bounds = file.faceBoundRefsAt(id) orelse return null;
         if (bounds.len == 0 or bounds.len > max_edges) return null;
+        // A lone triangle has no non-adjacent edges, hole or removable
+        // subdivision run. Keep it in the set for the later wall, chord
+        // and incidence checks, but skip the planar arrangement entirely.
+        if (bounds.len == 1) {
+            const bound = mapping.faceBoundAt(file, bounds[0]) orelse return null;
+            const refs = file.polyLoopAt(bound.loop_id) orelse return null;
+            if (refs.len <= 3) return null;
+        }
         var self = Face{
             .id = id,
             .a = a,
@@ -1028,6 +1036,20 @@ test "repair-surface trims a reversed lobe and the walls that stand on it" {
     try testing.expectEqual(5, result.patches);
     try testing.expectEqual(2 + 9 - 1, result.faces);
     try testing.expectApproxEqAbs(4 * 3 - 1, result.volume, 1e-9);
+}
+
+test "repair-surface skips a lone triangle but still repairs its crossing hole" {
+    const triangle = [_]P2{ .{ 0, 0 }, .{ 4, 0 }, .{ 4, 4 } };
+    try expectUntouched(.{ .rings = &.{&triangle} });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try repair(a, try prism(a, .{ .rings = &.{ &triangle, &corner } }));
+    try testing.expectEqual(0, result.loose);
+    try testing.expectEqual([2]usize{ 1, 1 }, result.bounds);
+    try testing.expectEqual(2 + 7 + 1, result.faces);
+    const outside = 0.0005 * 0.0005 * (0.5 / 0.5005);
+    try testing.expectApproxEqAbs(8 - (1.0005 / 2.0 - outside), result.volume, 1e-6);
 }
 
 test "repair-surface turns a hole through the outer bound into a notch" {

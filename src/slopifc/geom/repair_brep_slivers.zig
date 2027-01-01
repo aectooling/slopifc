@@ -32,7 +32,7 @@ const Swap = struct {
 
 // The surface moves by at most the height of the needle, so keep that two
 // orders below the finest 3D precision and never above a micrometre.
-fn tolerance(file: *const IfcFile) ?f64 {
+pub fn tolerance(file: *const IfcFile) ?f64 {
     const unit = @import("../units.zig").resolveLengthStrict(file) orelse return null;
     if (!(unit > 0 and std.math.isFinite(unit))) return null;
     var contexts = file.byType("IFCGEOMETRICREPRESENTATIONCONTEXT");
@@ -87,18 +87,14 @@ fn uses(file: *const IfcFile, incoming: []const u32, id: u64) u32 {
     return incoming[file.rowById(id) orelse return 0];
 }
 
-fn hasNeedle(file: *const IfcFile, faces: []const parser.EntityInstance.Argument, eps: f64) bool {
-    for (faces) |arg| {
-        const bounds = file.faceBoundRefsAt(arg.value.asRef() orelse return false) orelse return false;
-        if (bounds.len != 1) continue;
-        const bound = mapping.faceBoundAt(file, bounds[0]) orelse return false;
-        const refs = file.polyLoopAt(bound.loop_id) orelse return false;
-        if (refs.len != 3) continue;
-        var p: [3]V = undefined;
-        for (refs, &p) |id, *v| v.* = point(file, id) orelse return false;
-        if (needle(p, eps) or seamTip(p, eps) != null) return true;
-    }
-    return false;
+/// Screen triangles during the face repair walk, before any splits.
+/// Both the bound and loop must be private to be eligible for a swap.
+pub fn candidate(file: *const IfcFile, refs: [3]u64, eps: f64) bool {
+    var p: [3]V = undefined;
+    for (refs, &p) |id, *v| v.* = point(file, id) orelse return false;
+    const shape = measure(p);
+    if (!(shape.height > 0 and shape.height <= @min(32 * eps, 4e-5 * shape.span))) return false;
+    return shape.height <= @min(eps, 1e-6 * shape.span) or seamTipFor(p, eps, shape) != null;
 }
 
 fn addRing(file: *const IfcFile, a: std.mem.Allocator, rings: *std.ArrayList(Ring), base: Ring, refs: []const u64) !bool {
@@ -211,7 +207,10 @@ fn format(a: std.mem.Allocator, ring: Ring, t: [3]u64, patches: *const Patches) 
 const Tip = struct { start: usize, joint: usize };
 
 fn seamTip(p: [3]V, eps: f64) ?Tip {
-    const shape = measure(p);
+    return seamTipFor(p, eps, measure(p));
+}
+
+fn seamTipFor(p: [3]V, eps: f64, shape: Shape) ?Tip {
     const j = (shape.longest + 2) % 3;
     const a = shape.longest;
     const b = (a + 1) % 3;
@@ -356,19 +355,15 @@ fn extendSeam(file: *const IfcFile, a: std.mem.Allocator, incoming: []const u32,
 
 /// Call once all planned splits and edge divisions are in `patches`.
 /// Returns the number of swapped edges. `allocator` must be an arena.
-pub fn collect(file: *const IfcFile, allocator: std.mem.Allocator, incoming: []const u32, patches: *Patches, seams: *usize) !usize {
-    var solids = file.byType("IFCFACETEDBREP");
-    var solid = solids.next() orelse return 0;
-    const eps = tolerance(file) orelse return 0;
+pub fn collect(file: *const IfcFile, allocator: std.mem.Allocator, incoming: []const u32, patches: *Patches, seams: *usize, shells: []const u64, eps: f64) !usize {
     var swaps: std.AutoArrayHashMapUnmanaged(u64, Swap) = .empty;
     // One swap per loop. A rejected swap keeps its claim, which only makes
     // the plan more cautious.
     var claims: std.AutoHashMapUnmanaged(u64, u64) = .empty;
-    while (true) : (solid = solids.next() orelse break) {
-        const shell = file.byId(solid.refIdAt(0) orelse continue) orelse continue;
+    for (shells) |id| {
+        const shell = file.byId(id) orelse continue;
         if (!shell.isType("IFCCLOSEDSHELL") or shell.args.len != 1 or uses(file, incoming, shell.id) != 1) continue;
         const faces = shell.listAt(0) orelse continue;
-        if (!hasNeedle(file, faces, eps)) continue;
         var arena = std.heap.ArenaAllocator.init(file.allocator);
         defer arena.deinit();
         const rings = try readShell(file, arena.allocator(), faces, patches) orelse continue;
@@ -456,7 +451,10 @@ fn check(source: []const u8, pending: ?[]const u8, expected: usize, first: []con
     var patches: Patches = .empty;
     if (pending) |text| try patches.put(arena.allocator(), 20, text);
     var seams: usize = 0;
-    try std.testing.expectEqual(expected, try collect(&file, arena.allocator(), incoming, &patches, &seams));
+    var shells: std.ArrayList(u64) = .empty;
+    var solids = file.byType("IFCFACETEDBREP");
+    while (solids.next()) |solid| try shells.append(arena.allocator(), solid.refIdAt(0).?);
+    try std.testing.expectEqual(expected, try collect(&file, arena.allocator(), incoming, &patches, &seams, shells.items, tolerance(&file).?));
     if (expected == 0) {
         try std.testing.expectEqual(@as(u32, @intFromBool(pending != null)), patches.count());
         return;
@@ -502,4 +500,32 @@ test "needle stays when its surroundings are shared, styled, folded or bent" {
         const mate = "#20=IFCPOLYLOOP(" ++ refs ++ ");#21=IFCFACEOUTERBOUND(#20,.T.);";
         try check(comptime fixture(mate, ""), null, expected, "((#1,#5,#4))", "((#5,#2,#4))");
     }
+}
+
+test "repair-geometry finds a shared needle alongside an ordinary shell and leaves repair-faces unchanged" {
+    const a = std.testing.allocator;
+    const extra =
+        "#40=IFCCLOSEDSHELL((#22,#12));#41=IFCFACETEDBREP(#40);" ++
+        "#50=IFCPOLYLOOP((#1,#2,#5));#51=IFCFACEOUTERBOUND(#50,.T.);#52=IFCFACE((#51));" ++
+        "#53=IFCCLOSEDSHELL((#52));#54=IFCFACETEDBREP(#53);";
+    const source = comptime fixture(plain, extra);
+    var file = try parser.parseBytes(a, source, "shared needle");
+    defer file.deinit();
+    const faces = @import("repair_faces.zig");
+    var narrow = std.Io.Writer.Allocating.init(a);
+    defer narrow.deinit();
+    try std.testing.expectEqual(0, (try faces.write(&file, &narrow.writer)).brep_diagonals);
+    try std.testing.expectEqualStrings(source, narrow.written());
+    var out = std.Io.Writer.Allocating.init(a);
+    defer out.deinit();
+    try std.testing.expectEqual(1, (try faces.rewrite(&file, &out.writer, true)).brep_diagonals);
+    var repaired = try parser.parseBytes(a, out.written(), "swapped");
+    defer repaired.deinit();
+    try std.testing.expectEqualSlices(u64, &.{ 1, 3, 4 }, repaired.polyLoopAt(10).?);
+    try std.testing.expectEqualSlices(u64, &.{ 3, 2, 4 }, repaired.polyLoopAt(20).?);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 5 }, repaired.polyLoopAt(50).?);
+    var again = std.Io.Writer.Allocating.init(a);
+    defer again.deinit();
+    try std.testing.expectEqual(0, (try faces.rewrite(&repaired, &again.writer, true)).brep_diagonals);
+    try std.testing.expectEqualStrings(out.written(), again.written());
 }

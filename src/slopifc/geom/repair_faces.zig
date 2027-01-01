@@ -7,6 +7,7 @@ const patching = @import("repair_patch.zig");
 const mapping = @import("mapping.zig");
 const IfcFile = parser.IfcFile;
 const indexed = @import("repair_indexed.zig");
+const slivers = @import("repair_brep_slivers.zig");
 const rings = @import("repair_rings.zig");
 const Writer = std.Io.Writer;
 
@@ -79,6 +80,9 @@ const Plan = struct {
     allocator: std.mem.Allocator,
     incoming: []const u32,
     extended: bool,
+    cut_shells: std.ArrayList(u64) = .empty,
+    thin_shells: std.ArrayList(u64) = .empty,
+    sliver_eps: ?f64 = null,
     last: u64 = 0,
     expanded: std.AutoHashMapUnmanaged(u64, []const u64) = .empty,
     patches: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
@@ -90,7 +94,7 @@ const Plan = struct {
         return self.incoming[self.file.rowById(id) orelse return false] == 1;
     }
 
-    fn candidate(self: *Plan, face: u64) !void {
+    fn candidate(self: *Plan, face: u64, thin: *bool) !void {
         const file = self.file;
         if (self.cuts.contains(face)) return;
         const bounds = file.faceBoundRefsAt(face) orelse return;
@@ -110,6 +114,10 @@ const Plan = struct {
         if (!std.ascii.eqlIgnoreCase(orientation, ".T.") and !std.ascii.eqlIgnoreCase(orientation, ".F.")) return;
         if (!self.private(loop)) return;
         const refs = file.polyLoopAt(loop) orelse return;
+        if (refs.len == 3 and !thin.*) {
+            thin.* = slivers.candidate(file, refs[0..3].*, self.sliver_eps orelse return);
+            return;
+        }
         if (refs.len < 4 or refs.len > 512) return;
         var buffer: [512][3]f64 = undefined;
         for (refs, 0..) |id, i| {
@@ -355,12 +363,17 @@ const Plan = struct {
         if (!item.isType("IFCCLOSEDSHELL") or item.args.len != 1) return;
         const faces = item.listAt(0) orelse return;
         var found = false;
+        var thin = false;
         for (faces) |arg| {
             const face = arg.value.asRef() orelse return;
-            try self.candidate(face);
+            try self.candidate(face, &thin);
             if (self.cuts.contains(face)) found = true;
         }
+        // Preserve traversal order for shared faces. Most shells need
+        // neither a second pass over their loops nor any output patches.
+        if (thin) try self.thin_shells.append(self.allocator, id);
         if (!found) return;
+        try self.cut_shells.append(self.allocator, id);
         self.edges.clearRetainingCapacity();
         for (faces) |arg| {
             const bounds = file.faceBoundRefsAt(arg.value.asRef().?) orelse return;
@@ -577,12 +590,14 @@ pub fn rewrite(file: *const IfcFile, w: *Writer, extended: bool) !Result {
     }
     var solids = file.byType("IFCFACETEDBREP");
     defer plan.edges.deinit(file.allocator);
+    if (extended and solids.count() != 0) plan.sliver_eps = slivers.tolerance(file);
     while (solids.next()) |solid| try plan.checkShell(solid.refIdAt(0) orelse continue);
-    solids = file.byType("IFCFACETEDBREP");
-    while (solids.next()) |solid| try plan.applyShell(solid.refIdAt(0) orelse continue);
+    for (plan.cut_shells.items) |id| try plan.applyShell(id);
     var expansions = plan.expanded.iterator();
     while (expansions.next()) |e| try plan.replaceList(e.key_ptr.*, e.value_ptr.*);
-    if (extended) plan.result.brep_diagonals = try @import("repair_brep_slivers.zig").collect(file, a, incoming, &plan.patches, &plan.result.seams);
+    if (plan.sliver_eps) |eps| {
+        plan.result.brep_diagonals = try slivers.collect(file, a, incoming, &plan.patches, &plan.result.seams, plan.thin_shells.items, eps);
+    }
     var records: std.AutoHashMapUnmanaged(u64, []const u8) = .empty;
     if (extended) {
         var changes: std.ArrayList(patching.Patch) = .empty;
