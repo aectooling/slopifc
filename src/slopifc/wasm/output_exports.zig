@@ -42,7 +42,16 @@ pub const convert_flag_scope_void: u32 = 0x04;
 
 pub const convert_flag_subtract_openings: u32 = 0x08;
 
-const convert_flags_all = convert_flag_scope_building |
+// Two-bit fields reserve 3 for future modes. Reject it, and reject
+// format-specific bits even if a raw caller bypasses the TS resolver.
+const dxf_layers: u32 = 0x30;
+const dxf_colors: u32 = 0xc0;
+const dxf_units: u32 = 0x300;
+const dxf_faces: u32 = 0x400;
+const dxf_mask = dxf_layers | dxf_colors | dxf_units | dxf_faces;
+const step_mask: u32 = 0x1800;
+
+const convert_flags_all = dxf_mask | step_mask | convert_flag_scope_building |
     convert_flag_scope_analytical |
     convert_flag_scope_void |
     convert_flag_subtract_openings;
@@ -508,6 +517,10 @@ fn convertSelected(
     if (flags & ~convert_flags_all != 0) {
         return fail(.invalid_argument, "unknown conversion flags 0x{x}", .{flags});
     }
+    if ((format != .dxf and flags & dxf_mask != 0) or (format != .step and flags & step_mask != 0) or
+        flags & dxf_layers == dxf_layers or flags & dxf_colors == dxf_colors or
+        flags & dxf_units == dxf_units or flags & step_mask == step_mask)
+        return fail(.invalid_argument, "invalid format-specific conversion flags", .{});
     if (format.isGeometry()) {
         if (flags & (convert_flag_scope_building |
             convert_flag_scope_analytical |
@@ -574,6 +587,29 @@ fn convertSelected(
             .void = flags & convert_flag_scope_void != 0,
         },
         .subtract_openings = flags & convert_flag_subtract_openings != 0,
+        .dxf = if (format == .dxf) .{
+            .layers = switch (flags & dxf_layers) {
+                0x10 => .single,
+                0x20 => .product,
+                else => .class,
+            },
+            .colors = switch (flags & dxf_colors) {
+                0x40 => .layer,
+                0x80 => .none,
+                else => .item,
+            },
+            .units = switch (flags & dxf_units) {
+                0x100 => .m,
+                0x200 => .mm,
+                else => .model,
+            },
+            .geometry = if (flags & dxf_faces != 0) .faces else .polyface,
+        } else null,
+        .step_mode = if (format == .step) switch (flags & step_mask) {
+            0x800 => .brep,
+            0x1000 => .tessellated,
+            else => .auto,
+        } else null,
     };
     const result = conversion.writeWithGlb(file, format, .{
         .main = &main_writer.writer,

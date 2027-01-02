@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Best-effort OBJ and DXF exports release batches of product meshes as they write. WebAssembly conversions assemble downloads from immutable Blob parts. Python validates IFC stream chunk sizes before delivery and .NET rents buffers to match actual chunks.
+- CLI and WebAssembly conversions can select DXF layers, colours, units and geometry, or force a STEP representation. The CLI stages regular geometry report files before replacement. OBJ comments report the full source record count even when WebAssembly loads a compact geometry view.
 - Dense IFC meshes use less temporary memory during point collection and shading. GLB preparation releases duplicate uploads early. Preview counts identical meshes across separately authored items and can simplify independent meshes in parallel.
 - GLB exports share identical geometry across items and materials. Use `convert --mesh-preview` for a smaller, lossy display copy of dense or heavily repeated meshes.
 - Indexed faces can recover a cutout that touches its outer boundary at one exact vertex. Geometry repair can split warped indexed faces with holes while preserving their directed boundaries and colours.

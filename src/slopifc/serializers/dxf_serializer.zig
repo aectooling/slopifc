@@ -1,4 +1,4 @@
-//! DXF R12 ASCII serializer: POLYLINE polyface meshes per body item.
+//! DXF R12 ASCII serializer. Defaults to POLYLINE polyface meshes per body item.
 //!
 //! Layer: canonical IFC type names (subtype prefix match). Entity color: group 62
 //! per item (IfcStyledItem wins), or ByLayer. Polyface indices are signed 16-bit —
@@ -16,6 +16,7 @@ const mat_table_mod = host.material_table;
 const IfcFile = common.IfcFile;
 const ChunkWriter = tess.ChunkWriter;
 
+const Options = common.ConvertGeomOptions.Dxf;
 /// Default ACI when no material resolves (7 = foreground white/black).
 const DEFAULT_COLOR_INDEX: u32 = 7;
 
@@ -236,10 +237,20 @@ pub fn write(
     const a = prepared.allocator();
     const element_count = prepared.exportable.len;
 
-    var color_index = try color_mod.ColorIndex.build(file, a);
-    defer color_index.deinit(a);
+    const options = geom_opts.dxf orelse Options{};
+    const scale: f64 = switch (options.units) {
+        .model => 1,
+        .m, .mm => (prepared.preparation.strict_unit_scale orelse return error.InvalidGeometryScale) * @as(f64, if (options.units == .mm) 1000 else 1),
+    };
+    if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidGeometryScale;
+    const heap = prepared.preparation.allocator;
+    var color_index = if (options.colors == .none) color_mod.ColorIndex{} else try color_mod.ColorIndex.build(file, heap);
+    defer color_index.deinit(heap);
 
-    const layers = try buildLayerColors(file, a, prepared.exportable, &color_index);
+    const layers: []const LayerColor = if (options.layers == .class) try buildLayerColors(file, a, prepared.exportable, &color_index) else &.{};
+    const layer_count = if (options.layers == .product) element_count + 1 else layers.len;
+    // Group 70 is a signed short. One slot is reserved for layer 0.
+    if (layer_count >= std.math.maxInt(i16)) return error.GeometryTooLarge;
 
     // --- DXF Header section -------------------------------------------------
     try w.writeAll("0\nSECTION\n");
@@ -268,7 +279,7 @@ pub fn write(
     // LAYER table with one layer per IFC class
     try w.writeAll("0\nTABLE\n");
     try w.writeAll("2\nLAYER\n");
-    try w.print("70\n{d}\n", .{layers.len + 1}); // Layer count (including default layer 0)
+    try w.print("70\n{d}\n", .{layer_count + 1}); // Layer count (including default layer 0)
 
     // Default layer 0 (always required)
     try w.writeAll("0\nLAYER\n");
@@ -277,13 +288,17 @@ pub fn write(
     try w.writeAll("62\n7\n"); // Color 7 (white/black)
     try w.writeAll("6\nCONTINUOUS\n");
 
-    // IFC class layers
-    for (layers) |layer| {
-        try w.writeAll("0\nLAYER\n");
-        try w.print("2\n{s}\n", .{layer.name});
-        try w.writeAll("70\n0\n");
-        try w.print("62\n{d}\n", .{layer.color_index});
-        try w.writeAll("6\nCONTINUOUS\n");
+    for (layers) |layer| try writeLayer(w, layer.name, layer.color_index);
+    if (options.layers == .product) {
+        // The fallback layer is also available if no products yield geometry.
+        try writeLayer(w, FALLBACK_LAYER, DEFAULT_COLOR_INDEX);
+        for (prepared.exportable) |row| {
+            const id = file.ids.items[row];
+            var buf: [24]u8 = undefined;
+            const layer = try std.fmt.bufPrint(&buf, "P{d}", .{id});
+            const color = if (color_index.colorFor(file, id)) |c| rgbToAutocadIndex(c.r, c.g, c.b) else DEFAULT_COLOR_INDEX;
+            try writeLayer(w, layer, color);
+        }
     }
 
     try w.writeAll("0\nENDTAB\n");
@@ -297,9 +312,11 @@ pub fn write(
     var skipped_products: usize = 0;
     var skips = common.SkipTally.init(a, file);
     defer skips.deinit();
-    var pf: PolyfaceScratch = .{};
+    var pf: PolyfaceScratch = .{ .scale = scale, .faces_only = options.geometry == .faces };
+    defer pf.deinit(heap);
 
     for (prepared.exportable, 0..) |i, ordinal| {
+        try prepared.advance(file, geom_opts, ordinal);
         const inst = file.instanceAt(i);
         const groups = prepared.productGroups(ordinal) orelse {
             skipped_products += 1;
@@ -309,18 +326,26 @@ pub fn write(
 
         exported_products += 1;
         skips.recordExported(inst);
-        const layer_name = mapToLayerName(inst.type_name);
+        var buf: [24]u8 = undefined;
+        const layer_name = switch (options.layers) {
+            .class => mapToLayerName(inst.type_name),
+            .single => "0",
+            .product => try std.fmt.bufPrint(&buf, "P{d}", .{inst.id}),
+        };
 
         // Per-item color: IfcStyledItem on item wins over product material.
         for (groups) |*g| {
             if (g.mesh.nv == 0 or g.mesh.nt == 0) continue;
             try w.print("999\nIFC product:{d} item:{d}\n", .{ inst.id, g.item_id });
-            const entry = mat_table_mod.colorForItemEntry(&color_index, file, inst, g.item_id);
+            const color = if (options.colors == .item)
+                aciForEntry(mat_table_mod.colorForItemEntry(&color_index, file, inst, g.item_id))
+            else
+                null;
             if (prepared.isLocal(ordinal)) {
                 var expanded = try tess.expandedMesh(prepared.preparation.allocator, g.*);
                 defer expanded.deinit();
-                try writePolyfaceMesh(w, layer_name, aciForEntry(entry), &expanded, a, &pf);
-            } else try writePolyfaceMesh(w, layer_name, aciForEntry(entry), &g.mesh, a, &pf);
+                try writeMesh(w, layer_name, color, &expanded, heap, &pf);
+            } else try writeMesh(w, layer_name, color, &g.mesh, heap, &pf);
         }
     }
 
@@ -335,7 +360,7 @@ pub fn write(
             geom_opts.diagnostics,
         )) orelse continue;
         defer mesh.deinit();
-        try writePolyfaceMesh(w, FALLBACK_LAYER, null, &mesh, a, &pf);
+        try writeMesh(w, if (options.layers == .single) "0" else FALLBACK_LAYER, null, &mesh, heap, &pf);
     }
 
     try w.writeAll("0\nENDSEC\n");
@@ -356,10 +381,52 @@ pub fn write(
 const PF_CHUNK_LIMIT: usize = 32_000;
 
 const PolyfaceScratch = struct {
-    remap: std.ArrayListUnmanaged(i32) = .empty,
+    remap: std.ArrayListUnmanaged(i16) = .empty,
     used: std.ArrayListUnmanaged(u32) = .empty,
-    faces: std.ArrayListUnmanaged([3]u32) = .empty,
+    faces: std.ArrayListUnmanaged([3]u16) = .empty,
+    scale: f64 = 1,
+    faces_only: bool = false,
+
+    fn deinit(self: *PolyfaceScratch, a: std.mem.Allocator) void {
+        self.faces.deinit(a);
+        self.used.deinit(a);
+        self.remap.deinit(a);
+    }
 };
+
+fn writeLayer(w: *std.Io.Writer, name: []const u8, color: u32) !void {
+    try w.print("0\nLAYER\n2\n{s}\n70\n0\n62\n{d}\n6\nCONTINUOUS\n", .{ name, color });
+}
+
+fn coordinate(value: f64, scale: f64) !f64 {
+    const result = value * scale;
+    if (!std.math.isFinite(result) or (result == 0 and value != 0)) return error.InvalidGeometryScale;
+    return result;
+}
+
+fn writeMesh(w: *std.Io.Writer, layer: []const u8, color: ?u32, mesh: anytype, a: std.mem.Allocator, pf: *PolyfaceScratch) !void {
+    if (!pf.faces_only) return writePolyfaceMesh(w, layer, color, mesh, a, pf);
+    var cw: ChunkWriter = .{ .w = w };
+    for (0..mesh.nt) |i| {
+        try cw.ensure(128 + layer.len + 12 * ChunkWriter.f64_max_len);
+        cw.appendBytes("0\n3DFACE\n8\n");
+        cw.appendBytes(layer);
+        if (color) |aci| {
+            cw.appendBytes("\n62\n");
+            cw.appendU32(aci);
+        }
+        // DXF triangles repeat the third vertex as the fourth corner.
+        inline for (0..4) |corner| {
+            const vertex = mesh.tris[3 * i + @min(corner, 2)];
+            inline for (0..3) |axis| {
+                cw.appendBytes(std.fmt.comptimePrint("\n{d}\n", .{10 * (axis + 1) + corner}));
+                cw.appendCoordinate(try coordinate(mesh.verts[3 * vertex + axis], pf.scale));
+            }
+        }
+        cw.appendByte('\n');
+    }
+    try cw.flush();
+}
 
 fn writePolyfaceMesh(
     w: *std.Io.Writer,
@@ -388,7 +455,7 @@ fn writePolyfaceMesh(
         if (pf.used.items.len + new_verts > PF_CHUNK_LIMIT or pf.faces.items.len >= PF_CHUNK_LIMIT) {
             try flushPolyfaceChunk(w, layer_name, color_index, mesh, pf);
         }
-        var local: [3]u32 = undefined;
+        var local: [3]u16 = undefined;
         for (idx, 0..) |v, k| {
             if (pf.remap.items[v] < 0) {
                 try pf.used.append(a, @intCast(v));
@@ -427,11 +494,11 @@ fn flushPolyfaceChunk(
         cw.appendBytes("0\nVERTEX\n8\n");
         cw.appendBytes(layer_name);
         cw.appendBytes("\n10\n");
-        cw.appendCoordinate(mesh.verts[3 * gv + 0]);
+        cw.appendCoordinate(try coordinate(mesh.verts[3 * gv + 0], pf.scale));
         cw.appendBytes("\n20\n");
-        cw.appendCoordinate(mesh.verts[3 * gv + 1]);
+        cw.appendCoordinate(try coordinate(mesh.verts[3 * gv + 1], pf.scale));
         cw.appendBytes("\n30\n");
-        cw.appendCoordinate(mesh.verts[3 * gv + 2]);
+        cw.appendCoordinate(try coordinate(mesh.verts[3 * gv + 2], pf.scale));
         cw.appendBytes("\n70\n192\n"); // polyface mesh vertex (64|128)
     }
 

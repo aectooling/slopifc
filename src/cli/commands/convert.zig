@@ -14,6 +14,11 @@ const ConvertFlag = enum {
     diagnostic_capacity,
     product_ids,
     mesh_preview,
+    dxf_layers,
+    dxf_colors,
+    dxf_geometry,
+    dxf_units,
+    step_mode,
     curve_chord_error,
     curve_max_angle,
     curve_max_segments,
@@ -25,6 +30,11 @@ const ConvertFlag = enum {
         if (std.mem.eql(u8, s, "--geometry-mode")) return .geometry_mode;
         if (std.mem.eql(u8, s, "--geometry-report")) return .geometry_report;
         if (std.mem.eql(u8, s, "--diagnostic-capacity")) return .diagnostic_capacity;
+        if (std.mem.eql(u8, s, "--dxf-layers")) return .dxf_layers;
+        if (std.mem.eql(u8, s, "--dxf-colors")) return .dxf_colors;
+        if (std.mem.eql(u8, s, "--dxf-geometry")) return .dxf_geometry;
+        if (std.mem.eql(u8, s, "--dxf-units")) return .dxf_units;
+        if (std.mem.eql(u8, s, "--step-mode")) return .step_mode;
         if (std.mem.eql(u8, s, "--mesh-preview")) return .mesh_preview;
         if (std.mem.eql(u8, s, "--product-ids")) return .product_ids;
         if (std.mem.eql(u8, s, "--curve-chord-error-metres")) return .curve_chord_error;
@@ -87,6 +97,24 @@ pub fn run(ctx: Context, iter: *ArgIterator) !void {
             .geometry_report => report_path = iter.next() orelse return error.MissingArg,
             .diagnostic_capacity => capacity = std.fmt.parseInt(usize, iter.next() orelse return error.MissingArg, 10) catch return error.InvalidOptions,
             .mesh_preview => geom_opts.mesh_preview = true,
+            .dxf_layers, .dxf_colors, .dxf_geometry, .dxf_units => |flag| {
+                const value = iter.next() orelse return error.MissingArg;
+                var dxf = geom_opts.dxf orelse slopifc.geom.ConvertGeomOptions.Dxf{};
+                const ok = switch (flag) {
+                    inline .dxf_layers, .dxf_colors, .dxf_geometry, .dxf_units => |key| blk: {
+                        const field = &@field(dxf, @tagName(key)[4..]);
+                        field.* = std.meta.stringToEnum(@TypeOf(field.*), value) orelse break :blk false;
+                        break :blk true;
+                    },
+                    else => unreachable,
+                };
+                if (!ok) {
+                    try err.print("convert: invalid DXF option '{s}'\n", .{value});
+                    return error.InvalidOptions;
+                }
+                geom_opts.dxf = dxf;
+            },
+            .step_mode => geom_opts.step_mode = std.meta.stringToEnum(slopifc.geom.ConvertGeomOptions.Step, iter.next() orelse return error.MissingArg) orelse return error.InvalidOptions,
             .product_ids => {
                 const value = iter.next() orelse return error.MissingArg;
                 var ids = std.mem.splitScalar(u8, value, ',');
@@ -124,6 +152,11 @@ pub fn run(ctx: Context, iter: *ArgIterator) !void {
     };
     defer allocator.free(effective_out_path);
 
+    const selected_format = slopifc.conversion.Format.fromExtension(std.fs.path.extension(effective_out_path));
+    if ((geom_opts.dxf != null and selected_format != .dxf) or (geom_opts.step_mode != null and selected_format != .step)) {
+        try err.writeAll("convert: DXF and STEP options require their matching output format\n");
+        return error.InvalidOptions;
+    }
     if (geom_opts.mesh_preview and (mode == .strict or !std.ascii.eqlIgnoreCase(std.fs.path.extension(effective_out_path), ".glb"))) {
         try err.print("convert: --mesh-preview requires best-effort GLB output\n", .{});
         return error.InvalidOptions;
@@ -195,13 +228,14 @@ fn writeReport(ctx: Context, path: []const u8, report: *const slopifc.geom.diagn
         defer ctx.allocator.free(sidecar);
         if (try samePath(ctx, path, sidecar)) return error.InvalidOptions;
     }
-    const output = try Io.Dir.cwd().createFile(ctx.io, path, .{});
-    defer output.close(ctx.io);
+    var output = try Output.open(ctx.io, path, false);
+    defer output.deinit(ctx.io);
     var buffer: [4096]u8 = undefined;
-    var writer = output.writer(ctx.io, &buffer);
+    var writer = output.file().writer(ctx.io, &buffer);
     try slopifc.geometry_report.writeJson(&writer.interface, report);
     try writer.interface.writeByte('\n');
     try writer.interface.flush();
+    if (output.atomic()) |stage| try stage.replace(ctx.io);
 }
 
 const Output = union(enum) {
@@ -455,7 +489,7 @@ fn write(
     if (result.stats) |stats| try printExportStats(w, stats);
     switch (result.step_mode) {
         .faceted_brep => try w.print("  STEP mode: faceted B-Rep\n", .{}),
-        .tessellated => try w.print("  STEP mode: tessellated AP242 (no B-Rep-reconstructable geometry)\n", .{}),
+        .tessellated => try w.writeAll("  STEP mode: tessellated AP242\n"),
         .none => {},
     }
 

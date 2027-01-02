@@ -25,6 +25,17 @@ pub const ScopeSet = struct {
 };
 
 pub const ConvertGeomOptions = struct {
+    pub const Dxf = struct {
+        pub const Layers = enum { class, single, product };
+        pub const Colors = enum { item, layer, none };
+        pub const Units = enum { model, m, mm };
+        pub const Geometry = enum { polyface, faces };
+        layers: Layers = .class,
+        colors: Colors = .item,
+        units: Units = .model,
+        geometry: Geometry = .polyface,
+    };
+    pub const Step = enum { auto, brep, tessellated };
     internal_representation: @import("representation.zig").Selector = .{},
     scopes: ScopeSet = .buildingOnly(),
     subtract_openings: bool = true,
@@ -33,6 +44,8 @@ pub const ConvertGeomOptions = struct {
     /// Emitted products only; dependencies still use the complete file.
     /// Null selects all scoped products, an empty slice selects none.
     express_ids: ?[]const u64 = null,
+    dxf: ?Dxf = null,
+    step_mode: ?Step = null,
     /// GLB display only. Allow short edge collapses in dense primitives.
     mesh_preview: bool = false,
     /// Optional physical-unit sampling control for geometry exporters.

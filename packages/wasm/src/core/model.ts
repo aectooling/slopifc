@@ -528,7 +528,7 @@ export function createIfcModel(
       assertModelState(['open'], 'convert()')
       const resolved = resolveConvertOptions(options, info.sourceName)
       const converted = requireRaw().convert(handle, resolved, info.sourceName, selectGeometryIDs(resolved))
-      const outputBlob = new Blob([...converted.mainChunks], {
+      const outputBlob = new Blob(converted.mainChunks, {
         type: resolved.mediaType,
       })
       if (outputBlob.size !== converted.mainByteLength) {
@@ -540,7 +540,7 @@ export function createIfcModel(
         resolved.sidecarName === undefined
           ? undefined
           : (() => {
-              const blob = new Blob([...converted.sidecarChunks], {
+              const blob = new Blob(converted.sidecarChunks, {
                 type: resolved.sidecarMediaType ?? 'model/mtl',
               })
               if (blob.size !== converted.sidecarByteLength) {

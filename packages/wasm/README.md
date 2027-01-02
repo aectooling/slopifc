@@ -1480,6 +1480,30 @@ save(converted.output)
 if (converted.sidecar) save(converted.sidecar)
 ```
 
+Each conversion snapshots the callback's output into immutable Blob parts.
+The complete result still occupies storage in the host. To download a large
+file, use its Blob directly. Calling `arrayBuffer()` or `text()` materializes
+another copy. Release object URLs when the download no longer needs them.
+
+For DXF, control drawing layers, colour overrides, units and entity type.
+For STEP, choose a representation when the receiving application requires one.
+
+```ts
+const cad = await model.convert({
+  format: 'dxf',
+  dxf: { layers: 'product', colors: 'layer', units: 'mm', geometry: 'faces' },
+  geometry: { expressIDs: [100n], diagnostics: 'best_effort' },
+})
+const surfaces = await model.convert({ format: 'step', stepMode: 'tessellated' })
+```
+
+DXF defaults to `class` layers, `item` colours, `model` units and `polyface`
+meshes. Other values are `single` or `product` for layers, `layer` or `none`
+for colours, `m` or `mm` for units and `faces` for individual triangles.
+DXF R12 omits unit metadata. Match the import units to the selected scale.
+STEP defaults to `auto`, with `brep` and `tessellated` available to force
+one representation. See [export memory and format controls](../../docs/cli.md#export-memory-and-delivery).
+
 An open model can be converted repeatedly before preparation:
 
 ```ts

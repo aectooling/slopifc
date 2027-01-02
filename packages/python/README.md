@@ -63,6 +63,13 @@ with slopifc.open_for_edit("input.ifc") as model:
 
 ```
 
+For a binary sink, `with model.write_to(stream, chunk_size=65536): pass`
+delivers one chunk at a time and flushes before marking the revision saved.
+Choose an integer from 1 through 1,048,576 bytes, or 0 for the 64 KiB
+default. Use `mark_saved=False` to defer acknowledgement until your own
+delivery succeeds. A failed sink may already contain a prefix. Use
+`model.save(path)` for atomic replacement of an existing file.
+
 Use [named edits, membership moves and referrers](../../docs/general-edits.md)
 to update schedules and inspect incoming references with `model.referrers(id)`.
 

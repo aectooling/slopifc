@@ -578,6 +578,7 @@ export const PREPARE_FLAG_SEMANTIC_TOLERANT = 0x800
 export function createWasmConversionBridge(memory: WebAssembly.Memory) {
   let active:
     | {
+        parts: [Blob[], Blob[]] | undefined
         mainChunks: Uint8Array<ArrayBuffer>[]
         sidecarChunks: Uint8Array<ArrayBuffer>[]
         error?: unknown
@@ -624,10 +625,17 @@ export function createWasmConversionBridge(memory: WebAssembly.Memory) {
             `conversion output span [${ptr}, ${end}) is outside WASM memory`,
           )
         }
-        const copy = new Uint8Array(len)
-        copy.set(new Uint8Array(memory.buffer, ptr, len))
-        if (stream === 0) capture.mainChunks.push(copy)
-        else capture.sidecarChunks.push(copy)
+        const view = new Uint8Array(memory.buffer, ptr, len)
+        if (capture.parts) {
+          // Snapshot the borrowed span before the next write or memory.grow.
+          // Immutable Blob parts can be composed without also retaining the
+          // entire output as a second set of JS-owned byte arrays.
+          capture.parts[stream].push(new Blob([view]))
+        } else {
+          const copy = view.slice()
+          if (stream === 0) capture.mainChunks.push(copy)
+          else capture.sidecarChunks.push(copy)
+        }
         return 0
       } catch (error) {
         capture.error = error
@@ -640,11 +648,12 @@ export function createWasmConversionBridge(memory: WebAssembly.Memory) {
       buildPoll = poll
       try { return run() } finally { buildPoll = previous }
     },
-    capture<T>(run: () => T) {
+    capture<T>(run: () => T, parts?: [Blob[], Blob[]]) {
       if (active !== undefined) {
         throw new IfcInvalidStateError('a conversion is already active')
       }
       const capture = {
+        parts,
         mainChunks: [] as Uint8Array<ArrayBuffer>[],
         sidecarChunks: [] as Uint8Array<ArrayBuffer>[],
         error: undefined as unknown,
@@ -2528,7 +2537,8 @@ export function createWasmRawApi(
     },
     convert(handle: number, options: ResolvedConvertOptions, sourceName: string, ids?: readonly bigint[]) {
       const names = writeConversionInputs(sourceName, options.sidecarName)
-      let flags = 0
+      const parts: [Blob[], Blob[]] = [[], []]
+      let flags = options.formatFlags
       if (options.scopes.includes('building')) flags |= CONVERT_FLAG_SCOPE_BUILDING
       if (options.scopes.includes('analytical')) {
         flags |= CONVERT_FLAG_SCOPE_ANALYTICAL
@@ -2610,15 +2620,9 @@ export function createWasmRawApi(
           stepMode: stepMode as 0 | 1 | 2,
           report,
         }
-      })
-      const mainChunksLength = captured.mainChunks.reduce(
-        (total, chunk) => total + chunk.byteLength,
-        0,
-      )
-      const sidecarChunksLength = captured.sidecarChunks.reduce(
-        (total, chunk) => total + chunk.byteLength,
-        0,
-      )
+      }, parts)
+      const mainChunksLength = parts[0].reduce((total, part) => total + part.size, 0)
+      const sidecarChunksLength = parts[1].reduce((total, part) => total + part.size, 0)
       if (
         mainChunksLength !== captured.value.mainByteLength ||
         sidecarChunksLength !== captured.value.sidecarByteLength
@@ -2629,8 +2633,8 @@ export function createWasmRawApi(
       }
       return {
         ...captured.value,
-        mainChunks: captured.mainChunks,
-        sidecarChunks: captured.sidecarChunks,
+        mainChunks: parts[0],
+        sidecarChunks: parts[1],
       }
     },
     projectMetadataType(handle: number, type: string) {

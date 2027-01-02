@@ -48,7 +48,8 @@ export const viewGeometryKeys: Keys<IfcViewGeometryOptions> = { ...output, ...re
 export const refreshSceneKeys: Keys<IfcGeometryRefreshSceneOptions> = { ...edited, modelOrigin: true, sceneProducts: true, cacheState: true, cacheBailedOut: true }
 export const refreshKeys: Keys<IfcGeometryRefreshOptions> = { maxRequestBytes: true, maxVisits: true, maxProducts: true, scenePercent: true, buildIndex: true, fullRefresh: true, fullMaxRequestBytes: true, windowBytes: true }
 
-const convertKeys: Keys<IfcConvertOptions> = { format: true, outputName: true, geometry: true }
+const convertKeys: Keys<IfcConvertOptions> = { format: true, outputName: true, geometry: true, dxf: true, stepMode: true }
+const dxfKeys: Keys<NonNullable<IfcConvertOptions['dxf']>> = { layers: true, colors: true, units: true, geometry: true }
 const convertGeometryKeys: Keys<IfcConversionGeometryOptions> = { ...selection, scopes: true, subtractOpenings: true, diagnostics: true, diagnosticCapacity: true }
 
 const clashKeys: Keys<IfcClashOptions> = {
@@ -116,6 +117,7 @@ export function checkSessionSnapshotOptions(options: Omit<PrepareSnapshotOptions
 
 export function checkConvertOptions(options: IfcConvertOptions): void {
   checkOptionKeys(options, convertKeys, 'convert()')
+  checkOptionKeys(options.dxf, dxfKeys, 'convert() dxf')
   checkOptionKeys(options.geometry, convertGeometryKeys, 'convert() geometry')
 }
 

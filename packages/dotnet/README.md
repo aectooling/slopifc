@@ -279,6 +279,10 @@ Dispose an uncommitted transaction to abort it. `HistoryBytes` is only in
 `GetState()`, not in the state of each mutation result. Buffered saves use
 `MarkSaved` after delivery. Stream saves acknowledge after flushing. With `markSaved: false`, the caller
 owns the returned receipt and can acknowledge after flushing the destination.
+`WriteTo` and `WriteToAsync` copy one chunk at a time into a reusable pooled
+buffer sized for the actual payload. Set `chunkSize` to 0 for 64 KiB or
+supply up to 1 MiB. Dispose the returned `IfcStreamSave` after use. On
+sink failure the model stays unsaved and the stream may contain a prefix.
 
 `StampHeader` and `IfcBootstrapOptions.Header` keep the existing header values for
 any omitted (`null`) optional field (`Authors`, `OriginatingSystem`, `Description`,
