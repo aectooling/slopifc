@@ -77,8 +77,8 @@ fn OrderedWriterSized(comptime Job: type, comptime capacity: usize) type {
                 lane.done.waitUncancelable(io);
                 lane.stop = true;
                 lane.start.set(io);
-                lane.thread.join();
             }
+            for (self.lanes[0..self.active]) |*lane| lane.thread.join();
             self.allocator.free(self.lanes);
         }
 

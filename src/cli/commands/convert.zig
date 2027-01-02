@@ -422,8 +422,13 @@ fn write(
     // 512KB buffer — large OBJ exports otherwise syscall-bound.
     const buf = try allocator.alloc(u8, 512 * 1024);
     defer allocator.free(buf);
-    var out_writer = out_file.file().writer(io, buf);
-    const ow = &out_writer.interface;
+    // Only regular OBJ files use the two halves of the existing buffer.
+    // Keep direct streams synchronous and honour explicitly serial exports.
+    const overlap = fmt == .obj and out_file == .staged and !@import("builtin").single_threaded and !serialObj();
+    var out_writer = out_file.file().writer(io, if (overlap) &.{} else buf);
+    var buffered: ?@import("BufferedOutput.zig") = if (overlap) .init(io, &out_writer.interface, buf) else null;
+    defer if (buffered) |*b| b.join() catch {};
+    const ow = if (buffered) |*b| &b.writer else &out_writer.interface;
 
     var mtl_path_owned: ?[]u8 = null;
     defer if (mtl_path_owned) |path| allocator.free(path);
@@ -479,7 +484,7 @@ fn write(
             incomplete = true;
         }
     }
-    try out_writer.flush();
+    if (overlap) try ow.flush() else try out_writer.flush();
     if (mtl_writer_storage) |*writer| try writer.flush();
     const staged_mtl: ?*Io.File.Atomic = if (mtl_file) |*mtl| mtl.atomic() else null;
     (if (out_file.atomic()) |main| publish(ctx, main, staged_mtl) else if (staged_mtl) |mtl| mtl.replace(io)) catch |e| {
@@ -515,6 +520,11 @@ fn printGeometryCoverage(writer: *Io.Writer, report: *const slopifc.geom.diagnos
     try writer.print("convert: geometry coverage: {d} incomplete products, {d} partial items, {d} failed items, {d} unsupported items, {d} fallbacks\n", .{
         incomplete_products, counts.partial_items, counts.failed_items, counts.unsupported_items, counts.fallback_count,
     });
+}
+
+fn serialObj() bool {
+    const value = std.c.getenv("SLOPIFC_OBJ_THREADS") orelse return false;
+    return (std.fmt.parseUnsigned(usize, std.mem.span(value), 10) catch return false) == 1;
 }
 
 fn mtlSidecarPath(allocator: std.mem.Allocator, obj_path: []const u8) ![]u8 {

@@ -1217,9 +1217,15 @@ pub fn checkGroups(prepared: *const PreparedGeometry, scratch: std.mem.Allocator
 /// any (native only; an edited revision's projection resolves replaced and
 /// appended topology through it). Without a binding this is `Thread.spawn`.
 fn spawnBound(comptime function: anytype, args: anytype) std.Thread.SpawnError!std.Thread {
+    // Windows commits the whole stack up front. Match the 4 MiB budget
+    // used by prepared_geometry for the same product walks.
+    const config: std.Thread.SpawnConfig = if (builtin.os.tag == .windows)
+        .{ .stack_size = 4 * 1024 * 1024 }
+    else
+        .{};
     const live = host.ifc_file;
-    if (comptime !live.live_hook) return std.Thread.spawn(.{}, function, args);
-    const binding = live.currentLive() orelse return std.Thread.spawn(.{}, function, args);
+    if (comptime !live.live_hook) return std.Thread.spawn(config, function, args);
+    const binding = live.currentLive() orelse return std.Thread.spawn(config, function, args);
     const Bound = struct {
         fn run(bound: live.LiveBinding, inner: @TypeOf(args)) void {
             const previous = live.bindLive(bound.file, bound.topology);
@@ -1227,7 +1233,7 @@ fn spawnBound(comptime function: anytype, args: anytype) std.Thread.SpawnError!s
             @call(.auto, function, inner);
         }
     };
-    return std.Thread.spawn(.{}, Bound.run, .{ binding, args });
+    return std.Thread.spawn(config, Bound.run, .{ binding, args });
 }
 
 pub fn threadCount(work_items: usize) usize {
@@ -1327,7 +1333,11 @@ const Pipeline = struct {
         // Workers also own per-product scratch. Amortize that cost over
         // the full selection, rather than the size of its last batch.
         const limit: usize = if (self.streaming) 8 else self.lanes.len;
-        const automatic = @max(@as(usize, 4), std.math.divCeil(usize, self.rows.len, 64) catch unreachable);
+        // Streaming releases completed meshes and recycles scratch between
+        // solids. Give medium selections more parallelism than a preflight
+        // that must retain every mesh. Keep small selections at four.
+        const products_per_worker: usize = if (self.streaming) 40 else 64;
+        const automatic = @max(@as(usize, 4), std.math.divCeil(usize, self.rows.len, products_per_worker) catch unreachable);
         const count = @min(threadCount(len), if (std.c.getenv("SLOPIFC_OBJ_THREADS") == null) @min(limit, automatic) else limit);
         if (count <= 1 and self.spawned == 0) return self.work();
         while (self.running < count and self.queue.next.load(.monotonic) < len) {

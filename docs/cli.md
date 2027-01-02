@@ -606,10 +606,15 @@ Native OBJ, DXF and STEP scale geometry worker counts with selection size.
 Set `SLOPIFC_OBJ_THREADS=4` in the process environment to limit each stage
 to four workers, or use `1` for serial preparation and formatting.
 Best-effort OBJ and DXF cap preparation at eight workers. Large exports
-can use an additional formatting pool with up to eight workers for OBJ
+can use an additional formatting pool with up to six workers for OBJ
 and four for polyface DXF or tessellated STEP. Oversized groups write
 directly in order. The setting does not limit file parsing, total process
 threads or total memory.
+
+For staged OBJ files the CLI can write one half of its 512 KiB output
+buffer while filling the other. It waits for the last write before
+publishing the OBJ and MTL. Direct streams and exports with
+`SLOPIFC_OBJ_THREADS=1` write synchronously.
 
 Strict OBJ and DXF keep all selected meshes for preflight. STEP keeps them
 for representation checks and possible fallback. All three formats reuse
