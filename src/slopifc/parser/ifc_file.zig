@@ -305,6 +305,9 @@ pub const IfcFile = struct {
     /// Source-backed topology stays in RecordStore. A dense ID-to-row table is
     /// temporary geometry-preparation state, not a second entity index.
     record_store: ?*const RecordStore = null,
+    /// Source rows before geometry projection. A live revision can add or
+    /// delete records without changing the underlying store.
+    projected_source_count: ?usize = null,
     record_rows: []u32 = &.{},
     record_rows_sparse: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// Set by a compact projection when a record cannot be read. Such a record
@@ -378,6 +381,12 @@ pub const IfcFile = struct {
     /// Only best effort can leave out what needs an unreadable record.
     pub fn usable(self: *const IfcFile, best_effort: bool) Error!void {
         if (!best_effort) if (self.damage) |damage| return damage.reason;
+    }
+
+    /// Count the source records for export metadata. Only instanceCount()
+    /// can be used for indexing the projected arrays.
+    pub fn sourceInstanceCount(self: *const IfcFile) usize {
+        return self.projected_source_count orelse self.instanceCount();
     }
 
     pub fn instanceCount(self: *const IfcFile) usize {
@@ -872,6 +881,8 @@ pub const IfcFile = struct {
 
         const count = store.count();
         if (count > std.math.maxInt(u32)) return Error.ResourceLimit;
+        self.projected_source_count = count;
+        errdefer self.projected_source_count = null;
         const max_id = store.maxExpressId();
         const schema_meta = Schema.forName(schema);
         const TypeProjection = struct {
@@ -1110,6 +1121,8 @@ pub const IfcFile = struct {
         self.header.schema_name = self.header.file_schema;
 
         if (bounds.rows > std.math.maxInt(u32)) return Error.ResourceLimit;
+        self.projected_source_count = bounds.rows;
+        errdefer self.projected_source_count = null;
         const dense_limit = std.math.mul(usize, bounds.rows, 2) catch std.math.maxInt(usize);
         const dense_ids = bounds.dense_rows and bounds.max_id < std.math.maxInt(usize) and @as(usize, @intCast(bounds.max_id)) <= dense_limit;
         if (dense_ids) {

@@ -34,10 +34,7 @@ pub fn write(
     try w.print("# length unit to metres: {d}\n", .{host.units.resolveLength(file).scale_to_metres});
     try w.print("# source: {s}\n", .{file.source_name});
     try w.print("# schema: {s}\n", .{schema});
-    // Compact projections leave topology rows in the source store. Count
-    // the source records here without expanding them into a full projection.
-    const instances = if (file.record_store) |store| store.count() else file.instanceCount();
-    try w.print("# instances: {d}\n", .{instances});
+    try w.print("# instances: {d}\n", .{file.sourceInstanceCount()});
     try w.print("# elements: {d}\n", .{element_count});
     try w.writeAll(
         \\#

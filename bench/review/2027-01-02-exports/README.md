@@ -2,6 +2,18 @@
 
 The reference is main at `f0ae1e1` (#452). Windows measurements use Zig 0.17.1 in fast mode on a Ryzen AI Max+ 395 with 32 logical CPUs. MB denotes 1,000,000 bytes. Process peaks include the parser, file indexes, geometry, writers and runtime. Binding allocation probes have different scopes and should be compared only within each row.
 
+## Which path to use
+
+| Caller | When the output may be large | What remains in memory |
+|---|---|---|
+| CLI | Use `convert -o` with a regular file. For smaller DXFs prefer polyfaces. | Source, indexes, format-specific state and temporary geometry |
+| Native C | Prefer file delivery or the `slopifc_native_edit_save_begin`, `slopifc_native_edit_save_next` and `slopifc_native_edit_save_accept` calls. Release each result before pulling another. | The revision and outstanding owned chunks. Buffered saves retain the whole payload. |
+| Python | Use `save(path)` or `write_to(stream)` for IFC. | One Python chunk during delivery plus native state and anything held by the sink |
+| .NET | Use `Save`, `WriteTo` or `WriteToAsync` for IFC. | Reusable pooled buffer, native state and sink storage |
+| WebAssembly | Use the session pull save for IFC. For conversions consume the returned Blob directly. | Pull saves pin the revision. Conversions retain the finished Blob, any sidecar and the model. Calling `arrayBuffer()` requests a contiguous copy. |
+
+DXF and STEP options are available in the CLI and WebAssembly conversion API. The Python and .NET changes cover IFC saves. Preserve the final acknowledgement until the sink has flushed successfully. A stream may already contain a prefix after a failed write. A CLI model and its separate diagnostic report are published independently.
+
 ## Coverage
 
 The corpus contains 58 distinct IFC inputs. We checked IFC, JSON, GLB, OBJ with its MTL, DXF and STEP. The 55 public files in `wide.jsonl` include 30 scene files and 25 web files. The smaller repeated set adds three GNI models. The CLI produced **347 successful conversions out of 348** on both versions. All successful output files, material files and requested geometry reports matched by SHA-256. The GLB writer rejects the KIT road file's IFC4X3_RC2 schema with exit 5 on both versions. A successful best-effort conversion can still report skipped products.
@@ -36,9 +48,11 @@ The batch budget is a soft limit on completed mesh arrays. A single complex prod
 
 The Node test reuses a 64 KiB WebAssembly memory page 2,048 times. It compares the byte-array and immutable Blob callbacks without parsing a model, then checks several slices after page reuse. The final download still occupies memory. Browser engines can implement Blob storage differently. Python's `tracemalloc` excludes native allocations. We ran both Python wrappers against the same optimized library with a hashing sink on Schependomlaan. All four 49,286,967-byte saves had the same digest. The .NET probe listens for pool rentals during one save per fresh process, excluding startup. It uses the same native library for both wrappers.
 
+The separate `node-export.jsonl` run used a fresh Node process for each format on Office A and Schependomlaan. The high-water marks in KiB were taken after opening and again after exporting, before hashing the Blob. These are process peaks, so subtracting the two numbers does not measure the live size of the output. All twelve exports and both material files matched the CLI. On Schependomlaan the peak was about 183 MB after opening and ranged from 227 MB for DXF to 334 MB for JSON after export.
+
 ## Interoperability
 
-The two-column fixture exercises placement, millimetres, a mapped body, colour and a product ID above 32 bits. Windows x64, Linux x64 musl under WSL and WebAssembly under Node matched on nine artifacts including MTL, a product-layer 3DFACE DXF in metres and forced tessellated STEP. The comparison caught a misleading OBJ comment in the compact geometry projection. It now reports all 28 source records, including the three omitted from the in-memory view. The Windows performance runs predate that comment fix. The CLI already used all 28 records.
+The two-column fixture exercises placement, millimetres, a mapped body, colour and a product ID above 32 bits. Windows x64, Linux x64 musl under WSL and WebAssembly under Node matched on nine artifacts including MTL, a product-layer 3DFACE DXF in metres and forced tessellated STEP. The comparison caught a misleading OBJ comment in the compact geometry projection. It now reports all 28 source records, including the three omitted from the in-memory view. A separate live-export test checks that edits including insertions and deletions count the current revision, matching save and reopen. The Windows performance runs predate that comment fix. The CLI already used all 28 records.
 
 An independent reader (ezdxf 1.4.5) checked all 54 combinations of geometry, layer, colour and unit settings for repairs, layer names, colours, winding, bounds and 24 identical triangles after unit normalization. We cross-compiled for macOS arm64 without running on Apple hardware. Linux used the optimized small build because the Zig debug cross-build failed on `sha256msg1`. Only Windows process peaks were measured.
 
@@ -61,6 +75,7 @@ python "$r/modes.py" "$new" > modes.jsonl
 python "$r/cross_platform.py" "$new" > native.json
 # With packages/wasm built
 node "$r/cross_platform.mjs" native.json
+python "$r/node_export.py" "$new" > node-export.jsonl
 node "$r/bridge.mjs" arrays
 node "$r/bridge.mjs" parts
 # Run against each package version with its native library available
