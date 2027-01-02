@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Native OBJ and DXF exports reuse geometry workers and can prepare the next batch while writing. Large polyface DXF and tessellated STEP exports format groups in parallel and write them in source order.
 - Best-effort OBJ and DXF exports release batches of product meshes as they write. WebAssembly conversions assemble downloads from immutable Blob parts. Python validates IFC stream chunk sizes before delivery and .NET rents buffers to match actual chunks.
 - CLI and WebAssembly conversions can select DXF layers, colours, units and geometry, or force a STEP representation. The CLI stages regular geometry report files before replacement. OBJ comments report the full source record count even when WebAssembly loads a compact geometry view.
 - Dense IFC meshes use less temporary memory during point collection and shading. GLB preparation releases duplicate uploads early. Preview counts identical meshes across separately authored items and can simplify independent meshes in parallel.

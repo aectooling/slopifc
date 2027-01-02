@@ -69,10 +69,11 @@ pub fn write(
     defer skips.deinit();
     var skipped_total: usize = 0;
 
-    var output = ObjWriter.init(w, heap, &prepared);
+    var output: ObjWriter = .{ .cw = .{ .w = w } };
     defer output.deinit();
     for (prepared.exportable, 0..) |i, ordinal| {
         try prepared.advance(file, options, ordinal);
+        if (ordinal == prepared.window.start) try output.considerPool(heap, &prepared);
         const inst = file.instanceAt(i);
         const groups = prepared.productGroups(ordinal) orelse {
             skipped_total += 1;
@@ -405,19 +406,28 @@ const ObjWriter = struct {
     pool: ?Pool = null,
     current: ?*ObjBatch = null,
 
-    fn init(w: *std.Io.Writer, a: std.mem.Allocator, prepared: *tess.PreparedGeometry) ObjWriter {
-        var self = ObjWriter{ .cw = .{ .w = w } };
-        if (comptime @import("builtin").single_threaded) return self;
+    lines_seen: usize = 0,
+    attempted_pool: bool = false,
+
+    // A light first batch tells us little about the remainder of the model.
+    // Count each completed range once. Nothing may overtake the serial prefix.
+    fn considerPool(self: *ObjWriter, a: std.mem.Allocator, prepared: *const tess.PreparedGeometry) !void {
+        if (comptime @import("builtin").single_threaded) return;
+        if (self.attempted_pool) return;
         const per_worker = 32768;
-        var lines: usize = 0;
-        count: for (prepared.exportable, 0..) |_, ordinal| {
+        count: for (prepared.window.start..prepared.window.end) |ordinal| {
             for (prepared.productGroups(ordinal) orelse continue) |g| {
-                lines +|= @as(usize, g.mesh.nv) +| g.mesh.nt;
-                if (lines >= per_worker * ordered.max_workers) break :count;
+                self.lines_seen +|= @as(usize, g.mesh.nv) +| g.mesh.nt;
+                if (self.lines_seen >= per_worker * ordered.max_workers) break :count;
             }
         }
-        self.pool = Pool.init(w, a, tess.threadCount(@min(ordered.max_workers, lines / per_worker)));
-        return self;
+        if (self.lines_seen < 2 * per_worker) return;
+        self.attempted_pool = true;
+        const remaining = prepared.exportable.len - prepared.window.start;
+        const projected = self.lines_seen *| remaining / prepared.window.end;
+        const lanes = @min(ordered.max_workers, @max(2, projected / per_worker));
+        try self.cw.flush();
+        self.pool = Pool.init(self.cw.w, a, tess.threadCount(lanes));
     }
 
     fn deinit(self: *ObjWriter) void {
