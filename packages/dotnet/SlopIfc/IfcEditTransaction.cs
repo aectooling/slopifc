@@ -391,17 +391,17 @@ public sealed partial class IfcEditModel
     {
         using var cancellation = new EditCancellation(cancellationToken);
         using var receipt = BeginSave(65536, expectedRevision, cancellation, cancellationToken);
-        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(65536);
+        byte[]? buffer = null;
         using var header = new MemoryStream();
         try
         {
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var chunk = CopyChunk(receipt, buffer, cancellationToken);
+                var chunk = CopyChunk(receipt, ref buffer, cancellationToken);
                 if (chunk is null) break;
                 var (count, ordinal, final) = chunk.Value;
-                header.Write(buffer, 0, count);
+                header.Write(buffer.AsSpan(0, count));
                 var span = header.GetBuffer().AsSpan(0, (int)header.Length);
                 if (StepHeaderReader.TryReadFileName(span, out var fields, out var reachedEnd))
                     return (fields, receipt.Revision);
@@ -412,7 +412,7 @@ public sealed partial class IfcEditModel
         }
         finally
         {
-            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+            if (buffer is not null) System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 

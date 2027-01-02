@@ -57,7 +57,88 @@ pub const PreparedGeometry = struct {
     /// Eligible standalone solids; shared by collected and streaming writers.
     bare_solid_ids: []const u64,
     coordinate_failures: usize = 0,
-    fallback_reasons: []const SourceProof,
+    fallback_reasons: []SourceProof,
+    window: Window,
+
+    // The row index remains stable across windows. A window only owns the
+    // meshes of its current span, including on writer failure. The same
+    // preparation context survives so that shared mapped masters stay hot.
+    const Window = struct {
+        start: usize = 0,
+        end: usize = 0,
+        resolved: bool = false,
+
+        fn prepare(self: *Window, context: *PreparationContext, file: *IfcFile, opts: common.ConvertGeomOptions, rows: []const usize, outcomes: []ProductOutcome, reasons: []SourceProof, analytic: bool, streaming: bool) !usize {
+            const a = context.allocator;
+            var local_report: geom.diagnostics.Report = .{ .capture_details = false };
+            const target = opts.diagnostics orelse &local_report;
+            var source: PreparationContext = .{
+                .allocator = a,
+                .openings = context.openings,
+                .projections = context.projections,
+                .curve_quality = context.curve_quality,
+                .strict_unit_scale = context.strict_unit_scale,
+                .map_meshes = host.mesh_cache.MapMeshCache.initForFileWithBudget(a, file, cache_budget),
+            };
+            // Feature indexes are borrowed. Returned meshes own cloned buffers.
+            defer source.map_meshes.deinit();
+            const reports = try a.alloc(ProductDiagnostics, @min(rows.len - self.end, if (builtin.single_threaded) @as(usize, 16) else 512));
+            defer a.free(reports);
+            var coordinate_failures: usize = 0;
+            var incomplete = false;
+            self.start = self.end;
+            while (self.end < rows.len) {
+                const first = self.end;
+                const last = first + @min(reports.len, rows.len - first);
+                const batch = reports[0 .. last - first];
+                for (batch) |*entry| entry.* = .{ .allocator = a, .limit = target.records.len, .report = .{ .capture_details = opts.diagnostics != null } };
+                defer for (batch) |*entry| entry.records.deinit(a);
+                self.end += tessellateParallel(context, &source, a, file, opts, rows[first..last], outcomes[first..last], analytic, batch, streaming);
+                for (batch[0 .. self.end - first], first..) |*entry, ordinal| {
+                    reasons[ordinal] = entry.proof_failure;
+                    target.absorb(&entry.report, entry.records.items, file.ids.items[rows[ordinal]], entry.outcome, entry.exported);
+                    coordinate_failures += entry.coordinate_failures;
+                    if (entry.oom) {
+                        target.fatal(.out_of_memory);
+                        return error.OutOfMemory;
+                    }
+                    incomplete = incomplete or entry.outcome == .failed or entry.outcome == .partial or entry.outcome == .unsupported or entry.report.counts.fallback_count != 0;
+                }
+                if (streaming) break;
+            }
+            if (target.mode == .strict and incomplete) {
+                target.fatal(.invalid_geometry);
+                return error.IncompleteGeometry;
+            }
+            const resolved = try validateOutcomes(outcomes[self.start..self.end], a);
+            self.resolved = self.resolved or resolved;
+            return coordinate_failures;
+        }
+
+        fn bare(self: Window, file: *IfcFile, a: std.mem.Allocator, heap: std.mem.Allocator, opts: common.ConvertGeomOptions, count: usize) ![]const u64 {
+            if (self.end != count or self.resolved or opts.express_ids != null) return &.{};
+            const ids = try bareSolidIds(file, a, heap);
+            if (opts.diagnostics) |report| {
+                for (ids) |id| report.bareFallback(id);
+                if (ids.len != 0 and report.mode == .strict) return error.IncompleteGeometry;
+            }
+            return ids;
+        }
+    };
+
+    const cache_budget = if (builtin.single_threaded) 8 * 1024 * 1024 else 32 * 1024 * 1024;
+
+    /// OBJ and DXF call this in source order. Queued OBJ lines own their
+    /// values, so no formatter holds a pointer into a retired product.
+    pub fn advance(self: *PreparedGeometry, file: *IfcFile, opts: common.ConvertGeomOptions, ordinal: usize) !void {
+        if (ordinal < self.window.end) return;
+        std.debug.assert(ordinal == self.window.end and ordinal < self.exportable.len);
+        const retired = self.outcomes[self.window.start..self.window.end];
+        deinitOutcomes(retired, self.preparation.allocator);
+        @memset(retired, .no_geometry);
+        self.coordinate_failures += try self.window.prepare(&self.preparation, file, opts, self.exportable, self.outcomes, self.fallback_reasons, false, true);
+        self.bare_solid_ids = try self.window.bare(file, self.allocator(), self.preparation.allocator, opts, self.exportable.len);
+    }
 
     pub fn init(
         file: *IfcFile,
@@ -66,7 +147,7 @@ pub const PreparedGeometry = struct {
         bare_fallback_mode: BareFallbackMode,
         output_allocator: std.mem.Allocator,
     ) !PreparedGeometry {
-        var preparation = try PreparationContext.initWithQuality(output_allocator, file, std.math.maxInt(usize), opts.curve_quality);
+        var preparation = try PreparationContext.initWithQuality(output_allocator, file, cache_budget, opts.curve_quality);
         errdefer preparation.deinit();
         const output_alloc = preparation.allocator;
 
@@ -92,57 +173,14 @@ pub const PreparedGeometry = struct {
         @memset(outcomes, .no_geometry);
         errdefer deinitOutcomes(outcomes, output_alloc);
 
-        var internal_target_report: geom.diagnostics.Report = .{ .capture_details = false };
-        const target_report = opts.diagnostics orelse &internal_target_report;
-        const diagnostics = try a.alloc(ProductDiagnostics, outcomes.len);
-        for (diagnostics) |*entry| entry.* = .{ .allocator = output_alloc, .limit = target_report.records.len, .report = .{ .capture_details = opts.diagnostics != null } };
-        defer for (diagnostics) |*entry| entry.records.deinit(output_alloc);
-        var source_context: PreparationContext = .{
-            .allocator = output_alloc,
-            .openings = preparation.openings,
-            .projections = preparation.projections,
-            .curve_quality = preparation.curve_quality,
-            .strict_unit_scale = preparation.strict_unit_scale,
-            .map_meshes = host.mesh_cache.MapMeshCache.initForFileWithBudget(output_alloc, file, std.math.maxInt(usize)),
-        };
-        // Both feature indexes are borrowed; only this independent, shared source
-        // cache is owned here. Returned meshes own their cloned buffers.
-        defer source_context.map_meshes.deinit();
-        tessellateParallel(
-            &preparation,
-            &source_context,
-            a,
-            file,
-            opts,
-            exportable.items,
-            outcomes,
-            want_analytic,
-            diagnostics,
-        );
-        var coordinate_failures: usize = 0;
-        const fallback_reasons = try a.alloc(SourceProof, diagnostics.len);
-        for (diagnostics, exportable.items, 0..) |*entry, row, ordinal| {
-            fallback_reasons[ordinal] = entry.proof_failure;
-            target_report.absorb(&entry.report, entry.records.items, file.ids.items[row], entry.outcome, entry.exported);
-            coordinate_failures += entry.coordinate_failures;
-            if (entry.oom) {
-                target_report.fatal(.out_of_memory);
-                return error.OutOfMemory;
-            }
-        }
-        if (target_report.mode == .strict) for (diagnostics) |entry| {
-            if (entry.outcome == .failed or entry.outcome == .partial or entry.outcome == .unsupported or entry.report.counts.fallback_count != 0) {
-                target_report.fatal(.invalid_geometry);
-                return error.IncompleteGeometry;
-            }
-        };
-
-        const resolved_product_geometry = try validateOutcomes(outcomes, output_alloc);
-        const bare_solid_ids = if (resolved_product_geometry or opts.express_ids != null) &.{} else try bareSolidIds(file, a, output_alloc);
-        if (opts.diagnostics) |report| {
-            for (bare_solid_ids) |id| report.bareFallback(id);
-            if (bare_solid_ids.len != 0 and report.mode == .strict) return error.IncompleteGeometry;
-        }
+        const strict = if (opts.diagnostics) |r| r.mode == .strict else false;
+        // STEP may retry the complete export. Strict callers must finish the
+        // geometry preflight before the first byte goes to their writer.
+        const streaming = bare_fallback_mode == .stream and !strict and !want_analytic;
+        const fallback_reasons = try a.alloc(SourceProof, outcomes.len);
+        var window: Window = .{};
+        const coordinate_failures = try window.prepare(&preparation, file, opts, exportable.items, outcomes, fallback_reasons, want_analytic, streaming);
+        const bare_solid_ids = try window.bare(file, a, output_alloc, opts, exportable.items.len);
 
         var bare_meshes: std.ArrayListUnmanaged(BareMesh) = .empty;
         errdefer {
@@ -187,6 +225,7 @@ pub const PreparedGeometry = struct {
             .bare_solid_ids = bare_solid_ids,
             .coordinate_failures = coordinate_failures,
             .fallback_reasons = fallback_reasons,
+            .window = window,
         };
     }
 
@@ -988,7 +1027,24 @@ const ProductQueue = struct {
     next: std.atomic.Value(usize) = .init(0),
     len: usize,
 
+    // Stop issuing new rows once completed meshes reach the target. The
+    // already claimed rows finish, so one large product can exceed it.
+    streaming: bool = false,
+    mesh_bytes: std.atomic.Value(usize) = .init(0),
+    const target = if (builtin.single_threaded) 2 * 1024 * 1024 else 12 * 1024 * 1024;
+
+    fn account(self: *ProductQueue, groups: []const geom.ItemMesh) void {
+        if (!self.streaming) return;
+        var bytes: usize = 0;
+        for (groups) |group| {
+            const m = group.mesh;
+            bytes +|= (m.verts.len +| m.norms.len +| m.tris.len +| m.tri_faces.len) *| 4;
+        }
+        _ = self.mesh_bytes.fetchAdd(@min(bytes, target), .monotonic);
+    }
+
     fn claim(self: *ProductQueue) ?usize {
+        if (self.streaming and self.mesh_bytes.load(.monotonic) >= target) return null;
         const ordinal = self.next.fetchAdd(1, .monotonic);
         return if (ordinal < self.len) ordinal else null;
     }
@@ -1104,6 +1160,7 @@ fn tessWorker(context: *PreparationContext, source_context: *PreparationContext,
             };
             if (output_alloc.dupe(geom.ItemMesh, owned)) |stable| {
                 outcome.* = if (use_local) .{ .local = stable } else .{ .valid = stable };
+                queue.account(stable);
                 chosen = null;
             } else |_| diagnostic.oom = true;
         }
@@ -1182,11 +1239,13 @@ pub fn tessellateParallel(
     outcomes: []ProductOutcome,
     want_analytic: bool,
     reports: []ProductDiagnostics,
-) void {
+    streaming: bool,
+) usize {
     std.debug.assert(exportable.len == outcomes.len and exportable.len == reports.len);
-    var queue: ProductQueue = .{ .len = exportable.len };
+    var queue: ProductQueue = .{ .len = exportable.len, .streaming = streaming };
     const worker_args = .{ context, source_context, file, opts, exportable, outcomes, want_analytic, reports, &queue };
     runWorkers(&queue, scratch, tessWorker, worker_args) catch @call(.auto, tessWorker, worker_args);
+    return @min(queue.next.load(.monotonic), queue.len);
 }
 
 /// Cheap products can drain the queue during thread startup. Stop launching
@@ -1194,7 +1253,7 @@ pub fn tessellateParallel(
 /// worker stacks when available, as the host may have only a 1 MiB stack.
 fn runWorkers(queue: *ProductQueue, scratch: std.mem.Allocator, comptime worker: anytype, args: anytype) std.mem.Allocator.Error!void {
     if (comptime builtin.single_threaded) return @call(.auto, worker, args);
-    const count = threadCount(queue.len);
+    const count = @min(threadCount(queue.len), if (queue.streaming) @as(usize, 8) else 32);
     if (count <= 1) return @call(.auto, worker, args);
     const helpers = try scratch.alloc(std.Thread, count);
     defer scratch.free(helpers);
@@ -1294,3 +1353,34 @@ pub const ChunkWriter = struct {
         if (std.mem.indexOfScalar(u8, s, '.') == null) self.appendByte('.');
     }
 };
+
+test "text windows retire previous meshes and preserve totals across the last partial window" {
+    const a = std.testing.allocator;
+    const template = comptime host.step_fixture.document("IFC4", &.{
+        "#1=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);",
+        "#2=IFCEXTRUDEDAREASOLID(#1,$,$,2.);",
+        "#3=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#2));",
+        "#4=IFCPRODUCTDEFINITIONSHAPE($,$,(#3));",
+    });
+    const end = std.mem.lastIndexOf(u8, template, "ENDSEC;").?;
+    var source = std.Io.Writer.Allocating.init(a);
+    defer source.deinit();
+    try source.writer.writeAll(template[0..end]);
+    const count = if (builtin.single_threaded) 19 else 515;
+    for (0..count) |i| try source.writer.print("#{d}=IFCWALL('wall{d}',$,$,$,$,$,#4,$,$);\n", .{ 100 + i, i });
+    try source.writer.writeAll(template[end..]);
+    var file = try host.parser.parseBytes(a, source.written(), "windows.ifc");
+    defer file.deinit();
+    var report: geom.diagnostics.Report = .{};
+    const opts: common.ConvertGeomOptions = .{ .diagnostics = &report };
+    var prepared = try PreparedGeometry.init(&file, opts, false, .stream, a);
+    defer prepared.deinit();
+    try std.testing.expect(prepared.window.end < count);
+    for (0..count) |i| {
+        try prepared.advance(&file, opts, i);
+        try std.testing.expect(prepared.productGroups(i) != null);
+    }
+    try std.testing.expect(prepared.productGroups(0) == null);
+    try std.testing.expectEqual(count, report.counts.exported_products);
+    try std.testing.expectEqual(0, prepared.bare_solid_ids.len);
+}

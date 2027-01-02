@@ -40,7 +40,29 @@ export function resolveConvertOptions(
   sourceName = 'model.ifc',
 ) {
   checkConvertOptions(options)
-  const info = FORMAT_INFO[options.format]
+  if (options.dxf !== undefined && (options.format !== 'dxf' || options.dxf === null ||
+      typeof options.dxf !== 'object' || Array.isArray(options.dxf))) {
+    throw new IfcInvalidArgumentError('dxf options require an object and DXF output')
+  }
+  if (options.stepMode !== undefined && options.format !== 'step') {
+    throw new IfcInvalidArgumentError('stepMode requires STEP output')
+  }
+  const dxf = options.dxf
+  const choice = (value: string | undefined, allowed: readonly string[], key: string) => {
+    if (value === undefined) return 0
+    const index = allowed.indexOf(value)
+    if (index < 0) throw new IfcInvalidArgumentError(`invalid ${key}, expected ${allowed.join(' or ')}`)
+    return index
+  }
+  // Same bit layout as wasm/output_exports.zig. Default conversions use zero.
+  const formatFlags =
+    (choice(dxf?.layers, ['class', 'single', 'product'], 'dxf.layers') << 4) |
+    (choice(dxf?.colors, ['item', 'layer', 'none'], 'dxf.colors') << 6) |
+    (choice(dxf?.units, ['model', 'm', 'mm'], 'dxf.units') << 8) |
+    (choice(dxf?.geometry, ['polyface', 'faces'], 'dxf.geometry') << 10) |
+    (choice(options.stepMode, ['auto', 'brep', 'tessellated'], 'stepMode') << 11)
+
+  const info = Object.hasOwn(FORMAT_INFO, options.format) ? FORMAT_INFO[options.format] : undefined
   if (info === undefined) {
     throw new IfcInvalidArgumentError(
       `unknown conversion format ${String(options.format)}`,
@@ -104,6 +126,7 @@ export function resolveConvertOptions(
   return {
     ...resolveGeometrySelection(options.geometry ?? {}),
     format: options.format,
+    formatFlags,
     diagnostics,
     diagnosticCapacity,
     outputName,

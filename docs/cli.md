@@ -569,7 +569,7 @@ writes it in the format implied by the `--output` extension. Flags:
 
 | Flag | Applies to | Description |
 |---|---|---|
-| `--output <path>` / `-o <path>` | all | **Required.** Destination file; its extension selects the format (`.json`, `.obj`, `.step`, `.dxf`, `.glb`). |
+| `--output <path>` / `-o <path>` | all | **Required.** Destination file; its extension selects the format (`.ifc`, `.json`, `.obj`, `.step`, `.stp`, `.dxf`, `.glb`). |
 | `--geometry-scope <scope>` | OBJ / STEP / DXF / GLB | Choose `building` (default), `analytical` (`IfcSpace`, `IfcSpatialZone` and `IfcExternalSpatialElement`, preferring footprints), or `void` (`IfcOpeningElement` debug geometry). Comma-separated combos are allowed, e.g. `building,void`. A non-default scope is appended to the output stem (e.g. `wall.obj` + `--geometry-scope void` → `wall.void.obj`). |
 
 ## Product selection
@@ -588,9 +588,35 @@ file. Explicit selection disables standalone-solid fallback. OBJ/DXF can return
 empty output; STEP/GLB retain their explicit no-geometry error. IFC/JSON reject
 the flag because these conversions preserve the complete input records.
 
-Selection does not bound memory: export preparation still builds whole-file
-indexes and retains selected product meshes. Sparse selection saves tessellation
-work; listing every product adds selection lookup costs.
+## Export memory and delivery
+
+The CLI reads the complete IFC and builds indexes, even for a small selection.
+IFC and JSON write records incrementally. GLB retains the prepared render data
+and its JSON metadata while streaming the binary payload.
+
+Best-effort OBJ and DXF write products in source order and release each
+batch before preparing the next. On native targets the exporter prepares
+up to 512 products at once and stops assigning work after completed meshes
+reach 12 MiB. The single-threaded WebAssembly path uses 16 products and
+2 MiB. These targets cover mesh arrays only. Products already in progress
+can exceed them. The file, indexes, mapped geometry caches, material and
+normal tables, output buffers and temporary geometry are additional costs.
+
+Native OBJ, DXF and STEP can trade speed for lower memory by preparing
+fewer products concurrently. Set `SLOPIFC_OBJ_THREADS=4` in the process
+environment to limit preparation to four workers, or use `1` for serial
+preparation. Best-effort OBJ and DXF cap this stage at eight workers.
+This setting does not limit file parsing or total process memory.
+
+Strict OBJ and DXF keep all selected meshes for preflight. STEP keeps them
+for representation checks and possible fallback. All three formats reuse
+diagnostic storage in batches. For summary counts without retained issue
+records, use `--geometry-report report.json --diagnostic-capacity 0`.
+
+Regular files, including diagnostic reports, are staged before replacement.
+The report is published separately from the model. A report write failure
+can therefore follow a successful model export. Best-effort output to links
+or devices is direct and can contain a prefix after a write error.
 
 ## GLB export
 
@@ -674,23 +700,41 @@ limits can still fail.
 
 ## DXF export (R12 ASCII)
 
-DXF output produces a CAD-compatible file with the following characteristics:
+The default is an ASCII AC1009 drawing with one polyface mesh per body item.
+The exporter splits large meshes at 32,000 vertices or faces to keep each
+signed 16-bit index valid. Product and item IDs appear in group 999 comments.
 
-- **Format**: DXF R12 ASCII (AC1009, broad compatibility across AutoCAD, BricsCAD, LibreCAD, QCAD)
-- **Geometry**: One `POLYLINE` polyface mesh (flag 70=64) per body item from the pure-Zig sweep/profile-hole backend — individually selectable in CAD. Meshes above the signed 16-bit index limit are split into multiple POLYLINEs.
-- **Layers**: Canonical IFC product type layers (`IFCWALL`, `IFCSLAB`, `IFCDOOR`, `IFCWINDOW`, `IFCCOLUMN`, `IFCBEAM`, `IFCROOF`, `IFCSTAIR`, `IFCRAILING`, `IFCCOVERING`, `IFCFURNISHINGELEMENT`, `IFCMEMBER`, `IFCPLATE`, `IFCFOOTING`, `IFCPILE`). Subtypes collapse by prefix (e.g. `IFCWALLSTANDARDCASE` → `IFCWALL`). Unknown types use the `IFCPRODUCT` fallback layer.
-- **Colors**:
-  - Layer colors derive from the first product of each class whose material resolves, mapped to AutoCAD color indices (1-255)
-  - Each polyface also carries an explicit group-62 entity color resolved per body item (IfcStyledItem on the item wins, then the product's material); items with no binding inherit ByLayer
-  - Standard colors: 1=red, 2=yellow, 3=green, 4=cyan, 5=blue, 6=magenta, 7=white/black
-  - Default color 7 when nothing resolves
-- **Units**: No $INSUNITS in R12 format; output preserves IFC model coordinate values (typically millimetres for IFC4 projects). No unit conversion is performed.
+| Option | Default | Other choices |
+| --- | --- | --- |
+| `--dxf-layers` | `class` groups products by canonical IFC class | `single` uses layer 0. `product` creates layers such as `P100` from Express IDs. |
+| `--dxf-colors` | `item` uses item styles, then product materials, then ByLayer | `layer` omits entity overrides. `none` also skips colour lookup and uses colour 7 for layers. |
+| `--dxf-geometry` | `polyface` shares vertices within each mesh | `faces` writes one `3DFACE` per triangle for readers without polyface support. The fourth corner repeats the third. |
+| `--dxf-units` | `model` preserves IFC coordinate values | `m` or `mm` scales coordinates into metres or millimetres. |
+
+R12 has no `$INSUNITS` header. Set the matching import units in the receiving
+application. The explicit scaling modes reject invalid length assignments.
+An absent assignment follows the engine convention of metres.
+
+Class layers collapse subtypes by prefix, for example `IFCWALLSTANDARDCASE`
+to `IFCWALL`. Unmatched types and standalone solids use `IFCPRODUCT`.
+For a class colour the exporter checks up to eight selected products in
+source order. Layer 0 and unresolved colours use AutoCAD colour 7. Product
+mode creates a layer for each selected product, including skipped products.
+It supports up to 32,765 products plus layer 0 and the fallback layer.
 
 ```bash
-./zig-out/bin/slopifc convert model.ifc --output model.dxf
+slopifc convert model.ifc -o model.dxf
+slopifc convert model.ifc -o parts.dxf --dxf-layers product --dxf-units mm
+slopifc convert model.ifc -o faces.dxf --dxf-geometry faces --dxf-layers single --dxf-colors none
 ```
 
-**Known limitations**: Layer table colors are class-scoped (one color per IFC class layer). Per-body-item entity colors mitigate this for most models, but products that only differ at the product-material level and share a body item style still share appearance on the layer. R12 DXF has no $INSUNITS header variable, so the file does not declare units explicitly; coordinates are in the original IFC model units.
+## STEP representation
+
+`--step-mode auto` tries faceted B-Rep first and falls back to an AP242
+tessellated file when the model cannot be represented completely as B-Rep.
+Choose `--step-mode brep` to fail if B-Rep cannot represent the geometry.
+Use `--step-mode tessellated` to skip analytic enrichment and the B-Rep
+probe when the receiving application accepts triangulated surface sets.
 
 ## STEP presentation metadata
 

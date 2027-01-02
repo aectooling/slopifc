@@ -71,6 +71,8 @@ zig build
 ./zig-out/bin/slopifc convert testdata/wall_with_opening.ifc --output wall.obj
 # Optional display copy with automatic simplification of dense meshes
 ./zig-out/bin/slopifc convert model.ifc -o preview.glb --mesh-preview
+./zig-out/bin/slopifc convert model.ifc -o parts.dxf --dxf-layers product --dxf-units mm
+./zig-out/bin/slopifc convert model.ifc -o surfaces.step --step-mode tessellated
 
 ./examples/house/run.sh python  # or csharp, typescript, zig
 ./examples/python/run.sh

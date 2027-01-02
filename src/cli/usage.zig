@@ -11,13 +11,16 @@ pub fn print(w: *std.Io.Writer) !void {
         \\  repair-geometry <in.ifc> -o <new.ifc>
         \\  repair-faces <in.ifc> -o <new.ifc>
         \\                       Split simple warped IfcFacetedBrep faces in a new file. Holes are skipped.
-        \\  convert <in.ifc> --output <out.{obj,json,step,dxf,glb}>
+        \\  convert <in.ifc> --output <out.{ifc,obj,json,step,dxf,glb}>
         \\                       Convert an IFC file to another format.
         \\                       [--geometry-scope <building|analytical|void>]
         \\                       [--geometry-report <report.json>]
         \\                       [--geometry-mode <best_effort|strict>]
         \\                       [--diagnostic-capacity <count>] (default: 0)
         \\                       [--product-ids <id,id,...>]
+        \\                       [--dxf-layers <class|single|product>] [--dxf-colors <item|layer|none>]
+        \\                       [--dxf-geometry <polyface|faces>] [--dxf-units <model|m|mm>]
+        \\                       [--step-mode <auto|brep|tessellated>]
         \\                       [--mesh-preview] Simplify dense meshes for display (best-effort GLB only)
         \\                       [--curve-chord-error-metres <error>]
         \\                       [--curve-max-angle-radians <angle>] (default: 0.1)

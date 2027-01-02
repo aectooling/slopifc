@@ -21,6 +21,15 @@ export interface IfcConvertOptions {
   outputName?: string
   /** Accepted by OBJ, STEP, DXF and GLB geometry conversions. */
   geometry?: IfcConversionGeometryOptions
+  /** DXF R12 output only. Coordinate scaling does not add a units header. */
+  dxf?: {
+    layers?: 'class' | 'single' | 'product'
+    colors?: 'item' | 'layer' | 'none'
+    units?: 'model' | 'm' | 'mm'
+    geometry?: 'polyface' | 'faces'
+  }
+  /** Geometry STEP output only. The default tries B-Rep before tessellation. */
+  stepMode?: 'auto' | 'brep' | 'tessellated'
 }
 
 export interface IfcConversionResult {

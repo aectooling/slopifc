@@ -96,12 +96,11 @@ public sealed partial class IfcEditModel
         var transferred = false;
         try
         {
-            buffer = RentChunkBuffer(chunkSize);
             ulong written = 0;
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var chunk = CopyChunk(receipt, buffer, cancellationToken);
+                var chunk = CopyChunk(receipt, ref buffer, cancellationToken);
                 if (chunk is null) break;
                 var (count, ordinal, final) = chunk.Value;
                 try { destination.Write(buffer.AsSpan(0, count)); }
@@ -142,12 +141,11 @@ public sealed partial class IfcEditModel
         var transferred = false;
         try
         {
-            buffer = RentChunkBuffer(chunkSize);
             ulong written = 0;
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var chunk = CopyChunk(receipt, buffer, cancellationToken);
+                var chunk = CopyChunk(receipt, ref buffer, cancellationToken);
                 if (chunk is null) break;
                 var (count, ordinal, final) = chunk.Value;
                 try { await destination.WriteAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false); }
@@ -175,9 +173,6 @@ public sealed partial class IfcEditModel
         }
     }
 
-    private static byte[] RentChunkBuffer(uint chunkSize) =>
-        ArrayPool<byte>.Shared.Rent(chunkSize == 0 ? 65536 : checked((int)chunkSize));
-
     private unsafe IfcSaveReceipt BeginSave(uint chunkSize, ulong? expectedRevision, EditCancellation cancellation, CancellationToken token)
     {
         using var lease = Lease();
@@ -196,12 +191,20 @@ public sealed partial class IfcEditModel
         catch { owned.Dispose(); throw; }
     }
 
-    private static (int Count, ulong Ordinal, bool Final)? CopyChunk(IfcSaveReceipt receipt, byte[] buffer, CancellationToken token)
+    private static (int Count, ulong Ordinal, bool Final)? CopyChunk(IfcSaveReceipt receipt, ref byte[]? buffer, CancellationToken token)
     {
         using var chunk = NextChunk(receipt, token);
         if (chunk.Pointer == 0) return null;
         var view = chunk.View();
         var bytes = Native.ReadSpan<byte>(view.Bytes);
+        // The requested chunk size is a ceiling. Small files need only
+        // their actual payload. Never keep the native span across sink I/O.
+        if (buffer is null || bytes.Length > buffer.Length)
+        {
+            var next = ArrayPool<byte>.Shared.Rent(bytes.Length);
+            if (buffer is not null) ArrayPool<byte>.Shared.Return(buffer);
+            buffer = next;
+        }
         bytes.CopyTo(buffer);
         return (bytes.Length, view.Ordinal, view.Final != 0);
     }

@@ -3821,6 +3821,10 @@ class EditableFile(_Builders):
         exception raises :class:`ExternalOutcomeUnknownError` and leaves the
         saved baseline unchanged.
         """
+        # ctypes would wrap e.g. 2**32 to the default size. Reject it before
+        # acquiring a save receipt or delivering anything to the sink.
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, Integral) or not 0 <= chunk_size <= 1024 * 1024:
+            raise _invalid("chunk_size must be an integer from 0 to 1048576 bytes")
         revision = self._pinned_revision(expected_revision)
         options = _options(revision)
         save, err = ctypes.c_void_p(), ctypes.c_void_p()
@@ -3851,6 +3855,7 @@ class EditableFile(_Builders):
                     result.close()
                 try:
                     _deliver(stream, chunk)
+                    del chunk  # Release our copy before requesting the next native chunk.
                 except Exception as error:  # KeyboardInterrupt and SystemExit propagate unwrapped
                     raise _sink_failure(error, False) from error
                 with receipt._lock:

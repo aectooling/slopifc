@@ -51,6 +51,8 @@ pub fn writeWithGlb(
     geom_options: geom_scope.ConvertGeomOptions,
     glb_writer: anytype,
 ) !Result {
+    if (geom_options.dxf != null and format != .dxf) return error.InvalidOptions;
+    if (geom_options.step_mode != null and format != .step) return error.InvalidOptions;
     if (geom_options.mesh_preview and format != .glb) return error.InvalidOptions;
     if (geom_options.express_ids != null and !format.isGeometry()) return error.InvalidOptions;
     return switch (format) {
@@ -88,14 +90,17 @@ fn writeGeometryStep(
     writer: *std.Io.Writer,
     geom_options: geom_scope.ConvertGeomOptions,
 ) !Result {
-    var prepared = try serializers.tess.PreparedGeometry.init(file, geom_options, true, .collect, @import("geom/geom.zig").targetAllocator());
+    const mode = geom_options.step_mode orelse .auto;
+    var prepared = try serializers.tess.PreparedGeometry.init(file, geom_options, mode != .tessellated, .collect, @import("geom/geom.zig").targetAllocator());
     defer prepared.deinit();
-    if (serializers.step_faceted_brep.writePrepared(file, writer, geom_options, &prepared)) |stats| {
-        return .{ .stats = stats, .step_mode = .faceted_brep };
-    } else |err| {
-        if (err != error.NoGeometryToExport and err != error.UnrepresentableBrepGeometry) {
-            geometryStepFailure(geom_options, err);
-            return err;
+    if (mode != .tessellated) {
+        if (serializers.step_faceted_brep.writePrepared(file, writer, geom_options, &prepared)) |stats| {
+            return .{ .stats = stats, .step_mode = .faceted_brep };
+        } else |err| {
+            if (mode == .brep or (err != error.NoGeometryToExport and err != error.UnrepresentableBrepGeometry)) {
+                geometryStepFailure(geom_options, err);
+                return err;
+            }
         }
     }
     const stats = serializers.step_tessellated.writePrepared(file, writer, geom_options, &prepared) catch |err| {
@@ -113,7 +118,7 @@ fn geometryStepFailure(options: geom_scope.ConvertGeomOptions, err: anyerror) vo
     switch (err) {
         error.OutOfMemory => report.fatal(.out_of_memory),
         error.GeometryTooLarge => report.fatal(.resource_limit),
-        error.IncompleteGeometry, error.CollapsedTessellatedGeometry, error.NonFiniteMeshCoordinate, error.InvalidGeometryScale => report.fatal(.invalid_geometry),
+        error.IncompleteGeometry, error.UnrepresentableBrepGeometry, error.CollapsedTessellatedGeometry, error.NonFiniteMeshCoordinate, error.InvalidGeometryScale => report.fatal(.invalid_geometry),
         error.NoGeometryToExport => if (report.counts.exported_products != 0) {
             report.fatal(.invalid_geometry);
         },
@@ -165,6 +170,12 @@ test "STEP conversion keeps closed, open, and mixed item geometry" {
             defer direct.deinit();
             try std.testing.expectError(if (index == 1) error.NoGeometryToExport else error.UnrepresentableBrepGeometry, serializers.step_faceted_brep.write(&file, &direct.writer, .{}));
             try std.testing.expectEqual(@as(usize, 0), direct.written().len);
+        }
+        if (index != 0) {
+            var forced: std.Io.Writer.Allocating = .init(a);
+            defer forced.deinit();
+            try std.testing.expectError(if (index == 1) error.NoGeometryToExport else error.UnrepresentableBrepGeometry, write(&file, .step, .{ .main = &forced.writer }, .{ .step_mode = .brep }));
+            try std.testing.expectEqual(0, forced.written().len);
         }
         var output: std.Io.Writer.Allocating = .init(a);
         defer output.deinit();

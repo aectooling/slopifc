@@ -182,6 +182,22 @@ void CheckEmptyGuid(IIfcReader reader)
 using (var model = IfcModel.Open(emptyGuidBytes)) CheckEmptyGuid(model);
 using (var edit = IfcEditModel.Open(emptyGuidBytes)) CheckEmptyGuid(edit);
 
+using (var live = IfcEditModel.Open(path))
+{
+    live.SetAttribute(20, "Name", IfcEditValue.Text("Streamed wall"));
+    using var closed = new MemoryStream();
+    closed.Dispose();
+    Throws<IfcStreamSaveException>(() => live.WriteTo(closed, chunkSize: 17));
+    Check(live.GetState().Dirty, "failed delivery leaves edits unsaved");
+    using var small = new MemoryStream();
+    using var pending = live.WriteTo(small, chunkSize: 17, markSaved: false);
+    Check(pending.Receipt != null && live.GetState().Dirty, "deferred stream receipt");
+    using var large = new MemoryStream();
+    using var accepted = live.WriteToAsync(large, chunkSize: 1 << 20).GetAwaiter().GetResult();
+    Check(accepted.ByteCount == pending.ByteCount && !live.GetState().Dirty &&
+        small.ToArray().AsSpan().SequenceEqual(large.ToArray()), "chunk size and async delivery preserve the saved bytes");
+}
+
 var output = Path.Combine(Path.GetTempPath(), $"slopifc-smoke-{Environment.ProcessId}.ifc");
 try
 {

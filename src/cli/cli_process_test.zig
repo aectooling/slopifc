@@ -157,6 +157,18 @@ pub fn main(init: std.process.Init) !void {
     try expectContains(io, allocator, dir, "out.json", "\"entities\"");
     try check(allocator, io, exe, wd, &.{ "convert", "fixture.ifc", "--output", "out.obj" }, 0, "wrote: out.obj", null);
     try expectContains(io, allocator, dir, "out.obj", "mtllib out.mtl");
+    try check(allocator, io, exe, wd, &.{ "convert", "fixture.ifc", "-o", "cad.dxf", "--dxf-layers", "product", "--dxf-geometry", "faces", "--dxf-colors", "none", "--dxf-units", "m" }, 0, null, null);
+    try expectOccurrences(io, allocator, dir, "cad.dxf", "0\n3DFACE\n8\nP100\n", 12);
+    try expectOccurrences(io, allocator, dir, "cad.dxf", "0\n3DFACE\n8\nP4294967396\n", 12);
+    try expectContains(io, allocator, dir, "cad.dxf", "\n10\n1000.2\n");
+    try expectOccurrences(io, allocator, dir, "cad.dxf", "\n62\n112\n", 0);
+    try check(allocator, io, exe, wd, &.{ "convert", "fixture.ifc", "-o", "cad.dxf", "--dxf-units", "feet" }, 1, null, "invalid DXF option");
+    try expectOccurrences(io, allocator, dir, "cad.dxf", "0\n3DFACE\n", 24);
+    try check(allocator, io, exe, wd, &.{ "convert", "fixture.ifc", "-o", "out.obj", "--dxf-layers", "class" }, 1, null, "matching output");
+    try check(allocator, io, exe, wd, &.{ "convert", "fixture.ifc", "-o", "cad.step", "--step-mode", "tessellated" }, 0, "tessellated AP242", null);
+    try expectContains(io, allocator, dir, "cad.step", "TRIANGULATED_SURFACE_SET");
+    try check(allocator, io, exe, wd, &.{ "convert", "fixture.ifc", "-o", "cad.stp", "--step-mode", "brep" }, 0, "faceted B-Rep", null);
+    try expectContains(io, allocator, dir, "cad.stp", "FACETED_BREP");
     // One failed item does not cost the rest of the model.
     try check(allocator, io, exe, wd, &.{ "convert", "incomplete.ifc", "--output", "incomplete.obj" }, 3, "wrote: incomplete.obj", "IncompleteGeometry");
     try expectContains(io, allocator, dir, "incomplete.obj", "mtllib incomplete.mtl");

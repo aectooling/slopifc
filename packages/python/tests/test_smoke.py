@@ -674,6 +674,20 @@ def test_edit_save_and_reopen(tmp_path):
         slopifc.open_bytes(b"not IFC")
 
 
+@pytest.mark.parametrize("size", [-1, 2**32, 2**32 + 1, 1048577, True, 1.5, "128"])
+def test_stream_rejects_invalid_chunk_size_before_delivery(size):
+    with slopifc.open_for_edit(WALL) as model:
+        model.set_attribute(20, "Name", "Changed")
+        sink = io.BytesIO()
+        with pytest.raises(slopifc.IfcEditError, match="chunk_size"):
+            model.write_to(sink, chunk_size=size)
+        assert model.get_state().dirty and not sink.getvalue()
+        with model.write_to(sink, chunk_size=17):
+            assert not model.get_state().dirty
+        with slopifc.open_bytes(sink.getvalue()) as reopened:
+            assert reopened.by_id(20).Name == "Changed"
+
+
 @pytest.mark.parametrize("failure", ["blocked", "partial", "zero", "boolean", "flush"])
 def test_stream_delivery_failure_preserves_dirty_revision(failure):
     class Sink(io.BytesIO):
