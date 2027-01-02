@@ -9,7 +9,7 @@ Build the dependency-free CLI and library:
 
 ```bash
 zig build
-./zig-out/bin/slopifc version            # prints slopifc 0.4.0
+./zig-out/bin/slopifc version            # prints slopifc 0.5.0
 ./zig-out/bin/slopifc parse   testdata/rich.ifc
 ./zig-out/bin/slopifc schema-entities testdata/rich.ifc
 ./zig-out/bin/slopifc schema-check --profile ifc-instance-v1 testdata/rich.ifc

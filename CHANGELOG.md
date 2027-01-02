@@ -1,26 +1,39 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
-- OBJ exports batch vertex formatting and overlap regular file writes with conversion. OBJ, DXF and STEP reuse temporary storage across products and share immutable meshes across placements. STEP also streams tessellated points and packs the boundaries of merged faces.
-- Native OBJ and DXF exports reuse geometry workers and can prepare the next batch while writing. Large polyface DXF and tessellated STEP exports format groups in parallel and write them in source order.
-- Best-effort OBJ and DXF exports release batches of product meshes as they write. WebAssembly conversions assemble downloads from immutable Blob parts. Python validates IFC stream chunk sizes before delivery and .NET rents buffers to match actual chunks.
-- CLI and WebAssembly conversions can select DXF layers, colours, units and geometry, or force a STEP representation. The CLI stages regular geometry report files before replacement. OBJ comments report the full source record count even when WebAssembly loads a compact geometry view.
-- Dense IFC meshes use less temporary memory during point collection and shading. GLB preparation releases duplicate uploads early. Preview counts identical meshes across separately authored items and can simplify independent meshes in parallel.
-- GLB exports share identical geometry across items and materials. Use `convert --mesh-preview` for a smaller, lossy display copy of dense or heavily repeated meshes.
-- Indexed faces can recover a cutout that touches its outer boundary at one exact vertex. Geometry repair can split warped indexed faces with holes while preserving their directed boundaries and colours.
-- Indexed polygons with subdivided edges and holes get a second triangulation attempt when ear clipping stalls. Nearly collinear corners no longer exaggerate a quad's measured warp. Thin triangles on planar faces and extrusion caps can use better interior diagonals.
-- Opening cuts can use a watertight cutter without an explicit closed flag. Faceted hosts with back-to-back flaps can retry closure after removing zero-volume layers.
-- The opt-in geometry repair can split warped indexed faces with their colours and correct open swept-disk rails with a false closing transition.
-- STEP scans and GLB writing use explicit SIMD where available. Shading workers are reused across batches.
+### Upgrading
 
-- The opt-in `repair-geometry` command writes a separate IFC copy. It can recover incomplete exports, join split face boundaries, and improve how other readers mesh bends and spline intersections. Review the changed geometry before using it for quantities or fabrication.
-- Geometry repair can also recover mirrored placements, separate crossed prisms and ceiling regions, and remove duplicate profile closures. It keeps separate pieces when a hole cuts a face in two.
-- Native rendering batches crease normals across meshes. Strict GLB export can preserve fine detail on distant extrusions by storing vertices relative to the solid's position.
-- Large material palettes export faster, especially when OBJ material names collide. Small OBJ files start with a smaller normal table.
-- Clash detection skips mesh indexing when conservative bounds rule out a finding. Repeated mapped geometry can reuse context precision.
-- STEP aggregate reads and multi-column queries skip redundant scans. Python tables use fewer temporary objects, and uncapped edit sessions can reuse GlobalId lookups.
-- **Breaking CLI change** — The executable is now `slopifc`. Replace `zigcconvert` in scripts and shell commands. Subcommands and flags are unchanged.
+- **Breaking CLI change** — The executable is now `slopifc`. Replace `zigcconvert` in scripts and shell commands. Existing subcommands and flags still work (#446).
+- Use the JavaScript wrapper and WebAssembly binary from this release together. The WebAssembly ABI remains 11. Native builds use Zig 0.17.1.
+- Grasshopper 0.1.0-beta.6 includes the updated native libraries for Windows and macOS.
+
+### Export controls
+
+- Choose DXF layers, colours, units and geometry in the CLI and WebAssembly. For example, `slopifc convert model.ifc -o parts.dxf --dxf-layers product --dxf-units mm` writes one layer per product in millimetres. STEP can use automatic selection, B-Rep only or tessellation only (#453).
+- GLB shares identical geometry across items and materials. Use `convert --mesh-preview` for a smaller, lossy display copy of dense or heavily repeated meshes. Simplification is opt-in (#451, #452).
+- The CLI stages geometry report files before replacing them. OBJ comments report the full source record count even when WebAssembly loads a compact geometry view (#453).
+
+### Geometry and repair
+
+- `slopifc repair-geometry model.ifc -o repaired.ifc` writes a separate IFC copy. It can join split boundaries, recover mirrored placements, separate crossed prisms and ceiling regions, remove duplicate closures, and improve how other readers mesh bends and spline intersections. Review the result before using it for quantities or fabrication (#448, #449).
+- Repair can split warped indexed faces with holes while preserving their directed boundaries and colours. It can also correct open swept-disk rails with a false closing transition (#450, #451).
+- Indexed polygons with subdivided edges and holes get a second triangulation attempt when ear clipping stalls. A cutout can touch its outer boundary at one exact vertex. Nearly collinear corners no longer exaggerate a quad's measured warp. Thin triangles on planar faces and extrusion caps can use better interior diagonals (#450, #451).
+- Opening cuts can use a watertight cutter without an explicit closed flag. Faceted hosts with back-to-back flaps can retry closure after removing zero-volume layers. Strict GLB export can preserve fine detail on distant extrusions by storing vertices relative to the solid's position (#449, #450).
+
+### Performance and memory
+
+- OBJ, DXF and STEP reuse temporary storage across products and share immutable meshes across placements. Best-effort OBJ and DXF release batches as they write. STEP streams tessellated points and packs merged face boundaries (#453–455).
+- Native OBJ and DXF can prepare the next batch while writing. OBJ batches vertex formatting and overlaps regular file writes with conversion. Large polyface DXF and tessellated STEP exports format groups in parallel and write them in source order (#454, #455).
+- Dense meshes use less temporary memory during point collection and shading. Native rendering batches crease normals and reuses shading workers. GLB releases duplicate uploads early. STEP scans and GLB writing use SIMD where available (#448–452).
+- WebAssembly assembles downloads from immutable Blob parts. Python validates stream chunk sizes before delivery. .NET rents buffers sized for actual chunks (#453).
+- Large OBJ material palettes export faster, especially when names collide. Small OBJ files start with a smaller normal table. Clash detection can skip mesh indexing when bounds rule out a finding (#448).
+- STEP aggregate reads and multi-column queries skip redundant scans. Python tables use fewer temporary objects, and uncapped edit sessions can reuse GlobalId lookups (#448).
+
+### Comparison and integration
+
+- Model comparison accounts for inherited materials and project map alignment (#447).
+- The native interface can also be built as a static WebAssembly library (#439).
 
 ## 0.4.0
 
