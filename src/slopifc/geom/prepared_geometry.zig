@@ -970,17 +970,49 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             item_ids: *std.ArrayListUnmanaged(u64),
         };
 
-        /// Replace an interleaved input chunk by its positions, in `scratch`.
+        // Intern equal GLB uploads as soon as their SI positions and topology
+        // are known. Each item still owns its precision, diagnostics, face map
+        // and material row. The ranges stay immutable through placement checks.
+        const Uploads = struct {
+            candidates: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+            shared: bool = false,
+
+            fn reuse(self: *Uploads, a: std.mem.Allocator, vertices: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, g: u32) !bool {
+                const count = columns.vertex_counts.items[g];
+                const length = columns.index_counts.items[g];
+                if (length < 3 * 64) return false;
+                const base = columns.vertex_offsets.items[g];
+                const size = @as(usize, count) * 3;
+                const fields = vertices.chunks.items[columns.vertex_chunk_indices.items[g]][3 * @as(usize, base) ..][0..size];
+                const bytes = std.mem.sliceAsBytes(fields);
+                const entry = try self.candidates.getOrPut(a, std.hash.Wyhash.hash(length, bytes));
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = g;
+                    return false;
+                }
+                const prev = entry.value_ptr.*;
+                if (columns.vertex_counts.items[prev] != count or columns.index_counts.items[prev] != length) return false;
+                const other = columns.vertex_offsets.items[prev];
+                const existing = vertices.chunks.items[columns.vertex_chunk_indices.items[prev]][3 * @as(usize, other) ..][0..size];
+                if (!std.mem.eql(u8, bytes, std.mem.sliceAsBytes(existing))) return false;
+                const left = indices.chunks.items[columns.index_chunk_indices.items[prev]][columns.index_offsets.items[prev]..][0..length];
+                const right = indices.chunks.items[columns.index_chunk_indices.items[g]][columns.index_offsets.items[g]..][0..length];
+                for (left, right) |x, y| if (x - other != y - base) return false;
+                inline for (.{ "vertex_chunk_indices", "index_chunk_indices", "vertex_offsets", "index_offsets" }) |name| {
+                    const values = @field(columns, name).items;
+                    values[g] = values[prev];
+                }
+                self.shared = true;
+                return true;
+            }
+        };
+
+        /// Release each xyz chunk before reserving its shaded replacement.
         fn stagePositions(allocator: std.mem.Allocator, scratch: *ReusableScratchAllocator, vertices: *ChunkedRenderList(f32), chunk: usize, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError![]const f32 {
             const original = vertices.chunks.items[chunk];
             scratch.restart();
-            // Original normals are discarded. Only stage xyz, so even a
-            // million disjoint triangles fit in the 96 MiB arena.
-            const positions = try scratch.allocator().alloc(f32, vertices.used.items[chunk] / 2);
-            for (0..positions.len / 3) |i| {
-                if (i % 1024 == 0) if (cancellation) |token| if (token.load(.monotonic) != 0) return error.Cancelled;
-                @memcpy(positions[3 * i ..][0..3], original[6 * i ..][0..3]);
-            }
+            if (cancellation) |token| if (token.load(.monotonic) != 0) return error.Cancelled;
+            const positions = try scratch.allocator().dupe(f32, original[0..vertices.used.items[chunk]]);
             vertices.budget.release(original.len * @sizeOf(f32));
             allocator.free(original);
             vertices.chunks.items[chunk] = &.{};
@@ -1019,7 +1051,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             }
             // A second arena chunk reserves all that its limit leaves. So shade as
             // many meshes at once as fit beside the positions in the first.
-            const position_bytes = vertices.used.items[target] / 2 * @sizeOf(f32);
+            const position_bytes = vertices.used.items[target] * @sizeOf(f32);
             const alignment_slack = 64;
             const spare = @min(scratch.chunk_bytes, scratch.limit_bytes) -| position_bytes -| alignment_slack;
             const corners = crease.Batch.capacity(jobs.items, threads, spare) orelse return false;
@@ -1062,7 +1094,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
 
         // Work on final material primitives, once per shared index range. The
         // following crease pass packs only the vertices still referenced.
-        fn previewMeshes(allocator: std.mem.Allocator, scratch: *ReusableScratchAllocator, vertices: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, instances: []const TempInstance, matrices: []const f32, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError![]u32 {
+        fn previewMeshes(allocator: std.mem.Allocator, scratch: *ReusableScratchAllocator, vertices: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, instances: []const TempInstance, matrices: []const f32, threads: usize, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError![]u32 {
             const preview = @import("mesh_preview.zig");
             const counts = columns.index_counts.items;
             const Range = struct {
@@ -1088,22 +1120,32 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             if (ranges.count() == 0) return &.{};
             const source = try allocator.alloc(u32, counts.len);
             errdefer allocator.free(source);
-            var changed = false;
-            for (counts, 0..) |*count, g| {
-                source[g] = count.* / 3;
+            var jobs: std.ArrayList(preview.Job) = .empty;
+            defer jobs.deinit(allocator);
+            for (counts, 0..) |count, g| {
+                source[g] = count / 3;
                 if (source[g] < preview.minimum) continue;
                 const key = Range.key(columns, g);
                 const range = ranges.getPtr(key) orelse continue;
-                if (!preview.eligible(source[g], range.occurrences)) continue;
-                if (range.kept == null) {
-                    scratch.restart();
-                    const base = columns.vertex_offsets.items[g];
-                    const fields = vertices.chunks.items[columns.vertex_chunk_indices.items[g]][6 * @as(usize, base) ..][0 .. 6 * @as(usize, columns.vertex_counts.items[g])];
-                    const tris = indices.chunks.items[key[0]][key[1]..][0..count.*];
-                    range.kept = try preview.simplify(scratch.allocator(), fields, base, tris, range.min_altitude, cancellation);
-                }
-                if (count.* != range.kept.?) changed = true;
-                count.* = range.kept.?;
+                if (range.kept != null or !preview.eligible(source[g], range.occurrences)) continue;
+                const base = columns.vertex_offsets.items[g];
+                range.kept = count; // Queue this shared range exactly once.
+                try jobs.append(allocator, .{
+                    .fields = vertices.chunks.items[columns.vertex_chunk_indices.items[g]][3 * @as(usize, base) ..][0 .. 3 * @as(usize, columns.vertex_counts.items[g])],
+                    .base = base,
+                    .indices = indices.chunks.items[key[0]][key[1]..][0..count],
+                    .min_altitude = range.min_altitude,
+                    .kept = &range.kept,
+                });
+            }
+            try preview.runJobs(jobs.items, scratch, threads, cancellation);
+            var changed = false;
+            for (counts, 0..) |*count, g| {
+                if (source[g] < preview.minimum) continue;
+                const range = ranges.get(Range.key(columns, g)) orelse continue;
+                const kept = range.kept orelse continue;
+                if (count.* != kept) changed = true;
+                count.* = kept;
             }
             if (changed) return source;
             allocator.free(source);
@@ -1115,7 +1157,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
         fn shadeCreases(allocator: std.mem.Allocator, scratch: *ReusableScratchAllocator, vertices: *ChunkedRenderList(f32), indices: *ChunkedRenderList(u32), columns: GeometryColumns, instancing: bool, threads: usize, cancellation: ?*const std.atomic.Value(u32)) RenderBuildError!void {
             var output = ChunkedRenderList(f32).init(allocator, vertices.budget);
             errdefer output.deinit();
-            output.chunk_bytes = vertices.chunk_bytes;
+            output.chunk_bytes = vertices.chunk_bytes * 2;
             const max_indices = try allocator.alloc(u32, vertices.chunks.items.len);
             defer allocator.free(max_indices);
             @memset(max_indices, 0);
@@ -1154,7 +1196,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     if (!staged) {
                         staged = true;
                         source = try stagePositions(allocator, scratch, vertices, target_chunk, cancellation);
-                        shading = try .init(scratch.allocator(), max_indices[target_chunk], cancellation);
+                        const available = scratch.limit_bytes -| scratch.chunk_bytes -| (source.len * @sizeOf(f32)) -| 64;
+                        shading = try .initBounded(scratch.allocator(), max_indices[target_chunk], cancellation, available);
                     }
                     const fields = source[3 * @as(usize, base) ..][0 .. 3 * @as(usize, columns.vertex_counts.items[g])];
                     const tris = indices.chunks.items[columns.index_chunk_indices.items[g]][columns.index_offsets.items[g]..][0..columns.index_counts.items[g]];
@@ -3272,7 +3315,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
 
             const include_bounds = flags & prepare_flag_include_bounds != 0;
             const include_normals = flags & prepare_flag_include_normals != 0;
-            const vertex_stride: u32 = if (include_normals) 6 else 3;
+            // Crease normals depend only on positions and topology. Keep the
+            // validated xyz columns packed until shading emits the final xyz+n.
+            const shade = include_normals and flags & prepare_flag_crease_normals != 0;
+            const vertex_stride: u32 = if (include_normals and !shade) 6 else 3;
+            if (shade) vertex_data.chunk_bytes /= 2;
             const coordinate_to_origin = flags & prepare_flag_coordinate_to_origin != 0;
             const subtract_openings = flags & prepare_flag_subtract_openings != 0;
             const unit_scale = units.resolveLength(geom_file).scale_to_metres;
@@ -3289,7 +3336,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                 .diagnostics = report,
                 .internal_unrebased_render_unit_scale = if (coordinate_to_origin) null else unit_scale,
                 .internal_render_include_normals = include_normals,
-                .internal_render_crease_normals = include_normals and flags & prepare_flag_crease_normals != 0,
+                .internal_render_crease_normals = shade,
                 .internal_product_limit_flags = .{ &product_scratch.last_failure_was_limit, &product_mesh_limit.last_failure_was_limit, context.scratch_backing_limit, null },
             };
             const prev_borrow_masters = preparation.map_meshes.borrow_identity_masters;
@@ -3337,6 +3384,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             };
             // Final-stage exclusions can leave uploads no published instance uses.
             var compact_geometry = false;
+            var uploads: Uploads = .{};
+            defer uploads.candidates.deinit(abi_allocator);
 
             // Shared uploads inserted by the current product, forgotten if it is excluded.
             var product_shared_inserts: std.ArrayListUnmanaged(SharedInsert) = .empty;
@@ -3627,6 +3676,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                             return error.GeometryTooLarge;
                         const index_count = std.math.mul(u32, group.mesh.nt, 3) catch
                             return error.GeometryTooLarge;
+                        const before_vertices = vertex_data.checkpoint();
+                        const before_indices = indices.checkpoint();
                         const vertex_output = try vertex_data.reserve(vertex_value_count);
                         const index_output = try indices.reserve(index_count);
                         if (vertex_output.offset % vertex_stride != 0) return error.GeometryTooLarge;
@@ -3688,12 +3739,13 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                                         inline for (0..3) |axis| {
                                             const n = src_norms[base + axis];
                                             if (!std.math.isFinite(n)) break :upload error.GeometryTooLarge;
-                                            out_verts[output_base + 3 + axis] = n;
+                                            if (!shade) out_verts[output_base + 3 + axis] = n;
                                         }
                                     } else {
                                         const normal = xform.transformVec(.{ src_norms[base], src_norms[base + 1], src_norms[base + 2] });
                                         inline for (0..3) |axis| {
-                                            out_verts[output_base + 3 + axis] = renderFloat(normal[axis], null) catch |err| break :upload err;
+                                            const n = renderFloat(normal[axis], null) catch |err| break :upload err;
+                                            if (!shade) out_verts[output_base + 3 + axis] = n;
                                         }
                                     }
                                 }
@@ -3729,6 +3781,10 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                                 &geometry_bounds,
                                 renderFloat(local_bounds[axis], null) catch |err| break :upload err,
                             );
+                        }
+                        if (context.auto_glb_frame and shade and try uploads.reuse(abi_allocator, &vertex_data, &indices, geometry_columns, geometry_index)) {
+                            vertex_data.rewind(before_vertices);
+                            indices.rewind(before_indices);
                         }
                         if (can_share_structural) {
                             try product_shared_inserts.append(abi_allocator, .{ .structural = structural_key });
@@ -3922,6 +3978,8 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
                     // Drop every column of this product's uploads, including a
                     // partially appended one, so later uploads stay aligned,
                     // and reclaim their reservations before later products.
+                    // A candidate can point into the product being unwound.
+                    uploads.candidates.clearRetainingCapacity();
                     vertex_data.rewind(vertex_checkpoint);
                     indices.rewind(index_checkpoint);
                     materials.rollback(material_checkpoint);
@@ -4355,11 +4413,11 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             if (compact_geometry or instancing) try compactGeometry(abi_allocator, temp_instances.items, vertex_stride, &vertex_data, &indices, geometry_columns, instancing);
             var storage: RenderStorage = .{};
             errdefer storage.deinit(abi_allocator);
+            const threads: usize = if (!threaded or !shade) 1 else if (context.execution.workers != 0) context.execution.workers else std.Thread.getCpuCount() catch 1;
             if (flags & glb_mesh_preview != 0)
-                storage.preview_source_triangles = try previewMeshes(abi_allocator, product_scratch, &vertex_data, &indices, geometry_columns, temp_instances.items, instance_matrices.items, cancellation);
-            if (include_normals and flags & prepare_flag_crease_normals != 0) {
-                const threads: usize = if (!threaded) 1 else if (context.execution.workers != 0) context.execution.workers else std.Thread.getCpuCount() catch 1;
-                shadeCreases(abi_allocator, product_scratch, &vertex_data, &indices, geometry_columns, instancing, threads, cancellation) catch |err| {
+                storage.preview_source_triangles = try previewMeshes(abi_allocator, product_scratch, &vertex_data, &indices, geometry_columns, temp_instances.items, instance_matrices.items, threads, cancellation);
+            if (shade) {
+                shadeCreases(abi_allocator, product_scratch, &vertex_data, &indices, geometry_columns, instancing or uploads.shared, threads, cancellation) catch |err| {
                     const limited = product_scratch.last_failure_was_limit or (if (backing_limit) |flag| flag.* else false);
                     if (err == error.GeometryTooLarge or (err == error.OutOfMemory and limited)) {
                         if (report) |observed| observed.fatal(.resource_limit);
@@ -4509,7 +4567,7 @@ pub fn Implementation(comptime Span: type, comptime RenderDescriptor: type) type
             result.render_storage = storage;
             result.render = .{
                 .feature_flags = if (include_bounds) 0x01 else 0,
-                .vertex_stride = vertex_stride,
+                .vertex_stride = if (shade) 6 else vertex_stride,
                 .vertex_chunks = Span.ofSlice(Span, storage.vertex_chunks.spans),
                 .index_chunks = Span.ofSlice(Span, storage.index_chunks.spans),
                 .geometry_count = @intCast(storage.geometry_vertex_offsets.len),
@@ -4601,7 +4659,7 @@ test "shadeCreases does not revisit geometries spilled into later output chunks"
     var budget: render.RenderByteBudget = .{ .limit_bytes = 64 * 1024 };
     var vertices = render.ChunkedRenderList(f32).init(a, &budget);
     defer vertices.deinit();
-    vertices.chunk_bytes = 192; // Fits 8 vertices (48 f32) per chunk.
+    vertices.chunk_bytes = 96; // Fits 8 positions per input chunk.
     var indices = render.ChunkedRenderList(u32).init(a, &budget);
     defer indices.deinit();
     indices.chunk_bytes = 192;
@@ -4627,16 +4685,16 @@ test "shadeCreases does not revisit geometries spilled into later output chunks"
     // splitting from 4 -> 6 vertices, spilling mesh 1 from chunk 0 into output chunk 1
     // while source mesh 2 already lives in source chunk 1).
     const mesh_verts = [_]f32{
-        0, 0, 0, 0, 0, 1,
-        1, 0, 0, 0, 0, 1,
-        0, 1, 0, 0, 0, 1,
-        0, 0, 1, 0, 1, 0,
+        0, 0, 0,
+        1, 0, 0,
+        0, 1, 0,
+        0, 0, 1,
     };
     const mesh_tris = [_]u32{ 0, 1, 2, 1, 0, 3 };
     for (0..3) |g| {
         const vslot = try vertices.reserve(mesh_verts.len);
         @memcpy(vslot.items, &mesh_verts);
-        const voff: u32 = @intCast(vslot.offset / 6);
+        const voff: u32 = @intCast(vslot.offset / 3);
         const islot = try indices.reserve(mesh_tris.len);
         for (mesh_tris, 0..) |idx, k| islot.items[k] = idx + voff;
         try v_chunks.append(a, vslot.chunk_index);
@@ -4682,7 +4740,7 @@ test "shadeCreases places the same bits on one thread and on several" {
 
         fn shade(self: *@This(), arena: std.mem.Allocator, instancing: bool, threads: usize) !void {
             self.vertices = .init(a, &self.budget);
-            self.vertices.chunk_bytes = 1024 * 1024;
+            self.vertices.chunk_bytes = 512 * 1024;
             self.indices = .init(a, &self.budget);
             self.indices.chunk_bytes = 1024 * 1024;
             var prng = std.Random.DefaultPrng.init(17);
@@ -4694,9 +4752,9 @@ test "shadeCreases places the same bits on one thread and on several" {
                     continue;
                 }
                 const side: u32 = 20 + random.uintLessThan(u32, 30);
-                const slot = try self.vertices.reserve(6 * side * side);
-                const base = slot.offset / 6;
-                for (0..side * side) |i| slot.items[6 * i ..][0..6].* = .{ @floatFromInt(i % side), @floatFromInt(i / side), random.float(f32), 0, 0, 1 };
+                const slot = try self.vertices.reserve(3 * side * side);
+                const base = slot.offset / 3;
+                for (0..side * side) |i| slot.items[3 * i ..][0..3].* = .{ @floatFromInt(i % side), @floatFromInt(i / side), random.float(f32) };
                 const tris = try self.indices.reserve(6 * (side - 1) * (side - 1));
                 for (0..(side - 1) * (side - 1)) |cell| {
                     const i: u32 = @intCast(base + cell / (side - 1) * side + cell % (side - 1));
@@ -4858,15 +4916,15 @@ test "crease shading replaces a shared upload within a one-chunk output budget" 
     defer scratch.deinit();
     var vertices = render.ChunkedRenderList(f32).init(a, &budget);
     defer vertices.deinit();
-    vertices.chunk_bytes = 144;
+    vertices.chunk_bytes = 72;
     var indices = render.ChunkedRenderList(u32).init(a, &budget);
     defer indices.deinit();
     indices.chunk_bytes = 24;
-    const fields = (try vertices.reserve(24)).items;
+    const fields = (try vertices.reserve(12)).items;
     @memset(fields, 0);
-    fields[6] = 1;
-    fields[13] = 1;
-    fields[20] = 1;
+    fields[3] = 1;
+    fields[7] = 1;
+    fields[11] = 1;
     @memcpy((try indices.reserve(6)).items, &[_]u32{ 0, 1, 2, 1, 0, 3 });
     var zero = [_]u32{ 0, 0 };
     var counts = [_]u32{ 4, 4 };

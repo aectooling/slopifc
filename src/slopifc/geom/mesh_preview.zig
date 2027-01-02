@@ -33,7 +33,7 @@ const Mesh = struct {
     min_altitude_squared: f64,
 
     fn position(m: Mesh, index: u32) V {
-        const p = m.fields[6 * @as(usize, index - m.base) ..][0..3];
+        const p = m.fields[3 * @as(usize, index - m.base) ..][0..3];
         return .{ p[0], p[1], p[2] };
     }
 
@@ -190,11 +190,91 @@ fn collapse(m: Mesh, src: u32, limit: f64) void {
     }
 }
 
+/// Each job owns one distinct index range. Positions are read-only. The
+/// range table remains stable until all counts have been published.
+pub const Job = struct {
+    fields: []const f32,
+    base: u32,
+    indices: []u32,
+    min_altitude: f64,
+    kept: *?u32,
+    workspace: []u32 = &.{},
+
+    fn words(self: Job) usize {
+        return self.fields.len / 3 +| self.indices.len;
+    }
+};
+
+const Batch = struct {
+    jobs: []Job,
+    next: std.atomic.Value(usize) = .init(0),
+    cancelled: std.atomic.Value(bool) = .init(false),
+    token: ?*const std.atomic.Value(u32),
+
+    fn run(batch: *Batch) void {
+        while (true) {
+            const i = batch.next.fetchAdd(1, .monotonic);
+            if (i >= batch.jobs.len) break;
+            const job = batch.jobs[i];
+            var buffer = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(job.workspace));
+            job.kept.* = simplify(buffer.allocator(), job.fields, job.base, job.indices, job.min_altitude, batch.token) catch {
+                batch.cancelled.store(true, .monotonic);
+                break;
+            };
+        }
+    }
+};
+
+/// Partition a single reservation before starting workers. Never turn a
+/// parallel allocation failure into a lower level of detail on one worker.
+pub fn runJobs(jobs: []Job, scratch: *@import("../reusable_scratch_allocator.zig").ReusableScratchAllocator, threads: usize, cancellation: ?*const std.atomic.Value(u32)) error{Cancelled}!void {
+    if (!@import("builtin").single_threaded and jobs.len > 1 and threads > 1) parallel: {
+        var words: usize = 0;
+        var largest: usize = 0;
+        for (jobs) |job| {
+            words +|= job.words();
+            largest = @max(largest, job.words());
+        }
+        // A parallel batch must not be the reason for reserving the arena's
+        // second block. If any mesh already needs it, use up to 32 MiB.
+        const first = scratch.chunk_bytes / @sizeOf(u32);
+        const capacity = if (largest > first) 8 * 1024 * 1024 else first;
+        if (largest > capacity or words < 64 * 1024) break :parallel;
+        scratch.restart();
+        const memory = scratch.allocator().alloc(u32, @min(words, capacity)) catch break :parallel;
+        var done: usize = 0;
+        while (done < jobs.len) {
+            var spare = memory;
+            const start = done;
+            while (done < jobs.len) : (done += 1) {
+                const job = &jobs[done];
+                if (job.words() > spare.len) break;
+                job.workspace = spare[0..job.words()];
+                spare = spare[job.words()..];
+            }
+            var batch = Batch{ .jobs = jobs[start..done], .token = cancellation };
+            var helpers: [7]std.Thread = undefined;
+            var started: usize = 0;
+            const workers = @min(batch.jobs.len, threads, helpers.len + 1, 1 + (memory.len - spare.len) / (64 * 1024));
+            while (started + 1 < workers) : (started += 1)
+                helpers[started] = std.Thread.spawn(.{}, Batch.run, .{&batch}) catch break;
+            batch.run();
+            for (helpers[0..started]) |helper| helper.join();
+            if (batch.cancelled.load(.monotonic)) return error.Cancelled;
+        }
+        return;
+    }
+    for (jobs) |job| {
+        scratch.restart();
+        job.kept.* = try simplify(scratch.allocator(), job.fields, job.base, job.indices, job.min_altitude, cancellation);
+    }
+}
+
 /// The caller discards the render on cancellation. All scratch allocations
 /// precede mutation, so a missing workspace can always leave the mesh intact.
 pub fn simplify(allocator: std.mem.Allocator, fields: []const f32, base: u32, indices: []u32, min_altitude: f64, cancellation: ?*const std.atomic.Value(u32)) error{Cancelled}!u32 {
     if (!std.math.isFinite(min_altitude) or indices.len >= end or indices.len == 0) return @intCast(indices.len);
-    const nv = fields.len / 6;
+    const nv = fields.len / 3;
     const workspace = allocator.alloc(u32, nv + indices.len) catch return @intCast(indices.len);
     defer allocator.free(workspace);
     const m: Mesh = .{
@@ -229,15 +309,15 @@ test "an offset planar patch keeps its perimeter, winding, area and disconnected
     const side = 9;
     const n = side * side;
     const base = 29;
-    var fields: [(n + 3) * 6]f32 = @splat(0);
+    var fields: [(n + 3) * 3]f32 = @splat(0);
     for (0..n) |i| {
-        fields[6 * i] = @floatFromInt(i % side);
-        fields[6 * i + 1] = @floatFromInt(i / side);
+        fields[3 * i] = @floatFromInt(i % side);
+        fields[3 * i + 1] = @floatFromInt(i / side);
     }
-    fields[6 * n] = 512;
-    fields[6 * (n + 1)] = 511;
-    fields[6 * (n + 2)] = 511;
-    fields[6 * (n + 2) + 1] = 1;
+    fields[3 * n] = 512;
+    fields[3 * (n + 1)] = 511;
+    fields[3 * (n + 2)] = 511;
+    fields[3 * (n + 2) + 1] = 1;
     var original: [(side - 1) * (side - 1) * 6 + 3]u32 = undefined;
     var count: usize = 0;
     for (0..side - 1) |y| {
@@ -267,7 +347,7 @@ test "an offset planar patch keeps its perimeter, winding, area and disconnected
         var p: [3][2]f32 = undefined;
         for (indices[tri * 3 ..][0..3], 0..) |v, i| {
             used[v - base] = true;
-            p[i] = fields[6 * (v - base) ..][0..2].*;
+            p[i] = fields[3 * (v - base) ..][0..2].*;
         }
         const twice = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
         try std.testing.expect(twice > 0);
@@ -284,9 +364,9 @@ test "an offset planar patch keeps its perimeter, winding, area and disconnected
 }
 
 test "nearby vertices on an open seam, a folded octahedron and a nonmanifold fan stay separate" {
-    var fields: [9 * 6]f32 = @splat(0);
+    var fields: [9 * 3]f32 = @splat(0);
     const points = [_][3]f32{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ -1, 0, 0 }, .{ 0, -1, 0 }, .{ 0, 0, 1 }, .{ 0, 0, -1 }, .{ 1024, 0, 0 }, .{ 1024, 1, 0 }, .{ 1024, 0, 1 } };
-    for (points, 0..) |p, i| fields[6 * i ..][0..3].* = p;
+    for (points, 0..) |p, i| fields[3 * i ..][0..3].* = p;
     for (&fields) |*v| v.* /= 256;
     const oct = [_]u32{ 0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4, 1, 0, 5, 2, 1, 5, 3, 2, 5, 0, 3, 5 };
     const far = [_]u32{ 6, 7, 8 };
@@ -294,5 +374,42 @@ test "nearby vertices on an open seam, a folded octahedron and a nonmanifold fan
         var indices = source;
         try std.testing.expectEqual(source.len, try simplify(std.testing.allocator, &fields, 0, &indices, 0, null));
         try std.testing.expectEqualSlices(u32, &source, &indices);
+    }
+}
+
+test "independent preview jobs match the serial pass across workspace batches" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const side = 65;
+    const fields = try a.alloc(f32, side * side * 3);
+    defer a.free(fields);
+    for (0..side * side) |i| {
+        fields[3 * i ..][0..3].* = .{ @as(f32, @floatFromInt(i % side)) / 1024, @as(f32, @floatFromInt(i / side)) / 256, 0 };
+    }
+    const corners = (side - 1) * (side - 1) * 6;
+    const data = try a.alloc(u32, 5 * corners);
+    defer a.free(data);
+    const source = data[0..corners];
+    for (0..corners / 6) |k| {
+        const i: u32 = @intCast(7 + k + k / (side - 1));
+        source[6 * k ..][0..6].* = .{ i, i + 1, i + side, i + side, i + 1, i + side + 1 };
+    }
+    var counts: [4]?u32 = @splat(null);
+    var jobs: [4]Job = undefined;
+    for (&jobs, 0..) |*job, i| {
+        const tris = data[(i + 1) * corners ..][0..corners];
+        @memcpy(tris, source);
+        job.* = .{ .fields = fields, .indices = tris, .base = 7, .min_altitude = 0, .kept = &counts[i] };
+    }
+    var scratch = @import("../reusable_scratch_allocator.zig").ReusableScratchAllocator.init(a, 384 * 1024, 384 * 1024);
+    defer scratch.deinit();
+    var cancel = std.atomic.Value(u32).init(1);
+    try std.testing.expectError(error.Cancelled, runJobs(&jobs, &scratch, 4, &cancel));
+    const kept = try simplify(a, fields, 7, source, 0, null);
+    try std.testing.expect(kept < corners);
+    try runJobs(&jobs, &scratch, 4, null);
+    for (jobs) |job| {
+        try std.testing.expectEqual(kept, job.kept.*.?);
+        try std.testing.expectEqualSlices(u32, source[0..kept], job.indices[0..kept]);
     }
 }

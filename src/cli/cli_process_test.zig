@@ -180,7 +180,7 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(plain);
     try expectBytes(io, allocator, dir, "small.glb", plain);
 
-    try writeDenseGrid(io, allocator, dir);
+    try writeDenseGrid(io, allocator, dir, false);
     try check(allocator, io, exe, wd, &.{ "convert", "grid.ifc", "-o", "full.glb" }, 0, null, null);
     try expectOccurrences(io, allocator, dir, "full.glb", "slopifcMeshPreview", 0);
     try check(allocator, io, exe, wd, &.{ "convert", "grid.ifc", "-o", "preview.glb", "--mesh-preview" }, 0, "Display preview simplified", null);
@@ -188,6 +188,15 @@ pub fn main(init: std.process.Init) !void {
     const full = try dir.statFile(io, "full.glb", .{});
     const preview = try dir.statFile(io, "preview.glb", .{});
     try std.testing.expect(preview.size < full.size);
+
+    // Sixteen independently authored items cross the 65,536 occurrence
+    // threshold together. Different topology on the very same points must
+    // remain a separate, full-detail item.
+    try writeDenseGrid(io, allocator, dir, true);
+    try check(allocator, io, exe, wd, &.{ "convert", "grid.ifc", "-o", "shared.glb", "--mesh-preview" }, 0, "Display preview simplified", null);
+    try expectOccurrences(io, allocator, dir, "shared.glb", "\"slopifcMeshPreview\":true,\"originalTriangles\":4096", 16);
+    try expectOccurrences(io, allocator, dir, "shared.glb", "\"ifcRepresentationItemId\"", 17);
+    try expectContains(io, allocator, dir, "shared.glb", "\"ifcRepresentationItemId\":\"116\"");
     // Output appends to a file the shell opened for that, not over its start.
     try dir.writeFile(io, .{ .sub_path = "log.txt", .data = "earlier line, longer than the version text that follows it\n" });
     const append = try allocator.print("@\"{s}\" version >> log.txt\r\n", .{exe});
@@ -259,7 +268,7 @@ pub fn main(init: std.process.Init) !void {
 
 // A long, densely sampled strip. Its short edges fall inside the preview
 // distance bound, and exactly 8192 faces exercise the eligibility threshold.
-fn writeDenseGrid(io: Io, allocator: std.mem.Allocator, dir: Io.Dir) !void {
+fn writeDenseGrid(io: Io, allocator: std.mem.Allocator, dir: Io.Dir, repeated: bool) !void {
     var bytes: Io.Writer.Allocating = .init(allocator);
     defer bytes.deinit();
     const w = &bytes.writer;
@@ -270,23 +279,37 @@ fn writeDenseGrid(io: Io, allocator: std.mem.Allocator, dir: Io.Dir) !void {
         \\ENDSEC;DATA;
         \\#1=IFCCARTESIANPOINTLIST3D((
     );
-    for (0..17) |y| {
+    const rows: usize = if (repeated) 8 else 16;
+    for (0..rows + 1) |y| {
         for (0..257) |x| {
             if (x + y != 0) try w.writeByte(',');
             try w.print("({d}.E-3,{d}.E-3,0.)", .{ x, y });
         }
     }
-    try w.writeAll("));\n#2=IFCTRIANGULATEDFACESET(#1,$,.F.,(");
-    for (0..16) |y| {
-        for (0..256) |x| {
-            const i = 1 + y * 257 + x;
-            if (i != 1) try w.writeByte(',');
-            try w.print("({d},{d},{d}),({d},{d},{d})", .{ i, i + 1, i + 257, i + 257, i + 1, i + 258 });
+    try w.writeAll("));\n");
+    const copies: usize = if (repeated) 17 else 1;
+    for (0..copies) |copy| {
+        try w.print("#{d}=IFCTRIANGULATEDFACESET(#1,$,.F.,(", .{100 + copy});
+        for (0..rows) |y| {
+            for (0..256) |x| {
+                const i = 1 + y * 257 + x;
+                if (i != 1) try w.writeByte(',');
+                if (copy == 16) {
+                    try w.print("({d},{d},{d}),({d},{d},{d})", .{ i, i + 1, i + 258, i, i + 258, i + 257 });
+                } else {
+                    try w.print("({d},{d},{d}),({d},{d},{d})", .{ i, i + 1, i + 257, i + 257, i + 1, i + 258 });
+                }
+            }
         }
+        try w.writeAll("),$);\n");
+    }
+    try w.writeAll("#3=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(");
+    for (0..copies) |i| {
+        if (i != 0) try w.writeByte(',');
+        try w.print("#{d}", .{100 + i});
     }
     try w.writeAll(
-        \\),$);
-        \\#3=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#2));
+        \\));
         \\#4=IFCPRODUCTDEFINITIONSHAPE($,$,(#3));
         \\#5=IFCBUILDINGELEMENTPROXY('grid',$,$,$,$,$,#4,$,$);
         \\ENDSEC;END-ISO-10303-21;
