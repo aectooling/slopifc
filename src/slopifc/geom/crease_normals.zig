@@ -301,9 +301,16 @@ pub const Scratch = struct {
     cancellation: ?*const std.atomic.Value(u32),
 
     pub fn init(arena: std.mem.Allocator, corners: usize, cancellation: ?*const std.atomic.Value(u32)) !Scratch {
+        return initBounded(arena, corners, cancellation, std.math.maxInt(usize));
+    }
+
+    // On very large meshes keep the union-find and edge table, but avoid
+    // retaining 24 bytes of face normals per triangle. Recompute the same
+    // unit normals at joins and during the final angle-weighted pass.
+    pub fn initBounded(arena: std.mem.Allocator, corners: usize, cancellation: ?*const std.atomic.Value(u32), available: usize) !Scratch {
         return .{
             .parents = try arena.alloc(u32, corners),
-            .faces = try arena.alloc(V, corners / 3),
+            .faces = if (corners <= available / corner_bytes) try arena.alloc(V, corners / 3) else &.{},
             .edges = try arena.alloc(Edge, corners),
             .cancellation = cancellation,
         };
@@ -312,7 +319,7 @@ pub const Scratch = struct {
     fn part(self: Scratch, first: usize, count: usize) Scratch {
         return .{
             .parents = self.parents[first..][0..count],
-            .faces = self.faces[first / 3 ..][0 .. count / 3],
+            .faces = if (self.faces.len == 0) &.{} else self.faces[first / 3 ..][0 .. count / 3],
             .edges = self.edges[first..][0..count],
             .cancellation = self.cancellation,
         };
@@ -373,19 +380,28 @@ pub const Scratch = struct {
         }
     }
 
+    fn faceNormal(fields: []const f32, base: u32, t: *const [3]u32) V {
+        const a = position(fields, t[0] - base);
+        const b = position(fields, t[1] - base);
+        const c = position(fields, t[2] - base);
+        return unit(vec.cross(vec.sub(b, a), vec.sub(c, a)));
+    }
+
+    fn normal(self: Scratch, fields: []const f32, base: u32, indices: []const u32, ti: usize) V {
+        if (self.faces.len != 0) return self.faces[ti];
+        return faceNormal(fields, base, indices[ti * 3 ..][0..3]);
+    }
+
     /// Each smooth fan has one output vertex. Only manifold edges with opposite
     /// directed uses can join two fans. Sharing just a point is not sufficient.
     pub fn prepare(self: Scratch, fields: []const f32, base: u32, indices: []const u32) !usize {
         const parents = self.parents[0..indices.len];
-        const faces = self.faces[0 .. indices.len / 3];
         const edges = self.edges[0..indices.len];
-        for (faces, 0..) |*n, ti| {
-            try self.poll(ti);
-            const t = indices[ti * 3 ..][0..3];
-            const a = position(fields, t[0] - base);
-            const b = position(fields, t[1] - base);
-            const c = position(fields, t[2] - base);
-            n.* = unit(vec.cross(vec.sub(b, a), vec.sub(c, a)));
+        if (self.faces.len != 0) {
+            for (self.faces[0 .. indices.len / 3], 0..) |*n, ti| {
+                try self.poll(ti);
+                n.* = faceNormal(fields, base, indices[ti * 3 ..][0..3]);
+            }
         }
         try self.orderEdges(base, fields.len / 3, indices);
         for (parents, 0..) |*p, i| p.* = @intCast(i);
@@ -400,7 +416,7 @@ pub const Scratch = struct {
             if (end - first == 2 and low != e.high) {
                 const i = e.corner;
                 const j = edges[first + 1].corner;
-                if (indices[i] != indices[j] and vec.dot(faces[i / 3], faces[j / 3]) >= @cos(std.math.pi / 6.0)) {
+                if (indices[i] != indices[j] and vec.dot(self.normal(fields, base, indices, i / 3), self.normal(fields, base, indices, j / 3)) >= @cos(std.math.pi / 6.0)) {
                     join(parents, i, next(j));
                     join(parents, next(i), j);
                 }
@@ -420,13 +436,13 @@ pub const Scratch = struct {
 
     pub fn write(self: Scratch, fields: []const f32, base: u32, indices: []u32, out: []f32, offset: u32) !void {
         const parents = self.parents[0..indices.len];
-        const faces = self.faces[0 .. indices.len / 3];
         const count = out.len / 6;
         var written: u32 = 0;
-        for (faces, 0..) |normal, ti| {
+        for (0..indices.len / 3) |ti| {
             try self.poll(ti);
             const t = indices[ti * 3 ..][0..3];
             const original = t.*;
+            const direction = self.normal(fields, base, indices, ti);
             const p = [3]V{ position(fields, t[0] - base), position(fields, t[1] - base), position(fields, t[2] - base) };
             // Interior angles make a planar face's contribution independent
             // of how that face was triangulated.
@@ -441,7 +457,7 @@ pub const Scratch = struct {
                 } else parents[k] = parents[parents[k]];
                 const index = parents[k];
                 t[corner] = offset + index;
-                for (0..3) |axis| out[6 * @as(usize, index) + 3 + axis] += @floatCast(normal[axis] * angle);
+                for (0..3) |axis| out[6 * @as(usize, index) + 3 + axis] += @floatCast(direction[axis] * angle);
             }
         }
         for (0..count) |i| {
@@ -617,4 +633,24 @@ test "a batch declines small work, splits large work and stops when cancelled" {
     try std.testing.expectEqual(1, tail.workers);
     try pool.run(&tail, .prepare);
     try std.testing.expectEqual(jobs[0].size, jobs[2].size);
+}
+
+test "on-demand face normals keep the same fan splits, normals and rebased indices" {
+    const fields = [_]f32{ 0, 0, 0, 1, 0, 0, 1, 1, 0.05, 0, 1, 0, 0, 0, 1 };
+    const source = [_]u32{ 7, 8, 9, 7, 9, 10, 8, 7, 11, 7, 10, 11 };
+    var first = source;
+    var second = source;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const full = try Scratch.init(arena.allocator(), source.len, null);
+    const lean = try Scratch.initBounded(arena.allocator(), source.len, null, source.len * 12);
+    try std.testing.expectEqual(0, lean.faces.len);
+    const n = try full.prepare(&fields, 7, &first);
+    try std.testing.expectEqual(n, try lean.prepare(&fields, 7, &second));
+    const a = try arena.allocator().alloc(f32, n);
+    const b = try arena.allocator().alloc(f32, n);
+    try full.write(&fields, 7, &first, a, 19);
+    try lean.write(&fields, 7, &second, b, 19);
+    try std.testing.expectEqualSlices(u32, &first, &second);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
 }

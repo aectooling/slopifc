@@ -6386,47 +6386,6 @@ fn collectShell(
     }
 }
 
-fn collectPointList3D(file: *const IfcFile, alloc: std.mem.Allocator, cpl: EntityInstance, issues: ?*diagnostics.Issues) !?[]V3 {
-    var out: std.ArrayListUnmanaged(V3) = .empty;
-    defer out.deinit(alloc);
-    if (file.cursorById(cpl.id)) |cursor| {
-        var coordinates = cursor.cartesianPointList3DCoordinates() orelse return null;
-        const est = @min(@as(usize, 1 << 20), (coordinates.text.len - coordinates.pos) / 36);
-        if (est > 8) try out.ensureTotalCapacity(alloc, est);
-        while (coordinates.next()) |point| try out.append(alloc, point);
-        if (coordinates.discarded) diagnostics.noteDetail(issues, .dropped_topology, .invalid_point, cpl.id);
-        return try out.toOwnedSlice(alloc);
-    }
-
-    const coord_list = cpl.listAt(0) orelse return null;
-    try out.ensureTotalCapacity(alloc, coord_list.len);
-    for (coord_list) |triplet| {
-        const coords = switch (triplet.value) {
-            .list => |l| l,
-            else => {
-                diagnostics.noteDetail(issues, .dropped_topology, .invalid_point, cpl.id);
-                continue;
-            },
-        };
-        var p: V3 = .{ 0, 0, 0 };
-        if (coords.len != 3) diagnostics.noteDetail(issues, .dropped_topology, .invalid_point, cpl.id);
-        const n = @min(coords.len, 3);
-        var ok = true;
-        for (coords[0..n], 0..) |c, j| {
-            p[j] = c.value.asReal() orelse {
-                ok = false;
-                break;
-            };
-        }
-        if (!ok) {
-            diagnostics.noteDetail(issues, .dropped_topology, .invalid_point, cpl.id);
-            continue;
-        }
-        try out.append(alloc, p);
-    }
-    return try out.toOwnedSlice(alloc);
-}
-
 fn internTransformedPoint(
     alloc: std.mem.Allocator,
     transform: ?Mat4,
@@ -6608,29 +6567,55 @@ fn collectTriangulatedFaceSet(
         diagnostics.noteDetail(issues, .dropped_topology, .missing_reference, inst.refIdAt(0) orelse inst.id);
         return;
     };
-    const raw_pts = (try collectPointList3D(file, alloc, cpl_ref, issues)) orelse {
-        diagnostics.noteDetail(issues, .dropped_topology, .invalid_point, cpl_ref.id);
-        return;
-    };
-    defer alloc.free(raw_pts);
-    if (raw_pts.len > std.math.maxInt(u32)) return error.OutOfMemory;
-
-    // IfcTriangulatedFaceSet already supplies an indexed coordinate pool. Keep
-    // it indexed instead of expanding every triangle to three points and then
-    // rebuilding the same index in buildMeshFromFaceted. PositionTable retains
-    // the existing exact-f32 welding behavior for duplicate coordinates.
-    const point_indices = try alloc.alloc(u32, raw_pts.len);
-    defer alloc.free(point_indices);
+    // The parsed argument tree already owns these coordinates. Intern
+    // directly into the welded pool instead of keeping a second f64 copy
+    // alive in product scratch. Keep the original compact numbering when
+    // malformed coordinates are discarded, including when PnIndex is used.
     var positions: faceted_vertex_maps.PositionTable = .{};
     defer positions.deinit(alloc);
-    for (raw_pts, 0..) |raw_point, point_index| {
-        point_indices[point_index] = try internTransformedPoint(
-            alloc,
-            transform,
-            raw_point,
-            &positions,
-            verts,
-        );
+    var point_indices: std.ArrayListUnmanaged(u32) = .empty;
+    defer point_indices.deinit(alloc);
+    if (file.cursorById(cpl_ref.id)) |cursor| {
+        // A materialized item may still reference a source-backed list.
+        var coordinates = cursor.cartesianPointList3DCoordinates() orelse {
+            diagnostics.noteDetail(issues, .dropped_topology, .invalid_point, cpl_ref.id);
+            return;
+        };
+        while (coordinates.next()) |p| {
+            try point_indices.append(alloc, try internTransformedPoint(alloc, transform, p, &positions, verts));
+        }
+        if (coordinates.discarded) diagnostics.noteDetail(issues, .dropped_topology, .invalid_point, cpl_ref.id);
+    } else {
+        const coord_list = cpl_ref.listAt(0) orelse {
+            diagnostics.noteDetail(issues, .dropped_topology, .invalid_point, cpl_ref.id);
+            return;
+        };
+        if (coord_list.len > std.math.maxInt(u32)) return error.OutOfMemory;
+        try point_indices.ensureTotalCapacityPrecise(alloc, coord_list.len);
+        for (coord_list) |triplet| {
+            const coords = switch (triplet.value) {
+                .list => |l| l,
+                else => {
+                    diagnostics.noteDetail(issues, .dropped_topology, .invalid_point, cpl_ref.id);
+                    continue;
+                },
+            };
+            var p: V3 = .{ 0, 0, 0 };
+            if (coords.len != 3) diagnostics.noteDetail(issues, .dropped_topology, .invalid_point, cpl_ref.id);
+            const n = @min(coords.len, 3);
+            var ok = true;
+            for (coords[0..n], 0..) |c, j| {
+                p[j] = c.value.asReal() orelse {
+                    ok = false;
+                    break;
+                };
+            }
+            if (!ok) {
+                diagnostics.noteDetail(issues, .dropped_topology, .invalid_point, cpl_ref.id);
+                continue;
+            }
+            point_indices.appendAssumeCapacity(try internTransformedPoint(alloc, transform, p, &positions, verts));
+        }
     }
 
     var pn_index: ?[]const entity_mod.Argument = null;
@@ -6645,6 +6630,9 @@ fn collectTriangulatedFaceSet(
         return;
     }; // LIST OF LIST[3] of ints
     terrain.check(coord_index.len, inst.id, issues);
+    // Each ordinary triangle contributes at most one triple. Terrain
+    // can hide most faces, so keep its output proportional to visible ones.
+    if (!terrain.is) try tris.ensureTotalCapacityPrecise(alloc, tris.items.len +| coord_index.len);
     for (coord_index, 0..) |tri, face| {
         const idxs = switch (tri.value) {
             .list => |l| l,
@@ -6662,12 +6650,12 @@ fn collectTriangulatedFaceSet(
         var triangle: [3]u32 = undefined;
         var ok = true;
         for (idxs[0..3], 0..) |c, j| {
-            const pi = resolveFaceIndex(c, pn_index, raw_pts.len) orelse {
+            const pi = resolveFaceIndex(c, pn_index, point_indices.items.len) orelse {
                 diagnostics.noteDetail(issues, .dropped_topology, .invalid_index, inst.id);
                 ok = false;
                 break;
             };
-            triangle[j] = point_indices[pi];
+            triangle[j] = point_indices.items[pi];
         }
         if (!ok) {
             diagnostics.noteDetail(issues, .dropped_topology, .invalid_index, inst.id);
@@ -9045,4 +9033,24 @@ test "only snapped half-space joins within declared precision are coincident" {
     var profile: Boundary = .{};
     profile.compositeJoin(2e-6, true, 1e-5);
     try std.testing.expect(profile.open);
+}
+
+test "tree face sets keep compact PnIndex numbering after invalid points and exact welding" {
+    const a = std.testing.allocator;
+    const src = comptime step_fixture.document("IFC4", &.{
+        "#1=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),$,(1.,0.,0.),(0.,1.,0.),(0.,0.,0.)));",
+        "#2=IFCTRIANGULATEDFACESET(#1,$,.F.,((1,2,3),(1,2,4)),(4,2,3,5));",
+    });
+    var file = try parser.parseBytes(a, src, "remap.ifc");
+    defer file.deinit();
+    var verts: std.ArrayListUnmanaged(tax.Point3) = .empty;
+    defer verts.deinit(a);
+    var tris: std.ArrayListUnmanaged([3]u32) = .empty;
+    defer tris.deinit(a);
+    var issues: diagnostics.Issues = .{};
+    try collectTriangulatedFaceSet(&file, a, file.byId(2).?, Mat4.identity(), &verts, &tris, &issues);
+    try std.testing.expect(issues.has(.dropped_topology));
+    try std.testing.expectEqual(3, verts.items.len);
+    try std.testing.expectEqual(1, tris.items.len);
+    try std.testing.expectEqual([3]u32{ 0, 1, 2 }, tris.items[0]);
 }

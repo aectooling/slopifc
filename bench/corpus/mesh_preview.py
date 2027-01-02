@@ -33,6 +33,16 @@ def inspect(paths, lossless=False):
         check(a[key] == b[key], f"{key} changed")
     check(len(a["meshes"]) == len(b["meshes"]), "mesh count")
     uses = Counter(n["mesh"] for n in a["nodes"] if "mesh" in n)
+    # Several material/item rows may now share one upload. At full detail
+    # its accessor triple is shared, so count placements across those rows.
+    def payload(mesh):
+        primitive, = mesh["primitives"]
+        return (primitive["attributes"]["POSITION"], primitive["attributes"]["NORMAL"],
+                primitive["indices"])
+
+    placements = Counter()
+    for i, mesh in enumerate(a["meshes"]):
+        placements[payload(mesh)] += uses[i]
     result = dict(meshes=0, before=0, after=0, placed_before=0, placed_after=0,
                   max_area_delta=0., max_area_mesh=None)
     for i, (old, new) in enumerate(zip(a["meshes"], b["meshes"])):
@@ -54,7 +64,7 @@ def inspect(paths, lossless=False):
                 check(np.array_equal(corpus.array(a, av, attr), corpus.array(b, bv, other)),
                       f"mesh {i} unmarked geometry change")
             continue
-        eligible = ns >= 8192 or (ns >= 2048 and uses[i] * ns >= 65536)
+        eligible = ns >= 8192 or (ns >= 2048 and placements[payload(old)] * ns >= 65536)
         check(not lossless and 0 < nt < ns and eligible, f"mesh {i} count")
         check(new["extras"] == {"slopifcMeshPreview": True, "originalTriangles": ns},
               f"mesh {i} provenance")

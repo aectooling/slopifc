@@ -606,10 +606,18 @@ coordinates without applying a geographic CRS or map conversion. Large world
 coordinates may still lose precision in consumers that use single-precision
 transforms.
 
-Product instances reuse identical positions, normals and local indices
-even across different representation items or materials. Mesh primitives
-reference resolved RGBA materials, with `BLEND` for transparency, metallic factor
-0 and roughness 1. Node `extras` include decimal-string `ifcExpressId` and
+Triangulated face sets weld matching coordinates as they are read. This
+avoids copying the entire point list into a second coordinate buffer.
+GLB preparation keeps packed positions until shading. If the normal cache
+would exceed the shading budget, the exporter recomputes face normals on
+demand. As each mesh of at least 64 triangles arrives, the exporter checks
+whether it can reuse an earlier upload. The positions in metres and the
+ordered, local triangle indices must match exactly. Products keep their
+IDs, placements, materials, and independent geometry checks. Final GLB
+storage also shares identical positions, normals and local indices across
+items or materials. Mesh primitives reference resolved RGBA materials,
+with `BLEND` for transparency, metallic factor 0 and roughness 1.
+Node `extras` include decimal-string `ifcExpressId` and
 `ifcRepresentationItemId`, plus `ifcGlobalId` when available. Product names are
 escaped JSON strings. No textures, UVs, properties or spatial hierarchy are
 exported.
@@ -635,7 +643,11 @@ conversion, the input IFC and strict preparation are unchanged.
 
 The exporter considers each material primitive with at least 8,192 triangles.
 Repeated primitives qualify at 2,048 triangles if their placements account
-for at least 65,536 triangles. A shared mesh is simplified once. The final triangle count depends on the shape.
+for at least 65,536 triangles. This includes identical uploads from separate
+IFC items, even if the author did not use a representation map. The exporter
+counts the placements that survive validation and simplifies each shared
+range once. Independent ranges can run in parallel with up to eight workers
+sharing a fixed scratch budget. The final triangle count depends on the shape.
 
 The pass collapses short interior edges onto existing vertices. It keeps
 open boundaries, material seams and the six local axis extrema. It skips
@@ -653,9 +665,12 @@ full geometry before simplification. If a mesh changes, the GLB also uses
 16-bit indices wherever they fit. When nothing changes, the GLB is identical
 to an ordinary export.
 
-Preview saves viewer work and transfer size. IFC parsing, tessellation and
-placement validation still run in full. Conversion can take longer, and a
-source that exceeds preparation limits can still fail.
+Early sharing reduces the memory needed for repeated geometry in both modes.
+Preview can reduce viewer work and transfer size. On models with thousands
+of copies of a single mesh, the per-mesh metadata can outweigh the savings
+in file size. IFC parsing, tessellation and placement validation still run
+in full. Conversion can take longer, and a source that exceeds preparation
+limits can still fail.
 
 ## DXF export (R12 ASCII)
 
