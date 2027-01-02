@@ -25,17 +25,21 @@ pub fn world(group: geom.ItemMesh) mapping.Mat4 {
     return if (group.map_transform_baked) group.placement_transform else mapping.Mat4.mul(group.placement_transform, group.map_transform);
 }
 
+/// Keep streamed STEP vertices and materialized placements bit-identical.
+pub inline fn placedPoint(matrix: mapping.Mat4, mesh: anytype, index: usize) error{UnrepresentableExportCoordinates}![3]f64 {
+    @setFloatMode(.strict);
+    const p = matrix.transformPoint(.{ mesh.verts[index * 3], mesh.verts[index * 3 + 1], mesh.verts[index * 3 + 2] });
+    for (p) |coordinate| if (!std.math.isFinite(coordinate)) return error.UnrepresentableExportCoordinates;
+    return p;
+}
+
 pub fn expand(allocator: std.mem.Allocator, group: geom.ItemMesh) !ExportMesh {
     @setFloatMode(.strict);
     const verts = try allocator.alloc(f64, group.mesh.verts.len);
     errdefer allocator.free(verts);
     const matrix = world(group);
     for (0..group.mesh.nv) |v| {
-        const p = matrix.transformPoint(.{ group.mesh.verts[v * 3], group.mesh.verts[v * 3 + 1], group.mesh.verts[v * 3 + 2] });
-        for (p, 0..) |coordinate, axis| {
-            if (!std.math.isFinite(coordinate)) return error.UnrepresentableExportCoordinates;
-            verts[v * 3 + axis] = coordinate;
-        }
+        verts[v * 3 ..][0..3].* = try placedPoint(matrix, group.mesh, v);
     }
     return .{ .allocator = allocator, .nv = group.mesh.nv, .nt = group.mesh.nt, .verts = verts, .tris = group.mesh.tris };
 }

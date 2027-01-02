@@ -602,6 +602,13 @@ of 16 products and 2 MiB. Products already in progress can exceed these
 targets. The file, indexes, mapped geometry caches, material and normal
 tables, output buffers and temporary geometry are additional costs.
 
+OBJ, DXF and STEP can share a cached mesh across placements within one
+conversion. A placement that needs topology repair gets a private copy.
+Each preparation worker reuses up to 1 MiB of scratch between products.
+Faceted STEP reuses up to 512 KiB of scratch between solids and releases
+stored face boundaries as it writes each solid. Larger inputs can require
+more temporary memory while a product or solid is in progress.
+
 Native OBJ, DXF and STEP scale geometry worker counts with selection size.
 Set `SLOPIFC_OBJ_THREADS=4` in the process environment to limit each stage
 to four workers, or use `1` for serial preparation and formatting.

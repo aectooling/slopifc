@@ -61,8 +61,8 @@ pub fn write(
 
     // Most placements fit in this scratch, reused after writeObject copies
     // the values. Leave the single-threaded WebAssembly stack unchanged.
-    var small: [if (@import("builtin").single_threaded) 0 else 3 * 1024]f64 = undefined;
-    var scratch = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(&small));
+    var scratch: tess.PlacementScratch = .{};
+    defer scratch.deinit(heap);
     var v_off: u32 = 0;
     var geom_objs: usize = 0;
     var products_exported: usize = 0;
@@ -101,9 +101,7 @@ pub fn write(
                 break :blk try material_names.nameFor(heap, mat_idx, mat_table.get(mat_idx).name);
             } else "";
             if (prepared.isLocal(ordinal)) {
-                scratch.reset();
-                const allocator = if (g.mesh.verts.len <= small.len) scratch.allocator() else heap;
-                var expanded = try tess.expandedMesh(allocator, g.*);
+                var expanded = try scratch.expand(heap, g.*);
                 defer expanded.deinit();
                 try writeObject(&output, name, &expanded, &v_off, &normals, material_name, w_mtl != null);
             } else try writeObject(&output, name, &g.mesh, &v_off, &normals, material_name, w_mtl != null);
@@ -114,12 +112,15 @@ pub fn write(
     }
 
     // Preparation excludes boolean operands and successful empty products.
+    var bare_scratch = std.heap.ArenaAllocator.init(heap);
+    defer bare_scratch.deinit();
     for (prepared.bare_solid_ids) |id| {
+        defer _ = bare_scratch.reset(.{ .retain_with_limit = 512 * 1024 });
         const solid = file.byId(id).?;
         var mesh = (try tess.tessellateBareForExportWithQualityReported(
             prepared.preparation.allocator,
             file,
-            a,
+            bare_scratch.allocator(),
             solid,
             prepared.preparation.curve_quality,
             geom_opts.diagnostics,
@@ -640,13 +641,28 @@ test "text export keeps independent faceted solids after direct and mapped scrat
         "#42=IFCSHAPEREPRESENTATION(#4,'Body','MappedRepresentation',(#41));",
         "#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));",
         "#50=IFCCOLUMN('direct',$,$,$,$,#3,#38,$,$);",
+        "#44=IFCCARTESIANPOINT((2.,0.,0.));",
+        "#45=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#44,1.,$);",
+        "#46=IFCMAPPEDITEM(#39,#45);",
+        "#47=IFCSHAPEREPRESENTATION(#4,'Body','MappedRepresentation',(#46));",
+        "#48=IFCPRODUCTDEFINITIONSHAPE($,$,(#47));",
         "#51=IFCCOLUMN('mapped',$,$,$,$,#3,#43,$,$);",
+        "#52=IFCCOLUMN('again',$,$,$,$,#3,#48,$,$);",
     });
     var file = try parser.parseBytes(a, source, "solids.ifc");
     defer file.deinit();
     var prepared = try tess.PreparedGeometry.init(&file, .{}, false, .stream, a);
     defer prepared.deinit();
-    for (0..2) |ordinal| {
+    // The final batch has already joined its workers. Both occurrences
+    // must still reference the same live master at different placements.
+    const mapped = prepared.productGroups(1).?;
+    const repeated = prepared.productGroups(2).?;
+    for (mapped, repeated) |first, second| {
+        try std.testing.expect(first.mesh.borrowed and second.mesh.borrowed);
+        try std.testing.expectEqual(first.mesh.verts.ptr, second.mesh.verts.ptr);
+        try std.testing.expectEqual(first.mesh.tris.ptr, second.mesh.tris.ptr);
+    }
+    for (0..3) |ordinal| {
         try prepared.advance(&file, .{}, ordinal);
         try std.testing.expect(prepared.isLocal(ordinal));
         const groups = prepared.productGroups(ordinal).?;

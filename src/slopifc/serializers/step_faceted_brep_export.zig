@@ -64,9 +64,12 @@ fn writePreparedImpl(file: *IfcFile, w: *std.Io.Writer, geom_opts: common.Conver
     // Probe every candidate before writing. A single unrepresentable item
     // requires a complete tessellated fallback, not a partial B-Rep export.
     const owned = prepared.preparation.allocator;
-    const representable = try a.alloc(?[]?PreparedSolid, prepared.exportable.len);
+    // Candidate tables end with this attempt, even on tessellated fallback.
+    var tables = std.heap.ArenaAllocator.init(owned);
+    defer tables.deinit();
+    const representable = try tables.allocator().alloc(?[]?PreparedSolid, prepared.exportable.len);
     @memset(representable, null);
-    const bare_prepared = try a.alloc(?PreparedBrep, prepared.bare_meshes.len);
+    const bare_prepared = try tables.allocator().alloc(?PreparedBrep, prepared.bare_meshes.len);
     @memset(bare_prepared, null);
     defer {
         for (representable) |maybe_kinds| if (maybe_kinds) |kinds| {
@@ -80,34 +83,34 @@ fn writePreparedImpl(file: *IfcFile, w: *std.Io.Writer, geom_opts: common.Conver
             value.deinit(owned);
         };
     }
-    var preflight_arena = std.heap.ArenaAllocator.init(prepared.preparation.allocator);
-    defer preflight_arena.deinit();
-    const preflight_alloc = preflight_arena.allocator();
+    var solid_arena = std.heap.ArenaAllocator.init(prepared.preparation.allocator);
+    defer solid_arena.deinit();
+    const solid_alloc = solid_arena.allocator();
     var representation_count: usize = 0;
     var rejected = false;
     preflight: {
         for (0..prepared.exportable.len) |ordinal| {
             const groups = prepared.productGroups(ordinal) orelse continue;
-            const kinds = try a.alloc(?PreparedSolid, groups.len);
+            const kinds = try tables.allocator().alloc(?PreparedSolid, groups.len);
             @memset(kinds, null);
             representable[ordinal] = kinds;
             for (groups, 0..) |*group, group_index| {
                 if (group.mesh.nv == 0 or group.mesh.nt == 0) continue;
                 kinds[group_index] = if (prepared.isLocal(ordinal)) local: {
-                    var expanded = try tess.expandedMesh(preflight_alloc, group.*);
+                    var expanded = try tess.expandedMesh(solid_alloc, group.*);
                     defer expanded.deinit();
                     const value = .{ .mesh = expanded, .analytic_extrude = group.analytic_extrude };
-                    break :local try prepareSolid(owned, preflight_alloc, &value, coordinate_scale);
-                } else try prepareSolid(owned, preflight_alloc, group, coordinate_scale);
+                    break :local try prepareSolid(owned, solid_alloc, &value, coordinate_scale);
+                } else try prepareSolid(owned, solid_alloc, group, coordinate_scale);
                 if (kinds[group_index] != null) representation_count += 1 else rejected = true;
-                _ = preflight_arena.reset(.retain_capacity);
+                _ = solid_arena.reset(.{ .retain_with_limit = 512 * 1024 });
                 if (rejected and stop_on_reject) break :preflight;
             }
         }
         for (prepared.bare_meshes, 0..) |*item, i| {
-            bare_prepared[i] = try prepareBrepSolid(owned, preflight_alloc, &item.mesh, coordinate_scale);
+            bare_prepared[i] = try prepareBrepSolid(owned, solid_alloc, &item.mesh, coordinate_scale);
             if (bare_prepared[i] != null) representation_count += 1 else rejected = true;
-            _ = preflight_arena.reset(.retain_capacity);
+            _ = solid_arena.reset(.{ .retain_with_limit = 512 * 1024 });
             if (rejected and stop_on_reject) break :preflight;
         }
     }
@@ -115,7 +118,7 @@ fn writePreparedImpl(file: *IfcFile, w: *std.Io.Writer, geom_opts: common.Conver
         // A rejected item makes conversion fall back for the *whole* model.
         // In particular an analytic item can have a valid B-Rep candidate but
         // an already-collapsed f32 mesh. Do not silently lose it in that walk.
-        try tess.checkGroups(prepared, preflight_alloc, coordinate_scale, checkFallbackGroup);
+        try tess.checkGroups(prepared, solid_alloc, coordinate_scale, checkFallbackGroup);
         for (prepared.bare_meshes) |*item| {
             if (!meshCanRepresentFallback(&item.mesh, true)) return error.CollapsedTessellatedGeometry;
         }
@@ -160,15 +163,19 @@ fn writePreparedImpl(file: *IfcFile, w: *std.Io.Writer, geom_opts: common.Conver
         const inst = file.instanceAt(i);
         const multi = step_presentation.eligibleItemCount(groups) > 1;
         for (groups, 0..) |*group, group_index| {
-            const kind = kinds[group_index] orelse continue;
+            var kind = kinds[group_index] orelse continue;
+            kinds[group_index] = null;
+            defer kind.deinit(owned);
+            // IDs and labels survive the solid. Point/edge maps do not.
+            defer _ = solid_arena.reset(.{ .retain_with_limit = 512 * 1024 });
             const label = try step_presentation.buildProductLabel(a, inst, group.item_id, multi);
             const brep_id = switch (kind) {
-                .analytic => (try writeAnalyticBrepSolid(a, w, label, group.analytic_extrude.?, coordinate_scale, &next_id)) orelse return error.UnrepresentableBrepGeometry,
-                .faceted => |faceted| if (prepared.isLocal(ordinal)) local: {
-                    var expanded = try tess.expandedMesh(prepared.preparation.allocator, group.*);
+                .analytic => (try writeAnalyticBrepSolid(solid_alloc, w, label, group.analytic_extrude.?, coordinate_scale, &next_id)) orelse return error.UnrepresentableBrepGeometry,
+                .faceted => |faceted| if (faceted.faces.len == 0 and prepared.isLocal(ordinal)) local: {
+                    var expanded = try tess.expandedMesh(solid_alloc, group.*);
                     defer expanded.deinit();
-                    break :local try writePreparedBrepSolid(a, w, label, &expanded, coordinate_scale, &next_id, faceted);
-                } else try writePreparedBrepSolid(a, w, label, &group.mesh, coordinate_scale, &next_id, faceted),
+                    break :local try writePreparedBrepSolid(solid_alloc, w, label, &expanded, coordinate_scale, &next_id, faceted);
+                } else try writePreparedBrepSolid(solid_alloc, w, label, &group.mesh, coordinate_scale, &next_id, faceted),
             };
             switch (kind) {
                 .analytic => try advanced_ids.append(a, brep_id),
@@ -179,7 +186,11 @@ fn writePreparedImpl(file: *IfcFile, w: *std.Io.Writer, geom_opts: common.Conver
     }
     for (prepared.bare_meshes, 0..) |*item, i| {
         const label = try a.print("IFCEXTRUDEDAREASOLID_{d}", .{item.solid_id});
-        const brep_id = try writePreparedBrepSolid(a, w, label, &item.mesh, coordinate_scale, &next_id, bare_prepared[i].?);
+        var solid = bare_prepared[i].?;
+        bare_prepared[i] = null;
+        defer solid.deinit(owned);
+        defer _ = solid_arena.reset(.{ .retain_with_limit = 512 * 1024 });
+        const brep_id = try writePreparedBrepSolid(solid_alloc, w, label, &item.mesh, coordinate_scale, &next_id, solid);
         try faceted_ids.append(a, brep_id);
         try presentation.addBare(file, item.solid_id, brep_id);
     }
@@ -219,9 +230,9 @@ fn writePreparedImpl(file: *IfcFile, w: *std.Io.Writer, geom_opts: common.Conver
 }
 
 /// One group of the whole-model fallback check (`tess.checkGroups`).
-fn checkFallbackGroup(prepared: *const tess.PreparedGeometry, ordinal: usize, group: tess.ItemMesh, _: f64) tess.GroupCheckError!void {
-    if (prepared.isLocal(ordinal)) {
-        var expanded = try tess.expandedMesh(prepared.preparation.allocator, group);
+fn checkFallbackGroup(placement: *tess.PlacementScratch, heap: std.mem.Allocator, local: bool, group: tess.ItemMesh, _: f64) tess.GroupCheckError!void {
+    if (local) {
+        var expanded = try placement.expand(heap, group);
         defer expanded.deinit();
         if (!meshCanRepresentFallback(&expanded, group.analytic_extrude != null)) return error.CollapsedTessellatedGeometry;
     } else if (!meshCanRepresentFallback(&group.mesh, group.analytic_extrude != null)) return error.CollapsedTessellatedGeometry;
@@ -608,17 +619,79 @@ fn getOrCreateDirection(
 }
 
 const PreparedBrep = struct {
-    faces: ?[]mesh_faces.Face,
     reverse: bool,
+    faces: []mesh_faces.Face = &.{},
+    holes: [][]mesh_faces.Point3 = &.{},
+    points: []mesh_faces.Point3 = &.{},
 
     fn deinit(self: *PreparedBrep, allocator: std.mem.Allocator) void {
-        if (self.faces) |faces| mesh_faces.freeFaces(allocator, faces);
-        self.faces = null;
+        allocator.free(self.points);
+        allocator.free(self.holes);
+        allocator.free(self.faces);
+        self.* = undefined;
+    }
+
+    // The loops outlive the per-solid arena. Pack the accepted boundaries
+    // into flat arrays instead of retaining a heap allocation per polygon.
+    fn retain(allocator: std.mem.Allocator, faces: []const mesh_faces.Face, reverse: bool) !PreparedBrep {
+        var holes: usize = 0;
+        var points: usize = 0;
+        for (faces) |face| {
+            holes += face.holes.len;
+            points += face.outer.len;
+            for (face.holes) |hole| points += hole.len;
+        }
+        var result: PreparedBrep = .{ .reverse = reverse };
+        errdefer result.deinit(allocator);
+        result.faces = try allocator.alloc(mesh_faces.Face, faces.len);
+        result.holes = try allocator.alloc([]mesh_faces.Point3, holes);
+        result.points = try allocator.alloc(mesh_faces.Point3, points);
+        var remaining_holes = result.holes;
+        var remaining_points = result.points;
+        for (faces, result.faces) |face, *copy| {
+            copy.* = .{
+                .plane = face.plane,
+                .outer = remaining_points[0..face.outer.len],
+                .holes = remaining_holes[0..face.holes.len],
+            };
+            @memcpy(copy.outer, face.outer);
+            remaining_points = remaining_points[face.outer.len..];
+            remaining_holes = remaining_holes[face.holes.len..];
+            for (face.holes, copy.holes) |hole, *target| {
+                target.* = remaining_points[0..hole.len];
+                @memcpy(target.*, hole);
+                remaining_points = remaining_points[hole.len..];
+            }
+        }
+        return result;
     }
 };
 
-/// The durable face list is built once, while adjacency and shell-validation
-/// allocations use a reusable scratch arena. No STEP bytes are written here.
+test "retained STEP boundaries survive scratch reuse and partial allocation failure" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var outer = [_]mesh_faces.Point3{ .{ 0, 0, 0 }, .{ 4, 0, 0 }, .{ 0, 4, 0 } };
+            var inner = [_]mesh_faces.Point3{ .{ 1, 1, 0 }, .{ 1, 2, 0 }, .{ 2, 1, 0 } };
+            var holes = [_][]mesh_faces.Point3{&inner};
+            const faces = [_]mesh_faces.Face{
+                .{ .outer = &outer, .holes = &holes, .plane = .{ .origin = .{ 0, 0, 0 }, .normal = .{ 0, 0, 1 } } },
+                .{ .outer = &inner, .holes = &.{} },
+            };
+            var saved = try PreparedBrep.retain(a, &faces, true);
+            defer saved.deinit(a);
+            outer[1][0] = 9;
+            inner[2][0] = 7;
+            holes[0] = &outer;
+            try std.testing.expectEqual(4, saved.faces[0].outer[1][0]);
+            try std.testing.expectEqual(2, saved.faces[0].holes[0][2][0]);
+            try std.testing.expectEqual(2, saved.faces[1].outer[2][0]);
+            try std.testing.expectEqual(0, saved.faces[1].holes.len);
+            try std.testing.expect(saved.reverse and saved.faces[0].plane.?.normal[2] == 1);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
 fn prepareBrepSolid(
     allocator: std.mem.Allocator,
     scratch: std.mem.Allocator,
@@ -626,32 +699,24 @@ fn prepareBrepSolid(
     coordinate_scale: f64,
 ) !?PreparedBrep {
     const outward_winding = (try meshShellOrientation(scratch, mesh, coordinate_scale)) orelse return null;
-    const faces = try mesh_faces.extractPlanarFacesWithin(allocator, scratch, mesh.*, coordinate_scale, 1e-7);
-    errdefer mesh_faces.freeFaces(allocator, faces);
-    var use_merged_faces = try facesFormClosedShell(scratch, faces, coordinate_scale);
-    if (use_merged_faces and faces.len == mesh.nt) {
-        // No triangles were merged. Retain no duplicate per-triangle face
-        // arrays; the validated input mesh already contains the same faces.
-        use_merged_faces = false;
+    const faces = try mesh_faces.extractPlanarFacesWithin(scratch, scratch, mesh.*, coordinate_scale, 1e-7);
+    defer mesh_faces.freeFaces(scratch, faces);
+    // When no triangles merged the mesh already holds all the boundaries.
+    if (faces.len != mesh.nt and try facesFormClosedShell(scratch, faces, coordinate_scale))
+        return try PreparedBrep.retain(allocator, faces, !outward_winding);
+
+    // Check before emitting anything. If even a triangle cannot be written
+    // with a reliable plane, preflight selects the tessellated exporter.
+    for (0..mesh.nt) |ti| {
+        const offset = ti * 3;
+        const triangle = [3]mesh_faces.Point3{
+            meshPoint(mesh, mesh.tris[offset]),
+            meshPoint(mesh, mesh.tris[offset + 1]),
+            meshPoint(mesh, mesh.tris[offset + 2]),
+        };
+        if (!facePointsOnPlane(&triangle, &.{}, coordinate_scale)) return null;
     }
-    if (!use_merged_faces) {
-        // Check before emitting anything. If even a triangle cannot be written
-        // with a reliable plane, preflight selects the tessellated exporter.
-        for (0..mesh.nt) |ti| {
-            const offset = ti * 3;
-            const triangle = [3]mesh_faces.Point3{
-                meshPoint(mesh, mesh.tris[offset]),
-                meshPoint(mesh, mesh.tris[offset + 1]),
-                meshPoint(mesh, mesh.tris[offset + 2]),
-            };
-            if (!facePointsOnPlane(&triangle, &.{}, coordinate_scale)) {
-                mesh_faces.freeFaces(allocator, faces);
-                return null;
-            }
-        }
-    }
-    if (!use_merged_faces) mesh_faces.freeFaces(allocator, faces);
-    return .{ .faces = if (use_merged_faces) faces else null, .reverse = !outward_winding };
+    return .{ .reverse = !outward_winding };
 }
 
 /// Reconstruct planar faces as FACETED_BREP. Each face needs an explicit PLANE
@@ -686,8 +751,8 @@ fn writePreparedBrepSolid(
     var face_ids: std.ArrayListUnmanaged(usize) = .empty;
     defer face_ids.deinit(a);
 
-    if (prepared.faces) |faces| {
-        for (faces) |face| {
+    if (prepared.faces.len != 0) {
+        for (prepared.faces) |face| {
             try face_ids.append(a, try writeBrepFace(a, w, &chunk, &point_ids, &dir_ids, face.outer, face.holes, face.plane, prepared.reverse, coordinate_scale, next_id));
         }
     } else {

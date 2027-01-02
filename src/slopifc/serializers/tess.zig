@@ -16,6 +16,27 @@ const SourceMarkers = host.preparation_context.SourceMarkers;
 pub const ItemMesh = geom.ItemMesh;
 pub const expandedMesh = text.expand;
 
+/// One live placement at a time per writer or worker. Common meshes use
+/// stack storage on native targets and a lazy buffer on WebAssembly.
+/// Outliers have their own allocation, freed as soon as the mesh dies.
+pub const PlacementScratch = struct {
+    const len = 3 * 1024;
+    xyz: if (builtin.single_threaded) []f64 else [len]f64 = if (builtin.single_threaded) &.{} else undefined,
+    fixed: std.heap.FixedBufferAllocator = undefined,
+
+    pub fn deinit(self: *PlacementScratch, heap: std.mem.Allocator) void {
+        if (builtin.single_threaded) heap.free(self.xyz);
+    }
+
+    pub fn expand(self: *PlacementScratch, heap: std.mem.Allocator, group: ItemMesh) !text.Mesh {
+        if (group.mesh.verts.len > len) return text.expand(heap, group);
+        if (builtin.single_threaded and self.xyz.len == 0)
+            self.xyz = heap.alloc(f64, len) catch return text.expand(heap, group);
+        self.fixed = .init(std.mem.sliceAsBytes(self.xyz[0..]));
+        return text.expand(self.fixed.allocator(), group);
+    }
+};
+
 /// Result of preparing one exportable product. Writers use this state for
 /// their own accounting and representation decisions.
 pub const ProductOutcome = union(enum) {
@@ -47,6 +68,9 @@ pub const PreparedGeometry = struct {
     };
 
     preparation: *PreparationContext,
+    // Local meshes may borrow a canonical master until the last writer
+    // finishes, including after the preparation threads have stopped.
+    source: *PreparationContext,
     arena: std.heap.ArenaAllocator,
     /// Selected product rows in source order.
     exportable: []const usize,
@@ -108,10 +132,16 @@ pub const PreparedGeometry = struct {
             const resolved = try resolveOutcomes(p.outcomes[self.start..self.end]);
             self.resolved = self.resolved or resolved;
             if (self.end == p.rows.len) {
-                // Outcomes own their mesh arrays. Drop the shared masters
-                // before preflight checks and formatting allocate scratch.
+                // Earlier windows have retired. Keep the source cache through
+                // formatting only if the last window still borrows masters.
                 const context = p.context;
+                const source = p.source;
+                const current = p.outcomes[self.start..self.end];
                 self.close();
+                if (!borrowsMasters(current)) {
+                    source.map_meshes.deinit();
+                    source.map_meshes = host.mesh_cache.MapMeshCache.initWithBudget(source.allocator, 0);
+                }
                 context.map_meshes.deinit();
                 context.map_meshes = host.mesh_cache.MapMeshCache.initWithBudget(context.allocator, 0);
                 context.structural_meshes.deinit();
@@ -178,6 +208,20 @@ pub const PreparedGeometry = struct {
             }
         }
 
+        // Only the source map cache is owned. The feature indexes are
+        // borrowed from preparation. Keep the cache at a stable address.
+        const source = try a.create(PreparationContext);
+        source.* = .{
+            .allocator = output_alloc,
+            .openings = preparation.openings,
+            .projections = preparation.projections,
+            .curve_quality = preparation.curve_quality,
+            .strict_unit_scale = preparation.strict_unit_scale,
+            .map_meshes = host.mesh_cache.MapMeshCache.initForFileWithBudget(output_alloc, file, cache_budget),
+        };
+        source.map_meshes.borrow_identity_masters = true;
+        errdefer source.map_meshes.deinit();
+
         const outcomes = try a.alloc(ProductOutcome, exportable.items.len);
         @memset(outcomes, .no_geometry);
         errdefer deinitOutcomes(outcomes, output_alloc);
@@ -188,7 +232,7 @@ pub const PreparedGeometry = struct {
         const streaming = bare_fallback_mode == .stream and !strict and !want_analytic;
         const fallback_reasons = try a.alloc(SourceProof, outcomes.len);
         var window: Window = .{
-            .pipeline = try Pipeline.init(preparation, file, opts, exportable.items, outcomes, want_analytic, streaming),
+            .pipeline = try Pipeline.init(preparation, source, file, opts, exportable.items, outcomes, want_analytic, streaming),
         };
         errdefer window.close();
         const coordinate_failures = try window.prepare(fallback_reasons);
@@ -202,12 +246,15 @@ pub const PreparedGeometry = struct {
         // all-or-nothing. OBJ/DXF retain their streaming contract: one mesh is
         // produced at a time, and an error may follow earlier output bytes.
         if (bare_fallback_mode == .collect) {
+            var bare_scratch = std.heap.ArenaAllocator.init(output_alloc);
+            defer bare_scratch.deinit();
             for (bare_solid_ids) |id| {
+                defer _ = bare_scratch.reset(.{ .retain_with_limit = 512 * 1024 });
                 const solid = file.byId(id).?;
                 const mesh = (try tessellateBareForExportWithQualityReported(
                     output_alloc,
                     file,
-                    a,
+                    bare_scratch.allocator(),
                     solid,
                     preparation.curve_quality,
                     opts.diagnostics,
@@ -230,6 +277,7 @@ pub const PreparedGeometry = struct {
 
         return .{
             .preparation = preparation,
+            .source = source,
             .arena = arena,
             .exportable = exportable.items,
             .outcomes = outcomes,
@@ -246,6 +294,7 @@ pub const PreparedGeometry = struct {
         self.window.close();
         deinitOutcomes(self.outcomes, output_alloc);
         for (self.bare_meshes) |*item| item.mesh.deinit();
+        self.source.map_meshes.deinit();
         self.arena.deinit();
         self.preparation.deinit();
         output_alloc.destroy(self.preparation);
@@ -465,6 +514,16 @@ fn validatedOutcome(groups: []geom.ItemMesh, local: bool, a: std.mem.Allocator) 
     return if (local) .{ .local = groups } else .{ .valid = groups };
 }
 
+fn borrowsMasters(outcomes: []const ProductOutcome) bool {
+    for (outcomes) |outcome| switch (outcome) {
+        .local => |groups| for (groups) |group| {
+            if (group.mesh.borrowed) return true;
+        },
+        else => {},
+    };
+    return false;
+}
+
 fn resolveOutcomes(outcomes: []const ProductOutcome) !bool {
     var resolved = false;
     for (outcomes) |outcome| switch (outcome) {
@@ -554,6 +613,85 @@ const wall_scope_fixture = host.step_fixture.document("IFC4", &.{
     "#5=IFCPRODUCTDEFINITIONSHAPE($,$,(#4));",
     "#6=IFCWALL('wall',$,$,$,$,$,#5,$,$);",
 });
+
+test "placement scratch reuses storage after an outlier and a failed transform" {
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const heap = counting.allocator();
+    var placement: PlacementScratch = .{};
+    defer placement.deinit(heap);
+    const verts = try std.testing.allocator.alloc(f32, PlacementScratch.len + 3);
+    defer std.testing.allocator.free(verts);
+    @memset(verts, 1);
+    var group: ItemMesh = .{ .item_id = 1, .mesh = Mesh.empty(heap) };
+    group.mesh.verts = verts[0..3];
+    group.mesh.nv = 1;
+    var first = try placement.expand(heap, group);
+    const address = first.verts.ptr;
+    first.deinit();
+    const warmed = counting.alloc_index;
+    group.mesh.verts = verts;
+    group.mesh.nv = @intCast(verts.len / 3);
+    var large = try placement.expand(heap, group);
+    try std.testing.expect(large.verts.ptr != address);
+    large.deinit();
+    try std.testing.expectEqual(warmed + 1, counting.alloc_index);
+
+    group.mesh.verts = verts[0..3];
+    group.mesh.nv = 1;
+    group.placement_transform.m[3] = std.math.inf(f64);
+    try std.testing.expectError(error.UnrepresentableExportCoordinates, placement.expand(heap, group));
+    for (0..128) |i| {
+        group.placement_transform.m[3] = @floatFromInt(i);
+        var expanded = try placement.expand(heap, group);
+        defer expanded.deinit();
+        try std.testing.expectEqual(address, expanded.verts.ptr);
+        try std.testing.expectEqual(@as(f64, @floatFromInt(i + 1)), expanded.verts[0]);
+    }
+    try std.testing.expectEqual(warmed + 1, counting.alloc_index);
+}
+
+test "filtering degenerate triangles leaves borrowed master storage untouched" {
+    const a = std.testing.allocator;
+    var file = try host.parser.parseBytes(a, wall_scope_fixture, "shared.ifc");
+    defer file.deinit();
+    const triangles = [_]u32{ 0, 0, 1, 0, 1, 2 };
+    var master = try Mesh.initCopy(a, &.{ 0, 0, 0, 1, 0, 0, 0, 1, 0 }, &@as([9]f32, @splat(0)), &triangles);
+    defer master.deinit();
+    var shared = master;
+    shared.borrowed = true;
+    var faces = [_]u32{ 4, 7 };
+    shared.tri_faces = &faces;
+    shared.source_face_count = 8;
+    const Check = struct {
+        fn run(heap: std.mem.Allocator, mesh: Mesh, product: common.EntityInstance) !void {
+            var groups: [3]ItemMesh = @splat(.{ .mesh = mesh, .item_id = 3, .immutable_master_id = 12 });
+            groups[2].mesh.nt = 1;
+            groups[2].mesh.tris = mesh.tris[0..3];
+            groups[2].mesh.tri_faces = mesh.tri_faces[0..1];
+            var diagnostic: ProductDiagnostics = .{ .allocator = heap, .limit = 0 };
+            try std.testing.expect(borrowsMasters(&.{.{ .local = &groups }}));
+            const kept = filterDegenerate(&groups, heap, product, &diagnostic) catch |err| {
+                for (groups) |group| {
+                    try std.testing.expect(group.mesh.borrowed);
+                    try std.testing.expectEqual(12, group.immutable_master_id);
+                    try std.testing.expectEqual(mesh.tris.ptr, group.mesh.tris.ptr);
+                }
+                return err;
+            };
+            defer releaseMeshes(kept, heap);
+            try std.testing.expectEqual(2, kept.len);
+            try std.testing.expect(!borrowsMasters(&.{.{ .local = kept }}));
+            for (kept) |group| {
+                try std.testing.expectEqual(0, group.immutable_master_id);
+                try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, group.mesh.tris);
+                try std.testing.expectEqualSlices(u32, &.{7}, group.mesh.tri_faces);
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Check.run, .{ shared, file.byId(6).? });
+    try std.testing.expectEqualSlices(u32, &triangles, master.tris);
+    try std.testing.expectEqualSlices(u32, &.{ 4, 7 }, &faces);
+}
 
 test "PreparedGeometry scope is honored by geometry serializers" {
     const a = std.testing.allocator;
@@ -811,10 +949,10 @@ fn retains(previous: []geom.ItemMesh, next: []geom.ItemMesh) bool {
 }
 
 fn filterDegenerate(groups: []geom.ItemMesh, allocator: std.mem.Allocator, product: common.EntityInstance, diagnostic: *ProductDiagnostics) ![]geom.ItemMesh {
-    const Change = struct { index: usize, indices: []u32 };
+    const Change = struct { index: usize, buffers: Mesh };
     var changes: std.ArrayListUnmanaged(Change) = .empty;
     defer changes.deinit(allocator);
-    errdefer for (changes.items) |change| allocator.free(change.indices);
+    errdefer for (changes.items) |*change| change.buffers.deinit();
     // Allocate every replacement before changing ownership. A failed optional
     // repair must leave all original mesh buffers available for cleanup.
     for (groups, 0..) |group, index| {
@@ -824,18 +962,28 @@ fn filterDegenerate(groups: []geom.ItemMesh, allocator: std.mem.Allocator, produ
             if (text.hasArea(text.point(group.mesh, ids[0]), text.point(group.mesh, ids[1]), text.point(group.mesh, ids[2]))) count += 1;
         }
         if (count == group.mesh.nt) continue;
-        const indices = try allocator.alloc(u32, count * 3);
+        const change = try changes.addOne(allocator);
+        change.* = .{ .index = index, .buffers = Mesh.empty(allocator) };
+        if (count == 0) continue;
+
+        // Keep owned vertex buffers in place. Detach a shared occurrence
+        // only when it survives, without duplicating the discarded indices.
+        const buffers = &change.buffers;
+        if (group.mesh.borrowed) {
+            buffers.verts = try allocator.dupe(f32, group.mesh.verts);
+            buffers.norms = try allocator.dupe(f32, group.mesh.norms);
+        }
+        buffers.tris = try allocator.alloc(u32, count * 3);
+        if (group.mesh.tri_faces.len == group.mesh.nt)
+            buffers.tri_faces = try allocator.alloc(u32, count);
         var kept: usize = 0;
         for (0..group.mesh.nt) |triangle| {
             const ids = group.mesh.tris[triangle * 3 ..][0..3];
             if (!text.hasArea(text.point(group.mesh, ids[0]), text.point(group.mesh, ids[1]), text.point(group.mesh, ids[2]))) continue;
-            @memcpy(indices[kept * 3 ..][0..3], ids);
+            @memcpy(buffers.tris[kept * 3 ..][0..3], ids);
+            if (buffers.tri_faces.len != 0) buffers.tri_faces[kept] = group.mesh.tri_faces[triangle];
             kept += 1;
         }
-        changes.append(allocator, .{ .index = index, .indices = indices }) catch |err| {
-            allocator.free(indices);
-            return err;
-        };
     }
     var changed: usize = 0;
     var retained: usize = 0;
@@ -845,9 +993,20 @@ fn filterDegenerate(groups: []geom.ItemMesh, allocator: std.mem.Allocator, produ
         if (changed < changes.items.len and changes.items[changed].index == index) {
             diagnostic.report.droppedTopologyAt(product.id, group.diagnosticLocation(), diagnostic.outcome, group.source_issues.incomplete());
             group.source_issues.add(.dropped_topology);
-            allocator.free(group.mesh.tris);
-            group.mesh.tris = changes.items[changed].indices;
-            group.mesh.nt = @intCast(group.mesh.tris.len / 3);
+            const buffers = changes.items[changed].buffers;
+            if (group.mesh.borrowed) {
+                group.mesh.allocator = allocator;
+                group.mesh.verts = buffers.verts;
+                group.mesh.norms = buffers.norms;
+                group.mesh.borrowed = false;
+            } else {
+                allocator.free(group.mesh.tris);
+                allocator.free(group.mesh.tri_faces);
+            }
+            group.immutable_master_id = 0;
+            group.mesh.tris = buffers.tris;
+            group.mesh.tri_faces = buffers.tri_faces;
+            group.mesh.nt = @intCast(buffers.tris.len / 3);
             changed += 1;
         }
         if (group.mesh.nt == 0 and !originally_empty) {
@@ -878,13 +1037,19 @@ fn rejectLocal(diagnostic: *ProductDiagnostics, product_id: u64, location: geom.
     return false;
 }
 
-fn validateLocal(file: *IfcFile, product: common.EntityInstance, groups: []geom.ItemMesh, measurements: *absolute.Groups, markers: *SourceMarkers, scratch: std.mem.Allocator, quality: ?geom.curve_quality.Resolved, strict: bool, diagnostics: *ProductDiagnostics) !bool {
+fn validateLocal(placement: *PlacementScratch, heap: std.mem.Allocator, file: *IfcFile, product: common.EntityInstance, groups: []geom.ItemMesh, measurements: *absolute.Groups, markers: *SourceMarkers, scratch: std.mem.Allocator, quality: ?geom.curve_quality.Resolved, strict: bool, diagnostics: *ProductDiagnostics) !bool {
     if (groups.len != measurements.values.items.len) {
         return rejectLocal(diagnostics, product.id, .{}, .alignment);
     }
     const metres_per_unit = host.units.resolveLengthStrict(file);
     for (groups, measurements.values.items, 0..) |group, measurement, ordinal| {
-        var mesh = text.expand(scratch, group) catch |err| {
+        // A lone outlier can use the worker arena. For a multi-item
+        // product, free each outlier before validating the next group.
+        const expansion = if (groups.len == 1 and group.mesh.verts.len > PlacementScratch.len)
+            text.expand(scratch, group)
+        else
+            placement.expand(heap, group);
+        var mesh = expansion catch |err| {
             if (err != error.UnrepresentableExportCoordinates) return err;
             return rejectLocal(diagnostics, product.id, group.diagnosticLocation(), .coordinate);
         };
@@ -1062,11 +1227,11 @@ const ProductQueue = struct {
     }
 };
 
-fn tessWorker(context: *PreparationContext, source_context: *PreparationContext, file: *IfcFile, opts: common.ConvertGeomOptions, exportable: []const usize, outcomes: []ProductOutcome, want_analytic: bool, reports: []ProductDiagnostics, queue: *ProductQueue) void {
+fn tessWorker(arena: *std.heap.ArenaAllocator, context: *PreparationContext, source_context: *PreparationContext, file: *IfcFile, opts: common.ConvertGeomOptions, exportable: []const usize, outcomes: []ProductOutcome, want_analytic: bool, reports: []ProductDiagnostics, queue: *ProductQueue) void {
     const output_alloc = context.allocator;
-    var arena = std.heap.ArenaAllocator.init(output_alloc);
-    defer arena.deinit();
     const a = arena.allocator();
+    var placement: PlacementScratch = .{};
+    defer placement.deinit(output_alloc);
     while (queue.claim()) |ordinal| {
         // One large boolean must not pin peak scratch for later products.
         defer _ = arena.reset(.{ .retain_with_limit = 1024 * 1024 });
@@ -1112,7 +1277,7 @@ fn tessWorker(context: *PreparationContext, source_context: *PreparationContext,
         var local_valid = false;
         const strict = if (opts.diagnostics) |report| report.mode == .strict else false;
         if (local_groups) |owned| if (!world_first or world_groups == null) {
-            local_valid = validateLocal(file, inst, owned, &measured, &markers, a, context.curve_quality, strict, diagnostic) catch |err| failed: {
+            local_valid = validateLocal(&placement, output_alloc, file, inst, owned, &measured, &markers, a, context.curve_quality, strict, diagnostic) catch |err| failed: {
                 sourceWalkFailure(diagnostic, inst, err);
                 break :failed false;
             };
@@ -1181,7 +1346,7 @@ fn tessWorker(context: *PreparationContext, source_context: *PreparationContext,
 }
 
 pub const GroupCheckError = error{ OutOfMemory, UnrepresentableExportCoordinates, CollapsedTessellatedGeometry };
-pub const GroupCheck = fn (prepared: *const PreparedGeometry, ordinal: usize, group: geom.ItemMesh, scale: f64) GroupCheckError!void;
+pub const GroupCheck = fn (placement: *PlacementScratch, heap: std.mem.Allocator, local: bool, group: geom.ItemMesh, scale: f64) GroupCheckError!void;
 
 /// Runs an independent, read-only check of every nonempty product group on
 /// worker threads and returns the error a serial loop in source order would
@@ -1199,9 +1364,12 @@ pub fn checkGroups(prepared: *const PreparedGeometry, scratch: std.mem.Allocator
     }
     const Worker = struct {
         fn run(target: *const PreparedGeometry, items: []Slot, value: f64, queue: *ProductQueue) void {
+            var placement: PlacementScratch = .{};
+            const heap = target.preparation.allocator;
+            defer placement.deinit(heap);
             while (queue.claim()) |index| {
                 const slot = &items[index];
-                check(target, slot.ordinal, target.productGroups(slot.ordinal).?[slot.group], value) catch |err| {
+                check(&placement, heap, target.isLocal(slot.ordinal), target.productGroups(slot.ordinal).?[slot.group], value) catch |err| {
                     slot.result = err;
                 };
             }
@@ -1261,18 +1429,21 @@ const Pipeline = struct {
         stop: bool = false,
 
         fn run(lane: *Lane, pipeline: *Pipeline) void {
+            var scratch = std.heap.ArenaAllocator.init(pipeline.context.allocator);
+            defer scratch.deinit();
             while (true) {
                 lane.start.waitUncancelable(io);
                 lane.start.reset();
                 if (lane.stop) return;
-                pipeline.work();
+                pipeline.work(&scratch);
                 lane.done.set(io);
             }
         }
     };
 
     context: *PreparationContext,
-    source: PreparationContext,
+    source: *PreparationContext,
+    serial_scratch: std.heap.ArenaAllocator,
     file: *IfcFile,
     options: common.ConvertGeomOptions,
     rows: []const usize,
@@ -1286,7 +1457,7 @@ const Pipeline = struct {
     spawned: usize = 0,
     running: usize = 0,
 
-    fn init(context: *PreparationContext, file: *IfcFile, opts: common.ConvertGeomOptions, rows: []const usize, outcomes: []ProductOutcome, analytic: bool, streaming: bool) !*Pipeline {
+    fn init(context: *PreparationContext, source: *PreparationContext, file: *IfcFile, opts: common.ConvertGeomOptions, rows: []const usize, outcomes: []ProductOutcome, analytic: bool, streaming: bool) !*Pipeline {
         const a = context.allocator;
         const self = try a.create(Pipeline);
         errdefer a.destroy(self);
@@ -1297,14 +1468,8 @@ const Pipeline = struct {
         const reports = try a.alloc(ProductDiagnostics, @min(capacity, rows.len));
         self.* = .{
             .context = context,
-            .source = .{
-                .allocator = a,
-                .openings = context.openings,
-                .projections = context.projections,
-                .curve_quality = context.curve_quality,
-                .strict_unit_scale = context.strict_unit_scale,
-                .map_meshes = host.mesh_cache.MapMeshCache.initForFileWithBudget(a, file, PreparedGeometry.cache_budget),
-            },
+            .source = source,
+            .serial_scratch = .init(a),
             .file = file,
             .options = opts,
             .rows = rows,
@@ -1316,10 +1481,10 @@ const Pipeline = struct {
         return self;
     }
 
-    fn work(self: *Pipeline) void {
+    fn work(self: *Pipeline, scratch: *std.heap.ArenaAllocator) void {
         const first = self.first;
         const end = first + self.queue.len;
-        tessWorker(self.context, &self.source, self.file, self.options, self.rows[first..end], self.outcomes[first..end], self.analytic, self.reports[0..self.queue.len], &self.queue);
+        tessWorker(scratch, self.context, self.source, self.file, self.options, self.rows[first..end], self.outcomes[first..end], self.analytic, self.reports[0..self.queue.len], &self.queue);
     }
 
     fn submit(self: *Pipeline, first: usize) void {
@@ -1329,7 +1494,7 @@ const Pipeline = struct {
         self.queue = .{ .len = len, .streaming = self.streaming };
         const record_limit = if (self.options.diagnostics) |r| r.records.len else 0;
         for (self.reports[0..len]) |*entry| entry.* = .{ .allocator = self.context.allocator, .limit = record_limit, .report = .{ .capture_details = self.options.diagnostics != null } };
-        if (comptime builtin.single_threaded) return self.work();
+        if (comptime builtin.single_threaded) return self.work(&self.serial_scratch);
         // Workers also own per-product scratch. Amortize that cost over
         // the full selection, rather than the size of its last batch.
         const limit: usize = if (self.streaming) 8 else self.lanes.len;
@@ -1339,7 +1504,7 @@ const Pipeline = struct {
         const products_per_worker: usize = if (self.streaming) 40 else 64;
         const automatic = @max(@as(usize, 4), std.math.divCeil(usize, self.rows.len, products_per_worker) catch unreachable);
         const count = @min(threadCount(len), if (std.c.getenv("SLOPIFC_OBJ_THREADS") == null) @min(limit, automatic) else limit);
-        if (count <= 1 and self.spawned == 0) return self.work();
+        if (count <= 1 and self.spawned == 0) return self.work(&self.serial_scratch);
         while (self.running < count and self.queue.next.load(.monotonic) < len) {
             const lane = &self.lanes[self.running];
             if (self.running == self.spawned) {
@@ -1350,7 +1515,7 @@ const Pipeline = struct {
             self.running += 1;
             lane.start.set(io);
         }
-        if (self.running == 0) self.work();
+        if (self.running == 0) self.work(&self.serial_scratch);
     }
 
     fn wait(self: *Pipeline) void {
@@ -1381,8 +1546,7 @@ const Pipeline = struct {
         self.releaseReports();
         const a = self.context.allocator;
         a.free(self.reports);
-        // Only the map cache is owned. The feature indexes are borrowed.
-        self.source.map_meshes.deinit();
+        self.serial_scratch.deinit();
         a.destroy(self);
     }
 };

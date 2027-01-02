@@ -93,7 +93,7 @@ pub fn writePrepared(file: *IfcFile, w: *std.Io.Writer, geom_opts: common.Conver
             const surface_id = next_id + 1;
             next_id += 2;
             const estimate = 160 +| label.len *| 2 +| @as(usize, group.mesh.nv) *| 64 +| @as(usize, group.mesh.nt) *| 26;
-            if (!try batches.enqueue(entry, estimate)) try entry.write(w, batches.allocator);
+            if (!try batches.enqueue(entry, estimate)) try entry.write(w);
             try surface_ids.append(a, surface_id);
             try presentation.addProduct(file, inst, group.item_id, surface_id, label);
         }
@@ -101,7 +101,7 @@ pub fn writePrepared(file: *IfcFile, w: *std.Io.Writer, geom_opts: common.Conver
     try batches.flush();
     for (prepared.bare_meshes) |*item| {
         const label = try a.print("IFCEXTRUDEDAREASOLID_{d}", .{item.solid_id});
-        const surface_id = try writeMeshSet(w, label, &item.mesh, coordinate_scale, &next_id);
+        const surface_id = try writeMeshSet(w, label, &item.mesh, null, coordinate_scale, &next_id);
         try surface_ids.append(a, surface_id);
         try presentation.addBare(file, item.solid_id, surface_id);
     }
@@ -136,9 +136,9 @@ fn validateTessellatedGeometry(prepared: *const tess.PreparedGeometry, scale: f6
 }
 
 /// One product group of `validateTessellatedGeometry` (`tess.checkGroups`).
-fn validateGroupTriangles(prepared: *const tess.PreparedGeometry, ordinal: usize, group: tess.ItemMesh, scale: f64) tess.GroupCheckError!void {
-    if (prepared.isLocal(ordinal)) {
-        var expanded = try tess.expandedMesh(prepared.preparation.allocator, group);
+fn validateGroupTriangles(placement: *tess.PlacementScratch, heap: std.mem.Allocator, local: bool, group: tess.ItemMesh, scale: f64) tess.GroupCheckError!void {
+    if (local) {
+        var expanded = try placement.expand(heap, group);
         defer expanded.deinit();
         try validateMeshTriangles(&expanded, scale);
     } else try validateMeshTriangles(&group.mesh, scale);
@@ -193,17 +193,16 @@ const StepEntry = struct {
     scale: f64,
     first_id: usize,
 
-    pub fn writeBatch(entries: []const StepEntry, w: *std.Io.Writer, heap: std.mem.Allocator) !void {
-        for (entries) |entry| try entry.write(w, heap);
+    pub fn writeBatch(entries: []const StepEntry, w: *std.Io.Writer, _: std.mem.Allocator) !void {
+        for (entries) |entry| try entry.write(w);
     }
 
-    fn write(self: StepEntry, w: *std.Io.Writer, heap: std.mem.Allocator) !void {
+    fn write(self: StepEntry, w: *std.Io.Writer) !void {
         var id = self.first_id;
-        if (self.local) {
-            var expanded = try tess.expandedMesh(heap, self.group.*);
-            defer expanded.deinit();
-            _ = try writeMeshSet(w, self.label, &expanded, self.scale, &id);
-        } else _ = try writeMeshSet(w, self.label, &self.group.mesh, self.scale, &id);
+        // The point list consumes positions once, in vertex order. Preflight
+        // already checked the same transform and triangle indices.
+        const placement = if (self.local) host.text_geometry.world(self.group.*) else null;
+        _ = try writeMeshSet(w, self.label, &self.group.mesh, placement, self.scale, &id);
         std.debug.assert(id == self.first_id + 2);
     }
 };
@@ -213,7 +212,8 @@ const StepEntry = struct {
 fn writeMeshSet(
     w: *std.Io.Writer,
     name: []const u8,
-    mesh: anytype,
+    mesh: *const Mesh,
+    placement: ?host.mapping.Mat4,
     coordinate_scale: f64,
     next_id: *usize,
 ) !usize {
@@ -230,11 +230,15 @@ fn writeMeshSet(
         try chunk.ensure(3 * (tess.ChunkWriter.f64_max_len + 1) + 5);
         if (i != 0) chunk.appendByte(',');
         chunk.appendByte('(');
-        appendCoordinate(&chunk, @as(f64, mesh.verts[i * 3]) * coordinate_scale);
+        const p = if (placement) |matrix|
+            try host.text_geometry.placedPoint(matrix, mesh, i)
+        else
+            host.text_geometry.point(mesh, @intCast(i));
+        appendCoordinate(&chunk, p[0] * coordinate_scale);
         chunk.appendByte(',');
-        appendCoordinate(&chunk, @as(f64, mesh.verts[i * 3 + 1]) * coordinate_scale);
+        appendCoordinate(&chunk, p[1] * coordinate_scale);
         chunk.appendByte(',');
-        appendCoordinate(&chunk, @as(f64, mesh.verts[i * 3 + 2]) * coordinate_scale);
+        appendCoordinate(&chunk, p[2] * coordinate_scale);
         chunk.appendByte(')');
     }
     try chunk.flush();
@@ -270,7 +274,7 @@ test "tessellated STEP mesh set uses AP242 one-based triangle indices" {
     var aw: std.Io.Writer.Allocating = .init(a);
     defer aw.deinit();
     var next_id: usize = 14;
-    const surface_id = try writeMeshSet(&aw.writer, "triangle", &mesh, 1, &next_id);
+    const surface_id = try writeMeshSet(&aw.writer, "triangle", &mesh, null, 1, &next_id);
     const out = try aw.toOwnedSlice();
     defer a.free(out);
 
