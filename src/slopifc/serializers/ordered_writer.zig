@@ -10,6 +10,10 @@ pub const buffer_size = 512 * 1024;
 pub const max_workers = 8;
 
 pub fn OrderedWriter(comptime Job: type) type {
+    return OrderedWriterSized(Job, buffer_size);
+}
+
+fn OrderedWriterSized(comptime Job: type, comptime capacity: usize) type {
     return struct {
         const Self = @This();
         const Lane = struct {
@@ -19,7 +23,7 @@ pub fn OrderedWriter(comptime Job: type) type {
             stop: bool,
             len: ?usize,
             job: Job,
-            buffer: [buffer_size]u8,
+            buffer: [capacity]u8,
 
             fn run(self: *Lane) void {
                 while (true) {
@@ -113,4 +117,113 @@ pub fn OrderedWriter(comptime Job: type) type {
             self.oldest = (self.oldest + 1) % self.active;
         }
     };
+}
+
+/// A bounded queue of mesh references. Output order follows enqueue order.
+/// A caller must flush before retiring its geometry. Large, indivisible
+/// groups use the serial path so the workers cannot multiply their scratch.
+pub fn GroupWriter(comptime Entry: type, comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+        const Batch = struct {
+            allocator: std.mem.Allocator,
+            items: [128]Entry,
+            len: usize,
+
+            pub fn write(batch: *const Batch, w: *Writer) !void {
+                try Entry.writeBatch(batch.items[0..batch.len], w, batch.allocator);
+            }
+        };
+        const Pool = OrderedWriterSized(Batch, capacity);
+
+        destination: *Writer,
+        allocator: std.mem.Allocator,
+        workers: usize,
+        seen: usize = 0,
+        pool: ?Pool = null,
+        batch: ?*Batch = null,
+        used: usize = 0,
+
+        pub fn deinit(self: *Self) void {
+            if (self.pool) |*pool| pool.deinit();
+        }
+
+        /// Estimate the encoded size only for scheduling. If the actual
+        /// encoding overflows a lane, OrderedWriter retries on the caller.
+        pub fn enqueue(self: *Self, entry: Entry, estimate: usize) !bool {
+            if (comptime builtin.single_threaded) return false;
+            if (self.workers < 2) return false;
+            if (estimate > capacity) {
+                try self.flush();
+                return false;
+            }
+            if (self.pool == null) {
+                self.seen +|= estimate;
+                if (self.seen < capacity * 3) return false;
+                self.pool = Pool.init(self.destination, self.allocator, self.workers) orelse {
+                    self.workers = 0;
+                    return false;
+                };
+            }
+            // Leave room for variable-width numbers and names when packing
+            // several groups together. One large group can use the full lane.
+            if (self.batch != null and self.used + estimate > capacity * 4 / 5) self.submit();
+            if (self.batch == null) {
+                self.batch = try self.pool.?.acquire();
+                self.batch.?.allocator = self.allocator;
+                self.batch.?.len = 0;
+            }
+            const batch = self.batch.?;
+            batch.items[batch.len] = entry;
+            batch.len += 1;
+            self.used += estimate;
+            if (batch.len == batch.items.len) self.submit();
+            return true;
+        }
+
+        fn submit(self: *Self) void {
+            self.pool.?.submit();
+            self.batch = null;
+            self.used = 0;
+        }
+
+        pub fn flush(self: *Self) !void {
+            if (self.batch != null) self.submit();
+            if (self.pool) |*pool| try pool.flush();
+        }
+    };
+}
+
+test "group batches keep order through spill, serial fallback and sink failure" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const Entry = struct {
+        value: u8,
+        pub fn writeBatch(items: []const @This(), w: *Writer, _: std.mem.Allocator) !void {
+            for (items) |item| try w.splatByteAll(item.value, 40);
+        }
+    };
+    const a = std.testing.allocator;
+    var output: Writer.Allocating = .init(a);
+    defer output.deinit();
+    var batches: GroupWriter(Entry, 64) = .{ .allocator = a, .destination = &output.writer, .workers = 2 };
+    defer batches.deinit();
+    // Two entries fit by estimate but exceed a worker buffer when rendered.
+    // A known oversized job in the middle must drain its predecessors.
+    for (0..24) |i| {
+        const entry: Entry = .{ .value = @intCast(i) };
+        if (!try batches.enqueue(entry, if (i == 15) 100 else 24))
+            try Entry.writeBatch(&.{entry}, &output.writer, a);
+    }
+    try batches.flush();
+    try std.testing.expectEqual(24 * 40, output.written().len);
+    for (output.written(), 0..) |byte, i| try std.testing.expectEqual(i / 40, byte);
+
+    var tiny: [3]u8 = undefined;
+    var dest = Writer.fixed(&tiny);
+    var failed: GroupWriter(Entry, 64) = .{ .allocator = a, .destination = &dest, .workers = 2, .seen = 192 };
+    defer failed.deinit();
+    for (0..2) |_| {
+        if (!try failed.enqueue(.{ .value = 9 }, 64)) return error.WorkerUnavailable;
+    }
+    try std.testing.expectError(error.WriteFailed, failed.flush());
 }

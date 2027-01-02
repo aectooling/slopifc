@@ -67,6 +67,12 @@ pub fn writePrepared(file: *IfcFile, w: *std.Io.Writer, geom_opts: common.Conver
     var next_id: usize = 14;
     var surface_ids: std.ArrayListUnmanaged(usize) = .empty;
     defer surface_ids.deinit(a);
+    var batches: @import("ordered_writer.zig").GroupWriter(StepEntry, 512 * 1024) = .{
+        .allocator = prepared.preparation.allocator,
+        .destination = w,
+        .workers = tess.threadCount(4),
+    };
+    defer batches.deinit();
 
     for (prepared.exportable, 0..) |i, ordinal| {
         const groups = prepared.productGroups(ordinal) orelse continue;
@@ -75,15 +81,24 @@ pub fn writePrepared(file: *IfcFile, w: *std.Io.Writer, geom_opts: common.Conver
         for (groups) |*group| {
             if (group.mesh.nv == 0 or group.mesh.nt == 0) continue;
             const label = try step_presentation.buildProductLabel(a, inst, group.item_id, multi);
-            const surface_id = if (prepared.isLocal(ordinal)) local: {
-                var expanded = try tess.expandedMesh(prepared.preparation.allocator, group.*);
-                defer expanded.deinit();
-                break :local try writeMeshSet(w, label, &expanded, coordinate_scale, &next_id);
-            } else try writeMeshSet(w, label, &group.mesh, coordinate_scale, &next_id);
+            // Reserve the coordinate list and surface IDs in source order.
+            // Labels and groups stay alive until all batches have drained.
+            const entry: StepEntry = .{
+                .group = group,
+                .local = prepared.isLocal(ordinal),
+                .label = label,
+                .scale = coordinate_scale,
+                .first_id = next_id,
+            };
+            const surface_id = next_id + 1;
+            next_id += 2;
+            const estimate = 160 +| label.len *| 2 +| @as(usize, group.mesh.nv) *| 64 +| @as(usize, group.mesh.nt) *| 26;
+            if (!try batches.enqueue(entry, estimate)) try entry.write(w, batches.allocator);
             try surface_ids.append(a, surface_id);
             try presentation.addProduct(file, inst, group.item_id, surface_id, label);
         }
     }
+    try batches.flush();
     for (prepared.bare_meshes) |*item| {
         const label = try a.print("IFCEXTRUDEDAREASOLID_{d}", .{item.solid_id});
         const surface_id = try writeMeshSet(w, label, &item.mesh, coordinate_scale, &next_id);
@@ -170,6 +185,28 @@ fn appendCoordinate(chunk: *tess.ChunkWriter, value: f64) void {
         chunk.appendStepReal(value);
     }
 }
+
+const StepEntry = struct {
+    group: *const tess.ItemMesh,
+    local: bool,
+    label: []const u8,
+    scale: f64,
+    first_id: usize,
+
+    pub fn writeBatch(entries: []const StepEntry, w: *std.Io.Writer, heap: std.mem.Allocator) !void {
+        for (entries) |entry| try entry.write(w, heap);
+    }
+
+    fn write(self: StepEntry, w: *std.Io.Writer, heap: std.mem.Allocator) !void {
+        var id = self.first_id;
+        if (self.local) {
+            var expanded = try tess.expandedMesh(heap, self.group.*);
+            defer expanded.deinit();
+            _ = try writeMeshSet(w, self.label, &expanded, self.scale, &id);
+        } else _ = try writeMeshSet(w, self.label, &self.group.mesh, self.scale, &id);
+        std.debug.assert(id == self.first_id + 2);
+    }
+};
 
 /// Emit one coordinate list + triangle set and advance `next_id`. Returns the
 /// TRIANGULATED_SURFACE_SET entity id.

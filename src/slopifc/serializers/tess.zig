@@ -46,7 +46,7 @@ pub const PreparedGeometry = struct {
         solid_id: u64,
     };
 
-    preparation: PreparationContext,
+    preparation: *PreparationContext,
     arena: std.heap.ArenaAllocator,
     /// Selected product rows in source order.
     exportable: []const usize,
@@ -68,35 +68,30 @@ pub const PreparedGeometry = struct {
         end: usize = 0,
         resolved: bool = false,
 
-        fn prepare(self: *Window, context: *PreparationContext, file: *IfcFile, opts: common.ConvertGeomOptions, rows: []const usize, outcomes: []ProductOutcome, reasons: []SourceProof, analytic: bool, streaming: bool) !usize {
-            const a = context.allocator;
+        pipeline: ?*Pipeline = null,
+
+        fn close(self: *Window) void {
+            if (self.pipeline) |p| p.deinit();
+            self.pipeline = null;
+        }
+
+        fn prepare(self: *Window, reasons: []SourceProof) !usize {
+            const p = self.pipeline.?;
             var local_report: geom.diagnostics.Report = .{ .capture_details = false };
-            const target = opts.diagnostics orelse &local_report;
-            var source: PreparationContext = .{
-                .allocator = a,
-                .openings = context.openings,
-                .projections = context.projections,
-                .curve_quality = context.curve_quality,
-                .strict_unit_scale = context.strict_unit_scale,
-                .map_meshes = host.mesh_cache.MapMeshCache.initForFileWithBudget(a, file, cache_budget),
-            };
-            // Feature indexes are borrowed. Returned meshes own cloned buffers.
-            defer source.map_meshes.deinit();
-            const reports = try a.alloc(ProductDiagnostics, @min(rows.len - self.end, if (builtin.single_threaded) @as(usize, 16) else 512));
-            defer a.free(reports);
+            const target = p.options.diagnostics orelse &local_report;
             var coordinate_failures: usize = 0;
             var incomplete = false;
             self.start = self.end;
-            while (self.end < rows.len) {
+            while (self.end < p.rows.len) {
                 const first = self.end;
-                const last = first + @min(reports.len, rows.len - first);
-                const batch = reports[0 .. last - first];
-                for (batch) |*entry| entry.* = .{ .allocator = a, .limit = target.records.len, .report = .{ .capture_details = opts.diagnostics != null } };
-                defer for (batch) |*entry| entry.records.deinit(a);
-                self.end += tessellateParallel(context, &source, a, file, opts, rows[first..last], outcomes[first..last], analytic, batch, streaming);
-                for (batch[0 .. self.end - first], first..) |*entry, ordinal| {
+                if (p.queue.len == 0) p.submit(first);
+                p.wait();
+                defer p.releaseReports();
+                const count = @min(p.queue.next.load(.monotonic), p.queue.len);
+                self.end += count;
+                for (p.reports[0..count], first..) |*entry, ordinal| {
                     reasons[ordinal] = entry.proof_failure;
-                    target.absorb(&entry.report, entry.records.items, file.ids.items[rows[ordinal]], entry.outcome, entry.exported);
+                    target.absorb(&entry.report, entry.records.items, p.file.ids.items[p.rows[ordinal]], entry.outcome, entry.exported);
                     coordinate_failures += entry.coordinate_failures;
                     if (entry.oom) {
                         target.fatal(.out_of_memory);
@@ -104,14 +99,26 @@ pub const PreparedGeometry = struct {
                     }
                     incomplete = incomplete or entry.outcome == .failed or entry.outcome == .partial or entry.outcome == .unsupported or entry.report.counts.fallback_count != 0;
                 }
-                if (streaming) break;
+                if (p.streaming) break;
             }
             if (target.mode == .strict and incomplete) {
                 target.fatal(.invalid_geometry);
                 return error.IncompleteGeometry;
             }
-            const resolved = try validateOutcomes(outcomes[self.start..self.end], a);
+            const resolved = try resolveOutcomes(p.outcomes[self.start..self.end]);
             self.resolved = self.resolved or resolved;
+            if (self.end == p.rows.len) {
+                // Outcomes own their mesh arrays. Drop the shared masters
+                // before preflight checks and formatting allocate scratch.
+                const context = p.context;
+                self.close();
+                context.map_meshes.deinit();
+                context.map_meshes = host.mesh_cache.MapMeshCache.initWithBudget(context.allocator, 0);
+                context.structural_meshes.deinit();
+                context.structural_meshes = .empty;
+            } else if (p.spawned != 0) {
+                p.submit(self.end);
+            }
             return coordinate_failures;
         }
 
@@ -136,7 +143,7 @@ pub const PreparedGeometry = struct {
         const retired = self.outcomes[self.window.start..self.window.end];
         deinitOutcomes(retired, self.preparation.allocator);
         @memset(retired, .no_geometry);
-        self.coordinate_failures += try self.window.prepare(&self.preparation, file, opts, self.exportable, self.outcomes, self.fallback_reasons, false, true);
+        self.coordinate_failures += try self.window.prepare(self.fallback_reasons);
         self.bare_solid_ids = try self.window.bare(file, self.allocator(), self.preparation.allocator, opts, self.exportable.len);
     }
 
@@ -147,7 +154,9 @@ pub const PreparedGeometry = struct {
         bare_fallback_mode: BareFallbackMode,
         output_allocator: std.mem.Allocator,
     ) !PreparedGeometry {
-        var preparation = try PreparationContext.initWithQuality(output_allocator, file, cache_budget, opts.curve_quality);
+        const preparation = try output_allocator.create(PreparationContext);
+        errdefer output_allocator.destroy(preparation);
+        preparation.* = try PreparationContext.initWithQuality(output_allocator, file, cache_budget, opts.curve_quality);
         errdefer preparation.deinit();
         const output_alloc = preparation.allocator;
 
@@ -178,8 +187,11 @@ pub const PreparedGeometry = struct {
         // geometry preflight before the first byte goes to their writer.
         const streaming = bare_fallback_mode == .stream and !strict and !want_analytic;
         const fallback_reasons = try a.alloc(SourceProof, outcomes.len);
-        var window: Window = .{};
-        const coordinate_failures = try window.prepare(&preparation, file, opts, exportable.items, outcomes, fallback_reasons, want_analytic, streaming);
+        var window: Window = .{
+            .pipeline = try Pipeline.init(preparation, file, opts, exportable.items, outcomes, want_analytic, streaming),
+        };
+        errdefer window.close();
+        const coordinate_failures = try window.prepare(fallback_reasons);
         const bare_solid_ids = try window.bare(file, a, output_alloc, opts, exportable.items.len);
 
         var bare_meshes: std.ArrayListUnmanaged(BareMesh) = .empty;
@@ -231,10 +243,12 @@ pub const PreparedGeometry = struct {
 
     pub fn deinit(self: *PreparedGeometry) void {
         const output_alloc = self.preparation.allocator;
+        self.window.close();
         deinitOutcomes(self.outcomes, output_alloc);
         for (self.bare_meshes) |*item| item.mesh.deinit();
         self.arena.deinit();
         self.preparation.deinit();
+        output_alloc.destroy(self.preparation);
         self.* = undefined;
     }
 
@@ -244,6 +258,7 @@ pub const PreparedGeometry = struct {
 
     /// Groups for the product at `ordinal` in `exportable`, if it has any.
     pub fn productGroups(self: *const PreparedGeometry, ordinal: usize) ?[]geom.ItemMesh {
+        if (ordinal >= self.window.end) return null;
         return switch (self.outcomes[ordinal]) {
             .valid, .local => |groups| groups,
             else => null,
@@ -251,7 +266,7 @@ pub const PreparedGeometry = struct {
     }
 
     pub fn isLocal(self: *const PreparedGeometry, ordinal: usize) bool {
-        return self.outcomes[ordinal] == .local;
+        return ordinal < self.window.end and self.outcomes[ordinal] == .local;
     }
 
     pub fn hasProductGeometry(self: *const PreparedGeometry) bool {
@@ -432,35 +447,32 @@ fn deinitGroups(groups: []geom.ItemMesh, output_alloc: std.mem.Allocator) void {
     output_alloc.free(groups);
 }
 
-fn validateOutcomes(
-    outcomes: []ProductOutcome,
-    output_alloc: std.mem.Allocator,
-) !bool {
-    var resolved_product_geometry = false;
-    for (outcomes) |*outcome| {
-        switch (outcome.*) {
-            .no_geometry => {},
-            .empty_geometry => resolved_product_geometry = true,
-            .validation_error => |failure| return failure.err,
-            .valid, .local => |groups| {
-                resolved_product_geometry = true;
-                var product_has_geometry = false;
-                for (groups) |group| {
-                    if (group.mesh.nv == 0 or group.mesh.nt == 0) continue;
-                    group.mesh.validateForExport() catch |err| {
-                        outcome.* = .{ .validation_error = .{ .err = err, .groups = groups } };
-                        return err;
-                    };
-                    product_has_geometry = true;
-                }
-                if (!product_has_geometry) {
-                    deinitGroups(groups, output_alloc);
-                    outcome.* = .empty_geometry;
-                }
-            },
-        }
+/// Check buffers on the worker that produced them, while they are still
+/// hot. Publication of failures stays ordered and follows strict preflight.
+fn validatedOutcome(groups: []geom.ItemMesh, local: bool, a: std.mem.Allocator) ProductOutcome {
+    var nonempty = false;
+    for (groups) |group| {
+        if (group.mesh.nv == 0 or group.mesh.nt == 0) continue;
+        group.mesh.validateForExport() catch |err| {
+            return .{ .validation_error = .{ .err = err, .groups = groups } };
+        };
+        nonempty = true;
     }
-    return resolved_product_geometry;
+    if (!nonempty) {
+        deinitGroups(groups, a);
+        return .empty_geometry;
+    }
+    return if (local) .{ .local = groups } else .{ .valid = groups };
+}
+
+fn resolveOutcomes(outcomes: []const ProductOutcome) !bool {
+    var resolved = false;
+    for (outcomes) |outcome| switch (outcome) {
+        .no_geometry => {},
+        .validation_error => |failure| return failure.err,
+        .empty_geometry, .valid, .local => resolved = true,
+    };
+    return resolved;
 }
 
 test "PreparedGeometry exports and cleans analytic results" {
@@ -524,13 +536,13 @@ test "local STEP metadata must match the canonical vertices within the selected 
     const x = groups[0].mesh.verts[0];
     // A different local mesh cannot borrow rounding from the world offset.
     groups[0].mesh.verts[0] = x + 0.00005;
-    try enrichAnalytic(&prepared.preparation, &file, prepared.allocator(), product, .{}, groups, true, false);
+    try enrichAnalytic(prepared.preparation, &file, prepared.allocator(), product, .{}, groups, true, false);
     try std.testing.expect(groups[0].analytic_extrude == null);
     // A change within storage rounding exceeds the declared precision in strict mode.
     groups[0].mesh.verts[0] = x + 0.0000005;
-    try enrichAnalytic(&prepared.preparation, &file, prepared.allocator(), product, .{}, groups, true, true);
+    try enrichAnalytic(prepared.preparation, &file, prepared.allocator(), product, .{}, groups, true, true);
     try std.testing.expect(groups[0].analytic_extrude == null);
-    try enrichAnalytic(&prepared.preparation, &file, prepared.allocator(), product, .{}, groups, true, false);
+    try enrichAnalytic(prepared.preparation, &file, prepared.allocator(), product, .{}, groups, true, false);
     try std.testing.expect(groups[0].analytic_extrude != null);
 }
 
@@ -1031,7 +1043,7 @@ const ProductQueue = struct {
     // already claimed rows finish, so one large product can exceed it.
     streaming: bool = false,
     mesh_bytes: std.atomic.Value(usize) = .init(0),
-    const target = if (builtin.single_threaded) 2 * 1024 * 1024 else 12 * 1024 * 1024;
+    const target = if (builtin.single_threaded) 2 * 1024 * 1024 else 6 * 1024 * 1024;
 
     fn account(self: *ProductQueue, groups: []const geom.ItemMesh) void {
         if (!self.streaming) return;
@@ -1056,7 +1068,8 @@ fn tessWorker(context: *PreparationContext, source_context: *PreparationContext,
     defer arena.deinit();
     const a = arena.allocator();
     while (queue.claim()) |ordinal| {
-        defer _ = arena.reset(.retain_capacity);
+        // One large boolean must not pin peak scratch for later products.
+        defer _ = arena.reset(.{ .retain_with_limit = 1024 * 1024 });
         const idx = exportable[ordinal];
         const outcome = &outcomes[ordinal];
         const diagnostic = &reports[ordinal];
@@ -1159,8 +1172,8 @@ fn tessWorker(context: *PreparationContext, source_context: *PreparationContext,
                 if (err == error.OutOfMemory) diagnostic.oom = true;
             };
             if (output_alloc.dupe(geom.ItemMesh, owned)) |stable| {
-                outcome.* = if (use_local) .{ .local = stable } else .{ .valid = stable };
                 queue.account(stable);
+                outcome.* = validatedOutcome(stable, use_local, output_alloc);
                 chosen = null;
             } else |_| diagnostic.oom = true;
         }
@@ -1229,31 +1242,147 @@ pub fn threadCount(work_items: usize) usize {
     return @min(cpu, work_items);
 }
 
-pub fn tessellateParallel(
+/// Only one batch is being built at a time. Workers own disjoint outcome
+/// slots. The writer can consume the preceding batch while this one runs.
+/// All objects shared across that hand-off have stable addresses, including
+/// when PreparedGeometry is returned by value.
+const Pipeline = struct {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Lane = struct {
+        thread: std.Thread = undefined,
+        start: std.Io.Event = .unset,
+        done: std.Io.Event = .unset,
+        stop: bool = false,
+
+        fn run(lane: *Lane, pipeline: *Pipeline) void {
+            while (true) {
+                lane.start.waitUncancelable(io);
+                lane.start.reset();
+                if (lane.stop) return;
+                pipeline.work();
+                lane.done.set(io);
+            }
+        }
+    };
+
     context: *PreparationContext,
-    source_context: *PreparationContext,
-    scratch: std.mem.Allocator,
+    source: PreparationContext,
     file: *IfcFile,
-    opts: common.ConvertGeomOptions,
-    exportable: []const usize,
+    options: common.ConvertGeomOptions,
+    rows: []const usize,
     outcomes: []ProductOutcome,
-    want_analytic: bool,
     reports: []ProductDiagnostics,
+    analytic: bool,
     streaming: bool,
-) usize {
-    std.debug.assert(exportable.len == outcomes.len and exportable.len == reports.len);
-    var queue: ProductQueue = .{ .len = exportable.len, .streaming = streaming };
-    const worker_args = .{ context, source_context, file, opts, exportable, outcomes, want_analytic, reports, &queue };
-    runWorkers(&queue, scratch, tessWorker, worker_args) catch @call(.auto, tessWorker, worker_args);
-    return @min(queue.next.load(.monotonic), queue.len);
-}
+    first: usize = 0,
+    queue: ProductQueue = .{ .len = 0 },
+    lanes: [if (builtin.single_threaded) 0 else 32]Lane = undefined,
+    spawned: usize = 0,
+    running: usize = 0,
+
+    fn init(context: *PreparationContext, file: *IfcFile, opts: common.ConvertGeomOptions, rows: []const usize, outcomes: []ProductOutcome, analytic: bool, streaming: bool) !*Pipeline {
+        const a = context.allocator;
+        const self = try a.create(Pipeline);
+        errdefer a.destroy(self);
+        // Split the streaming allowance between the writer and the workers.
+        // A preflight keeps every mesh anyway. Let its queue span several
+        // thousand products, while keeping report slots within two MiB.
+        const capacity: usize = if (builtin.single_threaded) 16 else if (streaming) 256 else 2 * 1024 * 1024 / @sizeOf(ProductDiagnostics);
+        const reports = try a.alloc(ProductDiagnostics, @min(capacity, rows.len));
+        self.* = .{
+            .context = context,
+            .source = .{
+                .allocator = a,
+                .openings = context.openings,
+                .projections = context.projections,
+                .curve_quality = context.curve_quality,
+                .strict_unit_scale = context.strict_unit_scale,
+                .map_meshes = host.mesh_cache.MapMeshCache.initForFileWithBudget(a, file, PreparedGeometry.cache_budget),
+            },
+            .file = file,
+            .options = opts,
+            .rows = rows,
+            .outcomes = outcomes,
+            .reports = reports,
+            .analytic = analytic,
+            .streaming = streaming,
+        };
+        return self;
+    }
+
+    fn work(self: *Pipeline) void {
+        const first = self.first;
+        const end = first + self.queue.len;
+        tessWorker(self.context, &self.source, self.file, self.options, self.rows[first..end], self.outcomes[first..end], self.analytic, self.reports[0..self.queue.len], &self.queue);
+    }
+
+    fn submit(self: *Pipeline, first: usize) void {
+        std.debug.assert(self.queue.len == 0 and first < self.rows.len);
+        self.first = first;
+        const len = @min(self.rows.len - first, self.reports.len);
+        self.queue = .{ .len = len, .streaming = self.streaming };
+        const record_limit = if (self.options.diagnostics) |r| r.records.len else 0;
+        for (self.reports[0..len]) |*entry| entry.* = .{ .allocator = self.context.allocator, .limit = record_limit, .report = .{ .capture_details = self.options.diagnostics != null } };
+        if (comptime builtin.single_threaded) return self.work();
+        // Workers also own per-product scratch. Amortize that cost over
+        // the full selection, rather than the size of its last batch.
+        const limit: usize = if (self.streaming) 8 else self.lanes.len;
+        const automatic = @max(@as(usize, 4), std.math.divCeil(usize, self.rows.len, 64) catch unreachable);
+        const count = @min(threadCount(len), if (std.c.getenv("SLOPIFC_OBJ_THREADS") == null) @min(limit, automatic) else limit);
+        if (count <= 1 and self.spawned == 0) return self.work();
+        while (self.running < count and self.queue.next.load(.monotonic) < len) {
+            const lane = &self.lanes[self.running];
+            if (self.running == self.spawned) {
+                lane.* = .{};
+                lane.thread = spawnBound(Lane.run, .{ lane, self }) catch break;
+                self.spawned += 1;
+            }
+            self.running += 1;
+            lane.start.set(io);
+        }
+        if (self.running == 0) self.work();
+    }
+
+    fn wait(self: *Pipeline) void {
+        if (comptime builtin.single_threaded) return;
+        for (self.lanes[0..self.running]) |*lane| {
+            lane.done.waitUncancelable(io);
+            lane.done.reset();
+        }
+        self.running = 0;
+    }
+
+    fn releaseReports(self: *Pipeline) void {
+        for (self.reports[0..self.queue.len]) |*entry| entry.records.deinit(self.context.allocator);
+        self.queue.len = 0;
+    }
+
+    fn deinit(self: *Pipeline) void {
+        // On writer failure, finish claimed rows without taking new work.
+        self.queue.next.store(self.queue.len, .monotonic);
+        self.wait();
+        if (comptime !builtin.single_threaded) {
+            for (self.lanes[0..self.spawned]) |*lane| {
+                lane.stop = true;
+                lane.start.set(io);
+            }
+            for (self.lanes[0..self.spawned]) |*lane| lane.thread.join();
+        }
+        self.releaseReports();
+        const a = self.context.allocator;
+        a.free(self.reports);
+        // Only the map cache is owned. The feature indexes are borrowed.
+        self.source.map_meshes.deinit();
+        a.destroy(self);
+    }
+};
 
 /// Cheap products can drain the queue during thread startup. Stop launching
 /// workers once all work has been claimed. Keep deep geometry walks on the
 /// worker stacks when available, as the host may have only a 1 MiB stack.
 fn runWorkers(queue: *ProductQueue, scratch: std.mem.Allocator, comptime worker: anytype, args: anytype) std.mem.Allocator.Error!void {
     if (comptime builtin.single_threaded) return @call(.auto, worker, args);
-    const count = @min(threadCount(queue.len), if (queue.streaming) @as(usize, 8) else 32);
+    const count = @min(threadCount(queue.len), 32);
     if (count <= 1) return @call(.auto, worker, args);
     const helpers = try scratch.alloc(std.Thread, count);
     defer scratch.free(helpers);
@@ -1376,6 +1505,11 @@ test "text windows retire previous meshes and preserve totals across the last pa
     var prepared = try PreparedGeometry.init(&file, opts, false, .stream, a);
     defer prepared.deinit();
     try std.testing.expect(prepared.window.end < count);
+    // Even if the next batch has finished in the background, no caller
+    // sees its meshes or its diagnostics until the ordered hand-off.
+    try std.testing.expect(prepared.productGroups(prepared.window.end) == null);
+    try std.testing.expect(!prepared.isLocal(prepared.window.end));
+    try std.testing.expectEqual(prepared.window.end, report.counts.exported_products);
     for (0..count) |i| {
         try prepared.advance(&file, opts, i);
         try std.testing.expect(prepared.productGroups(i) != null);
@@ -1383,4 +1517,11 @@ test "text windows retire previous meshes and preserve totals across the last pa
     try std.testing.expect(prepared.productGroups(0) == null);
     try std.testing.expectEqual(count, report.counts.exported_products);
     try std.testing.expectEqual(0, prepared.bare_solid_ids.len);
+
+    // Simulate a sink that fails before reading even the first product.
+    var early_report: geom.diagnostics.Report = .{};
+    var early = try PreparedGeometry.init(&file, .{ .diagnostics = &early_report }, false, .stream, a);
+    const consumed = early.window.end;
+    early.deinit();
+    try std.testing.expectEqual(consumed, early_report.counts.exported_products);
 }

@@ -594,19 +594,22 @@ The CLI reads the complete IFC and builds indexes, even for a small selection.
 IFC and JSON write records incrementally. GLB retains the prepared render data
 and its JSON metadata while streaming the binary payload.
 
-Best-effort OBJ and DXF write products in source order and release each
-batch before preparing the next. On native targets the exporter prepares
-up to 512 products at once and stops assigning work after completed meshes
-reach 12 MiB. The single-threaded WebAssembly path uses 16 products and
-2 MiB. These targets cover mesh arrays only. Products already in progress
-can exceed them. The file, indexes, mapped geometry caches, material and
-normal tables, output buffers and temporary geometry are additional costs.
+Best-effort OBJ and DXF write products in source order. On native targets
+one batch can be written while the next is prepared. Each batch has up to
+256 products and stops assigning new work when completed mesh arrays reach
+6 MiB. Single-threaded WebAssembly prepares one batch at a time with targets
+of 16 products and 2 MiB. Products already in progress can exceed these
+targets. The file, indexes, mapped geometry caches, material and normal
+tables, output buffers and temporary geometry are additional costs.
 
-Native OBJ, DXF and STEP can trade speed for lower memory by preparing
-fewer products concurrently. Set `SLOPIFC_OBJ_THREADS=4` in the process
-environment to limit preparation to four workers, or use `1` for serial
-preparation. Best-effort OBJ and DXF cap this stage at eight workers.
-This setting does not limit file parsing or total process memory.
+Native OBJ, DXF and STEP scale geometry worker counts with selection size.
+Set `SLOPIFC_OBJ_THREADS=4` in the process environment to limit each stage
+to four workers, or use `1` for serial preparation and formatting.
+Best-effort OBJ and DXF cap preparation at eight workers. Large exports
+can use an additional formatting pool with up to eight workers for OBJ
+and four for polyface DXF or tessellated STEP. Oversized groups write
+directly in order. The setting does not limit file parsing, total process
+threads or total memory.
 
 Strict OBJ and DXF keep all selected meshes for preflight. STEP keeps them
 for representation checks and possible fallback. All three formats reuse

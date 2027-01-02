@@ -232,6 +232,33 @@ fn print(buffer: []u8, comptime format: []const u8, args: anytype) ![]const u8 {
     return std.fmt.bufPrint(buffer, format, args);
 }
 
+test "text workers keep the edited mapping across a one-product final window" {
+    if (comptime !live.geometry_supported) return error.SkipZigTest;
+    const model = try pin_test.Model.open(a, document("IFC4", &fixture_rows), 7);
+    defer model.deinit();
+    const o = &model.overlay;
+    try o.begin();
+    try model.replace(72, "#72=IFCCARTESIANPOINT((700.,700.,0.));");
+    var ids: [257]u64 = undefined;
+    const first = try o.reserveIds(model.base(), ids.len);
+    for (&ids, 0..) |*id, i| {
+        id.* = first + i;
+        var text: [160]u8 = undefined;
+        _ = try o.create(model.base(), try print(&text, "#{d}=IFCCOLUMN('0O2Fr$t4X7Zf8NOew3F{d:0>3}',$,'Copy {d}',$,$,#96,#87,$,$);", .{ id.*, i, i }));
+    }
+    _ = try o.commit(model.base());
+    var revision = try Revision.acquire(model);
+    defer revision.release();
+    for ([_]conversion.Format{ .obj, .dxf }) |format| {
+        const expected = try oracleConvert(revision.bytes, format, &ids);
+        defer expected.deinit();
+        const actual = try liveConvert(&revision.borrow, format, &ids);
+        defer actual.deinit();
+        try t.expectEqual(ids.len, actual.counts.exported_products);
+        try expectSameOutput(expected, actual, format);
+    }
+}
+
 test "conversion, analytics and georeferencing of edited revisions equal save/reopen" {
     const model = try pin_test.Model.open(a, document("IFC4", &fixture_rows), 7);
     defer model.deinit();

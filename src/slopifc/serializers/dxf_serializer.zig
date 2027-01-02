@@ -314,8 +314,15 @@ pub fn write(
     defer skips.deinit();
     var pf: PolyfaceScratch = .{ .scale = scale, .faces_only = options.geometry == .faces };
     defer pf.deinit(heap);
+    var batches: @import("ordered_writer.zig").GroupWriter(DxfEntry, 1024 * 1024) = .{
+        .allocator = heap,
+        .destination = w,
+        .workers = tess.threadCount(4),
+    };
+    defer batches.deinit();
 
     for (prepared.exportable, 0..) |i, ordinal| {
+        if (ordinal == prepared.window.end) try batches.flush();
         try prepared.advance(file, geom_opts, ordinal);
         const inst = file.instanceAt(i);
         const groups = prepared.productGroups(ordinal) orelse {
@@ -326,28 +333,32 @@ pub fn write(
 
         exported_products += 1;
         skips.recordExported(inst);
-        var buf: [24]u8 = undefined;
         const layer_name = switch (options.layers) {
             .class => mapToLayerName(inst.type_name),
             .single => "0",
-            .product => try std.fmt.bufPrint(&buf, "P{d}", .{inst.id}),
+            .product => "",
         };
 
         // Per-item color: IfcStyledItem on item wins over product material.
         for (groups) |*g| {
             if (g.mesh.nv == 0 or g.mesh.nt == 0) continue;
-            try w.print("999\nIFC product:{d} item:{d}\n", .{ inst.id, g.item_id });
             const color = if (options.colors == .item)
                 aciForEntry(mat_table_mod.colorForItemEntry(&color_index, file, inst, g.item_id))
             else
                 null;
-            if (prepared.isLocal(ordinal)) {
-                var expanded = try tess.expandedMesh(prepared.preparation.allocator, g.*);
-                defer expanded.deinit();
-                try writeMesh(w, layer_name, color, &expanded, heap, &pf);
-            } else try writeMesh(w, layer_name, color, &g.mesh, heap, &pf);
+            const entry: DxfEntry = .{
+                .group = g,
+                .local = prepared.isLocal(ordinal),
+                .product = inst.id,
+                .layer = layer_name,
+                .color = color,
+                .scale = scale,
+            };
+            const estimate = 256 +| @as(usize, g.mesh.nv) *| 96 +| @as(usize, g.mesh.nt) *| 72;
+            if (pf.faces_only or !try batches.enqueue(entry, estimate)) try entry.write(w, heap, &pf);
         }
     }
+    try batches.flush();
 
     for (prepared.bare_solid_ids) |id| {
         const solid = file.byId(id).?;
@@ -379,6 +390,34 @@ pub fn write(
 
 /// DXF polyface indices are signed 16-bit; split above this limit.
 const PF_CHUNK_LIMIT: usize = 32_000;
+
+const DxfEntry = struct {
+    group: *const geom.ItemMesh,
+    local: bool,
+    product: u64,
+    layer: []const u8,
+    color: ?u32,
+    scale: f64,
+
+    pub fn writeBatch(entries: []const DxfEntry, w: *std.Io.Writer, heap: std.mem.Allocator) !void {
+        var pf: PolyfaceScratch = .{ .scale = entries[0].scale };
+        defer pf.deinit(heap);
+        for (entries) |entry| try entry.write(w, heap, &pf);
+    }
+
+    fn write(self: DxfEntry, w: *std.Io.Writer, heap: std.mem.Allocator, pf: *PolyfaceScratch) !void {
+        try w.print("999\nIFC product:{d} item:{d}\n", .{ self.product, self.group.item_id });
+        // An empty name means a per-product layer. Keep its text local to
+        // this write, as the calling thread may already be on another item.
+        var buf: [24]u8 = undefined;
+        const layer = if (self.layer.len == 0) try std.fmt.bufPrint(&buf, "P{d}", .{self.product}) else self.layer;
+        if (self.local) {
+            var expanded = try tess.expandedMesh(heap, self.group.*);
+            defer expanded.deinit();
+            try writeMesh(w, layer, self.color, &expanded, heap, pf);
+        } else try writeMesh(w, layer, self.color, &self.group.mesh, heap, pf);
+    }
+};
 
 const PolyfaceScratch = struct {
     remap: std.ArrayListUnmanaged(i16) = .empty,
