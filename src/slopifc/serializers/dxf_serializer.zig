@@ -360,12 +360,15 @@ pub fn write(
     }
     try batches.flush();
 
+    var bare_scratch = std.heap.ArenaAllocator.init(heap);
+    defer bare_scratch.deinit();
     for (prepared.bare_solid_ids) |id| {
+        defer _ = bare_scratch.reset(.{ .retain_with_limit = 512 * 1024 });
         const solid = file.byId(id).?;
         var mesh = (try tess.tessellateBareForExportWithQualityReported(
             prepared.preparation.allocator,
             file,
-            a,
+            bare_scratch.allocator(),
             solid,
             prepared.preparation.curve_quality,
             geom_opts.diagnostics,
@@ -412,7 +415,7 @@ const DxfEntry = struct {
         var buf: [24]u8 = undefined;
         const layer = if (self.layer.len == 0) try std.fmt.bufPrint(&buf, "P{d}", .{self.product}) else self.layer;
         if (self.local) {
-            var expanded = try tess.expandedMesh(heap, self.group.*);
+            var expanded = try pf.placement.expand(heap, self.group.*);
             defer expanded.deinit();
             try writeMesh(w, layer, self.color, &expanded, heap, pf);
         } else try writeMesh(w, layer, self.color, &self.group.mesh, heap, pf);
@@ -420,6 +423,7 @@ const DxfEntry = struct {
 };
 
 const PolyfaceScratch = struct {
+    placement: tess.PlacementScratch = .{},
     remap: std.ArrayListUnmanaged(i16) = .empty,
     used: std.ArrayListUnmanaged(u32) = .empty,
     faces: std.ArrayListUnmanaged([3]u16) = .empty,
@@ -427,6 +431,7 @@ const PolyfaceScratch = struct {
     faces_only: bool = false,
 
     fn deinit(self: *PolyfaceScratch, a: std.mem.Allocator) void {
+        self.placement.deinit(a);
         self.faces.deinit(a);
         self.used.deinit(a);
         self.remap.deinit(a);
@@ -654,11 +659,7 @@ test "DXF: writePolyfaceMesh splits meshes above the 16-bit index limit" {
     var aw: std.Io.Writer.Allocating = .init(a);
     defer aw.deinit();
     var pf: PolyfaceScratch = .{};
-    defer {
-        pf.remap.deinit(a);
-        pf.used.deinit(a);
-        pf.faces.deinit(a);
-    }
+    defer pf.deinit(a);
     try writePolyfaceMesh(&aw.writer, "IFCWALL", null, &mesh, a, &pf);
     const out = try aw.toOwnedSlice();
     defer a.free(out);

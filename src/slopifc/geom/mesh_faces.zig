@@ -96,13 +96,18 @@ pub fn extractPlanarFacesWithin(
         for (faces.items) |*face| face.deinit(allocator);
         faces.deinit(allocator);
     }
+    // Directed edges, loop tracing and simplification only live for one
+    // group. Keep them separate from the faces returned to the caller.
+    var boundary = std.heap.ArenaAllocator.init(scratch);
+    defer boundary.deinit();
     for (0..mesh.nt) |seed| {
         if (assigned[seed]) continue;
         candidate.clearRetainingCapacity();
         try collectParallelGroup(scratch, mesh, planes, &edge_tris, assigned, @intCast(seed), &candidate);
         if (candidate.items.len > 1) {
             if (fitGroupPlane(mesh, candidate.items, precision)) |plane| {
-                try appendGroupFaces(allocator, scratch, mesh, planes, candidate.items, plane, precision, &faces);
+                try appendGroupFaces(allocator, boundary.allocator(), mesh, planes, candidate.items, plane, precision, &faces);
+                _ = boundary.reset(.retain_capacity);
                 continue;
             }
         }
@@ -113,7 +118,8 @@ pub fn extractPlanarFacesWithin(
             if (assigned[ti]) continue;
             exact.clearRetainingCapacity();
             try collectCoplanarGroup(scratch, mesh, planes, &edge_tris, assigned, ti, &exact);
-            try appendGroupFaces(allocator, scratch, mesh, planes, exact.items, null, null, &faces);
+            try appendGroupFaces(allocator, boundary.allocator(), mesh, planes, exact.items, null, null, &faces);
+            _ = boundary.reset(.retain_capacity);
         }
     }
     return faces.toOwnedSlice(allocator);

@@ -59,6 +59,10 @@ pub fn write(
     var normals = NormalTable.init(heap, max_cached_normals);
     defer normals.deinit();
 
+    // Most placements fit in this scratch, reused after writeObject copies
+    // the values. Leave the single-threaded WebAssembly stack unchanged.
+    var scratch: tess.PlacementScratch = .{};
+    defer scratch.deinit(heap);
     var v_off: u32 = 0;
     var geom_objs: usize = 0;
     var products_exported: usize = 0;
@@ -97,7 +101,7 @@ pub fn write(
                 break :blk try material_names.nameFor(heap, mat_idx, mat_table.get(mat_idx).name);
             } else "";
             if (prepared.isLocal(ordinal)) {
-                var expanded = try tess.expandedMesh(prepared.preparation.allocator, g.*);
+                var expanded = try scratch.expand(heap, g.*);
                 defer expanded.deinit();
                 try writeObject(&output, name, &expanded, &v_off, &normals, material_name, w_mtl != null);
             } else try writeObject(&output, name, &g.mesh, &v_off, &normals, material_name, w_mtl != null);
@@ -108,12 +112,15 @@ pub fn write(
     }
 
     // Preparation excludes boolean operands and successful empty products.
+    var bare_scratch = std.heap.ArenaAllocator.init(heap);
+    defer bare_scratch.deinit();
     for (prepared.bare_solid_ids) |id| {
+        defer _ = bare_scratch.reset(.{ .retain_with_limit = 512 * 1024 });
         const solid = file.byId(id).?;
         var mesh = (try tess.tessellateBareForExportWithQualityReported(
             prepared.preparation.allocator,
             file,
-            a,
+            bare_scratch.allocator(),
             solid,
             prepared.preparation.curve_quality,
             geom_opts.diagnostics,
@@ -302,7 +309,7 @@ const NormalTable = struct {
         if (self.slots.len != 0) @prefetch(&self.slots[self.slotFor(key)], .{});
     }
 
-    fn getOrPut(self: *NormalTable, key: NormalKey) !Lookup {
+    inline fn getOrPut(self: *NormalTable, key: NormalKey) !Lookup {
         if (self.max_cached == 0) {
             if (self.next_index == std.math.maxInt(u32)) return error.TooManyNormals;
             self.next_index += 1;
@@ -348,6 +355,11 @@ const Line = union(enum) {
     face: [4]u32,
     header: []const u8,
 
+    fn fromVertex(mesh: anytype, index: usize) Line {
+        const xyz = mesh.verts[3 * index ..][0..3];
+        return .{ .vertex = .{ xyz[0], xyz[2], -xyz[1] } };
+    }
+
     fn append(self: Line, cw: *ChunkWriter) !void {
         switch (self) {
             .header => |bytes| {
@@ -388,9 +400,11 @@ const Line = union(enum) {
 };
 
 const ObjBatch = struct {
+    const header_capacity = 16 * 1024;
+
     lines: [8192]Line,
     len: usize,
-    headers: [16 * 1024]u8,
+    headers: [header_capacity]u8,
     used: usize,
 
     pub fn write(self: *const ObjBatch, w: *std.Io.Writer) !void {
@@ -414,27 +428,38 @@ const ObjWriter = struct {
     fn considerPool(self: *ObjWriter, a: std.mem.Allocator, prepared: *const tess.PreparedGeometry) !void {
         if (comptime @import("builtin").single_threaded) return;
         if (self.attempted_pool) return;
-        const per_worker = 32768;
+        var window_lines: usize = 0;
         count: for (prepared.window.start..prepared.window.end) |ordinal| {
             for (prepared.productGroups(ordinal) orelse continue) |g| {
-                self.lines_seen +|= @as(usize, g.mesh.nv) +| g.mesh.nt;
-                if (self.lines_seen >= per_worker * ordered.max_workers) break :count;
+                window_lines +|= @as(usize, g.mesh.nv) +| g.mesh.nt;
+                if (window_lines >= per_worker * max_lanes) break :count;
             }
         }
-        if (self.lines_seen < 2 * per_worker) return;
-        self.attempted_pool = true;
+        self.lines_seen +|= window_lines;
         const remaining = prepared.exportable.len - prepared.window.start;
-        const projected = self.lines_seen *| remaining / prepared.window.end;
-        const lanes = @min(ordered.max_workers, @max(2, projected / per_worker));
+        const lanes = self.laneCount(window_lines, remaining, prepared.window.end);
+        if (lanes < 2) return;
+        self.attempted_pool = true;
         try self.cw.flush();
         self.pool = Pool.init(self.cw.w, a, tess.threadCount(lanes));
+    }
+
+    const per_worker = 32768;
+    // Leave room for geometry workers preparing the next window.
+    const max_lanes = 6;
+
+    fn laneCount(self: *const ObjWriter, window_lines: usize, remaining: usize, seen: usize) usize {
+        if (self.lines_seen < per_worker) return 0;
+        // A sparse prefix must not discount work already in the last window.
+        const projected = @max(window_lines, self.lines_seen *| remaining / seen);
+        return @min(max_lanes, projected / per_worker);
     }
 
     fn deinit(self: *ObjWriter) void {
         if (self.pool) |*pool| pool.deinit();
     }
 
-    fn batch(self: *ObjWriter) !*ObjBatch {
+    inline fn batch(self: *ObjWriter) !*ObjBatch {
         if (self.current) |job| return job;
         const job = try self.pool.?.acquire();
         job.len = 0;
@@ -443,23 +468,42 @@ const ObjWriter = struct {
         return job;
     }
 
-    fn emit(self: *ObjWriter, line: Line) !void {
+    // Vertices are contiguous within an object. Reserve a whole run before
+    // copying so the hot loop never has to acquire or submit a worker.
+    fn vertices(self: *ObjWriter, mesh: anytype) !void {
+        var vi: usize = 0;
+        if (self.pool == null) {
+            while (vi < mesh.nv) : (vi += 1) try Line.fromVertex(mesh, vi).append(&self.cw);
+            return;
+        }
+        while (vi < mesh.nv) {
+            const job = try self.batch();
+            const count = @min(mesh.nv - vi, job.lines.len - job.len);
+            for (job.lines[job.len..][0..count], vi..) |*line, index| {
+                line.* = Line.fromVertex(mesh, index);
+            }
+            job.len += count;
+            vi += count;
+            if (job.len == job.lines.len) self.submit();
+        }
+    }
+
+    inline fn submit(self: *ObjWriter) void {
+        self.pool.?.submit();
+        self.current = null;
+    }
+
+    inline fn emit(self: *ObjWriter, line: Line) !void {
         if (self.pool == null) return line.append(&self.cw);
         const job = try self.batch();
         job.lines[job.len] = line;
         job.len += 1;
-        if (job.len == job.lines.len) {
-            self.pool.?.submit();
-            self.current = null;
-        }
+        if (job.len == job.lines.len) self.submit();
     }
 
     fn flush(self: *ObjWriter) !void {
         if (self.pool) |*pool| {
-            if (self.current != null) {
-                pool.submit();
-                self.current = null;
-            }
+            if (self.current != null) self.submit();
             try pool.flush();
         } else try self.cw.flush();
     }
@@ -467,9 +511,14 @@ const ObjWriter = struct {
     fn header(self: *ObjWriter, name: []const u8, material: ?[]const u8) !void {
         if (self.pool != null) {
             // Object names often point into a reused stack buffer.
-            const job = try self.batch();
             const size = name.len + 3 + if (material) |mat| mat.len + 8 else 0;
-            if (size <= job.headers.len - job.used) {
+            if (size <= ObjBatch.header_capacity) {
+                var job = try self.batch();
+                // Only an individually oversized header needs a serial write.
+                if (size > job.headers.len - job.used) {
+                    self.submit();
+                    job = try self.batch();
+                }
                 var local = std.Io.Writer.fixed(job.headers[job.used..]);
                 try writeHeader(&local, name, material);
                 job.used += local.end;
@@ -496,10 +545,7 @@ fn writeObject(
     emit_usemtl: bool,
 ) !void {
     try output.header(name, if (emit_usemtl) material_name else null);
-    var vi: usize = 0;
-    while (vi < mesh.nv) : (vi += 1) {
-        try output.emit(.{ .vertex = .{ mesh.verts[3 * vi], mesh.verts[3 * vi + 2], -mesh.verts[3 * vi + 1] } });
-    }
+    try output.vertices(mesh);
 
     // Normal interning is bound by memory latency on large models. Compute a
     // block of face normals and prefetch their table slots first; lookups,
@@ -512,7 +558,8 @@ fn writeObject(
         for (faces[0..count], first..) |*face, ti| {
             face.normal = objFaceNormal(mesh, ti);
             face.key = NormalKey.init(face.normal[0], face.normal[1], face.normal[2]);
-            normals.prefetch(face.key);
+            if (ti == first or !std.meta.eql(faces[ti - first - 1].key, face.key))
+                normals.prefetch(face.key);
         }
         for (faces[0..count], first..) |face, ti| try writeFace(output, mesh, ti, face.normal, face.key, v_off.*, normals);
     }
@@ -547,7 +594,7 @@ fn objFaceNormal(mesh: anytype, ti: usize) [3]f64 {
     return .{ nx, nz, -ny };
 }
 
-fn writeFace(output: *ObjWriter, mesh: anytype, ti: usize, normal_value: [3]f64, key: NormalKey, v_off: u32, normals: *NormalTable) !void {
+inline fn writeFace(output: *ObjWriter, mesh: anytype, ti: usize, normal_value: [3]f64, key: NormalKey, v_off: u32, normals: *NormalTable) !void {
     const va_i: usize = mesh.tris[3 * ti + 0];
     const vb_i: usize = mesh.tris[3 * ti + 1];
     const vc_i: usize = mesh.tris[3 * ti + 2];
@@ -562,6 +609,79 @@ fn writeFace(output: *ObjWriter, mesh: anytype, ti: usize, normal_value: [3]f64,
 }
 
 const parser = host.parser;
+
+test "text export keeps independent faceted solids after direct and mapped scratch reuse" {
+    const a = std.testing.allocator;
+    const source = comptime host.step_fixture.document("IFC4", &.{
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#2=IFCAXIS2PLACEMENT3D(#1,$,$);",
+        "#3=IFCLOCALPLACEMENT($,#2);",
+        "#4=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#2,$);",
+        "#5=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+        "#6=IFCUNITASSIGNMENT((#5));",
+        "#7=IFCPROJECT('p',$,$,$,$,$,$,(#4),#6);",
+        "#8=IFCCARTESIANPOINT((1.,0.,0.));",
+        "#9=IFCCARTESIANPOINT((0.,1.,0.));",
+        "#10=IFCCARTESIANPOINT((0.,0.,2.));",
+        "#11=IFCCARTESIANPOINT((0.,0.,7.));",
+        "#12=IFCPOLYLOOP((#1,#9,#8));#13=IFCFACEOUTERBOUND(#12,.T.);#14=IFCFACE((#13));",
+        "#15=IFCPOLYLOOP((#1,#8,#10));#16=IFCFACEOUTERBOUND(#15,.T.);#17=IFCFACE((#16));",
+        "#18=IFCPOLYLOOP((#8,#9,#10));#19=IFCFACEOUTERBOUND(#18,.T.);#20=IFCFACE((#19));",
+        "#21=IFCPOLYLOOP((#9,#1,#10));#22=IFCFACEOUTERBOUND(#21,.T.);#23=IFCFACE((#22));",
+        "#24=IFCPOLYLOOP((#1,#8,#11));#25=IFCFACEOUTERBOUND(#24,.T.);#26=IFCFACE((#25));",
+        "#27=IFCPOLYLOOP((#8,#9,#11));#28=IFCFACEOUTERBOUND(#27,.T.);#29=IFCFACE((#28));",
+        "#30=IFCPOLYLOOP((#9,#1,#11));#31=IFCFACEOUTERBOUND(#30,.T.);#32=IFCFACE((#31));",
+        "#33=IFCCLOSEDSHELL((#14,#17,#20,#23));#34=IFCFACETEDBREP(#33);",
+        "#35=IFCCLOSEDSHELL((#14,#26,#29,#32));#36=IFCFACETEDBREP(#35);",
+        "#37=IFCSHAPEREPRESENTATION(#4,'Body','Brep',(#34,#36));",
+        "#38=IFCPRODUCTDEFINITIONSHAPE($,$,(#37));",
+        "#39=IFCREPRESENTATIONMAP(#2,#37);",
+        "#40=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#8,1.,$);",
+        "#41=IFCMAPPEDITEM(#39,#40);",
+        "#42=IFCSHAPEREPRESENTATION(#4,'Body','MappedRepresentation',(#41));",
+        "#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));",
+        "#50=IFCCOLUMN('direct',$,$,$,$,#3,#38,$,$);",
+        "#44=IFCCARTESIANPOINT((2.,0.,0.));",
+        "#45=IFCCARTESIANTRANSFORMATIONOPERATOR3D($,$,#44,1.,$);",
+        "#46=IFCMAPPEDITEM(#39,#45);",
+        "#47=IFCSHAPEREPRESENTATION(#4,'Body','MappedRepresentation',(#46));",
+        "#48=IFCPRODUCTDEFINITIONSHAPE($,$,(#47));",
+        "#51=IFCCOLUMN('mapped',$,$,$,$,#3,#43,$,$);",
+        "#52=IFCCOLUMN('again',$,$,$,$,#3,#48,$,$);",
+    });
+    var file = try parser.parseBytes(a, source, "solids.ifc");
+    defer file.deinit();
+    var prepared = try tess.PreparedGeometry.init(&file, .{}, false, .stream, a);
+    defer prepared.deinit();
+    // The final batch has already joined its workers. Both occurrences
+    // must still reference the same live master at different placements.
+    const mapped = prepared.productGroups(1).?;
+    const repeated = prepared.productGroups(2).?;
+    for (mapped, repeated) |first, second| {
+        try std.testing.expect(first.mesh.borrowed and second.mesh.borrowed);
+        try std.testing.expectEqual(first.mesh.verts.ptr, second.mesh.verts.ptr);
+        try std.testing.expectEqual(first.mesh.tris.ptr, second.mesh.tris.ptr);
+    }
+    for (0..3) |ordinal| {
+        try prepared.advance(&file, .{}, ordinal);
+        try std.testing.expect(prepared.isLocal(ordinal));
+        const groups = prepared.productGroups(ordinal).?;
+        try std.testing.expectEqual(2, groups.len);
+        for (groups, [_]f64{ 2, 7 }) |group, height| {
+            var mesh = try tess.expandedMesh(a, group);
+            defer mesh.deinit();
+            try std.testing.expectEqual(4, mesh.nt);
+            var max_z: f64 = 0;
+            var min_x: f64 = std.math.inf(f64);
+            for (0..mesh.nv) |i| {
+                min_x = @min(min_x, mesh.verts[3 * i]);
+                max_z = @max(max_z, mesh.verts[3 * i + 2]);
+            }
+            try std.testing.expectEqual(height, max_z);
+            try std.testing.expectEqual(@as(f64, @floatFromInt(ordinal)), min_x);
+        }
+    }
+}
 
 test "OBJ: material suffixes skip authored tokens and can themselves become bases" {
     const a = std.testing.allocator;
@@ -696,6 +816,41 @@ test "OBJ: ordered formatting owns names and preserves batches across oversized 
     }
     try serial.flush();
     try parallel.flush();
+    try std.testing.expectEqualStrings(reference.written(), actual.written());
+}
+
+test "OBJ: a dense last product after empty windows still starts the pool" {
+    const writer = ObjWriter{ .cw = undefined, .lines_seen = 500_000 };
+    try std.testing.expectEqual(ObjWriter.max_lanes, writer.laneCount(500_000, 1, 1000));
+    try std.testing.expectEqual(0, writer.laneCount(30, 1, 1000));
+}
+
+test "OBJ: header rollover keeps jobs ordered and bulk vertex copies can span lanes" {
+    if (comptime @import("builtin").single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var actual = std.Io.Writer.Allocating.init(a);
+    defer actual.deinit();
+    var reference = std.Io.Writer.Allocating.init(a);
+    defer reference.deinit();
+    var parallel = ObjWriter{
+        .cw = .{ .w = &actual.writer },
+        .pool = ObjWriter.Pool.init(&actual.writer, a, 2) orelse return error.WorkerUnavailable,
+    };
+    defer parallel.deinit();
+    var serial = ObjWriter{ .cw = .{ .w = &reference.writer } };
+    const name: [9000]u8 = @splat('a');
+    const count = 2 * 8192 + 1;
+    const values = try a.alloc(f64, 3 * count);
+    defer a.free(values);
+    for (values, 0..) |*v, i| v.* = @as(f64, @floatFromInt(i)) * 0.125;
+    const mesh = .{ .nv = @as(u32, count), .verts = values };
+    for ([_]*ObjWriter{ &serial, &parallel }) |out| {
+        try out.header(&name, "first");
+        try out.header(&name, null);
+        try out.vertices(&mesh);
+        try out.header("tail", "last");
+        try out.flush();
+    }
     try std.testing.expectEqualStrings(reference.written(), actual.written());
 }
 

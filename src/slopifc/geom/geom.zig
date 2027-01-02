@@ -5454,6 +5454,11 @@ fn walkElementGroupedCore(
         });
     }
     const separate = if (projections == null) body_items else body_items[0..0];
+    // A product can hold thousands of independent faceted solids. Their
+    // face loops and triangulation scratch need only live until each mesh
+    // has been copied into its own storage by mapBodyItemMesh.
+    var item_arena = std.heap.ArenaAllocator.init(mesh_alloc);
+    defer item_arena.deinit();
     for (separate, 0..) |bi, body_ordinal| {
         progress.cut = false;
         progress.faceted = null;
@@ -5743,7 +5748,10 @@ fn walkElementGroupedCore(
             if (origin != null and master_origin == null) preserve_map_transform = false;
             const storage = if (origin) |at| mapping_mod.Mat4.mul(translationBy(vec.scale(at, -1)), item_transform) else item_transform;
             const frame = if (origin) |at| mapping_mod.Mat4.mul(item_placement, translationBy(at)) else item_placement;
-            const direct = mapBodyItemMesh(context, openings_index, file, alloc, mesh_alloc, if (builtin.single_threaded) null else opts.internal_masters, bi.item, storage, host, subtract_voids, frame, bi.via_map and (origin == null or master_origin != null), if (preserve_map_transform) sampling else null, master_origin, &master_auto_origin, &master_meta, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or boolean or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null);
+            const reuse_scratch = opts.internal_text_output and separate.len > 1 and mapping_mod.isFacetedBrep(bi.item);
+            const item_scratch = if (reuse_scratch) item_arena.allocator() else alloc;
+            const direct = mapBodyItemMesh(context, openings_index, file, item_scratch, mesh_alloc, if (builtin.single_threaded) null else opts.internal_masters, bi.item, storage, host, subtract_voids, frame, bi.via_map and (origin == null or master_origin != null), if (preserve_map_transform) sampling else null, master_origin, &master_auto_origin, &master_meta, &preserve_map_transform, &defer_map_translation, !bake_product_placement or !want_analytic, analytic_out, if (observer != null) &item_issues else null, if ((ordinary_faceted or boolean or (!bake_product_placement and bi.item.isType("IFCEXTRUDEDAREASOLID"))) and (measurements != null or bake_product_placement)) &measured else null);
+            if (reuse_scratch) _ = item_arena.reset(.{ .retain_with_limit = 512 * 1024 });
             // Features thinner than the binary32 grid at the authored distance
             // are gone from a direct build. Go back to the f64 source. A brep
             // reports that as an error, and null for invalid topology.
