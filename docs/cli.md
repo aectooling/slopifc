@@ -442,9 +442,10 @@ to check the host and its openings together without editing either file.
 
 - A warped indexed polygon can split into the same oriented triangles
   used by the exporter. They reference the existing points and repeat the
-  original face colour. Shared faces, uncertain uses, holes in a warped
-  indexed face and conflicting diagonals can prevent the whole set from
-  being split.
+  original face colour. For a face with holes, the triangles must preserve
+  each directed boundary, pair all interior edges and clear the model
+  precision. Shared faces, uncertain uses and conflicting diagonals can
+  prevent the whole set from being split.
 - A swept-disk rail whose final segment incorrectly claims a continuous
   join to its start can be marked open. The trims must account for all
   segments. The repair leaves the points, trims and sweep unchanged and
@@ -605,7 +606,8 @@ coordinates without applying a geographic CRS or map conversion. Large world
 coordinates may still lose precision in consumers that use single-precision
 transforms.
 
-Shared geometry buffers are reused by product-instance nodes. Mesh primitives
+Product instances reuse identical positions, normals and local indices
+even across different representation items or materials. Mesh primitives
 reference resolved RGBA materials, with `BLEND` for transparency, metallic factor
 0 and roughness 1. Node `extras` include decimal-string `ifcExpressId` and
 `ifcRepresentationItemId`, plus `ifcGlobalId` when available. Product names are
@@ -619,6 +621,41 @@ geometry returns `NoGeometryToExport` (exit status 3). Geometry support and fail
 render preparation. Counts report selected and emitted products without claiming
 that unsupported Body items were complete. See the
 [glTF 2.0 specification](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html).
+
+### Lighter GLBs for viewing
+
+```bash
+slopifc convert model.ifc -o preview.glb --mesh-preview
+```
+
+Use this option for a display copy of a model with highly tessellated
+furniture, fixtures or equipment. It is lossy and requires best-effort GLB
+output. Omit it for measurement, clash detection or fabrication. Ordinary
+conversion, the input IFC and strict preparation are unchanged.
+
+The exporter considers each material primitive with at least 8,192 triangles.
+Repeated primitives qualify at 2,048 triangles if their placements account
+for at least 65,536 triangles. A shared mesh is simplified once. The final triangle count depends on the shape.
+
+The pass collapses short interior edges onto existing vertices. It keeps
+open boundaries, material seams and the six local axis extrema. It skips
+ambiguous neighbourhoods and checks winding, face angles and local area.
+The maximum step is the smaller of 10 mm and 1/128 of the longest local
+extent. A scaled instance can magnify the step. Each replacement triangle
+must also clear the rounding error bound for every placement of the mesh.
+These checks do not certify surface error or prevent every possible
+intersection.
+
+The CLI reports how many triangles were removed before packing. Changed glTF
+meshes have `extras.slopifcMeshPreview` set to `true` and an
+`extras.originalTriangles` count. The geometry report describes the
+full geometry before simplification. If a mesh changes, the GLB also uses
+16-bit indices wherever they fit. When nothing changes, the GLB is identical
+to an ordinary export.
+
+Preview saves viewer work and transfer size. IFC parsing, tessellation and
+placement validation still run in full. Conversion can take longer, and a
+source that exceeds preparation limits can still fail.
 
 ## DXF export (R12 ASCII)
 

@@ -18,6 +18,7 @@ pub fn print(w: *std.Io.Writer) !void {
         \\                       [--geometry-mode <best_effort|strict>]
         \\                       [--diagnostic-capacity <count>] (default: 0)
         \\                       [--product-ids <id,id,...>]
+        \\                       [--mesh-preview] Simplify dense meshes for display (best-effort GLB only)
         \\                       [--curve-chord-error-metres <error>]
         \\                       [--curve-max-angle-radians <angle>] (default: 0.1)
         \\                       [--curve-max-segments <count>] (default: 4096)

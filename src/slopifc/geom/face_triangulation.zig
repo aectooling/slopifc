@@ -52,7 +52,7 @@ pub fn triangulateRings(allocator: A, outer: []const V, holes: []const []const V
     // The scratch memory of a product gives nothing back before the product ends.
     var arena = std.heap.ArenaAllocator.init(@import("preparation_context.zig").targetAllocator());
     defer arena.deinit();
-    const tris = cutRings(arena.allocator(), outer, holes, origin, normal) catch |err| return switch (err) {
+    const tris = cutRings(arena.allocator(), outer, holes, origin, normal, null, &.{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.GeometryTooLarge, error.MeshTooLarge => error.MeshTooLarge,
         error.BooleanOperationFailed, error.InvalidPolygon => error.InvalidPolygon,
@@ -60,10 +60,45 @@ pub fn triangulateRings(allocator: A, outer: []const V, holes: []const []const V
     return allocator.dupe(Tri, tris);
 }
 
+/// Recovery for a rejected indexed face only. A repeated projected point
+/// is insufficient: both visits must use the same exact 3D coordinates.
+pub fn pinched(allocator: A, outer: []const V, holes: []const []const V, flat: []const P, lengths: []const usize) error{OutOfMemory}!?[]const Tri {
+    if (flat.len > 512 or outer.len < 6 or holes.len == 0) return null;
+    var pair: ?[2]u32 = null;
+    for (outer, 0..) |p, i| {
+        for (outer[0..i], 0..) |q, j| {
+            if (!std.meta.eql(p, q)) continue;
+            if (pair != null) return null;
+            pair = .{ @intCast(j), @intCast(i) };
+        }
+    }
+    const contact = pair orelse return null;
+    const normal = vec.newellUnitNormal(outer) orelse return null;
+    var arena = std.heap.ArenaAllocator.init(@import("preparation_context.zig").targetAllocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    const expected = bridge_holes.validatePinch(a, flat, outer.len, lengths, contact) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const tris = cutRings(a, outer, holes, outer[0], normal, contact, lengths) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    var twice: f64 = 0;
+    for (tris) |t| {
+        const signed = orient(flat[t[0]], flat[t[1]], flat[t[2]]);
+        if (!(signed > 0)) return null;
+        twice += signed;
+    }
+    if (!(@abs(twice * 0.5 - expected) <= expected * 1e-9)) return null;
+    return try allocator.dupe(Tri, tris);
+}
+
 /// No triangle is degenerate or turned over and together they are bounded by
 /// the rings, so the holes lie inside the outer ring and apart from each other.
 /// Only a ring that crosses itself does not show in them.
-fn cutRings(a: A, outer: []const V, holes: []const []const V, origin: V, normal: V) (Error || error{ InvalidPolygon, MeshTooLarge })![]const Tri {
+fn cutRings(a: A, outer: []const V, holes: []const []const V, origin: V, normal: V, contact: ?[2]u32, lengths: []const usize) (Error || error{ InvalidPolygon, MeshTooLarge })![]const Tri {
     var drop: usize = 0;
     for (1..3) |k| if (@abs(normal[k]) > @abs(normal[drop])) {
         drop = k;
@@ -88,15 +123,25 @@ fn cutRings(a: A, outer: []const V, holes: []const []const V, origin: V, normal:
         const convex = convex_loop.weakConvexWinding(ring) != null;
         if (!convex) try budget.chargePairs(ring.len, ring.len);
         var work = bridge_holes.max_work;
-        try bridge_holes.validateSimple(0, ring, convex, &work);
+        if (r != 0 or contact == null) try bridge_holes.validateSimple(0, ring, convex, &work);
         var area: f64 = 0;
         for (ring, 0..) |p, i| area += orient(ring[0], p, ring[(i + 1) % ring.len]);
         const forward = (area > 0) == (r == 0);
         for (0..ring.len) |i| {
-            const from = first + @as(u32, @intCast(i));
-            const to = first + @as(u32, @intCast((i + 1) % ring.len));
+            var from = first + @as(u32, @intCast(i));
+            var to = first + @as(u32, @intCast((i + 1) % ring.len));
+            if (contact) |pair| {
+                if (from == pair[1]) from = pair[0];
+                if (to == pair[1]) to = pair[0];
+            }
             try edges.append(a, .{ .face = 0, .from = if (forward) from else to, .to = if (forward) to else from });
         }
+    }
+    if (contact) |pair| {
+        // Rounding may introduce another touch or close a narrow gap.
+        const flat = try a.alloc(P, points.items.len);
+        for (flat, points.items) |*p, v| p.* = .{ v[axes[0]], v[axes[1]] };
+        _ = try bridge_holes.validatePinch(a, flat, outer.len, lengths, pair);
     }
     std.mem.sort(planar.Edge, edges.items, {}, planar.Edge.undirected);
     return triangulate(a, &budget, points.items, axes, edges.items);
@@ -646,4 +691,43 @@ test "long rows of slots clip within budget on either axis" {
             p.* = .{ -p[1], x };
         }
     }
+}
+
+test "an indexed face can return to an exact corner around a cutout, preserving a second hole" {
+    const a = std.testing.allocator;
+    const outer = [_]V{
+        .{ 0, 0, 0 }, .{ 8, 0, 0 }, .{ 8, 8, 0 }, .{ 0, 8, 0 },
+        .{ 0, 4, 0 }, .{ 2, 5, 0 }, .{ 2, 3, 0 }, .{ 0, 4, 0 },
+    };
+    const hole = [_]V{ .{ 5, 3, 0 }, .{ 5, 5, 0 }, .{ 7, 5, 0 }, .{ 7, 3, 0 } };
+    var flat: [outer.len + hole.len]P = undefined;
+    for (outer ++ hole, &flat) |v, *p| p.* = .{ v[0], v[1] };
+    const tris = try pinched(a, &outer, &.{&hole}, &flat, &.{4}) orelse return error.MissingFace;
+    defer a.free(tris);
+    var area: f64 = 0;
+    for (tris) |t| {
+        const signed = orient(flat[t[0]], flat[t[1]], flat[t[2]]) / 2;
+        try std.testing.expect(signed > 0);
+        area += signed;
+    }
+    try std.testing.expectEqual(58, area);
+
+    var changed = outer;
+    changed[7][2] = 1e-12;
+    try std.testing.expect(try pinched(a, &changed, &.{&hole}, &flat, &.{4}) == null);
+    // Same orientation would double-cover the inset.
+    changed = outer;
+    std.mem.swap(V, &changed[5], &changed[6]);
+    std.mem.swap(P, &flat[5], &flat[6]);
+    try std.testing.expect(try pinched(a, &changed, &.{&hole}, &flat, &.{4}) == null);
+    // A crossing is still rejected even when the contact itself is exact.
+    changed[5] = .{ 9, 5, 0 };
+    changed[6] = .{ 2, 3, 0 };
+    flat[5] = .{ 9, 5 };
+    flat[6] = .{ 2, 3 };
+    try std.testing.expect(try pinched(a, &changed, &.{&hole}, &flat, &.{4}) == null);
+    // A narrow gap to the rectangular hole disappears on f32 conversion.
+    changed[5] = .{ 5 - 1e-8, 4, 0 };
+    flat[5] = .{ 5 - 1e-8, 4 };
+    try std.testing.expect(try pinched(a, &changed, &.{&hole}, &flat, &.{4}) == null);
 }

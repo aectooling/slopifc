@@ -19,6 +19,7 @@ pub fn write(file: *common.IfcFile, writer: *std.Io.Writer, options: common.Conv
 pub fn prepareFlags(options: common.ConvertGeomOptions) u32 {
     var flags: u32 = prepared.prepare_flag_include_normals | prepared.prepare_flag_crease_normals | prepared.prepare_flag_include_bounds |
         prepared.prepare_flag_coordinate_to_origin;
+    if (options.mesh_preview) flags |= prepared.glb_mesh_preview;
     if (options.scopes.building) flags |= prepared.prepare_flag_scope_building;
     if (options.scopes.analytical) flags |= prepared.prepare_flag_scope_analytical;
     if (options.scopes.void) flags |= prepared.prepare_flag_scope_void;
@@ -45,18 +46,91 @@ pub fn writePrepared(file: *common.IfcFile, storage: anytype, writer: *std.Io.Wr
         }
     }
     stats.skipped = stats.attempted -| stats.exported;
+    for (storage.preview_source_triangles, 0..) |original, g| {
+        const remaining = storage.geometry_index_counts[g] / 3;
+        if (remaining == original) continue;
+        stats.preview_meshes += 1;
+        stats.preview_removed_triangles += original - remaining;
+    }
     try writeResult(file, storage, writer);
     return stats;
 }
 
-fn binaryLength(storage: anytype) !u32 {
-    var bytes: u64 = 0;
-    for (storage.geometry_vertex_counts, storage.geometry_index_counts) |vertices, indices| {
-        bytes += @as(u64, vertices) * 24 + @as(u64, indices) * 4;
-        if (bytes > std.math.maxInt(u32)) return error.GeometryTooLarge;
-    }
-    return @intCast(bytes);
+// glTF reserves the all-ones index for primitive restart. The BIN chunk
+// and the next vertex view remain four-byte aligned even for an odd count.
+fn indexStride(preview: bool, vertices: u32) u32 {
+    return if (preview and vertices <= std.math.maxInt(u16)) 2 else 4;
 }
+
+const Geometry = struct {
+    base: u32,
+    vertices: []const f32,
+    indices: []const u32,
+    bounds: []const f32,
+
+    fn view(s: anytype, g: usize) Geometry {
+        const base = s.geometry_vertex_offsets[g];
+        const v = s.vertex_chunks.chunks[s.geometry_vertex_chunk_indices[g]];
+        const i = s.index_chunks.chunks[s.geometry_index_chunk_indices[g]];
+        return .{
+            .base = base,
+            .vertices = v[@as(usize, base) * 6 ..][0 .. @as(usize, s.geometry_vertex_counts[g]) * 6],
+            .indices = i[s.geometry_index_offsets[g]..][0..s.geometry_index_counts[g]],
+            .bounds = s.geometry_bounds[g * 6 ..][0..6],
+        };
+    }
+
+    // Compare exactly the bytes that will be uploaded. Two chunks need
+    // not use the same vertex base, and normals are part of the identity.
+    fn same(a: Geometry, b: Geometry) bool {
+        if (a.indices.len != b.indices.len or
+            !std.mem.eql(u8, std.mem.sliceAsBytes(a.bounds), std.mem.sliceAsBytes(b.bounds)) or
+            !std.mem.eql(u8, std.mem.sliceAsBytes(a.vertices), std.mem.sliceAsBytes(b.vertices))) return false;
+        for (a.indices, b.indices) |x, y| if (x - a.base != y - b.base) return false;
+        return true;
+    }
+};
+
+// Only accessor triples and their BIN ranges are shared. Keep every batch
+// and node so materials, item IDs, names and transforms remain independent.
+const Layout = struct {
+    ids: []u32,
+    unique: []u32,
+    bytes: u32,
+
+    fn init(a: std.mem.Allocator, s: anytype) !Layout {
+        const count = s.geometry_vertex_counts.len;
+        const ids = try a.alloc(u32, count);
+        errdefer a.free(ids);
+        var unique: std.ArrayList(u32) = .empty;
+        defer unique.deinit(a);
+        var lookup: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        defer lookup.deinit(a);
+        var bytes: u64 = 0;
+        for (s.geometry_vertex_counts, s.geometry_index_counts, 0..) |vertices, indices, g| {
+            const mesh = Geometry.view(s, g);
+            if (!allFiniteF32(mesh.vertices) or !indicesInRange(mesh.indices, mesh.base, vertices)) return error.InvalidGeometry;
+            const hash = std.hash.Wyhash.hash(indices, std.mem.sliceAsBytes(mesh.vertices));
+            const entry = try lookup.getOrPut(a, hash);
+            if (entry.found_existing and mesh.same(Geometry.view(s, entry.value_ptr.*))) {
+                ids[g] = ids[entry.value_ptr.*];
+                continue;
+            }
+            entry.value_ptr.* = @intCast(g);
+            ids[g] = @intCast(unique.items.len);
+            try unique.append(a, @intCast(g));
+            const stride = indexStride(s.preview_source_triangles.len != 0, vertices);
+            bytes += @as(u64, vertices) * 24 + std.mem.alignForward(u64, @as(u64, indices) * stride, 4);
+            if (bytes > std.math.maxInt(u32)) return error.GeometryTooLarge;
+        }
+        return .{ .ids = ids, .unique = try unique.toOwnedSlice(a), .bytes = @intCast(bytes) };
+    }
+
+    fn deinit(self: Layout, a: std.mem.Allocator) void {
+        a.free(self.ids);
+        a.free(self.unique);
+    }
+};
 
 fn allFiniteF32(values: []const f32) bool {
     const bits: []const u32 = @as([*]const u32, @ptrCast(values.ptr))[0..values.len];
@@ -97,28 +171,28 @@ fn indicesInRange(indices: []const u32, vertex_offset: u32, vertex_count: u32) b
     return true;
 }
 
-fn rebaseIndicesToBytes(dst: []u8, src: []const u32, vertex_offset: u32) void {
+fn rebaseIndicesToBytes(comptime Index: type, dst: []u8, src: []const u32, vertex_offset: u32) void {
     const little = comptime builtin.cpu.arch.endian() == .little;
     var k: usize = 0;
     if (comptime std.simd.suggestVectorLength(u32)) |vec_len| {
         const v_off: @Vector(vec_len, u32) = @splat(vertex_offset);
         while (k + vec_len <= src.len) : (k += vec_len) {
             const v: @Vector(vec_len, u32) = src[k..][0..vec_len].*;
-            var shifted = v -% v_off;
+            var shifted: @Vector(vec_len, Index) = @truncate(v -% v_off);
             if (!little) shifted = @byteSwap(shifted);
-            const arr: [vec_len]u32 = shifted;
-            @memcpy(dst[k * 4 ..][0 .. vec_len * 4], std.mem.asBytes(&arr));
+            const arr: [vec_len]Index = shifted;
+            @memcpy(dst[k * @sizeOf(Index) ..][0 .. vec_len * @sizeOf(Index)], std.mem.asBytes(&arr));
         }
     }
     while (k < src.len) : (k += 1) {
-        const val = std.mem.nativeToLittle(u32, src[k] - vertex_offset);
-        @memcpy(dst[k * 4 ..][0..4], std.mem.asBytes(&val));
+        const val = std.mem.nativeToLittle(Index, @intCast(src[k] - vertex_offset));
+        @memcpy(dst[k * @sizeOf(Index) ..][0..@sizeOf(Index)], std.mem.asBytes(&val));
     }
 }
 
-fn writeRebasedIndices(writer: *std.Io.Writer, indices: []const u32, vertex_offset: u32) !void {
+fn writeRebasedIndices(comptime Index: type, writer: *std.Io.Writer, indices: []const u32, vertex_offset: u32) !void {
     const little = comptime builtin.cpu.arch.endian() == .little;
-    if (vertex_offset == 0 and little) {
+    if (Index == u32 and vertex_offset == 0 and little) {
         try writer.writeAll(std.mem.sliceAsBytes(indices));
         return;
     }
@@ -127,35 +201,29 @@ fn writeRebasedIndices(writer: *std.Io.Writer, indices: []const u32, vertex_offs
         while (pos < indices.len) {
             const remaining: usize = indices.len - pos;
             const min_count: usize = @min(remaining, 16);
-            const dst = try writer.writableSliceGreedy(min_count * 4);
-            const n: usize = @min(remaining, dst.len / 4);
-            rebaseIndicesToBytes(dst[0 .. n * 4], indices[pos..][0..n], vertex_offset);
-            writer.advance(n * 4);
+            const dst = try writer.writableSliceGreedy(min_count * @sizeOf(Index));
+            const n: usize = @min(remaining, dst.len / @sizeOf(Index));
+            rebaseIndicesToBytes(Index, dst[0 .. n * @sizeOf(Index)], indices[pos..][0..n], vertex_offset);
+            writer.advance(n * @sizeOf(Index));
             pos += n;
         }
         return;
     }
-    var batch: [1024]u32 = undefined;
+    var batch: [1024]Index = undefined;
     while (pos < indices.len) {
         const n: usize = @min(batch.len, indices.len - pos);
         const bytes = std.mem.sliceAsBytes(batch[0..n]);
-        rebaseIndicesToBytes(bytes, indices[pos..][0..n], vertex_offset);
+        rebaseIndicesToBytes(Index, bytes, indices[pos..][0..n], vertex_offset);
         try writer.writeAll(bytes);
         pos += n;
     }
 }
 
 fn writeResult(file: *common.IfcFile, storage: anytype, writer: *std.Io.Writer) !void {
-    const bin_len = try binaryLength(storage);
-    // glTF forbids non-finite numbers. Reject them before publishing a header.
-    for (storage.geometry_vertex_counts, storage.geometry_index_counts, 0..) |vertex_count, index_count, geometry| {
-        const vertex_offset_u32 = storage.geometry_vertex_offsets[geometry];
-        const vertex_offset: usize = vertex_offset_u32;
-        const vertices = storage.vertex_chunks.chunks[storage.geometry_vertex_chunk_indices[geometry]][vertex_offset * 6 ..][0 .. @as(usize, vertex_count) * 6];
-        if (!allFiniteF32(vertices)) return error.InvalidGeometry;
-        const indices = storage.index_chunks.chunks[storage.geometry_index_chunk_indices[geometry]][storage.geometry_index_offsets[geometry]..][0..index_count];
-        if (!indicesInRange(indices, vertex_offset_u32, vertex_count)) return error.InvalidGeometry;
-    }
+    // Validate every source range, including duplicates, before writing.
+    const layout = try Layout.init(file.allocator, storage);
+    defer layout.deinit(file.allocator);
+    const bin_len = layout.bytes;
     if (!allFiniteF32(storage.instance_matrices)) return error.InvalidGeometry;
     for (storage.model_origin) |value| if (!std.math.isFinite(value)) return error.InvalidGeometry;
     if (!allFiniteF32(storage.geometry_bounds)) return error.InvalidGeometry;
@@ -166,7 +234,7 @@ fn writeResult(file: *common.IfcFile, storage: anytype, writer: *std.Io.Writer) 
     const estimated = estimateJsonSize(storage);
     var json: std.Io.Writer.Allocating = std.Io.Writer.Allocating.initCapacity(file.allocator, estimated) catch .init(file.allocator);
     defer json.deinit();
-    try writeMetadataJson(file, storage, bin_len, &json);
+    try writeMetadataJson(file, storage, layout, &json);
 
     const json_size = std.math.cast(u32, json.written().len) orelse return error.GeometryTooLarge;
     const json_len = (std.math.add(u32, json_size, 3) catch return error.GeometryTooLarge) & ~@as(u32, 3);
@@ -180,19 +248,19 @@ fn writeResult(file: *common.IfcFile, storage: anytype, writer: *std.Io.Writer) 
     try writer.splatByteAll(' ', json_len - json.written().len);
     try writer.writeInt(u32, bin_len, .little);
     try writer.writeAll("BIN\x00");
-    for (storage.geometry_vertex_counts, storage.geometry_index_counts, 0..) |vertex_count, index_count, geometry| {
-        const vertex_offset_u32 = storage.geometry_vertex_offsets[geometry];
-        const vertex_offset: usize = vertex_offset_u32;
-        const vertices = storage.vertex_chunks.chunks[storage.geometry_vertex_chunk_indices[geometry]][vertex_offset * 6 ..][0 .. @as(usize, vertex_count) * 6];
+    for (layout.unique) |geometry| {
+        const mesh = Geometry.view(storage, geometry);
+        const vertices = mesh.vertices;
         // GLB is little-endian regardless of the host architecture.
         if (comptime builtin.cpu.arch.endian() == .little) {
             try writer.writeAll(std.mem.sliceAsBytes(vertices));
         } else {
             for (vertices) |value| try writer.writeInt(u32, @bitCast(value), .little);
         }
-        const index_offset: usize = storage.geometry_index_offsets[geometry];
-        const indices = storage.index_chunks.chunks[storage.geometry_index_chunk_indices[geometry]][index_offset..][0..index_count];
-        try writeRebasedIndices(writer, indices, vertex_offset_u32);
+        if (indexStride(storage.preview_source_triangles.len != 0, storage.geometry_vertex_counts[geometry]) == 2) {
+            try writeRebasedIndices(u16, writer, mesh.indices, mesh.base);
+            if (mesh.indices.len % 2 != 0) try writer.writeAll(&.{ 0, 0 });
+        } else try writeRebasedIndices(u32, writer, mesh.indices, mesh.base);
     }
 }
 
@@ -357,7 +425,7 @@ test "GLB child indices span a full chunk and a one-element tail" {
 }
 
 /// Bit-identical direct serializer for glTF 2.0 metadata JSON.
-fn writeMetadataJson(file: *common.IfcFile, s: anytype, bin_len: u32, allocating: *std.Io.Writer.Allocating) error{OutOfMemory}!void {
+fn writeMetadataJson(file: *common.IfcFile, s: anytype, layout: Layout, allocating: *std.Io.Writer.Allocating) error{OutOfMemory}!void {
     var jb: JsonBuf = .{ .allocating = allocating };
 
     // IFC +Z up -> glTF +Y up, with the rebased origin restored in f64.
@@ -406,7 +474,7 @@ fn writeMetadataJson(file: *common.IfcFile, s: anytype, bin_len: u32, allocating
     for (s.batch_geometry_indices, s.batch_material_indices, 0..) |geometry, material, i| {
         try jb.ensure(160);
         if (i != 0) jb.byte(',');
-        const g3: u64 = @as(u64, geometry) * 3;
+        const g3: u64 = @as(u64, layout.ids[geometry]) * 3;
         jb.bytes("{\"primitives\":[{\"attributes\":{\"POSITION\":");
         jb.uint64(g3);
         jb.bytes(",\"NORMAL\":");
@@ -415,7 +483,14 @@ fn writeMetadataJson(file: *common.IfcFile, s: anytype, bin_len: u32, allocating
         jb.uint64(g3 + 2);
         jb.bytes(",\"material\":");
         jb.uint32(material);
-        jb.bytes("}]}");
+        jb.bytes("}]");
+        if (s.preview_source_triangles.len != 0 and s.preview_source_triangles[geometry] != s.geometry_index_counts[geometry] / 3) {
+            try jb.ensure(96);
+            jb.bytes(",\"extras\":{\"slopifcMeshPreview\":true,\"originalTriangles\":");
+            jb.uint32(s.preview_source_triangles[geometry]);
+            jb.byte('}');
+        }
+        jb.byte('}');
     }
 
     try jb.writeBytes("],\"materials\":[");
@@ -434,12 +509,14 @@ fn writeMetadataJson(file: *common.IfcFile, s: anytype, bin_len: u32, allocating
 
     try jb.ensure(64);
     jb.bytes("],\"buffers\":[{\"byteLength\":");
-    jb.uint32(bin_len);
+    jb.uint32(layout.bytes);
     jb.bytes("}],\"bufferViews\":[");
     var byte_offset: u32 = 0;
-    for (s.geometry_vertex_counts, s.geometry_index_counts, 0..) |vertices, indices, i| {
+    for (layout.unique, 0..) |g, i| {
+        const vertices = s.geometry_vertex_counts[g];
+        const indices = s.geometry_index_counts[g];
         const vertex_bytes = vertices * 24;
-        const index_bytes = indices * 4;
+        const index_bytes = indices * indexStride(s.preview_source_triangles.len != 0, vertices);
         try jb.ensure(192);
         if (i != 0) jb.byte(',');
         jb.bytes("{\"buffer\":0,\"byteOffset\":");
@@ -452,15 +529,17 @@ fn writeMetadataJson(file: *common.IfcFile, s: anytype, bin_len: u32, allocating
         jb.bytes(",\"byteLength\":");
         jb.uint32(index_bytes);
         jb.bytes(",\"target\":34963}");
-        byte_offset += index_bytes;
+        byte_offset += std.mem.alignForward(u32, index_bytes, 4);
     }
 
     try jb.writeBytes("],\"accessors\":[");
-    for (s.geometry_vertex_counts, s.geometry_index_counts, 0..) |vertices, indices, geometry| {
+    for (layout.unique, 0..) |geometry, i| {
+        const vertices = s.geometry_vertex_counts[geometry];
+        const indices = s.geometry_index_counts[geometry];
         const bounds = s.geometry_bounds[geometry * 6 ..][0..6];
-        const bv: u64 = @as(u64, geometry) * 2;
+        const bv: u64 = @as(u64, i) * 2;
         try jb.ensure(320 + 6 * (JsonBuf.f64_max_len + 1));
-        if (geometry != 0) jb.byte(',');
+        if (i != 0) jb.byte(',');
         jb.bytes("{\"bufferView\":");
         jb.uint64(bv);
         jb.bytes(",\"componentType\":5126,\"count\":");
@@ -475,7 +554,7 @@ fn writeMetadataJson(file: *common.IfcFile, s: anytype, bin_len: u32, allocating
         jb.uint32(vertices);
         jb.bytes(",\"type\":\"VEC3\"},{\"bufferView\":");
         jb.uint64(bv + 1);
-        jb.bytes(",\"componentType\":5125,\"count\":");
+        jb.bytes(if (indexStride(s.preview_source_triangles.len != 0, vertices) == 2) ",\"componentType\":5123,\"count\":" else ",\"componentType\":5125,\"count\":");
         jb.uint32(indices);
         jb.bytes(",\"type\":\"SCALAR\"}");
     }
@@ -586,12 +665,12 @@ test "GLB SIMD validation, JSON parity, and index rebasing" {
     }
     var buffered_out: std.Io.Writer.Allocating = try .initCapacity(a, 128);
     defer buffered_out.deinit();
-    try writeRebasedIndices(&buffered_out.writer, &src, 500);
+    try writeRebasedIndices(u32, &buffered_out.writer, &src, 500);
     try std.testing.expectEqualSlices(u8, &expected_bin, buffered_out.written());
 
     var tiny_out: [67 * 4]u8 = undefined;
     var fixed_w = std.Io.Writer.fixed(&tiny_out);
-    try writeRebasedIndices(&fixed_w, &src, 500);
+    try writeRebasedIndices(u32, &fixed_w, &src, 500);
     try std.testing.expectEqualSlices(u8, &expected_bin, fixed_w.buffered());
 }
 
@@ -601,4 +680,49 @@ fn jsonNumber(value: std.json.Value) f64 {
         .integer => |number| @floatFromInt(number),
         else => unreachable,
     };
+}
+
+test "preview rebases before narrowing and reserves the restart value" {
+    try std.testing.expectEqual(2, indexStride(true, 65535));
+    try std.testing.expectEqual(4, indexStride(true, 65536));
+    try std.testing.expectEqual(4, indexStride(false, 3));
+    var raw: [66]u8 = undefined;
+    var indices: [33]u32 = undefined;
+    for (&indices, 0..) |*value, i| value.* = 1000000 + @as(u32, @intCast(i * 2047));
+    indices[32] = 1000000 + 65534;
+    var fixed: std.Io.Writer = .fixed(&raw);
+    try writeRebasedIndices(u16, &fixed, &indices, 1000000);
+    for (indices, 0..) |index, i| try std.testing.expectEqual(index - 1000000, std.mem.readInt(u16, raw[2 * i ..][0..2], .little));
+}
+
+test "GLB shares payload across bases but distinguishes winding and normals" {
+    const a = std.testing.allocator;
+    const points = [_]f32{ 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1 };
+    var vertices = points ++ points ++ points ++ points;
+    vertices[3 * points.len + 5] = -1;
+    var indices = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 8, 7, 9, 10, 11 };
+    const zero: [4]u32 = @splat(0);
+    const counts: [4]u32 = @splat(3);
+    const offsets = [_]u32{ 0, 3, 6, 9 };
+    const box = [_]f32{ 0, 0, 0, 1, 1, 0 };
+    const bounds = box ++ box ++ box ++ box;
+    const storage = .{
+        .geometry_vertex_counts = &counts,
+        .geometry_index_counts = &counts,
+        .geometry_vertex_offsets = &offsets,
+        .geometry_index_offsets = &offsets,
+        .geometry_vertex_chunk_indices = &zero,
+        .geometry_index_chunk_indices = &zero,
+        .geometry_bounds = &bounds,
+        .vertex_chunks = .{ .chunks = [_][]const f32{&vertices} },
+        .index_chunks = .{ .chunks = [_][]const u32{&indices} },
+        .preview_source_triangles = &[_]u32{},
+    };
+    const layout = try Layout.init(a, storage);
+    defer layout.deinit(a);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 1, 2 }, layout.ids);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 3 }, layout.unique);
+    try std.testing.expectEqual(3 * (72 + 12), layout.bytes);
+    indices[4] = 1;
+    try std.testing.expectError(error.InvalidGeometry, Layout.init(a, storage));
 }

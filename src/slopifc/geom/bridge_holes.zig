@@ -331,6 +331,49 @@ pub fn validate(comptime tolerance: f64, allocator: std.mem.Allocator, points: [
     allocator.free(loops);
 }
 
+/// An indexed outer ring can trace a hole and return to the exact same
+/// vertex. Prove the two cycles enclose material between them and that no
+/// other contact, crossing or overlapping edge is being accepted with it.
+/// Both cycles start at their shared point.
+pub fn validatePinch(a: std.mem.Allocator, points: []const Point, outer_len: usize, hole_lens: []const usize, pair: [2]u32) Error!f64 {
+    if (points.len > 512) return error.MeshTooLarge;
+    const i, const j = pair;
+    const first = points[i..j];
+    const second = try std.mem.concat(a, Point, &.{ points[j..outer_len], points[0..i] });
+    if (first.len < 3 or second.len < 3) return error.InvalidPolygon;
+    const one = area(first);
+    const two = area(second);
+    if (!(one * two < 0)) return error.InvalidPolygon;
+    const outline, const inset = if (@abs(one) > @abs(two)) .{ first, second } else .{ second, first };
+    var work: usize = max_work;
+    const domain = try std.mem.concat(a, Point, &.{ outline, points[outer_len..] });
+    try validate(0, a, domain, outline.len, hole_lens);
+    try validateSimple(0, inset, false, &work);
+    if (!inside(0, inset[1], outline)) return error.InvalidPolygon;
+    for (outline, 0..) |p, u| {
+        const v = (u + 1) % outline.len;
+        for (inset, 0..) |q, x| {
+            const y = (x + 1) % inset.len;
+            if ((u == 0 or v == 0) and (x == 0 or y == 0)) {
+                const left = outline[if (u == 0) v else u];
+                const right = inset[if (x == 0) y else x];
+                if (pointOnSegment(0, left, inset[0], right) or pointOnSegment(0, right, outline[0], left)) return error.InvalidPolygon;
+            } else if (segmentsTouch(0, p, outline[v], q, inset[y])) return error.InvalidPolygon;
+        }
+    }
+    var remaining = one + two;
+    var start = outer_len;
+    for (hole_lens) |len| {
+        const hole = points[start..][0..len];
+        try validateDisjoint(0, inset, hole, &work);
+        if (inside(0, hole[0], inset)) return error.InvalidPolygon;
+        remaining -= @abs(area(hole));
+        start += len;
+    }
+    if (!(remaining > 0)) return error.InvalidPolygon;
+    return remaining;
+}
+
 fn reliablyPositive(comptime tolerance: f64, a: Point, b: Point, c: Point, scale: f64) bool {
     const turn = orient(a, b, c);
     const delta = @abs(b[0] - a[0]) + @abs(b[1] - a[1]) + @abs(c[0] - a[0]) + @abs(c[1] - a[1]);

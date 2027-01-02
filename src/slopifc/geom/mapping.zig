@@ -5257,6 +5257,11 @@ fn appendPolygonalIndexedWithHoles(
 
     const ring = bridge_holes.buildMapping(face_orientation_epsilon, scratch, proj.pts2, proj.outer_len, proj.hole_lens) catch |err| switch (err) {
         error.InvalidPolygon => {
+            if (try @import("face_triangulation.zig").pinched(scratch, outer_points, hole_points, proj.pts2, proj.hole_lens)) |cut| {
+                try tris.ensureUnusedCapacity(out_alloc, cut.len);
+                for (cut) |t| tris.appendAssumeCapacity(.{ all_indices[t[0]], all_indices[t[1]], all_indices[t[2]] });
+                return;
+            }
             noteFailedRings(issues, source, proj.pts3, proj.pts2, proj.outer_len, proj.hole_lens);
             return;
         },

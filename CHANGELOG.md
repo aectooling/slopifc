@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- GLB exports share identical geometry across items and materials. Use `convert --mesh-preview` for a smaller, lossy display copy of dense or heavily repeated meshes.
+- Indexed faces can recover a cutout that touches its outer boundary at one exact vertex. Geometry repair can split warped indexed faces with holes while preserving their directed boundaries and colours.
 - Indexed polygons with subdivided edges and holes get a second triangulation attempt when ear clipping stalls. Nearly collinear corners no longer exaggerate a quad's measured warp. Thin triangles on planar faces and extrusion caps can use better interior diagonals.
 - Opening cuts can use a watertight cutter without an explicit closed flag. Faceted hosts with back-to-back flaps can retry closure after removing zero-volume layers.
 - The opt-in geometry repair can split warped indexed faces with their colours and correct open swept-disk rails with a false closing transition.

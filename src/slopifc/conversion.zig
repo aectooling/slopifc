@@ -51,6 +51,7 @@ pub fn writeWithGlb(
     geom_options: geom_scope.ConvertGeomOptions,
     glb_writer: anytype,
 ) !Result {
+    if (geom_options.mesh_preview and format != .glb) return error.InvalidOptions;
     if (geom_options.express_ids != null and !format.isGeometry()) return error.InvalidOptions;
     return switch (format) {
         .ifc => blk: {
