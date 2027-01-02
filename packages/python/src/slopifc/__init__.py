@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Iterator, List, Mapping, Optional, Union
 if TYPE_CHECKING:
     import numpy
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 __all__ = [
     "BrepEncoding",
     "BrepItemKind",
